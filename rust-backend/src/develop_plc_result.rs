@@ -1,0 +1,905 @@
+//! Evidence-backed develop PLC result preparation. This module does no S7 I/O.
+//!
+//! Resolution is deliberately off the capture path: it reads and hashes a
+//! complete registered native recording and its analysis attachment. The
+//! returned object retains their original read-only pins. A caller must still
+//! hold the station/result edit gates, revalidate immediately before sending,
+//! check the live PLC handshake and use its durable effect journal. Neither a
+//! host observation nor a content digest proves physical trigger alignment.
+
+use std::{
+    collections::BTreeSet,
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
+
+use rusqlite::{params, OptionalExtension};
+use serde::{
+    de::{Error as _, MapAccess, SeqAccess, Visitor},
+    Deserialize, Deserializer,
+};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+
+use crate::{
+    develop_ai_analysis::{verify_saved_ai, SavedAiReview, VerifiedAiVerdict},
+    develop_analysis_store::{AnalysisStore, RegisteredAudio},
+    develop_capture_recovery_rpc::{open_analysis_capture, AnalysisCaptureInput},
+    develop_capture_rpc::{CaptureOrigin, PlcCaptureCheckpoint},
+    develop_plc_output_plan::{OutputValues, S7Write, Verdict},
+    develop_run_history::{open_read_only, schema_version},
+    develop_run_judgment::{develop_uuid, read_saved_result, VerifiedSavedResult},
+    develop_station_plan::StationRunPlan,
+};
+
+type Result<T> = std::result::Result<T, (&'static str, String)>;
+const MAX_ARTIFACT_BYTES: u64 = 12 * 1024 * 1024;
+const MAX_REFERENCE_BYTES: i64 = 16 * 1024;
+const MAX_CHANNELS: usize = 256;
+const MAX_SUMMARY_ROWS: usize = 64;
+const MAX_JUDGMENT_CHECKS: usize = MAX_CHANNELS * 6 + 1;
+const DB_WINDOW: Duration = Duration::from_secs(2);
+
+/// This owns the native recording and result attachment pins; it is evidence,
+/// not permission to issue or retry a PLC write.
+pub(crate) struct VerifiedPlcResult {
+    db_path: PathBuf,
+    registered: RegisteredAudio,
+    terminal: TerminalSnapshot,
+    verdict: Verdict,
+    values: OutputValues,
+    writes: Vec<S7Write>,
+    intent_digest: [u8; 32],
+    _pcm: AnalysisCaptureInput,
+    _artifact: VerifiedSavedResult<NativeResult>,
+}
+
+impl VerifiedPlcResult {
+    pub(crate) fn verdict(&self) -> Verdict {
+        self.verdict
+    }
+    pub(crate) fn values(&self) -> &OutputValues {
+        &self.values
+    }
+    pub(crate) fn writes(&self) -> &[S7Write] {
+        &self.writes
+    }
+    pub(crate) fn intent_digest(&self) -> [u8; 32] {
+        self.intent_digest
+    }
+
+    /// Recheck the same registered PCM and terminal/attempt while their file
+    /// pins are retained. This cannot close the race after return: the caller
+    /// must hold the relevant edit gate until its effect is staged/sent.
+    pub(crate) fn revalidate(
+        &self,
+        cancelled: impl Fn() -> bool + Clone + Send + 'static,
+    ) -> Result<()> {
+        if read_terminal(
+            &self.db_path,
+            &self.registered.run_id,
+            &self.registered.audio_id,
+            &self.terminal.attempt_id,
+            self.terminal.revision,
+            cancelled.clone(),
+        )? != self.terminal
+            || AnalysisStore::new(&self.db_path)
+                .registered_audio(&self.registered.run_id, &self.registered.audio_id)?
+                != self.registered
+            || read_terminal(
+                &self.db_path,
+                &self.registered.run_id,
+                &self.registered.audio_id,
+                &self.terminal.attempt_id,
+                self.terminal.revision,
+                cancelled.clone(),
+            )? != self.terminal
+        {
+            return Err(stale());
+        }
+        check_cancelled(&cancelled)
+    }
+}
+
+/// Resolve the exact successful INITIAL attempt associated with this original
+/// station observation and its early, writer-issued capture checkpoint.
+/// `causal_revision` is the terminal revision, never a UI-rounded number.
+pub(crate) fn resolve(
+    db_path: &Path,
+    station: &StationRunPlan,
+    checkpoint: &PlcCaptureCheckpoint,
+    audio_id: &str,
+    attempt_id: &str,
+    causal_revision: i64,
+    cancelled: impl Fn() -> bool + Clone + Send + 'static,
+) -> Result<VerifiedPlcResult> {
+    check_cancelled(&cancelled)?;
+    let run_id = checkpoint.run_id();
+    let output = station
+        .output
+        .as_ref()
+        .ok_or_else(|| invalid("工位没有显式 PLC 输出契约"))?;
+    if !develop_uuid(run_id)
+        || !develop_uuid(audio_id)
+        || !develop_uuid(attempt_id)
+        || causal_revision <= 0
+        || station.capture.config_id != station.plc.config_id
+        || station.workorder.config_id != station.plc.config_id
+        || station.workorder.plc_id != station.plc.plc_id
+        || output.plan().station() != &station.plc
+        || !checkpoint.matches(station.plc.plc_id, station.workorder.trigger)
+        || checkpoint.frames() == 0
+        || checkpoint.frames() > station.capture.spec.expected_frames
+    {
+        return Err(invalid("原工位、触发、录音检查点或分析身份不一致"));
+    }
+    validate_observed_workorder(station)?;
+    let terminal = read_terminal(
+        db_path,
+        run_id,
+        audio_id,
+        attempt_id,
+        causal_revision,
+        cancelled.clone(),
+    )?;
+    let registered = AnalysisStore::new(db_path).registered_audio(run_id, audio_id)?;
+    validate_registration(station, checkpoint, &registered)?;
+    let mut pcm = open_analysis_capture(db_path, &registered, cancelled.clone())?;
+    if pcm.run_state != "SUCCEEDED" || pcm.causal_revision != causal_revision {
+        return Err(stale());
+    }
+    // This is the full PCM digest from the already verified original WAV/JCR,
+    // not merely the earlier admission-prefix digest.
+    let pcm_digest = pcm.verified_pcm_digest(&cancelled)?;
+    if pcm_digest.frames != registered.frame_count {
+        return Err(invalid("完整录音摘要帧数不一致"));
+    }
+    let reference: Value = serde_json::from_str(&terminal.result_reference)
+        .map_err(|_| invalid("分析附件引用无效"))?;
+    if reference["schema"].as_str() != Some("analysis-result-artifact/v1")
+        || reference["codec"].as_str() != Some("zlib")
+    {
+        return Err(invalid("PLC 结果需要原生已固定的分析附件"));
+    }
+    let artifact_sha = reference["sha256"]
+        .as_str()
+        .ok_or_else(|| invalid("分析附件缺少摘要"))?;
+    let safe_cancel = || cancellation_requested(&cancelled);
+    let artifact = read_saved_result::<NativeResult>(
+        db_path,
+        &terminal.result_reference,
+        attempt_id,
+        &terminal.judgment,
+        MAX_ARTIFACT_BYTES,
+        &safe_cancel,
+    )?;
+    let verdict = match terminal.judgment.as_str() {
+        "PASS" => Verdict::Pass,
+        "FAIL" => Verdict::Fail,
+        _ => return Err(invalid("分析没有可回传的自动结论")),
+    };
+    let values = project_metrics(
+        &artifact.result,
+        station,
+        &registered,
+        attempt_id,
+        &pcm_digest.sha256,
+        verdict,
+    )?;
+    let writes = output
+        .plan()
+        .completion(verdict, &values)
+        .map_err(|detail| ("PLC_RESULT_METRIC_UNAVAILABLE", detail))?;
+    let (config, hardware, calibration) = registered.frozen_inputs();
+    let config_sha: [u8; 32] = Sha256::digest(config.as_bytes()).into();
+    let hardware_sha: [u8; 32] = Sha256::digest(hardware.as_bytes()).into();
+    let calibration_sha: [u8; 32] = Sha256::digest(calibration.as_bytes()).into();
+    let intent = json!({
+        "schema":"develop-plc-result-intent/v1", "run_id":run_id, "audio_id":audio_id,
+        "save_job_id":registered.save_job_id, "source_identity":registered.source_identity,
+        "sample_rate_hz":registered.sample_rate_hz, "channels":registered.channel_count,
+        "frames":registered.frame_count.to_string(), "pcm_sha256":pcm_digest.sha256,
+        "config_snapshot_sha256":config_sha, "hardware_snapshot_sha256":hardware_sha,
+        "calibration_snapshot_sha256":calibration_sha,
+        "checkpoint_sha256":checkpoint.source_evidence(), "attempt_id":attempt_id,
+        "causal_revision":causal_revision.to_string(), "result_artifact_sha256":artifact_sha,
+        "contract_revision":output.revision().to_string(), "layout_sha256":output.layout_fingerprint(),
+        "writes":writes,
+    });
+    let mut digest = Sha256::new();
+    digest.update(b"jingchen/develop-plc/result-intent/v1\0");
+    digest.update(serde_json::to_vec(&intent).map_err(|_| invalid("无法生成结果摘要"))?);
+    let verified = VerifiedPlcResult {
+        db_path: db_path.to_owned(),
+        registered,
+        terminal,
+        verdict,
+        values,
+        writes,
+        intent_digest: digest.finalize().into(),
+        _pcm: pcm,
+        _artifact: artifact,
+    };
+    verified.revalidate(cancelled)?;
+    Ok(verified)
+}
+
+fn validate_observed_workorder(station: &StationRunPlan) -> Result<()> {
+    let order = &station.workorder;
+    let (sn, model, speed) = station.plc.workorder_offsets();
+    if order.sn.is_some() != sn.is_some()
+        || order.model.is_some() != model.is_some()
+        || order.rotation_speed.is_some() != speed.is_some()
+    {
+        return Err(invalid("PLC 工单的字段与冻结输入映射不一致"));
+    }
+    let mut expected = serde_json::Map::new();
+    for (key, value, max) in [("sn", &order.sn, 15), ("model", &order.model, 36)] {
+        if let Some(value) = value {
+            if value.len() > max
+                || !value.is_ascii()
+                || value.contains('\0')
+                || value.trim() != value
+            {
+                return Err(invalid("PLC 工单文本无效"));
+            }
+            if !value.is_empty() {
+                expected.insert(key.into(), json!(value));
+            }
+        }
+    }
+    if let Some(speed) = order.rotation_speed {
+        expected.insert("rotation_speed".into(), json!(speed));
+    }
+    if !same_json(
+        &station.capture.config_snapshot["workorder"],
+        &Value::Object(expected),
+    ) {
+        return Err(invalid("PLC 工单与原冻结配置不一致"));
+    }
+    Ok(())
+}
+
+fn validate_registration(
+    station: &StationRunPlan,
+    checkpoint: &PlcCaptureCheckpoint,
+    audio: &RegisteredAudio,
+) -> Result<()> {
+    let plan = &station.capture;
+    if audio.run_id != checkpoint.run_id()
+        || audio.config_id != plan.config_id
+        || audio.sample_rate_hz != plan.spec.sample_rate
+        || audio.channel_count != plan.spec.channels
+        || audio.frame_count != plan.spec.expected_frames
+    {
+        return Err(invalid("登记音频与冻结录音几何不一致"));
+    }
+    let (config, hardware, calibration) = audio.frozen_inputs();
+    let config: Value = serde_json::from_str(config).map_err(|_| invalid("运行配置无效"))?;
+    let hardware: Value = serde_json::from_str(hardware).map_err(|_| invalid("运行硬件无效"))?;
+    let calibration: Value =
+        serde_json::from_str(calibration).map_err(|_| invalid("运行校准无效"))?;
+    let expected_origin = CaptureOrigin::plc_observed_cursor(
+        station.plc.plc_id,
+        station.workorder.trigger,
+        checkpoint.source_start_frame(),
+    )
+    .map_err(invalid)?;
+    let CaptureOrigin::PlcObservedCursor(cursor) = expected_origin else {
+        return Err(invalid("缺少 PLC 观测"));
+    };
+    if !same_json(&config, &plan.config_snapshot)
+        || !same_json(&calibration, &plan.calibration_snapshot)
+        || !same_json(&hardware["plc_observation"], &cursor.wire())
+        || !same_json(
+            &hardware["native_binding"],
+            &serde_json::to_value(&station.binding).map_err(|_| invalid("设备绑定无效"))?,
+        )
+        || !same_json(
+            &hardware["managed_input"],
+            &serde_json::to_value(&plan.hardware).map_err(|_| invalid("受管输入无效"))?,
+        )
+    {
+        return Err(invalid("登记的 PCM、PLC 观测或冻结工单不属于原工位"));
+    }
+    Ok(())
+}
+
+fn same_json(left: &Value, right: &Value) -> bool {
+    matches!((serde_json::to_vec(left), serde_json::to_vec(right)), (Ok(a), Ok(b)) if a == b)
+}
+
+// Deserializing a typed projection lets serde skip chart arrays without
+// materializing them. Counts are additionally bounded while streaming.
+struct Bounded<T, const LIMIT: usize>(Vec<T>);
+
+impl<'de, T: Deserialize<'de>, const LIMIT: usize> Deserialize<'de> for Bounded<T, LIMIT> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        struct Items<T, const LIMIT: usize>(std::marker::PhantomData<T>);
+        impl<'de, T: Deserialize<'de>, const LIMIT: usize> Visitor<'de> for Items<T, LIMIT> {
+            type Value = Bounded<T, LIMIT>;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(f, "an array of at most {LIMIT} items")
+            }
+            fn visit_seq<A: SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                let mut items = Vec::new();
+                while let Some(value) = seq.next_element()? {
+                    if items.len() == LIMIT {
+                        return Err(A::Error::custom("too many items"));
+                    }
+                    items.push(value);
+                }
+                Ok(Bounded(items))
+            }
+        }
+        deserializer.deserialize_seq(Items::<T, LIMIT>(std::marker::PhantomData))
+    }
+}
+
+#[derive(Deserialize)]
+struct NativeResult {
+    legacy_overall: Option<String>,
+    limit_pass: Option<bool>,
+    ai_pass: Option<bool>,
+    ai_score: Option<f64>,
+    displayed_config_id: i64,
+    config_payload: Value,
+    captured_duration_sec: f64,
+    analysis_window: [f64; 2],
+    review: NativeReview,
+    summary_payload: NativeSummary,
+    judgment_payload: NativeJudgment,
+    chart_payload: NativeCharts,
+}
+
+#[derive(Deserialize)]
+struct NativeReview {
+    algorithm_revision: String,
+    workorder: Value,
+    ai_result: Option<SavedAiReview>,
+}
+
+#[derive(Deserialize)]
+struct NativeSummary {
+    overall_status: String,
+    overall_label: String,
+    rows: Bounded<SummaryRow, MAX_SUMMARY_ROWS>,
+}
+
+#[derive(Deserialize)]
+struct SummaryRow {
+    item_key: String,
+    actual_value: Option<f64>,
+    channel_index: Option<u16>,
+    constrained: Option<bool>,
+    status: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct NativeJudgment {
+    limit_pass: bool,
+    overall: Option<String>,
+    ai_pass: Option<bool>,
+    ai_score: Option<f64>,
+    checks: Option<Bounded<NativeCheck, MAX_JUDGMENT_CHECKS>>,
+    channel_results: Bounded<ChannelResult, MAX_CHANNELS>,
+}
+
+#[derive(Deserialize)]
+struct NativeCheck {
+    metric: String,
+    source_channel: Option<u16>,
+    status: String,
+}
+
+#[derive(Deserialize)]
+struct ChannelResult {
+    channel_index: u16,
+    #[serde(default)]
+    spl_max_db: Option<f64>,
+    #[serde(default)]
+    loudness_max_sone: Option<f64>,
+}
+
+#[derive(Default, Deserialize)]
+struct ChartLane {
+    #[serde(default)]
+    stft_score: Option<ChartScore>,
+    #[serde(default)]
+    vibration: Option<ChartVibration>,
+}
+
+#[derive(Deserialize)]
+struct ChartScore {
+    #[serde(default)]
+    summary_score: Option<f64>,
+}
+#[derive(Deserialize)]
+struct ChartVibration {
+    #[serde(default)]
+    overall_rms: Option<f64>,
+}
+
+struct NativeCharts(Vec<(u16, ChartLane)>);
+
+impl<'de> Deserialize<'de> for NativeCharts {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        struct Charts;
+        impl<'de> Visitor<'de> for Charts {
+            type Value = NativeCharts;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a bounded channel chart object")
+            }
+            fn visit_map<A: MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                let mut lanes = Vec::new();
+                let mut seen = BTreeSet::new();
+                while let Some(key) = map.next_key::<String>()? {
+                    if lanes.len() == MAX_CHANNELS {
+                        return Err(A::Error::custom("too many chart channels"));
+                    }
+                    let index = key
+                        .parse::<u16>()
+                        .ok()
+                        .filter(|index| index.to_string() == key)
+                        .filter(|index| seen.insert(*index))
+                        .ok_or_else(|| A::Error::custom("invalid chart channel"))?;
+                    lanes.push((index, map.next_value()?));
+                }
+                Ok(NativeCharts(lanes))
+            }
+        }
+        deserializer.deserialize_map(Charts)
+    }
+}
+
+fn project_metrics(
+    result: &NativeResult,
+    station: &StationRunPlan,
+    audio: &RegisteredAudio,
+    attempt_id: &str,
+    pcm_digest: &[u8; 32],
+    verdict: Verdict,
+) -> Result<OutputValues> {
+    let expected_pass = match verdict {
+        Verdict::Pass => true,
+        Verdict::Fail => false,
+        Verdict::Error(_) => return Err(invalid("原分析没有异常输出结论")),
+    };
+    let frozen = &station.capture.config_snapshot;
+    let analysis = &frozen["analysis"];
+    let duration = audio.frame_count as f64 / f64::from(audio.sample_rate_hz);
+    let start = analysis["window_start_seconds"]
+        .as_f64()
+        .ok_or_else(|| invalid("冻结分析起点缺失"))?;
+    let end = analysis["window_end_seconds"]
+        .as_f64()
+        .ok_or_else(|| invalid("冻结分析终点缺失"))?;
+    if result.displayed_config_id != station.capture.config_id
+        || !same_json(&result.config_payload, &frozen["config"])
+        || !same_json(&result.review.workorder, &frozen["workorder"])
+        || result.review.algorithm_revision != "legacy-judgment/v1"
+        || analysis["algorithm_revision"].as_str() != Some("legacy-judgment/v1")
+        || analysis.get("toolchain").is_none()
+        || !duration.is_finite()
+        || result.captured_duration_sec.to_bits() != duration.to_bits()
+        || !start.is_finite()
+        || !end.is_finite()
+        || start < 0.0
+        || end <= start
+        || end > duration
+        || result.analysis_window[0].to_bits() != start.to_bits()
+        || result.analysis_window[1].to_bits() != end.to_bits()
+        || result.summary_payload.overall_status != if expected_pass { "pass" } else { "fail" }
+        || result.summary_payload.overall_label != if expected_pass { "PASS" } else { "FAIL" }
+    {
+        return Err(invalid("保存的分析与原录音、工单或自动结论不一致"));
+    }
+    let ai = verify_saved_ai(
+        result.review.ai_result.as_ref(),
+        audio,
+        attempt_id,
+        frozen,
+        Some(pcm_digest),
+    )
+    .map_err(invalid)?;
+    validate_result_ai(result, ai, expected_pass)?;
+    let vibration = frozen["config"]["vibration_view_channel_index"].as_u64();
+    extract_metrics(
+        result,
+        &station.capture.physical_columns,
+        vibration,
+        station.workorder.sn.clone(),
+        ai,
+    )
+}
+
+fn validate_result_ai(
+    result: &NativeResult,
+    ai: Option<VerifiedAiVerdict>,
+    expected_pass: bool,
+) -> Result<()> {
+    let mismatch = "保存的 AI 结果与业务判定不一致";
+    let nested = &result.judgment_payload;
+    let Some(ai) = ai else {
+        if nested.limit_pass != expected_pass
+            || nested.ai_pass.is_some()
+            || nested.ai_score.is_some()
+            || result.ai_pass.is_some()
+            || result.ai_score.is_some()
+        {
+            return Err(invalid(mismatch));
+        }
+        return Ok(());
+    };
+    let legacy = if expected_pass { "合格" } else { "不合格" };
+    let mut checks = nested
+        .checks
+        .as_ref()
+        .ok_or_else(|| invalid(mismatch))?
+        .0
+        .iter()
+        .filter(|check| check.metric == "ai");
+    let check = checks.next().ok_or_else(|| invalid(mismatch))?;
+    if checks.next().is_some()
+        || check.status != if ai.passed { "ok" } else { "ng" }
+        || check.source_channel != ai.channel_index
+        || (nested.limit_pass && ai.passed) != expected_pass
+        || result.legacy_overall.as_deref() != Some(legacy)
+        || nested.overall.as_deref() != Some(legacy)
+        || result.limit_pass != Some(nested.limit_pass)
+        || nested.ai_pass != Some(ai.passed)
+        || result.ai_pass != Some(ai.passed)
+        || nested.ai_score != ai.score
+        || result.ai_score != ai.score
+    {
+        return Err(invalid(mismatch));
+    }
+    Ok(())
+}
+
+fn extract_metrics(
+    result: &NativeResult,
+    selected: &[u16],
+    vibration: Option<u64>,
+    sn: Option<String>,
+    ai: Option<VerifiedAiVerdict>,
+) -> Result<OutputValues> {
+    let mut summary_keys = BTreeSet::new();
+    for row in &result.summary_payload.rows.0 {
+        if row.item_key.is_empty()
+            || row.item_key.len() > 128
+            || !summary_keys.insert(&row.item_key)
+            || row.actual_value.is_some_and(|value| !value.is_finite())
+        {
+            return Err(invalid("分析摘要字段重复或数值无效"));
+        }
+    }
+    let summary_value = |key: &str| {
+        result
+            .summary_payload
+            .rows
+            .0
+            .iter()
+            .find(|row| row.item_key == key)
+            .and_then(|row| row.actual_value)
+    };
+    if let Some(ai) = ai {
+        let row = result
+            .summary_payload
+            .rows
+            .0
+            .iter()
+            .find(|row| row.item_key == "ai")
+            .ok_or_else(|| invalid("分析摘要缺少 AI 判定项"))?;
+        if row.status.as_deref() != Some(if ai.passed { "OK" } else { "NG" })
+            || row.constrained != Some(true)
+            || row.channel_index != ai.channel_index
+            || row.actual_value != ai.score
+        {
+            return Err(invalid("分析摘要与已校验的 AI 判定不一致"));
+        }
+    } else if summary_value("ai").is_some() {
+        return Err(invalid("分析摘要的 AI 分数缺少已校验的执行证据"));
+    }
+
+    let mut expected_sound = selected
+        .iter()
+        .copied()
+        .filter(|index| vibration != Some(u64::from(*index)))
+        .collect::<BTreeSet<_>>();
+    let mut spl: Option<f64> = None;
+    let mut loudness: Option<f64> = None;
+    for channel in &result.judgment_payload.channel_results.0 {
+        if !expected_sound.remove(&channel.channel_index) {
+            return Err(invalid("分析通道与原录音不一致"));
+        }
+        for (value, output) in [
+            (channel.spl_max_db, &mut spl),
+            (channel.loudness_max_sone, &mut loudness),
+        ] {
+            if let Some(value) = value {
+                if !value.is_finite() {
+                    return Err(invalid("分析指标不是有限数"));
+                }
+                *output = Some(output.map_or(value, |old| old.max(value)));
+            }
+        }
+    }
+    if !expected_sound.is_empty() {
+        return Err(invalid("分析缺少原声学通道"));
+    }
+    let mut previous_position = None;
+    let mut chart_score = None;
+    let mut vibration_rms: Option<f64> = None;
+    for (index, lane) in &result.chart_payload.0 {
+        let position = selected
+            .iter()
+            .position(|value| value == index)
+            .ok_or_else(|| invalid("图表通道与原录音不一致"))?;
+        if previous_position.is_some_and(|previous| position <= previous) {
+            return Err(invalid("图表通道顺序无效"));
+        }
+        previous_position = Some(position);
+        if let Some(value) = lane
+            .stft_score
+            .as_ref()
+            .and_then(|score| score.summary_score)
+        {
+            if !value.is_finite() {
+                return Err(invalid("频谱评分无效"));
+            }
+            chart_score.get_or_insert(value);
+        }
+        if let Some(value) = lane
+            .vibration
+            .as_ref()
+            .and_then(|vibration| vibration.overall_rms)
+        {
+            if !value.is_finite() {
+                return Err(invalid("振动指标无效"));
+            }
+            vibration_rms = Some(vibration_rms.map_or(value, |old| old.max(value)));
+        }
+    }
+    Ok(OutputValues {
+        sn,
+        score: summary_value("stft_score").or(chart_score),
+        spl,
+        loudness,
+        vibration: vibration_rms,
+        ai_score: ai.and_then(|result| result.score),
+    })
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct TerminalSnapshot {
+    attempt_id: String,
+    revision: i64,
+    judgment: String,
+    result_reference: String,
+    terminal_at: String,
+}
+
+fn read_terminal(
+    db_path: &Path,
+    run_id: &str,
+    audio_id: &str,
+    attempt_id: &str,
+    revision: i64,
+    cancelled: impl Fn() -> bool + Clone + Send + 'static,
+) -> Result<TerminalSnapshot> {
+    check_cancelled(&cancelled)?;
+    let mut db = open_read_only(db_path)?.ok_or_else(|| invalid("运行数据库不存在"))?;
+    let deadline = Instant::now() + DB_WINDOW;
+    let interrupt = cancelled.clone();
+    db.progress_handler(
+        500,
+        Some(move || cancellation_requested(&interrupt) || Instant::now() >= deadline),
+    );
+    let outcome = (|| {
+        let tx = db.transaction().map_err(db_error)?;
+        schema_version(&tx)?;
+        let result = tx.query_row(
+            "SELECT r.judgment, r.terminal_at, a.result_payload_json \
+             FROM main.run r JOIN main.analysis_attempt a ON a.run_id=r.run_id COLLATE BINARY \
+             WHERE r.run_id=?1 COLLATE BINARY AND a.attempt_id=?2 COLLATE BINARY \
+               AND a.audio_id=?3 COLLATE BINARY AND r.ingress_kind='CAPTURED' AND r.trigger_source='PLC' \
+               AND r.state='SUCCEEDED' AND r.judgment_source='AUTOMATIC' AND r.causal_revision=?4 \
+               AND r.manual_judgment_revision IS NULL AND r.fault_type IS NULL \
+               AND r.terminal_code='ANALYSIS_SUCCEEDED' AND r.judgment IN ('PASS','FAIL') \
+               AND typeof(r.terminal_at)='text' AND length(CAST(r.terminal_at AS BLOB)) BETWEEN 1 AND 64 \
+               AND r.judged_at=r.terminal_at COLLATE BINARY \
+               AND a.attempt_kind='INITIAL' AND a.state='SUCCEEDED' AND a.judgment=r.judgment COLLATE BINARY \
+               AND a.error_code IS NULL AND a.terminal_at=r.terminal_at COLLATE BINARY \
+               AND typeof(a.result_payload_json)='text' AND length(CAST(a.result_payload_json AS BLOB)) BETWEEN 1 AND ?5 \
+               AND (SELECT count(*) FROM main.run x WHERE x.run_id=?1 COLLATE BINARY)=1 \
+               AND (SELECT count(*) FROM main.analysis_attempt b WHERE b.attempt_id=?2 COLLATE BINARY)=1 \
+               AND (SELECT count(*) FROM main.analysis_attempt b WHERE b.run_id=r.run_id COLLATE BINARY AND b.attempt_kind='INITIAL')=1",
+            params![run_id, attempt_id, audio_id, revision, MAX_REFERENCE_BYTES],
+            |row| Ok(TerminalSnapshot { attempt_id:attempt_id.to_owned(), revision,
+                judgment:row.get(0)?, terminal_at:row.get(1)?, result_reference:row.get(2)? })
+        ).optional().map_err(db_error)?;
+        tx.commit().map_err(db_error)?;
+        result.ok_or_else(stale)
+    })();
+    check_cancelled(&cancelled)?;
+    if Instant::now() >= deadline {
+        return Err(("PLC_RESULT_TIMEOUT", "PLC 结果只读核验超时".into()));
+    }
+    outcome
+}
+
+fn db_error(error: impl std::fmt::Display) -> (&'static str, String) {
+    ("PLC_RESULT_DATABASE", error.to_string())
+}
+fn stale() -> (&'static str, String) {
+    (
+        "PLC_RESULT_STALE",
+        "运行、原分析或音频登记已变化，必须重新核对".into(),
+    )
+}
+fn invalid(message: impl Into<String>) -> (&'static str, String) {
+    ("PLC_RESULT_INVALID", message.into())
+}
+fn cancelled_error() -> (&'static str, String) {
+    ("CANCELLED", "PLC 结果核验已取消".into())
+}
+fn cancellation_requested(cancelled: &impl Fn() -> bool) -> bool {
+    !matches!(
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(cancelled)),
+        Ok(false)
+    )
+}
+fn check_cancelled(cancelled: &impl Fn() -> bool) -> Result<()> {
+    if cancellation_requested(cancelled) {
+        Err(cancelled_error())
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn result_json() -> Value {
+        json!({
+            "displayed_config_id": 1, "config_payload": {}, "captured_duration_sec": 1.0,
+            "analysis_window": [0.0, 1.0], "review": {"algorithm_revision":"legacy-judgment/v1","workorder":{}},
+            "summary_payload": {"overall_status":"pass", "overall_label":"PASS", "rows":[
+                {"item_key":"stft_score","actual_value":88.5}, {"item_key":"ai","actual_value":null}
+            ]},
+            "judgment_payload": {"limit_pass":true,"ai_pass":null,"ai_score":null,"channel_results":[
+                {"channel_index":0,"spl_max_db":61.0,"loudness_max_sone":2.5},
+                {"channel_index":1,"spl_max_db":75.0,"loudness_max_sone":1.0}
+            ]},
+            "chart_payload": {"0":{"stft_score":{"summary_score":70.0,"scores":[1,2,3]}},
+                "1":{}, "2":{"vibration":{"overall_rms":0.25}}}
+        })
+    }
+
+    #[test]
+    fn metrics_follow_develop_max_and_first_semantics_without_inventing_values() {
+        let result: NativeResult = serde_json::from_value(result_json()).unwrap();
+        let values =
+            extract_metrics(&result, &[0, 1, 2], Some(2), Some("SN-1".into()), None).unwrap();
+        assert_eq!(values.sn.as_deref(), Some("SN-1"));
+        assert_eq!(values.score, Some(88.5));
+        assert_eq!(values.spl, Some(75.0));
+        assert_eq!(values.loudness, Some(2.5));
+        assert_eq!(values.vibration, Some(0.25));
+        assert_eq!(values.ai_score, None);
+
+        let mut missing = result_json();
+        missing["summary_payload"]["rows"][0]["actual_value"] = Value::Null;
+        missing["chart_payload"]["0"]["stft_score"]["summary_score"] = Value::Null;
+        for channel in missing["judgment_payload"]["channel_results"]
+            .as_array_mut()
+            .unwrap()
+        {
+            channel.as_object_mut().unwrap().remove("spl_max_db");
+            channel.as_object_mut().unwrap().remove("loudness_max_sone");
+        }
+        missing["chart_payload"]["2"]["vibration"]["overall_rms"] = Value::Null;
+        let missing: NativeResult = serde_json::from_value(missing).unwrap();
+        let values = extract_metrics(&missing, &[0, 1, 2], Some(2), None, None).unwrap();
+        assert!(values.score.is_none() && values.spl.is_none() && values.loudness.is_none());
+        assert!(values.vibration.is_none() && values.ai_score.is_none() && values.sn.is_none());
+    }
+
+    #[test]
+    fn ambiguous_channels_and_unbounded_rows_fail_closed() {
+        let mut wrong = result_json();
+        wrong["judgment_payload"]["channel_results"][1]["channel_index"] = json!(0);
+        let wrong: NativeResult = serde_json::from_value(wrong).unwrap();
+        assert!(extract_metrics(&wrong, &[0, 1, 2], Some(2), None, None).is_err());
+        let mut oversized = result_json();
+        oversized["summary_payload"]["rows"] = json!((0..=MAX_SUMMARY_ROWS)
+            .map(|id| json!({"item_key":format!("metric-{id}"),"actual_value":null}))
+            .collect::<Vec<_>>());
+        assert!(serde_json::from_value::<NativeResult>(oversized).is_err());
+    }
+
+    #[test]
+    fn ai_score_requires_a_verified_matching_business_result() {
+        let mut combined = result_json();
+        combined["legacy_overall"] = json!("不合格");
+        combined["limit_pass"] = json!(true);
+        combined["ai_pass"] = json!(false);
+        combined["ai_score"] = json!(0.25);
+        combined["judgment_payload"]["overall"] = json!("不合格");
+        combined["judgment_payload"]["ai_pass"] = json!(false);
+        combined["judgment_payload"]["ai_score"] = json!(0.25);
+        combined["judgment_payload"]["checks"] =
+            json!([{"metric":"ai","source_channel":1,"status":"ng"}]);
+        combined["summary_payload"]["rows"][1] = json!({
+            "item_key":"ai","actual_value":0.25,"constrained":true,"status":"NG","channel_index":1
+        });
+        let ai = Some(VerifiedAiVerdict {
+            passed: false,
+            score: Some(0.25),
+            channel_index: Some(1),
+        });
+        let result: NativeResult = serde_json::from_value(combined.clone()).unwrap();
+        validate_result_ai(&result, ai, false).unwrap();
+        assert!(validate_result_ai(&result, ai, true).is_err());
+        assert!(validate_result_ai(&result, None, true).is_err());
+        let metrics = extract_metrics(&result, &[0, 1, 2], Some(2), None, ai).unwrap();
+        assert_eq!(metrics.ai_score, Some(0.25));
+        assert!(extract_metrics(&result, &[0, 1, 2], Some(2), None, None).is_err());
+        combined["summary_payload"]["rows"][1]["channel_index"] = json!(0);
+        let altered: NativeResult = serde_json::from_value(combined).unwrap();
+        assert!(extract_metrics(&altered, &[0, 1, 2], Some(2), None, ai).is_err());
+    }
+
+    #[test]
+    fn terminal_snapshot_rejects_changed_audio_manual_revision_and_duplicate_initial() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("isolated.db");
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.execute_batch("PRAGMA application_id=1245924688; PRAGMA user_version=3;
+            CREATE TABLE run(run_id TEXT PRIMARY KEY,ingress_kind TEXT,trigger_source TEXT,state TEXT,
+                judgment_source TEXT,causal_revision INTEGER,manual_judgment_revision INTEGER,
+                fault_type TEXT,terminal_code TEXT,judgment TEXT,terminal_at TEXT,judged_at TEXT);
+            CREATE TABLE audio(audio_id TEXT);
+            CREATE TABLE analysis_attempt(attempt_id TEXT PRIMARY KEY,run_id TEXT,audio_id TEXT,
+                attempt_kind TEXT,state TEXT,judgment TEXT,error_code TEXT,terminal_at TEXT,result_payload_json TEXT);
+            INSERT INTO run VALUES('r','CAPTURED','PLC','SUCCEEDED','AUTOMATIC',3,NULL,NULL,
+                'ANALYSIS_SUCCEEDED','PASS','2026-11-22T01:00:00Z','2026-11-22T01:00:00Z');
+            INSERT INTO analysis_attempt VALUES('a','r','pcm','INITIAL','SUCCEEDED','PASS',NULL,
+                '2026-11-22T01:00:00Z','{}');").unwrap();
+        assert_eq!(
+            read_terminal(&path, "r", "pcm", "a", 3, || false)
+                .unwrap()
+                .judgment,
+            "PASS"
+        );
+        assert!(read_terminal(&path, "r", "other", "a", 3, || false).is_err());
+        assert!(read_terminal(&path, "r", "pcm", "a", 4, || false).is_err());
+        db.execute(
+            "UPDATE run SET manual_judgment_revision=4 WHERE run_id='r'",
+            [],
+        )
+        .unwrap();
+        assert!(read_terminal(&path, "r", "pcm", "a", 3, || false).is_err());
+        db.execute(
+            "UPDATE run SET manual_judgment_revision=NULL WHERE run_id='r'",
+            [],
+        )
+        .unwrap();
+        db.execute("INSERT INTO analysis_attempt SELECT 'other',run_id,audio_id,attempt_kind,state,judgment,error_code,terminal_at,result_payload_json FROM analysis_attempt WHERE attempt_id='a'", []).unwrap();
+        assert!(read_terminal(&path, "r", "pcm", "a", 3, || false).is_err());
+        assert_eq!(
+            read_terminal(&path, "r", "pcm", "a", 3, || true)
+                .unwrap_err()
+                .0,
+            "CANCELLED"
+        );
+    }
+}

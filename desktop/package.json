@@ -1,0 +1,76 @@
+{
+  "name": "jingcheng-acoustic-desktop",
+  "version": "0.1.0",
+  "description": "精诚电机声学检测系统桌面应用",
+  "main": "dist-electron/main.js",
+  "private": true,
+  "scripts": {
+    "build:backend:dev": "cargo build --manifest-path ../rust-backend/Cargo.toml --features production-audio",
+    "build:backend": "cargo build --locked --manifest-path ../rust-backend/Cargo.toml --config ../rust-backend/.cargo/package-windows-x64.toml --target x86_64-pc-windows-msvc --target-dir ../rust-backend/target --release --features production-audio",
+    "build:electron": "tsc -p tsconfig.electron.json",
+    "dev:renderer": "vite --host 127.0.0.1 --port 5173 --strictPort",
+    "dev:electron": "wait-on http://127.0.0.1:5173 && npm run build:electron && cross-env ELECTRON_RENDERER_URL=http://127.0.0.1:5173 electron .",
+    "dev": "npm run build:backend:dev && concurrently -k \"npm:dev:renderer\" \"npm:dev:electron\"",
+    "typecheck": "tsc -p tsconfig.app.json --noEmit && tsc -p tsconfig.electron.json --noEmit",
+    "build": "npm run typecheck && npm run build:electron && vite build",
+    "test": "npm run build:electron && node --test tests/backend.test.cjs tests/layout.test.cjs tests/dashboard-layout.test.cjs tests/historical-report.test.cjs tests/data-directory.test.cjs tests/develop-historical-dashboard.test.cjs tests/develop-plc-standby.test.cjs tests/develop-s7-standby-fixture.test.cjs",
+    "test:integration": "npm run build:backend:dev && npm run build && node tests/electron-smoke.cjs && node --test tests/data-directory.integration.cjs",
+    "test:playwright": "npm run build:backend:dev && npm run build && playwright test tests/manual-electron.spec.cjs --workers=1 --reporter=line",
+    "test:packaged": "playwright test tests/packaged-electron.spec.cjs --workers=1 --reporter=line",
+    "dist": "npm run build:backend && npm run build && electron-builder --win --x64 --publish never"
+  },
+  "dependencies": {
+    "react": "^19.2.0",
+    "react-dom": "^19.2.0"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.65.1",
+    "@types/node": "^22.18.0",
+    "@types/react": "^19.2.0",
+    "@types/react-dom": "^19.2.0",
+    "@vitejs/plugin-react": "^5.1.0",
+    "concurrently": "^9.2.0",
+    "cross-env": "^10.1.0",
+    "electron": "^39.2.0",
+    "electron-builder": "^26.0.12",
+    "jsdom": "^31.0.1",
+    "typescript": "^5.9.0",
+    "vite": "^7.2.0",
+    "wait-on": "^9.0.0"
+  },
+  "build": {
+    "appId": "com.jingcheng.acoustic",
+    "productName": "精诚电机声学检测系统",
+    "publish": null,
+    "directories": {
+      "output": "release"
+    },
+    "afterPack": "./installer/uninstall-files.cjs",
+    "files": [
+      "dist/**/*",
+      "dist-electron/**/*",
+      "package.json"
+    ],
+    "extraResources": [
+      {
+        "from": "../rust-backend/target/x86_64-pc-windows-msvc/release/jingchen-backend.exe",
+        "to": "backend/jingchen-backend.exe"
+      },
+      {
+        "from": "../rust-backend/licenses/MoSQITo-Apache-2.0.txt",
+        "to": "licenses/MoSQITo-Apache-2.0.txt"
+      }
+    ],
+    "win": {
+      "target": "nsis",
+      "icon": "../assets/logo.ico"
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "packElevateHelper": false,
+      "deleteAppDataOnUninstall": false,
+      "include": "installer/installer.nsh"
+    }
+  }
+}

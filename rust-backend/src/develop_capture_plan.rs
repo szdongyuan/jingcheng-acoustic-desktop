@@ -1,0 +1,662 @@
+//! Configuration and frame geometry frozen under a single develop DB snapshot.
+
+use crate::develop_managed_inputs::{self, ManagedInputAsset};
+use jingchen_backend::develop_analysis_inputs::{FrozenDevelopAnalysis, RegisteredPcmFacts};
+use jingchen_backend::develop_goldens::DevelopGoldens;
+use jingchen_backend::wav_store::{WavContainer, WavSpec};
+use jingchen_backend::{config_read, legacy_config};
+use rusqlite::{params, OptionalExtension, Transaction};
+use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
+use std::path::Path;
+
+type Result<T> = std::result::Result<T, (&'static str, String)>;
+pub(crate) const AI_UNAVAILABLE_REVISION: &str = "ai-unavailable";
+pub(crate) const GOLDEN_REFERENCES: &str = "golden_references";
+const MAX_TOOLCHAIN_TEXT_BYTES: usize = 4096;
+
+pub(crate) fn capture_source_identity(
+    hardware_id: u64,
+    binding_revision: u64,
+    run_id: &str,
+) -> String {
+    format!("cpal:{hardware_id}:{binding_revision}:{run_id}")
+}
+
+#[derive(Clone)]
+pub(crate) struct CapturePlan {
+    pub(crate) config_id: i64,
+    pub(crate) hardware: ManagedInputAsset,
+    pub(crate) physical_columns: Vec<u16>,
+    pub(crate) spec: WavSpec,
+    pub(crate) config_snapshot: Value,
+    pub(crate) calibration_snapshot: Value,
+}
+
+impl CapturePlan {
+    pub(crate) fn requests_goldens(&self) -> Result<bool> {
+        jingchen_backend::develop_goldens::has_requested_goldens(
+            &self.config_snapshot["config"],
+            &self.physical_columns,
+        )
+        .map_err(golden_error)
+    }
+
+    pub(crate) fn requires_goldens(&self) -> Result<bool> {
+        jingchen_backend::develop_goldens::has_required_goldens(
+            &self.config_snapshot["config"],
+            &self.physical_columns,
+        )
+        .map_err(golden_error)
+    }
+
+    pub(crate) fn freeze_goldens(
+        &self,
+        data: &Path,
+        audio_scope: &str,
+        canceled: &impl Fn() -> bool,
+    ) -> Result<DevelopGoldens> {
+        let facts = RegisteredPcmFacts {
+            audio_id: audio_scope,
+            config_id: self.config_id,
+            hardware_id: self.hardware.hardware_id,
+            sample_rate: self.spec.sample_rate,
+            channel_count: self.spec.channels,
+            frame_count: self.spec.expected_frames,
+        };
+        FrozenDevelopAnalysis::decode(
+            facts,
+            &self.config_snapshot.to_string(),
+            &self.calibration_snapshot.to_string(),
+        )
+        .and_then(|analysis| analysis.freeze_goldens(&data.join("golden_samples"), canceled))
+        .map_err(golden_error)
+    }
+
+    pub(crate) fn read(tx: &Transaction<'_>, config_id: i64, workorder: &Value) -> Result<Self> {
+        let raw = config_read::get_capture_config_in_transaction(tx, config_id)
+            .map_err(|message| ("CONFIG_ERROR", message))?;
+        let hardware_id = tx
+            .query_row(
+                "SELECT input_hardware_device_id FROM main.test_config_table WHERE config_id=?1",
+                params![config_id],
+                |row| row.get::<_, Option<i64>>(0),
+            )
+            .map_err(|error| ("CONFIG_ERROR", error.to_string()))?
+            .filter(|id| *id > 0)
+            .ok_or_else(missing_hardware)?;
+        let hardware = develop_managed_inputs::read_by_hardware_id(tx, hardware_id)?
+            .ok_or_else(missing_hardware)?;
+        Self::freeze(
+            raw,
+            config_id,
+            hardware,
+            workorder,
+            read_capture_ai(tx, config_id),
+        )
+    }
+
+    fn freeze(
+        raw: Value,
+        config_id: i64,
+        hardware: ManagedInputAsset,
+        workorder: &Value,
+        ai: Option<CaptureAi>,
+    ) -> Result<Self> {
+        let row = &raw["config"];
+        let columns: Vec<u16> = row["selected_channels"]
+            .as_str()
+            .and_then(|text| serde_json::from_str(text).ok())
+            .filter(|channels: &Vec<u16>| !channels.is_empty())
+            .ok_or_else(|| invalid("请选择录音通道"))?;
+        let mut calibration_order = columns.clone();
+        calibration_order.sort_unstable();
+        hardware.freeze_referenced_channels(
+            hardware.hardware_revision,
+            hardware.calibration_revision,
+            &calibration_order,
+        )?;
+        let endpoint = &hardware.descriptor;
+        let rate = endpoint.sample_rate_hz;
+        if rate < 1.0
+            || rate > f64::from(u32::MAX)
+            || rate.fract() != 0.0
+            || row["input_device_samplerate"].as_f64() != Some(rate)
+        {
+            return Err(invalid("配置采样率必须与受管输入的整数采样率一致"));
+        }
+        let mut config =
+            legacy_config::normalize_config(&raw, Some(usize::from(endpoint.input_channels)))
+                .map_err(invalid)?;
+        if config["config_id"].as_i64() != Some(config_id)
+            || config["input_hardware_device_id"].as_u64() != Some(hardware.hardware_id)
+        {
+            return Err(invalid("配置与受管输入身份不一致"));
+        }
+        freeze_channel_order(&mut config, &columns)?;
+        let start = config["analysis_window_offset_ms"]
+            .as_u64()
+            .ok_or_else(|| invalid("分析窗口偏移无效"))? as f64
+            / 1000.0;
+        let duration = positive_number(&config["analysis_duration"], "分析时间无效")?;
+        let end = start + duration;
+        let record_duration = positive_number(&config["record_duration"], "录音时间无效")?;
+        let frames = (record_duration.max(end) * rate).ceil();
+        if end <= start || !(1.0..(u64::MAX as f64)).contains(&frames) {
+            return Err(invalid("录音目标帧数超出范围"));
+        }
+        let spec = WavSpec {
+            sample_rate: rate as u32,
+            channels: columns.len() as u16,
+            expected_frames: frames as u64,
+        };
+        if spec.pcm16_container().map_err(invalid)? != WavContainer::Riff {
+            return Err(invalid(
+                "录音目标超出了当前 develop 分析可读取的 RIFF 文件容量",
+            ));
+        }
+        let mut config_snapshot = json!({
+            "schema": "analysis-input/v1",
+            "config": config,
+            "workorder": freeze_workorder(workorder)?,
+            "channel_mapping": {"schema": "audio-channel-map/v1", "channel_order": columns},
+            "analysis": {
+                "window_start_seconds": start,
+                "window_end_seconds": end,
+                "algorithm_revision": "legacy-judgment/v1",
+                "execution_timeout_seconds": (duration * 2.0).max(30.0),
+                "queue_timeout_seconds": null,
+                "toolchain": null,
+            },
+        });
+        if let Some(ai) = ai {
+            config_snapshot["config"]["ai_binding"] = ai.binding;
+            if let Some(toolchain) = ai.toolchain {
+                let ai_timeout = toolchain["timeout_seconds"].as_f64().unwrap_or_default();
+                config_snapshot["analysis"]["execution_timeout_seconds"] =
+                    json!((duration * 2.0).max(30.0) + ai_timeout);
+                config_snapshot["analysis"]["toolchain"] = toolchain;
+            } else {
+                config_snapshot["analysis"]["algorithm_revision"] = json!(AI_UNAVAILABLE_REVISION);
+            }
+        }
+        // Use the develop calibration tuple format. It identifies the physical
+        // input rather than numbering the selected WAV output columns.
+        let channels = hardware
+            .calibration
+            .channels
+            .iter()
+            .map(|channel| {
+                (
+                    channel.channel_index,
+                    channel.trusted,
+                    channel.channel_calibration_revision,
+                    channel.correction_db,
+                )
+            })
+            .collect::<Vec<_>>();
+        let calibration_snapshot = json!({
+            "hardware_id": hardware.hardware_id,
+            "calibration_revision": hardware.calibration_revision,
+            "channels": channels,
+        });
+        Ok(Self {
+            config_id,
+            hardware,
+            physical_columns: columns,
+            spec,
+            config_snapshot,
+            calibration_snapshot,
+        })
+    }
+}
+
+fn golden_error(error: impl std::fmt::Display) -> (&'static str, String) {
+    ("ANALYSIS_GOLDEN_UNAVAILABLE", error.to_string())
+}
+
+pub(crate) enum GoldenReferenceTiming {
+    BeforeArming,
+    AfterAdmission,
+}
+
+pub(crate) fn frozen_golden_references(
+    goldens: &DevelopGoldens,
+    timing: GoldenReferenceTiming,
+) -> Value {
+    let observed = match timing {
+        GoldenReferenceTiming::BeforeArming => "before_arming",
+        GoldenReferenceTiming::AfterAdmission => "after_admission",
+    };
+    json!({"state":"frozen", "observed":observed, "evidence":goldens.evidence()})
+}
+
+pub(crate) fn unavailable_golden_references(detail: &str) -> Value {
+    json!({"state":"unavailable", "detail":detail.chars().take(256).collect::<String>()})
+}
+
+struct CaptureAi {
+    binding: Value,
+    toolchain: Option<Value>,
+}
+
+/// Keep the AI decision in the same SQLite snapshot as the recording geometry.
+/// Missing or malformed AI evidence leaves a required analysis with no
+/// executable recipe. It has no bearing on whether PCM can be acquired.
+fn read_capture_ai(tx: &Transaction<'_>, config_id: i64) -> Option<CaptureAi> {
+    let row = tx
+        .query_row(
+            "SELECT binding_id, enabled, toolchain_id, timeout_ms, count(*) OVER ()
+           FROM main.test_config_ai_binding_table WHERE config_id = ?1",
+            [config_id],
+            |row| {
+                if row.get::<_, i64>(4)? != 1 {
+                    return Err(rusqlite::Error::InvalidQuery);
+                }
+                let enabled = row.get::<_, i64>(1).ok().and_then(|value| match value {
+                    0 => Some(false),
+                    1 => Some(true),
+                    _ => None,
+                });
+                let binding_id = row.get::<_, i64>(0).ok().filter(|id| *id > 0);
+                let toolchain_id =
+                    crate::ai_settings::read_text(row, "toolchain_id", MAX_TOOLCHAIN_TEXT_BYTES)
+                        .ok()
+                        .flatten()
+                        .filter(|id| crate::ai_settings::valid_id(id));
+                let timeout = row.get::<_, Option<i64>>(3);
+                Ok((enabled, binding_id, toolchain_id, timeout))
+            },
+        )
+        .optional();
+    let (enabled, binding_id, toolchain_id, timeout) = match row {
+        Ok(None | Some((Some(false), ..))) => return None,
+        Ok(Some(binding)) => binding,
+        Err(_) => {
+            return Some(CaptureAi {
+                binding: json!({"enabled":null,"state":"unavailable","detail":"无法读取冻结的 AI 绑定"}),
+                toolchain: None,
+            })
+        }
+    };
+    let recipe = match (enabled, toolchain_id.as_deref(), &timeout) {
+        (Some(true), Some(id), Ok(override_ms)) => freeze_toolchain(tx, id, *override_ms),
+        (None, _, _) => Err("AI 绑定的启用设置无效"),
+        (_, None, _) => Err("已启用的 AI 绑定缺少有效工具链编号"),
+        _ => Err("AI 绑定的超时设置无效"),
+    };
+    let mut binding = json!({
+        "enabled":enabled,"binding_id":binding_id,"toolchain_id":toolchain_id,
+        "timeout_ms":timeout.ok().flatten(),
+        "state":if recipe.is_ok() { "metadata_frozen" } else { "unavailable" },
+    });
+    let toolchain = match recipe {
+        Ok(toolchain) => Some(toolchain),
+        Err(detail) => {
+            binding["detail"] = json!(detail);
+            None
+        }
+    };
+    Some(CaptureAi { binding, toolchain })
+}
+
+pub(crate) fn freeze_toolchain(
+    tx: &Transaction<'_>,
+    id: &str,
+    override_ms: Option<i64>,
+) -> std::result::Result<Value, &'static str> {
+    let (_, tool) = config_read::get_import_dependencies_in_transaction(tx, None, Some(id))
+        .map_err(|_| "无法读取 AI 工具链登记")?;
+    let tool = tool.ok_or("AI 工具链登记缺失")?;
+    if tool["toolchain_id"].as_str() != Some(id) || tool["enabled"].as_i64() != Some(1) {
+        return Err("AI 工具链登记的身份或启用状态无效");
+    }
+    let text = |key: &str| {
+        tool[key].as_str().map(str::trim).filter(|text| {
+            !text.is_empty() && text.len() <= MAX_TOOLCHAIN_TEXT_BYTES && !text.contains('\0')
+        })
+    };
+    let entrypoint = text("entrypoint").ok_or("AI 工具链启动命令无效")?;
+    let package_dir = text("package_dir").ok_or("AI 工具链目录无效")?;
+    let mode = text("execution_mode").ok_or("AI 工具链执行模式无效")?;
+    let timeout_ms = override_ms
+        .or_else(|| tool["default_timeout_ms"].as_i64())
+        .ok_or("AI 工具链有效超时无效")?;
+    let params_text = match &tool["params_json"] {
+        Value::Null => None,
+        Value::String(text) if text.len() <= crate::ai_settings::MAX_PARAMS_BYTES => {
+            Some(text.as_str())
+        }
+        _ => return Err("AI 工具链参数超限或不是文本"),
+    };
+    let (directory, params) = crate::ai_settings::runtime_recipe(
+        entrypoint,
+        package_dir,
+        tool["protocol_version"].as_i64().unwrap_or(0),
+        mode,
+        timeout_ms,
+        params_text,
+    )
+    .map_err(|_| "AI 工具链的配置无效")?;
+    let version = |key: &str| match &tool[key] {
+        Value::Null => Ok(""),
+        Value::String(value)
+            if value.len() <= MAX_TOOLCHAIN_TEXT_BYTES && !value.contains('\0') =>
+        {
+            Ok(value.as_str())
+        }
+        _ => Err("AI 工具链版本字段无效"),
+    };
+    let mut revision = json!({
+        "toolchain_id":id,"updated_time":version("updated_time")?,"version":version("version")?,
+        "execution_mode":mode,"entrypoint":entrypoint,"package_dir":directory,
+        "params":params,"timeout_ms":timeout_ms,
+    });
+    revision.sort_all_objects();
+    let bytes = serde_json::to_vec(&revision).map_err(|_| "无法冻结 AI 工具链版本")?;
+    // Use a distinct fingerprint scheme because Python and serde_json can
+    // serialize the same floating-point parameter with different spellings.
+    let execution_revision = format!("rust-sha256:{:x}", Sha256::digest(bytes));
+    Ok(json!({
+        "toolchain_id":id,"execution_revision":execution_revision,"execution_mode":mode,
+        "entrypoint":entrypoint,"package_dir":directory,"params":params,
+        "timeout_seconds":timeout_ms as f64 / 1_000.0,
+    }))
+}
+
+/// Give PCM its original journal budget even when a valid optional recipe is
+/// large. Apply once to the combined context, before deriving its database
+/// snapshot or creating an artifact. The compact revision still requires AI.
+pub(crate) fn fit_capture_ai_context(context: &mut Value, max_bytes: usize) {
+    let fits =
+        |value: &Value| serde_json::to_vec(value).is_ok_and(|bytes| bytes.len() <= max_bytes);
+    if !context["config"]["config"]["ai_binding"].is_object() || fits(context) {
+        return;
+    }
+    let envelope = &mut context["config"];
+    envelope["analysis"]["toolchain"] = Value::Null;
+    envelope["analysis"]["algorithm_revision"] = json!(AI_UNAVAILABLE_REVISION);
+    if let Some(duration) = envelope["config"]["analysis_duration"].as_f64() {
+        envelope["analysis"]["execution_timeout_seconds"] = json!((duration * 2.0).max(30.0));
+    }
+    envelope["config"]["ai_binding"]["state"] = json!("unavailable");
+    envelope["config"]["ai_binding"]["detail"] = json!("AI 元数据超出本次录音日志容量");
+    if !fits(context) {
+        let binding = &mut context["config"]["config"]["ai_binding"];
+        *binding = json!({"enabled":binding["enabled"],"toolchain_id":binding["toolchain_id"]});
+        if !fits(context) {
+            if let Some(config) = context["config"]["config"].as_object_mut() {
+                config.remove("ai_binding");
+            }
+        }
+    }
+}
+
+fn fold_channel_rows(selected_channels: &[u16], channels: Vec<Value>) -> Result<Vec<Value>> {
+    let mut selected_rows = std::collections::BTreeMap::new();
+    for row in channels {
+        let Some(index) = row["channel_index"]
+            .as_u64()
+            .and_then(|index| u16::try_from(index).ok())
+        else {
+            return Err(invalid("通道配置编号无效"));
+        };
+        if selected_channels.contains(&index) && selected_rows.insert(index, row).is_some() {
+            return Err(invalid("同一录音通道存在重复配置"));
+        }
+    }
+    selected_channels
+        .iter()
+        .map(|index| {
+            selected_rows
+                .remove(index)
+                .ok_or_else(|| invalid(format!("输入通道 In{} 缺少配置", index + 1)))
+        })
+        .collect()
+}
+
+fn freeze_channel_order(config: &mut Value, columns: &[u16]) -> Result<()> {
+    let Value::Array(channels) = std::mem::take(&mut config["channels"]) else {
+        return Err(invalid("配置的通道行无效"));
+    };
+    config["channels"] = Value::Array(fold_channel_rows(columns, channels)?);
+    Ok(())
+}
+
+fn freeze_workorder(value: &Value) -> Result<Map<String, Value>> {
+    if value.is_null() {
+        return Ok(Map::new());
+    }
+    let input = value.as_object().ok_or_else(|| invalid("工单信息无效"))?;
+    let mut output = Map::new();
+    for (key, original_key) in [("barcode", "sn"), ("product_model", "model")] {
+        if let Some(value) = input.get(key) {
+            let text = value
+                .as_str()
+                .filter(|value| value.len() <= 1024 && !value.contains('\0'))
+                .ok_or_else(|| invalid("工单文字无效"))?;
+            output.insert(original_key.into(), json!(text.trim()));
+        }
+    }
+    Ok(output)
+}
+
+fn positive_number(value: &Value, message: &'static str) -> Result<f64> {
+    value
+        .as_f64()
+        .filter(|number| number.is_finite() && *number > 0.0)
+        .ok_or_else(|| invalid(message))
+}
+
+fn missing_hardware() -> (&'static str, String) {
+    (
+        "HARDWARE_REBIND_REQUIRED",
+        "配置缺少可用的受管输入设备".into(),
+    )
+}
+
+fn invalid(message: impl Into<String>) -> (&'static str, String) {
+    ("CONFIG_ERROR", message.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::develop_managed_inputs::{parse_calibration_json, StoredEndpointDescriptor};
+
+    fn inputs() -> (Value, ManagedInputAsset) {
+        let raw = json!({
+            "config": {
+                "config_id": 1, "config_name": "录音配置", "input_hardware_device_id": 3,
+                "input_device_samplerate": 48000, "selected_channels": "[2,0]",
+                "record_duration": 0.01, "analysis_duration": 0.015, "analysis_window_offset_ms": 7,
+                "fault_types_json": "[\"敲击\"]", "manual_judgment_buttons_visible": 1,
+            },
+            "channels": [{"channel_index": 0}, {"channel_index": 1}, {"channel_index": 2}],
+            "ai_binding": null,
+        });
+        let calibration = parse_calibration_json(
+            r#"{"version":1,"channels":[{"channel_index":0,"trusted":true,"channel_calibration_revision":2,"correction_db":0.0},{"channel_index":1,"trusted":false,"channel_calibration_revision":0,"correction_db":null},{"channel_index":2,"trusted":true,"channel_calibration_revision":3,"correction_db":1.5}]}"#,
+            3,
+        ).unwrap();
+        let hardware = ManagedInputAsset {
+            hardware_id: 3,
+            alias: "测试声卡".into(),
+            hardware_revision: 2,
+            stable_backend_uid: None,
+            descriptor: StoredEndpointDescriptor {
+                device_name: "USB".into(),
+                hostapi_name: "Windows WASAPI".into(),
+                sample_rate_hz: 48000.0,
+                input_channels: 3,
+            },
+            calibration_revision: 5,
+            calibration,
+            calibration_sha256: String::new(),
+        };
+        (raw, hardware)
+    }
+
+    #[test]
+    fn plan_preserves_output_order_and_includes_the_later_analysis_window() {
+        let (raw, hardware) = inputs();
+        let plan = CapturePlan::freeze(
+            raw,
+            1,
+            hardware,
+            &json!({"barcode": "S1", "product_model": "M1"}),
+            None,
+        )
+        .unwrap();
+        assert_eq!(plan.physical_columns, [2, 0]);
+        assert_eq!(plan.spec.expected_frames, 1056);
+        assert_eq!(
+            plan.config_snapshot["config"]["channels"][0]["channel_index"],
+            2
+        );
+        assert_eq!(
+            plan.config_snapshot["config"]["fault_types"],
+            json!(["敲击"])
+        );
+        assert_eq!(
+            plan.config_snapshot["channel_mapping"]["channel_order"],
+            json!([2, 0])
+        );
+        assert_eq!(
+            plan.config_snapshot["workorder"],
+            json!({"sn":"S1", "model":"M1"})
+        );
+        assert_eq!(
+            plan.calibration_snapshot["channels"][2],
+            json!([2, true, 3, 1.5])
+        );
+    }
+
+    #[test]
+    fn plan_requires_explicit_trusted_unique_columns_and_exact_record_rate() {
+        for columns in ["[]", "[2,2]", "[1]", "[3]", "[\"2\"]"] {
+            let (mut raw, hardware) = inputs();
+            raw["config"]["selected_channels"] = json!(columns);
+            assert!(
+                CapturePlan::freeze(raw, 1, hardware, &Value::Null, None).is_err(),
+                "{columns}"
+            );
+        }
+        let (mut raw, hardware) = inputs();
+        raw["config"]["input_device_samplerate"] = json!(44100);
+        assert!(CapturePlan::freeze(raw, 1, hardware, &Value::Null, None).is_err());
+    }
+
+    #[test]
+    fn unavailable_ai_preserves_pcm_geometry_and_its_known_binding_identity() {
+        let mut db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE test_config_ai_binding_table(
+                 binding_id INTEGER, config_id INTEGER, enabled INTEGER, toolchain_id TEXT, timeout_ms INTEGER
+             );
+             INSERT INTO test_config_ai_binding_table VALUES(11,1,1,'missing-tool',2500);",
+        ).unwrap();
+        let tx = db.transaction().unwrap();
+        let (raw, hardware) = inputs();
+        let plan =
+            CapturePlan::freeze(raw, 1, hardware, &Value::Null, read_capture_ai(&tx, 1)).unwrap();
+        assert_eq!(plan.spec.expected_frames, 1056);
+        let snapshot = plan.config_snapshot;
+        let ai = &snapshot["config"]["ai_binding"];
+        assert_eq!(ai["enabled"], true);
+        assert_eq!(ai["binding_id"], 11);
+        assert_eq!(ai["toolchain_id"], "missing-tool");
+        assert_eq!(ai["timeout_ms"], 2500);
+        assert_eq!(ai["state"], "unavailable");
+        assert_eq!(
+            snapshot["analysis"]["algorithm_revision"],
+            AI_UNAVAILABLE_REVISION
+        );
+        assert!(snapshot["analysis"]["toolchain"].is_null());
+        tx.execute("UPDATE test_config_ai_binding_table SET enabled=0", [])
+            .unwrap();
+        assert!(read_capture_ai(&tx, 1).is_none());
+        tx.execute(
+            "INSERT INTO test_config_ai_binding_table VALUES(12,1,1,'other',NULL)",
+            [],
+        )
+        .unwrap();
+        let ambiguous = read_capture_ai(&tx, 1).unwrap();
+        assert!(ambiguous.binding["enabled"].is_null());
+        assert_eq!(ambiguous.binding["state"], "unavailable");
+    }
+
+    #[test]
+    fn valid_metadata_uses_registry_params_and_binding_timeout_without_opening_the_package() {
+        let mut db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE test_config_ai_binding_table(
+                 binding_id INTEGER, config_id INTEGER, enabled INTEGER, toolchain_id TEXT, timeout_ms INTEGER, params_json TEXT
+             );
+             CREATE TABLE ai_toolchain_table(
+                 toolchain_id TEXT, enabled INTEGER, entrypoint TEXT, package_dir TEXT,
+                 execution_mode TEXT, protocol_version INTEGER, default_timeout_ms INTEGER,
+                 params_json TEXT, version TEXT, updated_time TEXT
+             );
+             INSERT INTO test_config_ai_binding_table VALUES(11,1,1,'tool',2500,'{\"ignored\":true}');",
+        ).unwrap();
+        let package = tempfile::tempdir().unwrap().path().join("not-installed");
+        db.execute(
+            "INSERT INTO ai_toolchain_table VALUES('tool',1,'python model.py',?1,'resident_process',1,
+                6400,'{\"model\":\"sensor-v2\"}','2','2026-11-22T12:00:00')",
+            [package.to_str().unwrap()],
+        ).unwrap();
+        let tx = db.transaction().unwrap();
+        let (raw, hardware) = inputs();
+        let plan =
+            CapturePlan::freeze(raw, 1, hardware, &Value::Null, read_capture_ai(&tx, 1)).unwrap();
+        let snapshot = plan.config_snapshot;
+        assert_eq!(snapshot["config"]["ai_binding"]["state"], "metadata_frozen");
+        let analysis = &snapshot["analysis"];
+        assert_eq!(analysis["execution_timeout_seconds"], 32.5);
+        let tool = &analysis["toolchain"];
+        assert_eq!(tool.as_object().unwrap().len(), 7);
+        assert_eq!(tool["toolchain_id"], "tool");
+        assert_eq!(tool["params"], json!({"model":"sensor-v2"}));
+        assert_eq!(tool["timeout_seconds"], 2.5);
+        assert!(tool["execution_revision"]
+            .as_str()
+            .unwrap()
+            .starts_with("rust-sha256:"));
+        assert_eq!(plan.spec.expected_frames, 1056);
+    }
+
+    #[test]
+    fn oversized_ai_metadata_falls_back_without_consuming_the_base_context_budget() {
+        let (raw, hardware) = inputs();
+        let plan = CapturePlan::freeze(raw, 1, hardware, &Value::Null, None).unwrap();
+        let baseline =
+            json!({"config":plan.config_snapshot,"calibration":plan.calibration_snapshot});
+        let baseline_bytes = serde_json::to_vec(&baseline).unwrap().len();
+        let mut context = baseline.clone();
+        context["config"]["config"]["ai_binding"] = json!({"enabled":true,"toolchain_id":"tool"});
+        context["config"]["analysis"]["toolchain"] = json!({"params":{"long":"a".repeat(1024)}});
+        let mut tight = context.clone();
+        fit_capture_ai_context(&mut context, baseline_bytes + 512);
+        assert!(context["config"]["analysis"]["toolchain"].is_null());
+        assert_eq!(
+            context["config"]["config"]["ai_binding"]["toolchain_id"],
+            "tool"
+        );
+        assert_eq!(
+            context["config"]["analysis"]["algorithm_revision"],
+            AI_UNAVAILABLE_REVISION
+        );
+        fit_capture_ai_context(&mut tight, baseline_bytes);
+        assert!(serde_json::to_vec(&tight).unwrap().len() <= baseline_bytes);
+        assert!(tight["config"]["config"].get("ai_binding").is_none());
+        assert_eq!(
+            tight["config"]["analysis"]["algorithm_revision"],
+            AI_UNAVAILABLE_REVISION
+        );
+        assert_eq!(
+            tight["config"]["channel_mapping"],
+            baseline["config"]["channel_mapping"]
+        );
+    }
+}

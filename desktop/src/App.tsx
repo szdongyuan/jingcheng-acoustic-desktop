@@ -1,0 +1,1107 @@
+import { useCallback, useEffect, useMemo, useRef, useState, type Dispatch, type FormEvent, type KeyboardEvent, type ReactNode, type SetStateAction } from 'react';
+import { errorMessage, invoke, invokeDashboardLayout, invokeHistoricalReport } from './backend';
+import UserDialog, { type UserDialogKind } from './UserDialog';
+import { DevicesPage } from './HardwarePage';
+import { AiPage } from './AiPage';
+import { ConfigsPage, type ConfigLeaveGuard } from './ConfigPage';
+import { TestConfigSelector, type SelectionPersistence, type TestConfigChoice } from './TestConfigSelector';
+import { useTestConfigSelection } from './useTestConfigSelection';
+import { usePlayback, type PlaybackController } from './playback';
+import { useDevelopPlayback } from './developPlayback';
+import { emptyWorkorder, useManualCapture, type ManualCapture, type Workorder } from './manualCapture';
+import { RecordingRecoveryDialog } from './RecordingRecoveryDialog';
+import { AnalysisDashboard, HistoricalAnalysisDashboard, LiveRecordingDashboard, useRecordingAnalysis } from './AnalysisDashboard';
+import { HistoricalAnalysisCache } from './historicalAnalysisCache';
+import { DevelopRunHistory } from './DevelopRunHistory';
+import { DevelopArchive } from './DevelopArchive';
+import { DevelopPlcStandby, orderedPlcBindings, useDevelopPlcStandby, type StandbyView } from './DevelopPlcStandby';
+import { DevelopManualRecorder } from './DevelopManualRecorder';
+import { DevelopFactoryStatus, useDevelopFactory, type DevelopFactory } from './developFactory';
+import { DevelopPlcProductionControls } from './DevelopPlcProductionControls';
+import type { HistoricalDashboardSelection } from './developHistoricalDashboard';
+import { parseDashboardPresentation, type DashboardPresentation } from './dashboardLayout';
+import { ImportedAudioDialog } from './ImportedAudioDialog';
+import type { CaptureReviewScope } from './importedAudioData';
+import { useRecordingJudgment } from './recordingJudgment';
+import { useImportedAudio } from './useImportedAudio';
+import { factoryPhaseLabels, idleStationLabels, isFactoryConfigId, isFactoryRunActive, useFactory, validFactorySelection, type FactoryController, type FactoryResult } from './useFactory';
+import { RecordDeletionDialog } from './RecordDeletionDialog';
+import { HistoricalReportDialog } from './HistoricalReportDialog';
+import { useRecordDeletion, type RecordDeletion, type RecordSnapshot } from './useRecordDeletion';
+import { VideoPreview } from './VideoPreview';
+import { useProcessPlcStatus } from './ProcessPlcPanel';
+import { processLinkLabels, type ProcessLink } from './processPlcData';
+import './DevelopTestPage.css';
+export { DevicesPage } from './HardwarePage';
+export { AiPage } from './AiPage';
+export { ConfigsPage } from './ConfigPage';
+
+type Role = '管理员' | '工程师' | '操作员';
+type User = { username: string; role: Role };
+type Page = 'test' | 'records' | 'configs' | 'devices' | 'ai';
+type Status = {
+  database: { path?: string; ready: boolean; error?: string; schema?: string };
+  recording?: { phase?: string; resources_busy?: boolean };
+  capabilities?: Record<string, boolean>;
+};
+type RecordRow = RecordSnapshot & { config_content?: string | null };
+type PageLabelCounts = { count: number; ok: number; ng: number; not_labeled: number };
+type RecordResult = { records: RecordRow[]; total: number; page: number; page_size: number;
+  page_label_counts?: PageLabelCounts | null; page_label_counts_error?: string | null };
+type Filters = { product_model: string; start_time: string; end_time: string; barcode: string; barcode_regex: boolean; labels: string[] };
+type ExportWarning = { kind: 'config' | 'records' | 'report'; target: string };
+const exportWarningLabels = { config: '配置包', records: '录音归档', report: '统计报告' };
+type ConfigurationWarning = { kind: 'package_import' | 'input_update' | 'output_update' | 'scan_update' | 'metrics_update' | 'current_meter_update' | 'ai_update' | 'ai_registry_update' | 'dashboard_layout_update' | 'config_delete'; message: string };
+
+const initialFilters: Filters = { product_model: 'ALL', start_time: '', end_time: '', barcode: '', barcode_regex: false, labels: ['OK', 'NG', 'not_labeled'] };
+const configurationUncertainty = new Map<string, ConfigurationWarning['kind']>([
+  ['config.package_import_uncertain', 'package_import'],
+  ['config.input_update_uncertain', 'input_update'],
+  ['config.output_update_uncertain', 'output_update'],
+  ['config.scan_update_uncertain', 'scan_update'],
+  ['config.channel_metrics_update_uncertain', 'metrics_update'],
+  ['config.current_meter_update_uncertain', 'current_meter_update'],
+  ['config.ai_update_uncertain', 'ai_update'],
+  ['ai.registry_update_uncertain', 'ai_registry_update'],
+  ['config.dashboard_layout_update_uncertain', 'dashboard_layout_update'],
+  ['config.delete_uncertain', 'config_delete'],
+]);
+const originalApplicationLogo = new URL('../../assets/_png/logo_64.png', import.meta.url).href;
+const nav: { id: Page; title: string }[] = [
+  { id: 'test', title: '测试' },
+  { id: 'records', title: '数据管理' },
+  { id: 'configs', title: '配置' },
+  { id: 'ai', title: 'AI管理' },
+  { id: 'devices', title: '硬件' },
+];
+
+function DisplayError({ children }: { children: ReactNode }) {
+  return <div className="error-banner" role="alert"><span>!</span><div>{children}</div></div>;
+}
+
+function ExportOutcomeWarning({ warning, onDismiss }: { warning: ExportWarning; onDismiss: () => void }) {
+  return <DisplayError>{exportWarningLabels[warning.kind]}导出结果未确认，任务可能仍在执行。请检查目标文件 {warning.target} <button type="button" className="link-button" onClick={onDismiss}>已了解</button></DisplayError>;
+}
+
+function Login({ status, statusError, exportWarnings, clearExportWarning, configurationOutcomeWarnings, refreshStatus, onLogin }: {
+  status: Status | null; statusError: string; exportWarnings: ExportWarning[]; clearExportWarning: (warning: ExportWarning) => void;
+  configurationOutcomeWarnings: ReactNode; refreshStatus: () => void; onLogin: (user: User) => void;
+}) {
+  const [role, setRole] = useState<Role>('管理员');
+  const [username, setUsername] = useState('');
+  const [password, setPassword] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  async function submit(event: FormEvent) {
+    event.preventDefault();
+    setBusy(true); setError('');
+    try {
+      const user = await invoke<User>('auth.login', { username: username.trim(), password, role });
+      setPassword('');
+      onLogin(user);
+    } catch (err) { setError(errorMessage(err)); }
+    finally { setBusy(false); }
+  }
+  return <main className="login-page">
+    <section className="login-form-wrap">
+      <form className="login-card" onSubmit={submit}>
+        <h2>智能电机检测</h2>
+        {(statusError || status?.database?.ready === false) && <DisplayError>{statusError || status?.database?.error || '数据库不可用'} <button type="button" className="link-button" onClick={refreshStatus}>重新检查</button></DisplayError>}
+        {exportWarnings.map(warning => <ExportOutcomeWarning key={`${warning.kind}:${warning.target}`} warning={warning} onDismiss={() => clearExportWarning(warning)} />)}
+        {configurationOutcomeWarnings}
+        {error && <DisplayError>{error}</DisplayError>}
+        <label>权限<select value={role} onChange={e => setRole(e.target.value as Role)}><option>管理员</option><option>工程师</option><option>操作员</option></select></label>
+        <label>账号<input autoComplete="username" required value={username} onChange={e => setUsername(e.target.value)} placeholder="请输入账号" /></label>
+        <label>密码<input autoComplete="current-password" type="password" required value={password} onChange={e => setPassword(e.target.value)} placeholder="请输入密码" /></label>
+        <button className="primary login-submit" disabled={busy || !username.trim() || !password || !status?.database?.ready}>{busy ? '正在登录…' : '登 录'} <span>→</span></button>
+        <div className="connection-note"><span className={`dot ${status?.database?.ready ? 'green' : 'amber'}`} />{status?.database?.ready ? '数据库已连接' : statusError ? '后端不可用' : '等待数据库连接'}</div>
+      </form>
+    </section>
+  </main>;
+}
+
+function App() {
+  const [status, setStatus] = useState<Status | null>(null);
+  const [statusError, setStatusError] = useState('');
+  const [user, setUser] = useState<User | null>(null);
+  const databasePath = status?.database?.path;
+  const databaseSchema = status?.database?.schema;
+  const historyCache = useMemo(() => user && databasePath && databaseSchema === 'develop'
+    ? new HistoricalAnalysisCache() : undefined, [user, databasePath, databaseSchema]);
+  useEffect(() => () => historyCache?.clear(), [historyCache]);
+  const plcLimitReceipts = useMemo(() => new Map<string, string>(), [user]);
+  const playback = usePlayback();
+  const developPlaybackAvailable = status?.database?.schema === 'develop' && status?.capabilities?.develop_playback === true;
+  const developPlayback = useDevelopPlayback(user, developPlaybackAvailable);
+  const { beginSession, endSession } = playback;
+  const manualAvailable = status?.capabilities?.manual_capture === true;
+  const scanAvailable = status?.capabilities?.scan_trigger === true;
+  const plcAvailable = status?.capabilities?.plc === true;
+  const factory = useFactory(user, plcAvailable);
+  const developFactorySupported = status?.database?.schema === 'develop' && status?.capabilities?.develop_factory === true;
+  const developFactory = useDevelopFactory(user, developFactorySupported);
+  const factoryLocked = factory.locked || developFactory.locked;
+  const manualCapture = useManualCapture(user, manualAvailable || scanAvailable || plcAvailable, factory.job,
+    status?.capabilities?.config_dashboard_layout_edit === true);
+  const [workorder, setWorkorder] = useState<Workorder>(emptyWorkorder);
+  const [page, setPage] = useState<Page>('test');
+  const configLeaveGuard = useRef<ConfigLeaveGuard['current']>(null);
+  const [logoutError, setLogoutError] = useState('');
+  const [exportActive, setExportActive] = useState(false);
+  const [bindingActive, setBindingActive] = useState(false);
+  const [configDialogActive, setConfigDialogActive] = useState(false);
+  const [exportWarnings, setExportWarnings] = useState<ExportWarning[]>([]);
+  const [configurationWarnings, setConfigurationWarnings] = useState<ConfigurationWarning[]>([]);
+  const [userMenuOpen, setUserMenuOpen] = useState(false);
+  const [userDialog, setUserDialog] = useState<UserDialogKind | null>(null);
+  const [loggingOut, setLoggingOut] = useState(false);
+  const processPlc = useProcessPlcStatus(user, !loggingOut && status?.capabilities?.process_plc === true);
+  const refreshStatus = useCallback(() => {
+    invoke<Status>('system.status').then(value => { setStatus(value); setStatusError(''); }).catch(err => { setStatus(null); setStatusError(errorMessage(err)); });
+  }, []);
+  const recordConfigurationWarning = useCallback((warning: ConfigurationWarning) => {
+    setConfigurationWarnings(previous => previous.some(item => item.kind === warning.kind) ? previous : [...previous, warning]);
+  }, []);
+  useEffect(() => { refreshStatus(); }, [refreshStatus]);
+  useEffect(() => {
+    if (!window.backend) return;
+    return window.backend.onEvent(event => {
+      if (event.event === 'system.status') setStatus(event.data as Status);
+      if (event.event === 'config.export_uncertain' || event.event === 'records.export_uncertain' || event.event === 'records.report_export_uncertain') {
+        const detail = event.data as { target?: unknown } | null;
+        if (typeof detail?.target === 'string' && detail.target) {
+          const kind = event.event === 'config.export_uncertain' ? 'config' : event.event === 'records.export_uncertain' ? 'records' : 'report';
+          const warning: ExportWarning = { kind, target: detail.target };
+          setExportWarnings(previous => previous.some(value => value.kind === warning.kind && value.target === warning.target) ? previous : [...previous, warning]);
+        }
+      }
+      const configurationKind = configurationUncertainty.get(event.event);
+      if (configurationKind) {
+        const detail = event.data as { message?: unknown } | null;
+        if (typeof detail?.message === 'string' && detail.message.trim()) {
+          recordConfigurationWarning({ kind: configurationKind, message: detail.message });
+        }
+      }
+      if (event.event === 'backend.disconnected') {
+        const detail = event.data as { message?: unknown } | null;
+        endSession();
+        setUser(null); setWorkorder(emptyWorkorder); setPage('test'); setStatus(null); setExportActive(false); setBindingActive(false); setConfigDialogActive(false); setUserDialog(null); setUserMenuOpen(false);
+        setStatusError(typeof detail?.message === 'string' ? detail.message : '后端连接中断，请重新启动应用。');
+      }
+    });
+  }, [endSession, recordConfigurationWarning]);
+  async function logout() {
+    if (loggingOut) return;
+    setLoggingOut(true);
+    try { await invoke('auth.logout'); endSession(); setUser(null); setWorkorder(emptyWorkorder); setPage('test'); setLogoutError(''); setUserMenuOpen(false); refreshStatus(); }
+    catch (err) { setLogoutError(errorMessage(err)); }
+    finally { setLoggingOut(false); }
+  }
+  const onBindingDialogChange = useCallback((open: boolean) => { setBindingActive(open); if (open) setUserMenuOpen(false); }, []);
+  const onConfigDialogChange = useCallback((open: boolean) => { setConfigDialogActive(open); if (open) setUserMenuOpen(false); }, []);
+  const clearExportWarning = (warning: ExportWarning) => setExportWarnings(previous => previous.filter(value => value.kind !== warning.kind || value.target !== warning.target));
+  const warnAboutImport = () => recordConfigurationWarning({ kind: 'package_import', message: '配置包导入结果未确认。' });
+  const warnAboutInput = () => recordConfigurationWarning({ kind: 'input_update', message: '录音输入保存结果未确认。' });
+  const warnAboutOutput = () => recordConfigurationWarning({ kind: 'output_update', message: '音频输出保存结果未确认。' });
+  const warnAboutScan = () => recordConfigurationWarning({ kind: 'scan_update', message: '扫码触发设置保存结果未确认。' });
+  const warnAboutMetrics = () => recordConfigurationWarning({ kind: 'metrics_update', message: '声学参数保存结果未确认。' });
+  const warnAboutCurrentMeter = () => recordConfigurationWarning({ kind: 'current_meter_update', message: '电流表设置保存结果未确认。' });
+  const warnAboutAi = () => recordConfigurationWarning({ kind: 'ai_update', message: 'AI 绑定保存结果未确认。' });
+  const warnAboutAiRegistry = () => recordConfigurationWarning({ kind: 'ai_registry_update', message: 'AI 工具链操作结果未确认。' });
+  const warnAboutDashboardLayout = () => recordConfigurationWarning({ kind: 'dashboard_layout_update', message: '结果布局保存结果未确认。' });
+  const configurationRecheck = {
+    package_import: user ? '请核对配置列表和详情。' : '请登录后核对配置列表和详情。',
+    input_update: user ? '请重新打开录音输入，核对已保存的设置。' : '请登录后核对已保存的录音输入。',
+    output_update: user ? '请重新打开音频输出，核对已保存的设置。' : '请登录后核对已保存的音频输出。',
+    scan_update: user ? '请重新打开扫码触发，核对已保存的设置。' : '请登录后核对已保存的扫码触发设置。',
+    metrics_update: user ? '请重新打开声学参数，核对已保存的设置。' : '请登录后核对已保存的声学参数。',
+    current_meter_update: user ? '请重新打开电流表，核对已保存的设置。' : '请登录后核对已保存的电流表设置。',
+    ai_update: user ? '请重新打开 AI 绑定，核对已保存的设置。' : '请登录后核对已保存的 AI 绑定。',
+    ai_registry_update: user ? '请在 AI 管理中核对当前登记。' : '请登录后在 AI 管理中核对当前登记。',
+    dashboard_layout_update: user ? '请重新打开结果展示布局核对当前设置。' : '请登录后核对结果展示布局。',
+    config_delete: user ? '请在配置列表核对原配置。' : '请登录后核对配置列表。',
+  };
+  const configurationOutcomeWarnings = configurationWarnings.map(warning => <DisplayError key={warning.kind}>
+    {warning.message} {configurationRecheck[warning.kind]}
+    {' '}<button type="button" className="link-button" onClick={() => setConfigurationWarnings(previous => previous.filter(item => item.kind !== warning.kind))}>已了解</button>
+  </DisplayError>);
+  const showCapture = manualAvailable || scanAvailable || plcAvailable || manualCapture.state.jobId !== null
+    || manualCapture.state.phase === 'preparing' || manualCapture.state.phase === 'unknown' || manualCapture.state.phase === 'scan_receipt';
+  const captureBusy = showCapture && manualCapture.blocked;
+  useEffect(() => {
+    if (user && (manualAvailable || scanAvailable) && !captureBusy) refreshStatus();
+  }, [user, manualAvailable, scanAvailable, captureBusy, refreshStatus]);
+  const factoryRunning = factory.confirmed && isFactoryRunActive(factory.snapshot);
+  const operationalStatus = (captureBusy || factoryRunning) && status
+    ? { ...status, recording: { phase: manualCapture.state.phase, resources_busy: true } }
+    : status;
+  const capture = showCapture ? manualCapture : undefined;
+  const canReadSelection = !loggingOut && status?.database?.ready === true && recordingIdle(operationalStatus) && !factoryLocked;
+  const { selected: selectedConfigs, restoredForStartup, setSelected: setSelectedConfigs, forgetDeletedConfig, revalidateConfigSelection, persistence: selectionPersistence } =
+    useTestConfigSelection(user, status?.database?.path, canReadSelection);
+  const standbySupported = status?.database?.schema === 'develop' && status.capabilities?.develop_plc_standby === true;
+  const standbyView = useDevelopPlcStandby(selectedConfigs, standbySupported, !!user && canReadSelection && !selectionPersistence.restoring);
+  const startupCheckedFor = useRef<User | null>(null);
+  const { armStartup } = developFactory;
+  const configuredPlcStartup = developFactorySupported && status?.capabilities?.develop_factory_startup === true;
+  useEffect(() => {
+    if (!user || !configuredPlcStartup || !restoredForStartup || startupCheckedFor.current === user
+      || standbyView?.observation !== 'current' || !standbyView.bindingValidated || !canReadSelection) return;
+    const { stations } = orderedPlcBindings(selectedConfigs, standbyView, true);
+    if (!stations.length || armStartup(stations.map(station => station.config))) startupCheckedFor.current = user;
+  }, [user, configuredPlcStartup, restoredForStartup, standbyView, canReadSelection, selectedConfigs, armStartup]);
+  const { setIdleSelection } = factory;
+  useEffect(() => {
+    setIdleSelection(page === 'test' && !loggingOut && plcAvailable ? selectedConfigs : []);
+  }, [page, loggingOut, plcAvailable, selectedConfigs, setIdleSelection]);
+  const onConfigDeleted = (configId: string) => {
+    forgetDeletedConfig(configId);
+    setConfigurationWarnings(previous => previous.filter(warning => warning.kind !== 'config_delete'));
+  };
+  const warnAboutConfigDeletion = () => {
+    recordConfigurationWarning({ kind: 'config_delete', message: '配置删除结果未确认。' });
+    revalidateConfigSelection();
+  };
+  const maintenanceRole = user?.role === '管理员' || user?.role === '工程师';
+  const recoveredSupported = maintenanceRole && status?.capabilities?.recording_recovery_lookup === true
+    && status?.capabilities?.record_review === true;
+  const recoveredAvailable = recoveredSupported && canReadSelection;
+  const pendingRecoverySupported = maintenanceRole && status?.capabilities?.recording_pending_recovery === true;
+  const pendingRecoveryAvailable = pendingRecoverySupported && !loggingOut && !captureBusy
+    && status?.database?.ready === true && recordingIdle(operationalStatus);
+  const imported = useImportedAudio({
+    ...importedAudioOptions(operationalStatus, capture, user !== null && !loggingOut, selectedConfigs, factory, developFactory.locked),
+    recoveredAvailable,
+    visible: page === 'test',
+  });
+  function openRecoveredReview(requestId: string) {
+    if (!imported.openRecovered(requestId)) return false;
+    setPage('test');
+    return true;
+  }
+  const deletionSupported = maintenanceRole && status?.capabilities?.records_delete === true;
+  const clipPhase = imported.review?.clip.state?.phase;
+  const deletionAllowed = deletionSupported && !loggingOut && !captureBusy && !factoryLocked && !exportActive
+    && !playbackIsActive(playback) && !['starting', 'playing', 'stopping', 'unknown'].includes(clipPhase ?? '')
+    && status?.database?.ready === true && recordingIdle(operationalStatus);
+  const deletion = useRecordDeletion(user, deletionSupported, deletionAllowed);
+  const develop = status?.database?.schema === 'develop';
+  const developTestPage = develop && page === 'test';
+  function leaveCurrentPage(action: () => void) {
+    if (page === 'configs' && configLeaveGuard.current) configLeaveGuard.current(action);
+    else action();
+  }
+  if (!user) return <Login status={status} statusError={statusError} exportWarnings={exportWarnings} clearExportWarning={clearExportWarning} configurationOutcomeWarnings={configurationOutcomeWarnings} refreshStatus={refreshStatus} onLogin={value => { beginSession(); setUser(value); }} />;
+  return <div className={`app-shell${develop ? ' develop-app-shell' : ''}${developTestPage ? ' develop-test-shell' : ''}`}>
+    <div className="workspace">
+      <LegacyTopbar user={user} page={page} status={status} factory={factory} developFactory={developFactorySupported ? developFactory : undefined}
+        processPlcLink={processPlc.link} exportActive={exportActive || bindingActive || configDialogActive || loggingOut} userMenuOpen={userMenuOpen} onMenuChange={setUserMenuOpen}
+        onPageChange={next => { if (next !== page) leaveCurrentPage(() => setPage(next)); }}
+        onLogout={() => leaveCurrentPage(() => void logout())} onUserDialog={setUserDialog} />
+      <main className="page-content">
+        {logoutError && <DisplayError>退出失败：{logoutError}</DisplayError>}
+        {exportWarnings.map(warning => <ExportOutcomeWarning key={`${warning.kind}:${warning.target}`} warning={warning} onDismiss={() => clearExportWarning(warning)} />)}
+        {!configDialogActive && configurationOutcomeWarnings}
+        {page === 'test' && <TestPageContent status={operationalStatus} selectedConfigs={selectedConfigs} setSelectedConfigs={setSelectedConfigs}
+          capture={capture} imported={imported} factory={factory} workorder={workorder} setWorkorder={setWorkorder}
+          developFactory={developFactorySupported ? developFactory : undefined}
+          standbyObservation={standbyView}
+          historyCache={historyCache}
+          controlsEnabled={!loggingOut} onImportDialogChange={onConfigDialogChange} selectionPersistence={selectionPersistence}
+          onReturnRecovered={() => setPage('records')} />}
+        {page === 'records' && (status?.database?.schema === 'develop'
+          ? <DevelopArchive supported={status.capabilities?.develop_run_archive === true}
+            historyCache={historyCache}
+            available={!loggingOut && !captureBusy && !factoryLocked && status.database.ready === true}
+            exportSupported={status.capabilities?.develop_run_audio_export === true}
+            faultTypesSupported={status.capabilities?.develop_archive_fault_types === true}
+            importSupported={status.capabilities?.develop_offline_import === true}
+            importPreviewSupported={status.capabilities?.develop_import_preview === true}
+            playback={developPlaybackAvailable ? developPlayback : undefined} onExportingChange={setExportActive}
+            onImportDialogChange={onConfigDialogChange} />
+          : <RecordsPage onExportingChange={setExportActive} playback={playback} playbackCanStop={!loggingOut} deletion={deletion}
+          playbackAvailable={!loggingOut && !captureBusy && !factoryLocked && status?.database?.ready === true && status?.capabilities?.playback === true}
+          barcodeRegexAvailable={status?.capabilities?.records_barcode_regex === true}
+          reportAvailable={!loggingOut && maintenanceRole && !captureBusy && !factoryLocked && status?.database?.ready === true && status?.capabilities?.historical_report === true}
+          recoveryAvailable={!loggingOut && maintenanceRole && status?.capabilities?.recording_recovery_lookup === true}
+          recoveredAvailable={recoveredAvailable} onOpenRecovered={recoveredSupported ? openRecoveredReview : undefined}
+          pendingRecoverySupported={pendingRecoverySupported} pendingRecoveryAvailable={pendingRecoveryAvailable} />)}
+        {page === 'configs' && <ConfigsPage status={operationalStatus} role={user.role} factoryLocked={factoryLocked}
+          productionSelection={develop ? { selected: selectedConfigs, apply: setSelectedConfigs, available: canReadSelection && !selectionPersistence.restoring, persistence: selectionPersistence } : undefined}
+          leaveGuard={configLeaveGuard} onConfigRenamed={revalidateConfigSelection}
+          plcLimitReceipts={plcLimitReceipts} onDialogChange={onConfigDialogChange} onImportUncertain={warnAboutImport} onInputUncertain={warnAboutInput} onOutputUncertain={warnAboutOutput} onScanUncertain={warnAboutScan} onMetricsUncertain={warnAboutMetrics} onCurrentMeterUncertain={warnAboutCurrentMeter} onAiUncertain={warnAboutAi} onDashboardLayoutUncertain={warnAboutDashboardLayout} onConfigDeleted={onConfigDeleted} onConfigDeletionUncertain={warnAboutConfigDeletion} />}
+        {page === 'devices' && <DevicesPage status={operationalStatus} role={user.role} factoryLocked={factoryLocked}
+          plcProduction={developFactorySupported && <DevelopPlcProductionControls factory={developFactory} configs={selectedConfigs}
+            canConnect={canReadSelection && !selectionPersistence.restoring && !exportActive && !bindingActive && !configDialogActive}
+            canDisconnect={!loggingOut} observation={standbyView} />}
+          onBindingDialogChange={onBindingDialogChange} onCalibrationSettled={refreshStatus} processPlc={processPlc} />}
+        {page === 'ai' && <AiPage canManage={maintenanceRole && !loggingOut && status?.database?.ready === true && status?.capabilities?.ai_registry_edit === true}
+          canWrite={recordingIdle(operationalStatus) && !factoryLocked} onDialogChange={onConfigDialogChange} onUncertain={warnAboutAiRegistry} />}
+      </main>
+      {!develop && <footer className="footer"><span>智能电机检测系统</span><span>记录数据以本地数据库为准</span></footer>}
+      {userDialog && <UserDialog key={userDialog} kind={userDialog} username={user.username} onClose={() => setUserDialog(null)} />}
+    </div>
+  </div>;
+}
+
+export function LegacyTopbar({ user, page, status, factory, developFactory, processPlcLink, exportActive, userMenuOpen, onMenuChange, onPageChange, onLogout, onUserDialog }: {
+  user: User; page: Page; status: Status | null; factory?: FactoryController; developFactory?: DevelopFactory;
+  processPlcLink?: ProcessLink | null; exportActive: boolean; userMenuOpen: boolean;
+  onMenuChange: (open: boolean) => void; onPageChange: (page: Page) => void;
+  onLogout: () => void; onUserDialog: (kind: UserDialogKind) => void;
+}) {
+  const develop = status?.database?.schema === 'develop';
+  const recordsAllowed = develop && status.capabilities?.develop_run_archive === true;
+  return <header className="legacy-topbar"><div className="legacy-brand">{develop
+    ? <img className="develop-app-logo" src={originalApplicationLogo} width={28} height={28} alt="" />
+    : <div className="brand-mark">精</div>}<strong>智能电机检测</strong></div><nav className="legacy-nav" aria-label="主导航">{nav.map(item => <button key={item.id} className={page === item.id ? 'active' : ''} disabled={exportActive || (user.role === '操作员' && item.id !== 'test' && !(recordsAllowed && item.id === 'records'))} onClick={() => { onPageChange(item.id); onMenuChange(false); }}>{item.title}</button>)}</nav>
+    <div className="user-menu"><button className="legacy-user-button" disabled={exportActive} aria-expanded={userMenuOpen} onClick={() => onMenuChange(!userMenuOpen)}>用户 ▾</button>{userMenuOpen && <div className="user-menu-panel"><div className="user-menu-identity">{user.username} · {user.role}</div><button onClick={onLogout}>切换用户</button>{user.role === '管理员' && <><button onClick={() => { onMenuChange(false); onUserDialog('add'); }}>添加用户</button><button onClick={() => { onMenuChange(false); onUserDialog('delete'); }}>删除用户</button></>}<button onClick={() => { onMenuChange(false); onUserDialog('password'); }}>修改密码</button></div>}</div>
+    <div className="legacy-plc">{developFactory || factory?.available || factory?.snapshot?.arm_id
+      ? <span role="status" aria-label="PLC 监听状态">PLC：{developFactory?.label ?? factory?.label}</span>
+      : status?.database?.schema === 'develop' ? 'PLC 生产触发：未接入' : 'PLC：未接入'}　　<span role="status" aria-label="工艺 PLC 状态" data-testid="process-plc-topbar">工艺：{status?.capabilities?.process_plc === true
+        ? processPlcLink ? processLinkLabels[processPlcLink.phase] : '状态待核对' : '未接入'}</span></div>
+    {(!develop || !status?.database?.ready) && <div className="legacy-db" title={status?.database?.path}><span className={`dot ${status?.database?.ready ? 'green' : 'amber'}`} />{status?.database?.ready ? '数据库已连接' : '连接异常'}</div>}</header>;
+}
+
+function PageHeading({ eyebrow, title, description, actions }: { eyebrow: string; title: string; description: string; actions?: ReactNode }) {
+  return <div className="page-heading"><div><div className="eyebrow">{eyebrow}</div><h1>{title}</h1><p>{description}</p></div>{actions && <div className="heading-actions">{actions}</div>}</div>;
+}
+
+const capturePhaseLabels: Record<ManualCapture['state']['phase'], string> = {
+  idle: '待启动', checking: '正在确认状态', preparing: '准备录音', starting: '正在启动', capturing: '正在录音',
+  stopping: '正在停止', finalizing: '正在校验和保存', record_committed: '录音已入库',
+  commit_pending: '录音已保存，入库待核对',
+  partial: '部分录音已保存', failed: '录音失败', stopped: '已停止', recovery_pending: '待恢复', unknown: '录音状态待确认',
+  scan_receipt: '扫码登记待核对',
+};
+const captureMonitorLabels = {
+  starting: '正在启动监听', listening: '正在监听', unavailable: '监听不可用', stopped: '监听已停止',
+} as const;
+
+type TestPageProps = {
+  status: Status | null; selectedConfigs?: TestConfigChoice[]; setSelectedConfigs?: Dispatch<SetStateAction<TestConfigChoice[]>>;
+  selectionPersistence?: SelectionPersistence;
+  capture?: ManualCapture; workorder?: Workorder; setWorkorder?: Dispatch<SetStateAction<Workorder>>; controlsEnabled?: boolean;
+  factory?: FactoryController;
+  developFactory?: DevelopFactory;
+  standbyObservation?: StandbyView | null;
+  onImportDialogChange?: (open: boolean) => void;
+};
+
+function recordingIdle(status: Status | null) {
+  return status?.recording?.resources_busy !== true
+    && ['unavailable', 'not_ready', 'idle', 'stopped'].includes(status?.recording?.phase || '');
+}
+
+function useIdleDashboard(config: TestConfigChoice | undefined, enabled: boolean, develop: boolean, databasePath: string | undefined) {
+  const configId = config?.config_id;
+  const generation = develop ? config?.config_generation : undefined;
+  const key = JSON.stringify([databasePath ?? null, configId ?? null, generation ?? null, develop]);
+  const [saved, setSaved] = useState<{ key: string; dashboard: DashboardPresentation | null; loading: boolean; error: string | null } | null>(null);
+  useEffect(() => {
+    if (!enabled || !isFactoryConfigId(configId)) return;
+    const requestedId = configId;
+    let active = true;
+    let timer: number | undefined;
+    setSaved(previous => !develop && previous?.key === key && previous.dashboard
+      ? { ...previous, loading: true, error: null } : { key, dashboard: null, loading: true, error: null });
+    const fail = (error: string) => setSaved(previous => !develop && previous?.key === key && previous.dashboard
+      ? { ...previous, loading: false, error } : { key, dashboard: null, loading: false, error });
+    async function read(retries: number) {
+      const reply = await invokeDashboardLayout('test.dashboard_layout', { config_id: requestedId,
+        ...(generation ? { config_generation: generation } : {}) });
+      if (!active) return;
+      if (!reply.ok) {
+        if (reply.error.code === 'BACKEND_BUSY' && retries > 0) {
+          timer = window.setTimeout(() => void read(retries - 1), 150);
+        } else {
+          fail(reply.error.message);
+        }
+        return;
+      }
+      const data = reply.value as { config_id?: unknown; config_generation?: unknown } | null;
+      if (data?.config_id !== requestedId || (generation && data.config_generation !== generation)) {
+        fail('返回的配置身份不一致，请重新选择配置。');
+        return;
+      }
+      const dashboard = parseDashboardPresentation(reply.value);
+      if (!dashboard) {
+        fail('已保存的结果布局无效或版本不受支持。');
+        return;
+      }
+      setSaved({ key, dashboard, loading: false, error: null });
+    }
+    void read(3);
+    return () => { active = false; window.clearTimeout(timer); };
+  }, [key, configId, generation, enabled, develop]);
+  return saved?.key === key ? saved : { key, dashboard: null, loading: enabled, error: null };
+}
+
+function partialCaptureScope(receipt: ManualCapture['state'] | undefined, configs: readonly TestConfigChoice[]):
+  Extract<CaptureReviewScope, { kind: 'partial' }> | null {
+  if (receipt?.phase !== 'partial' || !receipt.jobId || !receipt.requestId || !receipt.durableFrames
+      || receipt.audioDataId !== null || !isFactoryConfigId(receipt.configId)) return null;
+  const selected = receipt.origin === 'plc' || receipt.origin === 'scan'
+    ? configs.some(config => config.config_id === receipt.configId) : configs[0]?.config_id === receipt.configId;
+  return selected ? { kind: 'partial', jobId: receipt.jobId, requestId: receipt.requestId,
+    configId: receipt.configId, durableFrames: receipt.durableFrames } : null;
+}
+
+function importedAudioOptions(status: Status | null, capture: ManualCapture | undefined, controlsEnabled: boolean,
+  configs: readonly TestConfigChoice[], factory?: FactoryController, developFactoryLocked = false) {
+  const canSelectSource = controlsEnabled && status?.database?.ready === true
+    && recordingIdle(status) && (!capture || !capture.blocked) && !factory?.locked && !developFactoryLocked;
+  const superseded = !controlsEnabled || developFactoryLocked || Boolean(factory?.confirmed && factory.snapshot?.arm_id) || [capture?.state.phase, status?.recording?.phase].some(phase =>
+    phase === 'preparing' || phase === 'starting' || phase === 'capturing' || phase === 'stopping' || phase === 'finalizing');
+  const receipt = capture?.state;
+  const recording: CaptureReviewScope | null = receipt?.phase === 'record_committed' && receipt.jobId && receipt.audioDataId && isFactoryConfigId(receipt.configId)
+    && (receipt.origin === 'plc' || receipt.origin === 'scan' || receipt.configId === configs[0]?.config_id)
+    ? { kind: 'committed', jobId: receipt.jobId, audioId: receipt.audioDataId, configId: receipt.configId }
+    : receipt?.partialReviewAvailable ? partialCaptureScope(receipt, configs) : null;
+  return { available: status?.capabilities?.imported_audio_analysis === true && canSelectSource,
+    superseded, clipAvailable: status?.capabilities?.imported_audio_clip_playback === true, recording,
+    recordedAvailable: status?.capabilities?.record_review === true && canSelectSource && recording !== null };
+}
+
+export function TestPage(props: TestPageProps) {
+  const [localSelection, setLocalSelection] = useState<TestConfigChoice[]>([]);
+  const configs = props.selectedConfigs ?? localSelection;
+  const imported = useImportedAudio(importedAudioOptions(props.status, props.capture, props.controlsEnabled ?? true, configs, props.factory, props.developFactory?.locked));
+  return <TestPageContent {...props} selectedConfigs={configs} setSelectedConfigs={props.setSelectedConfigs ?? setLocalSelection} imported={imported} />;
+}
+
+function TestPageContent({ status, selectedConfigs: configs, setSelectedConfigs, capture, factory, developFactory, workorder = emptyWorkorder, setWorkorder,
+  controlsEnabled = true, onImportDialogChange, imported, selectionPersistence, onReturnRecovered, standbyObservation, historyCache }: TestPageProps & {
+    selectedConfigs: TestConfigChoice[]; setSelectedConfigs: Dispatch<SetStateAction<TestConfigChoice[]>>;
+    imported: ReturnType<typeof useImportedAudio>;
+    onReturnRecovered?: () => void;
+    historyCache?: HistoricalAnalysisCache;
+  }) {
+  const primaryConfig = configs[0];
+  const developSchema = status?.database?.schema === 'develop';
+  const developRecording = developSchema && status?.capabilities?.develop_manual_recording === true;
+  const developRecordingAnalysis = developRecording && status?.capabilities?.develop_record_analysis === true;
+  const historyConfigIds = configs.map(config => config.config_id);
+  const [historicalSelection, setHistoricalSelection] = useState<HistoricalDashboardSelection | null>(null);
+  const [historyFollowsLatest, setHistoryFollowsLatest] = useState(true);
+  const [historyEpoch, setHistoryEpoch] = useState(0);
+  const historicalDashboard = developSchema && status?.capabilities?.develop_historical_dashboard === true;
+  const shownHistory = historicalDashboard && historicalSelection && historyConfigIds.includes(historicalSelection.configId)
+    ? historicalSelection : null;
+  const importConfigs = configs.filter(config => /^[1-9]\d*$/.test(config.config_id));
+  const recording = status?.capabilities?.recording === true;
+  const manualAvailable = status?.capabilities?.manual_capture === true && capture !== undefined;
+  const scanAvailable = status?.capabilities?.scan_trigger === true && typeof capture?.startScan === 'function';
+  const analysisAvailable = status?.capabilities?.record_analysis === true;
+  const livePreviewAvailable = status?.capabilities?.live_preview === true;
+  const plcSnapshot = factory?.confirmed ? factory.snapshot : null;
+  const matchedPlcCapture = !!plcSnapshot && capture?.state.origin === 'plc'
+    && capture.state.jobId === plcSnapshot.job_id && capture.state.configId === plcSnapshot.config_id;
+  const awaitingPlcJob = plcSnapshot ? (plcSnapshot.job_id
+    ? (plcSnapshot.plc_active === true ? !matchedPlcCapture : capture?.waitingForFactoryJob ?? !matchedPlcCapture)
+    : isFactoryRunActive(plcSnapshot)) : false;
+  const liveJob = controlsEnabled && livePreviewAvailable && !awaitingPlcJob && capture?.state.phase === 'capturing' ? capture.state.jobId : null;
+  const externallyRouted = capture?.state.origin === 'plc' || capture?.state.origin === 'scan';
+  const recordingConfigId = externallyRouted ? capture.state.configId : primaryConfig?.config_id;
+  const analyzedCapture = !awaitingPlcJob && capture?.state.phase === 'record_committed' ? capture.state : null;
+  const stoppedCapture = !awaitingPlcJob ? partialCaptureScope(capture?.state, configs) : null;
+  const partial = capture?.state.partialAnalysis ? stoppedCapture : null;
+  const analysis = useRecordingAnalysis({ enabled: analysisAvailable && controlsEnabled, jobId: partial?.jobId ?? analyzedCapture?.jobId ?? null,
+    audioId: analyzedCapture?.audioDataId ?? null, configId: partial?.configId ?? recordingConfigId ?? undefined, partial });
+  const judgmentSupported = status?.capabilities?.manual_judgment === true;
+  const judgmentAvailable = judgmentSupported && (analysis.status?.phase === 'complete' || analysis.status?.phase === 'failed');
+  const judgment = useRecordingJudgment(analyzedCapture?.jobId ?? null, analyzedCapture?.audioDataId ?? null, judgmentAvailable);
+  const storedJudgment = judgment.state?.phase === 'ready' ? judgment.state.value : null;
+  const statisticsAvailable = !developSchema || status?.capabilities?.develop_today_statistics === true;
+  const statisticsCanRefresh = statisticsAvailable && recordingIdle(status);
+  const configReadsAvailable = status?.database?.ready === true && recordingIdle(status);
+  const importSupported = status?.capabilities?.imported_audio_analysis === true;
+  const canImport = imported.available;
+  const importDialogOpen = imported.dialog !== null;
+  useEffect(() => {
+    if (!importDialogOpen) return;
+    onImportDialogChange?.(true);
+    return () => onImportDialogChange?.(false);
+  }, [importDialogOpen, onImportDialogChange]);
+  const factoryLocked = factory?.locked === true || developFactory?.locked === true;
+  const canStartDevelopLocal = !factoryLocked || developFactory?.permitsLocalCapture === true;
+  const layoutReadSupported = status?.capabilities?.config_dashboard_layout_read === true
+    || status?.capabilities?.config_dashboard_layout_edit === true;
+  const layoutReadEnabled = layoutReadSupported && configReadsAvailable && controlsEnabled && !capture?.blocked && (developSchema || !factoryLocked);
+  const idleDashboard = useIdleDashboard(primaryConfig, layoutReadEnabled, developSchema, status?.database?.path);
+  const frozenDashboard = !awaitingPlcJob && capture?.state.configId === recordingConfigId
+    ? capture?.state.dashboard : null;
+  const requestedDashboard = (analyzedCapture || partial) && frozenDashboard ? frozenDashboard : idleDashboard.dashboard;
+  const analysisHasDashboard = analysis.status?.phase === 'complete' && !!analysis.status.result.dashboard;
+  const developLayoutUnresolved = developSchema && !!primaryConfig && !requestedDashboard && !analysisHasDashboard
+    && !imported.review?.dashboard && !liveJob;
+  const factoryAllowsManual = !developFactory?.locked && (factory?.permitsManualStart?.(primaryConfig?.config_id) ?? !factoryLocked);
+  const manualDuringArm = !!plcSnapshot?.arm_id && factoryAllowsManual;
+  const armConfigIds = configs.map(config => config.config_id);
+  const verifyConfigGeneration = status?.capabilities?.config_delete === true;
+  const configGenerations = () => Object.fromEntries(configs.map(config => [config.config_id, config.config_generation ?? null]));
+  const scanArmId = () => factory ? factory.scanArmId?.(armConfigIds) : null;
+  const localEntryReady = controlsEnabled && configReadsAvailable && capture && !capture.blocked && !importDialogOpen && !awaitingPlcJob;
+  const workorderEnabled = developRecording
+    ? controlsEnabled && status?.database?.ready === true && canStartDevelopLocal
+    : localEntryReady && (manualAvailable && factoryAllowsManual || scanAvailable && scanArmId() !== undefined);
+  const canStart = localEntryReady && manualAvailable && factoryAllowsManual && primaryConfig !== undefined
+    && /^[1-9]\d*$/.test(primaryConfig.config_id) && judgment.state?.phase !== 'saving';
+  const canScan = localEntryReady && scanAvailable && validFactorySelection(armConfigIds) && judgment.state?.phase !== 'saving';
+  const developScan = developRecording && status?.capabilities?.develop_scan_trigger === true;
+  const [developLive, setDevelopLive] = useState<{ runId: string; configId: string } | null>(null);
+  const showDevelopLive = !!developLive && controlsEnabled && status?.capabilities?.develop_live_preview === true;
+  const scanSending = useRef(false);
+  const [scanRun, setScanRun] = useState<string | null>(null);
+  const [scanError, setScanError] = useState('');
+  function scanBarcode(event: KeyboardEvent<HTMLInputElement>) {
+    if ((!canScan && !developScan) || event.key !== 'Enter' || event.repeat || event.nativeEvent.isComposing || event.keyCode === 229
+      || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || event.defaultPrevented
+      || document.activeElement !== event.currentTarget || event.currentTarget.disabled || event.currentTarget.readOnly) return;
+    const barcode = event.currentTarget.value.trim();
+    if (developScan) {
+      if (!barcode || !workorderEnabled || importDialogOpen || scanSending.current) return;
+      event.preventDefault();
+      const config = configs.length === 1 ? configs[0] : null;
+      if (!config) { setScanError('扫码录音前请选择一个配置。'); return; }
+      scanSending.current = true;
+      setScanError('');
+      void invoke<{ run_id: string }>('develop.capture_scan', {
+        config_id: config.config_id,
+        config_generation: config.config_generation ?? null,
+        scan_id: crypto.randomUUID(),
+        workorder: { sn: barcode },
+      }).then(receipt => {
+        if (typeof receipt?.run_id !== 'string' || !receipt.run_id) throw new Error('请在当前任务中核对扫码录音。');
+        setScanRun(receipt.run_id);
+      }).catch(error => setScanError(errorMessage(error))).finally(() => { scanSending.current = false; });
+      return;
+    }
+    if (!canScan || !capture) return;
+    const armId = scanArmId();
+    if (!barcode || armId === undefined) return;
+    event.preventDefault();
+    const order = { barcode, product_model: workorder.product_model.trim() };
+    imported.discard();
+    const previous = armId ? factory?.job ?? undefined : undefined;
+    if (verifyConfigGeneration) void capture.startScan(armConfigIds, order, armId, previous, configGenerations());
+    else void capture.startScan(armConfigIds, order, armId, previous);
+  }
+  const canJudge = controlsEnabled && configReadsAvailable && storedJudgment !== null && !importDialogOpen && !imported.review && !factoryLocked;
+  const partialReview = stoppedCapture !== null && capture?.state.partialReviewAvailable === true;
+  const recordReviewAction = status?.capabilities?.record_review === true && !imported.review
+    && (partialReview || (analyzedCapture?.jobId && analyzedCapture.audioDataId))
+    ? <button type="button" className="secondary compact" data-testid={partialReview ? 'partial-review-open' : undefined}
+      disabled={!imported.canOpenRecorded || judgment.state?.phase === 'saving'}
+      onClick={() => void imported.openRecorded()}>框选分析</button> : undefined;
+  const analyzingImport = imported.analyzing && !imported.review?.recordingKind;
+  const canArm = controlsEnabled && configReadsAvailable && !capture?.blocked && !importDialogOpen && !analyzingImport && judgment.state?.phase !== 'saving';
+  const showPlcWorkorder = factory?.locked === true && (factory.snapshot?.plc_active === undefined || plcSnapshot?.plc_active === true);
+  const plcOrder = showPlcWorkorder ? plcSnapshot?.workorder : null;
+  const shownWorkorder = !showPlcWorkorder ? workorder : plcOrder ? { barcode: plcOrder.sn, product_model: plcOrder.model } : emptyWorkorder;
+  // Do not collapse while the operator is still adding a second selection.
+  const [statistics, setStatistics] = useState<{ total: number; ok: number; ng: number; abnormal?: number } | null>(null);
+  const [statisticsError, setStatisticsError] = useState('');
+  const [statisticsRevision, setStatisticsRevision] = useState(0);
+  const statisticsInFlight = useRef(false);
+  const statisticsQueued = useRef(false);
+  const statisticsRefresh = useRef<() => void>(() => {});
+  const confirmedLabel = judgment.state?.confirmation;
+  const recordedBarcode = analyzedCapture?.origin === 'plc' ? null : analyzedCapture?.recordedBarcode;
+  useEffect(() => {
+    if (!confirmedLabel || recordedBarcode == null) return;
+    setWorkorder?.(current => current.barcode.trim() === recordedBarcode ? { ...current, barcode: '' } : current);
+  }, [confirmedLabel, recordedBarcode, setWorkorder]);
+  const labeledRecording = storedJudgment?.label ? analyzedCapture?.audioDataId : null;
+  useEffect(() => {
+    if (labeledRecording) setStatisticsRevision(value => value + 1);
+  }, [labeledRecording, storedJudgment?.label]);
+  useEffect(() => {
+    let active = true;
+    if (!statisticsCanRefresh) {
+      statisticsRefresh.current = () => {};
+      statisticsQueued.current = false;
+      return () => { active = false; };
+    }
+    const refresh = () => {
+      if (statisticsInFlight.current) { statisticsQueued.current = true; return; }
+      statisticsInFlight.current = true;
+      void invoke<{ available?: boolean; reason?: string; total: number; ok: number; ng: number; abnormal?: number }>('test.today_statistics')
+      .then(value => {
+        if (!active) return;
+        if (developSchema) {
+          if (value?.available === false && value.reason === 'database_missing') throw new Error('未找到运行数据库。');
+          const numbers = [value?.total, value?.ok, value?.ng, value?.abnormal];
+          if (value?.available !== true || numbers.some(number => !Number.isSafeInteger(number) || (number as number) < 0)
+            || value.total !== value.ok + value.ng + (value.abnormal as number)) throw new Error('今日统计回执无效。');
+        }
+        setStatistics(value); setStatisticsError('');
+      })
+      .catch(err => { if (active) { setStatistics(null); setStatisticsError(errorMessage(err)); } })
+      .finally(() => {
+        statisticsInFlight.current = false;
+        if (statisticsQueued.current) { statisticsQueued.current = false; statisticsRefresh.current(); }
+      });
+      // The backend reader has a finite deadline, but a slow OS open can last
+      // longer. Do not queue a new periodic scan before this call settles.
+    };
+    statisticsRefresh.current = refresh;
+    void refresh();
+    const timer = window.setInterval(refresh, 30_000);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+      if (statisticsRefresh.current === refresh) statisticsRefresh.current = () => {};
+    };
+  }, [statisticsRevision, statisticsCanRefresh, developSchema]);
+  const manualWorkorderFields = <>
+    {plcOrder && factoryLocked && <p className="disabled-hint">PLC 工单</p>}
+    <label>条码 SN<input disabled={!workorderEnabled} value={shownWorkorder.barcode} placeholder="请输入条码"
+      aria-describedby={scanAvailable ? 'scan-trigger-help' : undefined} onKeyDown={scanBarcode}
+      title={developScan ? '选择一个启用扫码触发的配置后，在条码框按回车录音' : undefined}
+      onChange={event => { const barcode = event.target.value; setWorkorder?.(previous => ({ ...previous, barcode })); }} /></label>
+    {scanAvailable && <p id="scan-trigger-help" className="disabled-hint">扫码结束在条码框回车，使用首个开启扫码触发的所选配置。</p>}
+    {developScan && scanError && <p role="alert" className="error-banner">{scanError}</p>}
+    <label>产品型号<input disabled={!workorderEnabled} value={shownWorkorder.product_model} placeholder="请输入产品型号" onChange={event => { const product_model = event.target.value; setWorkorder?.(previous => ({ ...previous, product_model })); }} /></label>
+  </>;
+  return <><div className={`legacy-test-layout${developSchema ? ' develop-test-layout' : ''}`} inert={importDialogOpen}><div className="legacy-test-left">
+    <section className="panel legacy-card test-workorder-panel"><h2>{developSchema ? '工单' : '工单输入'}</h2><div className="workorder-form">
+      {developSchema && <DevelopPlcStandby selected={configs} observation={standbyObservation}
+        supported={status?.capabilities?.develop_plc_standby === true}
+        available={controlsEnabled && status?.database?.ready === true && !factoryLocked}
+        activeStations={developFactory?.view.confirmed ? developFactory.view.snapshot?.stations : undefined} />}
+      {developSchema && !configs.length && <p className="disabled-hint">请在配置中选择使用配置。</p>}
+      {developSchema ? (developRecording || manualAvailable || scanAvailable) &&
+        <details className="develop-workorder-disclosure"><summary>手动工单输入</summary>
+          <div className="develop-workorder-fields">{manualWorkorderFields}</div></details>
+        : manualWorkorderFields}
+      {!developSchema && <div className="workorder-config"><span>配置选择</span>
+        <TestConfigSelector canLookup={controlsEnabled && configReadsAvailable && !factoryLocked}
+          selected={configs} setSelected={setSelectedConfigs} persistence={selectionPersistence} /></div>}
+    </div></section>
+    <section className="panel legacy-card control-panel">
+      {developRecording ? <DevelopManualRecorder configs={configs} workorder={workorder} controlsEnabled={controlsEnabled}
+        analysisStartAvailable={!factoryLocked}
+        focusRun={scanRun} onLiveRun={setDevelopLive}
+        onTerminalObservation={() => { setStatisticsRevision(value => value + 1); setHistoryEpoch(epoch => epoch + 1); }}
+        analysisSupported={developRecordingAnalysis} onOpenAnalysis={selection => {
+          setHistoricalSelection(selection);
+          setHistoryEpoch(epoch => epoch + 1);
+        }}
+        available={status?.database?.ready === true && canStartDevelopLocal} /> : <>
+      <div className="panel-heading"><h2>控制面板</h2><span className="status-badge" role="status">{awaitingPlcJob ? '准备录音' : capture ? capturePhaseLabels[capture.state.phase] : recording ? '状态待确认' : '不可用'}</span></div>
+      <div className="control-buttons">
+        <button type="button" className="primary" disabled={!canStart} onClick={() => {
+          if (canStart && factory?.permitsManualStart?.(primaryConfig.config_id) !== false) {
+            imported.discard();
+            const order = { barcode: workorder.barcode.trim(), product_model: workorder.product_model.trim() };
+            if (verifyConfigGeneration) void capture.start(primaryConfig.config_id, order, manualDuringArm ? factory?.job ?? undefined : undefined,
+              primaryConfig.config_generation ?? null);
+            else if (manualDuringArm && factory?.job) void capture.start(primaryConfig.config_id, order, factory.job);
+            else void capture.start(primaryConfig.config_id, order);
+          }
+        }}>{capture ? '▷ 手动开始' : '▷ 自动开始'}</button>
+        <button type="button" className="secondary" disabled={!capture || !controlsEnabled || !capture.canStop || awaitingPlcJob} onClick={() => void capture?.stop()}>□ 停止测试</button>
+      </div>
+      </>}
+      {!awaitingPlcJob && capture?.state.origin === 'scan' && capture.state.configId && <p role="status" aria-label="扫码录音配置" className="disabled-hint">
+        扫码录音 · {configs.find(config => config.config_id === capture.state.configId)?.config_name ?? `配置 ID ${capture.state.configId}`}
+      </p>}
+      {capture && !awaitingPlcJob && <ManualCaptureNotice capture={capture} controlsEnabled={controlsEnabled} />}
+      {developFactory ? <DevelopFactoryStatus factory={developFactory} configs={configs} /> : factory && (factory.available || factory.snapshot?.arm_id) &&
+        <FactoryControls factory={factory} configs={configs} canArm={canArm} controlsEnabled={controlsEnabled} onArm={configIds => {
+          if (imported.review?.recordingKind) imported.discard();
+          const selection = configIds.length === 1 ? configIds[0] : configIds;
+          if (verifyConfigGeneration) void factory.arm(selection, configGenerations());
+          else void factory.arm(selection);
+        }} />}
+      {!developSchema && <div className="control-buttons">
+        <button type="button" className="secondary" disabled={!canJudge || (storedJudgment.source === 'manual' && storedJudgment.label === 'OK')}
+          onClick={() => { if (canJudge) void judgment.submit('OK'); }}>√ 手工合格</button>
+        <button type="button" className="secondary" disabled={!canJudge || (storedJudgment.source === 'manual' && storedJudgment.label === 'NG')}
+          onClick={() => { if (canJudge) void judgment.submit('NG'); }}>× 手工不合格</button>
+      </div>}
+      {!developSchema && judgment.state && !imported.review && <JudgmentNotice judgment={judgment} controlsEnabled={controlsEnabled} />}
+      {!developSchema && <button type="button" className="secondary full" disabled={!canImport || importConfigs.length === 0 || imported.analyzing}
+        title={canImport && importConfigs.length === 0 ? '请先选择一个配置' : undefined} onClick={() => imported.openImport(importConfigs)}>导入音频分析</button>}
+      {imported.review?.recordingKind && <button type="button" className="secondary full" onClick={() => {
+        imported.discard();
+        if (imported.review?.recordingKind === 'recovered_partial') onReturnRecovered?.();
+      }}>
+        {imported.review.recordingKind === 'recovered_partial' ? '返回数据管理'
+          : imported.review.recordingKind === 'partial' ? '返回原早停分析' : '返回原分析'}
+      </button>}
+      {imported.review && !imported.review.recordingKind && <div className="control-buttons">
+        <button type="button" className="secondary" disabled={!canImport || imported.analyzing} onClick={imported.openReanalysis}>重新分析</button>
+        <button type="button" className="secondary" onClick={imported.discard}>{imported.analyzing ? '取消分析' : '关闭导入结果'}</button>
+      </div>}
+      {status?.capabilities?.config_check && <SavedConfigCheck key={configReadsAvailable ? primaryConfig?.config_id : 'unavailable'} config={primaryConfig} available={configReadsAvailable} />}
+    </section>
+    <section className="panel legacy-card"><div className="panel-heading"><h2>今日数据统计</h2><button className="secondary compact" disabled={!statisticsCanRefresh} onClick={() => setStatisticsRevision(value => value + 1)}>刷新</button></div><div className="legacy-statistics"><span style={developSchema ? { gridColumn:'auto' } : undefined}>今日总测试数：<strong>{statistics?.total ?? '—'}</strong></span>{developSchema && <span>录制异常数：<strong>{statistics?.abnormal ?? '—'}</strong></span>}<span>OK数：<strong>{statistics?.ok ?? '—'}</strong></span><span>NG数：<strong>{statistics?.ng ?? '—'}</strong></span></div>{statisticsAvailable && !statisticsCanRefresh && <p className="disabled-hint">录音状态未确认或测试进行中，统计刷新已暂停。</p>}{statisticsError && <p className="statistics-error" role="alert">读取失败：{statisticsError}</p>}</section>
+    <VideoPreview />
+  </div>{developSchema && <DevelopRunHistory key={JSON.stringify(historyConfigIds)} configIds={historyConfigIds} activityRevision={historyEpoch}
+    supported={status?.capabilities?.develop_run_history === true}
+    manualJudgmentSupported={status?.capabilities?.develop_manual_judgment === true}
+    captureRecoverySupported={status?.capabilities?.develop_capture_recovery === true}
+    openedDashboardRunId={shownHistory?.runId} onDashboardSelection={historicalDashboard ? setHistoricalSelection : undefined}
+    onFollowLatestChange={setHistoryFollowsLatest}
+    onJudgmentSettled={runId => {
+      historyCache?.invalidate(runId);
+      setStatisticsRevision(value => value + 1);
+    }}
+    onHistoryRefresh={() => historyCache?.clear()}
+    available={controlsEnabled && configReadsAvailable && !capture?.blocked} />}
+    <div className="legacy-dashboard">{!developSchema && <div className="notice compact-notice"><span>i</span><div>{manualAvailable
+    ? factory?.available ? <strong>支持手动录音和 PLC 自动检测</strong>
+      : <><strong>{analysisAvailable ? '支持手动录音和录音后分析' : '支持手动录音'}</strong>
+        <p>{analysisAvailable ? 'PLC 控制尚未接入。' : '实时分析及 PLC 控制尚未接入。'}</p></>
+    : importSupported ? <strong>支持导入音频分析</strong>
+      : <><strong>检测功能尚未接入</strong><p>录音、实时分析及 PLC 控制当前不可用，请继续使用原版程序执行产线检测。</p></>}</div></div>}
+    {showDevelopLive && (!shownHistory || historyFollowsLatest) ? <LiveRecordingDashboard key={developLive.runId} jobId={developLive.runId}
+      configId={developLive.configId} dashboard={primaryConfig?.config_id === developLive.configId ? requestedDashboard : undefined} develop />
+    : shownHistory ? <HistoricalAnalysisDashboard key={JSON.stringify(shownHistory)} selection={shownHistory} cache={historyCache}
+      available={controlsEnabled && configReadsAvailable} />
+    : developLayoutUnresolved ? <div className="panel legacy-card" role={idleDashboard.error ? 'alert' : 'status'}>
+      {idleDashboard.error ? `无法读取已保存的结果布局：${idleDashboard.error}`
+        : !isFactoryConfigId(primaryConfig?.config_id) ? '所选配置编号无效，无法读取结果布局。'
+          : !layoutReadSupported ? '当前后端尚未提供结果布局读取。'
+          : !layoutReadEnabled ? '当前暂缓读取结果布局。' : '正在读取已保存的结果布局…'}
+    </div> : liveJob && recordingConfigId ? <LiveRecordingDashboard key={`${liveJob}:${recordingConfigId}`} jobId={liveJob} configId={recordingConfigId} dashboard={frozenDashboard} />
+      : <AnalysisDashboard analysis={analysis} judgment={storedJudgment} judgmentPending={judgmentSupported && storedJudgment === null}
+        imported={imported.review} recordReviewAction={recordReviewAction} dashboard={requestedDashboard}
+        developDefault={developSchema} />}
+  </div></div>
+    {importDialogOpen && <ImportedAudioDialog editor={imported} configs={importConfigs} available={canImport} />}
+  </>;
+}
+
+function factoryResultText(result: FactoryResult) {
+  const outcome = result.outcome === 'error' ? `检测未完成${result.error_code ? ` · ${result.error_code}` : ''}` : result.outcome.toUpperCase();
+  return `${outcome}${result.audio_data_id ? ` · 录音记录 ${result.audio_data_id}` : ''}`;
+}
+
+function FactoryControls({ factory, configs, canArm, controlsEnabled, onArm }: {
+  factory: FactoryController; configs: TestConfigChoice[]; canArm: boolean; controlsEnabled: boolean; onArm: (configIds: string[]) => void;
+}) {
+  const configIds = configs.map(config => config.config_id);
+  const snapshot = factory.confirmed ? factory.snapshot : null;
+  const lastResult = snapshot?.last_result;
+  const stations = snapshot?.stations ?? [];
+  const multiple = stations.length > 1;
+  const validConfigs = validFactorySelection(configIds);
+  const supportedSelection = configIds.length === 1 || snapshot?.config_ids !== undefined;
+  const activeRun = isFactoryRunActive(snapshot);
+  const idleRows = factory.idleStations;
+  const matchesSelection = idleRows?.length === configIds.length
+    && idleRows.every((row, index) => row.config_id === configIds[index]);
+  const showIdleStations = !factory.snapshot?.arm_id && validConfigs;
+  return <div className="factory-controls">
+    <p role="status" aria-label="PLC 工厂状态">{factory.label}{multiple ? ` · ${stations.length} 个工位` : snapshot?.station && ` · ${snapshot.station}`}
+      {!multiple && snapshot?.config_id && !configIds.includes(snapshot.config_id) && ` · 配置 ID ${snapshot.config_id}`}</p>
+    <div className="control-buttons">
+      {factory.snapshot?.arm_id ? <button type="button" className="secondary" disabled={!controlsEnabled || !factory.canDisarm}
+        onClick={factory.disarm}>停止 PLC 监听</button>
+        : <button type="button" className="secondary" disabled={!factory.canArm || !canArm || !validConfigs || !supportedSelection}
+          title={!validConfigs ? '请选择已保存的检测配置' : !supportedSelection ? '当前后端仅支持监听一个检测配置' : undefined}
+          onClick={() => onArm(configIds)}>启动 PLC 监听</button>}
+      {factory.statusError && <button type="button" className="secondary compact" disabled={!controlsEnabled}
+        onClick={() => void factory.refresh()}>核对 PLC 状态</button>}
+    </div>
+    {snapshot?.detail && <p className="disabled-hint">{snapshot.detail}</p>}
+    {factory.statusError && <p className="statistics-error" role="status">{factory.statusError}</p>}
+    {factory.commandError && <p className="statistics-error" role="alert">{factory.commandError}</p>}
+    {showIdleStations && <>
+      <ul className="factory-stations" aria-label="所选配置的 PLC 待机连接" title="工位绑定以最近一次核对为准">{configs.map((config, index) => {
+        const row = matchesSelection ? idleRows?.[index] : undefined;
+        return <li key={config.config_id}><p><strong>{config.config_name || `配置 ID ${config.config_id}`}</strong>
+          {row?.station && ` · ${row.station}`}{row?.plc_id && !row.station && ` · PLC ${row.plc_id}`}
+        </p><p>{idleStationLabels[row?.phase ?? 'unchecked']}</p></li>;
+      })}</ul>
+      <button type="button" className="secondary compact" disabled={!controlsEnabled}
+        onClick={factory.recheckIdleSelection}>核对所选工位连接</button>
+    </>}
+    {multiple ? <ul className="factory-stations" aria-label="PLC 工位状态">{stations.map(station => {
+      const highlighted = snapshot?.plc_id === station.plc_id && Boolean(snapshot.job_id || snapshot.workorder);
+      return <li key={station.plc_id} aria-current={highlighted || undefined}>
+        <p><strong>{station.station}</strong> · 配置 ID {station.config_id}{highlighted && ` · ${activeRun ? '当前任务' : '最近任务'}`}</p>
+        <p>{factoryPhaseLabels[station.phase]}{station.detail && ` · ${station.detail}`}</p>
+        {station.last_result && <p>最近 PLC 结果 {factoryResultText(station.last_result)}</p>}
+      </li>;
+    })}</ul> : lastResult && <p>最近 PLC 结果 {factoryResultText(lastResult)}</p>}
+  </div>;
+}
+
+function JudgmentNotice({ judgment, controlsEnabled }: {
+  judgment: ReturnType<typeof useRecordingJudgment>; controlsEnabled: boolean;
+}) {
+  const state = judgment.state;
+  if (!state) return null;
+  const needsCheck = state.phase === 'unknown' || state.phase === 'unavailable';
+  if (!needsCheck && !state.detail && !state.confirmation && state.phase !== 'saving' && state.phase !== 'checking') return null;
+  return <div className="manual-capture-notice judgment-notice">
+    {state.phase === 'saving' && <p role="status">正在保存人工判定…</p>}
+    {state.phase === 'checking' && <p role="status">正在核对判定结果…</p>}
+    {state.confirmation && <p role="status">人工判定已保存</p>}
+    {state.detail && state.phase !== 'checking' && <p className="statistics-error" role="alert">{
+      state.phase === 'unknown' ? '判定结果待核对' : state.phase === 'unavailable' ? '无法读取判定' : '人工判定未完成'
+    }：{state.detail}</p>}
+    {needsCheck && <button type="button" className="secondary compact" disabled={!controlsEnabled} onClick={judgment.refresh}>核对判定结果</button>}
+  </div>;
+}
+
+function ManualCaptureNotice({ capture, controlsEnabled }: { capture: ManualCapture; controlsEnabled: boolean }) {
+  const { state, querying } = capture;
+  const recovery = state.phase === 'recovery_pending';
+  const commitPending = state.phase === 'commit_pending';
+  const unknown = state.phase === 'unknown';
+  const scanReceipt = state.phase === 'scan_receipt';
+  const needsCheck = unknown || recovery || commitPending || scanReceipt;
+  const needsAttention = needsCheck || state.phase === 'failed';
+  const monitor = state.jobId && !unknown ? state.monitor : null;
+  const livePcm = state.livePcm;
+  const rawPcm = state.rawPcm;
+  const projectedPcm = state.projectedPcm;
+  const showRequestId = needsCheck || state.phase === 'partial'
+    || (state.phase === 'failed' && rawPcm?.phase === 'saved');
+  const livePcmLabels = {
+    waiting: '正在确认录音写入收尾',
+    saving: '正在保全未同步样本',
+    saved: livePcm?.handoffPending ? '正在核验原 WAV 与保全样本' : '样本保全与同步凭据已确认',
+    unindexed: '保全文件已保存，凭据登记待核对',
+    failed: '样本保全待核对',
+  };
+  const rawPcmLabels = {
+    waiting: '正在等待原始输入保全',
+    saving: '正在保全原始输入',
+    saved: rawPcm?.handoffPending ? '正在核验原 WAV 与原始输入' : '原始输入已保存，取窗归属待核对',
+    unindexed: '原始输入文件已保存，凭据登记待核对',
+    failed: '原始输入保全待核对',
+  };
+  const projectedPcmLabels = {
+    waiting: '正在等待投影样本保全',
+    saving: '正在保全投影样本',
+    saved: projectedPcm?.handoffPending ? '正在确认写入器退出并核验原 WAV' : '投影样本已保全，提交状态待核对',
+    unindexed: '投影样本文件已保存，凭据登记待核对',
+    failed: '投影样本保全待核对',
+  };
+  return <div className="manual-capture-notice">
+    {state.receivedFrames !== null && <p>已接收 {state.receivedFrames} 帧 · 已同步 {state.durableFrames} 帧</p>}
+    {state.phase === 'record_committed' && state.audioDataId && <p>录音记录 {state.audioDataId}</p>}
+    {monitor && <p role="status" aria-label="录中监听状态" className={monitor.phase === 'unavailable' ? 'hardware-warning' : undefined}>
+      录中监听 · {captureMonitorLabels[monitor.phase]}{monitor.message ? ` · ${monitor.message}` : ''}
+    </p>}
+    {showRequestId && state.requestId && (!scanReceipt || !state.detail.includes(state.requestId)) && <p>预留请求 ID {state.requestId}</p>}
+    {state.detail && <p className={needsAttention ? 'statistics-error' : undefined} role={needsAttention ? 'alert' : 'status'}>{state.detail}</p>}
+    {livePcm && <p role="status" aria-label="录音样本保全状态">
+      {livePcmLabels[livePcm.phase]}{livePcm.frames && ` · ${livePcm.frames} 帧`}{livePcm.detail && ` · ${livePcm.detail}`}
+    </p>}
+    {rawPcm && <p role="status" aria-label="原始输入保全状态">
+      {rawPcmLabels[rawPcm.phase]}{rawPcm.frames && ` · ${rawPcm.frames} 帧`}{rawPcm.detail && ` · ${rawPcm.detail}`}
+    </p>}
+    {projectedPcm && <p role="status" aria-label="投影样本保全状态">
+      {projectedPcmLabels[projectedPcm.phase]}{projectedPcm.detail && ` · ${projectedPcm.detail}`}
+    </p>}
+    {needsCheck && <button type="button" disabled={querying || !controlsEnabled} className="secondary compact" onClick={() => void capture.refresh()}>{querying ? '正在核对…' : '核对录音状态'}</button>}
+  </div>;
+}
+
+type SavedConfigSummary = {
+  config_id: string;
+  config_name: string;
+  channel_count: number;
+  sample_rate: number;
+  record_seconds: number;
+};
+
+function SavedConfigCheck({ config, available }: { config?: TestConfigChoice; available: boolean }) {
+  const [busy, setBusy] = useState(false);
+  const [result, setResult] = useState<SavedConfigSummary | null>(null);
+  const [error, setError] = useState('');
+  const validId = !!config && /^[1-9]\d*$/.test(config.config_id);
+
+  async function check() {
+    if (!config || !validId || !available || busy) return;
+    setBusy(true);
+    setResult(null);
+    setError('');
+    try {
+      const summary = await invoke<SavedConfigSummary>('test.check_config', { config_id: config.config_id });
+      if (summary?.config_id !== config.config_id) throw new Error('配置检查结果与所选配置不一致');
+      if (summary.config_name !== config.config_name) throw new Error('配置名称已变化，请重新选择配置');
+      setResult(summary);
+    } catch (err) {
+      setError(errorMessage(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return <div className="test-config-preflight">
+    <button type="button" className="secondary full" disabled={!validId || !available || busy} onClick={check}>
+      {busy ? '正在检查…' : '检查首选配置'}
+    </button>
+    {available && config && !validId && <p className="disabled-hint">此配置的 ID 无效，请在旧版检查。</p>}
+    {available && error && <p className="statistics-error" role="alert">检查失败：{error}</p>}
+    {available && result && <p className="disabled-hint" role="status">
+      已核对 {result.config_name} 保存的采集参数。{result.channel_count} 通道，{result.sample_rate} Hz，录音 {result.record_seconds} 秒。设备在线状态和分析条件待验证。
+    </p>}
+  </div>;
+}
+
+function PlaybackNotice({ playback }: { playback?: PlaybackController }) {
+  if (!playback) return null;
+  const { state, querying } = playback;
+  if (state.phase === 'idle' && !state.message) return null;
+  const labels = { idle: '', starting: '正在启动播放', playing: '正在播放', stopping: '正在停止，等待设备确认',
+    completed: '播放已结束', stopped: '已停止播放', failed: '播放失败', unknown: '播放状态未确认' };
+  const canQuery = ['starting', 'playing', 'stopping', 'unknown'].includes(state.phase);
+  return <div className={`playback-notice ${state.phase === 'failed' || state.phase === 'unknown' ? 'playback-warning' : ''}`} role="status">
+    <span>{labels[state.phase]}{state.audioDataId ? `（记录 ${state.audioDataId}）` : ''}{state.message ? `${labels[state.phase] || state.audioDataId ? '：' : ''}${state.message}` : ''}</span>
+    {canQuery && <button type="button" className="secondary compact" disabled={querying || (state.phase === 'starting' && !state.playbackId)} onClick={() => void playback.refresh()}>{querying ? '正在查询…' : '查询播放状态'}</button>}
+  </div>;
+}
+
+function playbackIsActive(playback?: PlaybackController) {
+  return Boolean(playback && !['idle', 'completed', 'stopped', 'failed'].includes(playback.state.phase));
+}
+
+function RecordPlaybackButton({ id, playback, canStart, canStop }: { id: string; playback?: PlaybackController; canStart: boolean; canStop: boolean }) {
+  const state = playback?.state;
+  const current = state?.audioDataId === id && ['starting', 'playing', 'stopping', 'unknown'].includes(state.phase);
+  if (current && state) {
+    const canRequestStop = canStop && !!state.playbackId && (state.phase === 'starting' || state.phase === 'playing');
+    const label = canRequestStop ? '停止' : state.phase === 'starting' ? '启动中' : state.phase === 'stopping' ? '停止中' : '待确认';
+    return <button type="button" className="secondary compact record-play-button" aria-label={canRequestStop ? `停止播放 ${id}` : `${label} ${id}`} disabled={!canRequestStop} onClick={() => void playback?.stop()}>{label}</button>;
+  }
+  return <button type="button" className="secondary compact record-play-button" aria-label={`播放录音 ${id}`} title="播放" disabled={!canStart || playbackIsActive(playback) || !id} onClick={() => void playback?.play(id)}>▶</button>;
+}
+
+function saveHistoricalReport(requestId: string) {
+  return invokeHistoricalReport<{ cancelled: boolean }>('records.report_save', { request_id: requestId });
+}
+
+export function RecordsPage({ onExportingChange, playback, deletion, playbackAvailable = false, playbackCanStop = false,
+  barcodeRegexAvailable = false, recoveryAvailable = false, reportAvailable = false, recoveredAvailable = false, onOpenRecovered,
+  pendingRecoverySupported = false, pendingRecoveryAvailable = false }: {
+  onExportingChange: (active: boolean) => void; playback?: PlaybackController; playbackAvailable?: boolean; playbackCanStop?: boolean;
+  deletion?: RecordDeletion; barcodeRegexAvailable?: boolean; recoveryAvailable?: boolean; reportAvailable?: boolean;
+  recoveredAvailable?: boolean; onOpenRecovered?: (requestId: string) => boolean;
+  pendingRecoverySupported?: boolean; pendingRecoveryAvailable?: boolean;
+}) {
+  const [draft, setDraft] = useState<Filters>(() => ({ ...initialFilters, labels: [...initialFilters.labels] }));
+  const [filters, setFilters] = useState<Filters>(() => ({ ...initialFilters, labels: [...initialFilters.labels] }));
+  const [models, setModels] = useState<string[]>([]);
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(50);
+  const [filterOpen, setFilterOpen] = useState(false);
+  const [recoveryOpen, setRecoveryOpen] = useState(false);
+  const [reportOpen, setReportOpen] = useState(false);
+  const [filterError, setFilterError] = useState('');
+  const [result, setResult] = useState<RecordResult | null>(null);
+  const [error, setError] = useState('');
+  const [modelError, setModelError] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [revision, setRevision] = useState(0);
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
+  const [exporting, setExporting] = useState(false);
+  const [exportNotice, setExportNotice] = useState('');
+  const playbackBusy = playbackIsActive(playback);
+  const deletionRevision = deletion?.revision ?? 0;
+  const deletionBusy = deletion?.busy || deletion?.visible;
+  const canDeleteRows = !!deletion?.allowed && !deletionBusy && !busy && !exporting && !playbackBusy && !filterOpen && !recoveryOpen
+    && result?.page === page && result.page_size === pageSize;
+  useEffect(() => { if (!recoveryAvailable) setRecoveryOpen(false); }, [recoveryAvailable]);
+  useEffect(() => { if (!reportAvailable) setReportOpen(false); }, [reportAvailable]);
+  useEffect(() => { setSelectedIds(new Set()); setExportNotice(''); }, [page, pageSize, filters, deletionRevision]);
+  useEffect(() => { let active = true; invoke<string[]>('records.models').then(rows => { if (active) { setModels(rows); setModelError(''); } }).catch(err => { if (active) setModelError(errorMessage(err)); }); return () => { active = false; }; }, [revision, deletionRevision]);
+  useEffect(() => {
+    let active = true;
+    if (filters.barcode_regex && !barcodeRegexAvailable) {
+      setBusy(false); setResult(null); setSelectedIds(new Set()); setExportNotice('');
+      setError('正则筛选当前不可用，请重新确认筛选条件。');
+      return () => { active = false; };
+    }
+    setBusy(true); setError('');
+    invoke<RecordResult>('records.list', { page, page_size: pageSize, filters: { ...filters, start_time: filters.start_time.replace('T', ' '), end_time: filters.end_time.replace('T', ' ') } }).then(value => {
+      if (!active) return;
+      const lastPage = Math.max(1, Math.ceil(value.total / pageSize));
+      if (page > lastPage) {
+        setResult(null);
+        setPage(lastPage);
+      } else setResult(value);
+    }).catch(err => { if (active) { setResult(null); setError(errorMessage(err)); } }).finally(() => { if (active) setBusy(false); });
+    return () => { active = false; };
+  }, [page, pageSize, filters, revision, deletionRevision, barcodeRegexAvailable]);
+  function apply(event: FormEvent) { event.preventDefault(); if (draft.start_time && draft.end_time && draft.start_time > draft.end_time) { setFilterError('开始时间不能晚于结束时间。'); return; } if (draft.barcode_regex && !barcodeRegexAvailable) { setDraft({ ...draft, barcode_regex: false }); setFilterError('正则筛选当前不可用，请确认普通筛选后再次提交。'); return; } setFilterError(''); setBusy(true); setPage(1); setFilters({ ...draft, labels: [...draft.labels] }); setFilterOpen(false); }
+  function toggleLabel(label: string) { setDraft(previous => ({ ...previous, labels: previous.labels.includes(label) ? previous.labels.filter(item => item !== label) : [...previous.labels, label] })); }
+  function toggleRecord(id: string) { setSelectedIds(previous => { const next = new Set(previous); if (next.has(id)) next.delete(id); else next.add(id); return next; }); setExportNotice(''); }
+  const pageIds = result?.records.map(row => row.audio_data_id) ?? [];
+  const selectedRows = result?.records.filter(row => selectedIds.has(row.audio_data_id)) ?? [];
+  const allSelected = pageIds.length > 0 && pageIds.every(id => selectedIds.has(id));
+  function togglePage() { setSelectedIds(allSelected ? new Set() : new Set(pageIds)); setExportNotice(''); }
+  async function exportSelected() {
+    const ids = [...selectedIds];
+    if (!ids.length || exporting || playbackBusy || deletionBusy) return;
+    setExporting(true); onExportingChange(true); setExportNotice(''); setError('');
+    try {
+      const outcome = await invoke<{ cancelled: boolean; record_count?: number }>('records.export', { ids });
+      if (!outcome.cancelled) setExportNotice(`已导出 ${outcome.record_count ?? ids.length} 条记录。`);
+    } catch (err) { setError(`导出失败：${errorMessage(err)}`); }
+    finally { setExporting(false); onExportingChange(false); }
+  }
+  const pages = Math.max(1, Math.ceil((result?.total ?? 0) / (result?.page_size || 50)));
+  return <>{modelError && <DisplayError>读取型号列表失败：{modelError}</DisplayError>}{error && <DisplayError>{error}</DisplayError>}
+    {deletion?.error && <DisplayError>{deletion.error}</DisplayError>}{exportNotice && <div className="success-banner" role="status">{exportNotice}</div>}
+    <section className="panel records-panel" inert={deletion?.visible || reportOpen}><div className="section-title"><div><h2>数据管理</h2><p>按记录时间倒序显示</p></div></div>
+      <div className="legacy-record-toolbar">
+        <button className="secondary" disabled={exporting} onClick={() => { setBusy(true); setSelectedIds(new Set()); setExportNotice(''); setRevision(value => value + 1); }}>刷新</button>
+        <button className="secondary" disabled={exporting} onClick={() => { setDraft({ ...filters, barcode_regex: barcodeRegexAvailable && filters.barcode_regex, labels: [...filters.labels] }); setFilterError(filters.barcode_regex && !barcodeRegexAvailable ? '正则筛选当前不可用，请确认普通筛选后提交。' : ''); setFilterOpen(true); }}>条件筛选</button>
+        <button className="secondary" disabled={!reportAvailable || exporting || deletionBusy || filterOpen || recoveryOpen} onClick={() => setReportOpen(true)}>统计报告</button>
+        <button className="secondary" disabled={busy || exporting || !pageIds.length} onClick={togglePage}>{allSelected ? '取消全选' : '全选'}</button>
+        <button className="secondary" disabled={!selectedIds.size || busy || exporting || playbackBusy || deletionBusy} onClick={exportSelected}>{exporting ? '正在导出…' : '打包导出'}</button>
+        <button type="button" className="secondary" disabled={!canDeleteRows || !selectedRows.length} onClick={() => void deletion?.prepare(selectedRows)}>删除选中</button>
+        {deletion?.task && !deletion.visible && <button type="button" className="secondary" onClick={deletion.show}>{deletion.busy ? '查看删除进度' : '查看删除结果'}</button>}
+        <span>已选 {selectedIds.size} 条</span>
+        <label>每页<select value={pageSize} disabled={busy || exporting} onChange={e => { const next = Number(e.target.value); if (next !== pageSize) { setBusy(true); setPageSize(next); setPage(1); } }}>{[20, 50, 100, 200].map(size => <option key={size} value={size}>{size}</option>)}</select>条</label>
+      {recoveryAvailable && <button type="button" className="secondary" disabled={exporting || filterOpen} onClick={() => setRecoveryOpen(true)}>录音核验</button>}
+    </div><p className="disabled-hint">{exporting ? '正在生成归档，请等待导出完成。' : `可${playbackAvailable ? '播放本页录音或' : ''}选择记录导出${deletion?.supported ? '和删除' : ''}。`}</p>
+      <PlaybackNotice playback={playback} />
+      <div className="table-wrap"><table><thead><tr><th><input type="checkbox" aria-label="选择本页全部记录" checked={allSelected} disabled={busy || exporting || !pageIds.length} onChange={togglePage} /></th><th>检测时间</th><th>产品型号</th><th>SN 码</th><th>结果</th><th>判定来源</th><th>分析配置</th><th>采样率</th><th>音频路径</th><th>操作</th></tr></thead>
+        <tbody>{result?.records.map(row => <tr key={row.audio_data_id}>
+          <td><input type="checkbox" aria-label={`选择记录 ${row.audio_data_id}`} checked={selectedIds.has(row.audio_data_id)} disabled={exporting || busy} onChange={() => toggleRecord(row.audio_data_id)} /></td>
+          <td className="nowrap">{formatDate(row.record_date)}</td><td>{row.product_model || '—'}</td><td>{row.barcode || '—'}</td>
+          <td><span className={`label-badge ${row.labels === 'OK' ? 'ok' : row.labels === 'NG' ? 'ng' : ''}`}>{row.labels || '未标记'}</span></td>
+          <td>{row.label_source === 'auto' ? '自动' : row.label_source === 'manual' ? '人工' : row.label_source || '—'}</td>
+          <td>{row.analyse_config || '—'}</td><td className="nowrap">{row.sample_rate ? `${row.sample_rate} Hz` : '—'}</td><td className="path-cell" title={row.file_path}>{row.file_path || '—'}</td>
+          <td><div className="record-row-actions">
+            <RecordPlaybackButton id={row.audio_data_id} playback={playback} canStart={playbackAvailable && !busy && !exporting && !deletionBusy} canStop={playbackCanStop} />
+            {deletion?.supported && <button type="button" className="secondary compact" aria-label={`删除录音 ${row.audio_data_id}`}
+              disabled={!canDeleteRows || !row.audio_data_id} onClick={() => void deletion.prepare([row])}>删除</button>}
+          </div></td>
+        </tr>)}</tbody></table>{!busy && result?.records.length === 0 && <div className="table-empty">没有符合条件的记录</div>}{busy && <div className="table-empty">正在读取记录…</div>}</div>
+      <div className="pagination"><div><span>{result ? `共 ${result.total} 条记录` : '—'}</span><PageLabelSummary result={result} busy={busy || (result !== null && (result.page !== page || result.page_size !== pageSize))} /></div><div><button className="secondary compact" disabled={busy || exporting || page <= 1} onClick={() => { setBusy(true); setPage(page - 1); }}>上一页</button><span>第 {page} / {pages} 页</span><button className="secondary compact" disabled={busy || exporting || page >= pages} onClick={() => { setBusy(true); setPage(page + 1); }}>下一页</button></div></div></section>
+    {filterOpen && <div className="modal-backdrop"><section className="user-modal filter-modal" role="dialog" aria-modal="true" aria-labelledby="filters-title"><header className="modal-heading"><h2 id="filters-title">条件筛选</h2><button type="button" aria-label="关闭" onClick={() => setFilterOpen(false)}>×</button></header><form className="user-form" onSubmit={apply}>{filterError && <DisplayError>{filterError}</DisplayError>}<label>产品型号<select value={draft.product_model} onChange={e => setDraft({ ...draft, product_model: e.target.value })}><option value="ALL">全部型号</option>{models.map(model => <option key={model} value={model}>{model}</option>)}</select></label><label>开始时间<input type="datetime-local" step="1" value={draft.start_time} onChange={e => setDraft({ ...draft, start_time: e.target.value })} /></label><label>结束时间<input type="datetime-local" step="1" value={draft.end_time} onChange={e => setDraft({ ...draft, end_time: e.target.value })} /></label><div className="record-barcode-field"><label>SN 码<input value={draft.barcode} onChange={e => setDraft({ ...draft, barcode: e.target.value })} placeholder="SN码模糊匹配，不写则全部" /></label>{barcodeRegexAvailable && <label className="checkbox-label barcode-regex-option" title="勾选后 SN 码按正则表达式匹配"><input type="checkbox" checked={draft.barcode_regex} onChange={e => setDraft({ ...draft, barcode_regex: e.target.checked })} />正则</label>}</div><div className="label-options"><span>标签</span>{[['OK', 'OK'], ['NG', 'NG'], ['not_labeled', '未标记']].map(([value, label]) => <label key={value}><input type="checkbox" checked={draft.labels.includes(value)} onChange={() => toggleLabel(value)} />{label}</label>)}</div><div className="modal-actions"><button className="secondary" type="button" onClick={() => setFilterOpen(false)}>取消</button><button className="primary" type="submit">确定</button></div></form></section></div>}
+    {recoveryAvailable && recoveryOpen && <RecordingRecoveryDialog onClose={() => setRecoveryOpen(false)}
+      recoveredAvailable={recoveredAvailable} onOpenRecovered={onOpenRecovered}
+      pendingRecoverySupported={pendingRecoverySupported} pendingRecoveryAvailable={pendingRecoveryAvailable} />}
+    {reportAvailable && reportOpen && <HistoricalReportDialog onClose={() => setReportOpen(false)} barcodeRegexAvailable={barcodeRegexAvailable}
+      request={invokeHistoricalReport} save={saveHistoricalReport} />}
+    {deletion?.visible && <RecordDeletionDialog key={deletion.task?.requestId} deletion={deletion} />}
+  </>;
+}
+
+function PageLabelSummary({ result, busy }: { result: RecordResult | null; busy: boolean }) {
+  if (busy) return <span className="page-label-summary">本页标签统计：正在读取…</span>;
+  if (!result) return null;
+  if (result.page_label_counts_error) return <span className="page-label-summary statistics-error" role="alert">本页标签统计不可用：{result.page_label_counts_error}</span>;
+  const counts = result.page_label_counts;
+  if (!counts || ![counts.count, counts.ok, counts.ng, counts.not_labeled].every(value => Number.isSafeInteger(value) && value >= 0)
+    || counts.count !== result.records.length || counts.ok + counts.ng + counts.not_labeled !== counts.count) {
+    return <span className="page-label-summary statistics-error" role="alert">本页标签统计不可用</span>;
+  }
+  return <span className="page-label-summary">本页标签统计（{counts.count} 条）：OK {counts.ok} · NG {counts.ng} · 未标注/其他 {counts.not_labeled}</span>;
+}
+
+function formatDate(value: string | null) { return value ? value.replace('T', ' ').slice(0, 19) : '—'; }
+
+export default App;

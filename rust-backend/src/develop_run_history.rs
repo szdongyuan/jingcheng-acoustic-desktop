@@ -1,0 +1,1114 @@
+//! Read-only projection of develop's run persistence database.
+//!
+//! The archive projects database rows. The result history can also read the
+//! four card measurements and two averages from verified analysis results.
+
+use std::{
+    collections::BTreeSet,
+    fs,
+    io::ErrorKind,
+    path::Path,
+    time::{Duration, Instant},
+};
+
+use rusqlite::{
+    limits::Limit, params, params_from_iter, types::Value as SqlValue, Connection, OpenFlags,
+    OptionalExtension, Row, Transaction,
+};
+use serde::{de::{SeqAccess, Visitor}, Deserialize, Deserializer, Serialize};
+use serde_json::{json, Value};
+
+use crate::develop_run_judgment::{develop_uuid, read_saved_result};
+
+const APPLICATION_ID: i64 = 1_245_924_688;
+const DEFAULT_PAGE_SIZE: usize = 20;
+const MAX_PAGE_SIZE: usize = 32;
+const MAX_ARCHIVE_PAGE_SIZE: usize = 200;
+const MAX_SELECTED_CONFIGS: usize = 100;
+const MAX_SNAPSHOT_BYTES: i64 = 1024 * 1024;
+const MAX_SHORT_TEXT_BYTES: usize = 4096;
+const QUERY_WINDOW: Duration = Duration::from_secs(2);
+const CARD_RESULT_BYTES: u64 = 12 * 1024 * 1024;
+
+type RpcError = (&'static str, String);
+type Result<T> = std::result::Result<T, RpcError>;
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Cursor {
+    accepted_at: String,
+    run_id: String,
+}
+
+struct Query {
+    selected: Vec<i64>,
+    limit: usize,
+    cursor: Option<Cursor>,
+    include_summaries: bool,
+    archive: Option<ArchiveFilters>,
+}
+
+impl Query {
+    fn parse(params: &Value, archive: Option<ArchiveFilters>) -> Result<Self> {
+        let ids: &[Value] = if archive.is_some() {
+            &[]
+        } else {
+            params["config_ids"]
+                .as_array()
+                .filter(|values| values.len() <= MAX_SELECTED_CONFIGS)
+                .ok_or_else(|| invalid("请选择至多 100 个历史配置"))?
+        };
+        let mut seen = BTreeSet::new();
+        let mut selected = Vec::with_capacity(ids.len());
+        for id in ids {
+            let id = id
+                .as_str()
+                .and_then(|text| {
+                    let number = text.parse::<i64>().ok()?;
+                    (number > 0 && number.to_string() == text).then_some(number)
+                })
+                .filter(|id| seen.insert(*id))
+                .ok_or_else(|| invalid("历史配置 ID 无效或重复"))?;
+            selected.push(id);
+        }
+        let max_limit = if archive.is_some() { MAX_ARCHIVE_PAGE_SIZE } else { MAX_PAGE_SIZE };
+        let limit = match params.get("limit") {
+            None => DEFAULT_PAGE_SIZE,
+            Some(value) => value
+                .as_u64()
+                .and_then(|count| usize::try_from(count).ok())
+                .filter(|count| (1..=max_limit).contains(count))
+                .ok_or_else(|| invalid(&format!("每页记录数应为 1 至 {max_limit}")))?,
+        };
+        let cursor = match params.get("cursor") {
+            Some(value) if !value.is_null() => {
+                let cursor: Cursor = serde_json::from_value(value.clone())
+                    .map_err(|_| invalid("历史记录翻页位置无效"))?;
+                if bounded_text(&cursor.accepted_at, 64).is_none()
+                    || bounded_text(&cursor.run_id, 128).is_none()
+                {
+                    return Err(invalid("历史记录翻页位置无效"));
+                }
+                Some(cursor)
+            }
+            _ => None,
+        };
+        Ok(Self {
+            selected,
+            limit,
+            cursor,
+            include_summaries: archive.is_none() && params["include_summaries"] == true,
+            archive,
+        })
+    }
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct ArchiveFilters {
+    sn: Option<String>,
+    model: Option<String>,
+    model_exact: Option<String>,
+    fault_type: Option<String>,
+    judgment: Option<String>,
+    judgments: Option<Vec<String>>,
+    accepted_from_utc: Option<String>,
+    accepted_before_utc: Option<String>,
+}
+
+impl ArchiveFilters {
+    fn parse(value: Option<&Value>) -> Result<Self> {
+        let filters: Self = value.map_or(Ok(Self::default()), |value| {
+            serde_json::from_value(value.clone()).map_err(|_| invalid("数据管理筛选参数无效"))
+        })?;
+        if [&filters.sn, &filters.model, &filters.model_exact, &filters.fault_type]
+            .into_iter()
+            .flatten()
+            .any(|text| bounded_text(text, MAX_SHORT_TEXT_BYTES).is_none())
+            || !matches!(
+                filters.judgment.as_deref(),
+                None | Some("PASS" | "FAIL" | "unjudged")
+            )
+            || (filters.model.is_some() && filters.model_exact.is_some())
+            || filters.judgments.as_ref().is_some_and(|values| {
+                filters.judgment.is_some() || values.len() > 3
+                    || values.iter().any(|value| !matches!(value.as_str(), "PASS" | "FAIL" | "unjudged"))
+                    || values.iter().collect::<BTreeSet<_>>().len() != values.len()
+            })
+            || [&filters.accepted_from_utc, &filters.accepted_before_utc]
+                .into_iter()
+                .flatten()
+                .any(|value| !valid_filter_time(value))
+            || matches!((&filters.accepted_from_utc, &filters.accepted_before_utc), (Some(from), Some(before)) if from >= before)
+        {
+            return Err(invalid("请核对数据管理筛选条件"));
+        }
+        Ok(filters)
+    }
+}
+
+fn valid_filter_time(value: &str) -> bool {
+    value.len() == 19
+        && value.bytes().enumerate().all(|(index, byte)| match index {
+            4 | 7 => byte == b'-',
+        10 => byte == b'T',
+            13 | 16 => byte == b':',
+            _ => byte.is_ascii_digit(),
+        })
+}
+
+#[allow(dead_code)]
+pub(crate) fn list(db_path: &Path, params: &Value) -> Result<Value> {
+    list_with_cancellation(db_path, params, || false)
+}
+
+pub(crate) fn list_with_cancellation(
+    db_path: &Path,
+    params: &Value,
+    cancelled: impl Fn() -> bool + Clone + Send + 'static,
+) -> Result<Value> {
+    read_history(db_path, Query::parse(params, None)?, cancelled)
+}
+
+pub(crate) fn archive_with_cancellation(
+    db_path: &Path,
+    params: &Value,
+    cancelled: impl Fn() -> bool + Clone + Send + 'static,
+) -> Result<Value> {
+    let filters = ArchiveFilters::parse(params.get("filters"))?;
+    read_history(db_path, Query::parse(params, Some(filters))?, cancelled)
+}
+
+fn read_history(
+    db_path: &Path,
+    query: Query,
+    cancelled: impl Fn() -> bool + Clone + Send + 'static,
+) -> Result<Value> {
+    if cancelled() {
+        return Err(cancelled_error());
+    }
+    let Some(mut conn) = open_read_only(db_path)? else {
+        return Ok(
+            json!({"available":false,"reason":"database_missing","entries":[],"next_cursor":null}),
+        );
+    };
+    let deadline = Instant::now() + QUERY_WINDOW;
+    let interrupt = cancelled.clone();
+    conn.progress_handler(500, Some(move || interrupt() || Instant::now() >= deadline));
+
+    let result = snapshot(&mut conn, &query, &|| {
+        cancelled() || Instant::now() >= deadline
+    });
+    if cancelled() {
+        return Err(cancelled_error());
+    }
+    if Instant::now() >= deadline && result.is_err() {
+        return Err((
+            "RUN_HISTORY_TIMEOUT",
+            "运行历史读取超时，请缩小查询范围后重试".into(),
+        ));
+    }
+    let (schema_version, rows, next_cursor) = result?;
+    let mut entries = Vec::with_capacity(rows.len());
+    for row in rows {
+        if cancelled() {
+            return Err(cancelled_error());
+        }
+        let summary = query.include_summaries.then(|| row.card_summary(db_path, &cancelled)).flatten();
+        entries.push(row.wire(summary));
+    }
+    if cancelled() {
+        return Err(cancelled_error());
+    }
+    Ok(json!({
+        "available":true, "schema_version":schema_version,
+        "entries":entries, "next_cursor":next_cursor,
+    }))
+}
+
+pub(crate) fn open_read_only(path: &Path) -> Result<Option<Connection>> {
+    if !path.is_absolute() {
+        return Err(invalid("运行历史需要绝对数据库路径"));
+    }
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => {}
+        Ok(_) => {
+            return Err((
+                "RUN_HISTORY_DATABASE",
+                "运行历史数据库路径并非普通文件".into(),
+            ))
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(db_error(error)),
+    }
+    let conn = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX
+            | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+    .map_err(db_error)?;
+    conn.busy_timeout(Duration::from_millis(25))
+        .map_err(db_error)?;
+    conn.set_limit(Limit::SQLITE_LIMIT_LENGTH, 4 * 1024 * 1024);
+    conn.pragma_update(Some(rusqlite::DatabaseName::Main), "query_only", true)
+        .map_err(db_error)?;
+    Ok(Some(conn))
+}
+
+pub(crate) fn schema_version(conn: &Connection) -> Result<i64> {
+    let application_id: i64 = conn
+        .pragma_query_value(
+            Some(rusqlite::DatabaseName::Main),
+            "application_id",
+            |row| row.get(0),
+        )
+        .map_err(db_error)?;
+    let version: i64 = conn
+        .pragma_query_value(Some(rusqlite::DatabaseName::Main), "user_version", |row| {
+            row.get(0)
+        })
+        .map_err(db_error)?;
+    let has_tables: bool = conn.query_row(
+        "SELECT count(*)=3 FROM main.sqlite_schema WHERE type='table' AND name IN ('run','audio','analysis_attempt')",
+        [], |row| row.get(0),
+    ).map_err(db_error)?;
+    if application_id != APPLICATION_ID || !matches!(version, 2 | 3) || !has_tables {
+        return Err((
+            "RUN_HISTORY_SCHEMA",
+            "数据库并非受支持的 develop 运行库（版本 2 或 3）".into(),
+        ));
+    }
+    Ok(version)
+}
+
+const RUN_PROJECTION: &str = "
+    run_id,config_id,ingress_kind,trigger_source,state,judgment,judgment_source,
+    fault_type,causal_revision,manual_judgment_revision,accepted_at,terminal_at,terminal_code,terminal_summary,
+    CASE WHEN typeof(config_snapshot_json)='text' AND length(CAST(config_snapshot_json AS BLOB))<=?
+         THEN config_snapshot_json END AS frozen_config";
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct RunRow {
+    pub(crate) run_id: String,
+    pub(crate) config_id: i64,
+    pub(crate) ingress_kind: String,
+    trigger_source: String,
+    pub(crate) state: String,
+    pub(crate) judgment: Option<String>,
+    pub(crate) judgment_source: String,
+    pub(crate) fault_type: Option<String>,
+    pub(crate) causal_revision: i64,
+    pub(crate) manual_judgment_revision: Option<i64>,
+    accepted_at: String,
+    terminal_at: Option<String>,
+    terminal_code: Option<String>,
+    terminal_summary: Option<String>,
+    pub(crate) config_snapshot_json: Option<String>,
+}
+
+impl RunRow {
+    fn read(row: &Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            run_id: row.get("run_id")?,
+            config_id: row.get("config_id")?,
+            ingress_kind: row.get("ingress_kind")?,
+            trigger_source: row.get("trigger_source")?,
+            state: row.get("state")?,
+            judgment: row.get("judgment")?,
+            judgment_source: row.get("judgment_source")?,
+            fault_type: row.get("fault_type")?,
+            causal_revision: row.get("causal_revision")?,
+            manual_judgment_revision: row.get("manual_judgment_revision")?,
+            accepted_at: row.get("accepted_at")?,
+            terminal_at: row.get("terminal_at")?,
+            terminal_code: row.get("terminal_code")?,
+            terminal_summary: row.get("terminal_summary")?,
+            config_snapshot_json: row.get("frozen_config")?,
+        })
+    }
+
+    fn cursor(&self) -> Result<Cursor> {
+        if bounded_text(&self.accepted_at, 64).is_none()
+            || bounded_text(&self.run_id, 128).is_none()
+        {
+            return Err((
+                "RUN_HISTORY_SCHEMA",
+                "运行历史有无法继续分页的时间或记录编号".into(),
+            ));
+        }
+        Ok(Cursor {
+            accepted_at: self.accepted_at.clone(),
+            run_id: self.run_id.clone(),
+        })
+    }
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize)]
+pub(crate) struct AudioRow {
+    audio_id: String,
+    source_kind: String,
+    container_format: String,
+    sample_rate_hz: u32,
+    channel_count: u16,
+    frame_count: String,
+    duration_ms: String,
+    closed_verified_at: String,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize)]
+pub(crate) struct AttemptRow {
+    pub(crate) attempt_id: String,
+    pub(crate) audio_id: String,
+    attempt_kind: String,
+    state: String,
+    pub(crate) judgment: Option<String>,
+    error_code: Option<String>,
+    queued_at: String,
+    started_at: Option<String>,
+    terminal_at: Option<String>,
+    has_result_payload: bool,
+    pub(crate) audio_matches_run: bool,
+    #[serde(skip_serializing)]
+    pub(crate) stored_result: Option<String>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct DashboardSnapshot {
+    pub(crate) run: RunRow,
+    pub(crate) audio: Option<AudioRow>,
+    pub(crate) attempt: Option<AttemptRow>,
+}
+
+/// The latest successful analysis and its audio association must be read in
+/// the same SQLite snapshot as the exact selected run and frozen config.
+pub(crate) fn dashboard_snapshot(
+    conn: &mut Connection,
+    run_id: &str,
+) -> Result<Option<DashboardSnapshot>> {
+    let tx = conn.transaction().map_err(db_error)?;
+    schema_version(&tx)?;
+    let run = tx
+        .query_row(
+            &format!("SELECT {RUN_PROJECTION} FROM main.run WHERE run_id=?2 COLLATE BINARY"),
+            params![MAX_SNAPSHOT_BYTES, run_id],
+            RunRow::read,
+        )
+        .optional()
+        .map_err(db_error)?;
+    let Some(run) = run else {
+        return Ok(None);
+    };
+    let audio = audio_for_run(&tx, &run.run_id)?;
+    let attempt = attempt_for_run(
+        &tx,
+        &run.run_id,
+        audio.as_ref().map(|audio| audio.audio_id.as_str()),
+        true,
+    )?;
+    tx.commit().map_err(db_error)?;
+    Ok(Some(DashboardSnapshot {
+        run,
+        audio,
+        attempt,
+    }))
+}
+
+struct ProjectedRun {
+    run: RunRow,
+    audio: Option<AudioRow>,
+    latest_attempt: Option<AttemptRow>,
+    latest_successful_attempt: Option<AttemptRow>,
+}
+
+#[derive(Deserialize)]
+struct SavedCardReview {
+    displayed_config_id: Option<i64>,
+    summary_payload: Option<HistoryCardSummary>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct HistoryCardSummary {
+    #[serde(default, deserialize_with = "card_metric_rows")]
+    rows: Vec<Value>,
+}
+
+fn card_metric_rows<'de, D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Vec<Value>, D::Error> {
+    struct CardRows;
+    impl<'de> Visitor<'de> for CardRows {
+        type Value = Vec<Value>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("history summary rows")
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, mut sequence: A) -> std::result::Result<Self::Value, A::Error> {
+            const KEYS: [&str; 6] = ["spl", "loudness", "stft_score", "ai", "spl_average", "loudness_average"];
+            let mut metrics: [Option<Value>; KEYS.len()] = Default::default();
+            while let Some(row) = sequence.next_element::<Value>()? {
+                let Some(key) = row["item_key"].as_str() else { continue };
+                let Some(index) = KEYS.iter().position(|entry| *entry == key) else { continue };
+                // The original cards use the first average and the last row
+                // for each table item. Keep only the fields rendered there.
+                if index >= 4 && metrics[index].is_some() { continue }
+                let mut compact = serde_json::Map::new();
+                compact.insert("item_key".into(), json!(key));
+                for field in ["actual_display", "actual_value", "current_display", "channel_label", "status", "result_display"] {
+                    if let Some(value) = row.get(field).filter(|value| {
+                        value.is_number() || value.as_str().is_some_and(|text| bounded_text(text, MAX_SHORT_TEXT_BYTES).is_some())
+                    }) {
+                        compact.insert(field.into(), value.clone());
+                    }
+                }
+                metrics[index] = Some(Value::Object(compact));
+            }
+            Ok(metrics.into_iter().flatten().collect())
+        }
+    }
+    deserializer.deserialize_seq(CardRows)
+}
+
+impl ProjectedRun {
+    fn card_summary(&self, db_path: &Path, cancelled: &impl Fn() -> bool) -> Option<HistoryCardSummary> {
+        let attempt = self.latest_successful_attempt.as_ref()?;
+        if !attempt.audio_matches_run || !develop_uuid(&attempt.audio_id) { return None }
+        let review = read_saved_result::<SavedCardReview>(
+            db_path,
+            attempt.stored_result.as_deref()?,
+            &attempt.attempt_id,
+            attempt.judgment.as_deref()?,
+            CARD_RESULT_BYTES,
+            cancelled,
+        ).ok()?.result;
+        if review.displayed_config_id.is_some_and(|id| id != self.run.config_id) { return None }
+        review.summary_payload
+    }
+
+    fn wire(self, summary: Option<HistoryCardSummary>) -> Value {
+        let run = self.run;
+        let frozen = frozen_fields(run.config_snapshot_json.as_deref(), run.config_id);
+        let flags = if crate::develop_run_judgment::develop_uuid(&run.run_id)
+            && crate::develop_run_judgment::valid_terminal_revision(
+                &run.state,
+                run.judgment.as_deref(),
+                &run.judgment_source,
+                run.causal_revision,
+                run.manual_judgment_revision,
+                run.terminal_at.as_deref(),
+            )
+            && !self
+                .latest_attempt
+                .as_ref()
+                .is_some_and(|attempt| matches!(attempt.state.as_str(), "QUEUED" | "RUNNING"))
+            && crate::develop_run_judgment::permitted_fault_types(
+                run.config_snapshot_json.as_deref(),
+                run.config_id,
+            )
+            .is_some()
+        {
+            self.latest_successful_attempt
+                .as_ref()
+                .filter(|attempt| attempt.audio_matches_run)
+                .map_or((false, false), |attempt| {
+                    crate::develop_run_judgment::manual_result_hint(
+                        attempt.stored_result.as_deref(),
+                        &attempt.attempt_id,
+                        attempt.judgment.as_deref(),
+                    )
+                })
+        } else {
+            (false, false)
+        };
+
+        let fault_label = match run.judgment.as_deref() {
+            Some("PASS") => Some("良品"),
+            Some("FAIL") => Some(run.fault_type.as_deref().unwrap_or("不良")),
+            _ => None,
+        };
+        let mut entry = json!({
+            "run_id":run.run_id,"config_id":run.config_id.to_string(),
+            "config_name":frozen.config_name,"sn":frozen.sn,"model":frozen.model,
+            "config_snapshot_available":frozen.available,"fault_types":frozen.fault_types,
+            "manual_judgment_buttons_visible":frozen.manual_judgment_buttons_visible,
+            "manual_judgment_target_available":flags.0,"manual_judgment_allowed":flags.1,
+            "ingress_kind":run.ingress_kind,"trigger_source":run.trigger_source,
+            "state":run.state,"judgment":run.judgment,"judgment_source":run.judgment_source,
+            "fault_type":run.fault_type,"fault_label":fault_label,
+            "causal_revision":run.causal_revision.to_string(),
+            "manual_judgment_revision":run.manual_judgment_revision.map(|revision| revision.to_string()),
+            "accepted_at":run.accepted_at,"terminal_at":run.terminal_at,
+            "terminal_code":run.terminal_code,"terminal_summary":run.terminal_summary,
+            "audio":self.audio,"latest_attempt":self.latest_attempt,
+            "latest_successful_attempt":self.latest_successful_attempt,
+        });
+        if let Some(summary) = summary {
+            entry["summary_payload"] = json!(summary);
+        }
+        entry
+    }
+}
+
+#[derive(Default)]
+struct FrozenFields {
+    available: bool,
+    config_name: Option<String>,
+    sn: Option<String>,
+    model: Option<String>,
+    fault_types: Option<Vec<String>>,
+    manual_judgment_buttons_visible: Option<bool>,
+}
+
+fn frozen_fields(source: Option<&str>, config_id: i64) -> FrozenFields {
+    let Some(snapshot) = source.and_then(|text| serde_json::from_str::<Value>(text).ok()) else {
+        return FrozenFields::default();
+    };
+    let Some(root) = snapshot.as_object() else {
+        return FrozenFields::default();
+    };
+    let config = match root.get("config") {
+        Some(value) => match value.as_object() {
+            Some(config) => config,
+            None => return FrozenFields::default(),
+        },
+        None => root,
+    };
+    if config
+        .get("config_id")
+        .is_some_and(|id| id.as_i64().or_else(|| id.as_str()?.parse().ok()) != Some(config_id))
+    {
+        return FrozenFields::default();
+    }
+    let names = config
+        .get("fault_types")
+        .or_else(|| root.get("fault_types"));
+    let fault_types = names
+        .and_then(|names| serde_json::from_value::<Vec<String>>(names.clone()).ok())
+        .and_then(|names| crate::fault_types::normalize_fault_types(&names).ok());
+    let workorder = root.get("workorder").and_then(Value::as_object);
+    FrozenFields {
+        available: true,
+        config_name: pick_text(config, "config_name", "label"),
+        sn: workorder.and_then(|workorder| pick_text(workorder, "sn", "sn_code")),
+        model: workorder.and_then(|workorder| pick_text(workorder, "model", "product_model")),
+        fault_types,
+        manual_judgment_buttons_visible: config
+            .get("manual_judgment_buttons_visible")
+            .and_then(Value::as_bool),
+    }
+}
+
+fn bounded_text(text: &str, limit: usize) -> Option<&str> {
+    (!text.trim().is_empty() && text.len() <= limit && !text.contains('\0')).then_some(text)
+}
+
+fn pick_text(
+    map: &serde_json::Map<String, Value>,
+    primary: &str,
+    alternate: &str,
+) -> Option<String> {
+    [primary, alternate].into_iter().find_map(|name| {
+        bounded_text(map.get(name)?.as_str()?, MAX_SHORT_TEXT_BYTES)
+            .map(|text| text.trim().to_owned())
+    })
+}
+
+fn snapshot(
+    conn: &mut Connection,
+    query: &Query,
+    cancelled: &impl Fn() -> bool,
+) -> Result<(i64, Vec<ProjectedRun>, Option<Cursor>)> {
+    let tx = conn.transaction().map_err(db_error)?;
+    let version = schema_version(&tx)?;
+    let mut rows = run_page(&tx, query)?;
+    let more = rows.len() > query.limit;
+    rows.truncate(query.limit);
+    let next_cursor = if more {
+        rows.last().map(RunRow::cursor).transpose()?
+    } else {
+        None
+    };
+
+    let mut projected = Vec::with_capacity(rows.len());
+    for run in rows {
+        if cancelled() {
+            return Err(cancelled_error());
+        }
+        run.cursor()?;
+        let audio = audio_for_run(&tx, &run.run_id)?;
+        let audio_id = audio.as_ref().map(|audio| audio.audio_id.as_str());
+        let latest_attempt = attempt_for_run(&tx, &run.run_id, audio_id, false)?;
+        let latest_successful_attempt = attempt_for_run(&tx, &run.run_id, audio_id, true)?;
+        projected.push(ProjectedRun {
+            run,
+            audio,
+            latest_attempt,
+            latest_successful_attempt,
+        });
+    }
+    tx.commit().map_err(db_error)?;
+    Ok((version, projected, next_cursor))
+}
+
+fn run_page(tx: &Transaction<'_>, query: &Query) -> Result<Vec<RunRow>> {
+    if query.archive.is_none() && query.selected.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut filters = Vec::new();
+    let mut args = Vec::with_capacity(query.selected.len() + 4);
+    args.push(SqlValue::Integer(MAX_SNAPSHOT_BYTES));
+    if let Some(archive) = &query.archive {
+        if let Some(values) = &archive.judgments {
+            let conditions: Vec<_> = values.iter().map(|value| match value.as_str() {
+                "PASS" => "judgment='PASS'",
+                "FAIL" => "judgment='FAIL'",
+                _ => "judgment IS NULL",
+            }).collect();
+            filters.push(if conditions.is_empty() { "0".into() }
+                else { format!("({})", conditions.join(" OR ")) });
+        }
+        if let Some(judgment) = archive.judgment.as_deref() {
+            if judgment == "unjudged" {
+                filters.push("judgment IS NULL".into());
+            } else {
+                filters.push("judgment=? COLLATE BINARY".into());
+                args.push(SqlValue::Text(judgment.into()));
+            }
+        }
+        if let Some(value) = &archive.fault_type {
+            let mut conditions = vec!["instr(lower(coalesce(fault_type,'')),lower(?))>0"];
+            let needle = value.to_ascii_lowercase();
+            if "良品".contains(&needle) { conditions.push("judgment='PASS'"); }
+            if ["不良", "ng", "不良（ng）", "不良(ng)"].iter().any(|name| name.contains(&needle)) {
+                conditions.push("(judgment='FAIL' AND trim(coalesce(fault_type,''))='')");
+            }
+            filters.push(format!("({})", conditions.join(" OR ")));
+            args.push(SqlValue::Text(value.clone()));
+        }
+        for (value, condition) in [
+            (&archive.accepted_from_utc, "accepted_at COLLATE BINARY>=?"),
+            (&archive.accepted_before_utc, "accepted_at COLLATE BINARY<?"),
+        ] {
+            if let Some(value) = value {
+                filters.push(condition.into());
+                args.push(SqlValue::Text(value.clone()));
+            }
+        }
+        for (value, primary, legacy, exact) in [
+            (&archive.sn, "sn", "sn_code", false),
+            (&archive.model, "model", "product_model", false),
+            (&archive.model_exact, "model", "product_model", true),
+        ] {
+            if let Some(value) = value {
+                let field = format!(
+                    "CASE WHEN typeof(config_snapshot_json)='text'
+                         AND length(CAST(config_snapshot_json AS BLOB))<=? AND json_valid(config_snapshot_json)
+                         THEN coalesce(json_extract(config_snapshot_json,'$.workorder.{primary}'),
+                              json_extract(config_snapshot_json,'$.workorder.{legacy}')) END"
+                );
+                filters.push(if exact { format!("({field})=? COLLATE NOCASE") }
+                    else { format!("instr(lower({field}),lower(?))>0") });
+                args.push(SqlValue::Integer(MAX_SNAPSHOT_BYTES));
+                args.push(SqlValue::Text(value.clone()));
+            }
+        }
+    } else {
+        let placeholders = vec!["?"; query.selected.len()].join(",");
+        filters.push(format!("config_id IN ({placeholders})"));
+        args.extend(query.selected.iter().copied().map(SqlValue::Integer));
+    }
+    if let Some(cursor) = &query.cursor {
+        args.push(SqlValue::Text(cursor.accepted_at.clone()));
+        args.push(SqlValue::Text(cursor.run_id.clone()));
+        filters.push("(accepted_at COLLATE BINARY,run_id COLLATE BINARY)<(?,?)".into());
+    }
+    let where_clause = if filters.is_empty() {
+        String::new()
+    } else {
+        format!("WHERE {}", filters.join(" AND "))
+    };
+    args.push(SqlValue::Integer((query.limit + 1) as i64));
+    let sql = format!(
+        "SELECT {RUN_PROJECTION} FROM main.run {where_clause}
+         ORDER BY accepted_at COLLATE BINARY DESC,run_id COLLATE BINARY DESC LIMIT ?",
+    );
+    let mut stmt = tx.prepare(&sql).map_err(db_error)?;
+    let rows = stmt
+        .query_map(params_from_iter(&args), RunRow::read)
+        .map_err(db_error)?;
+    rows.collect::<rusqlite::Result<Vec<_>>>().map_err(db_error)
+}
+
+fn audio_for_run(tx: &Transaction<'_>, run_id: &str) -> Result<Option<AudioRow>> {
+    let mut query = tx.prepare_cached(
+        "SELECT audio_id,source_kind,container_format,sample_rate_hz,channel_count,
+            frame_count,duration_ms,closed_verified_at FROM main.audio WHERE run_id=?1 COLLATE BINARY LIMIT 2",
+    ).map_err(db_error)?;
+    let mut rows = query.query([run_id]).map_err(db_error)?;
+    let Some(row) = rows.next().map_err(db_error)? else {
+        return Ok(None);
+    };
+    let audio = AudioRow {
+        audio_id: row.get(0).map_err(db_error)?,
+        source_kind: row.get(1).map_err(db_error)?,
+        container_format: row.get(2).map_err(db_error)?,
+        sample_rate_hz: row.get(3).map_err(db_error)?,
+        channel_count: row.get(4).map_err(db_error)?,
+        frame_count: row.get::<_, u64>(5).map_err(db_error)?.to_string(),
+        duration_ms: row.get::<_, u64>(6).map_err(db_error)?.to_string(),
+        closed_verified_at: row.get(7).map_err(db_error)?,
+    };
+    if rows.next().map_err(db_error)?.is_some() {
+        return Err(("RUN_HISTORY_SCHEMA", "同一运行存在多条音频凭据".into()));
+    }
+    Ok(Some(audio))
+}
+
+fn attempt_for_run(
+    tx: &Transaction<'_>,
+    run_id: &str,
+    audio_id: Option<&str>,
+    successful: bool,
+) -> Result<Option<AttemptRow>> {
+    let order = if successful {
+        "AND state='SUCCEEDED' ORDER BY terminal_at DESC,attempt_id DESC"
+    } else {
+        "ORDER BY queued_at DESC,attempt_id DESC"
+    };
+    tx.prepare_cached(&format!(
+        "SELECT attempt_id,audio_id,attempt_kind,state,judgment,error_code,queued_at,started_at,
+            terminal_at,result_payload_json IS NOT NULL, audio_id=?2,
+            CASE WHEN ?4 AND typeof(result_payload_json)='text' AND length(CAST(result_payload_json AS BLOB))<=?3
+                 THEN result_payload_json END
+         FROM main.analysis_attempt WHERE run_id=?1 COLLATE BINARY {order} LIMIT 1",
+    ))
+    .map_err(db_error)?
+    .query_row(params![run_id, audio_id,crate::develop_run_judgment::MAX_DB_RESULT_BYTES,successful], |row| {
+        Ok(AttemptRow {
+            attempt_id: row.get(0)?,
+            audio_id: row.get(1)?,
+            attempt_kind: row.get(2)?,
+            state: row.get(3)?,
+            judgment: row.get(4)?,
+            error_code: row.get(5)?,
+            queued_at: row.get(6)?,
+            started_at: row.get(7)?,
+            terminal_at: row.get(8)?,
+            has_result_payload: row.get(9)?,
+            audio_matches_run: row.get::<_, Option<bool>>(10)?.unwrap_or(false),
+            stored_result: row.get(11)?,
+        })
+    })
+    .optional()
+    .map_err(db_error)
+}
+
+fn cancelled_error() -> RpcError {
+    ("RUN_HISTORY_CANCELLED", "运行历史读取已取消".into())
+}
+
+fn invalid(message: &str) -> RpcError {
+    ("INVALID_ARGUMENT", message.into())
+}
+
+fn db_error(error: impl std::fmt::Display) -> RpcError {
+    ("RUN_HISTORY_DATABASE", format!("无法读取运行历史：{error}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use flate2::{write::ZlibEncoder, Compression};
+    use sha2::{Digest, Sha256};
+    use std::io::Write;
+
+    fn run_fixture(path: &Path) -> Connection {
+        let conn = Connection::open(path).unwrap();
+        conn.execute_batch(
+            "PRAGMA application_id=1245924688;
+             PRAGMA user_version=3;
+             CREATE TABLE run (run_id TEXT NOT NULL PRIMARY KEY,config_id INTEGER NOT NULL,
+                 ingress_kind TEXT,trigger_source TEXT,state TEXT,judgment TEXT,judgment_source TEXT,
+                 fault_type TEXT,causal_revision INTEGER,manual_judgment_revision INTEGER,
+                 accepted_at TEXT,terminal_at TEXT,terminal_code TEXT,terminal_summary TEXT,config_snapshot_json TEXT);
+             CREATE TABLE audio (audio_id TEXT PRIMARY KEY,run_id TEXT UNIQUE,source_kind TEXT,
+                 container_format TEXT,sample_rate_hz INTEGER,channel_count INTEGER,
+                 frame_count INTEGER,duration_ms INTEGER,closed_verified_at TEXT,final_path TEXT);
+             CREATE TABLE analysis_attempt (attempt_id TEXT PRIMARY KEY,run_id TEXT,audio_id TEXT,
+                 attempt_kind TEXT,state TEXT,judgment TEXT,error_code TEXT,queued_at TEXT,
+                 started_at TEXT,terminal_at TEXT,result_payload_json TEXT);
+             CREATE TABLE audio_data_table(audio_data_id TEXT PRIMARY KEY);
+             INSERT INTO audio_data_table VALUES('legacy-only');",
+        ).unwrap();
+        conn
+    }
+
+    fn record(conn: &Connection, id: &str, config: i64, time: &str, snapshot: &Value) {
+        conn.execute(
+            "INSERT INTO run VALUES
+              (?1,?2,'CAPTURED','PLC','SUCCEEDED','FAIL','MANUAL','转子碰擦',4,8,?3,
+               '2026-11-22T00:00:04.000000Z','COMPLETED',NULL,?4)",
+            params![id, config, time, snapshot.to_string()],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn reads_selected_runs_and_pages_exactly_on_timestamp_and_run_id() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("run_v2.db");
+        let conn = run_fixture(&path);
+        let config = json!({"schema":"analysis-input/v1","config":{"config_id":7,"config_name":"冻结配置",
+            "fault_types":["轴承异响","转子碰擦"],"manual_judgment_buttons_visible":true},
+            "workorder":{"sn_code":"SN-0007","product_model":"M1"},"channel_mapping":{},
+            "analysis":{"toolchain":{"package_dir":"not disclosed"}}});
+        let first_time = "2026-11-22T00:00:03.000000Z";
+        record(&conn, "b", 7, first_time, &config);
+        record(&conn, "a", 7, first_time, &config);
+        record(
+            &conn,
+            "unselected",
+            99,
+            first_time,
+            &json!({"config":{"config_id":99,"config_name":"不要加载"}}),
+        );
+        record(
+            &conn,
+            "older",
+            8,
+            "2026-11-22T00:00:02.000000Z",
+            &json!({"config":{"config_id":8,"label":"旧配置","fault_types":[]}}),
+        );
+        conn.execute_batch(
+            "INSERT INTO audio VALUES('audio-b','b','CAPTURED_AUDIO','WAV_IEEE_FLOAT',48000,2,
+                 144000,3000,'2026-11-22T00:00:03.000000Z','absent.wav');
+             INSERT INTO analysis_attempt VALUES('attempt-ok','b','audio-b','INITIAL','SUCCEEDED',
+                 'PASS',NULL,'2026-11-22T00:00:03.000000Z','2026-11-22T00:00:03.000000Z',
+                 '2026-11-22T00:00:04.000000Z','{\"artifact\":\"absent.json\"}'),
+                 ('attempt-failed','b','audio-b','REANALYSIS','FAILED',NULL,'ERROR',
+                 '2026-11-22T00:00:05.000000Z',NULL,'2026-11-22T00:00:06.000000Z',NULL);",
+        )
+        .unwrap();
+
+        let first = list(&path, &json!({"config_ids":["7","8"],"limit":1})).unwrap();
+        assert_eq!(first["schema_version"], 3);
+        let entry = &first["entries"][0];
+        assert_eq!(entry["run_id"], "b");
+        assert_eq!(entry["config_name"], "冻结配置");
+        assert_eq!(entry["sn"], "SN-0007");
+        assert_eq!(entry["model"], "M1");
+        assert_eq!(entry["fault_label"], "转子碰擦");
+        assert_eq!(entry["fault_types"], json!(["轴承异响", "转子碰擦"]));
+        assert_eq!(entry["manual_judgment_buttons_visible"], true);
+        assert_eq!(entry["manual_judgment_revision"], "8");
+        assert_eq!(entry["audio"]["frame_count"], "144000");
+        assert_eq!(entry["latest_attempt"]["attempt_id"], "attempt-failed");
+        assert_eq!(entry["latest_successful_attempt"]["judgment"], "PASS");
+        assert_eq!(
+            entry["latest_successful_attempt"]["has_result_payload"],
+            true
+        );
+        assert_eq!(
+            entry["latest_successful_attempt"]["audio_matches_run"],
+            true
+        );
+        assert!(!first.to_string().contains("absent"));
+        assert!(!first.to_string().contains("package_dir"));
+
+        let other = list(
+            &path,
+            &json!({"config_ids":["7","8"],"limit":2,"cursor":first["next_cursor"]}),
+        )
+        .unwrap();
+        assert_eq!(other["entries"][0]["run_id"], "a");
+        assert_eq!(other["entries"][0]["audio"], Value::Null);
+        assert_eq!(other["entries"][1]["run_id"], "older");
+        assert_eq!(other["entries"][1]["config_name"], "旧配置");
+        assert_eq!(other["entries"][1]["fault_types"], json!([]));
+        assert_eq!(
+            other["entries"][1]["manual_judgment_buttons_visible"],
+            Value::Null
+        );
+        assert_eq!(other["next_cursor"], Value::Null);
+    }
+
+    #[test]
+    fn independent_store_absence_or_incompatible_schema_never_falls_back_to_legacy_audio() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("run_v2.db");
+        let query = json!({"config_ids":["7"]});
+        let missing = list(&path, &query).unwrap();
+        assert_eq!(
+            missing,
+            json!({"available":false,"reason":"database_missing","entries":[],"next_cursor":null})
+        );
+        assert!(!path.exists());
+        let conn = run_fixture(&path);
+        conn.execute_batch("PRAGMA application_id=0").unwrap();
+        assert_eq!(list(&path, &query).unwrap_err().0, "RUN_HISTORY_SCHEMA");
+        conn.execute_batch("PRAGMA application_id=1245924688; PRAGMA user_version=2")
+            .unwrap();
+        assert_eq!(list(&path, &query).unwrap()["entries"], json!([]));
+        assert_eq!(
+            conn.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+                .unwrap(),
+            2
+        );
+        conn.execute_batch("PRAGMA user_version=99").unwrap();
+        assert_eq!(list(&path, &query).unwrap_err().0, "RUN_HISTORY_SCHEMA");
+    }
+
+    #[test]
+    fn invalid_frozen_metadata_stays_unknown_and_does_not_hide_run_judgment() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("run_v2.db");
+        let conn = run_fixture(&path);
+        record(
+            &conn,
+            "invalid-scope",
+            7,
+            "2026-11-22T00:00:03.000000Z",
+            &json!({"config":{"config_id":44,"config_name":"另一配置","fault_types":["异响"],
+                "manual_judgment_buttons_visible":true}}),
+        );
+        record(
+            &conn,
+            "missing-fields",
+            7,
+            "2026-11-22T00:00:02.000000Z",
+            &json!({"config":{"config_id":7,"fault_types":["重","重"],"manual_judgment_buttons_visible":"true"}}),
+        );
+        conn.execute(
+            "UPDATE run SET judgment='PASS',fault_type=NULL WHERE run_id='missing-fields'",
+            [],
+        )
+        .unwrap();
+        conn.execute_batch(
+            "INSERT INTO analysis_attempt VALUES('orphan','missing-fields','different-audio','INITIAL','SUCCEEDED',
+               'PASS',NULL,'t','t','t','{}');",
+        ).unwrap();
+        let result = list(&path, &json!({"config_ids":["7"]})).unwrap();
+        let first = &result["entries"][0];
+        assert_eq!(first["run_id"], "invalid-scope");
+        assert_eq!(first["config_snapshot_available"], false);
+        assert_eq!(first["config_name"], Value::Null);
+        assert_eq!(first["fault_label"], "转子碰擦");
+        let second = &result["entries"][1];
+        assert_eq!(second["config_snapshot_available"], true);
+        assert_eq!(second["fault_types"], Value::Null);
+        assert_eq!(second["manual_judgment_buttons_visible"], Value::Null);
+        assert_eq!(second["fault_label"], "良品");
+        assert_eq!(
+            second["latest_successful_attempt"]["audio_matches_run"],
+            false
+        );
+        assert_eq!(
+            list(&path, &json!({"config_ids":[]})).unwrap()["entries"],
+            json!([])
+        );
+    }
+
+    #[test]
+    fn only_history_opt_in_reads_verified_card_metrics_from_the_matching_attempt() {
+        const RUN: &str = "00000000-0000-4000-8000-000000000101";
+        const AUDIO: &str = "00000000-0000-4000-8000-000000000201";
+        const ATTEMPT: &str = "00000000-0000-4000-8000-000000000301";
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("run_v2.db");
+        let conn = run_fixture(&path);
+        let accepted = "2026-11-22T00:00:03.000000Z";
+        record(&conn, RUN, 7, accepted, &json!({"config":{"config_id":7}}));
+        conn.execute(
+            "INSERT INTO audio VALUES(?1,?2,'CAPTURED_AUDIO','WAV_PCM',48000,2,144000,3000,?3,'fixture.wav')",
+            params![AUDIO, RUN, accepted],
+        ).unwrap();
+        let payload = json!({"judgment":"PASS","result":{
+            "displayed_config_id":7, "chart_payload":{"unused_chart_key":[1,2]}, "summary_payload":{"rows":[
+                {"item_key":"spl","actual_value":45.0},
+                {"item_key":"spl","actual_display":"48 dB SPL","current_display":"1.6 A","status":"PASS","unused_key":"hidden"},
+                {"item_key":"spl_average","actual_display":"34 dB SPL"},
+                {"item_key":"spl_average","actual_display":"43 dB SPL"},
+                {"item_key":"fft","actual_display":"not a history card metric"}
+            ]}
+        }}).to_string();
+        let digest = format!("{:x}", Sha256::digest(payload.as_bytes()));
+        let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(payload.as_bytes()).unwrap();
+        let compressed = encoder.finish().unwrap();
+        let result_path = root.path().join("run_results");
+        fs::create_dir(&result_path).unwrap();
+        let artifact = format!("{ATTEMPT}.{digest}.json.zlib");
+        fs::write(result_path.join(&artifact), &compressed).unwrap();
+        let reference = json!({"schema":"analysis-result-artifact/v1","codec":"zlib","artifact_file":artifact,
+            "sha256":digest,"compressed_bytes":compressed.len(),"uncompressed_bytes":payload.len(),"judgment":"PASS"});
+        conn.execute(
+            "INSERT INTO analysis_attempt VALUES(?1,?2,?3,'INITIAL','SUCCEEDED','PASS',NULL,?4,?4,?4,?5)",
+            params![ATTEMPT, RUN, AUDIO, accepted, reference.to_string()],
+        ).unwrap();
+
+        let params = json!({"config_ids":["7"],"include_summaries":true});
+        let verified = list(&path, &params).unwrap();
+        assert_eq!(verified["entries"][0]["summary_payload"]["rows"], json!([
+            {"item_key":"spl","actual_display":"48 dB SPL","current_display":"1.6 A","status":"PASS"},
+            {"item_key":"spl_average","actual_display":"34 dB SPL"}
+        ]));
+        assert!(!verified.to_string().contains("unused_chart_key"));
+        assert!(list(&path, &json!({"config_ids":["7"]})).unwrap()["entries"][0].get("summary_payload").is_none());
+        assert!(archive_with_cancellation(&path, &params, || false).unwrap()["entries"][0].get("summary_payload").is_none());
+
+        let mut tampered = compressed;
+        tampered[0] ^= 1;
+        fs::write(result_path.join(artifact), tampered).unwrap();
+        let history = list(&path, &params).unwrap();
+        assert_eq!(history["entries"][0]["run_id"], RUN);
+        assert!(history["entries"][0].get("summary_payload").is_none());
+    }
+
+    #[test]
+    fn archive_filters_fault_type_exact_model_and_selected_judgments() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("run_v2.db");
+        let conn = run_fixture(&path);
+        let accepted = "2026-11-22T00:00:03.000000Z";
+        for (id, model) in [("pass", "M1"), ("ng", "M1"), ("waiting", "M1"), ("other", "M10")] {
+            record(&conn, id, 7, accepted, &json!({"workorder":{"sn":"SN-%_", "model":model}}));
+        }
+        conn.execute_batch("UPDATE run SET judgment='PASS',fault_type=NULL WHERE run_id='pass';
+            UPDATE run SET judgment=NULL,fault_type=NULL WHERE run_id='waiting';").unwrap();
+
+        let params = json!({"limit":200,"filters":{"judgments":["FAIL","unjudged"],"model_exact":"m1","sn":"sn-%_"}});
+        let results = archive_with_cancellation(&path, &params, || false).unwrap();
+        let ids: Vec<_> = results["entries"].as_array().unwrap().iter().map(|row| row["run_id"].as_str().unwrap()).collect();
+        assert_eq!(ids, vec!["waiting", "ng"]);
+
+        let fault = archive_with_cancellation(&path, &json!({"filters":{"fault_type":"碰擦","model_exact":"M1"}}), || false).unwrap();
+        assert_eq!(fault["entries"].as_array().unwrap().len(), 1);
+        assert_eq!(fault["entries"][0]["run_id"], "ng");
+        let good = archive_with_cancellation(&path, &json!({"filters":{"fault_type":"良品"}}), || false).unwrap();
+        assert_eq!(good["entries"][0]["run_id"], "pass");
+        let none = archive_with_cancellation(&path, &json!({"filters":{"judgments":[]}}), || false).unwrap();
+        assert_eq!(none["entries"], json!([]));
+        assert_eq!(archive_with_cancellation(&path, &json!({"limit":201}), || false).unwrap_err().0, "INVALID_ARGUMENT");
+    }
+
+    #[test]
+    fn protects_filter_and_can_cancel_without_opening_database() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("run_v2.db");
+        for params in [
+            json!({"config_ids":[1]}),
+            json!({"config_ids":["7","7"]}),
+            json!({"config_ids":["-1"]}),
+            json!({"config_ids":["7"],"limit":33}),
+            json!({"config_ids":["7"],"cursor":{"run_id":"missing-date"}}),
+        ] {
+            assert_eq!(list(&path, &params).unwrap_err().0, "INVALID_ARGUMENT");
+        }
+        assert_eq!(
+            list_with_cancellation(&path, &json!({"config_ids":["7"]}), || true)
+                .unwrap_err()
+                .0,
+            "RUN_HISTORY_CANCELLED"
+        );
+        assert!(!path.exists());
+    }
+}

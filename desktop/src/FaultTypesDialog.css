@@ -1,0 +1,44 @@
+.fault-types-dialog {
+  width: min(42rem, calc(100vw - 2rem));
+  overflow: auto;
+}
+
+.fault-types-dialog > .error-banner,
+.fault-types-dialog > .fault-types-status,
+.fault-types-dialog > button {
+  margin: 12px 20px 0;
+}
+
+.fault-options {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(145px, 1fr));
+  gap: 10px;
+  max-height: 240px;
+  overflow: auto;
+  padding: 12px;
+  border: 1px solid #dfe8eb;
+  border-radius: 6px;
+}
+
+.fault-options .checkbox-label span,
+.fault-catalog td {
+  overflow-wrap: anywhere;
+}
+
+.fault-catalog {
+  max-height: 260px;
+  overflow: auto;
+  margin: 14px 20px 0;
+}
+
+.fault-catalog table {
+  width: 100%;
+  border-collapse: collapse;
+}
+
+.fault-catalog th,
+.fault-catalog td {
+  padding: 8px;
+  text-align: left;
+  border-bottom: 1px solid #e2eaed;
+}

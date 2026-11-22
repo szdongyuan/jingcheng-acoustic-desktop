@@ -1,0 +1,185 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { dictionary } from './analysisData';
+import { errorMessage, invoke } from './backend';
+
+export type DevelopPlaybackTarget = { runId: string; audioId: string; channels: number };
+
+const labels = {
+  idle: '', starting: '正在启动播放', playing: '正在播放', stopping: '正在停止播放',
+  completed: '播放结束', stopped: '播放已停止', failed: '播放失败', unknown: '播放状态待确认',
+} as const;
+type Phase = keyof typeof labels;
+type State = {
+  phase: Phase;
+  target: DevelopPlaybackTarget | null;
+  playbackId: string | null;
+  message: string;
+};
+type Session = {
+  owner: object;
+  state: State;
+  revision: number;
+  command: boolean;
+  query: boolean;
+  release: boolean;
+  precedingPlaybackId: string | null;
+};
+
+const idle: State = { phase: 'idle', target: null, playbackId: null, message: '' };
+const activePhases = new Set<Phase>(['starting', 'playing', 'stopping']);
+const responsePhases = new Set<unknown>(['starting', 'playing', 'stopping', 'completed', 'stopped', 'failed']);
+
+function sameTarget(left: DevelopPlaybackTarget | null, right: DevelopPlaybackTarget): boolean {
+  return left?.runId === right.runId && left.audioId === right.audioId;
+}
+
+function matchesTarget(value: Record<string, unknown> | null, target: DevelopPlaybackTarget): boolean {
+  return value?.run_id === target.runId && value.audio_id === target.audioId;
+}
+
+/** The login session owns the transport while the history selection changes. */
+export function useDevelopPlayback(owner: object | null, enabled: boolean) {
+  const session = useRef<Session | null>(null);
+  const [rendered, setRendered] = useState<{ owner: object; state: State } | null>(null);
+  const state = rendered?.owner === owner ? rendered?.state ?? idle : idle;
+
+  useEffect(() => {
+    if (!owner) return;
+    session.current = { owner, state: idle, revision: 0, command: false, query: false, release: false, precedingPlaybackId: null };
+    return () => { session.current = null; };
+  }, [owner]);
+
+  const publish = useCallback((scope: Session, next: State) => {
+    if (session.current !== scope) return;
+    scope.state = next;
+    setRendered({ owner: scope.owner, state: next });
+  }, []);
+
+  const stop = useCallback(async (target: DevelopPlaybackTarget) => {
+    const scope = session.current;
+    if (!scope) return;
+    const previous = scope.state;
+    const playbackId = previous.playbackId;
+    if (scope.command || !sameTarget(previous.target, target) || !playbackId
+      || (previous.phase !== 'starting' && previous.phase !== 'playing')) return;
+    scope.release = false;
+    scope.command = true;
+    scope.revision += 1;
+    publish(scope, { ...previous, phase: 'stopping', message: '' });
+    try {
+      const response = dictionary(await invoke('develop.playback_stop', { playback_id: playbackId }));
+      if (response?.stopped !== true) throw new Error('后端未确认停止请求。');
+    } catch (failure) {
+      publish(scope, { ...previous, phase: 'unknown', message: errorMessage(failure) });
+    } finally {
+      scope.command = false;
+    }
+  }, [publish]);
+
+  const refresh = useCallback(async () => {
+    const scope = session.current;
+    if (!scope || scope.query || scope.command || !scope.state.target) return;
+    const previous = scope.state;
+    const target = scope.state.target;
+    const revision = scope.revision;
+    scope.query = true;
+    const noNewPlayback = () => {
+      scope.release = false;
+      publish(scope, previous.phase === 'unknown' && !previous.playbackId
+        ? { ...previous, phase: 'failed', message: previous.message || '后端未登记新的播放任务。' } : idle);
+    };
+    try {
+      const response = dictionary(await invoke('develop.playback_status', previous.playbackId ? { playback_id: previous.playbackId } : {}));
+      if (session.current !== scope || revision !== scope.revision) return;
+      if (response?.phase === 'idle' && response.playback_id === null) {
+        noNewPlayback();
+        return;
+      }
+      const remotePhase = response?.phase;
+      const playbackId = response?.playback_id;
+      if (!responsePhases.has(remotePhase) || typeof playbackId !== 'string' || !playbackId) throw new Error('后端返回的播放状态无效。');
+      const phase = remotePhase as Phase;
+      if (!matchesTarget(response, target)
+        || (previous.playbackId ? previous.playbackId !== playbackId : scope.precedingPlaybackId === playbackId)) {
+        if (activePhases.has(phase)) throw new Error('当前播放属于另一条录音，请稍后核对。');
+        noNewPlayback();
+        return;
+      }
+      const observed = previous.phase === 'stopping' && activePhases.has(phase) ? 'stopping' : phase;
+      if (!activePhases.has(observed)) scope.release = false;
+      publish(scope, { phase: observed, target, playbackId, message: typeof response?.message === 'string' ? response.message : '' });
+      if (scope.release) void stop(target);
+    } catch (failure) {
+      if (revision === scope.revision) publish(scope, { ...previous, phase: 'unknown', message: errorMessage(failure) });
+    } finally {
+      scope.query = false;
+    }
+  }, [publish, stop]);
+
+  const playing = activePhases.has(state.phase);
+  useEffect(() => {
+    if (!playing) return;
+    const timer = window.setInterval(() => void refresh(), 300);
+    return () => window.clearInterval(timer);
+  }, [playing, refresh]);
+
+  const play = useCallback(async (target: DevelopPlaybackTarget) => {
+    const scope = session.current;
+    if (!scope || !enabled || scope.command || activePhases.has(scope.state.phase) || scope.state.phase === 'unknown') return;
+    scope.command = true;
+    scope.revision += 1;
+    scope.release = false;
+    scope.precedingPlaybackId = scope.state.playbackId;
+    const pending = { phase: 'starting', target, playbackId: null, message: '' } satisfies State;
+    publish(scope, pending);
+    try {
+      const response = dictionary(await invoke('develop.playback_start', { run_id: target.runId, audio_id: target.audioId }));
+      if (!matchesTarget(response, target) || typeof response?.playback_id !== 'string' || !response.playback_id) {
+        throw new Error('回放回执与所选录音不一致。');
+      }
+      publish(scope, { ...pending, playbackId: response.playback_id });
+    } catch (failure) {
+      publish(scope, { ...pending, phase: 'unknown', message: errorMessage(failure) });
+    } finally {
+      scope.command = false;
+    }
+    if (session.current !== scope) return;
+    if (scope.release && scope.state.playbackId) void stop(target);
+    else void refresh();
+  }, [enabled, publish, refresh, stop]);
+
+  const release = useCallback((target: DevelopPlaybackTarget) => {
+    const scope = session.current;
+    if (!scope || !sameTarget(scope.state.target, target)) return;
+    if (scope.state.phase === 'stopping' || !(activePhases.has(scope.state.phase) || scope.state.phase === 'unknown')) return;
+    scope.release = true;
+    if (scope.state.phase === 'unknown') void refresh();
+    else void stop(target);
+  }, [refresh, stop]);
+
+  return { state, play, stop, refresh, release };
+}
+
+export type DevelopPlayback = ReturnType<typeof useDevelopPlayback>;
+
+export function DevelopPlaybackControls({ target, controller, available }: {
+  target: DevelopPlaybackTarget; controller: DevelopPlayback; available: boolean;
+}) {
+  const { state, play, stop, refresh, release } = controller;
+  const { runId, audioId, channels } = target;
+  useEffect(() => () => release({ runId, audioId, channels }), [runId, audioId, channels, release]);
+  const selected = sameTarget(state.target, target);
+  const busy = activePhases.has(state.phase);
+  const uncertain = state.phase === 'unknown';
+  const canStop = selected && !!state.playbackId && (state.phase === 'starting' || state.phase === 'playing');
+  return <div className="playback-notice" role="group" aria-label="历史录音回放">
+    <button type="button" className="secondary compact" disabled={!available || busy || uncertain} onClick={() => void play(target)}>播放录音</button>
+    <button type="button" className="secondary compact" disabled={!canStop} onClick={() => void stop(target)}>停止播放</button>
+    <span>{channels} 个声道</span>
+    {(selected && state.phase !== 'idle' || busy || uncertain) && <span role="status" className={uncertain || state.phase === 'failed' ? 'playback-warning' : undefined}>
+      {selected ? labels[state.phase] : busy ? '另一条录音正在播放或停止' : labels.unknown}
+      {selected && state.message ? ` · ${state.message}` : ''}
+    </span>}
+    {uncertain && <button type="button" className="secondary compact" onClick={() => void refresh()}>核对播放状态</button>}
+  </div>;
+}

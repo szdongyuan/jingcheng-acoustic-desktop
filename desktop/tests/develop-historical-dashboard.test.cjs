@@ -1,0 +1,176 @@
+const { before, after, test } = require('node:test');
+const assert = require('node:assert/strict');
+const path = require('node:path');
+const fs = require('node:fs');
+const os = require('node:os');
+const fixture = require('./fixtures/develop-historical-dashboard.json');
+
+let server;
+let parse;
+let HistoricalAnalysisCache;
+before(async () => {
+  const { createServer } = await import('vite');
+  const cacheDir = fs.mkdtempSync(path.join(os.tmpdir(), 'jingchen-historical-dashboard-'));
+  server = await createServer({ root: path.resolve(__dirname, '..'), cacheDir, server: { middlewareMode: true },
+    appType: 'custom', logLevel: 'silent' });
+  ({ parseDevelopHistoricalDashboard: parse } = await server.ssrLoadModule('/src/developHistoricalDashboard.ts'));
+  ({ HistoricalAnalysisCache } = await server.ssrLoadModule('/src/historicalAnalysisCache.ts'));
+});
+after(async () => server?.close());
+
+const selection = {
+  runId: fixture.run_id, configId: fixture.config_id, causalRevision: fixture.causal_revision,
+  manualRevision: fixture.manual_judgment_revision, successfulAttemptId: fixture.latest_successful_attempt_id,
+};
+
+function panel(view, type) {
+  return view.panels.find(entry => entry.panel.type === type);
+}
+
+test('projects exact old Python figures, time axes, workorder and frozen layout', () => {
+  // This fixture uses excerpts emitted by the Python build_chart_payload,
+  // _attach_stft_payload and _compact_chart_numeric_arrays functions.
+  const view = parse(fixture, selection);
+  assert.equal(view.configName, '冻结的原版配置');
+  assert.deepEqual(view.workorder, { sn: 'HIST-01', model: '定子' });
+  assert.deepEqual(view.layout, fixture.frozen_config.result_dashboard_layout);
+  assert.deepEqual(view.analysisWindow, fixture.review.analysis_window);
+  assert.equal(view.currentJudgment, 'FAIL');
+  assert.equal(view.originalJudgment, 'PASS');
+  assert.deepEqual(view.summary, fixture.review.summary_payload);
+
+  const sound = fixture.review.chart_payload['4'];
+  const vibration = fixture.review.chart_payload['7'].vibration;
+  const stft = panel(view, 'stft');
+  assert.equal(stft.channel, 4);
+  assert.equal(stft.plot.kind, 'heatmap');
+  assert.deepEqual(stft.plot.props.levels, sound.stft.magnitude_db);
+  assert.deepEqual(stft.plot.props.times, sound.stft.times_sec);
+  assert.deepEqual(stft.plot.props.frequencies, sound.stft.frequencies_hz);
+  assert.deepEqual(stft.plot.props.colorScaleDb, [-100, 0]);
+  assert.deepEqual(stft.plot.props.current.points.map(point => point.value), sound.current_trace.values_a);
+
+  const fft = panel(view, 'spectrum').plot.props;
+  assert.equal(fft.logFrequency, true);
+  const nonzero = sound.fft.frequencies_hz.map((value, index) => [value, index]).filter(([value]) => value > 0);
+  assert.deepEqual(fft.x, nonzero.map(([value]) => value));
+  assert.deepEqual(fft.series[0].values, nonzero.map(([, index]) => sound.fft.levels_db[index]));
+  assert.deepEqual(panel(view, 'octave').plot.props.x, sound.octave.center_freqs_hz);
+  assert.deepEqual(panel(view, 'spl').plot.props.x, sound.spl.times_sec);
+  assert.deepEqual(panel(view, 'spl').plot.props.series[0].values, sound.spl.values_db);
+  assert.deepEqual(panel(view, 'loudness').plot.props.series[0].values, sound.loudness.values);
+  const frequency = panel(view, 'vibration_frequency_stability');
+  assert.equal(frequency.channel, 7);
+  assert.deepEqual(frequency.plot.props.x, vibration.frequency_times_sec);
+  assert.deepEqual(frequency.plot.props.series[0].values, vibration.fundamental_frequency_values_hz);
+  assert.deepEqual(frequency.plot.props.series[1].values, vibration.spectral_centroid_values_hz);
+  const pulse = panel(view, 'vibration_pulse').plot.props;
+  assert.deepEqual(pulse.x, vibration.times_sec);
+  assert.deepEqual(pulse.series.map(trace => trace.values), [vibration.rms_values, vibration.peak_values]);
+});
+
+test('rejects stale identity and preserves empty, corrupt, and unmapped plots', () => {
+  for (const mismatch of [{ configId: '8' }, { causalRevision: '12' }, { manualRevision: null }, { successfulAttemptId: null }]) {
+    assert.equal(parse(fixture, { ...selection, ...mismatch }), null);
+  }
+  const pending = { ...fixture, charts_state: 'not_saved', review: { ...fixture.review, chart_payload: {} } };
+  assert.equal(parse(pending, selection).panels.every(entry => entry.plot === null), true);
+  assert.deepEqual(parse(pending, selection).summary, fixture.review.summary_payload);
+
+  const invalid = structuredClone(fixture);
+  delete invalid.review.chart_payload['4'].current_trace;
+  invalid.review.chart_payload['4'].stft.magnitude_db.pop();
+  invalid.review.chart_payload['7'].vibration.frequency_times_sec = [];
+  const view = parse(invalid, selection);
+  assert.equal(panel(view, 'stft').plot, null);
+  assert.equal(panel(view, 'vibration_frequency_stability').plot, null);
+  assert.notEqual(panel(view, 'vibration_pulse').plot, null);
+
+  const otherChannel = structuredClone(fixture);
+  otherChannel.frozen_config.selected_channels = [5, 7];
+  assert.equal(panel(parse(otherChannel, selection), 'spectrum').plot, null);
+});
+
+test('reads imported chart configuration, mapped order and original labels', () => {
+  const imported = structuredClone(fixture);
+  imported.ingress_kind = 'IMPORTED';
+  imported.review.config_payload = { ...imported.frozen_config, selected_channels: [12, 7, 4] };
+  imported.review.review = { import: { display_channel_labels: { '4': '映射至 In5 / WAV 2' } } };
+  const view = parse(imported, selection);
+  assert.equal(panel(view, 'stft').channel, 4);
+  assert.equal(panel(view, 'stft').channelLabel, '映射至 In5 / WAV 2');
+  assert.equal(panel(view, 'vibration_pulse').channel, 7);
+});
+
+function replyFor(expected) {
+  return { ...fixture, run_id: expected.runId, config_id: expected.configId,
+    causal_revision: expected.causalRevision, manual_judgment_revision: expected.manualRevision,
+    latest_successful_attempt_id: expected.successfulAttemptId };
+}
+
+test('keeps the ten most recently used saved dashboards and switches warm results without a second read', async () => {
+  const reads = [];
+  const cache = new HistoricalAnalysisCache(async expected => { reads.push(expected.runId); return replyFor(expected); });
+  const selections = Array.from({ length: 11 }, (_, index) => ({ ...selection, runId: `history-${index + 1}` }));
+  for (const entry of selections.slice(0, 10)) await cache.read(entry);
+  const first = cache.peek(selections[0]);
+  assert.equal((await cache.read(selections[0])), first);
+  assert.equal(reads.length, 10);
+  await cache.read(selections[10]);
+  assert.equal(cache.peek(selections[0]), first);
+  assert.equal(cache.peek(selections[1]), null);
+  assert.equal(selections.filter(entry => cache.peek(entry)).length, 10);
+
+  const otherLogin = new HistoricalAnalysisCache(async expected => replyFor(expected));
+  assert.equal(otherLogin.peek(selections[0]), null);
+  assert.equal(cache.peek({ ...selections[0], manualRevision: '112' }), null);
+});
+
+test('shares an in-flight dashboard and discards exact replies invalidated by revision changes or scope revocation', async () => {
+  const pending = [];
+  const cache = new HistoricalAnalysisCache(expected => new Promise(resolve => pending.push({ expected, resolve })));
+  const first = cache.read(selection);
+  assert.strictEqual(cache.read(selection), first);
+  await Promise.resolve();
+  assert.equal(pending.length, 1);
+
+  cache.invalidate(selection.runId);
+  const revised = { ...selection, manualRevision: '19' };
+  const second = cache.read(revised);
+  await Promise.resolve();
+  pending[0].resolve(replyFor(pending[0].expected));
+  assert.equal(await first, null);
+  assert.equal(cache.peek(selection), null);
+  pending[1].resolve(replyFor(pending[1].expected));
+  const saved = await second;
+  assert.equal(cache.peek(revised), saved);
+
+  const olderRevision = cache.read(selection);
+  await Promise.resolve();
+  const newerRevision = cache.read(revised);
+  await Promise.resolve();
+  pending[2].resolve(replyFor(pending[2].expected));
+  assert.equal(await olderRevision, null);
+  cache.clear();
+  pending[3].resolve(replyFor(pending[3].expected));
+  assert.equal(await newerRevision, null);
+  assert.equal(cache.peek(revised), null);
+});
+
+test('leaves unavailable and mismatched results uncached and does not retry abandoned requests', async () => {
+  let attempt = 0;
+  let active = true;
+  const cache = new HistoricalAnalysisCache(async expected => {
+    attempt++;
+    if (attempt === 1) return { ...replyFor(expected), charts_state: 'not_saved' };
+    if (attempt === 2) return replyFor({ ...expected, causalRevision: '13' });
+    active = false;
+    throw new Error('已有后台查询或判定正在执行');
+  });
+  assert.equal((await cache.read(selection)).chartsState, 'not_saved');
+  assert.equal(cache.peek(selection), null);
+  await assert.rejects(cache.read(selection), /历史结果与所选运行不一致/);
+  assert.equal(cache.peek(selection), null);
+  assert.equal(await cache.read(selection, () => active), null);
+  assert.equal(attempt, 3);
+});

@@ -1,0 +1,597 @@
+//! Windows supervision for the legacy local AI toolchain protocol.
+//!
+//! The caller owns configuration, authorization and result interpretation.
+//! A supervisor is called by one optional-analysis worker and keeps at most
+//! one idle resident for the same frozen command identity.
+
+mod stdio;
+mod windows;
+
+pub(crate) use self::windows::{command_line, executable_path, split_entrypoint};
+use self::stdio::Process;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::ffi::OsString;
+use std::fmt;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::TryRecvError;
+use std::thread;
+use std::time::{Duration, Instant};
+use windows_sys::Win32::Storage::FileSystem::{
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+    FILE_SHARE_READ, FILE_SHARE_WRITE,
+};
+
+const MAX_JSON_BYTES: usize = 1024 * 1024;
+const POLL_INTERVAL: Duration = Duration::from_millis(5);
+const RESULT_FENCE: Duration = Duration::from_millis(20);
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub(crate) enum ExecutionMode {
+    #[serde(rename = "oneshot_process")]
+    Oneshot,
+    #[serde(rename = "resident_process")]
+    Resident,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CommandSpec {
+    pub entrypoint: String,
+    pub package_dir: PathBuf,
+    pub mode: ExecutionMode,
+    pub identity: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum RunError {
+    Cancelled,
+    Timeout,
+    Process(String),
+    Protocol(String),
+    InvalidOutput(String),
+}
+
+impl RunError {
+    pub(crate) fn status(&self) -> &'static str {
+        match self {
+            Self::Cancelled => "cancelled",
+            Self::Timeout => "timeout",
+            Self::Process(_) => "process_error",
+            Self::Protocol(_) => "protocol_error",
+            Self::InvalidOutput(_) => "invalid_output",
+        }
+    }
+}
+
+impl fmt::Display for RunError {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        out.write_str(match self {
+            Self::Cancelled => "AI 判定已取消",
+            Self::Timeout => "AI 判定超时",
+            Self::Process(message) | Self::Protocol(message) | Self::InvalidOutput(message) => {
+                message
+            }
+        })
+    }
+}
+
+impl std::error::Error for RunError {}
+
+#[derive(Debug)]
+pub(crate) struct RunOutcome {
+    pub response: Result<Value, RunError>,
+    pub duration_ms: u64,
+    pub exit_code: Option<i32>,
+    pub stdout_excerpt: String,
+    pub stderr_excerpt: String,
+}
+
+#[derive(Default)]
+pub(crate) struct Supervisor {
+    resident: Option<(CommandSpec, Process)>,
+    closing: Option<Process>,
+}
+
+impl Supervisor {
+    pub(crate) fn run(
+        &mut self,
+        spec: &CommandSpec,
+        work_dir: &Path,
+        request: &Value,
+        timeout: Duration,
+        cancelled: impl Fn() -> bool + Send + Sync,
+    ) -> RunOutcome {
+        let started = Instant::now();
+        let deadline = Deadline {
+            started,
+            timeout,
+            cancelled: &cancelled,
+        };
+        let mut observed = Observation::default();
+        let mut response = self.execute(spec, work_dir, request, &deadline, &mut observed);
+        if matches!(response, Err(RunError::Cancelled | RunError::Timeout)) && !self.shutdown() {
+            response = Err(RunError::Process("AI 进程关闭尚未确认".into()));
+        }
+        RunOutcome {
+            response,
+            duration_ms: started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64,
+            exit_code: observed.exit_code,
+            stdout_excerpt: observed.stdout,
+            stderr_excerpt: observed.stderr,
+        }
+    }
+
+    /// Stop the retained process tree and confirm that no member or pipe
+    /// worker remains. An unresolved tree is retained for another check.
+    pub(crate) fn shutdown(&mut self) -> bool {
+        if let Some(process) = self.closing.take() {
+            if !self.close(process).0 {
+                return false;
+            }
+        }
+        self.resident
+            .take()
+            .is_none_or(|(_, process)| self.close(process).0)
+    }
+
+    fn execute(
+        &mut self,
+        spec: &CommandSpec,
+        work_dir: &Path,
+        request: &Value,
+        deadline: &Deadline<'_>,
+        observed: &mut Observation,
+    ) -> Result<Value, RunError> {
+        deadline.check()?;
+        if let Some(process) = self.closing.take() {
+            if !self.close(process).0 {
+                return Err(RunError::Process("上一次 AI 进程关闭尚未确认".into()));
+            }
+        }
+        let request_id = request_id(request)?;
+        let files = RunFiles::prepare(work_dir, request)?;
+        let resident = spec.mode == ExecutionMode::Resident;
+        let input = if resident {
+            let mut wire = encode(&AnalyzeMessage {
+                message_type: "analyze",
+                request_id,
+                request,
+                artifacts_dir: &files.artifacts,
+            })?;
+            wire.push(b'\n');
+            Some(wire)
+        } else {
+            None
+        };
+
+        let reused = match self.resident.take() {
+            Some((previous, process)) if resident && previous == *spec && idle_ready(&process) => {
+                process.clear_excerpts();
+                Some(process)
+            }
+            Some((_, process)) => {
+                if !self.close(process).0 {
+                    return Err(RunError::Process("上一个驻留 AI 进程关闭尚未确认".into()));
+                }
+                None
+            }
+            None => None,
+        };
+
+        let process = match reused {
+            Some(process) => process,
+            None => {
+                deadline.check()?;
+                let args = if resident { Vec::new() } else { files.args() };
+                let child = windows::launch(&spec.package_dir, &spec.entrypoint, &args)
+                    .map_err(|error| RunError::Process(format!("无法启动 AI 工具链：{error}")))?;
+                match Process::new(child, resident) {
+                    Ok(process) => process,
+                    Err((process, error)) => {
+                        if !self.close(process).0 {
+                            return Err(RunError::Process(format!("{error}，AI 进程关闭尚未确认")));
+                        }
+                        return Err(error);
+                    }
+                }
+            }
+        };
+
+        match input {
+            Some(input) => {
+                let mut response = resident_result(&process, input, request_id, deadline);
+                observed.exit_code = process.exit_code().ok().flatten();
+                if response.is_ok() && (deadline.cancelled)() {
+                    response = Err(RunError::Cancelled);
+                }
+                if response.is_ok() && idle_ready(&process) {
+                    (observed.stdout, observed.stderr) = process.excerpts();
+                    self.resident = Some((spec.clone(), process));
+                    return response;
+                }
+                let (closed, failure, stdout, stderr) = self.close(process);
+                observed.stdout = stdout;
+                observed.stderr = stderr;
+                if !closed {
+                    return Err(RunError::Process("驻留 AI 进程关闭尚未确认".into()));
+                }
+                match (response, failure) {
+                    (Ok(_), Some(error)) => Err(error),
+                    (response, _) => response,
+                }
+            }
+            None => {
+                let result = wait_exit(&process, deadline);
+                observed.exit_code = result
+                    .as_ref()
+                    .ok()
+                    .copied()
+                    .or_else(|| process.exit_code().ok().flatten());
+                // A descendant may still be writing response.json even
+                // when the root process has exited. Require the whole tree
+                // to be gone before reading the file.
+                let (closed, failure, stdout, stderr) = self.close(process);
+                observed.stdout = stdout;
+                observed.stderr = stderr;
+                if !closed {
+                    return Err(RunError::Process("AI 进程关闭尚未确认".into()));
+                }
+                let code = result?;
+                if let Some(error) = failure {
+                    return Err(error);
+                }
+                if code != 0 {
+                    return Err(RunError::Process(format!("AI 进程退出码为 {code}")));
+                }
+                if (deadline.cancelled)() {
+                    return Err(RunError::Cancelled);
+                }
+                read_response(&files.response, request_id)
+            }
+        }
+    }
+
+    fn close(&mut self, mut process: Process) -> (bool, Option<RunError>, String, String) {
+        let closed = process.stop();
+        let failure = process.failure();
+        let (stdout, stderr) = process.excerpts();
+        if !closed {
+            self.closing = Some(process);
+        }
+        (closed, failure, stdout, stderr)
+    }
+}
+
+#[derive(Default)]
+struct Observation {
+    exit_code: Option<i32>,
+    stdout: String,
+    stderr: String,
+}
+
+struct Deadline<'a> {
+    started: Instant,
+    timeout: Duration,
+    cancelled: &'a dyn Fn() -> bool,
+}
+
+impl Deadline<'_> {
+    fn check(&self) -> Result<(), RunError> {
+        if (self.cancelled)() {
+            return Err(RunError::Cancelled);
+        }
+        if self.started.elapsed() >= self.timeout {
+            return Err(RunError::Timeout);
+        }
+        Ok(())
+    }
+
+    fn pause(&self) {
+        thread::sleep(POLL_INTERVAL.min(self.timeout.saturating_sub(self.started.elapsed())));
+    }
+}
+
+struct RunFiles {
+    _directory: File,
+    request: PathBuf,
+    response: PathBuf,
+    artifacts: PathBuf,
+}
+
+impl RunFiles {
+    fn prepare(dir: &Path, request: &Value) -> Result<Self, RunError> {
+        if !dir.is_absolute() {
+            return Err(RunError::Process("AI 工作目录须为绝对路径".into()));
+        }
+        // The caller supplies a fresh trusted directory. Keep its own leaf
+        // pinned against rename, reparse points and deletion while in use.
+        let directory = OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(dir)
+            .map_err(file_error)?;
+        let metadata = directory.metadata().map_err(file_error)?;
+        if !metadata.is_dir() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(RunError::Process("AI 工作目录不是真实目录".into()));
+        }
+        let files = Self {
+            _directory: directory,
+            request: dir.join("request.json"),
+            response: dir.join("response.json"),
+            artifacts: dir.join("artifacts"),
+        };
+        match fs::symlink_metadata(&files.response) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(file_error(error)),
+            Ok(_) => return Err(RunError::Process("AI 工作目录已有旧响应文件".into())),
+        }
+        let request = encode(request)?;
+        fs::create_dir(&files.artifacts).map_err(file_error)?;
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&files.request)
+            .and_then(|mut file| file.write_all(&request))
+            .map_err(file_error)?;
+        Ok(files)
+    }
+
+    fn args(&self) -> Vec<OsString> {
+        vec![
+            "--request".into(),
+            self.request.as_os_str().to_owned(),
+            "--response".into(),
+            self.response.as_os_str().to_owned(),
+            "--artifacts-dir".into(),
+            self.artifacts.as_os_str().to_owned(),
+        ]
+    }
+}
+
+fn file_error(error: io::Error) -> RunError {
+    RunError::Process(format!("无法处理 AI 工作文件：{error}"))
+}
+
+fn request_id(request: &Value) -> Result<&str, RunError> {
+    if request["protocol_version"].as_u64() != Some(1) {
+        return Err(RunError::Protocol("AI 请求协议版本必须为 1".into()));
+    }
+    request["request_id"]
+        .as_str()
+        .filter(|value| !value.is_empty() && value.len() <= 256 && !value.contains('\0'))
+        .ok_or_else(|| RunError::Protocol("AI 请求编号无效".into()))
+}
+
+#[derive(Serialize)]
+struct AnalyzeMessage<'a> {
+    message_type: &'static str,
+    request_id: &'a str,
+    request: &'a Value,
+    artifacts_dir: &'a Path,
+}
+
+fn idle_ready(process: &Process) -> bool {
+    matches!(process.exit_code(), Ok(None))
+        && !process.stdout_ended()
+        && !process.partial_line()
+        && !process.decoding_line()
+        && process.failure().is_none()
+        && matches!(process.stdout.try_recv(), Err(TryRecvError::Empty))
+}
+
+fn wait_exit(process: &Process, deadline: &Deadline<'_>) -> Result<i32, RunError> {
+    loop {
+        deadline.check()?;
+        if let Some(error) = process.failure() {
+            return Err(error);
+        }
+        if let Some(exit) = process.exit_code()? {
+            return Ok(exit);
+        }
+        deadline.pause();
+    }
+}
+
+fn resident_result(
+    process: &Process,
+    input: Vec<u8>,
+    request_id: &str,
+    deadline: &Deadline<'_>,
+) -> Result<Value, RunError> {
+    deadline.check()?;
+    if !idle_ready(process) {
+        return Err(RunError::Protocol(
+            "驻留 AI 在接收请求前已输出数据或关闭".into(),
+        ));
+    }
+    let receipt = process.send(input)?;
+    let mut flushed = false;
+    let mut result: Option<(Value, Instant)> = None;
+    loop {
+        if (deadline.cancelled)() {
+            return Err(RunError::Cancelled);
+        }
+        if let Some(error) = process.failure() {
+            return Err(error);
+        }
+        if !flushed {
+            match receipt.try_recv() {
+                Ok(Ok(())) => flushed = true,
+                Err(TryRecvError::Empty) => {}
+                _ => return Err(RunError::Process("驻留 AI 未接收请求".into())),
+            }
+        }
+        let eof = match process.stdout.try_recv() {
+            Ok(line) => {
+                if result.is_some() {
+                    return Err(RunError::Protocol(
+                        "驻留 AI 在同一次请求中返回多条消息".into(),
+                    ));
+                }
+                deadline.check()?;
+                result = Some((decode_resident(&line, request_id)?, Instant::now()));
+                continue;
+            }
+            Err(TryRecvError::Empty) => false,
+            Err(TryRecvError::Disconnected) if result.is_some() => true,
+            Err(TryRecvError::Disconnected) => {
+                return Err(process
+                    .failure()
+                    .unwrap_or_else(|| RunError::Process("驻留 AI 未返回结果即关闭输出".into())));
+            }
+        };
+        if let Some((_, observed)) = &result {
+            if flushed
+                && !process.decoding_line()
+                && (eof
+                    || observed.elapsed() >= RESULT_FENCE
+                    || deadline.started.elapsed() >= deadline.timeout)
+            {
+                if process.partial_line() {
+                    return Err(RunError::Protocol(
+                        "驻留 AI 在结果后返回未完成的消息".into(),
+                    ));
+                }
+                if process.exit_code()?.is_some_and(|code| code != 0) {
+                    return Err(RunError::Process("驻留 AI 返回结果后异常退出".into()));
+                }
+                return Ok(result.expect("response was available").0);
+            }
+        }
+        deadline.check()?;
+        deadline.pause();
+    }
+}
+
+fn decode_resident(line: &[u8], expected: &str) -> Result<Value, RunError> {
+    let mut value: Value = serde_json::from_slice(line)
+        .map_err(|_| RunError::Protocol("驻留 AI 响应不是有效的 JSONL".into()))?;
+    let envelope = value
+        .as_object_mut()
+        .ok_or_else(|| RunError::Protocol("驻留 AI 响应须为 JSON 对象".into()))?;
+    if envelope.get("request_id").and_then(Value::as_str) != Some(expected) {
+        return Err(RunError::Protocol("驻留 AI 响应编号不匹配".into()));
+    }
+    match envelope.get("message_type").and_then(Value::as_str) {
+        Some("result") => {
+            let result = envelope
+                .remove("response")
+                .filter(Value::is_object)
+                .ok_or_else(|| RunError::Protocol("驻留 AI 响应缺少 response 对象".into()))?;
+            check_response(result, expected)
+        }
+        Some("error") => Err(RunError::Process(
+            envelope
+                .get("error")
+                .and_then(Value::as_str)
+                .filter(|value| !value.trim().is_empty())
+                .unwrap_or("驻留 AI 返回错误")
+                .chars()
+                .take(2_000)
+                .collect(),
+        )),
+        _ => Err(RunError::Protocol("驻留 AI 响应类型无效".into())),
+    }
+}
+
+fn check_response(value: Value, request_id: &str) -> Result<Value, RunError> {
+    if !value.is_object() {
+        return Err(RunError::InvalidOutput("AI 响应须为 JSON 对象".into()));
+    }
+    if value["protocol_version"].as_u64() != Some(1)
+        || value["request_id"].as_str() != Some(request_id)
+    {
+        return Err(RunError::Protocol(
+            "AI 响应的协议版本或请求编号不匹配".into(),
+        ));
+    }
+    Ok(value)
+}
+
+fn read_response(path: &Path, request_id: &str) -> Result<Value, RunError> {
+    let file = OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .map_err(|error| {
+            if error.kind() == io::ErrorKind::NotFound {
+                RunError::Protocol("AI 工具链未生成 response.json".into())
+            } else {
+                file_error(error)
+            }
+        })?;
+    let metadata = file.metadata().map_err(file_error)?;
+    if !metadata.is_file()
+        || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+        || metadata.len() > MAX_JSON_BYTES as u64
+    {
+        return Err(RunError::InvalidOutput("AI 响应文件类型或长度无效".into()));
+    }
+    let mut bytes = Vec::new();
+    file.take((MAX_JSON_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(file_error)?;
+    if bytes.len() > MAX_JSON_BYTES {
+        return Err(RunError::InvalidOutput("AI 响应文件过长".into()));
+    }
+    let response = serde_json::from_slice(&bytes)
+        .map_err(|_| RunError::InvalidOutput("AI 响应文件不是有效的 UTF-8 JSON".into()))?;
+    check_response(response, request_id)
+}
+
+fn encode(value: &impl Serialize) -> Result<Vec<u8>, RunError> {
+    let mut bytes = BoundedJson(Vec::new());
+    serde_json::to_writer(&mut bytes, value)
+        .map_err(|error| RunError::Process(format!("无法编码 AI 请求：{error}")))?;
+    Ok(bytes.0)
+}
+
+struct BoundedJson(Vec<u8>);
+
+impl Write for BoundedJson {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        if data.len() > MAX_JSON_BYTES - self.0.len() {
+            return Err(io::Error::other("AI 请求超出 JSON 大小限制"));
+        }
+        self.0.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resident_checks_both_request_ids_and_preserves_the_inner_response() {
+        let good = br#"{"message_type":"result","request_id":"r1","response":{"protocol_version":1,"request_id":"r1","ai_result":{"ai_label":"ok"}}}"#;
+        assert_eq!(
+            decode_resident(good, "r1").unwrap()["ai_result"]["ai_label"],
+            "ok"
+        );
+        assert!(matches!(
+            decode_resident(good, "r2"),
+            Err(RunError::Protocol(_))
+        ));
+        let stale = br#"{"message_type":"result","request_id":"r2","response":{"protocol_version":1,"request_id":"r1"}}"#;
+        assert!(matches!(
+            decode_resident(stale, "r2"),
+            Err(RunError::Protocol(_))
+        ));
+    }
+
+    #[test]
+    fn request_size_is_checked_during_serialization() {
+        assert!(encode(&"x".repeat(MAX_JSON_BYTES)).is_err());
+        assert_eq!(encode(&"x".repeat(12)).unwrap().len(), 14);
+    }
+}

@@ -1,0 +1,1798 @@
+//! Execute a frozen develop V1 AI toolchain on a verified recording.
+//! The registry revision describes the recipe. The deployment digest covers
+//! the executable and package bytes held for this invocation.
+
+use crate::{
+    ai_inference::{legacy_decision, parse_v1_response_fields},
+    ai_package_files::ProgramSources,
+    ai_runtime::{self, CommandSpec, ExecutionMode, RunError, Supervisor},
+    database,
+    develop_analysis_store::{requires_initial_ai, InitialAttempt, RegisteredAudio},
+    develop_capture_plan::freeze_toolchain,
+    develop_capture_recovery_rpc::AnalysisCaptureInput,
+    develop_run_judgment::develop_uuid,
+};
+use jingchen_backend::{
+    anchored_wav::AnchoredDirectory, develop_analysis_inputs::FrozenDevelopAnalysis,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::HashSet,
+    fs::{self, File, OpenOptions},
+    io::{Read, Write},
+    ops::Range,
+    os::windows::fs::{MetadataExt, OpenOptionsExt},
+    path::{Component, Path, PathBuf},
+    time::{Duration, Instant},
+};
+use windows_sys::Win32::Storage::FileSystem::{
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
+};
+
+type Error = (&'static str, String);
+type Result<T> = std::result::Result<T, Error>;
+const MAX_PROTOCOL_BYTES: usize = 256 * 1024;
+const MAX_TIMEOUT_MS: u64 = i32::MAX as u64;
+const EVIDENCE_SCHEMA: &str = "develop-ai-execution/v1";
+const INVALID_EVIDENCE: &str = "分析附件的 AI 试样、工具链或判定证据不一致";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AiDecision {
+    Pass,
+    Fail,
+}
+
+impl AiDecision {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Pass => "PASS",
+            Self::Fail => "FAIL",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ThresholdSource {
+    RequestParams,
+    ResponseExtra,
+    Default,
+}
+
+#[derive(Debug)]
+pub(crate) struct DevelopAiResult {
+    evidence: AiExecutionEvidence,
+    execution_mode: ExecutionMode,
+    pub(crate) decision: Option<AiDecision>,
+    pub(crate) score: Option<f64>,
+    pub(crate) label: Option<String>,
+    pub(crate) threshold: f64,
+    pub(crate) threshold_source: ThresholdSource,
+    pub(crate) channel_index: Option<u16>,
+    pub(crate) summary: Option<String>,
+    pub(crate) status: &'static str,
+    pub(crate) error_message: Option<&'static str>,
+    pub(crate) toolchain_id: String,
+    pub(crate) execution_revision: String,
+    pub(crate) deployment_sha256: String,
+}
+
+impl DevelopAiResult {
+    pub(crate) fn matches_attempt(&self, attempt: &InitialAttempt) -> bool {
+        self.evidence
+            .matches_scope(&attempt.audio, &attempt.attempt_id)
+    }
+
+    pub(crate) fn result_payload(&self) -> Value {
+        json!({
+            "status":self.status,"threshold":self.threshold,
+            "decision_threshold_source":self.threshold_source,
+            "score":self.score,"passed":self.decision.map(|result| result == AiDecision::Pass),
+            "ai_label":self.label,"channel_index":self.channel_index,
+            "error_message":self.error_message,"summary":self.summary,
+            "toolchain_id":self.toolchain_id,"execution_revision":self.execution_revision,
+            "execution_mode":self.execution_mode,
+            "deployment_sha256":self.deployment_sha256,
+            "evidence":self.evidence,
+        })
+    }
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct AiExecutionEvidence {
+    schema: String,
+    run_id: String,
+    audio_id: String,
+    attempt_id: String,
+    save_job_id: String,
+    source_identity: String,
+    content_revision: i64,
+    sample_rate_hz: u32,
+    channel_order: Vec<u16>,
+    window_start_frame: u64,
+    window_end_frame_exclusive: u64,
+    pcm16_sha256: String,
+}
+
+impl AiExecutionEvidence {
+    fn new(attempt: &InitialAttempt, specimen: &Specimen, digest: &[u8; 32]) -> Self {
+        let audio = &attempt.audio;
+        Self {
+            schema: EVIDENCE_SCHEMA.into(),
+            run_id: audio.run_id.clone(),
+            audio_id: audio.audio_id.clone(),
+            attempt_id: attempt.attempt_id.clone(),
+            save_job_id: audio.save_job_id.clone(),
+            source_identity: audio.source_identity.clone(),
+            content_revision: audio.content_revision,
+            sample_rate_hz: audio.sample_rate_hz,
+            channel_order: specimen.columns.clone(),
+            window_start_frame: specimen.frames.start,
+            window_end_frame_exclusive: specimen.frames.end,
+            pcm16_sha256: hex_digest(digest),
+        }
+    }
+
+    fn matches_scope(&self, audio: &RegisteredAudio, attempt_id: &str) -> bool {
+        self.schema == EVIDENCE_SCHEMA
+            && self.run_id == audio.run_id
+            && self.audio_id == audio.audio_id
+            && self.attempt_id == attempt_id
+            && self.save_job_id == audio.save_job_id
+            && self.source_identity == audio.source_identity
+            && self.content_revision == audio.content_revision
+            && self.sample_rate_hz == audio.sample_rate_hz
+    }
+}
+
+pub(crate) fn requires_ai(envelope: &Value) -> bool {
+    requires_initial_ai(envelope)
+}
+
+pub(crate) fn preflight(
+    config_db: &Path,
+    envelope: &Value,
+    cancelled: &impl Fn() -> bool,
+) -> Result<()> {
+    if !requires_ai(envelope) {
+        return Ok(());
+    }
+    let check = || check_cancelled(cancelled);
+    check()?;
+    let (toolchain, recipe) = frozen_recipe(envelope)?;
+    check_registered_recipe(config_db, toolchain, &recipe)?;
+    let package = ProgramSources::inspect(&recipe.package_dir, &|| check().is_err())
+        .map_err(|cause| check().err().unwrap_or_else(|| io_error(cause)))?;
+    let _pins = pin_deployment(&recipe, package, &check)?;
+    check_registered_recipe(config_db, toolchain, &recipe)?;
+    check()
+}
+
+pub(crate) fn required_toolchain(envelope: &Value) -> Result<&Value> {
+    frozen_recipe(envelope).map(|(toolchain, _)| toolchain)
+}
+
+fn frozen_recipe(envelope: &Value) -> Result<(&Value, Recipe)> {
+    let toolchain = &envelope["analysis"]["toolchain"];
+    if toolchain.is_null() {
+        let detail = envelope["config"]["ai_binding"]["detail"]
+            .as_str()
+            .filter(|text| !text.is_empty() && text.len() <= 160 && !text.contains('\0'))
+            .unwrap_or("本次录音要求 AI 分析，冻结工具链不可用");
+        return Err(error("ANALYSIS_AI_UNAVAILABLE", detail));
+    }
+    let recipe: Recipe = serde_json::from_value(toolchain.clone()).map_err(|_| {
+        error(
+            "ANALYSIS_AI_CONFIG",
+            "冻结的 AI 工具链快照不完整或执行模式不受支持",
+        )
+    })?;
+    if !valid_revision(&recipe.execution_revision) {
+        return Err(error(
+            "ANALYSIS_AI_REVISION",
+            "冻结 AI 版本需要按其原始指纹规则核对",
+        ));
+    }
+    if !crate::ai_settings::valid_id(&recipe.toolchain_id)
+        || !recipe.package_dir.is_absolute()
+        || !recipe.params.is_object()
+    {
+        return Err(error(
+            "ANALYSIS_AI_CONFIG",
+            "冻结 AI 工具链身份、程序目录或参数无效",
+        ));
+    }
+    recipe.timeout()?;
+    configured_threshold(&recipe.params)?;
+    Ok((toolchain, recipe))
+}
+
+#[derive(Deserialize)]
+pub(crate) struct SavedAiReview {
+    status: String,
+    threshold: Option<f64>,
+    decision_threshold_source: Option<ThresholdSource>,
+    score: Option<f64>,
+    passed: Option<bool>,
+    ai_label: Option<String>,
+    channel_index: Option<u16>,
+    error_message: Option<String>,
+    summary: Option<String>,
+    toolchain_id: Option<String>,
+    execution_revision: Option<String>,
+    execution_mode: Option<ExecutionMode>,
+    deployment_sha256: Option<String>,
+    evidence: Option<AiExecutionEvidence>,
+}
+
+impl SavedAiReview {
+    fn is_skipped(&self) -> bool {
+        self.status == "skipped"
+            && self.evidence.is_none()
+            && self.threshold.is_none()
+            && self.decision_threshold_source.is_none()
+            && self.score.is_none()
+            && self.passed.is_none()
+            && self.ai_label.is_none()
+            && self.channel_index.is_none()
+            && self.error_message.is_none()
+            && self.summary.is_none()
+            && self.toolchain_id.is_none()
+            && self.execution_revision.is_none()
+            && self.execution_mode.is_none()
+            && self.deployment_sha256.is_none()
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct VerifiedAiVerdict {
+    pub(crate) passed: bool,
+    pub(crate) score: Option<f64>,
+    pub(crate) channel_index: Option<u16>,
+}
+
+pub(crate) fn verify_saved_ai(
+    saved: Option<&SavedAiReview>,
+    audio: &RegisteredAudio,
+    attempt_id: &str,
+    envelope: &Value,
+    expected_pcm: Option<&[u8; 32]>,
+) -> std::result::Result<Option<VerifiedAiVerdict>, &'static str> {
+    if !requires_ai(envelope) {
+        return if saved.is_none_or(SavedAiReview::is_skipped) {
+            Ok(None)
+        } else {
+            Err(INVALID_EVIDENCE)
+        };
+    }
+    let saved = saved.ok_or(INVALID_EVIDENCE)?;
+    let evidence = saved.evidence.as_ref().ok_or(INVALID_EVIDENCE)?;
+    let (_, recipe) = frozen_recipe(envelope).map_err(|_| INVALID_EVIDENCE)?;
+    if saved.status != "success"
+        || saved.error_message.is_some()
+        || saved.toolchain_id.as_deref() != Some(recipe.toolchain_id.as_str())
+        || saved.execution_revision.as_deref() != Some(recipe.execution_revision.as_str())
+        || saved.execution_mode.unwrap_or(ExecutionMode::Resident) != recipe.execution_mode
+        || !saved.deployment_sha256.as_deref().is_some_and(is_sha256)
+        || !develop_uuid(attempt_id)
+        || !evidence.matches_scope(audio, attempt_id)
+        || !is_sha256(&evidence.pcm16_sha256)
+        || expected_pcm.is_some_and(|digest| evidence.pcm16_sha256 != hex_digest(digest))
+    {
+        return Err(INVALID_EVIDENCE);
+    }
+    let frames = registered_window(audio, envelope).ok_or(INVALID_EVIDENCE)?;
+    let specimen = Specimen::new(audio, envelope, frames).map_err(|_| INVALID_EVIDENCE)?;
+    if evidence.window_start_frame != specimen.frames.start
+        || evidence.window_end_frame_exclusive != specimen.frames.end
+        || evidence.channel_order != specimen.columns
+        || saved
+            .channel_index
+            .is_some_and(|index| !specimen.columns.contains(&index))
+    {
+        return Err(INVALID_EVIDENCE);
+    }
+    let configured = configured_threshold(&recipe.params).map_err(|_| INVALID_EVIDENCE)?;
+    let threshold = saved
+        .threshold
+        .filter(|value| (0.0..=1.0).contains(value))
+        .ok_or(INVALID_EVIDENCE)?;
+    let source = saved.decision_threshold_source.ok_or(INVALID_EVIDENCE)?;
+    let score = saved.score;
+    let threshold_matches = match (configured, source) {
+        (Some(configured), ThresholdSource::RequestParams) => {
+            configured.to_bits() == threshold.to_bits()
+                && score.is_some_and(|score| (0.0..=1.0).contains(&score))
+        }
+        (None, ThresholdSource::ResponseExtra) => true,
+        (None, ThresholdSource::Default) => threshold == 0.5,
+        _ => false,
+    };
+    let label = saved.ai_label.as_deref();
+    let decision = decide(
+        recipe.execution_mode,
+        configured.is_some(),
+        threshold,
+        score,
+        label,
+    )
+    .ok_or(INVALID_EVIDENCE)?;
+    let passed = decision == AiDecision::Pass;
+    if !threshold_matches
+        || score.is_some_and(|score| !score.is_finite())
+        || saved.passed != Some(passed)
+        || (configured.is_some() && label != Some(decision.label()))
+    {
+        return Err(INVALID_EVIDENCE);
+    }
+    Ok(Some(VerifiedAiVerdict {
+        passed,
+        score,
+        channel_index: saved.channel_index,
+    }))
+}
+
+fn registered_window(audio: &RegisteredAudio, envelope: &Value) -> Option<Range<u64>> {
+    let rate = f64::from(audio.sample_rate_hz);
+    let analysis = &envelope["analysis"];
+    let start = analysis["window_start_seconds"].as_f64()?;
+    let end = analysis["window_end_seconds"].as_f64()?;
+    if rate == 0.0 || start < 0.0 || end <= start || end > audio.frame_count as f64 / rate {
+        return None;
+    }
+    let start = (start * rate) as u64;
+    let end = ((end * rate) as u64).min(audio.frame_count);
+    (start < end).then_some(start..end)
+}
+
+#[derive(Default)]
+pub(crate) struct DevelopAiRunner {
+    supervisor: Supervisor,
+    invocation: Option<InvocationPins>,
+}
+
+impl DevelopAiRunner {
+    /// If termination is unconfirmed, this owner retains all path and file
+    /// pins. The attempt owner must keep it alive and retry shutdown.
+    pub(crate) fn shutdown(&mut self) -> bool {
+        if !self.supervisor.shutdown() {
+            return false;
+        }
+        self.invocation = None;
+        true
+    }
+
+    pub(crate) fn execute(
+        &mut self,
+        config_db: &Path,
+        runs_root: &Path,
+        source: &mut AnalysisCaptureInput,
+        attempt: &InitialAttempt,
+        remaining: Duration,
+        cancelled: impl Fn() -> bool + Send + Sync,
+    ) -> Result<DevelopAiResult> {
+        let started = Instant::now();
+        let check = || check_budget(started, remaining, &cancelled);
+        check()?;
+        if !self.shutdown() {
+            return Err(stop_pending());
+        }
+        if &attempt.audio != source.registered_audio()
+            || !develop_uuid(&attempt.attempt_id)
+            || !develop_uuid(&attempt.audio.run_id)
+            || !develop_uuid(&attempt.audio.audio_id)
+        {
+            return Err(error(
+                "ANALYSIS_AI_SOURCE",
+                "AI 执行与原运行、录音或尝试不一致",
+            ));
+        }
+        let frozen = FrozenDevelopAnalysis::decode(
+            source.pcm_facts(),
+            source.config_json(),
+            source.calibration_json(),
+        )
+        .map_err(|cause| error("ANALYSIS_AI_SOURCE", cause.to_string()))?;
+        let envelope: Value = serde_json::from_str(source.config_json())
+            .map_err(|_| error("ANALYSIS_AI_CONFIG", "冻结的 AI 配置 JSON 无效"))?;
+        let (toolchain, recipe) = frozen_recipe(&envelope)?;
+        check_registered_recipe(config_db, toolchain, &recipe)?;
+        let threshold = configured_threshold(&recipe.params)?;
+        let audio_digest = source
+            .verified_pcm_digest(&|| check().is_err())
+            .map_err(|cause| check().err().unwrap_or(cause))?;
+        let (audio_anchor, audio_pin) = pin_specimen(source)?;
+        let specimen = Specimen::new(&attempt.audio, &envelope, frozen.frame_range())?;
+        let request = specimen.request(attempt, &envelope, &recipe, &audio_digest.sha256)?;
+        check_size(&request, "AI 请求超出 256 KiB")?;
+        check()?;
+        let (work_dir, work_anchor) = create_work_dir(runs_root, &attempt.attempt_id)?;
+        let package =
+            ProgramSources::collect(&recipe.package_dir, &work_dir.join("request.json"), &|| {
+                check().is_err()
+            })
+            .map_err(|cause| check().err().unwrap_or_else(|| io_error(cause)))?;
+        let (command, mut deployment) = pin_deployment(&recipe, package, &check)?;
+        let deployment_sha256 = deployment.digest(&check)?;
+        check_registered_recipe(config_db, toolchain, &recipe)?;
+        check()?;
+        self.invocation = Some(InvocationPins {
+            _audio_anchor: audio_anchor,
+            _audio: audio_pin,
+            _work_anchor: work_anchor,
+            _deployment: deployment,
+        });
+        let timeout = recipe
+            .timeout()?
+            .min(remaining.saturating_sub(started.elapsed()));
+        let outcome = self
+            .supervisor
+            .run(&command, &work_dir, &request, timeout, &cancelled);
+        // Transfer the pins to this scope until the diagnostics have been
+        // saved. An unconfirmed process tree keeps all its pins.
+        if !self.supervisor.shutdown() {
+            return Err(stop_pending());
+        }
+        let _pins = self.invocation.take();
+        write_diagnostic(
+            &work_dir.join("transport.json"),
+            &json!({
+                "toolchain_id":recipe.toolchain_id,"execution_revision":recipe.execution_revision,
+                "execution_mode":recipe.execution_mode,
+                "deployment_sha256":deployment_sha256,"duration_ms":outcome.duration_ms,
+                "exit_code":outcome.exit_code,"stdout_excerpt":outcome.stdout_excerpt,
+                "stderr_excerpt":outcome.stderr_excerpt,
+            }),
+        )?;
+        let response = outcome.response.map_err(process_error)?;
+        // The supervisor verified the one-shot response file after its
+        // process tree exited. Only JSONL needs a separate saved response.
+        if recipe.execution_mode == ExecutionMode::Resident {
+            write_diagnostic(&work_dir.join("response.json"), &response)?;
+        }
+        check()?;
+        parse_response(
+            &response,
+            attempt,
+            &recipe,
+            AiExecutionEvidence::new(attempt, &specimen, &audio_digest.sha256),
+            threshold,
+            deployment_sha256,
+            &work_dir,
+        )
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Recipe {
+    toolchain_id: String,
+    execution_revision: String,
+    execution_mode: ExecutionMode,
+    entrypoint: String,
+    package_dir: PathBuf,
+    params: Value,
+    timeout_seconds: f64,
+}
+
+impl Recipe {
+    fn timeout(&self) -> Result<Duration> {
+        let millis = (self.timeout_seconds * 1000.0).round() as u64;
+        if !(1..=MAX_TIMEOUT_MS).contains(&millis) || millis as f64 / 1000.0 != self.timeout_seconds
+        {
+            return Err(error("ANALYSIS_AI_CONFIG", "冻结 AI 超时无效"));
+        }
+        Ok(Duration::from_millis(millis))
+    }
+}
+
+fn check_registered_recipe(config_db: &Path, frozen: &Value, recipe: &Recipe) -> Result<()> {
+    let timeout_ms = recipe.timeout()?.as_millis() as i64;
+    let mut db = database::open_configuration(config_db, true)
+        .map_err(|cause| error("ANALYSIS_AI_CONFIG", cause))?;
+    let tx = db.transaction().map_err(io_error)?;
+    // `freeze_toolchain` verifies the current registered recipe while taking
+    // the effective timeout from the accepted run, not a mutable binding.
+    let current = freeze_toolchain(&tx, &recipe.toolchain_id, Some(timeout_ms))
+        .map_err(|cause| error("ANALYSIS_AI_REVISION", cause))?;
+    if &current != frozen {
+        return Err(error(
+            "ANALYSIS_AI_REVISION",
+            "本机 AI 工具链已偏离录音时的冻结版本",
+        ));
+    }
+    tx.commit().map_err(io_error)?;
+    Ok(())
+}
+
+struct Specimen {
+    columns: Vec<u16>,
+    frames: Range<u64>,
+    offset_ms: u64,
+    duration_ms: u64,
+}
+
+impl Specimen {
+    fn new(audio: &RegisteredAudio, envelope: &Value, frames: Range<u64>) -> Result<Self> {
+        let columns: Vec<u16> =
+            serde_json::from_value(envelope["channel_mapping"]["channel_order"].clone())
+                .map_err(|_| error("ANALYSIS_AI_SOURCE", "无法核对 AI 试样声道映射"))?;
+        if columns.len() != usize::from(audio.channel_count) {
+            return Err(error("ANALYSIS_AI_SOURCE", "AI 试样声道与原录音不一致"));
+        }
+        let start = envelope["analysis"]["window_start_seconds"]
+            .as_f64()
+            .ok_or_else(window_error)?;
+        let end = envelope["analysis"]["window_end_seconds"]
+            .as_f64()
+            .ok_or_else(window_error)?;
+        let offset_ms = rounded_ms(start)?;
+        let duration_ms = rounded_ms(end - start)?;
+        let rate = f64::from(audio.sample_rate_hz);
+        let wire_start = offset_ms as f64 / 1000.0;
+        let wire_duration = duration_ms as f64 / 1000.0;
+        let wire_end = wire_start + wire_duration;
+        let start_frame = (wire_start * rate) as u64;
+        // A V1 consumer may only honor milliseconds. Never silently shift
+        // a sample when adding the duration before or after frame conversion.
+        if duration_ms == 0
+            || (start_frame..(wire_end * rate) as u64) != frames
+            || start_frame.checked_add((wire_duration * rate) as u64) != Some(frames.end)
+        {
+            return Err(window_error());
+        }
+        Ok(Self {
+            columns,
+            frames,
+            offset_ms,
+            duration_ms,
+        })
+    }
+
+    fn request(
+        &self,
+        attempt: &InitialAttempt,
+        envelope: &Value,
+        recipe: &Recipe,
+        digest: &[u8; 32],
+    ) -> Result<Value> {
+        let audio = &attempt.audio;
+        let logical_path = audio
+            .final_path
+            .to_str()
+            .ok_or_else(|| error("ANALYSIS_AI_SOURCE", "原录音路径不是有效的 Unicode"))?;
+        let channels: Vec<_> = (0..self.columns.len()).collect();
+        let channel_map: Vec<_> = self
+            .columns
+            .iter()
+            .enumerate()
+            .map(|(column, physical)| json!({"logical_channel":column,"source_channel":physical}))
+            .collect();
+        let mut window_info = json!({
+            "final_window_offset_ms":self.offset_ms,
+            "final_window_duration_ms":self.duration_ms,
+        });
+        if recipe.execution_mode == ExecutionMode::Oneshot {
+            window_info["window_overridden"] = json!(false);
+            window_info["default_window_offset_ms"] = json!(self.offset_ms);
+            window_info["default_window_duration_ms"] = json!(self.duration_ms);
+        }
+        Ok(json!({
+            "protocol_version":1,"request_id":attempt.attempt_id,"test_run_id":audio.run_id,
+            "toolchain_id":recipe.toolchain_id,"segments":[{
+                "segment_id":audio.audio_id,"role":"device_1","audio_path":logical_path,
+                "channels":channels,"source_channels":self.columns,"channel_map":channel_map,
+                "duration_ms":self.duration_ms,"sample_rate":audio.sample_rate_hz,
+                "metadata":{"window_start_frame":self.frames.start,
+                    "window_end_frame_exclusive":self.frames.end,"pcm16_sha256":hex_digest(digest)},
+            }],"context":{"config_id":audio.config_id,"workorder":envelope["workorder"]},
+            "params":recipe.params,"window_info":window_info,
+        }))
+    }
+}
+
+fn rounded_ms(seconds: f64) -> Result<u64> {
+    let value = (seconds * 1000.0).round_ties_even();
+    if !(0.0..u64::MAX as f64).contains(&value) {
+        return Err(window_error());
+    }
+    Ok(value as u64)
+}
+
+fn window_error() -> Error {
+    error(
+        "ANALYSIS_AI_WINDOW",
+        "AI 毫秒协议无法精确表示本次分析的起止帧",
+    )
+}
+
+struct InvocationPins {
+    _audio_anchor: AnchoredDirectory,
+    _audio: File,
+    _work_anchor: AnchoredDirectory,
+    _deployment: DeploymentPins,
+}
+
+fn pin_specimen(source: &AnalysisCaptureInput) -> Result<(AnchoredDirectory, File)> {
+    let logical = &source.registered_audio().final_path;
+    let parent = logical
+        .parent()
+        .ok_or_else(|| error("ANALYSIS_AI_SOURCE", "原录音没有所在目录"))?;
+    let leaf = logical
+        .file_name()
+        .ok_or_else(|| error("ANALYSIS_AI_SOURCE", "原录音缺少文件名"))?;
+    let anchor = AnchoredDirectory::open(parent).map_err(io_error)?;
+    if anchor.resolved_guid_directory().join(leaf) != source.verified_wav_path() {
+        return Err(error(
+            "ANALYSIS_AI_SOURCE",
+            "AI 使用的原录音路径已偏离持锁文件",
+        ));
+    }
+    // Keep an independent read-only handle through child teardown. The
+    // original recovery handle is still pinned while this handle is opened.
+    let pin = pin_file(source.verified_wav_path())?;
+    Ok((anchor, pin))
+}
+
+fn create_work_dir(root: &Path, attempt_id: &str) -> Result<(PathBuf, AnchoredDirectory)> {
+    let parent = root
+        .parent()
+        .ok_or_else(|| error("ANALYSIS_AI_IO", "AI 结果目录缺少上级目录"))?;
+    let leaf = root
+        .file_name()
+        .ok_or_else(|| error("ANALYSIS_AI_IO", "AI 结果目录无效"))?;
+    let ancestor = AnchoredDirectory::open(parent).map_err(io_error)?;
+    match fs::create_dir(ancestor.resolved_guid_directory().join(leaf)) {
+        Ok(()) => {}
+        Err(cause) if cause.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(cause) => return Err(io_error(cause)),
+    }
+    let inspected = AnchoredDirectory::open(root).map_err(io_error)?;
+    fs::create_dir(inspected.resolved_guid_directory().join(attempt_id)).map_err(io_error)?;
+    let path = root.join(attempt_id);
+    let anchor = AnchoredDirectory::open(&path).map_err(io_error)?;
+    Ok((path, anchor))
+}
+
+struct DeploymentPins {
+    package: ProgramSources,
+    _directories: Vec<AnchoredDirectory>,
+    program: File,
+    files: Vec<File>,
+}
+
+impl DeploymentPins {
+    fn digest(&mut self, check: &impl Fn() -> Result<()>) -> Result<String> {
+        let mut digest = Sha256::new();
+        digest.update(b"develop-ai-deployment-v1\0");
+        let program_bytes = self.program.metadata().map_err(io_error)?.len();
+        hash_file(
+            &mut digest,
+            "executable",
+            &mut self.program,
+            program_bytes,
+            check,
+        )?;
+        for ((relative, bytes), file) in self.package.files().iter().zip(&mut self.files) {
+            hash_file(&mut digest, relative, file, *bytes, check)?;
+        }
+        Ok(format!("{:x}", digest.finalize()))
+    }
+}
+
+fn pin_deployment(
+    recipe: &Recipe,
+    package: ProgramSources,
+    check: &impl Fn() -> Result<()>,
+) -> Result<(CommandSpec, DeploymentPins)> {
+    check()?;
+    let mut argv = ai_runtime::split_entrypoint(&recipe.entrypoint).map_err(io_error)?;
+    let executable = ai_runtime::executable_path(&argv[0]).map_err(io_error)?;
+    let executable = if executable.is_absolute() {
+        executable
+    } else {
+        // Bare names resolve only inside the declared package. An external
+        // interpreter must be an explicit absolute local path in the recipe.
+        let mut candidate = package.path().to_owned();
+        for part in executable.components() {
+            match part {
+                Component::CurDir => {}
+                Component::Normal(name) => candidate.push(name),
+                _ => return Err(error("ANALYSIS_AI_CONFIG", "AI 入口需指向本机明确路径")),
+            }
+        }
+        candidate
+    };
+    require_direct_program(&executable)?;
+    let executable_parent = executable
+        .parent()
+        .ok_or_else(|| error("ANALYSIS_AI_CONFIG", "AI 入口没有所在目录"))?;
+    let executable_anchor = AnchoredDirectory::open(executable_parent).map_err(io_error)?;
+    let program = pin_file(&executable)?;
+    let mut directories = vec![executable_anchor];
+    let mut parents = HashSet::new();
+    let mut files = Vec::with_capacity(package.files().len());
+    for (relative, _) in package.files() {
+        check()?;
+        if let Some((parent, _)) = relative.rsplit_once('/') {
+            if parents.insert(parent) {
+                directories
+                    .push(AnchoredDirectory::open(&package.path().join(parent)).map_err(io_error)?);
+            }
+        }
+        files.push(package.open(relative).map_err(io_error)?);
+    }
+    argv[0] = executable.into_os_string();
+    let wide = ai_runtime::command_line(&argv).map_err(io_error)?;
+    let entrypoint = String::from_utf16(&wide[..wide.len() - 1]).map_err(io_error)?;
+    let command = CommandSpec {
+        entrypoint,
+        package_dir: package.path().to_owned(),
+        mode: recipe.execution_mode,
+        identity: recipe.execution_revision.clone(),
+    };
+    Ok((
+        command,
+        DeploymentPins {
+            package,
+            _directories: directories,
+            program,
+            files,
+        },
+    ))
+}
+
+fn require_direct_program(path: &Path) -> Result<()> {
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| error("ANALYSIS_AI_CONFIG", "AI 入口程序名无效"))?;
+    let prefix = name
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .trim_end()
+        .to_ascii_uppercase();
+    let reserved_number = prefix
+        .strip_prefix("COM")
+        .or_else(|| prefix.strip_prefix("LPT"))
+        .is_some_and(|number| {
+            matches!(
+                number,
+                "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+            )
+        });
+    if reserved_number
+        || matches!(
+            prefix.as_str(),
+            "CMD"
+                | "COMMAND"
+                | "POWERSHELL"
+                | "PWSH"
+                | "CON"
+                | "PRN"
+                | "AUX"
+                | "NUL"
+                | "CONIN$"
+                | "CONOUT$"
+        )
+        || name.ends_with([' ', '.'])
+        || name.chars().any(|value| {
+            value.is_control() || matches!(value, ':' | '"' | '|' | '?' | '*' | '<' | '>')
+        })
+    {
+        return Err(error(
+            "ANALYSIS_AI_CONFIG",
+            "AI 入口须直接运行已配置的本机工具链程序",
+        ));
+    }
+    Ok(())
+}
+
+fn pin_file(path: &Path) -> Result<File> {
+    let file = OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .map_err(io_error)?;
+    let metadata = file.metadata().map_err(io_error)?;
+    if !metadata.is_file() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(error("ANALYSIS_AI_IO", "AI 输入需要本机普通文件"));
+    }
+    Ok(file)
+}
+
+fn hash_file(
+    digest: &mut Sha256,
+    name: &str,
+    file: &mut File,
+    expected: u64,
+    check: &impl Fn() -> Result<()>,
+) -> Result<()> {
+    digest.update((name.len() as u64).to_le_bytes());
+    digest.update(name.as_bytes());
+    digest.update(expected.to_le_bytes());
+    let mut bytes = 0u64;
+    let mut buffer = [0; 64 * 1024];
+    loop {
+        check()?;
+        let count = file.read(&mut buffer).map_err(io_error)?;
+        if count == 0 {
+            break;
+        }
+        bytes += count as u64;
+        if bytes > expected {
+            break;
+        }
+        digest.update(&buffer[..count]);
+    }
+    if bytes != expected {
+        return Err(error(
+            "ANALYSIS_AI_REVISION",
+            "AI 程序文件长度在部署核验期间发生变化",
+        ));
+    }
+    Ok(())
+}
+
+fn parse_response(
+    response: &Value,
+    attempt: &InitialAttempt,
+    recipe: &Recipe,
+    evidence: AiExecutionEvidence,
+    configured: Option<f64>,
+    deployment_sha256: String,
+    work_dir: &Path,
+) -> Result<DevelopAiResult> {
+    if response["protocol_version"].as_u64() != Some(1)
+        || response["request_id"].as_str() != Some(attempt.attempt_id.as_str())
+        || [
+            ("test_run_id", &attempt.audio.run_id),
+            ("audio_id", &attempt.audio.audio_id),
+            ("toolchain_id", &recipe.toolchain_id),
+        ]
+        .iter()
+        .any(|(key, expected)| {
+            response
+                .get(key)
+                .is_some_and(|value| value.as_str() != Some(expected.as_str()))
+        })
+    {
+        return Err(error(
+            "ANALYSIS_AI_PROTOCOL",
+            "AI 返回的协议或运行身份不一致",
+        ));
+    }
+    let result = response["ai_result"]
+        .as_object()
+        .ok_or_else(|| error("ANALYSIS_AI_PROTOCOL", "AI 回执缺少结果对象"))?;
+    let (label, summary, score) = match recipe.execution_mode {
+        ExecutionMode::Oneshot => {
+            let fields = parse_v1_response_fields(response, &attempt.attempt_id, work_dir)
+                .map_err(|(_, detail)| error("ANALYSIS_AI_PROTOCOL", detail))?;
+            (Some(fields.label), fields.summary, fields.score)
+        }
+        ExecutionMode::Resident => {
+            let score = result
+                .get("score")
+                .filter(|score| !score.is_null())
+                .map(|score| {
+                    score
+                        .as_f64()
+                        .filter(|score| score.is_finite())
+                        .ok_or_else(|| error("ANALYSIS_AI_PROTOCOL", "AI 分数需要有限数值"))
+                })
+                .transpose()?;
+            (
+                optional_text(result.get("ai_label"), 512)?,
+                optional_text(result.get("summary"), 4096)?,
+                score,
+            )
+        }
+    };
+    let extra = result.get("extra").filter(|value| value.is_object());
+    let channel_index = extra
+        .and_then(|extra| extra.get("channel_index"))
+        .filter(|value| !value.is_null())
+        .map(|channel| {
+            channel
+                .as_u64()
+                .and_then(|index| usize::try_from(index).ok())
+                .and_then(|index| evidence.channel_order.get(index).copied())
+                .ok_or_else(|| error("ANALYSIS_AI_PROTOCOL", "AI 报告了未参与本次试样的声道"))
+        })
+        .transpose()?;
+    let (threshold, threshold_source) = if let Some(value) = configured {
+        (value, ThresholdSource::RequestParams)
+    } else if let Some(value) = extra.and_then(|extra| probability(&extra["decision_threshold"])) {
+        (value, ThresholdSource::ResponseExtra)
+    } else {
+        (0.5, ThresholdSource::Default)
+    };
+    let score = if configured.is_some() {
+        score.filter(|value| (0.0..=1.0).contains(value))
+    } else {
+        score
+    };
+    let decision = decide(
+        recipe.execution_mode,
+        configured.is_some(),
+        threshold,
+        score,
+        label.as_deref(),
+    );
+    let label = if configured.is_some() {
+        decision.map(|value| value.label().to_owned())
+    } else {
+        label
+    };
+    Ok(DevelopAiResult {
+        evidence,
+        execution_mode: recipe.execution_mode,
+        decision,
+        score,
+        label,
+        threshold,
+        threshold_source,
+        channel_index,
+        summary,
+        status: if decision.is_some() {
+            "success"
+        } else {
+            "missing_score"
+        },
+        error_message: decision
+            .is_none()
+            .then_some("AI 返回缺少可用于本次判定的标签或分数"),
+        toolchain_id: recipe.toolchain_id.clone(),
+        execution_revision: recipe.execution_revision.clone(),
+        deployment_sha256,
+    })
+}
+
+fn decide(
+    mode: ExecutionMode,
+    override_label: bool,
+    threshold: f64,
+    score: Option<f64>,
+    label: Option<&str>,
+) -> Option<AiDecision> {
+    if !override_label {
+        if mode == ExecutionMode::Oneshot {
+            return label
+                .and_then(|label| legacy_decision(label, score, threshold))
+                .map(|passed| {
+                    if passed {
+                        AiDecision::Pass
+                    } else {
+                        AiDecision::Fail
+                    }
+                });
+        }
+        match label
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_uppercase()
+            .as_str()
+        {
+            "PASS" | "OK" => return Some(AiDecision::Pass),
+            "FAIL" | "NG" => return Some(AiDecision::Fail),
+            _ => {}
+        }
+    }
+    score.map(|score| {
+        if score >= threshold {
+            AiDecision::Pass
+        } else {
+            AiDecision::Fail
+        }
+    })
+}
+
+fn configured_threshold(params: &Value) -> Result<Option<f64>> {
+    match params.get("decision_threshold") {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => probability(value).map(Some).ok_or_else(|| {
+            error(
+                "ANALYSIS_AI_CONFIG",
+                "AI 判定阈值须为 0 到 1 之间的有限数值",
+            )
+        }),
+    }
+}
+
+fn probability(value: &Value) -> Option<f64> {
+    value.as_f64().filter(|value| (0.0..=1.0).contains(value))
+}
+
+fn optional_text(value: Option<&Value>, limit: usize) -> Result<Option<String>> {
+    match value {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => value
+            .as_str()
+            .filter(|text| text.len() <= limit && !text.contains('\0'))
+            .map(|text| Some(text.to_owned()))
+            .ok_or_else(|| error("ANALYSIS_AI_PROTOCOL", "AI 标签或摘要超限或类型无效")),
+    }
+}
+
+fn check_budget(
+    started: Instant,
+    remaining: Duration,
+    cancelled: &impl Fn() -> bool,
+) -> Result<()> {
+    check_cancelled(cancelled)?;
+    if started.elapsed() >= remaining {
+        Err(error("ANALYSIS_AI_TIMEOUT", "AI 分析超出剩余执行时间"))
+    } else {
+        Ok(())
+    }
+}
+
+fn check_cancelled(cancelled: &impl Fn() -> bool) -> Result<()> {
+    if cancelled() {
+        Err(error("ANALYSIS_AI_CANCELED", "AI 分析已取消"))
+    } else {
+        Ok(())
+    }
+}
+
+fn check_size(value: &Value, message: &'static str) -> Result<Vec<u8>> {
+    let bytes = serde_json::to_vec(value).map_err(io_error)?;
+    if bytes.len() > MAX_PROTOCOL_BYTES {
+        return Err(error("ANALYSIS_AI_PROTOCOL", message));
+    }
+    Ok(bytes)
+}
+
+fn write_diagnostic(path: &Path, value: &Value) -> Result<()> {
+    let bytes = check_size(value, "AI 回执或诊断超出 256 KiB")?;
+    let mut target = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .share_mode(FILE_SHARE_READ)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .map_err(io_error)?;
+    target
+        .write_all(&bytes)
+        .and_then(|()| target.sync_data())
+        .map_err(io_error)
+}
+
+fn hex_digest(digest: &[u8; 32]) -> String {
+    digest.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn is_sha256(digest: &str) -> bool {
+    digest.len() == 64
+        && digest
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn valid_revision(revision: &str) -> bool {
+    revision.strip_prefix("rust-sha256:").is_some_and(is_sha256)
+}
+
+fn stop_pending() -> Error {
+    error("ANALYSIS_AI_STOP_PENDING", "AI 进程关闭尚未确认")
+}
+
+fn process_error(cause: RunError) -> Error {
+    let code = match cause {
+        RunError::Cancelled => "ANALYSIS_AI_CANCELED",
+        RunError::Timeout => "ANALYSIS_AI_TIMEOUT",
+        RunError::Protocol(_) | RunError::InvalidOutput(_) => "ANALYSIS_AI_PROTOCOL",
+        RunError::Process(_) => "ANALYSIS_AI_PROCESS",
+    };
+    error(code, cause.to_string())
+}
+
+fn io_error(cause: impl std::fmt::Display) -> Error {
+    error("ANALYSIS_AI_IO", cause.to_string())
+}
+
+fn error(code: &'static str, detail: impl Into<String>) -> Error {
+    (code, detail.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        develop_analysis_store::AnalysisStore, develop_capture_recovery_rpc::open_analysis_capture,
+    };
+    use jingchen_backend::{
+        develop_capture_audio::{DevelopAudioSpec, DevelopAudioWriter, ProjectedChunk},
+        wav_store::WavSpec,
+    };
+    use rusqlite::{params, Connection};
+    use std::{sync::Arc, time::SystemTime};
+
+    const RUN: &str = "32b1c3d4-4a1e-4050-a7b0-123456789abc";
+    const AUDIO: &str = "32b1c3d4-4a1e-4050-a7b0-123456789abd";
+    const SAVE: &str = "32b1c3d4-4a1e-4050-a7b0-123456789abe";
+    const ATTEMPT: &str = "32b1c3d4-4a1e-4050-a7b0-123456789abf";
+
+    fn register_mock(
+        root: &Path,
+        package: &Path,
+        mode: ExecutionMode,
+        tool_params: &str,
+        timeout_ms: i64,
+    ) -> (PathBuf, Value) {
+        let python = PathBuf::from(std::env::var_os("JINGCHEN_AI_TEST_PYTHON").unwrap());
+        assert!(python.is_absolute());
+        let entrypoint =
+            ai_runtime::command_line(&[python.into_os_string(), "-I".into(), "mock.py".into()])
+                .unwrap();
+        let entrypoint = String::from_utf16(&entrypoint[..entrypoint.len() - 1]).unwrap();
+        let config_db = root.join("config.db");
+        let mut config = Connection::open(&config_db).unwrap();
+        config.execute_batch("CREATE TABLE managed_audio_input_table(hardware_id INTEGER);
+            CREATE TABLE test_config_table(config_id INTEGER,config_name TEXT);
+            CREATE TABLE channel_config_table(channel_config_id INTEGER,config_id INTEGER,channel_index INTEGER);
+            CREATE TABLE test_config_ai_binding_table(config_id INTEGER);
+            CREATE TABLE users_table(user_name TEXT,access_level TEXT,password TEXT);
+            CREATE TABLE ai_toolchain_table(toolchain_id TEXT, enabled INTEGER, entrypoint TEXT, package_dir TEXT,
+                execution_mode TEXT, protocol_version INTEGER, default_timeout_ms INTEGER,
+                params_json TEXT, version TEXT, updated_time TEXT);").unwrap();
+        let mode = serde_json::to_value(mode).unwrap();
+        config.execute("INSERT INTO ai_toolchain_table VALUES('local-mock',1,?1,?2,?3,1,?4,?5,'1','fixture')",
+            params![entrypoint,package.to_str().unwrap(),mode.as_str().unwrap(),timeout_ms,tool_params])
+            .unwrap();
+        let tx = config.transaction().unwrap();
+        let recipe = freeze_toolchain(&tx, "local-mock", Some(timeout_ms)).unwrap();
+        tx.commit().unwrap();
+        (config_db, recipe)
+    }
+
+    fn native_fixture(root: &Path, toolchain: Value) -> (AnalysisCaptureInput, InitialAttempt) {
+        native_fixture_with_limit(root, toolchain, None)
+    }
+
+    fn native_fixture_with_limit(
+        root: &Path,
+        toolchain: Value,
+        average_lower: Option<f64>,
+    ) -> (AnalysisCaptureInput, InitialAttempt) {
+        let run_db = root.join("run_v2.db");
+        let db = Connection::open(&run_db).unwrap();
+        db.execute_batch("PRAGMA application_id=1245924688; PRAGMA user_version=2;
+            CREATE TABLE run (run_id TEXT PRIMARY KEY, ingress_kind TEXT, trigger_source TEXT, state TEXT,
+                causal_revision INTEGER, config_id INTEGER, hardware_id INTEGER, config_snapshot_json TEXT,
+                hardware_snapshot_json TEXT, calibration_snapshot_json TEXT);
+            CREATE TABLE audio (audio_id TEXT UNIQUE, save_job_id TEXT UNIQUE, run_id TEXT UNIQUE,
+                source_kind TEXT, source_identity TEXT, content_revision INTEGER, final_path TEXT UNIQUE,
+                container_format TEXT, sample_rate_hz INTEGER, channel_count INTEGER, frame_count INTEGER,
+                duration_ms INTEGER, byte_size INTEGER, closed_verified_at TEXT, created_at TEXT);
+            CREATE TABLE analysis_attempt (attempt_id TEXT PRIMARY KEY);").unwrap();
+        let mut config = json!({"schema":"analysis-input/v1","workorder":{"sn":"synthetic"},
+            "config":{"config_id":32,"config_name":"fixture","input_hardware_device_id":42,
+                "input_device_samplerate":48000,"selected_channels":[7,2],
+                "channels":[{"channel_index":7},{"channel_index":2}]},
+            "channel_mapping":{"schema":"audio-channel-map/v1","channel_order":[7,2]},
+            "analysis":{"window_start_seconds":0.005,"window_end_seconds":0.015,
+                "algorithm_revision":"legacy-judgment/v1","execution_timeout_seconds":30.0,
+                "queue_timeout_seconds":null,"toolchain":toolchain}});
+        if let Some(limit) = average_lower {
+            config["config"]["channels"][0] = json!({"channel_index":7,"spl_weighting":"Z",
+                "spl_average_lower_enabled":true,"spl_average_lower_limit":limit});
+        }
+        let hardware = json!({"hardware_id":"42","alias":"fixture"});
+        let binding = json!({"hardware_id":"42","binding_revision":"7","sample_rate_hz":48000,"channel_count":8});
+        let calibration =
+            json!({"hardware_id":42,"calibration_revision":2,"channels":[[7,true,1,94.0]]});
+        let spec = DevelopAudioSpec {
+            run_id: RUN.into(),
+            audio_id: AUDIO.into(),
+            save_job_id: SAVE.into(),
+            source_identity: format!("cpal:42:7:{RUN}"),
+            source_generation: 42,
+            wav: WavSpec {
+                sample_rate: 48_000,
+                channels: 2,
+                expected_frames: 960,
+            },
+            source_channels: vec![7, 2],
+            context: json!({"config":config,"hardware":hardware,"binding":binding,
+                "calibration":calibration,"frame_origin":"resident_cursor"}),
+        };
+        let mut writer = DevelopAudioWriter::create(root, "TEST0001.WAV", spec, 32 * 1024).unwrap();
+        let identity = writer.identity().clone();
+        writer.activate(&identity).unwrap();
+        writer
+            .bind_window(
+                100,
+                json!({"mode":"resident_cursor","trigger_clock_verified":false}),
+            )
+            .unwrap();
+        writer
+            .append_projected(
+                ProjectedChunk {
+                    source_generation: 42,
+                    first_source_frame: 100,
+                    samples: Arc::from([0.125_f32, -0.25].repeat(960)),
+                },
+                &|| false,
+            )
+            .unwrap();
+        writer.seal_complete().unwrap();
+        drop(writer);
+        db.execute(
+            "INSERT INTO run VALUES(?1,'CAPTURED','MANUAL','ACTIVE',0,32,42,?2,?3,?4)",
+            params![
+                RUN,
+                config.to_string(),
+                json!({"managed_input":hardware,"native_binding":binding,
+                "capture_artifacts":identity})
+                .to_string(),
+                calibration.to_string()
+            ],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO audio VALUES(?1,?2,?3,'CAPTURED_AUDIO',?4,1,?5,'WAV_PCM',
+                48000,2,960,20,3884,'2026-01-01','2026-01-01')",
+            params![
+                AUDIO,
+                SAVE,
+                RUN,
+                identity.source_identity,
+                identity.logical_wav_path.to_str().unwrap()
+            ],
+        )
+        .unwrap();
+        let audio = AnalysisStore::new(&run_db)
+            .registered_audio(RUN, AUDIO)
+            .unwrap();
+        let verified = open_analysis_capture(&run_db, &audio, || false).unwrap();
+        (
+            verified,
+            InitialAttempt {
+                attempt_id: ATTEMPT.into(),
+                audio,
+                queued_at: SystemTime::now(),
+            },
+        )
+    }
+
+    #[test]
+    fn v1_window_keeps_the_frozen_half_open_frame_range() {
+        let root = tempfile::tempdir().unwrap();
+        let (source, attempt) = native_fixture(root.path(), Value::Null);
+        let mut envelope: Value = serde_json::from_str(source.config_json()).unwrap();
+        let exact = Specimen::new(&attempt.audio, &envelope, 240..720).unwrap();
+        assert_eq!(exact.columns, [7, 2]);
+        assert_eq!((exact.offset_ms, exact.duration_ms), (5, 10));
+        envelope["analysis"]["window_start_seconds"] = json!(0.00425);
+        assert_eq!(
+            Specimen::new(&attempt.audio, &envelope, 204..720)
+                .err()
+                .unwrap()
+                .0,
+            "ANALYSIS_AI_WINDOW"
+        );
+    }
+
+    #[test]
+    fn verdict_precedence_and_scope_follow_develop_without_fabricating_a_result() {
+        let root = tempfile::tempdir().unwrap();
+        let (source, attempt) = native_fixture(root.path(), Value::Null);
+        let envelope: Value = serde_json::from_str(source.config_json()).unwrap();
+        let specimen = Specimen::new(&attempt.audio, &envelope, 240..720).unwrap();
+        let recipe = Recipe {
+            toolchain_id: "local".into(),
+            execution_revision: "fixture".into(),
+            execution_mode: ExecutionMode::Resident,
+            entrypoint: String::new(),
+            package_dir: PathBuf::new(),
+            params: json!({}),
+            timeout_seconds: 1.0,
+        };
+        let mut response = json!({"protocol_version":1,"request_id":ATTEMPT,"ai_result":{
+            "ai_label":"OK","score":0.25,"summary":"reading","extra":{"decision_threshold":0.7,"channel_index":1}
+        }});
+        let parse = |response: &Value, threshold| {
+            parse_response(
+                response,
+                &attempt,
+                &recipe,
+                AiExecutionEvidence::new(&attempt, &specimen, &[1; 32]),
+                threshold,
+                "digest".into(),
+                root.path(),
+            )
+        };
+        let old = parse(&response, None).unwrap();
+        assert_eq!(old.decision, Some(AiDecision::Pass));
+        assert_eq!(old.channel_index, Some(2));
+        assert_eq!(old.threshold_source, ThresholdSource::ResponseExtra);
+        assert!(old.matches_attempt(&attempt));
+        let adjusted = parse(&response, Some(0.5)).unwrap();
+        assert_eq!(adjusted.decision, Some(AiDecision::Fail));
+        assert_eq!(adjusted.label.as_deref(), Some("FAIL"));
+        response["ai_result"]["score"] = Value::Null;
+        assert!(parse(&response, Some(0.5)).unwrap().decision.is_none());
+        response["ai_result"]["extra"]["channel_index"] = json!(3);
+        assert_eq!(
+            parse(&response, None).unwrap_err().0,
+            "ANALYSIS_AI_PROTOCOL"
+        );
+        response["ai_result"]["extra"]["channel_index"] = json!(1);
+        response["test_run_id"] = json!("different run");
+        assert_eq!(
+            parse(&response, None).unwrap_err().0,
+            "ANALYSIS_AI_PROTOCOL"
+        );
+    }
+
+    #[test]
+    fn projection_requires_original_attempt_and_all_configured_outcomes() {
+        use crate::develop_analysis_result::{project, project_with_ai, verify_published_ai};
+        use jingchen_backend::record_analysis::{CheckStatus, JudgmentMetric};
+
+        for (limit, label, expected_limit, expected) in [
+            (None, "OK", true, "PASS"),
+            (Some(20.0), "NG", true, "FAIL"),
+            (Some(180.0), "OK", false, "FAIL"),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let toolchain = json!({"toolchain_id":"local","execution_revision":format!("rust-sha256:{}", "a".repeat(64)),
+                "execution_mode":"resident_process","entrypoint":"tool.exe",
+                "package_dir":root.path(),"params":{},"timeout_seconds":1.0});
+            let (mut source, attempt) = native_fixture_with_limit(root.path(), toolchain, limit);
+            let envelope: Value = serde_json::from_str(source.config_json()).unwrap();
+            let (_, recipe) = frozen_recipe(&envelope).unwrap();
+            let frozen = FrozenDevelopAnalysis::decode(
+                source.pcm_facts(),
+                source.config_json(),
+                source.calibration_json(),
+            )
+            .unwrap();
+            let specimen = Specimen::new(&attempt.audio, &envelope, frozen.frame_range()).unwrap();
+            let digest = source.verified_pcm_digest(&|| false).unwrap().sha256;
+            let mut analysis = source
+                .with_verified_pcm(&|| false, |reader| {
+                    frozen.analyze_verified_pcm(reader, || false)
+                })
+                .unwrap()
+                .unwrap();
+            let response = |label: Option<&str>| {
+                parse_response(
+                    &json!({"protocol_version":1,"request_id":ATTEMPT,"ai_result":{
+                        "ai_label":label,"extra":{"channel_index":1}
+                    }}),
+                    &attempt,
+                    &recipe,
+                    AiExecutionEvidence::new(&attempt, &specimen, &digest),
+                    None,
+                    "b".repeat(64),
+                    root.path(),
+                )
+                .unwrap()
+            };
+            assert!(project(&analysis, 32, &envelope, 0.02).unwrap().is_none());
+            assert!(project_with_ai(&analysis, &attempt, &envelope, 0.02, None)
+                .unwrap()
+                .is_none());
+            assert!(
+                project_with_ai(&analysis, &attempt, &envelope, 0.02, Some(&response(None)))
+                    .unwrap()
+                    .is_none()
+            );
+            let ai = response(Some(label));
+            let mut wrong_attempt = attempt.clone();
+            wrong_attempt.attempt_id = RUN.into();
+            assert!(
+                project_with_ai(&analysis, &wrong_attempt, &envelope, 0.02, Some(&ai)).is_err()
+            );
+            if limit.is_some() {
+                let acoustic = analysis
+                    .judgment
+                    .checks
+                    .iter()
+                    .position(|check| check.metric != JudgmentMetric::Ai)
+                    .unwrap();
+                let previous = std::mem::replace(
+                    &mut analysis.judgment.checks[acoustic].status,
+                    CheckStatus::Unavailable,
+                );
+                assert!(
+                    project_with_ai(&analysis, &attempt, &envelope, 0.02, Some(&ai))
+                        .unwrap()
+                        .is_none()
+                );
+                analysis.judgment.checks[acoustic].status = previous;
+            }
+            let projected = project_with_ai(&analysis, &attempt, &envelope, 0.02, Some(&ai))
+                .unwrap()
+                .unwrap();
+            assert_eq!(projected.judgment, expected);
+            assert_eq!(projected.result["limit_pass"], expected_limit);
+            assert_eq!(projected.result["ai_pass"], label == "OK");
+            assert!(projected.result["ai_score"].is_null());
+            verify_published_ai(&projected.result, &attempt, projected.judgment).unwrap();
+            let mut old_resident = projected.result.clone();
+            old_resident["review"]["ai_result"]
+                .as_object_mut()
+                .unwrap()
+                .remove("execution_mode");
+            verify_published_ai(&old_resident, &attempt, projected.judgment).unwrap();
+            assert!(
+                verify_published_ai(&projected.result, &wrong_attempt, projected.judgment).is_err()
+            );
+            let mut altered = projected.result.clone();
+            altered["review"]["ai_result"]["evidence"]["window_start_frame"] = json!(239);
+            assert!(verify_published_ai(&altered, &attempt, projected.judgment).is_err());
+            let mut altered = projected.result.clone();
+            altered["review"]["ai_result"]["execution_revision"] = json!("wrong-revision");
+            assert!(verify_published_ai(&altered, &attempt, projected.judgment).is_err());
+            let mut altered = projected.result.clone();
+            altered["judgment_payload"]["ai_pass"] = json!(label != "OK");
+            assert!(verify_published_ai(&altered, &attempt, projected.judgment).is_err());
+            let saved: SavedAiReview =
+                serde_json::from_value(projected.result["review"]["ai_result"].clone()).unwrap();
+            assert!(verify_saved_ai(
+                Some(&saved),
+                &attempt.audio,
+                ATTEMPT,
+                &envelope,
+                Some(&digest)
+            )
+            .is_ok());
+            assert!(verify_saved_ai(
+                Some(&saved),
+                &attempt.audio,
+                ATTEMPT,
+                &envelope,
+                Some(&[0; 32])
+            )
+            .is_err());
+        }
+    }
+
+    #[test]
+    #[ignore = "requires explicit local interpreter path in JINGCHEN_AI_TEST_PYTHON"]
+    fn resident_mock_reads_only_the_disposable_verified_pcm_fixture() {
+        let root = tempfile::tempdir().unwrap();
+        let package = root.path().join("program");
+        fs::create_dir(&package).unwrap();
+        fs::write(package.join("mock.py"), r#"
+import hashlib, json, pathlib, sys, time, wave
+for line in sys.stdin:
+    message = json.loads(line)
+    assert message['message_type'] == 'analyze'
+    request = message['request']
+    assert message['request_id'] == request['request_id']
+    assert request['context']['workorder'] == {'sn': 'synthetic'}
+    assert request['window_info'] == {'final_window_offset_ms': 5, 'final_window_duration_ms': 10}
+    segment = request['segments'][0]
+    assert segment['channels'] == [0, 1]
+    assert segment['source_channels'] == [7, 2]
+    assert segment['channel_map'] == [{'logical_channel': 0, 'source_channel': 7}, {'logical_channel': 1, 'source_channel': 2}]
+    with wave.open(segment['audio_path'], 'rb') as recording:
+        assert (recording.getframerate(), recording.getnchannels(), recording.getnframes()) == (48000, 2, 960)
+        pcm = recording.readframes(960)
+    assert hashlib.sha256(pcm).hexdigest() == segment['metadata']['pcm16_sha256']
+    assert segment['metadata']['window_start_frame'] == 240
+    assert segment['metadata']['window_end_frame_exclusive'] == 720
+    for pinned in (segment['audio_path'], __file__):
+        try:
+            with open(pinned, 'r+b'):
+                pass
+        except PermissionError:
+            pass
+        else:
+            raise AssertionError('expected an active read-only pin')
+    if request['request_id'].endswith(('abc0', 'abc1')):
+        pathlib.Path(message['artifacts_dir'], 'waiting').touch()
+        time.sleep(10)
+    result = {'protocol_version': 1, 'request_id': request['request_id'],
+              'test_run_id': request['test_run_id'], 'audio_id': segment['segment_id'],
+              'ai_result': {'ai_label':'NG','score':0.9,'extra':{'channel_index':1}}}
+    print(json.dumps({'message_type':'result','request_id':request['request_id'],'response':result}), flush=True)
+"#).unwrap();
+        let (config_db, recipe) = register_mock(
+            root.path(),
+            &package,
+            ExecutionMode::Resident,
+            r#"{"decision_threshold":0.8}"#,
+            4000,
+        );
+        let (mut source, attempt) = native_fixture(root.path(), recipe);
+        let envelope: Value = serde_json::from_str(source.config_json()).unwrap();
+        preflight(&config_db, &envelope, &|| false).unwrap();
+        assert!(!root.path().join("ai_runs").exists());
+        let mut old_recipe = envelope.clone();
+        old_recipe["analysis"]["toolchain"]["execution_revision"] =
+            json!(format!("sha256:{}", "a".repeat(64)));
+        assert_eq!(
+            preflight(&config_db, &old_recipe, &|| false).unwrap_err().0,
+            "ANALYSIS_AI_REVISION"
+        );
+        let mut worker = DevelopAiRunner::default();
+        let result = worker
+            .execute(
+                &config_db,
+                &root.path().join("ai_runs"),
+                &mut source,
+                &attempt,
+                Duration::from_secs(10),
+                || false,
+            )
+            .unwrap();
+        assert!(worker.shutdown());
+        assert!(result.matches_attempt(&attempt));
+        assert_eq!(result.decision, Some(AiDecision::Pass));
+        assert_eq!(result.channel_index, Some(2));
+        assert_eq!(result.deployment_sha256.len(), 64);
+        assert_eq!(result.result_payload()["ai_label"], "PASS");
+        let saved: SavedAiReview = serde_json::from_value(result.result_payload()).unwrap();
+        let digest = source.verified_pcm_digest(&|| false).unwrap().sha256;
+        let verified = verify_saved_ai(
+            Some(&saved),
+            &attempt.audio,
+            ATTEMPT,
+            &envelope,
+            Some(&digest),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(verified.score, Some(0.9));
+        let evidence = root
+            .path()
+            .join("ai_runs")
+            .join(ATTEMPT)
+            .join("response.json");
+        let persisted: Value =
+            serde_json::from_str(&fs::read_to_string(evidence).unwrap()).unwrap();
+        assert_eq!(persisted["ai_result"]["ai_label"], "NG");
+
+        for (id, cancel, expected) in [
+            (
+                "32b1c3d4-4a1e-4050-a7b0-12345678abc0",
+                true,
+                "ANALYSIS_AI_CANCELED",
+            ),
+            (
+                "32b1c3d4-4a1e-4050-a7b0-12345678abc1",
+                false,
+                "ANALYSIS_AI_TIMEOUT",
+            ),
+        ] {
+            let pending = InitialAttempt {
+                attempt_id: id.into(),
+                ..attempt.clone()
+            };
+            let runs_root = root.path().join("ai_runs");
+            let marker = runs_root.join(id).join("artifacts").join("waiting");
+            let error = worker
+                .execute(
+                    &config_db,
+                    &runs_root,
+                    &mut source,
+                    &pending,
+                    Duration::from_secs(7),
+                    || cancel && marker.is_file(),
+                )
+                .unwrap_err();
+            assert!(marker.is_file(), "{error:?}");
+            assert_eq!(error.0, expected);
+            assert!(worker.shutdown());
+        }
+    }
+
+    #[test]
+    fn oneshot_keeps_legacy_decision_precedence_and_validates_v1_fields() {
+        let root = tempfile::tempdir().unwrap();
+        let (source, attempt) = native_fixture(root.path(), Value::Null);
+        let envelope: Value = serde_json::from_str(source.config_json()).unwrap();
+        let specimen = Specimen::new(&attempt.audio, &envelope, 240..720).unwrap();
+        let recipe = Recipe {
+            toolchain_id: "local".into(),
+            execution_revision: "fixture".into(),
+            execution_mode: ExecutionMode::Oneshot,
+            entrypoint: String::new(),
+            package_dir: PathBuf::new(),
+            params: json!({}),
+            timeout_seconds: 1.0,
+        };
+        let parse = |result, threshold| {
+            parse_response(
+                &json!({"protocol_version":1,"request_id":ATTEMPT,"ai_result":result}),
+                &attempt,
+                &recipe,
+                AiExecutionEvidence::new(&attempt, &specimen, &[1; 32]),
+                threshold,
+                "digest".into(),
+                root.path(),
+            )
+        };
+        for (result, configured, expected) in [
+            (
+                json!({"ai_label":"PASS","score":0.2}),
+                None,
+                Some(AiDecision::Fail),
+            ),
+            (
+                json!({"ai_label":"合格","score":0.2}),
+                None,
+                Some(AiDecision::Pass),
+            ),
+            (
+                json!({"ai_label":"合格","score":0.2}),
+                Some(0.5),
+                Some(AiDecision::Fail),
+            ),
+            (json!({"ai_label":"PASS"}), None, Some(AiDecision::Pass)),
+            (json!({"ai_label":"PASS"}), Some(0.5), None),
+            (json!({"ai_label":"OK"}), None, None),
+        ] {
+            assert_eq!(parse(result, configured).unwrap().decision, expected);
+        }
+        for malformed in [
+            json!({"score":0.9}),
+            json!({"ai_label":"PASS","score":null}),
+            json!({"ai_label":"PASS","artifacts":[{"relative_path":"../escape"}]}),
+        ] {
+            assert_eq!(
+                parse(malformed, None).unwrap_err().0,
+                "ANALYSIS_AI_PROTOCOL"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "requires explicit local interpreter path in JINGCHEN_AI_TEST_PYTHON"]
+    fn oneshot_mock_uses_v1_files_and_seals_the_mode_in_business_evidence() {
+        use crate::develop_analysis_result::{project_with_ai, verify_published_ai};
+
+        let root = tempfile::tempdir().unwrap();
+        let package = root.path().join("program");
+        fs::create_dir(&package).unwrap();
+        fs::write(package.join("mock.py"), r#"
+import argparse, hashlib, json, pathlib, sys, time, wave
+parser = argparse.ArgumentParser()
+for name in ('--request', '--response', '--artifacts-dir'):
+    parser.add_argument(name, type=pathlib.Path, required=True)
+paths = parser.parse_args()
+assert all(leaf.is_absolute() for leaf in (paths.request, paths.response, paths.artifacts_dir))
+assert not paths.response.exists()
+request = json.loads(paths.request.read_text(encoding='utf-8'))
+assert request['protocol_version'] == 1 and request['toolchain_id'] == 'local-mock'
+assert request['context']['config_id'] == 32 and request['context']['workorder']['sn'] == 'synthetic'
+assert request['window_info'] == {
+    'window_overridden': False, 'default_window_offset_ms': 5, 'default_window_duration_ms': 10,
+    'final_window_offset_ms': 5, 'final_window_duration_ms': 10}
+segment = request['segments'][0]
+assert segment['channels'] == [0, 1] and segment['source_channels'] == [7, 2]
+assert segment['channel_map'] == [{'logical_channel': 0, 'source_channel': 7}, {'logical_channel': 1, 'source_channel': 2}]
+with wave.open(segment['audio_path'], 'rb') as wav:
+    assert (wav.getframerate(), wav.getnchannels(), wav.getnframes()) == (48000, 2, 960)
+    pcm = wav.readframes(960)
+assert segment['metadata'] == {
+    'window_start_frame': 240, 'window_end_frame_exclusive': 720,
+    'pcm16_sha256': hashlib.sha256(pcm).hexdigest()}
+for pinned in (segment['audio_path'], __file__):
+    try:
+        with open(pinned, 'r+b'):
+            pass
+    except PermissionError:
+        pass
+    else:
+        raise AssertionError('expected an active read-only pin')
+(paths.artifacts_dir / 'checked.txt').write_text('isolated', encoding='utf-8')
+suffix = request['request_id'][-4:]
+if suffix in ('abc0', 'abc1'):
+    (paths.artifacts_dir / 'waiting').touch()
+    time.sleep(10)
+result = {'protocol_version': 1, 'request_id': request['request_id'],
+          'test_run_id': request['test_run_id'], 'audio_id': segment['segment_id'],
+          'ai_result': {'ai_label':'PASS','score':0.25,'extra':{'channel_index':1},
+                        'artifacts':[{'relative_path':'checked.txt'}]}}
+if suffix == 'abc3':
+    result['request_id'] = 'inconsistent'
+paths.response.write_text(json.dumps(result), encoding='utf-8')
+sys.exit(5 if suffix == 'abc2' else 0)
+"#).unwrap();
+        let (config_db, recipe) =
+            register_mock(root.path(), &package, ExecutionMode::Oneshot, "{}", 2500);
+        let (mut source, attempt) = native_fixture(root.path(), recipe);
+        let envelope: Value = serde_json::from_str(source.config_json()).unwrap();
+        let runs_root = root.path().join("ai_runs");
+        preflight(&config_db, &envelope, &|| false).unwrap();
+        assert!(!runs_root.exists());
+        let mut worker = DevelopAiRunner::default();
+        let result = worker
+            .execute(
+                &config_db,
+                &runs_root,
+                &mut source,
+                &attempt,
+                Duration::from_secs(8),
+                || false,
+            )
+            .unwrap();
+        assert!(worker.shutdown());
+        assert_eq!(result.decision, Some(AiDecision::Fail));
+        assert_eq!(result.channel_index, Some(2));
+        let work = runs_root.join(&attempt.attempt_id);
+        let transport: Value =
+            serde_json::from_slice(&fs::read(work.join("transport.json")).unwrap()).unwrap();
+        assert_eq!(transport["exit_code"], 0);
+        assert_eq!(transport["execution_mode"], "oneshot_process");
+        let raw: Value =
+            serde_json::from_slice(&fs::read(work.join("response.json")).unwrap()).unwrap();
+        assert_eq!(raw["ai_result"]["ai_label"], "PASS");
+
+        let frozen = FrozenDevelopAnalysis::decode(
+            source.pcm_facts(),
+            source.config_json(),
+            source.calibration_json(),
+        )
+        .unwrap();
+        let decoded = source
+            .with_verified_pcm(&|| false, |reader| {
+                frozen.analyze_verified_pcm(reader, || false)
+            })
+            .unwrap()
+            .unwrap();
+        let projected = project_with_ai(&decoded, &attempt, &envelope, 0.02, Some(&result))
+            .unwrap()
+            .unwrap();
+        assert_eq!(projected.judgment, "FAIL");
+        assert_eq!(projected.result["ai_score"], 0.25);
+        assert_eq!(
+            projected.result["review"]["ai_result"]["execution_mode"],
+            "oneshot_process"
+        );
+        verify_published_ai(&projected.result, &attempt, projected.judgment).unwrap();
+        for mode in [None, Some("resident_process")] {
+            let mut changed = projected.result.clone();
+            let report = changed["review"]["ai_result"].as_object_mut().unwrap();
+            if let Some(mode) = mode {
+                report.insert("execution_mode".into(), json!(mode));
+            } else {
+                report.remove("execution_mode");
+            }
+            assert!(verify_published_ai(&changed, &attempt, projected.judgment).is_err());
+        }
+
+        for (suffix, expected) in [
+            ("abc0", "ANALYSIS_AI_CANCELED"),
+            ("abc1", "ANALYSIS_AI_TIMEOUT"),
+            ("abc2", "ANALYSIS_AI_PROCESS"),
+            ("abc3", "ANALYSIS_AI_PROTOCOL"),
+        ] {
+            let pending = InitialAttempt {
+                attempt_id: format!("32b1c3d4-4a1e-4050-a7b0-12345678{suffix}"),
+                ..attempt.clone()
+            };
+            let marker = runs_root
+                .join(&pending.attempt_id)
+                .join("artifacts")
+                .join("waiting");
+            let error = worker
+                .execute(
+                    &config_db,
+                    &runs_root,
+                    &mut source,
+                    &pending,
+                    Duration::from_secs(8),
+                    || suffix == "abc0" && marker.is_file(),
+                )
+                .unwrap_err();
+            assert_eq!(error.0, expected, "{error:?}");
+            if matches!(suffix, "abc0" | "abc1") {
+                assert!(marker.is_file());
+            }
+            assert!(worker.shutdown());
+        }
+    }
+}

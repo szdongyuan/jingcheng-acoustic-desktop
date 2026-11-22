@@ -1,0 +1,662 @@
+//! Translate a frozen develop run and its registered PCM16 geometry into the
+//! existing acoustic analyzer, independently of attempt scheduling and storage.
+
+use std::collections::BTreeSet;
+use std::io::{Read, Seek};
+use std::ops::Range;
+
+use serde::Deserialize;
+use serde_json::{json, Map, Value};
+
+use crate::playback_wav::{Container, WavStream, MAX_CHANNELS};
+use crate::record_analysis::{self, AcousticFacts, AnalysisError, RecordAnalysis};
+
+const MAX_SNAPSHOT_BYTES: usize = 1024 * 1024;
+// Same aggregate lane scan allowance used for multichannel WAV review.
+const MAX_LANE_SCAN_SAMPLES: u128 = 384_000 * 3_600 * 2 * 2;
+
+/// Facts about one captured WAV from the associated, verified run/audio rows.
+#[derive(Clone, Copy, Debug)]
+pub struct RegisteredPcmFacts<'a> {
+    pub audio_id: &'a str,
+    pub config_id: i64,
+    pub hardware_id: u64,
+    pub sample_rate: u32,
+    pub channel_count: u16,
+    pub frame_count: u64,
+}
+
+#[derive(Debug)]
+pub struct FrozenDevelopAnalysis {
+    audio_id: String,
+    sample_rate: u32,
+    frame_count: u64,
+    source_channels: Vec<u16>,
+    frame_range: Range<u64>,
+    config: Value,
+    calibration: Value,
+    ai_required: bool,
+    execution_timeout_seconds: f64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FrozenEnvelope {
+    schema: String,
+    config: Value,
+    #[serde(rename = "workorder")]
+    _workorder: Map<String, Value>,
+    channel_mapping: CapturedChannelMap,
+    analysis: FrozenExecution,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CapturedChannelMap {
+    schema: String,
+    channel_order: Vec<u16>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FrozenExecution {
+    window_start_seconds: f64,
+    window_end_seconds: f64,
+    algorithm_revision: String,
+    execution_timeout_seconds: f64,
+    queue_timeout_seconds: Value,
+    toolchain: Value,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum CalibrationEnvelope {
+    Managed(ManagedCalibration),
+    Missing(MissingCalibration),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ManagedCalibration {
+    hardware_id: u64,
+    #[serde(rename = "calibration_revision")]
+    _calibration_revision: u64,
+    channels: Vec<(u16, bool, u64, Option<f64>)>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MissingCalibration {
+    #[serde(rename = "kind")]
+    _kind: MissingKind,
+}
+
+#[derive(Deserialize)]
+enum MissingKind {
+    #[serde(rename = "NONE")]
+    None,
+}
+
+impl FrozenDevelopAnalysis {
+    /// Decode the captured-audio envelope, preserving the physical channel
+    /// order and the original frozen endpoint-to-frame conversion.
+    pub fn decode(
+        facts: RegisteredPcmFacts<'_>,
+        config_envelope_json: &str,
+        calibration_json: &str,
+    ) -> Result<Self, AnalysisError> {
+        if facts.audio_id.is_empty()
+            || facts.config_id <= 0
+            || facts.hardware_id == 0
+            || facts.sample_rate == 0
+            || !(1..=MAX_CHANNELS).contains(&facts.channel_count)
+            || facts.frame_count == 0
+        {
+            return Err(AnalysisError::Unavailable("已登记录音的分析几何或身份无效"));
+        }
+        let envelope: FrozenEnvelope = decode_snapshot(config_envelope_json, "冻结分析配置无效")?;
+        let FrozenEnvelope {
+            schema,
+            config,
+            channel_mapping,
+            analysis,
+            ..
+        } = envelope;
+        if schema != "analysis-input/v1"
+            || config["config_id"].as_i64() != Some(facts.config_id)
+            || config["input_hardware_device_id"].as_u64() != Some(facts.hardware_id)
+            || config["input_device_samplerate"].as_f64() != Some(f64::from(facts.sample_rate))
+            || analysis.algorithm_revision != "legacy-judgment/v1"
+            || !positive(analysis.execution_timeout_seconds)
+            || !(analysis.queue_timeout_seconds.is_null()
+                || analysis
+                    .queue_timeout_seconds
+                    .as_f64()
+                    .is_some_and(positive))
+            || !(analysis.toolchain.is_null() || analysis.toolchain.is_object())
+        {
+            return Err(AnalysisError::Unavailable(
+                "冻结分析配置与录音身份或算法版本不一致",
+            ));
+        }
+        let source_channels = captured_channels(channel_mapping, &config, facts.channel_count)?;
+        let frame_range = frame_range(
+            analysis.window_start_seconds,
+            analysis.window_end_seconds,
+            facts.sample_rate,
+            facts.frame_count,
+        )?;
+        let channels = u128::from(facts.channel_count);
+        if u128::from(frame_range.end - frame_range.start) * channels * channels
+            > MAX_LANE_SCAN_SAMPLES
+        {
+            return Err(AnalysisError::Unavailable("录音分析区间超出多通道扫描容量"));
+        }
+        let calibration = decode_calibration(calibration_json, facts.hardware_id)?;
+        Ok(Self {
+            audio_id: facts.audio_id.to_owned(),
+            sample_rate: facts.sample_rate,
+            frame_count: facts.frame_count,
+            source_channels,
+            frame_range,
+            config,
+            calibration,
+            ai_required: !analysis.toolchain.is_null(),
+            execution_timeout_seconds: analysis.execution_timeout_seconds,
+        })
+    }
+
+    pub fn frame_range(&self) -> Range<u64> {
+        self.frame_range.clone()
+    }
+
+    /// Exact normalized length of the already validated native run window.
+    pub fn golden_window_frames(&self) -> u64 {
+        self.frame_range.end - self.frame_range.start
+    }
+
+    /// Whether a sound-channel limit actually requires a golden reference;
+    /// a chart-only overlay alone is not a required business comparison.
+    #[cfg(windows)]
+    pub fn has_required_goldens(&self) -> Result<bool, AnalysisError> {
+        crate::develop_goldens::has_required_goldens(&self.config, &self.source_channels)
+    }
+
+    /// Includes optional overlays; this performs no file I/O.
+    #[cfg(windows)]
+    pub fn has_requested_goldens(&self) -> Result<bool, AnalysisError> {
+        crate::develop_goldens::has_requested_goldens(&self.config, &self.source_channels)
+    }
+
+    /// Freeze before capture, then bind the returned evidence to the run.
+    #[cfg(windows)]
+    pub fn freeze_goldens(
+        &self,
+        managed_root: &std::path::Path,
+        cancelled: &impl Fn() -> bool,
+    ) -> Result<crate::develop_goldens::DevelopGoldens, AnalysisError> {
+        crate::develop_goldens::DevelopGoldens::freeze(
+            managed_root,
+            &self.config,
+            &self.source_channels,
+            self.sample_rate,
+            self.golden_window_frames(),
+            cancelled,
+        )
+    }
+
+    /// The evidence must come from this exact run's original capture owner.
+    #[cfg(windows)]
+    pub fn reopen_goldens(
+        &self,
+        managed_root: &std::path::Path,
+        evidence: &crate::develop_goldens::DevelopGoldenEvidence,
+        cancelled: &impl Fn() -> bool,
+    ) -> Result<crate::develop_goldens::DevelopGoldens, AnalysisError> {
+        crate::develop_goldens::DevelopGoldens::reopen(
+            managed_root,
+            &self.config,
+            &self.source_channels,
+            self.sample_rate,
+            self.golden_window_frames(),
+            evidence,
+            cancelled,
+        )
+    }
+
+    pub fn execution_timeout_seconds(&self) -> f64 {
+        self.execution_timeout_seconds
+    }
+
+    /// The caller must hold the original registered WAV against writes or
+    /// replacement and verify any available durable capture seal before
+    /// calling. This method revalidates the exact geometry and runs the pure
+    /// acoustic checks. It cannot publish an attempt, run AI or provide
+    /// independent frozen golden references.
+    pub fn analyze_verified_pcm(
+        &self,
+        source: impl Read + Seek,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<RecordAnalysis, AnalysisError> {
+        if cancelled() {
+            return Err(AnalysisError::Cancelled);
+        }
+        let mut wav = WavStream::open(source)?;
+        let info = wav.info();
+        if info.container != Container::Riff
+            || info.sample_rate != self.sample_rate
+            || usize::from(info.channels) != self.source_channels.len()
+            || info.frames != self.frame_count
+        {
+            return Err(AnalysisError::Unavailable(
+                "已登记录音与分析所需的 WAV 几何不一致",
+            ));
+        }
+        wav.restore_develop_pcm16_scale()?;
+        record_analysis::analyze_develop_pcm(
+            wav,
+            AcousticFacts {
+                audio_id: &self.audio_id,
+                sample_rate: self.sample_rate,
+                source_channels: &self.source_channels,
+                config: &self.config,
+                calibration: &self.calibration,
+            },
+            self.frame_range.clone(),
+            self.ai_required,
+            cancelled,
+        )
+    }
+
+    /// As above, with references previously frozen and retained for this run.
+    /// This does not create a business outcome or validate PLC timing.
+    #[cfg(windows)]
+    pub fn analyze_verified_pcm_with_goldens(
+        &self,
+        source: impl Read + Seek,
+        goldens: &mut crate::develop_goldens::DevelopGoldens,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<RecordAnalysis, AnalysisError> {
+        if cancelled() {
+            return Err(AnalysisError::Cancelled);
+        }
+        let mut wav = WavStream::open(source)?;
+        let info = wav.info();
+        if info.container != Container::Riff
+            || info.sample_rate != self.sample_rate
+            || usize::from(info.channels) != self.source_channels.len()
+            || info.frames != self.frame_count
+        {
+            return Err(AnalysisError::Unavailable(
+                "已登记录音与分析所需的 WAV 几何不一致",
+            ));
+        }
+        wav.restore_develop_pcm16_scale()?;
+        record_analysis::analyze_develop_pcm_with_goldens(
+            wav,
+            AcousticFacts {
+                audio_id: &self.audio_id,
+                sample_rate: self.sample_rate,
+                source_channels: &self.source_channels,
+                config: &self.config,
+                calibration: &self.calibration,
+            },
+            self.frame_range.clone(),
+            self.ai_required,
+            goldens,
+            cancelled,
+        )
+    }
+}
+
+fn decode_snapshot<T: serde::de::DeserializeOwned>(
+    text: &str,
+    error: &'static str,
+) -> Result<T, AnalysisError> {
+    if text.len() > MAX_SNAPSHOT_BYTES {
+        return Err(AnalysisError::Unavailable(error));
+    }
+    serde_json::from_str(text).map_err(|_| AnalysisError::Unavailable(error))
+}
+
+fn captured_channels(
+    mapping: CapturedChannelMap,
+    config: &Value,
+    wav_channels: u16,
+) -> Result<Vec<u16>, AnalysisError> {
+    let invalid = || AnalysisError::Unavailable("冻结物理通道与已登记 WAV 列不一致");
+    if mapping.schema != "audio-channel-map/v1"
+        || mapping.channel_order.len() != usize::from(wav_channels)
+    {
+        return Err(invalid());
+    }
+    let selected = mapping
+        .channel_order
+        .iter()
+        .copied()
+        .collect::<BTreeSet<_>>();
+    if selected.len() != mapping.channel_order.len() {
+        return Err(invalid());
+    }
+    let configured_selection = config["selected_channels"].as_array().ok_or_else(invalid)?;
+    if configured_selection.len() != selected.len()
+        || configured_selection
+            .iter()
+            .map(|channel| channel.as_u64().and_then(|value| u16::try_from(value).ok()))
+            .collect::<Option<BTreeSet<_>>>()
+            .as_ref()
+            != Some(&selected)
+    {
+        return Err(invalid());
+    }
+    let mut configured = BTreeSet::new();
+    for channel in config["channels"].as_array().ok_or_else(invalid)? {
+        let index = channel["channel_index"]
+            .as_u64()
+            .and_then(|value| u16::try_from(value).ok())
+            .ok_or_else(invalid)?;
+        if selected.contains(&index) && !configured.insert(index) {
+            return Err(invalid());
+        }
+    }
+    if configured != selected {
+        return Err(invalid());
+    }
+    Ok(mapping.channel_order)
+}
+
+fn positive(value: f64) -> bool {
+    value.is_finite() && value > 0.0
+}
+
+fn frame_range(start: f64, end: f64, rate: u32, frames: u64) -> Result<Range<u64>, AnalysisError> {
+    let rate = f64::from(rate);
+    if !start.is_finite() || start < 0.0 || !end.is_finite() || end <= start {
+        return Err(AnalysisError::Unavailable("冻结分析区间无效"));
+    }
+    if end > frames as f64 / rate {
+        return Err(AnalysisError::Unavailable("已登记录音未覆盖冻结分析区间"));
+    }
+    let start_frame = (start * rate) as u64;
+    let end_frame = ((end * rate) as u64).min(frames);
+    if start_frame >= end_frame {
+        return Err(AnalysisError::Unavailable("冻结分析区间不含完整样本帧"));
+    }
+    Ok(start_frame..end_frame)
+}
+
+/// Develop measures the calibration signal in dBFS and saves the difference
+/// from the reference dB SPL. Pressure-based DSP needs the linear Pa/V gain.
+pub fn managed_correction_pa_per_v(correction_db: f64) -> Option<f64> {
+    (-400.0..=400.0)
+        .contains(&correction_db)
+        .then(|| crate::dsp::REF_PRESSURE * 10.0_f64.powf(correction_db / 20.0))
+}
+
+fn decode_calibration(text: &str, hardware_id: u64) -> Result<Value, AnalysisError> {
+    let error = "冻结麦克风校准无效或与录音硬件不一致";
+    let calibration: CalibrationEnvelope = decode_snapshot(text, error)?;
+    let mut gains = Map::new();
+    if let CalibrationEnvelope::Managed(calibration) = calibration {
+        if calibration.hardware_id != hardware_id {
+            return Err(AnalysisError::Unavailable(error));
+        }
+        let mut seen = BTreeSet::new();
+        for (channel, trusted, _, correction_db) in calibration.channels {
+            if !seen.insert(channel) {
+                return Err(AnalysisError::Unavailable(error));
+            }
+            if let Some(gain) = correction_db
+                .filter(|_| trusted)
+                .and_then(managed_correction_pa_per_v)
+            {
+                gains.insert(
+                    format!("In{}", u32::from(channel) + 1),
+                    json!({ "deviation_value": gain }),
+                );
+            }
+        }
+    }
+    Ok(Value::Object(gains))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn managed_calibration_gives_the_standard_pressure_from_measured_dbfs() {
+        let rms = 0.1_f64;
+        let correction_db = 94.0 - 20.0 * rms.log10();
+        let pressure = managed_correction_pa_per_v(correction_db).unwrap() * rms;
+        assert!((20.0 * (pressure / crate::dsp::REF_PRESSURE).log10() - 94.0).abs() < 1e-10);
+        assert_eq!(
+            managed_correction_pa_per_v(0.0),
+            Some(crate::dsp::REF_PRESSURE)
+        );
+        assert!(managed_correction_pa_per_v(f64::NAN).is_none());
+    }
+
+    use super::*;
+    use crate::record_analysis::JudgmentStatus;
+    use std::io::Cursor;
+
+    fn facts() -> RegisteredPcmFacts<'static> {
+        RegisteredPcmFacts {
+            audio_id: "c00d1400-7c99-42d6-8cf3-7ee579d9377e",
+            config_id: 12,
+            hardware_id: 7,
+            sample_rate: 1000,
+            channel_count: 3,
+            frame_count: 6,
+        }
+    }
+
+    fn envelope() -> Value {
+        json!({
+            "schema": "analysis-input/v1",
+            "config": {
+                "config_id": 12, "input_hardware_device_id": 7,
+                "input_device_samplerate": 1000, "selected_channels": [0, 2, 4],
+                "analysis_window_offset_ms": 0, "analysis_duration": 0.006,
+                "channels": [
+                    {"channel_index": 0, "fft_nfft": 8, "stft_nfft": 4},
+                    {"channel_index": 2, "fft_nfft": 8, "stft_nfft": 4},
+                    {
+                        "channel_index": 4, "fft_nfft": 8, "stft_nfft": 4,
+                        "spl_weighting": "Z",
+                        "spl_average_lower_enabled": true, "spl_average_lower_limit": -10.0
+                    }
+                ]
+            },
+            "workorder": {},
+            "channel_mapping": {"schema": "audio-channel-map/v1", "channel_order": [4, 0, 2]},
+            "analysis": {
+                "window_start_seconds": 0.001, "window_end_seconds": 0.005,
+                "algorithm_revision": "legacy-judgment/v1", "execution_timeout_seconds": 30.0,
+                "queue_timeout_seconds": null, "toolchain": null
+            }
+        })
+    }
+
+    const CALIBRATION: &str = r#"{
+        "hardware_id":7,"calibration_revision":3,
+        "channels":[[0,false,1,2.5],[2,true,1,0.0],[4,true,3,-2.0]]
+    }"#;
+
+    fn pcm16() -> Cursor<Vec<u8>> {
+        let samples = [
+            5i16, 10, 500, 32767, 100, 50, 0, -100, 50, -32768, 200, 50, 0, -200, 50, 3, 333, 500,
+        ];
+        let bytes = (samples.len() * 2) as u32;
+        let mut wav = b"RIFF".to_vec();
+        wav.extend((36 + bytes).to_le_bytes());
+        wav.extend(b"WAVEfmt ");
+        wav.extend(16_u32.to_le_bytes());
+        wav.extend(1_u16.to_le_bytes());
+        wav.extend(3_u16.to_le_bytes());
+        wav.extend(1000_u32.to_le_bytes());
+        wav.extend(6000_u32.to_le_bytes());
+        wav.extend(6_u16.to_le_bytes());
+        wav.extend(16_u16.to_le_bytes());
+        wav.extend(b"data");
+        wav.extend(bytes.to_le_bytes());
+        for sample in samples {
+            wav.extend(sample.to_le_bytes());
+        }
+        Cursor::new(wav)
+    }
+
+    #[test]
+    fn captured_window_and_calibration_drive_real_dsp_on_physical_columns() {
+        let frozen =
+            FrozenDevelopAnalysis::decode(facts(), &envelope().to_string(), CALIBRATION).unwrap();
+        assert_eq!(frozen.frame_range(), 1..5);
+        assert_eq!(frozen.execution_timeout_seconds(), 30.0);
+        let measured = frozen.analyze_verified_pcm(pcm16(), || false).unwrap();
+        assert_eq!(measured.audio_data_id, facts().audio_id);
+        assert_eq!((measured.start_frame, measured.end_frame), (1, 5));
+        let channels = &measured.channels;
+        assert_eq!(
+            channels
+                .iter()
+                .map(|ch| ch.source_channel)
+                .collect::<Vec<_>>(),
+            [4, 0, 2]
+        );
+        assert!(channels[0].calibrated);
+        assert!(!channels[1].calibrated);
+        assert!(channels[2].calibrated);
+        assert_eq!(channels[0].waveform[0].max, 1.0);
+        assert_eq!(channels[0].waveform[2].min, -1.0);
+        assert_eq!(channels[1].waveform[0].max, 100.0 / 32767.0);
+        let expected_leq = 10.0 * 0.5_f64.log10() - 2.0;
+        assert!((channels[0].spl_leq_db.unwrap() - expected_leq).abs() < 1e-12);
+        assert!(channels[1].spl_leq_db.is_none());
+        assert!(channels[2].spl_leq_db.is_none());
+        assert_eq!(measured.judgment.status, JudgmentStatus::Ok);
+    }
+
+    #[test]
+    fn develop_pcm16_scale_isolated_from_ordinary_decoders_and_kept_in_prefixes() {
+        let mut wav = WavStream::open(pcm16()).unwrap();
+        let mut sample = [0.0; 1];
+        wav.seek_frame(1).unwrap();
+        wav.read_channel(0, &mut sample).unwrap();
+        assert_eq!(sample[0], 32767.0 / 32768.0);
+        wav.restore_develop_pcm16_scale().unwrap();
+        wav.with_prefix_cursor(|prefix| {
+            prefix.seek_frame(1).unwrap();
+            prefix.read_channel(0, &mut sample).unwrap();
+        })
+        .unwrap();
+        assert_eq!(sample[0], 1.0);
+        assert_eq!(wav.frames_read(), 2);
+    }
+
+    #[test]
+    fn frozen_ai_and_missing_calibration_block_automatic_authority() {
+        let mut config = envelope();
+        // Decode needs only the presence of the frozen toolchain here. It
+        // has no authority to execute it or to certify a combined verdict.
+        config["analysis"]["toolchain"] = json!({"toolchain_id": "frozen-toolchain"});
+        let frozen =
+            FrozenDevelopAnalysis::decode(facts(), &config.to_string(), CALIBRATION).unwrap();
+        assert_eq!(
+            frozen
+                .analyze_verified_pcm(pcm16(), || false)
+                .unwrap()
+                .judgment
+                .status,
+            JudgmentStatus::Unavailable
+        );
+        let frozen =
+            FrozenDevelopAnalysis::decode(facts(), &envelope().to_string(), r#"{"kind":"NONE"}"#)
+                .unwrap();
+        let result = frozen.analyze_verified_pcm(pcm16(), || false).unwrap();
+        assert!(result.channels[0].spl_leq_db.is_none());
+        assert_eq!(result.judgment.status, JudgmentStatus::Unavailable);
+    }
+
+    #[test]
+    fn invalid_or_different_capture_facts_fail_before_calculation() {
+        let mut snapshot = envelope();
+        snapshot["analysis"]["window_end_seconds"] = json!(0.009);
+        assert!(
+            FrozenDevelopAnalysis::decode(facts(), &snapshot.to_string(), CALIBRATION).is_err()
+        );
+        snapshot = envelope();
+        snapshot["channel_mapping"]["channel_order"] = json!([4, 0, 0]);
+        assert!(
+            FrozenDevelopAnalysis::decode(facts(), &snapshot.to_string(), CALIBRATION).is_err()
+        );
+
+        let frozen =
+            FrozenDevelopAnalysis::decode(facts(), &envelope().to_string(), CALIBRATION).unwrap();
+        let mut wrong_wav = pcm16();
+        wrong_wav.get_mut()[24..28].copy_from_slice(&2000_u32.to_le_bytes());
+        wrong_wav.get_mut()[28..32].copy_from_slice(&12000_u32.to_le_bytes());
+        assert!(frozen.analyze_verified_pcm(wrong_wav, || false).is_err());
+        assert!(matches!(
+            frozen.analyze_verified_pcm(pcm16(), || true),
+            Err(AnalysisError::Cancelled)
+        ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn frozen_pcm16_golden_matches_live_pcm_without_legacy_ninety_db_offset() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("REFERENCE.WAV");
+        let samples = [32767i16, 0, -32768, 0];
+        let bytes = (samples.len() * 2) as u32;
+        let mut wav = b"RIFF".to_vec();
+        wav.extend((36 + bytes).to_le_bytes());
+        wav.extend(b"WAVEfmt ");
+        wav.extend(16u32.to_le_bytes());
+        wav.extend(1u16.to_le_bytes());
+        wav.extend(1u16.to_le_bytes());
+        wav.extend(1000u32.to_le_bytes());
+        wav.extend(2000u32.to_le_bytes());
+        wav.extend(2u16.to_le_bytes());
+        wav.extend(16u16.to_le_bytes());
+        wav.extend(b"data");
+        wav.extend(bytes.to_le_bytes());
+        for sample in samples {
+            wav.extend(sample.to_le_bytes());
+        }
+        std::fs::write(&path, wav).unwrap();
+        let mut snapshot = envelope();
+        let channel = &mut snapshot["config"]["channels"][2];
+        channel["golden_sample_path"] = json!(path);
+        channel["golden_sample_source_channel"] = json!(0);
+        channel["golden_sample_start_sample"] = json!(0);
+        channel["golden_sample_num_samples"] = json!(4);
+        channel["golden_sample_start_ms"] = json!(0);
+        channel["golden_sample_duration_ms"] = json!(4);
+        channel["golden_sample_sample_rate"] = json!(1000);
+        channel["fft_golden_mode"] = json!("delta");
+        channel["fft_band_limits"] = json!([{"kind":"upper","points":[
+            {"freq":125.0,"limit":0.1},{"freq":500.0,"limit":0.1}]}]);
+        let frozen =
+            FrozenDevelopAnalysis::decode(facts(), &snapshot.to_string(), CALIBRATION).unwrap();
+        assert_eq!(frozen.golden_window_frames(), 4);
+        assert!(frozen.has_required_goldens().unwrap());
+        assert_eq!(
+            frozen
+                .analyze_verified_pcm(pcm16(), || false)
+                .unwrap()
+                .judgment
+                .status,
+            JudgmentStatus::Unavailable
+        );
+        let mut goldens = frozen.freeze_goldens(dir.path(), &|| false).unwrap();
+        let actual = frozen
+            .analyze_verified_pcm_with_goldens(pcm16(), &mut goldens, || false)
+            .unwrap();
+        assert_eq!(actual.judgment.status, JudgmentStatus::Ok);
+        let fft = actual.channels[0].fft.as_ref().unwrap();
+        assert_eq!(fft.golden_mode, Some("delta"));
+        let deltas: Vec<_> = fft.levels_db.iter().flatten().copied().collect();
+        assert!(!deltas.is_empty());
+        assert!(deltas.iter().all(|value| value.abs() < 1e-10), "{deltas:?}");
+    }
+}

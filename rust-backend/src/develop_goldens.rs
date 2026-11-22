@@ -1,0 +1,784 @@
+//! Frozen develop golden references for native capture.
+//!
+//! Freeze before capture and durably associate `evidence()` with that exact
+//! run. A digest newly obtained after recording is not evidence of the
+//! reference used at the trigger. Reopening requires that trusted evidence,
+//! and retains read-only file/ancestor pins for the full analysis lifetime.
+//! The caller supplies the trusted managed root, never one from a database row.
+
+#![cfg(windows)]
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io::{Read, Seek, SeekFrom},
+    path::Path,
+};
+
+use serde::{
+    de::{Error as _, SeqAccess, Visitor},
+    Deserialize, Deserializer, Serialize,
+};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+
+use crate::{
+    anchored_wav::{AnchoredDirectory, AnchoredReadWav},
+    golden_assets::MAX_GOLDEN_CLIP_FRAMES,
+    limit_judgment::{parse_json_tables, GoldenMode},
+    playback_wav::{Encoding, WavInfo, WavStream, MAX_CHANNELS},
+    record_analysis::{self, AnalysisError},
+};
+
+const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_TOTAL_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_SCOPE_BYTES: usize = 1024 * 1024;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DevelopGoldenEvidence {
+    pub version: u32,
+    pub scope_sha256: [u8; 32],
+    pub sample_rate: u32,
+    pub window_frames: u64,
+    #[serde(deserialize_with = "bounded_channels")]
+    pub source_channels: Vec<u16>,
+    #[serde(deserialize_with = "bounded_references")]
+    pub references: Vec<DevelopGoldenReference>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DevelopGoldenReference {
+    pub channel_index: u16,
+    pub file_bytes: u64,
+    pub file_sha256: [u8; 32],
+}
+
+fn bounded_channels<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Vec<u16>, D::Error> {
+    bounded_vec(deserializer)
+}
+
+fn bounded_references<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Vec<DevelopGoldenReference>, D::Error> {
+    bounded_vec(deserializer)
+}
+
+fn bounded_vec<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+    deserializer: D,
+) -> std::result::Result<Vec<T>, D::Error> {
+    struct Items<T>(std::marker::PhantomData<T>);
+    impl<'de, T: Deserialize<'de>> Visitor<'de> for Items<T> {
+        type Value = Vec<T>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "at most {MAX_CHANNELS} golden evidence entries")
+        }
+        fn visit_seq<A: SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> std::result::Result<Self::Value, A::Error> {
+            let mut items = Vec::new();
+            while let Some(item) = seq.next_element()? {
+                if items.len() == usize::from(MAX_CHANNELS) {
+                    return Err(A::Error::custom("golden evidence too large"));
+                }
+                items.push(item);
+            }
+            Ok(items)
+        }
+    }
+    deserializer.deserialize_seq(Items(std::marker::PhantomData))
+}
+
+struct PinnedReference {
+    channel_index: u16,
+    frames: usize,
+    file: AnchoredReadWav,
+}
+
+pub struct DevelopGoldens {
+    evidence: DevelopGoldenEvidence,
+    references: Vec<PinnedReference>,
+}
+
+impl std::fmt::Debug for DevelopGoldens {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DevelopGoldens")
+            .field("evidence", &self.evidence)
+            .finish_non_exhaustive()
+    }
+}
+
+impl DevelopGoldens {
+    /// Freeze only the reference facts and handles; no mutable configuration
+    /// is reread. Optional overlays absent here remain absent after restart.
+    /// Missing required references are returned as unavailable, not PASS.
+    pub fn freeze(
+        managed_root: &Path,
+        config: &Value,
+        source_channels: &[u16],
+        sample_rate: u32,
+        window_frames: u64,
+        cancelled: &impl Fn() -> bool,
+    ) -> Result<Self, AnalysisError> {
+        Self::prepare(
+            managed_root,
+            config,
+            source_channels,
+            sample_rate,
+            window_frames,
+            None,
+            cancelled,
+        )
+    }
+
+    /// Reopen against evidence stored by the original capture owner. Callers
+    /// must establish the evidence's run association independently.
+    pub fn reopen(
+        managed_root: &Path,
+        config: &Value,
+        source_channels: &[u16],
+        sample_rate: u32,
+        window_frames: u64,
+        expected: &DevelopGoldenEvidence,
+        cancelled: &impl Fn() -> bool,
+    ) -> Result<Self, AnalysisError> {
+        Self::prepare(
+            managed_root,
+            config,
+            source_channels,
+            sample_rate,
+            window_frames,
+            Some(expected),
+            cancelled,
+        )
+    }
+
+    pub fn evidence(&self) -> &DevelopGoldenEvidence {
+        &self.evidence
+    }
+
+    fn prepare(
+        managed_root: &Path,
+        config: &Value,
+        source_channels: &[u16],
+        sample_rate: u32,
+        window_frames: u64,
+        expected: Option<&DevelopGoldenEvidence>,
+        cancelled: &impl Fn() -> bool,
+    ) -> Result<Self, AnalysisError> {
+        check_cancelled(cancelled)?;
+        let (scope_sha256, requests) = scope(config, source_channels, sample_rate, window_frames)?;
+        if !requests.is_empty() && !managed_root.is_absolute() {
+            return Err(unavailable("黄金样本受管目录必须使用可信绝对路径"));
+        }
+        if let Some(expected) = expected {
+            if expected.version != 1
+                || expected.scope_sha256 != scope_sha256
+                || expected.sample_rate != sample_rate
+                || expected.window_frames != window_frames
+                || expected.source_channels != source_channels
+                || expected.references.len() > usize::from(MAX_CHANNELS)
+            {
+                return Err(unavailable("黄金样本凭据与冻结配置或窗口不一致"));
+            }
+        }
+        let mut remaining = BTreeMap::new();
+        if let Some(expected) = expected {
+            for item in &expected.references {
+                if item.file_bytes == 0
+                    || item.file_bytes > MAX_FILE_BYTES
+                    || remaining.insert(item.channel_index, item).is_some()
+                {
+                    return Err(unavailable("黄金样本凭据重复或超限"));
+                }
+            }
+        }
+        let mut evidence = DevelopGoldenEvidence {
+            version: 1,
+            scope_sha256,
+            sample_rate,
+            window_frames,
+            source_channels: source_channels.to_vec(),
+            references: Vec::new(),
+        };
+        let mut references = Vec::new();
+        let mut total_bytes = 0u64;
+        for request in requests {
+            check_cancelled(cancelled)?;
+            let previous = remaining.remove(&request.index);
+            if expected.is_some() && previous.is_none() {
+                if request.required {
+                    return Err(unavailable("本次运行没有必要黄金样本的冻结凭据"));
+                }
+                continue;
+            }
+            let opened = open_reference(
+                managed_root,
+                request.channel,
+                config,
+                sample_rate,
+                window_frames,
+                MAX_TOTAL_BYTES - total_bytes,
+                cancelled,
+            );
+            let (reference, item) = match opened {
+                Ok(value) => value,
+                Err(AnalysisError::Cancelled) => return Err(AnalysisError::Cancelled),
+                Err(_) if !request.required && expected.is_none() => continue,
+                Err(error) => return Err(error),
+            };
+            if previous.is_some_and(|old| old != &item) {
+                return Err(unavailable("黄金样本内容与本次录音前的凭据不一致"));
+            }
+            total_bytes = total_bytes
+                .checked_add(item.file_bytes)
+                .filter(|bytes| *bytes <= MAX_TOTAL_BYTES)
+                .ok_or_else(|| unavailable("黄金样本总读取量超出容量"))?;
+            references.push(reference);
+            evidence.references.push(item);
+        }
+        if !remaining.is_empty()
+            || expected.is_some_and(|expected| expected.references != evidence.references)
+        {
+            return Err(unavailable("黄金样本凭据与原通道顺序不一致"));
+        }
+        check_cancelled(cancelled)?;
+        Ok(Self {
+            evidence,
+            references,
+        })
+    }
+
+    pub(crate) fn validate_context(
+        &self,
+        config: &Value,
+        source_channels: &[u16],
+        sample_rate: u32,
+        window_frames: u64,
+    ) -> Result<(), AnalysisError> {
+        let (scope_sha256, _) = scope(config, source_channels, sample_rate, window_frames)?;
+        if self.evidence.version != 1
+            || self.evidence.scope_sha256 != scope_sha256
+            || self.evidence.sample_rate != sample_rate
+            || self.evidence.window_frames != window_frames
+            || self.evidence.source_channels != source_channels
+        {
+            return Err(unavailable("黄金样本与当前冻结分析不一致"));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn load(
+        &mut self,
+        channel: &Value,
+        config: &Value,
+        sample_rate: u32,
+        window_frames: usize,
+        cancelled: &impl Fn() -> bool,
+    ) -> Result<Vec<f64>, AnalysisError> {
+        check_cancelled(cancelled)?;
+        let index = channel["channel_index"]
+            .as_u64()
+            .and_then(|value| u16::try_from(value).ok())
+            .ok_or_else(|| unavailable("黄金样本通道无效"))?;
+        let (_, frames) = record_analysis::validate_develop_golden_binding(
+            channel,
+            config,
+            sample_rate,
+            window_frames as u64,
+        )?;
+        let reference = self
+            .references
+            .iter_mut()
+            .find(|reference| reference.channel_index == index)
+            .ok_or_else(|| unavailable("本次运行未冻结该黄金样本"))?;
+        if reference.frames != frames {
+            return Err(unavailable("黄金样本帧数已变化"));
+        }
+        reference
+            .file
+            .seek(SeekFrom::Start(0))
+            .map_err(|_| unavailable("无法重新读取黄金样本"))?;
+        let mut wav = WavStream::open(&mut reference.file)?;
+        let info = wav.info();
+        validate_wav(info, sample_rate, frames)?;
+        let mut samples = Vec::new();
+        samples
+            .try_reserve_exact(frames)
+            .map_err(|_| unavailable("无法为黄金样本分配内存"))?;
+        samples.resize(frames, 0.0);
+        let mut offset = 0;
+        while offset < frames {
+            check_cancelled(cancelled)?;
+            let end = (offset + 4096).min(frames);
+            let got = wav.read_frames(&mut samples[offset..end])?;
+            if got == 0 {
+                return Err(unavailable("黄金样本提前结束"));
+            }
+            for value in &mut samples[offset..offset + got] {
+                *value = develop_normalized_sample(*value, info)?;
+            }
+            offset += got;
+        }
+        check_cancelled(cancelled)?;
+        Ok(samples)
+    }
+}
+
+struct Request<'a> {
+    index: u16,
+    channel: &'a Value,
+    required: bool,
+}
+
+/// True only when an enabled golden mode actually participates in a configured
+/// sound-channel spectral limit. Overlay-only references remain optional.
+pub fn has_required_goldens(
+    config: &Value,
+    source_channels: &[u16],
+) -> Result<bool, AnalysisError> {
+    Ok(requests(config, source_channels)?
+        .iter()
+        .any(|request| request.required))
+}
+
+/// True for any recognized reference mode or requested display overlay.
+/// This only inspects the frozen in-memory configuration, without file I/O.
+pub fn has_requested_goldens(
+    config: &Value,
+    source_channels: &[u16],
+) -> Result<bool, AnalysisError> {
+    Ok(!requests(config, source_channels)?.is_empty())
+}
+
+fn requests<'a>(
+    config: &'a Value,
+    source_channels: &[u16],
+) -> Result<Vec<Request<'a>>, AnalysisError> {
+    if source_channels.is_empty() || source_channels.len() > usize::from(MAX_CHANNELS) {
+        return Err(unavailable("黄金样本通道数量无效"));
+    }
+    let mut unique = BTreeSet::new();
+    if source_channels.iter().any(|index| !unique.insert(*index)) {
+        return Err(unavailable("黄金样本通道重复"));
+    }
+    let selected = config["selected_channels"]
+        .as_array()
+        .ok_or_else(|| unavailable("冻结选中通道无效"))?;
+    let selected_set = selected
+        .iter()
+        .map(|value| value.as_u64().and_then(|value| u16::try_from(value).ok()))
+        .collect::<Option<BTreeSet<_>>>();
+    if selected.len() != source_channels.len() || selected_set.as_ref() != Some(&unique) {
+        return Err(unavailable("黄金样本通道与录音不一致"));
+    }
+    let rows = config["channels"]
+        .as_array()
+        .ok_or_else(|| unavailable("冻结通道配置无效"))?;
+    let vibration = config["vibration_view_channel_index"].as_u64();
+    let mut output = Vec::new();
+    for &index in source_channels {
+        let mut matching = rows
+            .iter()
+            .filter(|row| row["channel_index"].as_u64() == Some(u64::from(index)));
+        let channel = matching
+            .next()
+            .ok_or_else(|| unavailable("黄金样本通道配置缺失"))?;
+        if matching.next().is_some() {
+            return Err(unavailable("黄金样本通道配置重复"));
+        }
+        let mut requested = false;
+        let mut required = false;
+        for (mode_key, overlay_key, limits_key) in [
+            (
+                "fft_golden_mode",
+                "fft_show_golden_overlay",
+                "fft_band_limits",
+            ),
+            (
+                "oct_golden_mode",
+                "oct_show_golden_overlay",
+                "oct_band_limits",
+            ),
+        ] {
+            let mode = record_analysis::develop_golden_mode(channel.get(mode_key));
+            let active = mode != GoldenMode::Off;
+            requested |= active || channel[overlay_key].as_bool() == Some(true);
+            if active && vibration != Some(u64::from(index)) {
+                required |= !parse_json_tables(channel.get(limits_key))
+                    .map_err(|_| unavailable("黄金样本频带限值无效"))?
+                    .is_empty();
+            }
+        }
+        if requested {
+            output.push(Request {
+                index,
+                channel,
+                required,
+            });
+        }
+    }
+    Ok(output)
+}
+
+fn scope<'a>(
+    config: &'a Value,
+    source_channels: &[u16],
+    sample_rate: u32,
+    window_frames: u64,
+) -> Result<([u8; 32], Vec<Request<'a>>), AnalysisError> {
+    if sample_rate == 0 || window_frames == 0 {
+        return Err(unavailable("黄金样本分析窗口无效"));
+    }
+    let requests = requests(config, source_channels)?;
+    let fields = [
+        "golden_sample_path",
+        "golden_sample_source_channel",
+        "golden_sample_start_sample",
+        "golden_sample_num_samples",
+        "golden_sample_start_ms",
+        "golden_sample_duration_ms",
+        "golden_sample_sample_rate",
+        "fft_golden_mode",
+        "oct_golden_mode",
+        "fft_show_golden_overlay",
+        "oct_show_golden_overlay",
+        "fft_band_limits",
+        "oct_band_limits",
+    ];
+    let channels: Vec<_> = requests
+        .iter()
+        .map(|request| {
+            let mut row = serde_json::Map::new();
+            row.insert("channel_index".into(), json!(request.index));
+            row.insert("required".into(), json!(request.required));
+            for field in fields {
+                if let Some(value) = request.channel.get(field) {
+                    row.insert(field.into(), value.clone());
+                }
+            }
+            Value::Object(row)
+        })
+        .collect();
+    let value = json!({"schema":"develop-golden-scope/v1","sample_rate":sample_rate,
+        "window_frames":window_frames,"source_channels":source_channels,
+        "selected_channels":config.get("selected_channels"),
+        "analysis_duration":config.get("analysis_duration"),"input_device_samplerate":config.get("input_device_samplerate"),
+        "vibration_view_channel_index":config.get("vibration_view_channel_index"),"channels":channels});
+    let bytes = serde_json::to_vec(&value).map_err(|_| unavailable("黄金样本配置无法编码"))?;
+    if bytes.len() > MAX_SCOPE_BYTES {
+        return Err(unavailable("黄金样本配置超出容量"));
+    }
+    let mut hash = Sha256::new();
+    hash.update(b"jingchen/develop-golden-scope/v1\0");
+    hash.update(bytes);
+    Ok((hash.finalize().into(), requests))
+}
+
+fn open_reference(
+    root: &Path,
+    channel: &Value,
+    config: &Value,
+    rate: u32,
+    window_frames: u64,
+    remaining_bytes: u64,
+    cancelled: &impl Fn() -> bool,
+) -> Result<(PinnedReference, DevelopGoldenReference), AnalysisError> {
+    let (path, frames) =
+        record_analysis::validate_develop_golden_binding(channel, config, rate, window_frames)?;
+    let index = channel["channel_index"]
+        .as_u64()
+        .and_then(|value| u16::try_from(value).ok())
+        .ok_or_else(|| unavailable("黄金样本通道无效"))?;
+    let mut file = AnchoredDirectory::open_managed_golden_wav(root, path)
+        .map_err(|_| unavailable("黄金样本缺失、正在写入或不在受管已提交目录"))?;
+    let bytes = file
+        .seek(SeekFrom::End(0))
+        .map_err(|_| unavailable("无法读取黄金样本大小"))?;
+    if bytes == 0
+        || bytes > MAX_FILE_BYTES
+        || bytes > remaining_bytes
+        || frames as u64 > MAX_GOLDEN_CLIP_FRAMES
+    {
+        return Err(unavailable("黄金样本文件或帧数超出容量"));
+    }
+    file.seek(SeekFrom::Start(0))
+        .map_err(|_| unavailable("无法读取黄金样本"))?;
+    let mut hash = Sha256::new();
+    let mut read = 0u64;
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        check_cancelled(cancelled)?;
+        let count = file
+            .read(&mut buffer)
+            .map_err(|_| unavailable("无法读取黄金样本"))?;
+        if count == 0 {
+            break;
+        }
+        read = read
+            .checked_add(count as u64)
+            .filter(|total| *total <= bytes)
+            .ok_or_else(|| unavailable("黄金样本长度变化"))?;
+        hash.update(&buffer[..count]);
+    }
+    if read != bytes {
+        return Err(unavailable("黄金样本长度变化"));
+    }
+    file.seek(SeekFrom::Start(0))
+        .map_err(|_| unavailable("无法检查黄金样本"))?;
+    let wav = WavStream::open(&mut file)?;
+    validate_wav(wav.info(), rate, frames)?;
+    drop(wav);
+    check_cancelled(cancelled)?;
+    Ok((
+        PinnedReference {
+            channel_index: index,
+            frames,
+            file,
+        },
+        DevelopGoldenReference {
+            channel_index: index,
+            file_bytes: bytes,
+            file_sha256: hash.finalize().into(),
+        },
+    ))
+}
+
+fn validate_wav(info: WavInfo, rate: u32, frames: usize) -> Result<(), AnalysisError> {
+    if info.channels != 1
+        || info.sample_rate != rate
+        || info.frames != frames as u64
+        || info.valid_bits_per_sample != info.bits_per_sample
+        || !matches!(
+            (info.encoding, info.bits_per_sample, info.bytes_per_sample),
+            (Encoding::Pcm, 8, 1)
+                | (Encoding::Pcm, 16, 2)
+                | (Encoding::Pcm, 24, 3)
+                | (Encoding::Pcm, 32, 4)
+                | (Encoding::Float, 32, 4)
+                | (Encoding::Float, 64, 8)
+        )
+    {
+        return Err(unavailable("黄金样本 WAV 格式或冻结窗口不一致"));
+    }
+    Ok(())
+}
+
+// The native capture path is normalized, with positive PCM16 samples restored
+// using 32767 rather than 32768. Apply the same convention to a PCM16 golden.
+// This intentionally fixes legacy develop's raw-integer-vs-float mismatch;
+// previously configured relative limits are not silently converted.
+fn develop_normalized_sample(value: f64, info: WavInfo) -> Result<f64, AnalysisError> {
+    let value = match (info.encoding, info.bits_per_sample) {
+        (Encoding::Pcm, 16) if value > 0.0 => value * 32768.0 / 32767.0,
+        (Encoding::Pcm, 8 | 16 | 24 | 32) | (Encoding::Float, 32 | 64) => value,
+        _ => return Err(unavailable("黄金样本 PCM 采样格式不受支持")),
+    };
+    if value.is_finite() {
+        Ok(value)
+    } else {
+        Err(unavailable("黄金样本包含非有限数"))
+    }
+}
+
+fn unavailable(reason: &'static str) -> AnalysisError {
+    AnalysisError::Unavailable(reason)
+}
+fn check_cancelled(cancelled: &impl Fn() -> bool) -> Result<(), AnalysisError> {
+    if !matches!(
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(cancelled)),
+        Ok(false)
+    ) {
+        Err(AnalysisError::Cancelled)
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn wav16(samples: &[i16]) -> Vec<u8> {
+        let rate = 8_000u32;
+        let bytes = (samples.len() * 2) as u32;
+        let mut wav = b"RIFF".to_vec();
+        wav.extend_from_slice(&(36 + bytes).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&rate.to_le_bytes());
+        wav.extend_from_slice(&(rate * 2).to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&bytes.to_le_bytes());
+        for sample in samples {
+            wav.extend_from_slice(&sample.to_le_bytes());
+        }
+        wav
+    }
+
+    fn config(path: &Path) -> Value {
+        json!({"input_device_samplerate":8000,"analysis_duration":0.001,
+            "record_duration":0.001,"selected_channels":[0],"vibration_view_channel_index":null,
+            "channels":[{"channel_index":0,"golden_sample_path":path,
+                "golden_sample_source_channel":3,"golden_sample_start_sample":0,
+                "golden_sample_num_samples":8,"golden_sample_start_ms":0,
+                "golden_sample_duration_ms":1,"golden_sample_sample_rate":8000,
+                "fft_golden_mode":"delta","fft_show_golden_overlay":false,
+                "fft_band_limits":[{"kind":"upper","points":[{"freq":100.0,"limit":3.0},{"freq":1000.0,"limit":3.0}]}],
+                "oct_golden_mode":"off","oct_show_golden_overlay":false,"oct_band_limits":[]}]})
+    }
+
+    #[test]
+    fn frozen_pcm16_matches_native_normalization_and_detects_replacement() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("REFERENCE.WAV");
+        let original = wav16(&[0, 16384, -16384, 32767, -32768, 7, -9, 0]);
+        std::fs::write(&path, &original).unwrap();
+        let cfg = config(&path);
+        assert!(has_required_goldens(&cfg, &[0]).unwrap());
+        let mut set = DevelopGoldens::freeze(root.path(), &cfg, &[0], 8000, 8, &|| false).unwrap();
+        let encoded = serde_json::to_vec(set.evidence()).unwrap();
+        let evidence: DevelopGoldenEvidence = serde_json::from_slice(&encoded).unwrap();
+        let mut too_many = serde_json::to_value(&evidence).unwrap();
+        too_many["source_channels"] = json!(vec![0; usize::from(MAX_CHANNELS) + 1]);
+        assert!(serde_json::from_value::<DevelopGoldenEvidence>(too_many).is_err());
+        let samples = set
+            .load(&cfg["channels"][0], &cfg, 8000, 8, &|| false)
+            .unwrap();
+        assert_eq!(
+            samples,
+            [
+                0.0,
+                16384.0 / 32767.0,
+                -0.5,
+                1.0,
+                -1.0,
+                7.0 / 32767.0,
+                -9.0 / 32768.0,
+                0.0
+            ]
+        );
+        assert!(std::fs::write(&path, &original).is_err());
+        drop(set);
+        let mut tampered = original.clone();
+        *tampered.last_mut().unwrap() ^= 1;
+        std::fs::write(&path, tampered).unwrap();
+        assert!(
+            DevelopGoldens::reopen(root.path(), &cfg, &[0], 8000, 8, &evidence, &|| false).is_err()
+        );
+        std::fs::write(&path, original).unwrap();
+        let mut compacted = cfg.clone();
+        compacted["ai_binding"] = json!({"state":"unavailable"});
+        assert!(
+            DevelopGoldens::reopen(root.path(), &compacted, &[0], 8000, 8, &evidence, &|| false)
+                .is_ok()
+        );
+        compacted["channels"][0]["golden_sample_start_ms"] = json!(1);
+        assert!(
+            DevelopGoldens::reopen(root.path(), &compacted, &[0], 8000, 8, &evidence, &|| false)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn optional_missing_overlay_never_turns_into_later_reference() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("LATER.WAV");
+        let mut cfg = config(&path);
+        cfg["channels"][0]["fft_golden_mode"] = json!("off");
+        cfg["channels"][0]["fft_show_golden_overlay"] = json!(true);
+        assert!(!has_required_goldens(&cfg, &[0]).unwrap());
+        assert!(has_requested_goldens(&cfg, &[0]).unwrap());
+        let mut no_reference = cfg.clone();
+        no_reference["channels"][0]["fft_show_golden_overlay"] = json!(false);
+        assert!(!has_requested_goldens(&no_reference, &[0]).unwrap());
+        assert!(DevelopGoldens::freeze(
+            Path::new("missing-not-accessed"),
+            &no_reference,
+            &[0],
+            8000,
+            8,
+            &|| false
+        )
+        .is_ok());
+        let evidence = DevelopGoldens::freeze(root.path(), &cfg, &[0], 8000, 8, &|| false)
+            .unwrap()
+            .evidence()
+            .clone();
+        assert!(evidence.references.is_empty());
+        std::fs::write(&path, wav16(&[0; 8])).unwrap();
+        let mut reopened =
+            DevelopGoldens::reopen(root.path(), &cfg, &[0], 8000, 8, &evidence, &|| false).unwrap();
+        assert!(reopened
+            .load(&cfg["channels"][0], &cfg, 8000, 8, &|| false)
+            .is_err());
+    }
+
+    #[test]
+    fn unavailable_required_foreign_paths_and_cancellation_are_not_promoted() {
+        let root = tempfile::tempdir().unwrap();
+        let foreign = tempfile::tempdir().unwrap();
+        let path = foreign.path().join("FOREIGN.WAV");
+        std::fs::write(&path, wav16(&[0; 8])).unwrap();
+        let cfg = config(&path);
+        assert!(DevelopGoldens::freeze(root.path(), &cfg, &[0], 8000, 8, &|| false).is_err());
+        assert!(matches!(
+            DevelopGoldens::freeze(root.path(), &cfg, &[0], 8000, 8, &|| true),
+            Err(AnalysisError::Cancelled)
+        ));
+        assert!(DevelopGoldens::freeze(root.path(), &cfg, &[1], 8000, 8, &|| false).is_err());
+    }
+
+    #[test]
+    fn integer_and_float_scaling_matches_native_audio_units() {
+        let info = WavInfo {
+            container: crate::playback_wav::Container::Riff,
+            encoding: Encoding::Pcm,
+            sample_rate: 8000,
+            channels: 1,
+            bits_per_sample: 8,
+            valid_bits_per_sample: 8,
+            bytes_per_sample: 1,
+            channel_mask: None,
+            frames: 1,
+        };
+        assert_eq!(develop_normalized_sample(0.0, info).unwrap(), 0.0);
+        assert_eq!(develop_normalized_sample(-1.0, info).unwrap(), -1.0);
+        let info16 = WavInfo {
+            bits_per_sample: 16,
+            valid_bits_per_sample: 16,
+            bytes_per_sample: 2,
+            ..info
+        };
+        assert_eq!(
+            develop_normalized_sample(0.5, info16).unwrap(),
+            16384.0 / 32767.0
+        );
+        let info24 = WavInfo {
+            bits_per_sample: 24,
+            valid_bits_per_sample: 24,
+            bytes_per_sample: 3,
+            ..info
+        };
+        assert_eq!(develop_normalized_sample(0.5, info24).unwrap(), 0.5);
+        let info32 = WavInfo {
+            bits_per_sample: 32,
+            valid_bits_per_sample: 32,
+            bytes_per_sample: 4,
+            ..info
+        };
+        assert_eq!(develop_normalized_sample(-0.5, info32).unwrap(), -0.5);
+        let float = WavInfo {
+            encoding: Encoding::Float,
+            ..info32
+        };
+        assert_eq!(develop_normalized_sample(0.25, float).unwrap(), 0.25);
+    }
+}

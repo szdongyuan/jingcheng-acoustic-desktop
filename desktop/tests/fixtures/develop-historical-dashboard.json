@@ -1,0 +1,419 @@
+{
+  "run_id": "12345678-1234-4321-8234-123456781001",
+  "config_id": "7",
+  "causal_revision": "11",
+  "manual_judgment_revision": "12",
+  "latest_successful_attempt_id": "12345678-1234-4321-8234-123456783002",
+  "state": "SUCCEEDED",
+  "ingress_kind": "CAPTURED",
+  "judgment": "FAIL",
+  "original_analysis_judgment": "PASS",
+  "fault_type": "摩擦",
+  "frozen_config": {
+    "config_id": 7,
+    "config_name": "冻结的原版配置",
+    "selected_channels": [
+      4,
+      7
+    ],
+    "vibration_view_channel_index": 7,
+    "input_device_samplerate": 48000,
+    "result_dashboard_layout": {
+      "version": 2,
+      "rows": 3,
+      "columns": 3,
+      "panels": [
+        {
+          "id": "stft",
+          "type": "stft",
+          "channel": "primary_acoustic",
+          "row": 0,
+          "column": 0,
+          "row_span": 1,
+          "column_span": 1
+        },
+        {
+          "id": "spectrum",
+          "type": "spectrum",
+          "channel": "primary_acoustic",
+          "row": 0,
+          "column": 1,
+          "row_span": 1,
+          "column_span": 1
+        },
+        {
+          "id": "octave",
+          "type": "octave",
+          "channel": "primary_acoustic",
+          "row": 0,
+          "column": 2,
+          "row_span": 1,
+          "column_span": 1
+        },
+        {
+          "id": "spl",
+          "type": "spl",
+          "channel": "primary_acoustic",
+          "row": 1,
+          "column": 0,
+          "row_span": 1,
+          "column_span": 1
+        },
+        {
+          "id": "loudness",
+          "type": "loudness",
+          "channel": "primary_acoustic",
+          "row": 1,
+          "column": 1,
+          "row_span": 1,
+          "column_span": 1
+        },
+        {
+          "id": "vibration_frequency_stability",
+          "type": "vibration_frequency_stability",
+          "channel": "vibration",
+          "row": 1,
+          "column": 2,
+          "row_span": 1,
+          "column_span": 1
+        },
+        {
+          "id": "vibration_pulse",
+          "type": "vibration_pulse",
+          "channel": "vibration",
+          "row": 2,
+          "column": 0,
+          "row_span": 1,
+          "column_span": 1
+        }
+      ]
+    },
+    "channels": [
+      {
+        "channel_index": 4,
+        "spl_weighting": "A",
+        "fft_x_axis_scale": "log",
+        "fft_nfft": 256,
+        "stft_nfft": 128,
+        "stft_color_scale_enabled": true,
+        "stft_color_scale_min_db": -100.0,
+        "stft_color_scale_max_db": 0.0,
+        "loudness_unit": "sone"
+      },
+      {
+        "channel_index": 7,
+        "fft_nfft": 256,
+        "stft_nfft": 128
+      }
+    ]
+  },
+  "workorder": {
+    "sn": "HIST-01",
+    "model": "定子"
+  },
+  "result_state": "saved",
+  "charts_state": "saved",
+  "result_message": null,
+  "charts_message": null,
+  "review": {
+    "summary_payload": {
+      "overall_status": "no_result",
+      "overall_label": "无结果",
+      "error_message": "分析结果不可用",
+      "rows": [
+        {
+          "item_key": "spl",
+          "label": "SPL",
+          "deviation_value": null,
+          "deviation_display": "--",
+          "actual_value": null,
+          "actual_frequency_hz": null,
+          "actual_display": "--",
+          "channel_index": 4,
+          "channel_label": "--",
+          "status": "无结果",
+          "constrained": false
+        },
+        {
+          "item_key": "spl_average",
+          "label": "平均SPL",
+          "deviation_value": null,
+          "deviation_display": "--",
+          "actual_value": null,
+          "actual_frequency_hz": null,
+          "actual_display": "--",
+          "channel_index": 4,
+          "channel_label": "CH5",
+          "status": "无结果",
+          "constrained": false
+        },
+        {
+          "item_key": "loudness",
+          "label": "Loudness",
+          "deviation_value": null,
+          "deviation_display": "--",
+          "actual_value": null,
+          "actual_frequency_hz": null,
+          "actual_display": "--",
+          "channel_index": 4,
+          "channel_label": "--",
+          "status": "无结果",
+          "constrained": false
+        },
+        {
+          "item_key": "loudness_average",
+          "label": "平均Loudness",
+          "deviation_value": null,
+          "deviation_display": "--",
+          "actual_value": null,
+          "actual_frequency_hz": null,
+          "actual_display": "--",
+          "channel_index": 4,
+          "channel_label": "CH5",
+          "status": "无结果",
+          "constrained": false
+        },
+        {
+          "item_key": "fft",
+          "label": "FFT",
+          "deviation_value": null,
+          "deviation_display": "--",
+          "actual_value": null,
+          "actual_frequency_hz": null,
+          "actual_display": "--",
+          "channel_index": null,
+          "channel_label": "--",
+          "status": "OK",
+          "constrained": false
+        },
+        {
+          "item_key": "octave",
+          "label": "倍频程",
+          "deviation_value": null,
+          "deviation_display": "--",
+          "actual_value": null,
+          "actual_frequency_hz": null,
+          "actual_display": "--",
+          "channel_index": null,
+          "channel_label": "--",
+          "status": "OK",
+          "constrained": false
+        },
+        {
+          "item_key": "stft_score",
+          "label": "频谱最低得分",
+          "deviation_value": null,
+          "deviation_display": "--",
+          "actual_value": null,
+          "actual_frequency_hz": null,
+          "actual_display": "--",
+          "channel_index": 4,
+          "channel_label": "--",
+          "status": "OK",
+          "constrained": false
+        },
+        {
+          "item_key": "ai",
+          "label": "AI分析",
+          "deviation_value": null,
+          "deviation_display": "--",
+          "actual_value": null,
+          "actual_frequency_hz": null,
+          "actual_display": "--",
+          "channel_index": null,
+          "channel_label": "--",
+          "status": "OK",
+          "constrained": false
+        }
+      ]
+    },
+    "chart_payload": {
+      "4": {
+        "fft": {
+          "frequencies_hz": [
+            0.0,
+            187.5,
+            375.0
+          ],
+          "levels_db": [
+            18.35327,
+            22.55424,
+            29.61922
+          ],
+          "weighting": "Z",
+          "golden_mode": "off",
+          "x_axis_scale": "log",
+          "limit_bands": [],
+          "limit_envelope": {
+            "limit_lines": [],
+            "control_points": [],
+            "failed_points": []
+          }
+        },
+        "octave": {
+          "center_freqs_hz": [
+            25.0,
+            31.5,
+            40.0
+          ],
+          "levels_db": [
+            -9.33792,
+            -2.03975,
+            2.727
+          ],
+          "golden_mode": "off",
+          "limit_bands": [],
+          "limit_lines": []
+        },
+        "spl": {
+          "times_sec": [
+            0.1,
+            0.15,
+            0.2
+          ],
+          "values_db": [
+            74.47401,
+            74.47875,
+            74.48192
+          ],
+          "lower_limit_db": null,
+          "upper_limit_db": null,
+          "x_axis_range_sec": [
+            0.05,
+            0.25
+          ]
+        },
+        "loudness": {
+          "times_sec": [
+            0.05,
+            0.09,
+            0.13
+          ],
+          "values": [
+            8.303254,
+            9.421347,
+            10.107297
+          ],
+          "unit": "sone",
+          "lower_limit": null,
+          "upper_limit": null,
+          "x_axis_range_sec": [
+            0.05,
+            0.25
+          ]
+        },
+        "stft": {
+          "times_sec": [
+            0.0013333333,
+            0.0026666667,
+            0.004
+          ],
+          "frequencies_hz": [
+            0.0,
+            375.0,
+            750.0
+          ],
+          "magnitude_db": [
+            [
+              -53.16173,
+              -53.16173,
+              -351.05827
+            ],
+            [
+              -42.83529,
+              -42.83529,
+              -43.70885
+            ],
+            [
+              -25.08044,
+              -25.08044,
+              -25.03077
+            ]
+          ],
+          "stft_color_scale_enabled": true,
+          "stft_color_scale_min_db": -100.0,
+          "stft_color_scale_max_db": 0.0
+        },
+        "current_trace": {
+          "times_sec": [
+            0.06,
+            0.1
+          ],
+          "values_a": [
+            0.4,
+            0.6
+          ],
+          "average_a": 0.5,
+          "max_a": 0.6,
+          "latest_a": 0.6,
+          "unit": "A"
+        }
+      },
+      "7": {
+        "vibration": {
+          "channel_index": 7,
+          "sample_rate": 48000.0,
+          "calibration_value": 0.0,
+          "overall_rms": 0.07071067811865477,
+          "overall_peak": 0.1,
+          "overall_crest_factor": 1.414213562373095,
+          "low_frequency_energy_share": 0.9999999993299352,
+          "dominant_frequency_hz": 79.833984375,
+          "times_sec": [
+            0.1,
+            0.15,
+            0.2
+          ],
+          "rms_values": [
+            0.07071067811865477,
+            0.07071067811865477,
+            0.07071067811865475
+          ],
+          "peak_values": [
+            0.1,
+            0.1,
+            0.1
+          ],
+          "crest_factors": [
+            1.414213562373095,
+            1.414213562373095,
+            1.4142135623730951
+          ],
+          "frequency_times_sec": [
+            0.1,
+            0.15,
+            0.2
+          ],
+          "fundamental_frequency_values_hz": [
+            78.564453125,
+            78.564453125,
+            78.564453125
+          ],
+          "dominant_frequency_values_hz": [
+            80.56640625,
+            80.56640625,
+            80.56640625
+          ],
+          "spectral_centroid_values_hz": [
+            79.999965771,
+            79.999965771,
+            79.999965771
+          ],
+          "frequency_bandwidth_values_hz": [
+            5.7751703374,
+            5.7751703374,
+            5.7751703374
+          ],
+          "x_axis_range_sec": [
+            0.05,
+            0.25
+          ]
+        }
+      }
+    },
+    "analysis_window": [
+      0.05,
+      0.25
+    ]
+  }
+}

@@ -1,0 +1,100 @@
+.develop-app-shell .legacy-topbar {
+  min-height: 52px;
+  padding: 7px 15px;
+  background: #f0f3f6;
+  border-bottom: 0;
+}
+
+.develop-app-shell .legacy-nav button,
+.develop-app-shell .legacy-user-button { padding-block: 8px; }
+.develop-app-shell .develop-app-logo { flex: none; object-fit: contain; }
+.develop-app-shell .page-content { padding: 5px 14px 14px; }
+
+.develop-app-shell :is(.develop-config-page, .develop-hardware-layout, .develop-ai-page, .develop-archive) {
+  min-height: max(480px, calc(100dvh - 82px));
+}
+
+.develop-test-shell {
+  height: 100dvh;
+  overflow: hidden;
+}
+
+.develop-test-shell > .workspace {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+}
+
+.develop-test-shell .legacy-topbar { flex: none; }
+
+.develop-test-shell .page-content {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 6px;
+  min-height: 0;
+  padding: 5px 14px 14px;
+  overflow: hidden;
+}
+
+.develop-test-shell .develop-test-layout {
+  flex: 1;
+  min-height: 0;
+}
+
+.develop-test-shell .legacy-test-left,
+.develop-test-shell .develop-run-history,
+.develop-test-shell .legacy-dashboard { min-height: 0; }
+
+.develop-test-shell .legacy-test-left,
+.develop-test-shell .legacy-dashboard {
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+
+.develop-test-shell .test-workorder-panel {
+  display: flex;
+  flex: 1 0 150px;
+  min-height: 0;
+  flex-direction: column;
+}
+
+.develop-test-shell .test-workorder-panel .workorder-form {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  scrollbar-gutter: stable;
+}
+
+.develop-test-shell .legacy-test-left > :not(.test-workorder-panel) { flex-shrink: 0; }
+.develop-test-shell .legacy-video { flex: 0 0 clamp(150px, 25dvh, 270px); min-height: 0; }
+
+.develop-test-shell .develop-run-history { overflow: hidden; }
+.develop-test-shell .develop-run-list {
+  flex: 1;
+  min-height: 0;
+  max-height: none;
+  overscroll-behavior: contain;
+}
+
+.develop-test-shell .legacy-dashboard > .configured-dashboard-grid { flex: 0 0 auto; min-height: 100%; }
+.develop-test-shell .legacy-dashboard > .configured-dashboard-grid:is([data-layout-rows='1'], [data-layout-rows='2']) {
+  --dashboard-row-minimum: 0px;
+  flex: 1 0 100%;
+  min-height: 0;
+}
+
+.develop-test-shell .configured-dashboard-grid > .legacy-card {
+  min-height: 0;
+  overflow: hidden;
+}
+
+.develop-test-shell .configured-dashboard-grid .analysis-figure,
+.develop-test-shell .configured-dashboard-grid .analysis-plot { min-height: 0; }
+
+@media (max-width: 1250px) {
+  .develop-test-shell .legacy-test-layout.develop-test-layout {
+    grid-template-columns: minmax(0, 29fr) minmax(0, 27fr) minmax(0, 44fr);
+  }
+}

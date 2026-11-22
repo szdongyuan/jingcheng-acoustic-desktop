@@ -1,0 +1,662 @@
+import { useEffect, useMemo, useState, type ComponentProps, type ReactNode } from 'react';
+import { AnalysisHeatmap, AnalysisLines, type AnalysisSample } from './AnalysisCharts';
+import { dictionary, type TimeFrequency, type Waveform } from './analysisData';
+import { parseAnalysisResult, parsePartialAnalysisResult, parseRecordingAi, recordingAiLabels, type AnalysisState, type ChannelAnalysis, type Levels, type LoudnessTrace, type LimitJudgment, type RecordingAi, type StftScore } from './analysisResult';
+import { errorMessage, invoke, invokeManualCapture, type SpectrumCsvMetric } from './backend';
+import type { NativeSpectrumCsv, SpectrumExportSource } from './chartOutput';
+import { importedChannelLabel, readImportedFrameRange, type ImportedFrameRange } from './importedAudioData';
+import { useLivePreview, type LiveLoudnessUnavailableReason, type LiveSplUnavailableReason } from './livePreview';
+import { describeJudgment, type StoredJudgment } from './recordingJudgment';
+import type { useImportedAudio } from './useImportedAudio';
+import { currentAxisLabel, parseCurrentTrace, type CurrentTrace } from './currentTrace';
+import { dashboardPanelTitles, defaultDevelopDashboardLayout, isDefaultDashboardLayout, isDefaultDevelopDashboardLayout, resolveDashboardChannel, type DashboardLayout, type DashboardPanel, type DashboardPresentation } from './dashboardLayout';
+import type { HistoricalDashboardSelection } from './developHistoricalDashboard';
+import { useHistoricalAnalysis, type HistoricalAnalysisCache } from './historicalAnalysisCache';
+import './AnalysisDashboard.css';
+
+type PanelPosition = { panel?: DashboardPanel; laneLabel?: string; emptyLabel?: string };
+
+function AnalysisCard({ title, children, action, panel, laneLabel, emptyLabel = '暂无数据' }: PanelPosition & {
+  title: string; children?: ReactNode; action?: ReactNode;
+}) {
+  const position = panel && { gridRow: `${panel.row + 1} / span ${panel.row_span}`, gridColumn: `${panel.column + 1} / span ${panel.column_span}` };
+  return <section className="panel legacy-card" style={position} data-dashboard-panel={panel?.id} data-dashboard-type={panel?.type}>
+    {action ? <div className="panel-heading"><h2>{title}</h2>{action}</div> : <h2>{title}</h2>}
+    {laneLabel && <p className="dashboard-lane">{laneLabel}</p>}
+    {children ?? <div className="legacy-chart-empty">{emptyLabel}</div>}
+  </section>;
+}
+
+function DashboardGrid({ layout, renderPanel, className = '' }: { layout: DashboardLayout; renderPanel: (panel: DashboardPanel) => ReactNode; className?: string }) {
+  const style = { gridTemplateColumns: `repeat(${layout.columns}, minmax(0, 1fr))`, gridTemplateRows: `repeat(${layout.rows}, minmax(var(--dashboard-row-minimum, 260px), 1fr))` };
+  return <div className={`legacy-dashboard-grid configured-dashboard-grid${className ? ` ${className}` : ''}`} data-layout-rows={layout.rows} style={style}>
+    {layout.panels.map(renderPanel)}
+  </div>;
+}
+
+export function HistoricalAnalysisDashboard({ selection, available, cache }: {
+  selection: HistoricalDashboardSelection; available: boolean; cache?: HistoricalAnalysisCache;
+}) {
+  const { snapshot, error, retry } = useHistoricalAnalysis(selection, available, cache);
+
+  return <>
+    {!snapshot && !error && <p role="status" className="disabled-hint">{available ? '正在读取已保存的历史分析…' : '等候录音结束后读取历史分析。'}</p>}
+    {error && <p role="alert">{error} <button type="button" className="secondary compact" disabled={!available}
+      onClick={retry}>重新读取</button></p>}
+    {snapshot && (snapshot.resultMessage || snapshot.chartsMessage) && <p role="status" className="disabled-hint">{snapshot.resultMessage || snapshot.chartsMessage}</p>}
+    {snapshot?.layout && <DashboardGrid layout={snapshot.layout} className={isDefaultDevelopDashboardLayout(snapshot.layout) ? 'develop-default-dashboard-grid' : ''} renderPanel={dashboardPanel => {
+      const saved = snapshot.panels.find(item => item.panel.id === dashboardPanel.id);
+      const plot = saved?.plot;
+      return <AnalysisCard key={dashboardPanel.id} panel={dashboardPanel} title={saved?.title ?? dashboardPanelTitles[dashboardPanel.type]}
+        laneLabel={saved?.channelLabel ?? undefined} emptyLabel="历史记录未保存此图的数据">
+        {plot?.kind === 'lines' ? <AnalysisLines {...plot.props} />
+          : plot?.kind === 'heatmap' ? <AnalysisHeatmap {...plot.props} /> : undefined}
+      </AnalysisCard>;
+    }} />}
+  </>;
+}
+
+function isTimeFrequencyPanel(panel: DashboardPanel) {
+  return panel.type === 'stft' || panel.type === 'vibration_stft';
+}
+
+const missingDashboardChannel = '本次录音没有此面板的通道';
+
+function scaleLabel(level: Levels) {
+  return level.weighting ? `${level.unit}（${level.weighting} 计权）` : level.unit;
+}
+
+function positiveFrequency(level: Levels): Levels | null {
+  if (level.x.every(frequency => frequency > 0)) return level;
+  const bins: number[] = [];
+  for (const [index, frequency] of level.x.entries()) {
+    if (frequency > 0) bins.push(index);
+  }
+  const x = bins.map(index => level.x[index]);
+  const y = bins.map(index => level.y[index]);
+  const reference = level.golden;
+  const golden = reference && bins.map(index => reference[index]);
+  if (y.every(point => point === null) && !golden?.some(point => point !== null)) return null;
+  return { ...level, x, y, golden };
+}
+
+function frequencyTraces(level: Levels, title: string) {
+  return level.difference
+    ? [{ label: '与黄金样本的差值', values: level.y }, { label: '黄金样本参考（0 dB）', values: level.x.map(() => 0) }]
+    : level.golden ? [{ label: '测量', values: level.y }, { label: '黄金样本', values: level.golden }]
+    : [{ label: title, values: level.y }];
+}
+
+function FrequencyChart({ title, level: raw, log, viewportKey, nativeSpectrum, ...position }: PanelPosition & {
+  title: string; level: Levels | null; log?: boolean; viewportKey?: string; nativeSpectrum: NativeSpectrumCsv | null;
+}) {
+  const level = raw?.logarithmic ? positiveFrequency(raw) : raw;
+  return <AnalysisCard title={title} {...position}>
+    {level && <AnalysisLines label={title} x={level.x} series={frequencyTraces(level, title)} viewportKey={viewportKey}
+      nativeSpectrum={nativeSpectrum}
+      xUnit={level.logarithmic ? '频率 (Hz，对数)' : '频率 (Hz)'} yUnit={scaleLabel(level)} logFrequency={log || level.logarithmic} />}
+  </AnalysisCard>;
+}
+
+function splPlot(spl: Levels | null | undefined, viewportKey?: string) {
+  return spl && <AnalysisLines label="声压级" x={spl.x} series={[{ label: '声压级', values: spl.y }]}
+    xUnit="时间 (s)" yUnit={scaleLabel(spl)} viewportKey={viewportKey} />;
+}
+
+function loudnessPlot(loudness: LoudnessTrace | null | undefined, viewportKey?: string) {
+  return loudness && <AnalysisLines label="响度趋势" x={loudness.time}
+    series={[{ label: '响度', values: loudness.values }]} xUnit="时间 (s)" yUnit={`响度 (${loudness.unit})`} viewportKey={viewportKey} />;
+}
+
+function vibrationFrequencyPlot(vibration: ChannelAnalysis['vibration'] | undefined, viewportKey?: string) {
+  return vibration && <AnalysisLines label="振动频率稳定性" x={vibration.frequencyTime}
+    series={[{ label: '基频', values: vibration.fundamental }, { label: '主频', values: vibration.dominant }]}
+    xUnit="时间 (s)" yUnit="频率 (Hz)" viewportKey={viewportKey} />;
+}
+
+function vibrationPulsePlot(vibration: ChannelAnalysis['vibration'] | undefined, viewportKey?: string) {
+  return vibration && <AnalysisLines label="振动脉冲" x={vibration.time}
+    series={[{ label: '均方根值', values: vibration.rms }, { label: '峰值', values: vibration.peaks }]}
+    xUnit="时间 (s)" yUnit="振动幅值" viewportKey={viewportKey} />;
+}
+
+function WaveformPlot({ waveform, label, viewportKey }: { waveform: Waveform; label: string; viewportKey?: string | number }) {
+  return <AnalysisLines label={label} x={waveform.time}
+    series={[{ label: '最小值', values: waveform.low }, { label: '最大值', values: waveform.high }]}
+    xUnit="时间 (s)" yUnit="录音幅值" viewportKey={viewportKey} />;
+}
+
+function SoundTrend({ spl, loudness }: { spl: Levels | null; loudness: LoudnessTrace | null }) {
+  const [showLoudness, setShowLoudness] = useState(false);
+  const plottedLoudness = loudness && (!spl || showLoudness) ? loudness : null;
+  const title = plottedLoudness ? `响度（${plottedLoudness.unit}）` : '声压级（dB SPL）';
+  const toggle = spl && loudness && <button type="button" className="secondary compact" onClick={() => setShowLoudness(value => !value)}>
+    {plottedLoudness ? '显示声压级' : '显示响度'}</button>;
+  return <AnalysisCard title={title} action={toggle}>
+    {plottedLoudness ? loudnessPlot(plottedLoudness) : splPlot(spl)}
+  </AnalysisCard>;
+}
+
+const liveSplUnavailable: Record<LiveSplUnavailableReason, string> = {
+  uncalibrated: '麦克风校准不可用',
+  invalid_settings: '声压级设置无效',
+  no_signal: '当前采样窗口无有效声压信号',
+  awaiting_samples: '等待连续采样',
+};
+
+const liveLoudnessUnavailable: Record<LiveLoudnessUnavailableReason, string> = {
+  uncalibrated: '麦克风校准不可用',
+  invalid_settings: '响度设置无效',
+  awaiting_samples: '等待连续采样',
+  stale: '响度读数已过期，等待新采样',
+  calculation_failed: '当前样本无法计算响度',
+};
+
+const currentLabels: Record<CurrentTrace['phase'], string> = {
+  waiting: '等待电流采样', sampling: '电流采样中', finished: '电流采样已结束', unavailable: '电流采样不可用',
+};
+
+function RecordingTimeFrequency({ stft, current, label, selection, viewportKey }: {
+  stft?: TimeFrequency | null; current: CurrentTrace | null; label?: string;
+  selection?: ComponentProps<typeof AnalysisHeatmap>['selection']; viewportKey?: string | number;
+}) {
+  const measured = current?.points.some(point => point.value !== null)
+    ? { unit: current.unit, points: current.points } : undefined;
+  const caption = current && <span role="status" aria-label="电流采样状态">
+    {currentLabels[current.phase]}{current.detail ? ` · ${current.detail}` : ''}
+    {measured && measured.unit === null && ' · 单位未指定'}{measured && ' · 时间为估算值'}</span>;
+  if (stft) return <AnalysisHeatmap label={label} times={stft.times} frequencies={stft.frequencies} levels={stft.levels}
+    levelUnit={stft.unit} colorScaleDb={stft.colorScaleDb} current={measured} caption={caption} selection={selection} viewportKey={viewportKey} />;
+  if (measured) return <AnalysisLines label="电流趋势" figureLabel="电流趋势" x={measured.points.map(point => point.time)}
+    series={[{ label: '电流', values: measured.points.map(point => point.value) }]}
+    xUnit="时间 (s)" yUnit={currentAxisLabel(measured.unit)} caption={caption} viewportKey={viewportKey} />;
+  return caption && <p className="analysis-scale">{caption}</p>;
+}
+
+function StftScorePlot({ score, viewportKey }: { score: StftScore; viewportKey: string }) {
+  const method = score.mode === 'min' ? '最低分' : score.mode === 'mean' ? '平均分'
+    : score.percentile === undefined ? '分位数' : `${score.percentile}% 分位数`;
+  return <div className="stft-score">
+    <p data-testid="stft-score-summary">分析区间 STFT 评分 · {method} · <strong>{score.summary.toFixed(1)} 分</strong></p>
+    <details>
+      <summary>查看评分曲线</summary>
+      <AnalysisLines label="分析区间 STFT 评分曲线" x={score.times} series={[{ label: '评分', values: score.scores }]}
+        xUnit="时间 (s)" yUnit="评分" yBounds={{ min: 0, max: 100 }} viewportKey={viewportKey} />
+    </details>
+  </div>;
+}
+
+function liveCurrentReading(current: CurrentTrace) {
+  const latest = current.points.at(-1);
+  if (current.phase !== 'sampling' || !latest) return currentLabels[current.phase];
+  if (latest.value === null) return '当前采样点缺失';
+  return `${Number(latest.value.toPrecision(8))}${current.unit ? ` ${current.unit}` : ''}`;
+}
+
+export function LiveRecordingDashboard({ jobId, configId, dashboard, develop = false }: {
+  jobId: string; configId: string; dashboard?: DashboardPresentation | null; develop?: boolean;
+}) {
+  const preview = useLivePreview(jobId, configId, develop);
+  const [source, chooseSource] = useState<number>();
+  const { snapshot, current } = preview;
+  const sources = preview.sources.length ? preview.sources : [...preview.loudness.keys()];
+  const selected = source !== undefined && sources.includes(source) ? source : sources[0];
+  const channel = snapshot?.channels.find(lane => lane.source === selected);
+  const spl = channel?.spl;
+  const loudness = selected === undefined ? undefined : preview.loudness.get(selected);
+  const hasMeasurements = snapshot || preview.loudness.size > 0 || current;
+  const audioStatus = preview.phase === 'ended' ? '等待录音状态确认'
+    : preview.phase === 'unavailable' ? '实时预览暂不可用' : '等待实时预览…';
+  const liveLanes = useMemo(() => new Map(snapshot?.channels.map(lane => [lane.source, lane])), [snapshot]);
+  const layout = dashboard?.layout;
+  const useDevelopDefault = develop && (!layout || isDefaultDevelopDashboardLayout(layout));
+  const configured = useDevelopDefault ? defaultDevelopDashboardLayout
+    : layout && (develop || !isDefaultDashboardLayout(layout)) ? layout : null;
+  const panelSources = useMemo(() => {
+    const physicalChannels = dashboard?.channels ?? (develop ? snapshot?.channels.map(lane => ({
+      source_channel: lane.source, kind: lane.spl ? 'acoustic' as const : 'vibration' as const,
+    })) : undefined);
+    return new Map(configured?.panels.map(panel => [panel.id, resolveDashboardChannel(panel, physicalChannels ?? [])]));
+  }, [configured, dashboard?.channels, develop, snapshot]);
+  const currentPanel = configured?.panels.find(panel => isTimeFrequencyPanel(panel) && panelSources.get(panel.id) !== undefined)?.id;
+  const summary = hasMeasurements ? <div className="analysis-summary">
+        <div className="analysis-summary-heading">
+          {snapshot ? <strong>实时录音预览</strong> : <strong role="status">{audioStatus}</strong>}
+          {(snapshot || preview.loudness.size > 0) && selected !== undefined && (sources.length > 1
+            ? <label>显示通道<select value={selected} onChange={event => chooseSource(Number(event.target.value))}>
+              {sources.map(lane => <option key={lane} value={lane}>通道 {lane + 1}</option>)}
+            </select></label> : <span>通道 {selected + 1}</span>)}
+        </div>
+        <dl>
+          {snapshot && <><dt>采样率</dt><dd>{snapshot.sampleRate} Hz</dd></>}
+          {spl && <><dt>实时声压级</dt><dd className="live-spl-reading">
+            {spl.status === 'measured' ? `${spl.levelDb.toFixed(1)} dB(${spl.weighting})` : liveSplUnavailable[spl.reason]}
+          </dd></>}
+          {loudness && <><dt>实时响度</dt><dd aria-label="实时响度读数">
+            {loudness.status === 'measured' ? `${loudnessNumber.format(loudness.value)} ${loudness.unit}` : liveLoudnessUnavailable[loudness.reason]}
+          </dd></>}
+          {current && <><dt>实时电流</dt><dd aria-label="实时电流读数">{liveCurrentReading(current)}</dd></>}
+        </dl>
+      </div> : <div className="legacy-chart-empty" role="status">{audioStatus}</div>;
+
+  if (configured) return <><DashboardGrid className={useDevelopDefault ? 'develop-default-dashboard-grid' : ''} layout={configured} renderPanel={panel => {
+    if (panel.type === 'result_summary') return <AnalysisCard key={panel.id} panel={panel} title="检测结果">{summary}</AnalysisCard>;
+    const title = dashboardPanelTitles[panel.type];
+    const lane = panelSources.get(panel.id);
+    if (lane === undefined) return <AnalysisCard key={panel.id} panel={panel} title={title}
+      emptyLabel={useDevelopDefault && !snapshot ? '暂无数据' : missingDashboardChannel} />;
+    const displayed = liveLanes.get(lane);
+    const measuredSpl = displayed?.spl;
+    const measuredLoudness = preview.loudness.get(lane);
+    const meter = currentPanel === panel.id ? current : null;
+    const content = isTimeFrequencyPanel(panel) && (displayed?.stft || meter)
+      ? <RecordingTimeFrequency label="实时时频图" stft={displayed?.stft} current={meter} viewportKey={lane} />
+      : panel.type === 'spl' && measuredSpl ? <p className="dashboard-live-reading">
+        {measuredSpl.status === 'measured' ? `${measuredSpl.levelDb.toFixed(1)} dB(${measuredSpl.weighting})` : liveSplUnavailable[measuredSpl.reason]}
+      </p> : panel.type === 'loudness' && measuredLoudness ? <p className="dashboard-live-reading">
+        {measuredLoudness.status === 'measured' ? `${loudnessNumber.format(measuredLoudness.value)} ${measuredLoudness.unit}` : liveLoudnessUnavailable[measuredLoudness.reason]}
+      </p> : null;
+    return <AnalysisCard key={panel.id} panel={panel} title={title} laneLabel={`通道 ${lane + 1}`}>{content}</AnalysisCard>;
+  }} />
+    {develop && <details className="develop-analysis-details develop-live-preview">
+      <summary>显示实时波形和声压级</summary>
+      {!configured.panels.some(panel => panel.type === 'result_summary') && summary}
+      {channel?.waveform && <WaveformPlot label="实时录音波形" waveform={channel.waveform} viewportKey={selected} />}
+    </details>}
+  </>;
+
+  return <div className="legacy-dashboard-grid">
+    <AnalysisCard title="检测结果">{summary}</AnalysisCard>
+    <AnalysisCard title="时频图（频率Hz，幅值dB）">
+      {(channel?.stft || current) && <RecordingTimeFrequency label="实时时频图" stft={channel?.stft} current={current} viewportKey={selected} />}
+    </AnalysisCard>
+    <AnalysisCard title="频谱（dB）" />
+    <AnalysisCard title="倍频程（dB）" />
+    <AnalysisCard title="振动频率稳定性" />
+    <AnalysisCard title="录音波形">
+      {channel?.waveform && <WaveformPlot label="实时录音波形" waveform={channel.waveform} viewportKey={selected} />}
+    </AnalysisCard>
+  </div>;
+}
+
+const seconds = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 3 });
+const loudnessNumber = new Intl.NumberFormat('zh-CN', { maximumSignificantDigits: 5, useGrouping: false });
+
+async function readPartialAnalysisStatus(jobId: string, requestId: string) {
+  const params = { job_id: jobId, request_id: requestId };
+  if (!window.backend?.invokeManualCapture) return invoke('test.partial_analysis_status', params);
+  const reply = await invokeManualCapture('test.partial_analysis_status', params);
+  if (!reply.ok) throw Object.assign(new Error(reply.error.message), { code: reply.error.code });
+  return reply.value;
+}
+
+export function useRecordingAnalysis({ enabled, jobId, audioId, configId, partial }: {
+  enabled: boolean; jobId: string | null; audioId: string | null; configId: string | undefined;
+  partial?: { requestId: string; durableFrames: string } | null;
+}) {
+  const partialRequestId = partial?.requestId;
+  const durableFrames = partial?.durableFrames;
+  const key = enabled && jobId && configId
+    ? partialRequestId && durableFrames ? `partial:${jobId}:${partialRequestId}:${configId}:${durableFrames}`
+      : audioId ? `${jobId}:${audioId}:${configId}` : null
+    : null;
+  const [snapshot, setSnapshot] = useState<{ key: string; state: AnalysisState; current: CurrentTrace | null; ai: RecordingAi | null } | null>(null);
+  const [refresh, setRefresh] = useState(0);
+
+  useEffect(() => {
+    if (!key || !jobId) return;
+    const expected = { key, jobId, audioId, configId, requestId: partialRequestId };
+    let active = true;
+    let timer: number | undefined;
+    const publish = (state: AnalysisState, current: CurrentTrace | null = null, ai: RecordingAi | null = null) => {
+      if (active) setSnapshot({ key: expected.key, state, current, ai });
+    };
+    const pollAgain = () => { if (active) timer = window.setTimeout(readStatus, 400); };
+    async function readStatus() {
+      try {
+        const raw = dictionary(await (expected.requestId
+          ? readPartialAnalysisStatus(expected.jobId, expected.requestId)
+          : invoke('test.analysis_status', { job_id: expected.jobId })));
+        if (!active) return;
+        if (!raw || raw.job_id !== expected.jobId || typeof raw.config_id !== 'string'
+          || (expected.requestId ? raw.request_id !== expected.requestId || raw.config_id !== expected.configId
+            : raw.audio_data_id !== expected.audioId)) {
+          publish({ phase: 'unavailable', detail: expected.requestId ? '回执与本次早停录音不符。' : '暂时无法确认此次录音的分析结果。' });
+          return;
+        }
+        if (raw.config_id !== expected.configId) { publish({ phase: 'other' }); return; }
+        const current = parseCurrentTrace(raw.current);
+        const ai = expected.requestId ? null : parseRecordingAi(raw.ai);
+        if (raw.phase === 'queued' || raw.phase === 'running') {
+          publish({ phase: raw.phase }, current, ai);
+          pollAgain();
+        } else if (raw.phase === 'failed') {
+          publish({ phase: 'failed', detail: typeof raw.detail === 'string' && raw.detail ? raw.detail : '分析未完成。' }, current, ai);
+          if (ai?.phase === 'running' || ai?.phase === 'queued') pollAgain();
+        } else if (raw.phase === 'complete') {
+          const data = dictionary(raw.result);
+          const result = expected.requestId && durableFrames
+            ? parsePartialAnalysisResult(data, durableFrames)
+            : data?.audio_data_id === expected.audioId ? parseAnalysisResult(data) : null;
+          publish(result ? { phase: 'complete', result,
+            judgmentSaveError: !expected.requestId && typeof raw.judgment_save_error === 'string' ? raw.judgment_save_error : undefined,
+          } : { phase: 'unavailable', detail: '分析结果无法显示。' }, current, ai);
+          if (ai?.phase === 'running' || ai?.phase === 'queued') pollAgain();
+        } else {
+          publish({ phase: 'unavailable', detail: '暂时无法识别后端的分析状态。' });
+        }
+      } catch (error) {
+        if (expected.requestId && dictionary(error)?.code === 'BACKEND_BUSY') pollAgain();
+        else publish({ phase: 'unavailable', detail: errorMessage(error) });
+      }
+    }
+    publish({ phase: 'queued' });
+    void readStatus();
+    return () => { active = false; window.clearTimeout(timer); };
+  }, [key, jobId, audioId, configId, partialRequestId, durableFrames, refresh]);
+
+  const matched = key && snapshot?.key === key ? snapshot : null;
+  const spectrumExport: SpectrumExportSource | null = matched?.state.phase === 'complete' && jobId
+    ? partialRequestId ? { source: { job_id: jobId, request_id: partialRequestId } }
+      : audioId ? { source: { job_id: jobId, audio_data_id: audioId } } : null
+    : null;
+  return { key, partial: Boolean(key && partialRequestId), status: matched?.state ?? null,
+    current: matched?.current ?? null, ai: matched?.ai ?? null, spectrumExport, retry: () => setRefresh(value => value + 1) };
+}
+
+const limitLabels: Record<LimitJudgment['status'], string> = {
+  ok: '合格（OK）', ng: '不合格（NG）', not_configured: '未配置自动判定项', unavailable: '自动判定不可用',
+};
+const partialLimitLabels: Record<LimitJudgment['status'], string> = {
+  ok: '符合限值', ng: '超出限值', not_configured: '未配置限值', unavailable: '限值计算不可用',
+};
+const metricLabels = new Map([
+  ['spl', '声压级'], ['spl_average', '等效声压级'], ['fft', '频谱'], ['octave', '倍频程'],
+  ['loudness', '响度'], ['loudness_average', '平均响度'], ['ai', 'AI 判定'],
+]);
+
+const genericAiLabels = new Set(['PASS', 'FAIL', 'OK', 'NG', '通过', '合格', '正常', '不通过', '不合格', '失败', '异常']);
+
+function JudgmentBadge({ value, pending, faultLabel }: { value: StoredJudgment | null; pending: boolean; faultLabel?: string | null }) {
+  const result = describeJudgment(value, pending);
+  return value?.label === 'OK' || value?.label === 'NG'
+    ? <span className={`label-badge ${value.label === 'OK' ? 'ok' : 'ng'}`}>{result}{faultLabel && `（${faultLabel}）`}</span> : <>{result}</>;
+}
+
+const clipLabels = {
+  starting: '正在启动播放…', playing: '正在播放片段…', stopping: '正在停止播放…',
+  completed: '片段播放结束', stopped: '片段已停止', failed: '片段播放失败', unknown: '播放状态待核对',
+};
+
+type ImportedReview = NonNullable<ReturnType<typeof useImportedAudio>['review']>;
+
+function describeFrameRange(range: ImportedFrameRange) {
+  return `起始帧 ${range.startFrame} · 结束帧 ${range.endFrame}（不含）`;
+}
+
+function hasSubmillisecondBoundary(range: ImportedFrameRange, sampleRate: number | null | undefined) {
+  if (!sampleRate) return false;
+  const rate = BigInt(sampleRate);
+  return [range.startFrame, range.endFrame].some(frame => (BigInt(frame) * 1000n) % rate !== 0n);
+}
+
+function ImportedTimeFrequency({ review, wavChannel, windowStft, current, showPlot = true }: {
+  review: ImportedReview; wavChannel: number | undefined; windowStft?: TimeFrequency | null; current: CurrentTrace | null;
+  showPlot?: boolean;
+}) {
+  const { range, analyzed, clip, sampleRate } = review;
+  const [showWindow, setShowWindow] = useState(false);
+  const [frameInput, setFrameInput] = useState<{ rangeKey: string; start: string; end: string } | null>(null);
+  const rangeKey = range ? `${range.startFrame}:${range.endFrame}` : '';
+  const fields = (review.recordingKind || !showPlot) && range && (frameInput?.rangeKey === rangeKey ? frameInput
+    : { start: String(range.startFrame), end: String(range.endFrame) });
+  const invalidRange = Boolean(fields && !readImportedFrameRange(fields.start, fields.end, review.sourceFrames));
+  function changeFrame(field: 'start' | 'end', value: string) {
+    if (!fields || !review.canChooseRange) return;
+    const values = { ...fields, [field]: value };
+    const exact = readImportedFrameRange(values.start, values.end, review.sourceFrames);
+    if (exact) review.chooseRange(exact);
+    setFrameInput({ ...values, rangeKey: exact ? `${exact.startFrame}:${exact.endFrame}` : rangeKey });
+  }
+
+  const overview = wavChannel === undefined ? undefined : review.overview?.get(wavChannel);
+  const frameCount = Number(review.sourceFrames);
+  const fullFile = overview && (!showWindow || !windowStft);
+  const stft = fullFile ? overview.stft : windowStft;
+  const selection = fullFile && range && analyzed && sampleRate ? {
+    frameCount, sampleRate, selected: range, analyzed,
+    onSelect: review.canChooseRange && Number.isSafeInteger(frameCount) ? review.chooseRange : undefined,
+  } : undefined;
+  return <>
+    {showPlot && <RecordingTimeFrequency stft={stft} current={current} label={fullFile ? '全文件时频图' : '分析区间时频图'}
+      selection={selection} viewportKey={fullFile ? 'full' : `${analyzed?.startFrame}:${analyzed?.endFrame}`} />}
+    <div className="imported-wav-range">
+      {(overview || review.recordingKind) && sampleRate && <p>文件全长 {seconds.format(frameCount / sampleRate)} s · {review.sourceFrames} 帧{overview?.sampled ? ' · 概览采用抽样绘制' : ''}
+        {showPlot && selection?.onSelect && ' · 在图上拖动选择片段'}</p>}
+      {analyzed && <p role="status" aria-label="本次分析帧区间">本次分析 · {describeFrameRange(analyzed)}</p>}
+      {range && <p role="status" aria-label="WAV 选区">{describeFrameRange(range)}</p>}
+      {fields && <div className="recorded-frame-fields">
+        <label>起始帧<input type="text" inputMode="numeric" value={fields.start} disabled={!review.canChooseRange}
+          aria-invalid={invalidRange || undefined} onChange={event => changeFrame('start', event.target.value)} /></label>
+        <label>结束帧（不含）<input type="text" inputMode="numeric" value={fields.end} disabled={!review.canChooseRange}
+          aria-invalid={invalidRange || undefined} onChange={event => changeFrame('end', event.target.value)} /></label>
+      </div>}
+      {invalidRange && <p className="statistics-error">请输入录音范围内的整数帧，结束帧须大于起始帧。</p>}
+      {range && <div className="imported-range-actions">
+        {showPlot && overview && windowStft && <button type="button" className="secondary compact" onClick={() => setShowWindow(show => !show)}>
+          {fullFile ? '显示分析区间时频图' : '显示全文件时频图'}
+        </button>}
+        <button type="button" className="secondary compact" disabled={!review.canChooseRange || invalidRange} onClick={() => review.analyzeRange()}>重新分析选区</button>
+        {review.aiRerunAvailable && <button type="button" className="secondary compact" data-testid="record-review-run-ai"
+          disabled={!review.canChooseRange || invalidRange} onClick={() => review.analyzeRange(true)}>重新分析选区并重跑 AI</button>}
+        {review.clipAvailable && analyzed && wavChannel !== undefined &&
+          <button type="button" className="secondary compact" disabled={!clip.canPlay || invalidRange} onClick={() => review.playRange(wavChannel)}>播放片段</button>}
+        {clip.canStop && <button type="button" className="secondary compact" onClick={clip.stop}>停止播放</button>}
+        {clip.state?.phase === 'unknown' && !clip.state.poll &&
+          <button type="button" className="secondary compact" onClick={clip.retry}>核对播放状态</button>}
+      </div>}
+      {clip.state && <p role="status" aria-label="片段播放状态">{clipLabels[clip.state.phase]}
+        {clip.state.message ? ` · ${clip.state.message}` : ''}{` · WAV ${clip.state.wavChannel + 1} · ${describeFrameRange(clip.state.range)}`}
+        {clip.state.deviceSampleRate !== null && clip.state.deviceSampleRate !== clip.state.sourceSampleRate && <> · <span aria-label="片段播放采样率">
+          {`${clip.state.sourceSampleRate.toLocaleString('zh-CN')} Hz → ${clip.state.deviceSampleRate.toLocaleString('zh-CN')} Hz`}
+        </span></>}
+      </p>}
+      {review.actionError && <p className="statistics-error" role="alert">{review.actionError}</p>}
+    </div>
+  </>;
+}
+
+export function AnalysisDashboard({ analysis, judgment, judgmentPending, imported, recordReviewAction, dashboard, developDefault = false }: {
+  analysis: ReturnType<typeof useRecordingAnalysis>; judgment: StoredJudgment | null; judgmentPending: boolean;
+  imported?: ReturnType<typeof useImportedAudio>['review'];
+  recordReviewAction?: ReactNode;
+  dashboard?: DashboardPresentation | null;
+  developDefault?: boolean;
+}) {
+  const { key, status, retry } = imported ?? analysis;
+  const recordingReview = Boolean(imported?.recordingKind);
+  const recoveredReview = imported?.recordingKind === 'recovered_partial';
+  const partialReview = recoveredReview || imported?.recordingKind === 'partial';
+  const partial = partialReview || (!imported && analysis.partial);
+  const partialStatusId = recoveredReview ? 'recovered-review-status' : partialReview ? 'partial-review-status'
+    : partial ? 'partial-analysis-status' : undefined;
+  const [recordedChoice, setRecordedChoice] = useState<{ key: string; source: number } | null>(null);
+  const [importedChoice, setImportedChoice] = useState<{ key: string; source: number } | null>(null);
+  const choice = imported ? importedChoice : recordedChoice;
+  const setChoice = imported ? setImportedChoice : setRecordedChoice;
+  const result = status?.phase === 'complete' ? status.result : null;
+  const completedPresentation = useMemo(() => result?.dashboard && ({ ...result.dashboard,
+    channels: result.dashboard.channels ?? result.channels.map(lane => ({
+      source_channel: lane.source, kind: lane.role === 'vibration' ? 'vibration' as const : 'acoustic' as const,
+    })),
+  }), [result]);
+  const current = recoveredReview || (imported && !recordingReview) ? null : analysis.current;
+  const reviewAi = imported?.recordingKind === 'committed' ? imported.reviewAi : undefined;
+  const ai = imported || partial ? reviewAi : analysis.ai;
+  const aiDescription = ai && [recordingAiLabels[ai.phase], ai.label, ai.score === null ? null : `评分 ${ai.score}`, ai.summary, ai.detail]
+    .filter(part => part !== null).join(' · ');
+  const confirmedJudgment = judgment?.source === 'manual' || (judgment?.source === 'auto' && result?.judgment?.status.toUpperCase() === judgment.label);
+  // Both hooks scope their replies to the current job/audio. A label is a
+  // diagnosis only when this exact complete analysis and the stored automatic
+  // result agree that AI itself failed; review and partial results are not
+  // authority for the original recording's stored judgment.
+  const aiChecks = result?.judgment?.checks.filter(check => check.metric === 'ai') ?? [];
+  const candidateFaultLabel = ai?.phase === 'success' ? ai.label?.trim() : null;
+  const faultLabel = !imported && !partial && !!key && !judgmentPending && status?.phase === 'complete'
+    && !status.judgmentSaveError && judgment?.source === 'auto' && judgment.label === 'NG'
+    && result?.judgment?.status === 'ng' && aiChecks.length === 1 && aiChecks[0].channel === null
+    && aiChecks[0].status === 'ng' && candidateFaultLabel && !genericAiLabels.has(candidateFaultLabel.toUpperCase())
+    ? candidateFaultLabel : null;
+  const channel = result?.channels.find(item => choice && choice.key === key && choice.source === item.source) ?? result?.channels[0];
+  const analysisViewport = `${key}:${result?.startFrame}:${result?.endFrame}`;
+  const selectedViewport = `${analysisViewport}:${channel?.source}`;
+  const spectrumExport = imported ? imported.spectrumExport : analysis.spectrumExport;
+  function nativeSpectrum(sourceChannel: number | undefined, metric: SpectrumCsvMetric): NativeSpectrumCsv | null {
+    return result && spectrumExport && sourceChannel !== undefined ? { ...spectrumExport, sourceChannel, metric } : null;
+  }
+  const importedLabels = new Map(imported?.assignments.map(assignment => [assignment.wav_channel, importedChannelLabel(assignment, recordingReview)]));
+  const labelFor = (source: number) => importedLabels.get(source) ?? `通道 ${source + 1}`;
+  const checks = result?.judgment?.checks.filter(check => check.metric !== 'ai' || (!partial && (!imported || recordingReview))) ?? [];
+  const shownLimitLabels = partial ? partialLimitLabels : limitLabels;
+  const warnings = imported ? [...new Set([...imported.warnings, ...(channel?.warnings ?? [])])] : channel?.warnings ?? [];
+  const isVibration = channel?.role === 'vibration';
+  const spectrumTitle = isVibration ? '振动频谱' : '频谱（dB）';
+  const timeFrequencyTitle = isVibration ? '振动纹理' : '时频图（频率Hz，幅值dB）';
+  const octaveTitle = isVibration ? '机械频带' : '倍频程（dB）';
+  const waveformTitle = imported && !recordingReview ? 'WAV 波形' : '录音波形';
+  const analysisName = recoveredReview ? '恢复早停录音框选分析' : partialReview ? '早停录音框选分析' : recordingReview ? '录音框选分析'
+    : imported ? '导入音频分析' : partial ? '早停录音分析' : '录音分析';
+  const presentation = completedPresentation ?? (imported ? imported.dashboard : dashboard);
+  const savedCustomLayout = presentation && (developDefault
+    ? !isDefaultDevelopDashboardLayout(presentation.layout)
+    : !isDefaultDashboardLayout(presentation.layout)) ? presentation.layout : null;
+  const useDevelopDefault = developDefault && !savedCustomLayout;
+  const configured = savedCustomLayout ?? (useDevelopDefault ? defaultDevelopDashboardLayout : null);
+  const lanes = new Map(result?.channels.map(lane => [lane.source, lane]));
+  const layoutChannels = presentation?.channels ?? (useDevelopDefault ? result?.channels.map(lane => ({
+    source_channel: lane.source, kind: lane.role === 'vibration' ? 'vibration' as const : 'acoustic' as const,
+  })) ?? [] : []);
+  const bindings = new Map(configured?.panels.map(panel => [panel.id, resolveDashboardChannel(panel, layoutChannels)]));
+  const canShowRange = !!imported && (!!channel || ((recordingReview || !!configured) && !!imported.sampleRate && !!imported.range));
+  const brushPanel = canShowRange && channel ? configured?.panels.find(panel => isTimeFrequencyPanel(panel)
+    && bindings.get(panel.id) === channel.source && (channel.stft || imported?.overview?.has(channel.source)))?.id : undefined;
+  const currentPanel = brushPanel ?? configured?.panels.find(panel => {
+    const source = bindings.get(panel.id);
+    return isTimeFrequencyPanel(panel) && source !== undefined && (!result || lanes.has(source));
+  })?.id;
+  const rangeControl = imported && canShowRange ? <ImportedTimeFrequency key={`${key}:${channel?.source ?? 'range'}`}
+    review={imported} wavChannel={channel?.source} windowStft={channel?.stft} current={current} showPlot={!configured || !!brushPanel} /> : null;
+  const timeFrequency = rangeControl ?? ((channel?.stft || current) ? <RecordingTimeFrequency stft={channel?.stft} current={current} viewportKey={selectedViewport} /> : null);
+  const summary = <>
+      {imported?.recoveredRequestId && <p className="analysis-state" style={{ overflowWrap: 'anywhere' }}>预留请求 ID {imported.recoveredRequestId}</p>}
+      {reviewAi && <p className="analysis-state" role="status" data-testid="record-review-ai-status">
+        复核 AI · {aiDescription} · 请求区间 · {describeFrameRange(reviewAi.range)}
+        {hasSubmillisecondBoundary(reviewAi.range, imported?.sampleRate) && ' · 旧工具链可能按整毫秒边界分析'}
+      </p>}
+      {result && channel ? <div className="analysis-summary">
+        <div className="analysis-summary-heading"><strong data-testid={partialStatusId}>{analysisName}已完成</strong>
+          {result.channels.length > 1 ? <label>显示通道<select value={channel.source} onChange={event => {
+            if (key) setChoice({ key, source: Number(event.target.value) });
+          }}>{result.channels.map(item => <option key={item.source} value={item.source}>{labelFor(item.source)}{item.role === 'vibration' ? '（振动）' : ''}</option>)}</select></label>
+            : <span>{labelFor(channel.source)}{isVibration ? '（振动）' : ''}</span>}
+        </div>
+        {partial && <p>临时分析结果</p>}
+        <dl>
+          {imported && <><dt>{recordingReview ? '临时复核' : '临时 WAV'}</dt><dd>{imported.fileName}</dd><dt>分析配置</dt><dd>{imported.configName}</dd></>}
+          <dt>采样率</dt><dd>{result.sampleRate} Hz</dd>
+          <dt>分析窗口</dt><dd>{seconds.format(result.startFrame / result.sampleRate)}–{seconds.format(result.endFrame / result.sampleRate)} s</dd>
+          {partial && <><dt>分析帧区间</dt><dd>{result.startFrame}–{result.endFrame} 帧（不含结束帧）</dd></>}
+          <dt>校准状态</dt><dd>{channel.calibrated ? '已应用校准' : '未校准'}</dd>
+          {channel.spl !== null && <><dt>等效声压级</dt><dd>{channel.spl.toFixed(1)} dB SPL</dd></>}
+          {channel.loudness && <>
+            <dt>峰值响度</dt><dd>{loudnessNumber.format(channel.loudness.peak)} {channel.loudness.unit}</dd>
+            <dt>平均响度</dt><dd>{loudnessNumber.format(channel.loudness.average)} {channel.loudness.unit}</dd>
+          </>}
+          {imported && !partial && !reviewAi && <><dt>AI 判定</dt><dd>未运行</dd></>}
+          {!imported && !partial && <><dt>判定状态</dt><dd><JudgmentBadge value={judgment} pending={judgmentPending} faultLabel={faultLabel} /></dd></>}
+          {!reviewAi && aiDescription && <><dt>AI 判定</dt><dd role="status" data-testid="recording-ai-status">{aiDescription}</dd></>}
+          {configured && !currentPanel && current && <><dt>电流采样</dt><dd>{liveCurrentReading(current)}</dd></>}
+          {result.judgment && <><dt>{imported?.aiRun ? '临时综合判定' : recordingReview || partial ? '临时限值计算' : '限值计算'}</dt>
+            <dd>{(imported?.aiRun ? limitLabels : shownLimitLabels)[result.judgment.status]}</dd></>}
+        </dl>
+        {checks.length > 0 && <ul aria-label="限值判定明细">{checks.map((check, index) => <li key={index}>
+          {check.channel === null ? '' : `${labelFor(check.channel)} · `}{metricLabels.get(check.metric) ?? check.metric} · {shownLimitLabels[check.status]}
+          {check.detail ? ` · ${check.detail}` : ''}
+        </li>)}</ul>}
+        {!imported && !partial && !confirmedJudgment && status?.phase === 'complete' && status.judgmentSaveError &&
+          <p className="statistics-error" role="status">自动判定保存待核对：{status.judgmentSaveError}</p>}
+        {warnings.length > 0 && <ul>{warnings.map((warning, index) => <li key={`${index}-${warning}`}>{warning}</li>)}</ul>}
+      </div> : status?.phase === 'unavailable' || status?.phase === 'failed' ? <div className="analysis-state">
+        <p className="statistics-error" role="status" data-testid={partialStatusId}>
+          {status.phase === 'failed' ? `${analysisName}失败` : partial ? `${analysisName}待确认` : '分析状态待确认'}：{status.detail}</p>
+        {!imported && !partial && judgment && <p><JudgmentBadge value={judgment} pending={judgmentPending} /></p>}
+        {status.phase === 'unavailable' && <button className="secondary compact" type="button" onClick={retry}>查看分析状态</button>}
+      </div> : <div className="legacy-chart-empty" role="status" data-testid={partialStatusId}>
+        {imported && recordingReview ? (imported.checking ? (recoveredReview ? '正在核对恢复早停录音的请求…'
+          : partialReview ? '正在核对早停录音框选任务…' : '正在核对录音框选任务…') : `正在进行${analysisName}…`)
+          : imported ? (imported.checking ? '正在核对导入任务…' : '正在分析导入音频…')
+          : partial ? (status?.phase === 'running' ? '正在进行早停录音分析…' : '早停录音分析排队中…')
+          : status?.phase === 'other' ? '首选配置暂无本次分析结果' : status?.phase === 'running' ? '正在分析录音…'
+          : key ? '录音分析排队中…' : '暂无检测结果'}
+      </div>}
+      {!(result && channel) && aiDescription && <p className="analysis-state" role="status" data-testid="recording-ai-status">{aiDescription}</p>}
+    </>;
+
+  if (configured) return <>
+    {developDefault && configured.version === 2 && (status || imported || current || aiDescription || recordReviewAction) && <details className="develop-analysis-details" open={!result}>
+      <summary>当前分析详情</summary>{recordReviewAction}{summary}{!brushPanel && rangeControl}
+    </details>}
+    <DashboardGrid className={useDevelopDefault ? 'develop-default-dashboard-grid' : ''} layout={configured} renderPanel={panel => {
+    if (panel.type === 'result_summary') return <AnalysisCard key={panel.id} panel={panel} title="检测结果" action={recordReviewAction}>
+      {summary}
+      {!brushPanel && rangeControl}
+    </AnalysisCard>;
+    const title = dashboardPanelTitles[panel.type];
+    const source = bindings.get(panel.id);
+    if (source === undefined) return <AnalysisCard key={panel.id} panel={panel} title={title}
+      emptyLabel={useDevelopDefault && !result ? '暂无数据' : missingDashboardChannel} />;
+    const displayed = lanes.get(source);
+    const viewportKey = `${analysisViewport}:${source}`;
+    const position = { panel, laneLabel: labelFor(source), emptyLabel: result && !displayed ? missingDashboardChannel : undefined };
+    if (panel.type === 'spectrum' || panel.type === 'vibration_spectrum') {
+      return <FrequencyChart key={panel.id} title={title} level={displayed?.fft ?? null} viewportKey={viewportKey}
+        nativeSpectrum={nativeSpectrum(source, 'fft')} {...position} />;
+    }
+    if (panel.type === 'octave' || panel.type === 'vibration_octave') {
+      return <FrequencyChart key={panel.id} title={title} level={displayed?.octave ?? null} viewportKey={viewportKey}
+        nativeSpectrum={nativeSpectrum(source, 'octave')} log {...position} />;
+    }
+    let content: ReactNode = null;
+    if (isTimeFrequencyPanel(panel)) {
+      const meter = currentPanel === panel.id ? current : null;
+      const chart = brushPanel === panel.id ? rangeControl : displayed?.stft || meter
+        ? <RecordingTimeFrequency stft={displayed?.stft} current={meter} viewportKey={viewportKey} label={imported ? '分析区间时频图' : undefined} /> : null;
+      if (chart || displayed?.stftScore) content = <>{chart}{displayed?.stftScore && <StftScorePlot score={displayed.stftScore} viewportKey={viewportKey} />}</>;
+    } else if (panel.type === 'spl') content = splPlot(displayed?.splTrace, viewportKey);
+    else if (panel.type === 'loudness') content = loudnessPlot(displayed?.loudness, viewportKey);
+    else if (panel.type === 'vibration_frequency_stability') content = vibrationFrequencyPlot(displayed?.vibration, viewportKey);
+    else if (panel.type === 'vibration_pulse') content = vibrationPulsePlot(displayed?.vibration, viewportKey);
+    return <AnalysisCard key={panel.id} title={title} {...position}>{content}</AnalysisCard>;
+  }} />
+  </>;
+
+  return <div className="legacy-dashboard-grid">
+    <AnalysisCard title="检测结果" action={recordReviewAction}>{summary}</AnalysisCard>
+    <AnalysisCard title={timeFrequencyTitle}>
+      {(timeFrequency || channel?.stftScore) && <>
+        {timeFrequency}
+        {channel?.stftScore && <StftScorePlot score={channel.stftScore} viewportKey={selectedViewport} />}
+      </>}
+    </AnalysisCard>
+    <FrequencyChart title={spectrumTitle} level={channel?.fft ?? null} viewportKey={selectedViewport} nativeSpectrum={nativeSpectrum(channel?.source, 'fft')} />
+    <FrequencyChart title={octaveTitle} level={channel?.octave ?? null} viewportKey={selectedViewport} nativeSpectrum={nativeSpectrum(channel?.source, 'octave')} log />
+    {channel && !isVibration ? <SoundTrend key={selectedViewport} spl={channel.splTrace} loudness={channel.loudness} />
+      : <AnalysisCard title="振动频率稳定性">
+        {vibrationFrequencyPlot(channel?.vibration, selectedViewport)}
+      </AnalysisCard>}
+    <AnalysisCard title={channel && !isVibration ? waveformTitle : '振动脉冲'}>
+      {isVibration ? vibrationPulsePlot(channel.vibration, selectedViewport)
+        : channel?.waveform && <WaveformPlot label={waveformTitle} waveform={channel.waveform} viewportKey={selectedViewport} />}
+    </AnalysisCard>
+  </div>;
+}

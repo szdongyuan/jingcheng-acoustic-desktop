@@ -1,0 +1,1024 @@
+//! Save one develop configuration's managed input and ordered physical channels.
+//!
+//! The configuration points at managed_audio_input_table. CPAL bindings and
+//! the opaque legacy endpoint UID are independent identities and remain
+//! read-only here. The caller supplies its ordinary configuration write gate.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+
+use base64::{engine::general_purpose::STANDARD, Engine as _};
+use jingchen_backend::{
+    config_id_history::ConfigIdHistory,
+    config_read, dashboard_layout,
+    legacy_channel::{float_value, normalize_channel},
+    record_analysis::golden_frame_options,
+};
+use rusqlite::{
+    params_from_iter, types::Value as SqlValue, Connection, Transaction, TransactionBehavior,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
+
+use crate::develop_managed_inputs::{read_inventory, ManagedInputAsset};
+use crate::develop_native_binding::NativeBindingStore;
+
+type Error = (&'static str, String);
+type Result<T> = std::result::Result<T, Error>;
+const GOLDEN_FIELDS: &[&str] = &[
+    "golden_sample_path",
+    "golden_sample_label",
+    "golden_sample_source_channel",
+    "golden_sample_start_sample",
+    "golden_sample_num_samples",
+    "golden_sample_start_ms",
+    "golden_sample_duration_ms",
+    "golden_sample_sample_rate",
+];
+const GOLDEN_OVERLAYS: &[&str] = &["fft_show_golden_overlay", "oct_show_golden_overlay"];
+
+#[derive(Debug, Serialize)]
+pub(crate) struct InputStatus {
+    config_id: String,
+    config_generation: Option<String>,
+    revision: String,
+    current: Selection,
+    devices: Vec<Device>,
+    warnings: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct Selection {
+    hardware_id: Option<String>,
+    input_device_name: Option<String>,
+    input_device_hostapi: Option<String>,
+    input_device_samplerate: Option<f64>,
+    selected_channels: Vec<u16>,
+    vibration_view_channel_index: Option<u16>,
+    monitor_channel_index: Option<u16>,
+    monitor_gain_db: f64,
+}
+
+#[derive(Debug, Serialize)]
+struct Device {
+    hardware_id: String,
+    hardware_revision: String,
+    alias: String,
+    name: String,
+    hostapi: String,
+    sample_rate: u32,
+    channel_count: u16,
+    bound: bool,
+    channels: Vec<DeviceChannel>,
+    incompatible_golden: usize,
+    incompatible_golden_channels: Vec<u16>,
+}
+
+#[derive(Debug, Serialize)]
+struct DeviceChannel {
+    index: u16,
+    calibration_valid: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct InputEdit {
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    hardware_id: Option<String>,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    expected_hardware_revision: Option<String>,
+    selected_channels: Vec<u16>,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    vibration_view_channel_index: Option<u16>,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    monitor_channel_index: Option<u16>,
+    monitor_gain_db: f64,
+    #[serde(default)]
+    clear_incompatible_golden: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct InputUpdate {
+    config_id: String,
+    pub(crate) changed: bool,
+    pub(crate) warnings: Vec<String>,
+}
+
+struct Snapshot {
+    raw: Value,
+    config_generation: Option<String>,
+    assets: Vec<ManagedInputAsset>,
+    revision: String,
+}
+
+impl Snapshot {
+    fn read(tx: &Transaction<'_>, config_id: i64) -> Result<Self> {
+        if config_id <= 0 {
+            return Err(invalid("请选择有效配置"));
+        }
+        let raw =
+            config_read::get_capture_config_in_transaction(tx, config_id).map_err(|error| {
+                if error == "配置不存在或已被删除" {
+                    ("NOT_FOUND", error)
+                } else {
+                    db_error(error)
+                }
+            })?;
+        let config_generation = ConfigIdHistory::read(tx)
+            .map_err(db_error)?
+            .generation(config_id)
+            .map_err(db_error)?;
+        let assets = read_inventory(tx)?;
+        let bytes =
+            serde_json::to_vec(&("develop-config-input/v1", &config_generation, &raw, &assets))
+                .map_err(db_error)?;
+        let revision = format!("{:x}", Sha256::digest(bytes));
+        Ok(Self {
+            raw,
+            config_generation,
+            assets,
+            revision,
+        })
+    }
+
+    fn config(&self) -> &Map<String, Value> {
+        self.raw["config"]
+            .as_object()
+            .expect("stored configuration row")
+    }
+
+    fn rows(&self) -> &[Value] {
+        self.raw["channels"]
+            .as_array()
+            .expect("stored channel rows")
+    }
+}
+
+pub(crate) fn inspect(
+    conn: &Connection,
+    config_id: i64,
+    native_binding_db: &Path,
+) -> Result<InputStatus> {
+    let tx = conn.unchecked_transaction().map_err(db_error)?;
+    let snapshot = Snapshot::read(&tx, config_id)?;
+    let binding = NativeBindingStore::new(native_binding_db);
+    let config = snapshot.config();
+    let rows = snapshot.rows();
+    let mut warnings = Vec::new();
+    let current = read_current(config, rows, &mut warnings);
+    let mut devices = Vec::with_capacity(snapshot.assets.len());
+    for asset in &snapshot.assets {
+        let Some(rate) = sample_rate(asset) else {
+            warnings.push(format!(
+                "受管输入「{}」的采样率不能用于本机录音。",
+                asset.alias
+            ));
+            continue;
+        };
+        let incompatible_golden_channels = incompatible_goldens(config, rows, rate)
+            .into_iter()
+            .filter_map(|row| row_index(row.get("channel_index")))
+            .filter(|index| *index < asset.descriptor.input_channels)
+            .collect::<Vec<_>>();
+        let hardware_id = asset.hardware_id.to_string();
+        let bound = binding
+            .current(&tx, asset.hardware_id as i64)
+            .is_ok_and(|current| current.is_some());
+        if current.hardware_id.as_ref() == Some(&hardware_id)
+            && (current.input_device_name.as_deref() != Some(asset.descriptor.device_name.as_str())
+                || current.input_device_hostapi.as_deref()
+                    != Some(asset.descriptor.hostapi_name.as_str())
+                || current.input_device_samplerate != Some(f64::from(rate)))
+        {
+            warnings.push("原配置的设备描述与当前受管输入不同，请核对后保存。".into());
+        }
+        devices.push(Device {
+            hardware_id,
+            hardware_revision: asset.hardware_revision.to_string(),
+            alias: asset.alias.clone(),
+            name: asset.descriptor.device_name.clone(),
+            hostapi: asset.descriptor.hostapi_name.clone(),
+            sample_rate: rate,
+            channel_count: asset.descriptor.input_channels,
+            bound,
+            channels: asset
+                .calibration
+                .channels
+                .iter()
+                .map(|channel| DeviceChannel {
+                    index: channel.channel_index,
+                    calibration_valid: channel.trusted && channel.correction_db.is_some(),
+                })
+                .collect(),
+            incompatible_golden: incompatible_golden_channels.len(),
+            incompatible_golden_channels,
+        });
+    }
+    if current
+        .hardware_id
+        .as_ref()
+        .is_some_and(|id| !devices.iter().any(|device| &device.hardware_id == id))
+        || (current.hardware_id.is_none() && current.input_device_name.is_some())
+    {
+        warnings.push("原输入设置需要重新选择受管设备。".into());
+    }
+    tx.commit().map_err(db_error)?;
+    Ok(InputStatus {
+        config_id: config_id.to_string(),
+        config_generation: snapshot.config_generation,
+        revision: snapshot.revision,
+        current,
+        devices,
+        warnings,
+    })
+}
+
+pub(crate) fn update(
+    conn: &mut Connection,
+    config_id: i64,
+    expected_revision: &str,
+    edit: InputEdit,
+) -> Result<InputUpdate> {
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(db_error)?;
+    let snapshot = checked_snapshot(&tx, config_id, expected_revision)?;
+    let result = write(&tx, config_id, snapshot, edit)?;
+    tx.commit()
+        .map_err(|err| ("COMMIT_UNCERTAIN", format!("录音输入保存结果待核对：{err}")))?;
+    Ok(result)
+}
+
+pub(crate) fn check_revision(tx: &Transaction<'_>, config_id: i64, revision: &str) -> Result<()> {
+    checked_snapshot(tx, config_id, revision).map(|_| ())
+}
+
+/// Apply an edit whose revision was checked in this same transaction.
+pub(crate) fn apply(tx: &Transaction<'_>, config_id: i64, edit: InputEdit) -> Result<InputUpdate> {
+    write(tx, config_id, Snapshot::read(tx, config_id)?, edit)
+}
+
+fn checked_snapshot(
+    tx: &Transaction<'_>, config_id: i64, expected_revision: &str,
+) -> Result<Snapshot> {
+    if expected_revision.len() != 64
+        || !expected_revision
+            .bytes()
+            .all(|ch| matches!(ch, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return Err(invalid("配置输入版本无效，请重新读取"));
+    }
+    let snapshot = Snapshot::read(tx, config_id)?;
+    if snapshot.revision != expected_revision {
+        return Err(stale());
+    }
+    Ok(snapshot)
+}
+
+fn write(
+    tx: &Transaction<'_>,
+    config_id: i64,
+    snapshot: Snapshot,
+    edit: InputEdit,
+) -> Result<InputUpdate> {
+    let hardware_id = edit.hardware_id.as_deref().map(decimal).transpose()?;
+    let expected_hardware = edit
+        .expected_hardware_revision
+        .as_deref()
+        .map(decimal)
+        .transpose()?;
+    let asset = match (hardware_id, expected_hardware) {
+        (Some(id), Some(revision)) => Some(
+            snapshot
+                .assets
+                .iter()
+                .find(|asset| asset.hardware_id == id && asset.hardware_revision == revision)
+                .ok_or_else(stale)?,
+        ),
+        (None, None) => None,
+        _ => return Err(invalid("受管输入与硬件版本必须同时提供")),
+    };
+    validate_selection(&edit, asset)?;
+    let rate = asset
+        .map(|asset| sample_rate(asset).ok_or_else(|| invalid("受管输入采样率无法由本机录音使用")))
+        .transpose()?;
+    let config = snapshot.config();
+    let rows = snapshot.rows();
+    let stored = stored_channels(rows)?;
+    let missing: Vec<_> = edit
+        .selected_channels
+        .iter()
+        .copied()
+        .filter(|index| !stored.contains_key(index))
+        .collect();
+    let incompatible: Vec<_> = rate
+        .map(|rate| incompatible_goldens(config, rows, rate))
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|row| {
+            row_index(row.get("channel_index"))
+                .is_some_and(|index| edit.selected_channels.contains(&index))
+        })
+        .collect();
+    if !incompatible.is_empty() && !edit.clear_incompatible_golden {
+        let channels = incompatible
+            .iter()
+            .filter_map(|row| row_index(row.get("channel_index")))
+            .map(|index| (u32::from(index) + 1).to_string())
+            .collect::<Vec<_>>();
+        return Err((
+            "GOLDEN_REBIND_REQUIRED",
+            format!(
+                "物理通道 {} 的黄金样本与目标采样率或分析窗口不匹配，请确认解除绑定",
+                channels.join("、")
+            ),
+        ));
+    }
+    let mut warnings = Vec::new();
+    if let Some(asset) = asset {
+        for &index in &edit.selected_channels {
+            if !asset.calibration.channels[usize::from(index)].trusted {
+                warnings.push(format!(
+                    "物理输入 {} 尚无可信校准，录音前请完成校准。",
+                    u32::from(index) + 1
+                ));
+            }
+        }
+    }
+    let layout = rate.and_then(|_| {
+        fit_layout(
+            config.get("result_dashboard_layout"),
+            edit.selected_channels.len(),
+            &mut warnings,
+        )
+    });
+    let fields = saved_fields(config, asset, rate, &edit, layout)?;
+    let changed = !fields.is_empty() || !missing.is_empty() || !incompatible.is_empty();
+    if changed {
+        update_config(tx, config_id, config, &fields)?;
+        if !missing.is_empty() {
+            create_channel_rows(tx, config_id, &missing)?;
+        }
+        for row in &incompatible {
+            clear_golden(tx, config_id, row)?;
+        }
+        if !incompatible.is_empty() {
+            warnings.push(format!(
+                "已解除 {} 个录音通道的黄金样本绑定。原限值和判定模式仍保留，请重新绑定匹配样本。",
+                incompatible.len()
+            ));
+        }
+    }
+    Ok(InputUpdate {
+        config_id: config_id.to_string(),
+        changed,
+        warnings,
+    })
+}
+
+fn read_current(
+    config: &Map<String, Value>,
+    rows: &[Value],
+    warnings: &mut Vec<String>,
+) -> Selection {
+    let hardware_id = config
+        .get("input_hardware_device_id")
+        .and_then(Value::as_i64)
+        .or_else(|| {
+            config
+                .get("input_hardware_device_id")?
+                .get("$sqlite_integer")?
+                .as_str()?
+                .parse()
+                .ok()
+        })
+        .filter(|&id| id > 0)
+        .map(|id| id.to_string());
+    let input_device_name = text(config.get("input_device_name"));
+    let mut selected_channels = match decoded_selection(config.get("selected_channels")) {
+        Some(values) => values,
+        None => {
+            warnings.push("已有录音通道格式无效，请重新选择。".into());
+            Vec::new()
+        }
+    };
+    if selected_channels.is_empty() && (hardware_id.is_some() || input_device_name.is_some()) {
+        selected_channels.extend(
+            rows.iter()
+                .filter_map(|row| row_index(row.get("channel_index"))),
+        );
+    }
+    if selected_channels.len() > 2
+        || selected_channels.iter().collect::<BTreeSet<_>>().len() != selected_channels.len()
+    {
+        warnings.push("已有录音通道超过两路或存在重复，请重新选择。".into());
+    }
+    Selection {
+        hardware_id,
+        input_device_name,
+        input_device_hostapi: text(config.get("input_device_hostapi")),
+        input_device_samplerate: number(config.get("input_device_samplerate")),
+        selected_channels,
+        vibration_view_channel_index: row_index(config.get("vibration_view_channel_index")),
+        monitor_channel_index: row_index(config.get("monitor_channel_index")),
+        monitor_gain_db: number(config.get("monitor_gain_db")).unwrap_or(0.0),
+    }
+}
+
+fn decoded_selection(raw: Option<&Value>) -> Option<Vec<u16>> {
+    let Some(raw) = raw.filter(|raw| !raw.is_null()) else {
+        return Some(Vec::new());
+    };
+    if let Some(text) = raw.as_str() {
+        return serde_json::from_str(text).ok();
+    }
+    let data = STANDARD
+        .decode(raw.get("$sqlite_blob_base64")?.as_str()?)
+        .ok()?;
+    serde_json::from_slice(&data).ok()
+}
+
+fn validate_selection(edit: &InputEdit, asset: Option<&ManagedInputAsset>) -> Result<()> {
+    if !(-60.0..=24.0).contains(&edit.monitor_gain_db) {
+        return Err(invalid("监听增益须为 -60 至 24 dB"));
+    }
+    let selected = &edit.selected_channels;
+    let Some(asset) = asset else {
+        if !selected.is_empty()
+            || edit.vibration_view_channel_index.is_some()
+            || edit.monitor_channel_index.is_some()
+        {
+            return Err(invalid("未选择输入设备时不能保留录音、振动或监听通道"));
+        }
+        return Ok(());
+    };
+    let count = asset.descriptor.input_channels;
+    if !(1..=2).contains(&selected.len())
+        || selected.iter().any(|index| *index >= count)
+        || selected.len() == 2 && selected[0] == selected[1]
+    {
+        return Err(invalid("请选择一至两路不同的有效物理录音通道"));
+    }
+    if edit
+        .vibration_view_channel_index
+        .is_some_and(|index| !selected.contains(&index))
+    {
+        return Err(invalid("振动通道必须来自已选录音通道"));
+    }
+    if edit
+        .monitor_channel_index
+        .is_some_and(|index| index >= count)
+    {
+        return Err(invalid("监听通道超出物理输入范围"));
+    }
+    Ok(())
+}
+
+fn stored_channels(rows: &[Value]) -> Result<BTreeMap<u16, i64>> {
+    let mut unique = BTreeMap::new();
+    for row in rows {
+        let index = row_index(row.get("channel_index"))
+            .ok_or_else(|| invalid("已有通道编号无效，请先核对通道配置"))?;
+        let id = row["channel_config_id"]
+            .as_i64()
+            .or_else(|| {
+                row["channel_config_id"]["$sqlite_integer"]
+                    .as_str()?
+                    .parse()
+                    .ok()
+            })
+            .filter(|&id| id > 0)
+            .ok_or_else(|| invalid("已有通道行身份无效"))?;
+        if unique.insert(index, id).is_some() {
+            return Err(invalid("已有通道编号重复，请先核对通道配置"));
+        }
+    }
+    Ok(unique)
+}
+
+fn incompatible_goldens<'a>(
+    config: &Map<String, Value>,
+    rows: &'a [Value],
+    rate: u32,
+) -> Vec<&'a Value> {
+    let lengths = golden_frame_options(&Value::Object(config.clone()), rate).ok();
+    rows.iter()
+        .filter(|row| {
+            GOLDEN_FIELDS.iter().any(|field| {
+                let value = &row[*field];
+                !value.is_null() && value.as_str().is_none_or(|value| !value.trim().is_empty())
+            }) && (text(row.get("golden_sample_path")).is_none()
+                || number(row.get("golden_sample_sample_rate")) != Some(f64::from(rate))
+                || !row["golden_sample_num_samples"]
+                    .as_u64()
+                    .is_some_and(|frames| lengths.is_some_and(|lengths| lengths.accepts(frames))))
+        })
+        .collect()
+}
+
+fn fit_layout(raw: Option<&Value>, count: usize, warnings: &mut Vec<String>) -> Option<String> {
+    let raw = raw.filter(|value| {
+        !value.is_null() && value.as_str().is_none_or(|value| !value.trim().is_empty())
+    })?;
+    if dashboard_layout::normalize_presentation_layout(raw, Some(count)).is_ok() {
+        return None;
+    }
+    let Ok(mut layout) = dashboard_layout::normalize_presentation_layout(raw, None) else {
+        warnings.push("已保存的结果布局无法读取，请在检测前核对。".into());
+        return None;
+    };
+    for panel in layout["panels"]
+        .as_array_mut()
+        .expect("normalized layout panels")
+    {
+        if count == 1 && panel["channel"] == "selected_2" {
+            panel["channel"] = json!(if panel["type"]
+                .as_str()
+                .is_some_and(|kind| kind.starts_with("vibration_"))
+            {
+                "vibration"
+            } else {
+                "primary_acoustic"
+            });
+        }
+    }
+    warnings.push("第 2 路录音已取消，引用它的图表仍保留位置并改用相应的默认通道。".into());
+    Some(layout.to_string())
+}
+
+fn saved_fields(
+    config: &Map<String, Value>,
+    asset: Option<&ManagedInputAsset>,
+    rate: Option<u32>,
+    edit: &InputEdit,
+    layout: Option<String>,
+) -> Result<Vec<(&'static str, SqlValue)>> {
+    let mut fields = Vec::new();
+    let selected = serde_json::to_string(&edit.selected_channels).map_err(db_error)?;
+    let descriptor = asset.map(|asset| &asset.descriptor);
+    for (field, value) in [
+        (
+            "input_hardware_device_id",
+            json!(asset.map(|asset| asset.hardware_id)),
+        ),
+        (
+            "input_device_name",
+            json!(descriptor.map(|descriptor| &descriptor.device_name)),
+        ),
+        (
+            "input_device_hostapi",
+            json!(descriptor.map(|descriptor| &descriptor.hostapi_name)),
+        ),
+        ("input_device_samplerate", json!(rate.map(f64::from))),
+        ("selected_channels", json!(selected)),
+        (
+            "vibration_view_channel_index",
+            json!(edit.vibration_view_channel_index),
+        ),
+        ("monitor_channel_index", json!(edit.monitor_channel_index)),
+        ("monitor_gain_db", json!(edit.monitor_gain_db)),
+    ] {
+        let Some(before) = config.get(field) else {
+            if matches!(
+                field,
+                "vibration_view_channel_index" | "monitor_channel_index" | "monitor_gain_db"
+            ) && (value.is_null() || value.as_f64() == Some(0.0))
+            {
+                continue;
+            }
+            return Err(("INVALID_SCHEMA", format!("配置缺少录音输入字段 {field}")));
+        };
+        let equal = match field {
+            "input_device_samplerate" | "monitor_gain_db" if !value.is_null() => {
+                number(Some(before)) == value.as_f64()
+            }
+            "selected_channels" => {
+                before
+                    .as_str()
+                    .and_then(|text| serde_json::from_str::<Vec<u16>>(text).ok())
+                    .as_ref()
+                    == Some(&edit.selected_channels)
+            }
+            _ => *before == value,
+        };
+        if !equal {
+            fields.push((field, sql_value(&value)?));
+        }
+    }
+    if let Some(layout) = layout {
+        fields.push(("result_dashboard_layout", layout.into()));
+    }
+    Ok(fields)
+}
+
+fn update_config(
+    tx: &Transaction<'_>,
+    config_id: i64,
+    config: &Map<String, Value>,
+    fields: &[(&str, SqlValue)],
+) -> Result<()> {
+    let mut assignments = fields
+        .iter()
+        .map(|(field, _)| format!("\"{field}\"=?"))
+        .collect::<Vec<_>>();
+    if config.contains_key("updated_time") {
+        assignments.push("updated_time=datetime('now','+8 hours')".into());
+    }
+    if assignments.is_empty() {
+        return Ok(());
+    }
+    let statement = format!(
+        "UPDATE OR ABORT main.test_config_table SET {} WHERE config_id=?",
+        assignments.join(",")
+    );
+    let id = SqlValue::Integer(config_id);
+    execute_one(
+        tx,
+        &statement,
+        fields.iter().map(|(_, value)| value).chain([&id]),
+    )
+}
+
+fn create_channel_rows(tx: &Transaction<'_>, config_id: i64, missing: &[u16]) -> Result<()> {
+    let mut schema = tx
+        .prepare("PRAGMA main.table_info(channel_config_table)")
+        .map_err(db_error)?;
+    let columns = schema
+        .query_map([], |row| row.get::<_, String>(1))
+        .map_err(db_error)?
+        .collect::<rusqlite::Result<BTreeSet<_>>>()
+        .map_err(db_error)?;
+    let defaults = normalize_channel(&Map::new()).map_err(invalid)?;
+    let fields: Vec<_> = defaults
+        .as_object()
+        .expect("normalized channel defaults")
+        .iter()
+        .filter(|(key, _)| *key != "channel_index" && columns.contains(*key))
+        .map(|(key, value)| Ok((format!("\"{key}\""), sql_value(value)?)))
+        .collect::<Result<_>>()?;
+    let names = fields
+        .iter()
+        .map(|(name, _)| name.as_str())
+        .collect::<Vec<_>>();
+    let all_names = ["config_id", "channel_index"]
+        .into_iter()
+        .chain(names)
+        .collect::<Vec<_>>();
+    let placeholders = vec!["?"; all_names.len()].join(",");
+    let statement = format!(
+        "INSERT OR ABORT INTO main.channel_config_table({}) VALUES({placeholders})",
+        all_names.join(",")
+    );
+    let id = SqlValue::Integer(config_id);
+    for &index in missing {
+        let source = SqlValue::Integer(i64::from(index));
+        execute_one(
+            tx,
+            &statement,
+            [&id, &source]
+                .into_iter()
+                .chain(fields.iter().map(|(_, value)| value)),
+        )?;
+    }
+    Ok(())
+}
+
+fn clear_golden(tx: &Transaction<'_>, config_id: i64, row: &Value) -> Result<()> {
+    let fields = GOLDEN_FIELDS
+        .iter()
+        .map(|name| (*name, "NULL"))
+        .chain(GOLDEN_OVERLAYS.iter().map(|name| (*name, "0")))
+        .filter(|(name, _)| row.get(*name).is_some())
+        .map(|(name, expr)| format!("\"{name}\"={expr}"))
+        .collect::<Vec<_>>();
+    let statement = format!(
+        "UPDATE OR ABORT main.channel_config_table SET {} WHERE config_id=? AND channel_index=?",
+        fields.join(",")
+    );
+    let id = SqlValue::Integer(config_id);
+    let index = SqlValue::Integer(i64::from(
+        row_index(row.get("channel_index")).expect("validated channel"),
+    ));
+    execute_one(tx, &statement, [&id, &index])
+}
+
+fn execute_one<'a>(
+    tx: &Transaction<'_>,
+    statement: &str,
+    values: impl IntoIterator<Item = &'a SqlValue>,
+) -> Result<()> {
+    let before = tx.total_changes();
+    let affected = tx
+        .execute(statement, params_from_iter(values))
+        .map_err(db_error)?;
+    if affected != 1 || tx.total_changes().checked_sub(before) != Some(1) {
+        return Err((
+            "UNEXPECTED_SIDE_EFFECT",
+            "配置触发了额外数据库修改，已回滚".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn sql_value(value: &Value) -> Result<SqlValue> {
+    Ok(match value {
+        Value::Null => SqlValue::Null,
+        Value::Bool(value) => i64::from(*value).into(),
+        Value::Number(number) if number.is_i64() || number.is_u64() => number
+            .as_i64()
+            .ok_or_else(|| invalid("数据库整数超出范围"))?
+            .into(),
+        Value::Number(number) => number
+            .as_f64()
+            .filter(|value| value.is_finite())
+            .ok_or_else(|| invalid("数据库数值无效"))?
+            .into(),
+        Value::String(text) => text.clone().into(),
+        _ => serde_json::to_string(value).map_err(db_error)?.into(),
+    })
+}
+
+fn text(value: Option<&Value>) -> Option<String> {
+    value?
+        .as_str()
+        .filter(|value| !value.trim().is_empty() && !value.contains('\0'))
+        .map(str::to_owned)
+}
+
+fn number(value: Option<&Value>) -> Option<f64> {
+    float_value(value?)
+        .ok()
+        .flatten()
+        .filter(|value| value.is_finite())
+}
+
+fn row_index(value: Option<&Value>) -> Option<u16> {
+    u16::try_from(value?.as_u64()?).ok()
+}
+
+fn sample_rate(asset: &ManagedInputAsset) -> Option<u32> {
+    let rate = asset.descriptor.sample_rate_hz;
+    ((1.0..=f64::from(u32::MAX)).contains(&rate) && rate.fract() == 0.0).then_some(rate as u32)
+}
+
+fn decimal(value: &str) -> Result<u64> {
+    value
+        .parse::<i64>()
+        .ok()
+        .filter(|number| *number > 0 && number.to_string() == value)
+        .map(|number| number as u64)
+        .ok_or_else(|| invalid("受管输入 ID 或硬件版本无效"))
+}
+
+fn stale() -> Error {
+    (
+        "STALE_CONFIG",
+        "配置或受管输入版本已变化，请重新读取后保存".into(),
+    )
+}
+
+fn invalid(message: impl Into<String>) -> Error {
+    ("INVALID_ARGUMENT", message.into())
+}
+
+fn db_error(error: impl std::fmt::Display) -> Error {
+    (
+        "DATABASE_ERROR",
+        format!("录音输入配置读取或保存失败：{error}"),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::develop_managed_inputs::{encode_calibration_json, CalibrationChannel};
+    use jingchen_backend::config_id_history::record_deletion;
+    use rusqlite::params;
+
+    fn fixture() -> (tempfile::TempDir, Connection) {
+        let root = tempfile::tempdir().unwrap();
+        let conn = Connection::open(root.path().join("settings.db")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE test_config_table(
+                config_id INTEGER PRIMARY KEY, config_name TEXT NOT NULL, created_time TEXT, updated_time TEXT,
+                record_duration REAL, analysis_duration REAL, analysis_window_offset_ms INTEGER,
+                input_hardware_device_id INTEGER, input_device_name TEXT, input_device_hostapi TEXT,
+                input_device_samplerate REAL, selected_channels TEXT NOT NULL, vibration_view_channel_index INTEGER,
+                monitor_channel_index INTEGER, monitor_gain_db REAL, result_dashboard_layout TEXT);
+             CREATE TABLE channel_config_table(
+                channel_config_id INTEGER PRIMARY KEY, config_id INTEGER NOT NULL, channel_index INTEGER NOT NULL,
+                stft_nfft INTEGER NOT NULL, fft_nfft INTEGER NOT NULL, fft_band_limits TEXT NOT NULL,
+                golden_sample_path TEXT, golden_sample_sample_rate REAL, golden_sample_num_samples INTEGER,
+                fft_show_golden_overlay INTEGER NOT NULL, fft_golden_mode TEXT NOT NULL,
+                UNIQUE(config_id,channel_index));
+             CREATE TABLE managed_audio_input_table(
+                hardware_id INTEGER PRIMARY KEY, hardware_revision INTEGER, alias TEXT, stable_backend_uid TEXT,
+                descriptor_device_name TEXT, descriptor_hostapi_name TEXT, descriptor_sample_rate_hz REAL,
+                descriptor_input_channels INTEGER, calibration_revision INTEGER, calibration_json TEXT);
+             CREATE TABLE input_hardware_table(hardware_id INTEGER PRIMARY KEY, device_name TEXT);
+             INSERT INTO input_hardware_table VALUES (7,'old PortAudio row');
+             INSERT INTO test_config_table VALUES(1,'fixture','creation','original',5.0,3.0,0,
+                  NULL,'old cached name','old cached host',32000.0,'[0]',NULL,NULL,NULL,NULL);
+             INSERT INTO test_config_table VALUES(2,'new blank','creation','original',5.0,3.0,0,
+                  NULL,NULL,NULL,NULL,'[]',NULL,NULL,NULL,NULL);
+             INSERT INTO channel_config_table VALUES
+                (91,1,0,2048,8192,'[]','test-only-golden.wav',48000.0,144000,1,'delta');",
+        ).unwrap();
+        let channels: Vec<_> = (0..3)
+            .map(|index| CalibrationChannel {
+                channel_index: index,
+                trusted: false,
+                channel_calibration_revision: 0,
+                correction_db: None,
+            })
+            .collect();
+        let calibration = encode_calibration_json(&channels);
+        conn.execute(
+            "INSERT INTO managed_audio_input_table VALUES
+                (7,11,'one','old-backend-uid','managed A','Windows WASAPI',48000.0,3,0,?1),
+                (8,13,'two',NULL,'managed B','ASIO',44100.0,3,0,?1)",
+            [calibration],
+        )
+        .unwrap();
+        (root, conn)
+    }
+
+    fn edit(hardware: (&str, &str), channels: &[u16]) -> InputEdit {
+        InputEdit {
+            hardware_id: Some(hardware.0.into()),
+            expected_hardware_revision: Some(hardware.1.into()),
+            selected_channels: channels.to_vec(),
+            vibration_view_channel_index: channels.last().copied(),
+            monitor_channel_index: Some(2),
+            monitor_gain_db: -12.0,
+            clear_incompatible_golden: false,
+        }
+    }
+
+    #[test]
+    fn writes_managed_descriptor_in_order_and_preserves_existing_and_dormant_channel_rows() {
+        let (root, mut conn) = fixture();
+        let native = root.path().join("develop_cpal_bindings.db");
+        let before = inspect(&conn, 1, &native).unwrap();
+        assert_eq!(
+            before.current.input_device_name.as_deref(),
+            Some("old cached name")
+        );
+        assert_eq!(before.devices[0].hardware_id, "7");
+        assert_eq!(before.devices[0].hardware_revision, "11");
+        assert!(!before.devices[0].bound);
+        assert!(before.devices[0]
+            .channels
+            .iter()
+            .all(|channel| !channel.calibration_valid));
+        let result = update(&mut conn, 1, &before.revision, edit(("7", "11"), &[1, 0])).unwrap();
+        assert!(result.changed);
+        assert_eq!(result.warnings.len(), 2);
+        let after = inspect(&conn, 1, &native).unwrap();
+        assert_eq!(after.current.selected_channels, [1, 0]);
+        assert_eq!(after.current.hardware_id.as_deref(), Some("7"));
+        assert_eq!(
+            after.current.input_device_name.as_deref(),
+            Some("managed A")
+        );
+        assert_eq!(
+            after.current.input_device_hostapi.as_deref(),
+            Some("Windows WASAPI")
+        );
+        assert_eq!(after.current.input_device_samplerate, Some(48_000.0));
+        assert_eq!(after.current.monitor_channel_index, Some(2));
+        assert_eq!(after.current.vibration_view_channel_index, Some(0));
+        let row: (i64, i64, String) = conn.query_row(
+            "SELECT channel_config_id,fft_nfft,golden_sample_path FROM channel_config_table WHERE config_id=1 AND channel_index=0",
+            [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        ).unwrap();
+        assert_eq!(row, (91, 8192, "test-only-golden.wav".into()));
+        let defaults: (i64, i64, String, String) = conn.query_row(
+            "SELECT stft_nfft,fft_nfft,fft_band_limits,fft_golden_mode FROM channel_config_table WHERE config_id=1 AND channel_index=1",
+            [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        ).unwrap();
+        assert_eq!(defaults, (1024, 4096, "[]".into(), "off".into()));
+        assert!(
+            !update(&mut conn, 1, &after.revision, edit(("7", "11"), &[1, 0]))
+                .unwrap()
+                .changed
+        );
+
+        let second = inspect(&conn, 2, &native).unwrap();
+        assert!(
+            update(&mut conn, 2, &second.revision, edit(("7", "11"), &[2]))
+                .unwrap()
+                .changed
+        );
+        assert_eq!(
+            inspect(&conn, 2, &native)
+                .unwrap()
+                .current
+                .selected_channels,
+            [2]
+        );
+        let after = inspect(&conn, 1, &native).unwrap();
+        let unbound: InputEdit = serde_json::from_value(json!({
+            "hardware_id":null,"expected_hardware_revision":null,"selected_channels":[],
+            "vibration_view_channel_index":null,"monitor_channel_index":null,"monitor_gain_db":0
+        }))
+        .unwrap();
+        assert!(
+            update(&mut conn, 1, &after.revision, unbound)
+                .unwrap()
+                .changed
+        );
+        assert!(inspect(&conn, 1, &native)
+            .unwrap()
+            .current
+            .selected_channels
+            .is_empty());
+        let persisted: (String, i64, String) = conn.query_row(
+            "SELECT c.selected_channels,r.fft_nfft,r.golden_sample_path FROM test_config_table c
+             JOIN channel_config_table r ON r.config_id=c.config_id WHERE c.config_id=1 AND r.channel_index=0",
+            [], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)),
+        ).unwrap();
+        assert_eq!(
+            persisted,
+            ("[]".into(), 8192, "test-only-golden.wav".into())
+        );
+    }
+
+    #[test]
+    fn stale_generation_or_hardware_revision_cannot_apply_an_edit() {
+        let (root, mut conn) = fixture();
+        let native = root.path().join("develop_cpal_bindings.db");
+        let before = inspect(&conn, 1, &native).unwrap();
+        let tx = conn.transaction().unwrap();
+        record_deletion(&tx, 1).unwrap();
+        tx.commit().unwrap();
+        assert_eq!(
+            update(&mut conn, 1, &before.revision, edit(("7", "11"), &[0]))
+                .unwrap_err()
+                .0,
+            "STALE_CONFIG"
+        );
+        let current = inspect(&conn, 1, &native).unwrap();
+        assert!(current.config_generation.is_some());
+        conn.execute(
+            "UPDATE managed_audio_input_table SET hardware_revision=12 WHERE hardware_id=7",
+            [],
+        )
+        .unwrap();
+        assert_eq!(
+            update(&mut conn, 1, &current.revision, edit(("7", "11"), &[0]))
+                .unwrap_err()
+                .0,
+            "STALE_CONFIG"
+        );
+        let refreshed = inspect(&conn, 1, &native).unwrap();
+        assert_eq!(
+            update(&mut conn, 1, &refreshed.revision, edit(("7", "11"), &[0]))
+                .unwrap_err()
+                .0,
+            "STALE_CONFIG"
+        );
+        assert!(inspect(&conn, 1, &native)
+            .unwrap()
+            .current
+            .hardware_id
+            .is_none());
+    }
+
+    #[test]
+    fn incompatible_goldens_require_confirmation_and_rollback_with_the_channel_edit() {
+        let (root, mut conn) = fixture();
+        let native = root.path().join("develop_cpal_bindings.db");
+        let before = inspect(&conn, 1, &native).unwrap();
+        assert_eq!(before.devices[1].incompatible_golden_channels, [0]);
+        assert_eq!(
+            update(&mut conn, 1, &before.revision, edit(("8", "13"), &[0, 1]))
+                .unwrap_err()
+                .0,
+            "GOLDEN_REBIND_REQUIRED"
+        );
+        let mut confirmed = edit(("8", "13"), &[0, 1]);
+        confirmed.clear_incompatible_golden = true;
+        conn.execute_batch("CREATE TRIGGER reject_golden BEFORE UPDATE OF golden_sample_path ON channel_config_table
+            BEGIN SELECT RAISE(ABORT, 'test fault'); END;").unwrap();
+        assert!(update(&mut conn, 1, &before.revision, confirmed).is_err());
+        assert_eq!(
+            inspect(&conn, 1, &native).unwrap().revision,
+            before.revision
+        );
+        conn.execute_batch("DROP TRIGGER reject_golden").unwrap();
+        let mut confirmed = edit(("8", "13"), &[0, 1]);
+        confirmed.clear_incompatible_golden = true;
+        update(&mut conn, 1, &before.revision, confirmed).unwrap();
+        let row: (Option<String>, i64, String, i64) = conn
+            .query_row(
+                "SELECT golden_sample_path,fft_show_golden_overlay,fft_golden_mode,fft_nfft
+             FROM channel_config_table WHERE config_id=?1 AND channel_index=?2",
+                params![1, 0],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(row, (None, 0, "delta".into(), 8192));
+    }
+}

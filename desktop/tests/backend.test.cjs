@@ -1,0 +1,465 @@
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
+const vm = require("node:vm");
+const { BackendError, RustBackend } = require("../dist-electron/backend.js");
+const { isShutdownConfirmed } = require("../dist-electron/shutdown.js");
+const { exportConfig, exportDevelopRunAudio, exportHistoricalReport, exportRecords } = require("../dist-electron/export.js");
+
+const fixture = path.join(__dirname, "fixtures", "backend.cjs");
+const start = (options = {}) => new RustBackend({
+  executable: process.execPath,
+  args: [fixture],
+  timeoutMs: 1000,
+  ...options,
+});
+
+test("audio preload preserves structured uncertainty and restricts operation names", async () => {
+  let exposed;
+  const calls = [];
+  const electron = {
+    contextBridge: { exposeInMainWorld(name, value) { assert.equal(name, "backend"); exposed = value; } },
+    ipcRenderer: {
+      async invoke(...args) { calls.push(args); return { ok: false, error: { code: "TIMEOUT", message: "未确认", requestMayHaveBeenSent: true } }; },
+      on() {}, removeListener() {},
+    },
+  };
+  const source = fs.readFileSync(path.join(__dirname, "../dist-electron/preload.js"), "utf8");
+  vm.runInNewContext(source, { exports: {}, require(name) { assert.equal(name, "electron"); return electron; } });
+  const reply = await exposed.invokePlayback("records.play", { audio_data_id: "9007199254740993" });
+  assert.equal(reply.ok, false);
+  assert.equal(reply.error.code, "TIMEOUT");
+  assert.equal(reply.error.requestMayHaveBeenSent, true);
+  assert.deepEqual(calls, [["backend:invoke", "records.play", { audio_data_id: "9007199254740993" }]]);
+  const denied = await exposed.invokePlayback("auth.logout", {});
+  assert.equal(denied.ok, false);
+  assert.equal(denied.error.code, "INVALID_REQUEST");
+  const capture = await exposed.invokeManualCapture("test.start_manual", { config_id: "9007199254740993", workorder: { barcode: "", product_model: "" } });
+  assert.equal(capture.error.requestMayHaveBeenSent, true);
+  assert.deepEqual(calls[1], ["backend:invoke", "test.start_manual", { config_id: "9007199254740993", workorder: { barcode: "", product_model: "" } }]);
+  const invalidCapture = await exposed.invokeManualCapture("records.play", {});
+  assert.equal(invalidCapture.error.requestMayHaveBeenSent, false);
+  const inputParams = { config_id: "9007199254740993", revision: "observed" };
+  const input = await exposed.invokeConfigInput("config.update_input", inputParams);
+  assert.equal(input.error.requestMayHaveBeenSent, true);
+  assert.deepEqual(calls[2], ["backend:invoke", "config.update_input", inputParams]);
+  const invalidInput = await exposed.invokeConfigInput("auth.logout");
+  assert.equal(invalidInput.error.requestMayHaveBeenSent, false);
+  const metricParams = { config_id: "9007199254740993", channel_index: 5, revision: "observed", settings: { fft_nfft: 8192 } };
+  const metrics = await exposed.invokeChannelMetrics("config.update_channel_metrics", metricParams);
+  assert.equal(metrics.error.requestMayHaveBeenSent, true);
+  assert.deepEqual(calls[3], ["backend:invoke", "config.update_channel_metrics", metricParams]);
+  const deniedMetrics = await exposed.invokeChannelMetrics("config.update_input");
+  assert.equal(deniedMetrics.error.requestMayHaveBeenSent, false);
+  const importParams = { config_id: "9007199254740993" };
+  const imported = await exposed.invokeImportedAudio("test.import_audio_pick_source", importParams);
+  assert.equal(imported.error.requestMayHaveBeenSent, true);
+  assert.deepEqual(calls[4], ["backend:invoke", "test.import_audio_pick_source", importParams]);
+  const deniedImport = await exposed.invokeImportedAudio("test.import_audio_open_source", { source_path: "outside.wav" });
+  assert.equal(deniedImport.error.requestMayHaveBeenSent, false);
+  const clipParams = { playback_id: "a".repeat(32), source_token: "b".repeat(32), analysis_id: "c".repeat(32),
+    wav_channel: 1, start_frame: "17", end_frame: "113" };
+  const clip = await exposed.invokeImportedAudio("test.import_audio_play_clip", clipParams);
+  assert.equal(clip.error.requestMayHaveBeenSent, true);
+  assert.deepEqual(calls[5], ["backend:invoke", "test.import_audio_play_clip", clipParams]);
+  const deniedRecordPlay = await exposed.invokeImportedAudio("records.play");
+  assert.equal(deniedRecordPlay.error.requestMayHaveBeenSent, false);
+  const plcParams = { config_id: "9007199254740993", plc_id: "9007199254740995", revision: "observed" };
+  const plc = await exposed.invokePlcSettings("config.update_plc", plcParams);
+  assert.equal(plc.error.requestMayHaveBeenSent, true);
+  assert.deepEqual(calls[6], ["backend:invoke", "config.update_plc", plcParams]);
+  const deniedPlc = await exposed.invokePlcSettings("factory.arm", plcParams);
+  assert.equal(deniedPlc.error.requestMayHaveBeenSent, false);
+  const meterParams = { config_id: "9007199254740993", revision: "observed", settings: { enabled: false } };
+  const meter = await exposed.invokeCurrentMeterConfig("config.update_current_meter", meterParams);
+  assert.equal(meter.error.requestMayHaveBeenSent, true);
+  assert.deepEqual(calls[7], ["backend:invoke", "config.update_current_meter", meterParams]);
+  const deniedMeter = await exposed.invokeCurrentMeterConfig("config.update_plc", meterParams);
+  assert.equal(deniedMeter.error.requestMayHaveBeenSent, false);
+  const registryParams = { toolchain_id: "installed-tool" };
+  const registry = await exposed.invokeAiRegistry("ai.toolchain_status", registryParams);
+  assert.equal(registry.error.requestMayHaveBeenSent, true);
+  assert.deepEqual(calls[8], ["backend:ai-registry", "ai.toolchain_status", registryParams]);
+  const deniedAi = await exposed.invokeAiRegistry("ai.package_dir_picker_scope");
+  assert.equal(deniedAi.error.requestMayHaveBeenSent, false);
+  assert.equal(calls.length, 9);
+});
+
+test("routes interleaved events and responses, including split UTF-8", async () => {
+  const events = [];
+  const backend = start({ onEvent: (event) => events.push(event) });
+  try {
+    assert.deepEqual(await backend.invoke("echo", { value: 123 }), { value: 123 });
+    assert.deepEqual(events, [{ event: "progress", data: { text: "录音" } }]);
+    await assert.rejects(backend.invoke("error"), (error) => error.code === "BAD_VALUE" && error.message === "输入错误");
+    await backend.shutdown();
+  } finally {
+    backend.stop();
+  }
+});
+
+test("timeout does not confuse a late response with a later request", async () => {
+  const backend = start();
+  try {
+    await assert.rejects(backend.invoke("delay", {}, 40), (error) => error.code === "TIMEOUT" && /可能仍在执行/.test(error.message));
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    assert.deepEqual(await backend.invoke("echo", { next: true }), { next: true });
+  } finally {
+    backend.stop();
+  }
+});
+
+test("unexpected exit fails pending and future requests", async () => {
+  const events = [];
+  const backend = start({ onEvent: (event) => events.push(event) });
+  try {
+    await assert.rejects(backend.invoke("crash"), (error) => error.code === "BACKEND_UNAVAILABLE");
+    await assert.rejects(backend.invoke("echo"), (error) => error.code === "BACKEND_UNAVAILABLE");
+    assert.equal(events.at(-1).event, "backend.disconnected");
+  } finally {
+    backend.stop();
+  }
+});
+
+test("invalid protocol is reported without treating it as shutdown", async () => {
+  const backend = start();
+  try {
+    await assert.rejects(backend.invoke("invalid"), (error) => error.code === "BACKEND_UNAVAILABLE" && /协议错误/.test(error.message));
+    await assert.rejects(backend.invoke("system.shutdown"), (error) => error.code === "BACKEND_UNAVAILABLE");
+  } finally {
+    backend.stop();
+  }
+});
+
+test("rejects invalid requests locally", async () => {
+  const backend = start();
+  try {
+    await assert.rejects(backend.invoke("bad method"), (error) => error.code === "INVALID_REQUEST");
+    const cyclic = {}; cyclic.self = cyclic;
+    await assert.rejects(backend.invoke("echo", cyclic), (error) => error.code === "INVALID_REQUEST");
+  } finally {
+    backend.stop();
+  }
+});
+
+test("shutdown requires an explicit positive acknowledgement", () => {
+  assert.equal(isShutdownConfirmed({ ok: true }), true);
+  for (const result of [null, undefined, {}, { ok: false }, { ok: "true" }, true]) {
+    assert.equal(isShutdownConfirmed(result), false);
+  }
+});
+
+test("shutdown is not accepted when the backend exits abnormally after acknowledgement", async () => {
+  const backend = start({ args: [fixture, "crash_after_ack"] });
+  try {
+    await assert.rejects(backend.shutdown(2000), (error) => error.code === "SHUTDOWN_FAILED");
+  } finally { backend.stop(); }
+});
+
+test("clean exit without an acknowledgement is not a confirmed shutdown", async () => {
+  const backend = start({ args: [fixture, "exit_without_ack"] });
+  try {
+    await assert.rejects(backend.shutdown(2000), (error) => error.code === "BACKEND_STOPPED");
+  } finally { backend.stop(); }
+});
+
+test("shutdown times out when the backend acknowledges but does not exit", async () => {
+  const backend = start({ args: [fixture, "hang_after_ack"] });
+  try {
+    await assert.rejects(backend.shutdown(500), (error) => error.code === "TIMEOUT");
+  } finally { backend.stop(); }
+});
+
+test("protocol failure after acknowledgement is not a confirmed shutdown", async () => {
+  const backend = start({ args: [fixture, "corrupt_after_ack"] });
+  try {
+    await assert.rejects(backend.shutdown(2000), (error) => error.code === "SHUTDOWN_FAILED");
+  } finally { backend.stop(); }
+});
+
+test("a declined shutdown does not stop a running backend", async () => {
+  const backend = start({ args: [fixture, "decline_shutdown"] });
+  try {
+    await assert.rejects(backend.shutdown(2000), (error) => error.code === "SHUTDOWN_UNCONFIRMED");
+    assert.deepEqual(await backend.invoke("echo", { available: true }), { available: true });
+  } finally { backend.stop(); }
+});
+
+test("export uses only the host-selected path and supports cancellation", async () => {
+  const calls = [];
+  const invoke = async (...args) => { calls.push(args); return { exported: 2 }; };
+  const params = { ids: ["first", "second"], target_path: "C:\\untrusted.zip", other: true };
+  assert.deepEqual(await exportRecords(params, async () => null, invoke), { cancelled: true });
+  assert.equal(calls.length, 0);
+  assert.deepEqual(await exportRecords(params, async () => "C:\\chosen\\output.zip", invoke), { exported: 2 });
+  assert.deepEqual(calls[0], ["records.export", { ids: ["first", "second"], target_path: "C:\\chosen\\output.zip" }, 30 * 60_000]);
+  let dialogShown = false;
+  await assert.rejects(exportRecords({ ids: [] }, async () => { dialogShown = true; return null; }, invoke),
+    (error) => error.code === "INVALID_REQUEST");
+  assert.equal(dialogShown, false);
+});
+
+const developRun = "00000000-0000-4000-8000-000000000081";
+const developAudio = "00000000-0000-4000-8000-000000000082";
+const developPair = { run_id: developRun, audio_id: developAudio };
+const developTicket = "isolated-audio-export-ticket";
+const developTicketCall = ["develop.export_run_audio_ticket", developPair, 60_000];
+
+test("develop audio export accepts only exact IDs and forwards the dialog's untouched ZIP path", async () => {
+  const calls = [];
+  const target = path.join(os.tmpdir(), "isolated-record.ZIP");
+  let dialogCalls = 0;
+  const choose = async () => { dialogCalls += 1; return target; };
+  const backend = async (...args) => {
+    calls.push(args);
+    if (args[0] === "develop.export_run_audio_ticket") return { ticket: developTicket };
+    return { ...developPair, path: target };
+  };
+  await assert.rejects(exportDevelopRunAudio({ ...developPair, target_zip: target }, choose, backend),
+    error => error.code === "INVALID_REQUEST");
+  await assert.rejects(exportDevelopRunAudio({ ...developPair, audio_id: "another-row" }, choose, backend),
+    error => error.code === "INVALID_REQUEST");
+  assert.equal(dialogCalls, 0);
+  assert.deepEqual(calls, []);
+  assert.deepEqual(await exportDevelopRunAudio(developPair, async () => null, backend), { cancelled: true });
+  await assert.rejects(exportDevelopRunAudio(developPair, async () => "relative.zip", backend),
+    error => error.code === "INVALID_TARGET");
+  await assert.rejects(exportDevelopRunAudio(developPair, async () => path.join(os.tmpdir(), "fixture.wav"), backend),
+    error => error.code === "INVALID_TARGET");
+  assert.deepEqual(calls, [developTicketCall, developTicketCall, developTicketCall]);
+  assert.deepEqual(await exportDevelopRunAudio(developPair, choose, backend),
+    { ...developPair, cancelled: false, path: target });
+  assert.deepEqual(calls.slice(-2), [
+    developTicketCall,
+    ["develop.export_run_audio", { ...developPair, target_zip: target, ticket: developTicket }, 30 * 60_000],
+  ]);
+});
+
+test("develop audio export distinguishes unsupported AI from uncertain delivery and never replays", async () => {
+  const target = path.join(os.tmpdir(), "never-written.zip");
+  const choose = async () => target;
+  const replies = [
+    [new BackendError("ANALYSIS_AI_UNAVAILABLE", "analysis"), "RUN_AUDIO_EXPORT_AI_UNSUPPORTED", false],
+    [new BackendError("CAPTURE_RECOVERY_NOT_NATIVE", "legacy"), "RUN_AUDIO_EXPORT_NOT_NATIVE", false],
+    [new BackendError("TIMEOUT", "transport", true), "RUN_AUDIO_EXPORT_UNCERTAIN", true],
+    [{ ...developPair, audio_id: developRun, path: target }, "RUN_AUDIO_EXPORT_UNCERTAIN", true],
+    [{ ...developPair, path: target + ".other" }, "RUN_AUDIO_EXPORT_UNCERTAIN", true],
+  ];
+  const calls = [];
+  for (const [reply, code, uncertain] of replies) {
+    await assert.rejects(exportDevelopRunAudio(developPair, choose, async (...args) => {
+      calls.push(args);
+      if (args[0] === "develop.export_run_audio_ticket") return { ticket: developTicket };
+      if (reply instanceof Error) throw reply;
+      return reply;
+    }), error => error.code === code && error.requestMayHaveBeenSent === uncertain
+      && (!uncertain || error.message.includes(target)));
+  }
+  assert.equal(calls.filter(([method]) => method === "develop.export_run_audio").length, replies.length);
+  await assert.rejects(exportDevelopRunAudio(developPair, async () => { throw new Error("picker must stay closed"); },
+    async () => { throw new BackendError("TIMEOUT", "ticket", true); }),
+  error => error.code === "TIMEOUT" && error.requestMayHaveBeenSent === false);
+});
+
+const batchPairs = count => Array.from({ length: count }, (_, index) => {
+  const id = value => `00000000-0000-4000-8000-${value.toString(16).padStart(12, "0")}`;
+  return { run_id: id(0x100 + 2 * index), audio_id: id(0x101 + 2 * index) };
+});
+const batchRecord = pair => ({ ...pair, sample_rate_hz: 48000, frame_count: 1234,
+  source_channels: [3, 0], pcm16_sha256: "a".repeat(64) });
+
+test("develop audio batch preserves all 100 exact selections across one native save", async () => {
+  const selections = batchPairs(100);
+  const request = { selections: selections.map(pair => ({ ...pair })) };
+  const target = path.join(os.tmpdir(), "audio-group.ZIP");
+  const calls = [];
+  let dialogCalls = 0;
+  const exported = await exportDevelopRunAudio(request, async () => {
+    dialogCalls += 1;
+    request.selections[0].audio_id = developAudio;
+    return target;
+  }, async (...args) => {
+    calls.push(args);
+    return args[0] === "develop.export_run_audio_ticket" ? { ticket: developTicket }
+      : { records: selections.map(batchRecord), path: target };
+  });
+  assert.equal(dialogCalls, 1);
+  assert.deepEqual(exported, { cancelled: false, selections, path: target });
+  assert.deepEqual(calls, [
+    ["develop.export_run_audio_ticket", { selections }, 60_000],
+    ["develop.export_run_audio", { selections, ticket: developTicket, target_zip: target }, 30 * 60_000],
+  ]);
+});
+
+test("develop audio batch rejects all ambiguous IDs and paths before authorizing the dialog", async () => {
+  const [left, right] = batchPairs(2);
+  for (const input of [
+    { selections: [] },
+    { selections: batchPairs(101) },
+    { selections: [left, left] },
+    { selections: [left, { ...right, run_id: left.run_id }] },
+    { selections: [left, { ...right, audio_id: left.audio_id }] },
+    { selections: [left, { ...right, run_id: "00000000-0000-4000-8000-000000000AB0" }] },
+    { selections: [left, { ...right, target_zip: "untrusted.zip" }] },
+    { selections: [left], ...right },
+    { selections: [left], target_zip: "untrusted.zip" },
+    { selections: [, right] },
+  ]) {
+    await assert.rejects(exportDevelopRunAudio(input,
+      async () => assert.fail("an invalid batch must not open a dialog"),
+      async () => assert.fail("an invalid batch must not authorize or save")),
+    error => error.code === "INVALID_REQUEST" && error.requestMayHaveBeenSent === false);
+  }
+});
+
+test("develop audio batch rejects incomplete export receipts without replaying the save", async () => {
+  const selections = batchPairs(2);
+  const pathName = path.join(os.tmpdir(), "group-evidence.zip");
+  const records = selections.map(batchRecord);
+  for (const response of [
+    { path: pathName, selections },
+    { path: pathName, records: records.slice(1) },
+    { path: pathName, records: [records[1], records[0]] },
+    { path: pathName, records: [records[0], { ...records[1], run_id: records[0].run_id }] },
+    { path: pathName, records: [records[0], { ...records[1], frame_count: 0 }] },
+    { path: pathName, records: [records[0], { ...records[1], source_channels: [0, 0] }] },
+    { path: pathName, records: [records[0], { ...records[1], pcm16_sha256: "no-digest" }] },
+    { path: pathName + ".other", records },
+  ]) {
+    const calls = [];
+    await assert.rejects(exportDevelopRunAudio({ selections }, async () => pathName, async (...args) => {
+      calls.push(args[0]);
+      return args[0] === "develop.export_run_audio_ticket" ? { ticket: developTicket } : response;
+    }), error => error.code === "RUN_AUDIO_EXPORT_UNCERTAIN" && error.requestMayHaveBeenSent === true && error.message.includes(pathName));
+    assert.deepEqual(calls, ["develop.export_run_audio_ticket", "develop.export_run_audio"]);
+  }
+});
+
+test("develop audio preload calls a fixed IPC channel with single and batch selections", async () => {
+  let exposed;
+  const calls = [];
+  const source = fs.readFileSync(path.join(__dirname, "../dist-electron/preload.js"), "utf8");
+  vm.runInNewContext(source, {
+    exports: {},
+    require: () => ({
+      contextBridge: { exposeInMainWorld(_name, api) { exposed = api; } },
+      ipcRenderer: {
+        async invoke(...args) { calls.push(args); return { ok: true, value: { cancelled: true } }; },
+      },
+    }),
+  });
+  assert.deepEqual(await exposed.exportDevelopRunAudio(developPair), { ok: true, value: { cancelled: true } });
+  const batch = { selections: batchPairs(2) };
+  assert.deepEqual(await exposed.exportDevelopRunAudio(batch), { ok: true, value: { cancelled: true } });
+  assert.deepEqual(calls, [["develop:export-run-audio", developPair], ["develop:export-run-audio", batch]]);
+});
+
+test("configuration export uses only the confirmed host path", async () => {
+  const calls = [];
+  const invoke = async (...args) => { calls.push(args); return { cancelled: false }; };
+  const params = { config_id: 7, target_path: "C:\\untrusted.dy" };
+  assert.deepEqual(await exportConfig(params, async () => null, invoke), { cancelled: true });
+  assert.equal(calls.length, 0);
+  await assert.rejects(exportConfig(params, async () => "C:\\chosen\\wrong.wav", invoke),
+    (error) => error.code === "INVALID_TARGET");
+  assert.equal(calls.length, 0);
+  assert.deepEqual(await exportConfig(params, async () => "C:\\chosen\\config.DY", invoke), { cancelled: false });
+  assert.deepEqual(calls[0], ["config.export", { config_id: 7, target_path: "C:\\chosen\\config.DY" }, 30 * 60_000]);
+  let dialogShown = false;
+  await assert.rejects(exportConfig({ config_id: Number.MAX_SAFE_INTEGER + 1 }, async () => { dialogShown = true; return null; }, invoke),
+    (error) => error.code === "INVALID_REQUEST");
+  assert.equal(dialogShown, false);
+});
+
+test("configuration export validates AI choices before opening a native dialog", async () => {
+  const calls = [];
+  const target = "C:\\chosen\\AI.dy";
+  let dialogs = 0;
+  const choose = async () => { dialogs += 1; return target; };
+  const invoke = async (...args) => { calls.push(args); return { cancelled: false, ai_toolchain: true, ai_program_files: 2 }; };
+  await assert.rejects(exportConfig({ config_id: 7, include_ai_package: true }, choose, invoke), error => error.code === "INVALID_REQUEST");
+  await assert.rejects(exportConfig({ config_id: 7, include_ai_toolchain: "true", include_ai_package: false }, choose, invoke), error => error.code === "INVALID_REQUEST");
+  assert.equal(dialogs, 0);
+  const params = { config_id: 7, include_ai_toolchain: true, include_ai_package: true, target_path: "C:\\ignored.dy" };
+  assert.deepEqual(await exportConfig(params, choose, invoke), { cancelled: false, ai_toolchain: true, ai_program_files: 2 });
+  assert.deepEqual(calls, [["config.export", { config_id: 7, target_path: target, include_ai_toolchain: true, include_ai_package: true }, 30 * 60_000]]);
+});
+
+test("report export checks the exact scope and never replays a malformed save acknowledgment", async () => {
+  const requestId = "0".repeat(32);
+  const target = path.join(os.tmpdir(), "chosen-report.html");
+  const privatePath = path.join(os.tmpdir(), "ignored.html");
+  const calls = [];
+  const uncertain = [];
+  const full = { cancelled: false, html_path: target, csv_path: target.replace(/\.html$/, ".csv") };
+  async function invoke(method, params) {
+    calls.push([method, params]);
+    if (method === "records.report_status") return { request_id: requestId, phase: "complete" };
+    return full;
+  }
+  const params = { request_id: requestId, target_path: privatePath };
+  assert.deepEqual(await exportHistoricalReport(params, async () => null, invoke, () => {}), { cancelled: true });
+  assert.deepEqual(calls, [["records.report_status", { request_id: requestId }]]);
+  calls.length = 0;
+  assert.deepEqual(await exportHistoricalReport(params, async () => target, invoke, () => {}), full);
+  assert.deepEqual(calls, [
+    ["records.report_status", { request_id: requestId }],
+    ["records.report_publish", { request_id: requestId, target_path: target }],
+  ]);
+  calls.length = 0;
+  await assert.rejects(exportHistoricalReport(params, async () => target, async (method, args) => {
+    if (method === "records.report_status") return invoke(method, args);
+    calls.push([method, args]);
+    return { cancelled: false };
+  }, file => uncertain.push(file)), error => error.code === "REPORT_EXPORT_UNCERTAIN" && error.requestMayHaveBeenSent);
+  assert.equal(calls.filter(([method]) => method === "records.report_publish").length, 1);
+  assert.deepEqual(uncertain, [target]);
+});
+
+test("an interrupted configuration export remains uncertain if the worker later publishes", async () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "jingchen-export-test-"));
+  const target = path.join(directory, "config.dy");
+  const reports = [];
+  const backend = start();
+  try {
+    await assert.rejects(exportConfig({ config_id: 7 }, async () => target,
+      (method, params) => backend.invoke(method, params), value => reports.push(value)),
+      error => error.code === "EXPORT_UNCERTAIN" && error.message.includes(target));
+    assert.deepEqual(reports, [target]);
+    for (let attempt = 0; attempt < 100 && !fs.existsSync(target); attempt += 1) {
+      await new Promise(resolve => setTimeout(resolve, 20));
+    }
+    assert.equal(fs.readFileSync(target, "utf8"), "late package");
+    await assert.rejects(exportConfig({ config_id: 7 }, async () => target,
+      (method, params) => backend.invoke(method, params), value => reports.push(value)),
+      error => error.code === "BACKEND_UNAVAILABLE" && !error.requestMayHaveBeenSent);
+    assert.deepEqual(reports, [target]);
+  } finally {
+    backend.stop();
+    if (fs.existsSync(target)) fs.unlinkSync(target);
+    fs.rmdirSync(directory);
+  }
+});
+
+test("an interrupted recording export retains its target when the worker continues", async () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "jingchen-export-test-"));
+  const target = path.join(directory, "audio.zip");
+  const reports = [];
+  const backend = start();
+  try {
+    await assert.rejects(exportRecords({ ids: ["first"] }, async () => target,
+      (method, params) => backend.invoke(method, params), value => reports.push(value)),
+      error => error.code === "EXPORT_UNCERTAIN" && error.message.includes(target));
+    assert.deepEqual(reports, [target]);
+    for (let attempt = 0; attempt < 100 && !fs.existsSync(target); attempt += 1) {
+      await new Promise(resolve => setTimeout(resolve, 20));
+    }
+    assert.equal(fs.readFileSync(target, "utf8"), "late package");
+  } finally {
+    backend.stop();
+    if (fs.existsSync(target)) fs.unlinkSync(target);
+    fs.rmdirSync(directory);
+  }
+});

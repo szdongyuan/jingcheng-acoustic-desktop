@@ -1,0 +1,6 @@
+.develop-test-layout .legacy-dashboard { display: flex; flex-direction: column; }
+.develop-test-layout .develop-default-dashboard-grid { flex: 1 0 auto; min-height: max(520px, calc(100vh - 205px)); }
+.develop-analysis-details { margin: 0 2px 8px; color: #526774; font-size: 12px; }
+.develop-analysis-details > summary { cursor: pointer; font-weight: 600; }
+.develop-analysis-details .legacy-chart-empty { display: block; flex: initial; margin-top: 6px; background: none; }
+.develop-live-preview { margin: 8px 2px 0; }

@@ -1,0 +1,257 @@
+import type { ComponentProps } from 'react';
+import type { AnalysisHeatmap, AnalysisLines } from './AnalysisCharts';
+import { axis, dictionary, finite, parseStft, samples } from './analysisData';
+import type { DevelopPlaybackTarget } from './developPlayback';
+import {
+  dashboardPanelTitles, parseDashboardLayout, parseDevelopDashboardLayout, resolveDashboardChannel,
+  type DashboardLayout, type DashboardPanel, type DashboardPhysicalChannel,
+} from './dashboardLayout';
+
+export type HistoricalDashboardSelection = {
+  runId: string;
+  configId: string;
+  causalRevision: string;
+  manualRevision: string | null;
+  successfulAttemptId: string | null;
+};
+
+type SavedState = 'saved' | 'not_saved' | 'unavailable';
+type Verdict = 'PASS' | 'FAIL' | null;
+type LineProps = Pick<ComponentProps<typeof AnalysisLines>, 'label' | 'x' | 'series' | 'xUnit' | 'yUnit' | 'logFrequency' | 'viewportKey'>;
+type HeatmapProps = Pick<ComponentProps<typeof AnalysisHeatmap>, 'label' | 'times' | 'frequencies' | 'levels' | 'levelUnit' | 'colorScaleDb' | 'current' | 'viewportKey'>;
+
+export type HistoricalDashboardPlot = { kind: 'lines'; props: LineProps } | { kind: 'heatmap'; props: HeatmapProps };
+export type HistoricalDashboardPanel = {
+  panel: DashboardPanel;
+  title: string;
+  channel: number | null;
+  channelLabel: string | null;
+  plot: HistoricalDashboardPlot | null;
+};
+export type DevelopHistoricalDashboard = {
+  runId: string;
+  configName: string | null;
+  workorder: { sn: string | null; model: string | null };
+  layout: DashboardLayout | null;
+  panels: HistoricalDashboardPanel[];
+  summary: Record<string, unknown> | null;
+  analysisWindow: readonly [number, number] | null;
+  currentJudgment: Verdict;
+  originalJudgment: Verdict;
+  faultType: string | null;
+  resultState: SavedState;
+  chartsState: SavedState;
+  resultMessage: string | null;
+  chartsMessage: string | null;
+  playback: DevelopPlaybackTarget | null;
+};
+
+function text(value: unknown): string | null {
+  return typeof value === 'string' && value.length <= 4096 && !value.includes('\0') ? value.trim() || null : null;
+}
+
+function isSavedState(value: unknown): value is SavedState {
+  return value === 'saved' || value === 'not_saved' || value === 'unavailable';
+}
+
+function isVerdict(value: unknown): value is Verdict {
+  return value === 'PASS' || value === 'FAIL' || value === null;
+}
+
+function playbackTarget(data: Record<string, unknown>, runId: string): DevelopPlaybackTarget | null {
+  const audio = dictionary(data.audio);
+  if (!['SUCCEEDED', 'NO_RESULT', 'FAILED', 'CANCELED', 'INTERRUPTED'].includes(String(data.state)) || !audio
+    || (audio.container_format !== 'WAV_PCM' && audio.container_format !== 'WAV_IEEE_FLOAT')
+    || typeof audio.audio_id !== 'string' || !audio.audio_id || audio.audio_id.length > 128
+    || !finite(audio.channel_count) || !Number.isSafeInteger(audio.channel_count) || audio.channel_count <= 0) return null;
+  return { runId, audioId: audio.audio_id, channels: audio.channel_count };
+}
+
+function selectedChannels(config: Record<string, unknown>): number[] {
+  const value = config.selected_channels;
+  if (!Array.isArray(value) || value.length > 1024) return [];
+  if (value.some(channel => !Number.isSafeInteger(channel) || channel < 0) || new Set(value).size !== value.length) return [];
+  return value as number[];
+}
+
+function timeWindow(value: unknown): readonly [number, number] | null {
+  if (!Array.isArray(value) || value.length !== 2) return null;
+  const [start, end] = value;
+  return finite(start) && finite(end) && start >= 0 && end > start ? [start, end] : null;
+}
+
+function orderedAxis(value: unknown, strict = false): number[] | null {
+  const values = axis(value);
+  return values?.every((point, index) => point >= 0
+    && (index === 0 || (strict ? point > values[index - 1] : point >= values[index - 1]))) ? values : null;
+}
+
+type Trace = { label: string; data: unknown };
+
+function lineSeries(x: readonly number[], traces: readonly Trace[]): LineProps['series'] {
+  return traces.flatMap(({ label, data }) => {
+    const values = samples(data, x.length);
+    return values?.some(point => point !== null) ? [{ label, values }] : [];
+  });
+}
+
+function timePlot(
+  title: string, times: unknown, traces: readonly Trace[], yUnit: string,
+): HistoricalDashboardPlot | null {
+  const x = orderedAxis(times);
+  if (!x) return null;
+  const series = lineSeries(x, traces);
+  return series.length ? { kind: 'lines', props: { label: title, x, series, xUnit: '时间 (s)', yUnit } } : null;
+}
+
+function frequencyPlot(
+  title: string, raw: unknown, axisField: 'frequencies_hz' | 'center_freqs_hz',
+): HistoricalDashboardPlot | null {
+  const chart = dictionary(raw);
+  const axis = orderedAxis(chart?.[axisField], true);
+  if (!chart || !axis) return null;
+  const logFrequency = chart.x_axis_scale === 'log';
+  const difference = chart.golden_mode === 'delta';
+  const traces = [{ label: difference ? '与黄金样本的差值' : '测量', data: chart.levels_db }];
+  if (!difference) traces.push({ label: '黄金样本', data: chart.golden_overlay_levels_db });
+  const bins = logFrequency ? axis.flatMap((frequency, index) => frequency > 0 ? [index] : []) : null;
+  const x = bins ? bins.map(index => axis[index]) : axis;
+  if (!x.length) return null;
+  const series = lineSeries(axis, traces).flatMap(trace => {
+    const values = bins ? bins.map(index => trace.values[index]) : trace.values;
+    return values.some(point => point !== null) ? [{ label: trace.label, values }] : [];
+  });
+  const weighting = chart.weighting;
+  const yUnit = difference ? 'dB 差值'
+    : weighting === 'A' || weighting === 'C' || weighting === 'Z' ? 'dB（' + weighting + ' 计权）' : 'dB';
+  return series.length ? { kind: 'lines', props: {
+    label: title, x, series, xUnit: logFrequency ? '频率 (Hz，对数)' : '频率 (Hz)', yUnit, logFrequency,
+  } } : null;
+}
+
+function currentTrace(raw: unknown): HeatmapProps['current'] | undefined {
+  const chart = dictionary(raw);
+  const times = orderedAxis(chart?.times_sec);
+  const values = times && samples(chart?.values_a, times.length);
+  if (!chart || !times || !values?.some(value => value !== null)) return undefined;
+  const unit = chart.unit === 'A' || chart.unit === 'mA' ? chart.unit : null;
+  return { unit, points: times.map((time, index) => ({ time, value: values[index] })) };
+}
+
+function stftPlot(title: string, raw: unknown, rawCurrent: unknown): HistoricalDashboardPlot | null {
+  const chart = dictionary(raw);
+  const current = currentTrace(rawCurrent);
+  const spec = chart && parseStft({
+    times_sec: chart.times_sec,
+    frequencies_hz: chart.frequencies_hz,
+    levels_db: chart.magnitude_db,
+    color_scale_db: chart.stft_color_scale_enabled === true
+      ? [chart.stft_color_scale_min_db, chart.stft_color_scale_max_db] : undefined,
+  });
+  if (spec && orderedAxis(spec.times, true) && orderedAxis(spec.frequencies, true)) {
+    return { kind: 'heatmap', props: {
+      label: title, times: spec.times, frequencies: spec.frequencies, levels: spec.levels,
+      levelUnit: spec.unit, colorScaleDb: spec.colorScaleDb, current,
+    } };
+  }
+  if (!current) return null;
+  return timePlot('电流趋势', current.points.map(point => point.time),
+    [{ label: '电流', data: current.points.map(point => point.value) }],
+    current.unit ? '电流 (' + current.unit + ')' : '电流');
+}
+
+function plotFor(
+  panel: DashboardPanel, title: string, charts: Record<string, unknown> | null,
+): HistoricalDashboardPlot | null {
+  if (!charts) return null;
+  switch (panel.type) {
+    case 'result_summary': return null;
+    case 'stft':
+    case 'vibration_stft':
+      return stftPlot(title, charts.stft, charts.current_trace);
+    case 'spectrum':
+    case 'vibration_spectrum':
+      return frequencyPlot(title, charts.fft, 'frequencies_hz');
+    case 'octave':
+    case 'vibration_octave':
+      return frequencyPlot(title, charts.octave, 'center_freqs_hz');
+    case 'spl': {
+      const spl = dictionary(charts.spl);
+      return spl ? timePlot(title, spl.times_sec, [{ label: '声压级', data: spl.values_db }], 'dB SPL') : null;
+    }
+    case 'loudness': {
+      const loudness = dictionary(charts.loudness);
+      const unit = loudness?.unit;
+      return loudness && (unit === 'sone' || unit === 'phon')
+        ? timePlot(title, loudness.times_sec, [{ label: '响度', data: loudness.values }], '响度 (' + unit + ')') : null;
+    }
+    case 'vibration_frequency_stability': {
+      const vibration = dictionary(charts.vibration);
+      if (!vibration) return null;
+      const x = orderedAxis(vibration.frequency_times_sec);
+      const fundamental = x && samples(vibration.fundamental_frequency_values_hz, x.length);
+      const hasFundamental = fundamental?.some(value => value !== null);
+      return timePlot(title, vibration.frequency_times_sec, [
+        { label: hasFundamental ? '基频' : '主频',
+          data: hasFundamental ? fundamental : vibration.dominant_frequency_values_hz },
+        { label: '谱质心', data: vibration.spectral_centroid_values_hz },
+      ], '频率 (Hz)');
+    }
+    case 'vibration_pulse': {
+      const vibration = dictionary(charts.vibration);
+      return vibration ? timePlot(title, vibration.times_sec, [
+        { label: '均方根值', data: vibration.rms_values }, { label: '峰值', data: vibration.peak_values },
+      ], '振动幅值') : null;
+    }
+  }
+}
+
+export function parseDevelopHistoricalDashboard(
+  raw: unknown, expected: HistoricalDashboardSelection,
+): DevelopHistoricalDashboard | null {
+  const data = dictionary(raw);
+  if (!data || data.run_id !== expected.runId || data.config_id !== expected.configId
+      || data.causal_revision !== expected.causalRevision || data.manual_judgment_revision !== expected.manualRevision
+      || data.latest_successful_attempt_id !== expected.successfulAttemptId || !isSavedState(data.result_state)
+      || !isSavedState(data.charts_state) || !isVerdict(data.judgment) || !isVerdict(data.original_analysis_judgment)
+      || (data.ingress_kind !== 'CAPTURED' && data.ingress_kind !== 'IMPORTED')) return null;
+  const frozen = dictionary(data.frozen_config);
+  const workorder = dictionary(data.workorder);
+  const review = dictionary(data.review);
+  if (!frozen || !workorder || (data.result_state === 'saved' ? !review : data.review !== null)
+      || (data.result_state !== 'saved' && data.charts_state === 'saved')) return null;
+  const imported = data.ingress_kind === 'IMPORTED';
+  const displayConfig = (imported && dictionary(review?.config_payload)) || frozen;
+  const displayedChannels = selectedChannels(displayConfig);
+  const channels = imported
+    ? [...new Set([...selectedChannels(frozen).filter(channel => displayedChannels.includes(channel)), ...displayedChannels])]
+    : displayedChannels;
+  const physical: DashboardPhysicalChannel[] = channels.map(source_channel => ({
+    source_channel, kind: source_channel === displayConfig.vibration_view_channel_index ? 'vibration' : 'acoustic',
+  }));
+  const rawLayout = displayConfig.result_dashboard_layout ?? null;
+  const layout = parseDevelopDashboardLayout(rawLayout, channels.length) ?? parseDashboardLayout(rawLayout, channels.length);
+  const details = dictionary(review?.review);
+  const importDetails = imported ? dictionary(details?.import) : null;
+  const labels = dictionary(importDetails?.display_channel_labels);
+  const charts = data.charts_state === 'saved' ? dictionary(review?.chart_payload) : null;
+  const panels: HistoricalDashboardPanel[] = (layout?.panels ?? []).map(panel => {
+    const title = dashboardPanelTitles[panel.type];
+    const channel = resolveDashboardChannel(panel, physical) ?? null;
+    const plot = channel === null ? null : plotFor(panel, title, dictionary(charts?.[String(channel)]));
+    const channelLabel = channel === null ? null : text(labels?.[String(channel)]) ?? '通道 ' + (channel + 1);
+    if (plot) plot.props.viewportKey = [expected.runId, expected.successfulAttemptId, panel.id, channel].join('/');
+    return { panel, title, channel, channelLabel, plot };
+  });
+  return {
+    runId: expected.runId,
+    configName: text(frozen.config_name) ?? text(frozen.name),
+    workorder: { sn: text(workorder.sn) ?? text(workorder.sn_code), model: text(workorder.model) ?? text(workorder.product_model) },
+    layout, panels, summary: dictionary(review?.summary_payload),
+    analysisWindow: timeWindow(review?.analysis_window),
+    currentJudgment: data.judgment, originalJudgment: data.original_analysis_judgment, faultType: text(data.fault_type),
+    resultState: data.result_state, chartsState: data.charts_state,
+    resultMessage: text(data.result_message), chartsMessage: text(data.charts_message),
+    playback: playbackTarget(data, expected.runId),
+  };
+}

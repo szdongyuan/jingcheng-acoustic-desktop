@@ -1,0 +1,1005 @@
+//! Project the measured DSP and verified AI outcomes into develop history.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use jingchen_backend::legacy_channel::float_value;
+use jingchen_backend::limit_judgment::parse_json_tables;
+use jingchen_backend::record_analysis::{
+    ChannelAnalysis, ChannelRole, CheckStatus, FrequencySeries, JudgmentCheck, JudgmentMetric,
+    JudgmentStatus, RecordAnalysis,
+};
+use jingchen_backend::record_analysis::imported::ChannelAssignment;
+use serde_json::{json, Map, Value};
+
+use crate::{
+    develop_ai_analysis::{
+        requires_ai, verify_saved_ai, DevelopAiResult, SavedAiReview, VerifiedAiVerdict,
+    },
+    develop_analysis_store::InitialAttempt,
+};
+
+pub(crate) struct ProjectedResult {
+    pub(crate) judgment: &'static str,
+    pub(crate) result: Value,
+}
+
+#[derive(Clone, Copy)]
+struct Metric {
+    kind: JudgmentMetric,
+    key: &'static str,
+    label: &'static str,
+    spectrum_limits: Option<&'static str>,
+}
+
+const METRICS: [Metric; 6] = [
+    Metric {
+        kind: JudgmentMetric::Spl,
+        key: "spl",
+        label: "SPL",
+        spectrum_limits: None,
+    },
+    Metric {
+        kind: JudgmentMetric::SplAverage,
+        key: "spl_average",
+        label: "平均SPL",
+        spectrum_limits: None,
+    },
+    Metric {
+        kind: JudgmentMetric::Loudness,
+        key: "loudness",
+        label: "Loudness",
+        spectrum_limits: None,
+    },
+    Metric {
+        kind: JudgmentMetric::LoudnessAverage,
+        key: "loudness_average",
+        label: "平均Loudness",
+        spectrum_limits: None,
+    },
+    Metric {
+        kind: JudgmentMetric::Fft,
+        key: "fft",
+        label: "FFT",
+        spectrum_limits: Some("fft_band_limits"),
+    },
+    Metric {
+        kind: JudgmentMetric::Octave,
+        key: "octave",
+        label: "倍频程",
+        spectrum_limits: Some("oct_band_limits"),
+    },
+];
+
+#[cfg(test)]
+pub(crate) fn project(
+    analysis: &RecordAnalysis,
+    config_id: i64,
+    frozen_envelope: &Value,
+    captured_duration_sec: f64,
+) -> Result<Option<ProjectedResult>, &'static str> {
+    project_result(
+        analysis,
+        config_id,
+        frozen_envelope,
+        captured_duration_sec,
+        None,
+        None,
+    )
+}
+
+pub(crate) fn project_with_ai(
+    analysis: &RecordAnalysis,
+    attempt: &InitialAttempt,
+    frozen_envelope: &Value,
+    captured_duration_sec: f64,
+    ai: Option<&DevelopAiResult>,
+) -> Result<Option<ProjectedResult>, &'static str> {
+    let expected: Value = serde_json::from_str(attempt.audio.frozen_inputs().0)
+        .map_err(|_| "已登记录音缺少冻结分析配置")?;
+    if &expected != frozen_envelope {
+        return Err("本次分析配置与原录音登记不一致");
+    }
+    let ai = if let Some(ai) = ai {
+        if !requires_ai(frozen_envelope) || !ai.matches_attempt(attempt) {
+            return Err("AI 结果与本次分析尝试不一致");
+        }
+        if ai.decision.is_none() {
+            return Ok(None);
+        }
+        let payload = ai.result_payload();
+        let saved: SavedAiReview =
+            serde_json::from_value(payload.clone()).map_err(|_| "AI 结果证据无效")?;
+        let verified = verify_saved_ai(
+            Some(&saved),
+            &attempt.audio,
+            &attempt.attempt_id,
+            frozen_envelope,
+            None,
+        )?
+        .ok_or("AI 结果证据缺失")?;
+        Some((verified, payload))
+    } else {
+        None
+    };
+    project_result(
+        analysis,
+        attempt.audio.config_id,
+        frozen_envelope,
+        captured_duration_sec,
+        ai,
+        None,
+    )
+}
+
+/// Project an already measured, independently pinned imported WAV. The
+/// registration, its original envelope and exact frame range remain the
+/// authority; no shaped replacement is ever saved as the run's configuration.
+pub(crate) fn project_imported(
+    measured: crate::develop_import_analysis::ImportedAcousticResult<'_>,
+    attempt: &InitialAttempt,
+    frozen_envelope: &Value,
+) -> Result<Option<ProjectedResult>, &'static str> {
+    let invalid = "导入分析与原音频登记或冻结配置不一致";
+    if !measured.matches_registered_audio(&attempt.audio) {
+        return Err(invalid);
+    }
+    let expected: Value = serde_json::from_str(attempt.audio.frozen_inputs().0).map_err(|_| invalid)?;
+    if &expected != frozen_envelope { return Err(invalid); }
+    if measured.requires_ai || !measured.unverified_golden_channels.is_empty() {
+        return Ok(None);
+    }
+    let imported = measured.analysis;
+    if imported.ai_run || imported.sample_rate != attempt.audio.sample_rate_hz || imported.sample_rate == 0 {
+        return Err(invalid);
+    }
+    let duration = attempt.audio.frame_count as f64 / f64::from(imported.sample_rate);
+    let frame_range = imported_frame_range(attempt, frozen_envelope)?;
+    let assignments = imported.assignments;
+    let analysis = RecordAnalysis {
+        audio_data_id:attempt.audio.audio_id.clone(), sample_rate:imported.sample_rate,
+        start_frame:imported.start_frame, end_frame:imported.end_frame,
+        channels:imported.channels, dashboard_layout:imported.dashboard_layout,
+        judgment:imported.judgment,
+    };
+    let projection = ImportProjection {
+        assignments:&assignments, channel_count:attempt.audio.channel_count,
+        start_frame:frame_range.0, end_frame:frame_range.1,
+    };
+    project_result(&analysis, attempt.audio.config_id, frozen_envelope, duration, None, Some(&projection))
+}
+
+struct ImportProjection<'a> {
+    assignments: &'a [ChannelAssignment],
+    channel_count: u16,
+    start_frame: u64,
+    end_frame: u64,
+}
+
+fn imported_frame_range(attempt: &InitialAttempt, envelope: &Value) -> Result<(u64,u64), &'static str> {
+    let invalid = "导入分析的冻结帧范围无效";
+    let rate = f64::from(attempt.audio.sample_rate_hz);
+    let start = envelope["analysis"]["window_start_seconds"].as_f64().ok_or(invalid)?;
+    let end = envelope["analysis"]["window_end_seconds"].as_f64().ok_or(invalid)?;
+    if rate <= 0.0 || !start.is_finite() || !end.is_finite() || start < 0.0 || end <= start
+        || end > attempt.audio.frame_count as f64 / rate
+    { return Err(invalid); }
+    let hardware: Value = serde_json::from_str(attempt.audio.frozen_inputs().1).map_err(|_| invalid)?;
+    let range = if let Some(proof) = hardware.get("import_artifact") {
+        let frame = |key:&str| proof["analysis_frame_range"][key].as_str()
+            .and_then(|text| text.parse::<u64>().ok().filter(|number| number.to_string() == text))
+            .ok_or(invalid);
+        let a = frame("start_frame")?;
+        let b = frame("end_frame")?;
+        if proof["schema"] != "develop-import-ingress/v1"
+            || proof["audio_id"].as_str() != Some(attempt.audio.audio_id.as_str())
+            || proof["save_job_id"].as_str() != Some(attempt.audio.save_job_id.as_str())
+            || start != a as f64 / rate || end != b as f64 / rate
+        { return Err(invalid); }
+        (a,b)
+    } else {
+        ((start * rate) as u64, ((end * rate) as u64).min(attempt.audio.frame_count))
+    };
+    if range.0 >= range.1 || range.1 > attempt.audio.frame_count { return Err(invalid); }
+    Ok(range)
+}
+
+fn project_result(
+    analysis: &RecordAnalysis,
+    config_id: i64,
+    frozen_envelope: &Value,
+    captured_duration_sec: f64,
+    ai: Option<(VerifiedAiVerdict, Value)>,
+    imported: Option<&ImportProjection<'_>>,
+) -> Result<Option<ProjectedResult>, &'static str> {
+    let config = &frozen_envelope["config"];
+    let execution = &frozen_envelope["analysis"];
+    let workorder = &frozen_envelope["workorder"];
+    if requires_ai(frozen_envelope) && ai.is_none() {
+        return Ok(None);
+    }
+    if ai.is_none() && !execution.get("toolchain").is_some_and(Value::is_null) {
+        return Ok(None);
+    }
+    let measured_status = match (analysis.judgment.status, ai.is_some()) {
+        (JudgmentStatus::Ok, false) => Some(true),
+        (JudgmentStatus::Ng, false) => Some(false),
+        (JudgmentStatus::Unavailable, true) => None,
+        (JudgmentStatus::NotConfigured | JudgmentStatus::Unavailable, false) => return Ok(None),
+        _ => return Err("分析缺少待核对的 AI 检查项"),
+    };
+    if frozen_envelope["schema"].as_str() != Some("analysis-input/v1")
+        || config_id <= 0
+        || config["config_id"].as_i64() != Some(config_id)
+        || (imported.is_none() && config["input_device_samplerate"].as_f64() != Some(f64::from(analysis.sample_rate)))
+        || !workorder.is_object()
+        || execution["algorithm_revision"].as_str() != Some("legacy-judgment/v1")
+    {
+        return Err("分析结果与冻结配置身份不一致");
+    }
+    let analysis_window = if let Some(imported) = imported {
+        validate_import_window(analysis, execution, captured_duration_sec, imported)?
+    } else {
+        validate_window(analysis, execution, captured_duration_sec)?
+    };
+    let measured_window = [
+        analysis.start_frame as f64 / f64::from(analysis.sample_rate),
+        analysis.end_frame as f64 / f64::from(analysis.sample_rate),
+    ];
+    let lanes = if let Some(imported) = imported {
+        validate_import_lanes(analysis, frozen_envelope, imported)?
+    } else {
+        validate_lanes(analysis, frozen_envelope)?
+    };
+    let mut checks = BTreeMap::new();
+    let mut ai_position = None;
+    for (position, check) in analysis.judgment.checks.iter().enumerate() {
+        if check.metric == JudgmentMetric::Ai {
+            if ai.is_none()
+                || check.status != CheckStatus::Unavailable
+                || check.source_channel.is_some()
+                || ai_position.replace(position).is_some()
+            {
+                return Err("分析包含无法核对的 AI 检查项");
+            }
+            continue;
+        }
+        if check.status == CheckStatus::Unavailable {
+            return Ok(None);
+        }
+        let source = check.source_channel.ok_or("分析结论缺少物理通道")?;
+        if checks.insert((source, check.metric as u8), check).is_some() {
+            return Err("分析结论含重复的通道检查");
+        }
+    }
+    let mut required = 0;
+    for lane in &lanes {
+        if !lane.judged || lane.measured.role == ChannelRole::Vibration {
+            continue;
+        }
+        for metric in METRICS {
+            if metric_required(metric, lane.settings)? {
+                required += 1;
+                if !checks.contains_key(&(lane.measured.source_channel, metric.kind as u8)) {
+                    return Ok(None);
+                }
+            }
+        }
+    }
+    if required == 0 && ai.is_none() {
+        return Ok(None);
+    }
+    let limit_pass = checks.values().all(|check| check.status == CheckStatus::Ok);
+    if checks.len() != required
+        || measured_status.is_some_and(|passed| passed != limit_pass)
+        || ai_position.is_some() != ai.is_some()
+    {
+        return Err("分析结论与冻结检查项或逐项结论不一致");
+    }
+
+    let ai_verdict = ai.as_ref().map(|(verdict, _)| *verdict);
+    let ai_pass = ai_verdict.map(|verdict| verdict.passed);
+    let ai_score = ai_verdict.and_then(|verdict| verdict.score);
+    let passed = limit_pass && ai_pass.unwrap_or(true);
+    let judgment = if passed { "PASS" } else { "FAIL" };
+    let legacy_overall = if passed { "合格" } else { "不合格" };
+    let mut charts = Map::new();
+    let mut channel_results = Vec::new();
+    for lane in &lanes {
+        let chart = chart_payload(lane, measured_window);
+        if !chart.is_empty() {
+            charts.insert(
+                lane.measured.source_channel.to_string(),
+                Value::Object(chart),
+            );
+        }
+        if lane.judged && lane.measured.role == ChannelRole::Sound {
+            let mut result = channel_result(lane.measured, &checks);
+            if imported.is_some() {
+                result["wav_channel_index"] = json!(lane.measured.source_channel);
+                result["config_channel_index"] = json!(lane.config_channel);
+            }
+            channel_results.push(result);
+        }
+    }
+    let mut rows = METRICS
+        .iter()
+        .map(|&metric| summary_row(metric, &lanes, &checks))
+        .collect::<Vec<_>>();
+    let score_lane = lanes
+        .iter()
+        .find(|lane| lane.judged && lane.measured.role == ChannelRole::Sound);
+    let score = score_lane
+        .and_then(|lane| lane.measured.stft_score.as_ref())
+        .map(|score| score.summary_score)
+        .filter(|value| value.is_finite());
+    rows.push(row(
+        "stft_score",
+        "频谱最低得分",
+        score_lane.map(|lane| lane.measured.source_channel),
+        score.map(|score| (score, "")),
+        None,
+    ));
+    let mut published_checks = analysis.judgment.checks.clone();
+    let ai_check = if let Some((position, verdict)) = ai_position.zip(ai_verdict) {
+        let check = &mut published_checks[position];
+        check.status = if verdict.passed {
+            CheckStatus::Ok
+        } else {
+            CheckStatus::Ng
+        };
+        check.source_channel = verdict.channel_index;
+        check.detail = None;
+        Some(&*check)
+    } else {
+        None
+    };
+    rows.push(row(
+        "ai",
+        "AI分析",
+        ai_verdict.and_then(|verdict| verdict.channel_index),
+        ai_score.map(|score| (score, "")),
+        ai_check,
+    ));
+    let ai_payload = ai.map_or_else(
+        || json!({"status": "skipped", "score": null, "ai_label": null}),
+        |(_, payload)| payload,
+    );
+    let judgment_payload = json!({
+        "overall": legacy_overall, "limit_pass": limit_pass, "ai_pass": ai_pass,
+        "ai_score": ai_score, "analysis_window": analysis_window,
+        "channel_results": channel_results, "checks": published_checks,
+    });
+    let mut result = json!({
+        "legacy_overall": legacy_overall, "limit_pass": limit_pass, "ai_pass": ai_pass, "ai_score": ai_score,
+        "analysis_window": analysis_window,
+        "channel_results": channel_results,
+        "review": {
+            "ai_result": ai_payload,
+            "algorithm_revision": execution["algorithm_revision"],
+            "workorder_snapshot_json": workorder.to_string(),
+            "workorder": workorder,
+        },
+        "displayed_config_id": config_id, "config_payload": config,
+        "captured_duration_sec": captured_duration_sec,
+        "default_window": {"start_sec": analysis_window[0], "end_sec": analysis_window[1]},
+        "fallback_window": {"start_sec": 0.0, "end_sec": captured_duration_sec},
+        "judgment_payload": judgment_payload,
+        "summary_payload": {
+            "overall_status": if passed {"pass"} else {"fail"},
+            "overall_label": judgment, "error_message": null, "rows": rows,
+        },
+        "chart_payload": charts,
+    });
+    if imported.is_some() {
+        result["review"]["import"] = json!({
+            "channel_mapping":frozen_envelope["channel_mapping"], "current_available":false,
+        });
+    }
+    Ok(Some(ProjectedResult { judgment, result }))
+}
+
+pub(crate) fn verify_published_ai(
+    result: &Value,
+    attempt: &InitialAttempt,
+    judgment: &str,
+) -> Result<(), &'static str> {
+    let invalid = "发布结果的 AI 判定与原分析尝试不一致";
+    let envelope: Value =
+        serde_json::from_str(attempt.audio.frozen_inputs().0).map_err(|_| invalid)?;
+    let saved = result["review"]["ai_result"]
+        .as_object()
+        .map(|_| serde_json::from_value::<SavedAiReview>(result["review"]["ai_result"].clone()))
+        .transpose()
+        .map_err(|_| invalid)?;
+    if saved.is_none() && !result["review"]["ai_result"].is_null() {
+        return Err(invalid);
+    }
+    let ai = verify_saved_ai(
+        saved.as_ref(),
+        &attempt.audio,
+        &attempt.attempt_id,
+        &envelope,
+        None,
+    )?;
+    let nested = &result["judgment_payload"];
+    let summary = &result["summary_payload"];
+    let rows = summary["rows"].as_array();
+    let Some(ai) = ai else {
+        if [result, nested]
+            .into_iter()
+            .any(|part| !part["ai_pass"].is_null() || !part["ai_score"].is_null())
+            || rows.is_some_and(|rows| {
+                rows.iter()
+                    .any(|row| row["item_key"] == "ai" && !row["actual_value"].is_null())
+            })
+        {
+            return Err(invalid);
+        }
+        return Ok(());
+    };
+    let limit_pass = nested["limit_pass"].as_bool().ok_or(invalid)?;
+    let passed = limit_pass && ai.passed;
+    let expected = if passed { "PASS" } else { "FAIL" };
+    let legacy = if passed { "合格" } else { "不合格" };
+    let row = unique_item(rows, "item_key", "ai").ok_or(invalid)?;
+    let check = unique_item(nested["checks"].as_array(), "metric", "ai").ok_or(invalid)?;
+    if judgment != expected
+        || result["legacy_overall"] != legacy
+        || nested["overall"] != legacy
+        || result["limit_pass"].as_bool() != Some(limit_pass)
+        || [result, nested].into_iter().any(|part| {
+            part["ai_pass"].as_bool() != Some(ai.passed) || part["ai_score"] != json!(ai.score)
+        })
+        || summary["overall_label"] != expected
+        || summary["overall_status"] != if passed { "pass" } else { "fail" }
+        || row["status"] != if ai.passed { "OK" } else { "NG" }
+        || row["constrained"].as_bool() != Some(true)
+        || row["channel_index"] != json!(ai.channel_index)
+        || row["actual_value"] != json!(ai.score)
+        || check["status"] != if ai.passed { "ok" } else { "ng" }
+        || check["source_channel"] != json!(ai.channel_index)
+    {
+        return Err(invalid);
+    }
+    Ok(())
+}
+
+fn unique_item<'a>(items: Option<&'a Vec<Value>>, key: &str, value: &str) -> Option<&'a Value> {
+    let mut matches = items?.iter().filter(|item| item[key] == value);
+    let first = matches.next()?;
+    matches.next().is_none().then_some(first)
+}
+
+fn validate_window(
+    analysis: &RecordAnalysis,
+    execution: &Value,
+    captured_duration_sec: f64,
+) -> Result<[f64; 2], &'static str> {
+    let invalid = "分析结果与已保存录音的冻结区间不一致";
+    let start = execution["window_start_seconds"].as_f64().ok_or(invalid)?;
+    let end = execution["window_end_seconds"].as_f64().ok_or(invalid)?;
+    let rate = f64::from(analysis.sample_rate);
+    let capture_frames = captured_duration_sec * rate;
+    if analysis.sample_rate == 0
+        || !captured_duration_sec.is_finite()
+        || captured_duration_sec <= 0.0
+        || capture_frames >= u64::MAX as f64
+        || !start.is_finite()
+        || !end.is_finite()
+        || start < 0.0
+        || end <= start
+        || end > captured_duration_sec
+        || analysis.end_frame <= analysis.start_frame
+        || analysis.start_frame != (start * rate) as u64
+        || analysis.end_frame != ((end * rate) as u64).min(capture_frames.round() as u64)
+    {
+        return Err(invalid);
+    }
+    Ok([start, end])
+}
+
+fn validate_import_window(
+    analysis:&RecordAnalysis, execution:&Value, duration:f64, imported:&ImportProjection<'_>,
+) -> Result<[f64;2], &'static str> {
+    let invalid = "导入分析的原 WAV 帧范围与冻结范围不一致";
+    let start = execution["window_start_seconds"].as_f64().ok_or(invalid)?;
+    let end = execution["window_end_seconds"].as_f64().ok_or(invalid)?;
+    if !duration.is_finite() || duration <= 0.0 || !start.is_finite() || !end.is_finite()
+        || start < 0.0 || end <= start || end > duration || analysis.sample_rate == 0
+        || analysis.start_frame != imported.start_frame || analysis.end_frame != imported.end_frame
+    { return Err(invalid); }
+    Ok([start,end])
+}
+
+struct Lane<'a> {
+    measured: &'a ChannelAnalysis,
+    settings: &'a Value,
+    judged: bool,
+    config_channel: Option<u16>,
+}
+
+fn validate_import_lanes<'a>(
+    analysis: &'a RecordAnalysis,
+    envelope: &'a Value,
+    imported: &ImportProjection<'_>,
+) -> Result<Vec<Lane<'a>>, &'static str> {
+    let invalid = "导入 WAV 列与冻结配置通道映射不一致";
+    let config = &envelope["config"];
+    let mapping = &envelope["channel_mapping"];
+    let rows = mapping["assignments"].as_array().ok_or(invalid)?;
+    let selected = config["selected_channels"].as_array().ok_or(invalid)?;
+    let configured = config["channels"].as_array().ok_or(invalid)?;
+    if mapping["schema"] != "audio-import-map/v2"
+        || mapping.as_object().is_none_or(|object| object.len() != 3)
+        || mapping["source_channel_count"].as_u64() != Some(u64::from(imported.channel_count))
+        || rows.len() > usize::from(imported.channel_count)
+    { return Err(invalid); }
+    let mut selected_ids = Vec::new();
+    let mut seen_selected = BTreeSet::new();
+    for value in selected {
+        let id = value.as_u64().and_then(|id| u16::try_from(id).ok()).ok_or(invalid)?;
+        if !seen_selected.insert(id) { return Err(invalid); }
+        selected_ids.push(id);
+    }
+    let mut seen_columns = BTreeSet::new();
+    let mut seen_targets = BTreeSet::new();
+    let mut expected = Vec::new();
+    for row in rows {
+        if row.as_object().is_none_or(|object| object.len() != 3)
+            || row.get("channel_index").is_none() { return Err(invalid); }
+        let wav = row["wav_channel_index"].as_u64().and_then(|id| u16::try_from(id).ok()).ok_or(invalid)?;
+        if wav >= imported.channel_count || !seen_columns.insert(wav) { return Err(invalid); }
+        match row["mode"].as_str() {
+            Some("config") => {
+                let target = row["channel_index"].as_u64().and_then(|id| u16::try_from(id).ok()).ok_or(invalid)?;
+                if !seen_selected.contains(&target) || !seen_targets.insert(target) { return Err(invalid); }
+                expected.push(ChannelAssignment::Config { wav_channel:wav, config_channel:target });
+            }
+            Some("chart") if row["channel_index"].is_null() => expected.push(ChannelAssignment::Chart { wav_channel:wav }),
+            Some("ignore") if row["channel_index"].is_null() => {},
+            _ => return Err(invalid),
+        }
+    }
+    expected.sort_unstable_by_key(|assignment| assignment.wav_channel());
+    if expected.is_empty() || expected.as_slice() != imported.assignments || expected.len() != analysis.channels.len() {
+        return Err(invalid);
+    }
+    let mut judged = BTreeMap::new();
+    let mut chart_only = Vec::new();
+    let vibration = config["vibration_view_channel_index"].as_u64();
+    for (assignment, channel) in expected.iter().zip(&analysis.channels) {
+        if assignment.wav_channel() != channel.source_channel { return Err(invalid); }
+        match assignment {
+            ChannelAssignment::Config { config_channel, .. } => {
+                let mut settings = configured.iter().filter(|settings| settings["channel_index"].as_u64() == Some(u64::from(*config_channel)));
+                let setting = settings.next().ok_or(invalid)?;
+                if settings.next().is_some() || (channel.role == ChannelRole::Vibration) != (vibration == Some(u64::from(*config_channel))) {
+                    return Err(invalid);
+                }
+                judged.insert(*config_channel, Lane { measured:channel, settings:setting, judged:true, config_channel:Some(*config_channel) });
+            }
+            ChannelAssignment::Chart { .. } if channel.role == ChannelRole::Sound => {
+                chart_only.push(Lane { measured:channel, settings:&Value::Null, judged:false, config_channel:None });
+            }
+            _ => return Err(invalid),
+        }
+    }
+    let mut lanes = Vec::new();
+    for id in selected_ids { if let Some(lane) = judged.remove(&id) { lanes.push(lane); } }
+    if !judged.is_empty() { return Err(invalid); }
+    lanes.extend(chart_only);
+    Ok(lanes)
+}
+
+fn validate_lanes<'a>(
+    analysis: &'a RecordAnalysis,
+    envelope: &'a Value,
+) -> Result<Vec<Lane<'a>>, &'static str> {
+    let invalid = "分析通道与冻结录音通道不一致";
+    let config = &envelope["config"];
+    let mapping = &envelope["channel_mapping"];
+    let order = mapping["channel_order"].as_array().ok_or(invalid)?;
+    let selected = config["selected_channels"].as_array().ok_or(invalid)?;
+    let configured = config["channels"].as_array().ok_or(invalid)?;
+    if mapping["schema"].as_str() != Some("audio-channel-map/v1")
+        || order.is_empty()
+        || order.len() != analysis.channels.len()
+        || selected.len() != order.len()
+    {
+        return Err(invalid);
+    }
+    let mut seen = BTreeSet::new();
+    let mut lanes = BTreeMap::new();
+    let vibration = config["vibration_view_channel_index"].as_u64();
+    for (channel, expected) in analysis.channels.iter().zip(order) {
+        let index = u64::from(channel.source_channel);
+        if expected.as_u64() != Some(index)
+            || !seen.insert(index)
+            || (channel.role == ChannelRole::Vibration) != (vibration == Some(index))
+        {
+            return Err(invalid);
+        }
+        let mut settings = configured
+            .iter()
+            .filter(|settings| settings["channel_index"].as_u64() == Some(index));
+        let setting = settings.next().ok_or(invalid)?;
+        if settings.next().is_some() {
+            return Err(invalid);
+        }
+        lanes.insert(
+            index,
+            Lane {
+                measured: channel,
+                settings: setting,
+                judged: true,
+                config_channel: Some(channel.source_channel),
+            },
+        );
+    }
+    // The configured order determines the primary acoustic lane in a
+    // summary. The captured order above determines which WAV column it used.
+    selected
+        .iter()
+        .map(|index| {
+            index
+                .as_u64()
+                .and_then(|index| lanes.remove(&index))
+                .ok_or(invalid)
+        })
+        .collect()
+}
+
+fn metric_required(metric: Metric, channel: &Value) -> Result<bool, &'static str> {
+    if let Some(limits) = metric.spectrum_limits {
+        return parse_json_tables(channel.get(limits))
+            .map(|tables| !tables.is_empty())
+            .map_err(|_| "冻结频带限值无效");
+    }
+    let mut required = false;
+    for direction in ["lower", "upper"] {
+        match &channel[format!("{}_{direction}_enabled", metric.key)] {
+            Value::Bool(true) => required = true,
+            Value::Bool(false) | Value::Null => {}
+            _ => return Err("冻结分析限值开关无效"),
+        }
+    }
+    Ok(required)
+}
+
+type Checks<'a> = BTreeMap<(u16, u8), &'a JudgmentCheck>;
+
+fn channel_result(channel: &ChannelAnalysis, checks: &Checks<'_>) -> Value {
+    let passed = |metric| {
+        checks
+            .get(&(channel.source_channel, metric as u8))
+            .map(|check| check.status == CheckStatus::Ok)
+    };
+    let loudness = channel.loudness.as_ref();
+    json!({
+        "channel_index": channel.source_channel,
+        "spl_min_db": channel.spl_min_db,
+        "spl_max_db": channel.spl_max_db,
+        "spl_average_db": channel.spl_leq_db,
+        "spl_pass": passed(JudgmentMetric::Spl),
+        "spl_average_pass": passed(JudgmentMetric::SplAverage),
+        "spl_trace_available": channel.spl_trace.is_some(),
+        "spl_average_available": channel.spl_leq_db.is_some() || passed(JudgmentMetric::SplAverage).is_some(),
+        "loudness_max_sone": loudness.map(|trace| trace.max_sone),
+        "loudness_average_sone": loudness.map(|trace| trace.average_sone),
+        "loudness_pass": passed(JudgmentMetric::Loudness),
+        "loudness_average_pass": passed(JudgmentMetric::LoudnessAverage),
+        "loudness_available": loudness.is_some(),
+        "fft_available": channel.fft.is_some(),
+        "octave_available": channel.octave.is_some(),
+    })
+}
+
+fn summary_row(metric: Metric, lanes: &[Lane<'_>], checks: &Checks<'_>) -> Value {
+    let matching = |lane: &Lane<'_>| {
+        checks
+            .get(&(lane.measured.source_channel, metric.kind as u8))
+            .copied()
+    };
+    let preferred = lanes
+        .iter()
+        .find(|lane| matching(lane).is_some_and(|check| check.status == CheckStatus::Ng))
+        .or_else(|| lanes.iter().find(|lane| matching(lane).is_some()));
+    let measured = preferred.map(|lane| lane.measured);
+    // These are full-window scalars. Plot peaks and reduced FFT bins cannot
+    // reconstruct the measured extrema or deviations used by other checks.
+    let actual = measured.and_then(|channel| match metric.kind {
+        JudgmentMetric::SplAverage => channel.spl_leq_db.map(|value| (value, "dB SPL")),
+        JudgmentMetric::LoudnessAverage => channel
+            .loudness
+            .as_ref()
+            .map(|trace| (trace.average, trace.unit)),
+        _ => None,
+    });
+    row(
+        metric.key,
+        metric.label,
+        measured.map(|channel| channel.source_channel),
+        actual,
+        preferred.and_then(matching),
+    )
+}
+
+fn row(
+    item_key: &str,
+    label: &str,
+    channel_index: Option<u16>,
+    actual: Option<(f64, &str)>,
+    check: Option<&JudgmentCheck>,
+) -> Value {
+    let actual = actual.filter(|(value, _)| value.is_finite());
+    let actual_display = actual.map_or_else(
+        || "--".into(),
+        |(value, unit)| {
+            if unit.is_empty() {
+                format!("{value:.2}")
+            } else {
+                format!("{value:.2} {unit}")
+            }
+        },
+    );
+    json!({
+        "item_key": item_key, "label": label, "channel_index": channel_index,
+        "channel_label": channel_index.map_or_else(|| "--".into(), |index| format!("CH{}", u32::from(index) + 1)),
+        "status": if check.is_some_and(|check| check.status == CheckStatus::Ng) {"NG"} else {"OK"},
+        "constrained": check.is_some(),
+        "actual_value": actual.map(|(value, _)| value), "actual_display": actual_display,
+        "actual_frequency_hz": null, "deviation_value": null, "deviation_display": "--",
+        "detail": check.and_then(|check| check.detail.as_deref()),
+    })
+}
+
+fn chart_payload(lane: &Lane<'_>, measured_window: [f64; 2]) -> Map<String, Value> {
+    let channel = lane.measured;
+    let mut result = Map::new();
+    if let Some(spl) = &channel.spl_trace {
+        result.insert("spl".into(), json!({
+            "times_sec": spl.times_sec, "values_db": spl.levels_db, "x_axis_range_sec": measured_window,
+            "lower_limit_db": chart_bound(lane.settings, "spl_lower"),
+            "upper_limit_db": chart_bound(lane.settings, "spl_upper"),
+        }));
+    }
+    if let Some(loudness) = &channel.loudness {
+        result.insert(
+            "loudness".into(),
+            json!({
+                "times_sec": loudness.times_sec, "values": loudness.values, "unit": loudness.unit,
+                "x_axis_range_sec": measured_window,
+                "lower_limit": chart_bound(lane.settings, "loudness_lower"),
+                "upper_limit": chart_bound(lane.settings, "loudness_upper"),
+            }),
+        );
+    }
+    if let Some(stft) = &channel.stft {
+        result.insert("stft".into(), json!({
+            "times_sec": stft.times_sec, "frequencies_hz": stft.frequencies_hz,
+            "magnitude_db": stft.levels_db, "stft_color_scale_enabled": stft.color_scale_db.is_some(),
+            "stft_color_scale_min_db": stft.color_scale_db.map(|limits| limits[0]),
+            "stft_color_scale_max_db": stft.color_scale_db.map(|limits| limits[1]),
+        }));
+    }
+    if let Some(score) = &channel.stft_score {
+        result.insert(
+            "stft_score".into(),
+            json!({
+                "enabled": true, "times_sec": score.times_sec, "scores": score.scores,
+                "summary_score": score.summary_score,
+            }),
+        );
+    }
+    if let Some(fft) = &channel.fft {
+        result.insert("fft".into(), spectrum_chart(fft, "frequencies_hz"));
+    }
+    if let Some(octave) = &channel.octave {
+        result.insert("octave".into(), spectrum_chart(octave, "center_freqs_hz"));
+    }
+    if let Some(vibration) = &channel.vibration {
+        result.insert("vibration".into(), json!(vibration));
+    }
+    result
+}
+
+fn spectrum_chart(series: &FrequencySeries, frequency_field: &str) -> Value {
+    let mut result = json!({
+        (frequency_field): series.frequencies_hz, "levels_db": series.levels_db,
+        "weighting": series.weighting, "golden_mode": series.golden_mode.unwrap_or("off"),
+    });
+    if let Some(axis) = series.axis_scale {
+        result["x_axis_scale"] = json!(axis);
+    }
+    if let Some(overlay) = &series.golden_levels_db {
+        result["golden_overlay_levels_db"] = json!(overlay);
+    }
+    if series.golden_mode == Some("delta") {
+        result["show_zero_reference"] = json!(true);
+    }
+    result
+}
+
+fn chart_bound(settings: &Value, stem: &str) -> Option<f64> {
+    if settings[format!("{stem}_enabled")].as_bool() == Some(true) {
+        let limit = settings.get(format!("{stem}_limit"))?;
+        return float_value(limit)
+            .ok()
+            .flatten()
+            .filter(|value| value.is_finite());
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use jingchen_backend::develop_analysis_inputs::{FrozenDevelopAnalysis, RegisteredPcmFacts};
+    use std::f64::consts::TAU;
+    use std::io::Cursor;
+
+    const CONFIG_ID: i64 = 12;
+    const RATE: u32 = 8000;
+    const FRAMES: u64 = 2000;
+    const DURATION: f64 = 0.25;
+
+    fn envelope() -> Value {
+        json!({
+            "schema": "analysis-input/v1",
+            "config": {
+                "config_id": CONFIG_ID, "input_hardware_device_id": 7,
+                "input_device_samplerate": RATE,
+                "selected_channels": [3, 1], "vibration_view_channel_index": 1,
+                "channels": [
+                    {
+                        "channel_index": 3, "spl_weighting": "Z",
+                        "fft_nfft": 64, "fft_x_axis_scale": "log", "stft_nfft": 128,
+                        "stft_color_scale_enabled": true,
+                        "stft_color_scale_min_db": -110.0, "stft_color_scale_max_db": -15.0,
+                        "spl_average_lower_enabled": true, "spl_average_lower_limit": 60.0
+                    },
+                    {"channel_index": 1, "fft_nfft": 64, "stft_nfft": 128}
+                ]
+            },
+            "workorder": {"sn": "capture-17", "model": "fixture"},
+            "channel_mapping": {"schema": "audio-channel-map/v1", "channel_order": [1, 3]},
+            "analysis": {
+                "window_start_seconds": 0.02005, "window_end_seconds": 0.22995,
+                "algorithm_revision": "legacy-judgment/v1", "execution_timeout_seconds": 30.0,
+                "queue_timeout_seconds": null, "toolchain": null
+            }
+        })
+    }
+
+    fn measure(envelope: &Value) -> RecordAnalysis {
+        let facts = RegisteredPcmFacts {
+            audio_id: "c00d1400-7c99-42d6-8cf3-7ee579d9377e",
+            config_id: CONFIG_ID,
+            hardware_id: 7,
+            sample_rate: RATE,
+            channel_count: 2,
+            frame_count: FRAMES,
+        };
+        let calibration = r#"{"hardware_id":7,"calibration_revision":1,"channels":[[1,true,1,94.0],[3,true,1,94.0]]}"#;
+        let frozen =
+            FrozenDevelopAnalysis::decode(facts, &envelope.to_string(), calibration).unwrap();
+        let bytes = FRAMES as u32 * 4;
+        let mut wav = b"RIFF".to_vec();
+        wav.extend((36 + bytes).to_le_bytes());
+        wav.extend(b"WAVEfmt ");
+        wav.extend(16_u32.to_le_bytes());
+        wav.extend(1_u16.to_le_bytes());
+        wav.extend(2_u16.to_le_bytes());
+        wav.extend(RATE.to_le_bytes());
+        wav.extend((4 * RATE).to_le_bytes());
+        wav.extend(4_u16.to_le_bytes());
+        wav.extend(16_u16.to_le_bytes());
+        wav.extend(b"data");
+        wav.extend(bytes.to_le_bytes());
+        for index in 0..FRAMES {
+            let phase = TAU * (index % 64) as f64 / 64.0;
+            let vibration = (phase.sin() * 3000.0).round() as i16;
+            let sound = ((3.0 * phase).sin() * 8000.0).round() as i16;
+            wav.extend(vibration.to_le_bytes());
+            wav.extend(sound.to_le_bytes());
+        }
+        frozen
+            .analyze_verified_pcm(Cursor::new(wav), || false)
+            .unwrap()
+    }
+
+    #[test]
+    fn measured_pcm_projects_to_the_saved_develop_chart_and_summary_shape() {
+        let envelope = envelope();
+        let analysis = measure(&envelope);
+        let projected = project(&analysis, CONFIG_ID, &envelope, DURATION)
+            .unwrap()
+            .unwrap();
+        assert_eq!(projected.judgment, "PASS");
+        let result = projected.result;
+        assert_eq!(result["displayed_config_id"], CONFIG_ID);
+        assert_eq!(result["analysis_window"], json!([0.02005, 0.22995]));
+        assert_eq!(result["summary_payload"]["overall_status"], "pass");
+        let leq = &result["summary_payload"]["rows"][1];
+        assert_eq!(leq["item_key"], "spl_average");
+        assert_eq!(leq["channel_label"], "CH4");
+        assert_eq!(leq["status"], "OK");
+        assert_eq!(
+            leq["actual_value"],
+            result["channel_results"][0]["spl_average_db"]
+        );
+        assert!(leq["actual_value"].as_f64().unwrap() > 60.0);
+        let sound = analysis
+            .channels
+            .iter()
+            .find(|channel| channel.source_channel == 3)
+            .unwrap();
+        assert_eq!(
+            result["channel_results"][0]["spl_max_db"],
+            json!(sound.spl_max_db)
+        );
+        assert!(sound.spl_max_db.unwrap() >= sound.spl_min_db.unwrap());
+        assert_eq!(result["review"]["workorder"]["sn"], "capture-17");
+
+        let acoustic = &result["chart_payload"]["3"];
+        assert_eq!(acoustic["fft"]["x_axis_scale"], "log");
+        assert!(acoustic["fft"]["frequencies_hz"]
+            .as_array()
+            .is_some_and(|bins| !bins.is_empty()));
+        assert!(acoustic["octave"]["center_freqs_hz"]
+            .as_array()
+            .is_some_and(|bins| !bins.is_empty()));
+        let stft = &acoustic["stft"];
+        assert_eq!(stft["stft_color_scale_min_db"], -110.0);
+        assert_eq!(stft["stft_color_scale_max_db"], -15.0);
+        let frequencies = stft["frequencies_hz"].as_array().unwrap();
+        let times = stft["times_sec"].as_array().unwrap();
+        let levels = stft["magnitude_db"].as_array().unwrap();
+        assert!(times[0].as_f64().unwrap() > (analysis.start_frame as f64 / f64::from(RATE)));
+        assert_eq!(frequencies.len(), levels.len());
+        assert!(levels
+            .iter()
+            .all(|row| row.as_array().unwrap().len() == times.len()));
+        assert!(acoustic["spl"]["values_db"]
+            .as_array()
+            .is_some_and(|values| !values.is_empty()));
+
+        let vibration = &result["chart_payload"]["1"];
+        assert_eq!(vibration["vibration"]["channel_index"], 1);
+        assert!(vibration["vibration"]["rms_values"]
+            .as_array()
+            .is_some_and(|values| !values.is_empty()));
+        assert!(vibration.get("spl").is_none());
+    }
+
+    #[test]
+    fn pass_and_fail_require_every_configured_check_on_the_same_snapshot() {
+        let mut envelope = envelope();
+        envelope["config"]["channels"][0]["spl_average_lower_limit"] = json!(160.0);
+        let mut analysis = measure(&envelope);
+        let complete = project(&analysis, CONFIG_ID, &envelope, DURATION)
+            .unwrap()
+            .unwrap();
+        assert_eq!(complete.judgment, "FAIL");
+        assert_eq!(complete.result["summary_payload"]["overall_status"], "fail");
+        assert_eq!(
+            complete.result["summary_payload"]["rows"][1]["status"],
+            "NG"
+        );
+
+        envelope["config"]["channels"][0]["fft_band_limits"] = json!([
+            {"kind": "upper", "points": [{"freq": 100.0, "limit": 60.0}, {"freq": 1000.0, "limit": 60.0}]}
+        ]);
+        assert!(project(&analysis, CONFIG_ID, &envelope, DURATION)
+            .unwrap()
+            .is_none());
+        analysis.judgment.status = JudgmentStatus::NotConfigured;
+        assert!(project(&analysis, CONFIG_ID, &envelope, DURATION)
+            .unwrap()
+            .is_none());
+        analysis.judgment.status = JudgmentStatus::Unavailable;
+        assert!(project(&analysis, CONFIG_ID, &envelope, DURATION)
+            .unwrap()
+            .is_none());
+    }
+}

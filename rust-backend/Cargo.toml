@@ -1,0 +1,35 @@
+[package]
+name = "jingchen-backend"
+version = "0.1.0"
+edition = "2021"
+
+[features]
+default = []
+asio = ["cpal/asio"]
+realtime = ["cpal/realtime"]
+production-audio = ["asio", "realtime"]
+capture-test-faults = []
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order", "float_roundtrip", "raw_value"] }
+rusqlite = { version = "0.32", features = ["bundled", "functions", "hooks", "limits"] }
+fancy-regex = "0.20.2"
+sha1 = "0.10"
+sha2 = "0.10"
+rustfft = "6.4.1"
+base64 = "0.22"
+crossbeam-queue = "0.3"
+rtrb = "=0.3.2"
+getrandom = "0.4"
+tempfile = "3"
+flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
+zip = { version = "6", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+
+[target.'cfg(windows)'.dependencies]
+cpal = "=0.18.2"
+windows-sys = { version = "0.61", features = ["Wdk_Foundation", "Wdk_Storage_FileSystem", "Win32_Foundation", "Win32_Globalization", "Win32_Networking_WinSock", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Diagnostics_ToolHelp", "Win32_System_IO", "Win32_System_JobObjects", "Win32_System_Pipes", "Win32_System_Registry", "Win32_System_Threading", "Win32_UI_Shell"] }
+
+[patch.crates-io]
+cpal = { path = "vendor/cpal" }
+asio-sys = { path = "vendor/asio-sys" }

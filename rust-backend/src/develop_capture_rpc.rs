@@ -1,0 +1,2393 @@
+//! Manual capture windows from a resident CPAL source, with independent
+//! durable storage and cancellation for each configuration.
+
+use crate::develop_capture_plan::{
+    capture_source_identity, fit_capture_ai_context, frozen_golden_references,
+    unavailable_golden_references, CapturePlan, GoldenReferenceTiming, GOLDEN_REFERENCES,
+};
+use crate::develop_capture_store::{
+    AcceptedCapture, CaptureStore, CaptureTerminal, CaptureTrigger, CaptureWavSeal,
+    NonAnalysisTerminalState, PlcObservedCursor, VerifiedCaptureAudio,
+};
+use crate::develop_native_binding::{NativeBinding, NativeBindingStore};
+use crate::develop_resident_actor::{
+    ResidentEnd, ResidentFleet, ResidentSource, ResidentWindow, MAX_RECORDINGS,
+};
+use crate::develop_station_plan::{StationPlan, StationRunPlan};
+use crate::develop_volatile_recovery::{self, VolatileRunInput};
+use crate::runtime_resources::{BackgroundIo, RuntimeResources, Work};
+use crate::{database, test_run_plan};
+use jingchen_backend::capture_registry::generate_wav_name;
+use jingchen_backend::cpal_input::InputConfig;
+use jingchen_backend::develop_capture_audio::{
+    AppendFailure, DevelopArtifactIdentity, DevelopAudioProgress, DevelopAudioSpec, DevelopCreateFailure,
+    DevelopAudioWriter, ProjectedChunk, MAX_CONTEXT_BYTES,
+};
+use jingchen_backend::develop_capture_source::{ProjectedBlock, SourceOutcome};
+use jingchen_backend::develop_resident_input::{ResidentTriggerTicket, ResidentUnprocessedTail};
+use jingchen_backend::plc_trigger::DetectedTrigger;
+use jingchen_backend::wav_store::DurablePayloadDigest;
+use jingchen_backend::wav_validation::WavEncoding;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::collections::{HashMap, VecDeque};
+use std::num::NonZeroU64;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant, SystemTime};
+
+type Result<T> = std::result::Result<T, (&'static str, String)>;
+const RECENT_RUNS: usize = 24;
+const MAX_CALLBACK_BYTES: usize = 4 * 1024 * 1024;
+const PENDING_AUDIO_BYTES: usize = 64 * 1024 * 1024;
+const MAX_PREPARATION_BLOCKS: usize = 8192;
+const CHECKPOINT_BYTES: usize = 32 * 1024 * 1024;
+const CHECKPOINT_PERIOD: Duration = Duration::from_millis(250);
+const PLC_WORKORDER_WAIT: Duration = Duration::from_secs(8);
+const WINDOW_METADATA_POLL: Duration = Duration::from_millis(5);
+const MAX_SCANS_PER_SESSION: usize = 65_536;
+static GOLDEN_READERS: AtomicUsize = AtomicUsize::new(0);
+
+#[path = "develop_live_preview.rs"]
+mod preview;
+
+pub(crate) struct PlcRecordingRequest {
+    pub(crate) station: Arc<StationPlan>,
+    pub(crate) source: Arc<ResidentSource>,
+    pub(crate) trigger: DetectedTrigger,
+    pub(crate) ticket: ResidentTriggerTicket,
+    pub(crate) workorder: Receiver<Result<Arc<StationRunPlan>>>,
+    pub(crate) checkpoint: Arc<OnceLock<PlcCaptureCheckpoint>>,
+    pub(crate) golden_references: Option<Arc<Value>>,
+}
+
+/// Issued by the writer after a published native prefix has been synced to
+/// its WAV and JCR under the original run identity. It is a start-admission
+/// receipt, separate from a result, final analysis, or physical clock proof.
+pub(crate) struct PlcCaptureCheckpoint {
+    identity: DevelopArtifactIdentity,
+    observation: PlcObservedCursor,
+    prefix: DurablePayloadDigest,
+}
+
+impl PlcCaptureCheckpoint {
+    pub(crate) fn run_id(&self) -> &str {
+        &self.identity.run_id
+    }
+
+    pub(crate) fn frames(&self) -> u64 {
+        self.prefix.frames
+    }
+
+    pub(crate) fn source_start_frame(&self) -> u64 {
+        self.observation.first_source_frame()
+    }
+
+    pub(crate) fn matches(&self, plc_id: i64, trigger: DetectedTrigger) -> bool {
+        self.observation.matches(plc_id, trigger)
+    }
+
+    pub(crate) fn source_evidence(&self) -> [u8; 32] {
+        Sha256::digest(
+            json!({
+                "schema":"develop-plc-capture-checkpoint/v1", "identity":self.identity,
+                "observation":self.observation.wire(), "frames":self.prefix.frames.to_string(),
+                "pcm16_sha256":self.prefix.sha256,
+            })
+            .to_string()
+            .as_bytes(),
+        )
+        .into()
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct ManualRecorder {
+    jobs: Vec<Job>,
+    fleet: Arc<ResidentFleet>,
+    recovery_worker: Option<JoinHandle<()>>,
+    scans: ScanLedger,
+    preview: Option<preview::Hub>,
+}
+
+/// An in-memory ingress reservation is installed before capture admission.
+/// It is retained for the entire authenticated session, even after a job's
+/// ordinary status has aged out. It is not a cross-restart idempotency claim.
+#[derive(Default)]
+struct ScanLedger {
+    session: Option<u64>,
+    entries: HashMap<String, ScanSlot>,
+}
+
+struct ScanSlot {
+    declaration: [u8; 32],
+    run_id: Option<String>,
+}
+
+#[derive(Clone)]
+struct ScannerRequest {
+    config_id: i64,
+    config_generation: Option<String>,
+    scan_id: String,
+    sn: String,
+}
+
+impl ScannerRequest {
+    fn parse(params: &Value) -> Result<Self> {
+        let invalid = || ("INVALID_ARGUMENT", "扫码请求、配置代次或工单无效".into());
+        let config_id = params["config_id"]
+            .as_str()
+            .filter(|value| {
+                (1..=19).contains(&value.len())
+                    && !value.starts_with('0')
+                    && value.bytes().all(|byte| byte.is_ascii_digit())
+            })
+            .and_then(|value| value.parse::<i64>().ok())
+            .filter(|id| *id > 0)
+            .ok_or_else(invalid)?;
+        let config_generation = match params.get("config_generation") {
+            Some(Value::Null) => None,
+            Some(Value::String(value))
+                if jingchen_backend::config_id_history::is_generation(value) =>
+            {
+                Some(value.clone())
+            }
+            _ => return Err(invalid()),
+        };
+        let scan_id = params["scan_id"]
+            .as_str()
+            .filter(|value| {
+                (1..=64).contains(&value.len())
+                    && value.bytes().all(|byte| {
+                        byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_')
+                    })
+            })
+            .ok_or_else(invalid)?
+            .to_owned();
+        let sn = params["workorder"]["sn"]
+            .as_str()
+            .map(str::trim)
+            .filter(|value| {
+                !value.is_empty() && value.len() <= 1024 && !value.chars().any(char::is_control)
+            })
+            .ok_or_else(invalid)?
+            .to_owned();
+        Ok(Self { config_id, config_generation, scan_id, sn })
+    }
+
+    fn declaration(&self) -> [u8; 32] {
+        let mut digest = Sha256::new();
+        digest.update(b"develop-scanner-request/v1\0");
+        digest.update(self.config_id.to_le_bytes());
+        match &self.config_generation {
+            Some(generation) => { digest.update([1]); digest.update(generation.as_bytes()); }
+            None => digest.update([0]),
+        }
+        digest.update((self.sn.len() as u64).to_le_bytes());
+        digest.update(self.sn.as_bytes());
+        digest.finalize().into()
+    }
+}
+
+impl ScanLedger {
+    fn reserve(&mut self, session: u64, request: &ScannerRequest) -> Result<()> {
+        if self.session != Some(session) {
+            self.entries.clear();
+            self.session = Some(session);
+        }
+        let declaration = request.declaration();
+        if let Some(existing) = self.entries.get(&request.scan_id) {
+            if existing.declaration != declaration {
+                return Err(("SCAN_ID_CONFLICT", "扫码编号已用于另一配置、代次或工单".into()));
+            }
+            return match &existing.run_id {
+                Some(run_id) => Err(("SCAN_DUPLICATE", format!("此扫码已提交，请核对原录音 {run_id}"))),
+                None => Err(("SCAN_OUTCOME_UNKNOWN", "此扫码的原提交结果待核对，不能重复录音".into())),
+            };
+        }
+        if self.entries.len() >= MAX_SCANS_PER_SESSION {
+            return Err(("SCAN_SESSION_LIMIT", "本次登录的扫码记录已满，请重新登录后再扫码".into()));
+        }
+        self.entries.insert(request.scan_id.clone(), ScanSlot { declaration, run_id: None });
+        Ok(())
+    }
+
+    fn mark_started(&mut self, session: u64, scan_id: &str, run_id: &str) {
+        if self.session == Some(session) {
+            if let Some(slot) = self.entries.get_mut(scan_id) {
+                slot.run_id = Some(run_id.to_owned());
+            }
+        }
+    }
+}
+
+struct Job {
+    session: u64,
+    config_id: i64,
+    trigger: CaptureTrigger,
+    run_id: String,
+    control: Arc<Control>,
+    worker: JoinHandle<()>,
+}
+
+struct Control {
+    canceled: Arc<AtomicBool>,
+    writer_failed: Arc<AtomicBool>,
+    status: Mutex<Status>,
+    volatile_recovery: Mutex<Option<Arc<PendingRecovery>>>,
+    preparation_custody: Mutex<Option<PreparationCustody>>,
+    preview: Arc<preview::View>,
+}
+
+#[derive(Default)]
+struct VolatileRecovery {
+    projected: Vec<ProjectedChunk>,
+    raw_tail: Option<Arc<ResidentUnprocessedTail>>,
+}
+
+impl VolatileRecovery {
+    fn block_count(&self) -> usize {
+        self.projected.len() + self.raw_tail.as_ref().map_or(0, |tail| tail.len())
+    }
+}
+
+struct RecoveryContext {
+    data_dir: PathBuf,
+    run_id: String,
+    sample_rate: u32,
+    source_channels: u16,
+    columns: Vec<u16>,
+    generation: u64,
+    window_start: u64,
+    target: u64,
+}
+
+struct PendingRecovery {
+    context: RecoveryContext,
+    durable_frames: u64,
+    wav_path: Option<PathBuf>,
+    audio: VolatileRecovery,
+}
+
+struct Status {
+    phase: &'static str,
+    frame_origin: &'static str,
+    target: u64,
+    received: u64,
+    durable: u64,
+    native_accepted: u64,
+    source_generation: Option<u64>,
+    source_start: Option<u64>,
+    output: Option<PathBuf>,
+    preparation_journal_path: Option<PathBuf>,
+    audio_id: Option<String>,
+    recovery_path: Option<PathBuf>,
+    recovery_sha256: Option<String>,
+    recovery_error: Option<String>,
+    detail: Option<String>,
+    code: Option<&'static str>,
+}
+
+impl Control {
+    fn new() -> Self {
+        Self {
+            canceled: Arc::new(AtomicBool::new(false)),
+            writer_failed: Arc::new(AtomicBool::new(false)),
+            status: Mutex::new(Status {
+                phase: "preparing",
+                frame_origin: "resident_cursor",
+                target: 0,
+                received: 0,
+                durable: 0,
+                native_accepted: 0,
+                source_generation: None,
+                source_start: None,
+                output: None,
+                preparation_journal_path: None,
+                audio_id: None,
+                recovery_path: None,
+                recovery_sha256: None,
+                recovery_error: None,
+                detail: None,
+                code: None,
+            }),
+            volatile_recovery: Mutex::new(None),
+            preparation_custody: Mutex::new(None),
+            preview: Arc::new(preview::View::new()),
+        }
+    }
+
+    fn update(&self, edit: impl FnOnce(&mut Status)) {
+        edit(
+            &mut self
+                .status
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+    }
+
+    fn progress(&self, progress: DevelopAudioProgress) {
+        self.update(|status| {
+            status.received = progress.received_frames;
+            status.durable = progress.durable_frames;
+            if status.received == status.target || self.canceled.load(Ordering::Acquire) {
+                status.phase = "saving";
+            }
+        });
+    }
+
+    fn retain_recovery(&self, context: RecoveryContext, audio: VolatileRecovery) {
+        if audio.block_count() != 0 {
+            let (durable_frames, wav_path) = {
+                let status = self
+                    .status
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                (status.durable, status.output.clone())
+            };
+            *self
+                .volatile_recovery
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                Some(Arc::new(PendingRecovery {
+                    context,
+                    durable_frames,
+                    wav_path,
+                    audio,
+                }));
+        }
+    }
+
+    fn retain_preparation_custody(&self, custody: Option<PreparationCustody>) {
+        if let Some(custody) = custody {
+            *self.preparation_custody.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(custody);
+        }
+    }
+
+    fn release_preparation_after_recovery(&self) -> Result<()> {
+        // The preparation failure owns no samples. Its original empty or
+        // unbound WAV/JCR can be released only once the source tail is either
+        // absent or independently persisted; files themselves are not removed.
+        let pending = self.volatile_recovery.lock().map_err(internal)?;
+        if pending.is_none() {
+            self.preparation_custody.lock().map_err(internal)?.take();
+        }
+        Ok(())
+    }
+
+    fn persist_recovery(&self) -> Result<()> {
+        // A status poll and another configuration's writer never wait on
+        // this diagnostic copy's file sync.
+        let pending = { self.volatile_recovery.lock().map_err(internal)?.clone() };
+        let Some(pending) = pending else {
+            return self.release_preparation_after_recovery();
+        };
+        let context = &pending.context;
+        let recovery = develop_volatile_recovery::persist(
+            &context.data_dir,
+            &VolatileRunInput {
+                run_id: &context.run_id,
+                sample_rate: context.sample_rate,
+                source_channels: context.source_channels,
+                physical_columns: &context.columns,
+                source_generation: Some(context.generation),
+                window_start: Some(context.window_start),
+                target_frames: context.target,
+                durable_frames: pending.durable_frames,
+                wav_path: pending.wav_path.as_deref(),
+                projected: &pending.audio.projected,
+                raw_tail: pending.audio.raw_tail.as_deref(),
+            },
+        );
+        match recovery {
+            Ok(Some(verified))
+                if verified.projected_blocks + verified.raw_packets
+                    == pending.audio.block_count() =>
+            {
+                self.update(|status| {
+                    status.recovery_path = Some(verified.path);
+                    status.recovery_sha256 = Some(
+                        verified
+                            .content_sha256
+                            .iter()
+                            .map(|byte| format!("{byte:02x}"))
+                            .collect(),
+                    );
+                    status.recovery_error = None;
+                });
+                let mut held = self.volatile_recovery.lock().map_err(internal)?;
+                if held
+                    .as_ref()
+                    .is_some_and(|held| Arc::ptr_eq(held, &pending))
+                {
+                    held.take();
+                }
+                drop(held);
+                self.release_preparation_after_recovery()
+            }
+            Ok(_) => Err(internal("恢复副本未确认全部待保全采样块")),
+            Err((code, detail)) => {
+                self.update(|status| status.recovery_error = Some(detail.clone()));
+                Err((code, detail))
+            }
+        }
+    }
+}
+
+impl ManualRecorder {
+    pub(crate) fn new(fleet: Arc<ResidentFleet>) -> Self {
+        Self {
+            jobs: Vec::new(),
+            fleet,
+            recovery_worker: None,
+            scans: ScanLedger::default(),
+            preview: preview::Hub::start().ok(),
+        }
+    }
+
+    pub(crate) fn runtime_phase(&self) -> &'static str {
+        let mut phase = "idle";
+        let mut commit_pending = false;
+        for job in &self.jobs {
+            if job.worker.is_finished() {
+                if job.has_recovery() {
+                    return "recovery_pending";
+                }
+                commit_pending |= job.has_uncertain_commit();
+                continue;
+            }
+            match job.control.status.lock().map(|status| status.phase) {
+                Ok("capturing") => phase = "capturing",
+                Ok("preparing") if phase != "capturing" => phase = "preparing",
+                _ if phase == "idle" => phase = "saving",
+                _ => {}
+            }
+        }
+        if phase == "idle" && commit_pending { "commit_pending" } else { phase }
+    }
+
+    pub(crate) fn start(
+        &mut self,
+        config_path: PathBuf,
+        config_id: i64,
+        workorder: Value,
+        session: u64,
+        resources: &Arc<RuntimeResources>,
+    ) -> Result<Value> {
+        self.enqueue(
+            config_id,
+            session,
+            CaptureTrigger::Manual,
+            resources,
+            move |run_id, control, fleet| {
+                capture(config_path, config_id, workorder, None, run_id, control, fleet)
+            },
+        )
+    }
+
+    /// The dispatcher admits scanner ingress for its single selected
+    /// configuration only once the factory confirms local capture is available.
+    pub(crate) fn start_scan(
+        &mut self,
+        config_path: PathBuf,
+        params: &Value,
+        session: u64,
+        resources: &Arc<RuntimeResources>,
+    ) -> Result<Value> {
+        let request = ScannerRequest::parse(params)?;
+        self.scans.reserve(session, &request)?;
+        let scan_id = request.scan_id.clone();
+        let config_id = request.config_id;
+        let workorder = json!({"barcode":request.sn.clone()});
+        let outcome = self.enqueue(config_id, session, CaptureTrigger::Scanner, resources, move |run_id, control, fleet| {
+            capture(config_path, config_id, workorder, Some(request), run_id, control, fleet)
+        });
+        if let Ok(value) = &outcome {
+            if let Some(run_id) = value["run_id"].as_str() {
+                self.scans.mark_started(session, &scan_id, run_id);
+            }
+        }
+        outcome
+    }
+
+    pub(crate) fn start_plc(
+        &mut self,
+        request: PlcRecordingRequest,
+        session: u64,
+        resources: &Arc<RuntimeResources>,
+    ) -> Result<Value> {
+        self.enqueue(
+            request.station.capture().config_id,
+            session,
+            CaptureTrigger::Plc,
+            resources,
+            move |run_id, control, _| capture_plc(request, run_id, control),
+        )
+    }
+
+    fn enqueue(
+        &mut self,
+        config_id: i64,
+        session: u64,
+        trigger: CaptureTrigger,
+        resources: &Arc<RuntimeResources>,
+        perform: impl FnOnce(String, &Control, &ResidentFleet) -> Result<()> + Send + 'static,
+    ) -> Result<Value> {
+        if self.jobs.iter().any(Job::has_recovery) {
+            return Err((
+                "CAPTURE_RECOVERY_PENDING",
+                "仍有未落盘的录音采样，内存中的原样本已保留".into(),
+            ));
+        }
+        let active = self.jobs.iter().filter(|job| !job.worker.is_finished());
+        if active.clone().any(|job| job.config_id == config_id) || active.count() >= MAX_RECORDINGS
+        {
+            return Err((
+                "CAPTURE_BUSY",
+                "此配置已有录音，或同时录音数已达上限".into(),
+            ));
+        }
+        if self.jobs.len() >= RECENT_RUNS && !self.jobs.iter().any(|job| {
+            job.worker.is_finished() && !job.has_recovery() && !job.has_uncertain_commit()
+        }) {
+            return Err(("CAPTURE_HISTORY_PENDING", "录音登记待核对记录已满，请先处理已有记录".into()));
+        }
+        // An already-running analysis commit and this resident window may
+        // share the same process-owned storage token. Acquire before spawning
+        // so the original trigger ticket can attach without waiting for the
+        // analysis transaction to finish.
+        let lease = resources.begin(Work::ResidentCapture)?;
+        let run_id = new_uuid()?;
+        let control = Arc::new(Control::new());
+        if let Some(preview) = &self.preview { preview.register(&control.preview); }
+        let job_control = Arc::clone(&control);
+        let job_run = run_id.clone();
+        let fleet = Arc::clone(&self.fleet);
+        let worker = thread::Builder::new()
+            .name("develop-capture-writer".into())
+            .spawn(move || {
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let _lease = lease;
+                    perform(job_run, &job_control, &fleet)
+                }))
+                .unwrap_or_else(|_| Err(("CAPTURE_WORKER", "录音工作线程异常结束".into())));
+                job_control.preview.finish();
+                if let Err((code, detail)) = outcome {
+                    job_control.update(|status| {
+                        status.phase = if code == "CAPTURE_STORE_COMMIT_UNCERTAIN" {
+                            "commit_pending"
+                        } else {
+                            "failed"
+                        };
+                        status.code = Some(code);
+                        status.detail = Some(detail);
+                    });
+                }
+                let _ = job_control.persist_recovery();
+            })
+            .map_err(internal)?;
+        self.jobs.retain(|job| {
+            !job.worker.is_finished()
+                || job.has_recovery()
+                || job.has_uncertain_commit()
+                || (job.session == session && job.config_id != config_id)
+        });
+        if self.jobs.len() >= RECENT_RUNS {
+            if let Some(index) = self
+                .jobs
+                .iter()
+                .position(|job| job.worker.is_finished() && !job.has_recovery() && !job.has_uncertain_commit())
+            {
+                self.jobs.remove(index);
+            }
+        }
+        self.jobs.push(Job {
+            session,
+            config_id,
+            trigger,
+            run_id,
+            control,
+            worker,
+        });
+        self.status_for(session, self.jobs.last())
+    }
+
+    pub(crate) fn status(&self, session: u64) -> Result<Value> {
+        let mut visible = self.jobs.iter().filter(|job| job.session == session).rev();
+        let focus = visible
+            .clone()
+            .find(|job| !job.worker.is_finished())
+            .or_else(|| visible.next());
+        self.status_for(session, focus)
+    }
+
+    /// Read only the exact session/run. Display data is provisional and may
+    /// be dropped or stale; it is never recording or judgment evidence.
+    pub(crate) fn live_preview(&self, session: u64, run_id: &Value, after: Option<u64>) -> Result<Value> {
+        let job = self.jobs.iter()
+            .find(|job| job.session == session && run_id.as_str() == Some(job.run_id.as_str()))
+            .ok_or(("CAPTURE_STALE", "这条录音已停止或录音编号已变化".into()))?;
+        Ok(job.control.preview.read(&job.run_id, job.config_id, after, !job.worker.is_finished()))
+    }
+
+    fn status_for(&self, session: u64, focus: Option<&Job>) -> Result<Value> {
+        let runs = self
+            .jobs
+            .iter()
+            .filter(|job| job.session == session)
+            .map(Job::snapshot)
+            .collect::<Result<Vec<_>>>()?;
+        let mut result = runs
+            .iter()
+            .find(|run| focus.is_some_and(|job| run["run_id"] == job.run_id.as_str()))
+            .cloned()
+            .unwrap_or_else(|| json!({"phase":"idle"}));
+        result["runs"] = Value::Array(runs);
+        Ok(result)
+    }
+
+    pub(crate) fn stop(&self, session: u64, run_id: &Value) -> Result<Value> {
+        let job = self
+            .jobs
+            .iter()
+            .find(|job| job.session == session && run_id.as_str() == Some(job.run_id.as_str()))
+            .ok_or(("CAPTURE_STALE", "这条录音已停止或录音编号已变化".into()))?;
+        if matches!(job.trigger, CaptureTrigger::Plc) {
+            return Err(("PLC_CAPTURE_OWNED", "这条录音由 PLC 检测控制，请等候工位完成".into()));
+        }
+        if !job.worker.is_finished() {
+            job.control.canceled.store(true, Ordering::Release);
+        }
+        self.status_for(session, Some(job))
+    }
+
+    pub(crate) fn stop_session(&self) {
+        for job in &self.jobs {
+            if !job.worker.is_finished() {
+                job.control.canceled.store(true, Ordering::Release);
+            }
+        }
+        self.fleet.retire();
+    }
+
+    pub(crate) fn try_shutdown(&mut self, timeout: Duration) -> Result<()> {
+        self.stop_session();
+        let started = Instant::now();
+        while !self.fleet.finished() || self.jobs.iter().any(|job| !job.worker.is_finished()) {
+            if started.elapsed() >= timeout {
+                return Err((
+                    "CAPTURE_SHUTDOWN_PENDING",
+                    "正在停止声卡并同步录音，请稍后退出".into(),
+                ));
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        if self.jobs.iter().any(Job::has_recovery) {
+            self.retry_recovery();
+            return Err((
+                "CAPTURE_RECOVERY_PENDING",
+                "尚有录音采样未落盘，已继续保留在内存".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn retry_recovery(&mut self) {
+        if self
+            .recovery_worker
+            .as_ref()
+            .is_some_and(|worker| !worker.is_finished())
+        {
+            return;
+        }
+        let pending: Vec<_> = self
+            .jobs
+            .iter()
+            .filter(|job| job.has_recovery())
+            .map(|job| Arc::clone(&job.control))
+            .collect();
+        self.recovery_worker = thread::Builder::new()
+            .name("develop-capture-recovery".into())
+            .spawn(move || {
+                for control in pending {
+                    let _ = control.persist_recovery();
+                }
+            })
+            .ok();
+    }
+
+    pub(crate) fn shutdown(&mut self) {
+        self.stop_session();
+        let mut controls = Vec::new();
+        for job in self.jobs.drain(..) {
+            let _ = job.worker.join();
+            controls.push(job.control);
+        }
+        self.fleet.join();
+        if let Some(worker) = self.recovery_worker.take() {
+            let _ = worker.join();
+        }
+        // On EOF there is no renderer to retry. Keep ownership and retry a
+        // diagnostic copy while storage is unavailable.
+        let mut retry_delay = Duration::from_secs(1);
+        loop {
+            controls.retain(|control| control.persist_recovery().is_err());
+            if controls.is_empty() {
+                break;
+            }
+            if retry_delay == Duration::from_secs(1) {
+                use std::io::Write;
+                let _ = writeln!(std::io::stderr().lock(), "仍保留未落盘录音，等待恢复存储");
+            }
+            thread::sleep(retry_delay);
+            retry_delay = (retry_delay * 2).min(Duration::from_secs(60));
+        }
+    }
+}
+
+impl Job {
+    fn has_uncertain_commit(&self) -> bool {
+        self.control.status.lock().map_or(true, |status| status.phase == "commit_pending")
+    }
+
+    fn has_recovery(&self) -> bool {
+        self.control
+            .volatile_recovery
+            .lock()
+            .map_or(true, |recovery| recovery.is_some())
+            || self.control.preparation_custody.lock().map_or(true, |custody| custody.is_some())
+    }
+
+    fn snapshot(&self) -> Result<Value> {
+        let status = self.control.status.lock().map_err(internal)?;
+        let volatile = self
+            .control
+            .volatile_recovery
+            .lock()
+            .map_err(internal)?
+            .as_ref()
+            .map_or(0, |pending| pending.audio.block_count());
+        let preparation_retained = self.control.preparation_custody.lock().map_err(internal)?.is_some();
+        Ok(json!({
+            "config_id": self.config_id.to_string(), "run_id": self.run_id, "phase": status.phase,
+            "trigger_source": self.trigger.text(),
+            "target_frames": status.target, "received_frames": status.received, "durable_frames": status.durable,
+            "native_accepted_frames": status.native_accepted, "path": status.output,
+            "audio_id": status.audio_id, "detail": status.detail, "code": status.code,
+            "preparation_journal_path": status.preparation_journal_path,
+            "volatile_recovery_path": status.recovery_path, "volatile_recovery_error": status.recovery_error,
+            "volatile_recovery_sha256": status.recovery_sha256,
+            "volatile_recovery_blocks": volatile,
+            "preparation_custody_retained": preparation_retained,
+            "stop_requested": self.control.canceled.load(Ordering::Acquire),
+            "frame_origin": status.frame_origin, "source_generation": status.source_generation,
+            "source_start_frame": status.source_start,
+        }))
+    }
+}
+
+fn capture(
+    config_path: PathBuf,
+    config_id: i64,
+    workorder: Value,
+    scanner: Option<ScannerRequest>,
+    run_id: String,
+    control: &Control,
+    fleet: &ResidentFleet,
+) -> Result<()> {
+    let data = database::configured_base_directory().join("data");
+    let binding_path = data.join("develop_cpal_bindings.db");
+    let run_path = data.join("run_v2.db");
+    let store = CaptureStore::new(&run_path);
+    store.check_encoding(WavEncoding::Pcm)?;
+    let (plan, binding) = read_plan(&config_path, &binding_path, config_id, &workorder, scanner.as_ref())?;
+    let input = input_config(&binding)?;
+    if control.canceled.load(Ordering::Acquire) {
+        control.update(|status| status.phase = "canceled");
+        return Ok(());
+    }
+    control.update(|status| status.target = plan.spec.expected_frames);
+    let source = fleet.source(
+        &data,
+        &input,
+        &binding.sample_formats,
+        &run_id,
+        &control.canceled,
+    );
+    let (source, generation) = match source.and_then(|source| {
+        source
+            .wait_ready(&control.canceled)
+            .map(|generation| (source, generation))
+    }) {
+        Err(_) if control.canceled.load(Ordering::Acquire) => {
+            control.update(|status| status.phase = "canceled");
+            return Ok(());
+        }
+        result => result?,
+    };
+    let ticket = source.cursor_observer()?.observe().map_err(|error| {
+        (
+            "CAPTURE_SOURCE_FAULT",
+            format!("无法读取驻留源游标 ({error:?})"),
+        )
+    })?;
+    if scanner.is_some() && ticket.observation().generation != generation {
+        return Err((
+            "CAPTURE_SOURCE_FAULT",
+            "扫码后的驻留源代次已变化，请核对本次请求".into(),
+        ));
+    }
+    let window = match source.attach(
+        ticket,
+        plan.physical_columns.clone(),
+        plan.spec.expected_frames,
+        Arc::clone(&control.canceled),
+        Arc::clone(&control.writer_failed),
+    ) {
+        Ok(window) => window,
+        Err(_) if control.canceled.load(Ordering::Acquire) => {
+            control.update(|status| status.phase = "canceled");
+            return Ok(());
+        }
+        Err(error) => return Err(error),
+    };
+    write_window(
+        CaptureWrite {
+            data: &data,
+            plan: &plan,
+            binding: &binding,
+            run_id,
+            generation,
+            origin: if scanner.is_some() { CaptureOrigin::ScannerCursor } else { CaptureOrigin::ResidentCursor },
+            checkpoint: None,
+            golden_references: None,
+        },
+        &window,
+        control,
+        VecDeque::new(),
+    )
+}
+
+fn capture_plc(request: PlcRecordingRequest, run_id: String, control: &Control) -> Result<()> {
+    let observation = request.ticket.observation();
+    let generation = observation.generation;
+    let base_plan = request.station.capture();
+    let binding = request.station.binding();
+    let plc_id = request.station.plc().plc_id;
+    let origin =
+        CaptureOrigin::plc_observed_cursor(plc_id, request.trigger, observation.source_cursor)
+            .map_err(|detail| ("CAPTURE_PLC_OBSERVATION", detail))?;
+    if request.trigger.audio_generation.map(NonZeroU64::get) != Some(generation) {
+        return Err((
+            "CAPTURE_PLC_OBSERVATION",
+            "PLC 触发与录音游标的源代数不一致".into(),
+        ));
+    }
+    let data = database::configured_base_directory().join("data");
+    let window = request.source.attach(
+        request.ticket,
+        base_plan.physical_columns.clone(),
+        base_plan.spec.expected_frames,
+        Arc::clone(&control.canceled),
+        Arc::clone(&control.writer_failed),
+    )?;
+    control.preview.configure(base_plan, generation, window.source_start);
+    let base = CaptureWrite {
+        data: &data,
+        plan: base_plan,
+        binding,
+        run_id,
+        generation,
+        origin,
+        checkpoint: Some(&request.checkpoint),
+        golden_references: request.golden_references.as_deref(),
+    };
+    control.update(|status| {
+        status.source_start = Some(window.source_start);
+        status.source_generation = Some(generation);
+        status.frame_origin = origin.as_str();
+        status.target = base_plan.spec.expected_frames;
+    });
+    let mut buffered = VecDeque::new();
+    let order =
+        wait_plc_workorder(&request.workorder, &window, control, &mut buffered).and_then(|order| {
+            if order.workorder.trigger == request.trigger
+                && order.plc == *request.station.plc()
+                && order.observed_at <= observation.observation_begin
+                && window.source_start == observation.source_cursor
+                && order.capture.config_id == base_plan.config_id
+                && order.capture.spec == base_plan.spec
+                && order.capture.physical_columns == base_plan.physical_columns
+                && order.binding.hardware_id == binding.hardware_id
+                && order.binding.binding_revision == binding.binding_revision
+                && order.binding.host == binding.host
+                && order.binding.device_id == binding.device_id
+            {
+                Ok(order)
+            } else {
+                Err((
+                    "CAPTURE_PLC_OBSERVATION",
+                    "PLC 工单、录音游标与冻结工位不一致".into(),
+                ))
+            }
+        });
+    match order {
+        Ok(order) => write_window(
+            CaptureWrite {
+                plan: &order.capture,
+                ..base
+            },
+            &window,
+            control,
+            buffered,
+        ),
+        Err(error) => {
+            preserve_failed_window(
+                control,
+                &window,
+                base.context(window.source_start),
+                &mut buffered,
+            );
+            Err(error)
+        }
+    }
+}
+
+fn wait_plc_workorder(
+    workorder: &Receiver<Result<Arc<StationRunPlan>>>,
+    window: &ResidentWindow,
+    control: &Control,
+    buffered: &mut VecDeque<ProjectedBlock>,
+) -> Result<Arc<StationRunPlan>> {
+    receive_window_metadata(workorder, window, &control.canceled, &control.preview, buffered, PLC_WORKORDER_WAIT)
+        .map_err(|failure| {
+            let detail = match failure {
+                MetadataWait::Canceled => "等待 PLC 工单时录音已停止",
+                MetadataWait::TimedOut => "等待 PLC 工单超时，保留已采样本",
+                MetadataWait::Disconnected => "PLC 工单通道在确认前关闭",
+                MetadataWait::Capacity => "PLC 工单等待超过采样保留容量",
+            };
+            ("CAPTURE_PLC_WORKORDER", detail.into())
+        })?
+}
+
+enum MetadataWait {
+    Canceled,
+    TimedOut,
+    Disconnected,
+    Capacity,
+}
+
+fn receive_preview(
+    window: &ResidentWindow,
+    preview: &preview::View,
+    wait: Option<Duration>,
+) -> std::result::Result<ProjectedBlock, RecvTimeoutError> {
+    let block = window.receive(wait)?;
+    preview.offer(&block);
+    Ok(block)
+}
+
+fn receive_window_metadata<T>(
+    metadata: &Receiver<T>,
+    window: &ResidentWindow,
+    canceled: &AtomicBool,
+    preview: &preview::View,
+    buffered: &mut VecDeque<ProjectedBlock>,
+    timeout: Duration,
+) -> std::result::Result<T, MetadataWait> {
+    let deadline = Instant::now() + timeout;
+    let mut ended = false;
+    let mut bytes = buffered.iter().try_fold(0usize, |sum, block| {
+        sum.checked_add(std::mem::size_of_val(block.samples.as_ref()))
+    }).ok_or(MetadataWait::Capacity)?;
+    loop {
+        if canceled.load(Ordering::Acquire) {
+            return Err(MetadataWait::Canceled);
+        }
+        if Instant::now() >= deadline {
+            return Err(MetadataWait::TimedOut);
+        }
+        if ended {
+            match metadata.recv_timeout(WINDOW_METADATA_POLL) {
+                Ok(result) => return Ok(result),
+                Err(RecvTimeoutError::Disconnected) => return Err(MetadataWait::Disconnected),
+                Err(RecvTimeoutError::Timeout) => continue,
+            }
+        }
+        match metadata.try_recv() {
+            Ok(result) => return Ok(result),
+            Err(TryRecvError::Disconnected) => return Err(MetadataWait::Disconnected),
+            Err(TryRecvError::Empty) => {}
+        }
+        // Reserve before taking ownership of a block: an allocation failure
+        // must leave that block in the window rather than silently drop it.
+        if buffered.len() >= MAX_PREPARATION_BLOCKS || buffered.try_reserve(1).is_err() {
+            return Err(MetadataWait::Capacity);
+        }
+        match receive_preview(window, preview, Some(WINDOW_METADATA_POLL)) {
+            Ok(block) => {
+                let size = std::mem::size_of_val(block.samples.as_ref());
+                buffered.push_back(block);
+                bytes = bytes.checked_add(size).ok_or(MetadataWait::Capacity)?;
+                if bytes > PENDING_AUDIO_BYTES || buffered.len() > MAX_PREPARATION_BLOCKS {
+                    return Err(MetadataWait::Capacity);
+                }
+            }
+            Err(RecvTimeoutError::Disconnected) => ended = true,
+            Err(RecvTimeoutError::Timeout) => {}
+        }
+    }
+}
+
+/// Keep consuming the admitted window while its single preparation owner is
+/// opening files or waiting for SQLite. Once the local bound is reached,
+/// signal this window to stop and retain the already received final block;
+/// leave subsequent blocks in the bounded feed/native owners until the
+/// preparation thread returns. Never abandon or duplicate that thread/result.
+fn prepare_while_draining<T: Send>(
+    writer_failed: &AtomicBool,
+    buffered: &mut VecDeque<ProjectedBlock>,
+    limits: (usize, usize),
+    mut receive: impl FnMut(Duration) -> std::result::Result<ProjectedBlock, RecvTimeoutError>,
+    source_ended: impl Fn() -> bool,
+    prepare: impl FnOnce() -> T + Send,
+) -> std::io::Result<(std::thread::Result<T>, bool)> {
+    thread::scope(|scope| {
+        let worker = thread::Builder::new()
+            .name("develop-writer-prepare".into())
+            .spawn_scoped(scope, prepare)?;
+        let mut bytes = buffered.iter().try_fold(0usize, |sum, block| {
+            sum.checked_add(std::mem::size_of_val(block.samples.as_ref()))
+        }).unwrap_or(usize::MAX);
+        let mut ended = false;
+        let mut paused = false;
+        let mut exceeded = false;
+        loop {
+            if worker.is_finished() {
+                return Ok((worker.join(), exceeded));
+            }
+            if !paused && (bytes >= limits.0 || buffered.len() >= limits.1) {
+                // An already terminal source cannot publish more data; its
+                // remaining bounded feed can wait for the writer harmlessly.
+                if !source_ended() {
+                    writer_failed.store(true, Ordering::Release);
+                    exceeded = true;
+                }
+                paused = true;
+            }
+            if ended || paused {
+                thread::park_timeout(WINDOW_METADATA_POLL);
+                continue;
+            }
+            if buffered.try_reserve(1).is_err() {
+                if !source_ended() {
+                    writer_failed.store(true, Ordering::Release);
+                    exceeded = true;
+                }
+                paused = true;
+                continue;
+            }
+            match receive(WINDOW_METADATA_POLL) {
+                Ok(block) => {
+                    let size = std::mem::size_of_val(block.samples.as_ref());
+                    buffered.push_back(block);
+                    bytes = bytes.checked_add(size).unwrap_or(usize::MAX);
+                }
+                Err(RecvTimeoutError::Disconnected) => ended = true,
+                Err(RecvTimeoutError::Timeout) => {}
+            }
+        }
+    })
+}
+
+struct GoldenReaderSlot;
+
+impl Drop for GoldenReaderSlot {
+    fn drop(&mut self) {
+        GOLDEN_READERS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn capture_golden_references(
+    data: &Path,
+    run_id: &str,
+    plan: &CapturePlan,
+    window: &ResidentWindow,
+    control: &Control,
+    buffered: &mut VecDeque<ProjectedBlock>,
+) -> Option<Value> {
+    match plan.requests_goldens() {
+        Ok(false) => return None,
+        Err((_, detail)) => return Some(unavailable_golden_references(&detail)),
+        Ok(true) => {}
+    }
+    if GOLDEN_READERS.fetch_update(Ordering::AcqRel, Ordering::Acquire, |active| {
+        (active < MAX_RECORDINGS).then_some(active + 1)
+    }).is_err() {
+        return Some(unavailable_golden_references("黄金样本读取繁忙"));
+    }
+    let slot = GoldenReaderSlot;
+    let data = data.to_owned();
+    let scope = run_id.to_owned();
+    let plan = plan.clone();
+    let canceled = Arc::new(AtomicBool::new(false));
+    let worker_canceled = Arc::clone(&canceled);
+    let (sender, receiver) = mpsc::sync_channel(1);
+    let worker = thread::Builder::new().name("develop-golden-capture".into()).spawn(move || {
+        let _slot = slot;
+        let _background = BackgroundIo::enter();
+        let references = plan.freeze_goldens(&data, &scope, &|| worker_canceled.load(Ordering::Acquire));
+        let evidence = match references {
+            Ok(goldens) => frozen_golden_references(&goldens, GoldenReferenceTiming::AfterAdmission),
+            Err((_, detail)) => unavailable_golden_references(&detail),
+        };
+        let _ = sender.send(evidence);
+    });
+    if let Err(error) = worker {
+        return Some(unavailable_golden_references(&error.to_string()));
+    }
+    // Keep draining the exact window while the optional reference is hashed.
+    // WAV registration proceeds after a bounded wait even if the file stalls.
+    let reference = receive_window_metadata(&receiver, window, &control.canceled, &control.preview, buffered, CHECKPOINT_PERIOD);
+    canceled.store(true, Ordering::Release);
+    Some(reference.unwrap_or_else(|failure| unavailable_golden_references(match failure {
+        MetadataWait::Canceled => "等待黄金样本核验时录音已停止",
+        MetadataWait::TimedOut => "录音准备期间黄金样本核验超时",
+        MetadataWait::Disconnected => "黄金样本核验线程异常结束",
+        MetadataWait::Capacity => "黄金样本等待超过采样保留容量",
+    })))
+}
+
+struct CaptureWrite<'a> {
+    data: &'a Path,
+    plan: &'a CapturePlan,
+    binding: &'a NativeBinding,
+    run_id: String,
+    generation: u64,
+    origin: CaptureOrigin,
+    checkpoint: Option<&'a OnceLock<PlcCaptureCheckpoint>>,
+    golden_references: Option<&'a Value>,
+}
+
+impl CaptureWrite<'_> {
+    fn context(&self, window_start: u64) -> RecoveryContext {
+        RecoveryContext {
+            data_dir: self.data.to_path_buf(),
+            run_id: self.run_id.clone(),
+            sample_rate: self.binding.sample_rate_hz,
+            source_channels: self.binding.channel_count,
+            columns: self.plan.physical_columns.clone(),
+            generation: self.generation,
+            window_start,
+            target: self.plan.spec.expected_frames,
+        }
+    }
+}
+
+fn write_window(
+    run: CaptureWrite<'_>,
+    window: &ResidentWindow,
+    control: &Control,
+    mut buffered: VecDeque<ProjectedBlock>,
+) -> Result<()> {
+    let context = run.context(window.source_start);
+    let CaptureWrite {
+        data,
+        plan,
+        binding,
+        run_id,
+        generation,
+        origin,
+        checkpoint,
+        golden_references,
+    } = run;
+    control.preview.configure(plan, generation, window.source_start);
+    control.update(|status| {
+        status.source_start = Some(window.source_start);
+        status.source_generation = Some(generation);
+        status.frame_origin = origin.as_str();
+        status.target = plan.spec.expected_frames;
+    });
+    let mut recovery = VolatileRecovery::default();
+    let golden_references = if matches!(origin, CaptureOrigin::PlcObservedCursor(_)) {
+        golden_references.cloned()
+    } else {
+        capture_golden_references(data, &run_id, plan, window, control, &mut buffered)
+    };
+    // The exact source window is already attached. Prepare its one writer on
+    // a scoped worker while this thread drains the feed; user stop or a full
+    // buffer never detaches a potentially committed writer or loses its reply.
+    let (prepared, preparation_limit) = match prepare_while_draining(
+        &control.writer_failed,
+        &mut buffered,
+        (PENDING_AUDIO_BYTES, MAX_PREPARATION_BLOCKS),
+        |wait| receive_preview(window, &control.preview, Some(wait)),
+        || window.result().is_some(),
+        || DevelopRunWriter::prepare(data, plan, binding, run_id, generation, origin, golden_references),
+    ) {
+        Ok((Ok(prepared), exceeded)) => (prepared, exceeded),
+        Ok((Err(_), _)) => {
+            preserve_failed_window(control, window, context, &mut buffered);
+            return Err(("CAPTURE_STORE_COMMIT_UNCERTAIN", "录音文件准备线程异常，需核对原运行".into()));
+        }
+        Err(error) => {
+            preserve_failed_window(control, window, context, &mut buffered);
+            return Err(("CAPTURE_WORKER", format!("无法启动录音准备线程：{error}")));
+        }
+    };
+    let mut run = match prepared {
+        Ok(run) => run,
+        Err(error) => {
+            let RunWriterPrepareError { code, detail, output, journal, custody } = error;
+            control.update(|status| { status.output = output; status.preparation_journal_path = journal; });
+            control.retain_preparation_custody(custody);
+            preserve_failed_window(control, window, context, &mut buffered);
+            return Err((code, detail));
+        }
+    };
+    control.update(|status| status.output = Some(run.identity().logical_wav_path.clone()));
+    let checkpoint = checkpoint.filter(|_| run.can_ack_plc_start(plan));
+    let notify = |writer: &DevelopAudioWriter| {
+        let (Some(receipt), CaptureOrigin::PlcObservedCursor(observation)) = (checkpoint, origin)
+        else {
+            return;
+        };
+        if receipt.get().is_some()
+            || control.canceled.load(Ordering::Acquire)
+            || control.writer_failed.load(Ordering::Acquire)
+        {
+            return;
+        }
+        if let Some(prefix) = writer.durable_payload() {
+            if prefix.frames != 0 && prefix.frames <= window.confirmed_prefix() {
+                let _ = receipt.set(PlcCaptureCheckpoint {
+                    identity: writer.identity().clone(),
+                    observation,
+                    prefix,
+                });
+            }
+        }
+    };
+    let binding = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        run.bind_window(window.source_start)
+    }))
+    .unwrap_or_else(|_| Err("录音会话绑定异常中断".into()));
+    let write_fault = match binding {
+        Ok(()) => {
+            control.update(|status| status.phase = "capturing");
+            let write_error = copy_blocks(
+                window,
+                generation,
+                run.writer_mut(),
+                control,
+                &mut buffered,
+                &mut recovery.projected,
+                &notify,
+            );
+            match (preparation_limit, write_error) {
+                (true, Some(detail)) => Some(format!("录音准备期间采样保留容量已满；随后写入失败：{detail}")),
+                (true, None) => Some("录音准备期间采样保留容量已满，已保留收到的前缀".into()),
+                (false, detail) => detail,
+            }
+        }
+        Err(detail) => {
+            control.writer_failed.store(true, Ordering::Release);
+            drain_unwritten(window, generation, &mut buffered, &mut recovery.projected);
+            Some(detail)
+        }
+    };
+    let ended = window.result().unwrap_or_else(|| ResidentEnd {
+        outcome: SourceOutcome::Failed("录音窗口未返回源状态".into()),
+        accepted_frames: 0,
+        raw_tail: None,
+        history: None,
+    });
+    control.update(|status| {
+        status.phase = "saving";
+        status.native_accepted = ended.accepted_frames;
+    });
+    recovery.raw_tail = ended.raw_tail;
+    let conclusion = if let Some(detail) = write_fault {
+        RunWriterConclusion::Failed(detail)
+    } else {
+        match ended.outcome {
+            SourceOutcome::Complete => RunWriterConclusion::Complete,
+            SourceOutcome::Failed(detail) => RunWriterConclusion::Failed(detail),
+            SourceOutcome::Canceled => {
+                RunWriterConclusion::Canceled("操作员结束录音，已采的完整帧将保留供恢复".into())
+            }
+        }
+    };
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        settle_writer(&mut run, control, conclusion)
+    }))
+    .unwrap_or_else(|_| Err(internal("录音收尾异常中断，保留未确认的样本")));
+    if result.is_ok()
+        && control
+            .status
+            .lock()
+            .is_ok_and(|status| status.phase == "saved")
+    {
+        notify(run.writer_mut());
+    }
+    recovery
+        .projected
+        .extend(run.writer_mut().uncheckpointed_chunks().cloned());
+    retain_history(
+        &mut recovery.projected,
+        ended.history,
+        generation,
+        run.progress().durable_frames,
+    );
+    control.retain_recovery(context, recovery);
+    result
+}
+
+fn preserve_failed_window(
+    control: &Control,
+    window: &ResidentWindow,
+    context: RecoveryContext,
+    buffered: &mut VecDeque<ProjectedBlock>,
+) {
+    control.writer_failed.store(true, Ordering::Release);
+    let mut recovery = VolatileRecovery::default();
+    drain_unwritten(
+        window,
+        context.generation,
+        buffered,
+        &mut recovery.projected,
+    );
+    if let Some(ended) = window.result() {
+        control.update(|status| status.native_accepted = ended.accepted_frames);
+        recovery.raw_tail = ended.raw_tail;
+        retain_history(
+            &mut recovery.projected,
+            ended.history,
+            context.generation,
+            0,
+        );
+    }
+    control.retain_recovery(context, recovery);
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CaptureOrigin {
+    FreshStream,
+    ResidentCursor,
+    ScannerCursor,
+    PlcObservedCursor(PlcObservedCursor),
+}
+
+impl CaptureOrigin {
+    pub(crate) fn plc_observed_cursor(
+        plc_id: i64,
+        event: DetectedTrigger,
+        first_source_frame: u64,
+    ) -> std::result::Result<Self, String> {
+        PlcObservedCursor::new(plc_id, event, first_source_frame).map(Self::PlcObservedCursor)
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::FreshStream => "fresh_stream",
+            Self::ResidentCursor => "resident_cursor",
+            Self::ScannerCursor => "scanner_resident_cursor",
+            Self::PlcObservedCursor(_) => "plc_observed_cursor",
+        }
+    }
+
+    fn capture_trigger(self) -> CaptureTrigger {
+        match self {
+            Self::FreshStream | Self::ResidentCursor => CaptureTrigger::Manual,
+            Self::ScannerCursor => CaptureTrigger::Scanner,
+            Self::PlcObservedCursor(_) => CaptureTrigger::Plc,
+        }
+    }
+
+    fn observation(self, plan: &CapturePlan, source_generation: u64) -> Result<Option<Value>> {
+        let Self::PlcObservedCursor(cursor) = self else {
+            return Ok(None);
+        };
+        if !cursor.matches_run(
+            &plan.config_snapshot,
+            source_generation,
+            plan.spec.expected_frames,
+        ) {
+            return Err((
+                "CAPTURE_PLC_OBSERVATION",
+                "PLC 工位或主机观测游标与冻结配置及音频源代次不一致".into(),
+            ));
+        }
+        Ok(Some(cursor.wire()))
+    }
+
+    fn trigger(self, first_source_frame: u64) -> std::result::Result<Value, String> {
+        let mut trigger = json!({"mode":self.as_str(),"trigger_clock_verified":false});
+        match self {
+            Self::FreshStream if first_source_frame != 0 => {
+                return Err("新启动的录音必须从源帧零开始".into());
+            }
+            Self::PlcObservedCursor(cursor) => {
+                if cursor.first_source_frame() != first_source_frame {
+                    return Err("实际绑定的音频帧与已冻结的 PLC 观测游标不一致".into());
+                }
+                trigger["plc_observation"] = cursor.wire();
+            }
+            _ => {}
+        }
+        Ok(trigger)
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct RunWriterPrepareError {
+    pub(crate) code: &'static str,
+    pub(crate) detail: String,
+    pub(crate) output: Option<PathBuf>,
+    journal: Option<PathBuf>,
+    custody: Option<PreparationCustody>,
+}
+
+/// These objects were created before any window PCM was handed to the WAV.
+/// They remain held until independently retained PCM has been persisted.
+enum PreparationCustody {
+    Creation(DevelopCreateFailure),
+    UnboundWriter(DevelopAudioWriter),
+    #[cfg(test)]
+    Test(Arc<()>),
+}
+
+impl std::fmt::Debug for PreparationCustody {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Creation(error) => f.debug_tuple("Creation").field(error).finish(),
+            Self::UnboundWriter(writer) => f.debug_tuple("UnboundWriter").field(&writer.progress().received_frames).finish(),
+            #[cfg(test)]
+            Self::Test(token) => f.debug_tuple("Test").field(&Arc::strong_count(token)).finish(),
+        }
+    }
+}
+
+pub(crate) enum RunWriterConclusion {
+    Complete,
+    Canceled(String),
+    Failed(String),
+}
+
+#[derive(Debug)]
+pub(crate) enum RunWriterSettlement {
+    Saved {
+        audio_id: String,
+        journal_warning: Option<String>,
+    },
+    Canceled {
+        detail: String,
+    },
+    Failed {
+        detail: String,
+    },
+}
+
+/// One accepted run and its original WAV/JCR. Source drivers supply absolute
+/// sample coordinates independently. The run may not receive samples before
+/// its own bind is durable.
+pub(crate) struct DevelopRunWriter {
+    run_path: PathBuf,
+    accepted: AcceptedCapture,
+    origin: CaptureOrigin,
+    writer: DevelopAudioWriter,
+}
+
+impl DevelopRunWriter {
+    pub(crate) fn prepare(
+        data_dir: &Path,
+        plan: &CapturePlan,
+        binding: &NativeBinding,
+        run_id: String,
+        source_generation: u64,
+        origin: CaptureOrigin,
+        golden_references: Option<Value>,
+    ) -> std::result::Result<Self, RunWriterPrepareError> {
+        let mut output = None;
+        let mut journal = None;
+        let mut creation_failure = None;
+        let mut writer_slot = None;
+        // Keep the last known WAV path outside the unwind boundary. A panic
+        // after file creation or SQLite admission is an unknown outcome, not
+        // proof that no run/file was created.
+        let prepared = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let observation = origin.observation(plan, source_generation)?;
+            let run_path = data_dir.join("run_v2.db");
+            let store = CaptureStore::new(&run_path);
+            store.check_encoding(WavEncoding::Pcm)?;
+            let directory = data_dir.join("run_audio");
+            std::fs::create_dir_all(&directory)
+                .map_err(|error| ("CAPTURE_PATH", error.to_string()))?;
+            let directory = std::path::absolute(directory)
+                .map_err(|error| ("CAPTURE_PATH", error.to_string()))?;
+            let source_identity =
+                capture_source_identity(binding.hardware_id, binding.binding_revision, &run_id);
+            let accepted_at = SystemTime::now();
+            let accepted_at_micros = accepted_at
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .map_err(internal)?
+                .as_micros();
+            let mut context = json!({
+                "config":plan.config_snapshot, "hardware":plan.hardware, "calibration":plan.calibration_snapshot,
+                "binding":binding, "frame_origin":origin.as_str(), "accepted_at_micros":accepted_at_micros.to_string(),
+            });
+            if let Some(observation) = &observation {
+                context["plc_observation"] = observation.clone();
+            }
+            if let Some(references) = golden_references {
+                context[GOLDEN_REFERENCES] = references;
+                if serde_json::to_vec(&context).is_ok_and(|body| body.len() > MAX_CONTEXT_BYTES) {
+                    context[GOLDEN_REFERENCES] = unavailable_golden_references("录音快照无法容纳黄金样本凭据");
+                }
+            }
+            fit_capture_ai_context(&mut context, MAX_CONTEXT_BYTES);
+            if context.get(GOLDEN_REFERENCES).is_some()
+                && serde_json::to_vec(&context).is_ok_and(|body| body.len() > MAX_CONTEXT_BYTES)
+            {
+                context.as_object_mut().expect("capture context is an object").remove(GOLDEN_REFERENCES);
+            }
+            let config_snapshot = context["config"].clone();
+            let golden_references = context.get(GOLDEN_REFERENCES).cloned();
+            let audio_spec = DevelopAudioSpec {
+                run_id: run_id.clone(),
+                audio_id: new_uuid()?,
+                save_job_id: new_uuid()?,
+                source_identity,
+                source_generation,
+                wav: plan.spec,
+                source_channels: plan.physical_columns.clone(),
+                context,
+            };
+            let leaf = generate_wav_name().map_err(internal)?;
+            let writer =
+                DevelopAudioWriter::create(&directory, &leaf, audio_spec, PENDING_AUDIO_BYTES)
+                    .map_err(|error| {
+                        output = error.wav_path.clone();
+                        journal = error.journal_path.clone();
+                        let reason = error.reason.clone();
+                        creation_failure = Some(error);
+                        ("CAPTURE_PATH", reason)
+                    })?;
+            writer_slot = Some(writer);
+            let identity = writer_slot.as_ref().expect("writer retained").identity();
+            output = Some(identity.logical_wav_path.clone());
+            journal = Some(identity.journal_guid_path.clone());
+            let artifacts = serde_json::to_value(identity).map_err(internal)?;
+            let mut hardware_snapshot = json!({
+                "managed_input":plan.hardware,"native_binding":binding,"capture_artifacts":artifacts,
+            });
+            if let Some(observation) = observation {
+                hardware_snapshot["plc_observation"] = observation;
+            }
+            if let Some(references) = golden_references {
+                hardware_snapshot[GOLDEN_REFERENCES] = references;
+            }
+            let accepted = AcceptedCapture {
+                run_id,
+                trigger: origin.capture_trigger(),
+                config_id: plan.config_id,
+                hardware_id: i64::try_from(plan.hardware.hardware_id).map_err(internal)?,
+                config_snapshot,
+                hardware_snapshot,
+                calibration_snapshot: plan.calibration_snapshot.clone(),
+                accepted_at,
+                wav_encoding: WavEncoding::Pcm,
+            };
+            let receipt = retry_store(|| store.accept(&accepted))?;
+            if receipt.state != "ACTIVE" || receipt.causal_revision != 0 {
+                return Err(("CAPTURE_STORE_CONFLICT", "原录音运行已发生状态变化".into()));
+            }
+            Ok(Self {
+                run_path,
+                accepted,
+                origin,
+                writer: writer_slot.take().expect("writer retained until handoff"),
+            })
+        })).unwrap_or_else(|_| Err(("CAPTURE_STORE_COMMIT_UNCERTAIN", "录音准备异常中断，需核对原运行和文件".into())));
+        if output.is_none() {
+            output = writer_slot.as_ref().map(|writer| writer.identity().logical_wav_path.clone());
+        }
+        if journal.is_none() {
+            journal = writer_slot.as_ref().map(|writer| writer.identity().journal_guid_path.clone());
+        }
+        prepared.map_err(|(code, detail)| RunWriterPrepareError {
+            code,
+            detail,
+            output,
+            journal,
+            custody: writer_slot.map(PreparationCustody::UnboundWriter)
+                .or_else(|| creation_failure.map(PreparationCustody::Creation)),
+        })
+    }
+
+    fn can_ack_plc_start(&self, plan: &CapturePlan) -> bool {
+        self.accepted.config_snapshot["analysis"]["algorithm_revision"].as_str() == Some("legacy-judgment/v1")
+            && (plan.requires_goldens() == Ok(false)
+                || self.accepted.hardware_snapshot[GOLDEN_REFERENCES]["observed"].as_str() == Some("before_arming"))
+    }
+
+    pub(crate) fn bind_window(
+        &mut self,
+        first_source_frame: u64,
+    ) -> std::result::Result<(), String> {
+        let trigger = self.origin.trigger(first_source_frame)?;
+        let identity = self.writer.identity().clone();
+        self.writer.activate(&identity)?;
+        self.writer.bind_window(first_source_frame, trigger)
+    }
+
+    pub(crate) fn identity(&self) -> &DevelopArtifactIdentity {
+        self.writer.identity()
+    }
+
+    pub(crate) fn progress(&self) -> DevelopAudioProgress {
+        self.writer.progress()
+    }
+
+    pub(crate) fn writer_mut(&mut self) -> &mut DevelopAudioWriter {
+        &mut self.writer
+    }
+
+    pub(crate) fn finish(
+        &mut self,
+        conclusion: RunWriterConclusion,
+    ) -> Result<RunWriterSettlement> {
+        match conclusion {
+            RunWriterConclusion::Complete => self.finish_complete(),
+            RunWriterConclusion::Canceled(detail) => self.finish_partial(true, detail),
+            RunWriterConclusion::Failed(detail) => self.finish_partial(false, detail),
+        }
+    }
+
+    fn finish_complete(&mut self) -> Result<RunWriterSettlement> {
+        let sealed = match self.writer.seal_complete() {
+            Ok(sealed) => sealed,
+            Err(detail) => return self.finish_partial(false, detail),
+        };
+        let store = CaptureStore::new(&self.run_path);
+        let identity = &sealed.identity;
+        let publication = CaptureWavSeal {
+            run_id: identity.run_id.clone(),
+            audio_id: identity.audio_id.clone(),
+            save_job_id: identity.save_job_id.clone(),
+            source_identity: identity.source_identity.clone(),
+            final_path: identity.logical_wav_path.clone(),
+            sample_rate_hz: identity.sample_rate,
+            channel_count: identity.channels,
+            frame_count: identity.expected_frames,
+            encoding: WavEncoding::Pcm,
+            payload_sha256: sealed.digest.sha256,
+            artifact_identity: self.accepted.hardware_snapshot["capture_artifacts"].clone(),
+            verified_at: SystemTime::now().max(self.accepted.accepted_at),
+        };
+        // Verify the same held WAV once. A retried SQLite commit retains that
+        // file borrow and the completely unchanged publication facts.
+        let publish = self
+            .writer
+            .with_held_completed_wav(&|| false, |mut reader, _| {
+                let verified = VerifiedCaptureAudio::verify_held(&mut reader, publication)?;
+                retry_store(|| store.publish_audio(&self.accepted, 0, &verified))
+            })
+            .map_err(|detail| ("CAPTURE_STORE_WAV", detail))
+            .and_then(|result| result);
+        let receipt = match publish {
+            Ok(receipt) => receipt,
+            Err(("CAPTURE_STORE_WAV" | "CAPTURE_STORE_ARGUMENT", detail)) => {
+                return self.finish_metadata(false, detail);
+            }
+            Err(error) => return Err(error),
+        };
+        let journal_warning = self
+            .writer
+            .note_publication_observed(
+                &identity.run_id,
+                &identity.audio_id,
+                receipt.causal_revision as u64,
+            )
+            .err();
+        Ok(RunWriterSettlement::Saved {
+            audio_id: identity.audio_id.clone(),
+            journal_warning,
+        })
+    }
+
+    fn finish_partial(
+        &mut self,
+        canceled: bool,
+        mut detail: String,
+    ) -> Result<RunWriterSettlement> {
+        truncate_summary(&mut detail);
+        let wav_status = self.writer.finish_partial(&detail);
+        let canceled = canceled && wav_status.is_ok();
+        if let Err(error) = wav_status {
+            detail.push_str("。录音恢复检查点：");
+            detail.push_str(&error);
+        }
+        self.finish_metadata(canceled, detail)
+    }
+
+    fn finish_metadata(&self, canceled: bool, mut detail: String) -> Result<RunWriterSettlement> {
+        truncate_summary(&mut detail);
+        let terminal = CaptureTerminal {
+            state: if canceled {
+                NonAnalysisTerminalState::Canceled
+            } else {
+                NonAnalysisTerminalState::Failed
+            },
+            code: if canceled {
+                "MANUAL_STOP"
+            } else {
+                "CAPTURE_FAILED"
+            }
+            .into(),
+            summary: Some(detail.clone()),
+            terminal_at: SystemTime::now().max(self.accepted.accepted_at),
+        };
+        let store = CaptureStore::new(&self.run_path);
+        retry_store(|| store.finish(&self.accepted, 0, &terminal))?;
+        Ok(if canceled {
+            RunWriterSettlement::Canceled { detail }
+        } else {
+            RunWriterSettlement::Failed { detail }
+        })
+    }
+}
+
+fn read_plan(
+    config_path: &Path,
+    binding_path: &Path,
+    config_id: i64,
+    workorder: &Value,
+    scanner: Option<&ScannerRequest>,
+) -> Result<(CapturePlan, NativeBinding)> {
+    let mut config = database::open_configuration(config_path, true)
+        .map_err(|detail| ("DATABASE_ERROR", detail))?;
+    let tx = config.transaction().map_err(internal)?;
+    if let Some(scanner) = scanner {
+        if scanner.config_id != config_id {
+            return Err(("CONFIG_SELECTION_CHANGED", "扫码配置与录音配置不一致".into()));
+        }
+        crate::config_scan::require_develop_scanner(&tx, config_id, scanner.config_generation.as_deref())?;
+    }
+    let mut plan = CapturePlan::read(&tx, config_id, workorder)?;
+    if let Some(scanner) = scanner {
+        if plan.config_snapshot["workorder"]["sn"].as_str() != Some(scanner.sn.as_str()) {
+            return Err(("CONFIG_ERROR", "扫码工单与冻结工单不一致".into()));
+        }
+        // This is an ingress declaration, not a trusted physical clock.  It
+        // lives inside the original frozen workorder in both the run and JCR.
+        plan.config_snapshot["workorder"]["scanner_ingress"] = json!({
+            "schema":crate::config_scan::SCANNER_INGRESS_SCHEMA, "scan_id":scanner.scan_id,
+            "config_id":scanner.config_id.to_string(), "config_generation":scanner.config_generation,
+            "position":"resident_cursor_after_configuration_snapshot", "trigger_clock_verified":false,
+        });
+    } else {
+        plan.config_snapshot["workorder"]["manual_ingress"] = json!({
+            "schema":crate::develop_analysis_store::MANUAL_INGRESS_SCHEMA,
+        });
+    }
+    let binding = NativeBindingStore::new(binding_path)
+        .current(
+            &tx,
+            i64::try_from(plan.hardware.hardware_id).map_err(internal)?,
+        )?
+        .ok_or((
+            "NATIVE_BINDING_REQUIRED",
+            "请在硬件设置确认此受管输入对应的本机 CPAL 设备".into(),
+        ))?;
+    tx.commit().map_err(internal)?;
+    Ok((plan, binding))
+}
+
+pub(crate) fn input_config(binding: &NativeBinding) -> Result<InputConfig> {
+    let limits = test_run_plan::DEFAULT_CAPTURE_BUFFER_LIMITS;
+    let config = InputConfig {
+        host: binding.host,
+        device_id: binding.device_id.clone(),
+        sample_rate: binding.sample_rate_hz,
+        channels: binding.channel_count,
+        max_callback_frames: limits
+            .max_callback_frames
+            .min(MAX_CALLBACK_BYTES / (usize::from(binding.channel_count) * 4)),
+        queue_capacity: limits.queue_capacity,
+    };
+    config
+        .validate_buffers()
+        .map_err(|detail| ("DEVICE_ERROR", detail))?;
+    Ok(config)
+}
+
+fn copy_blocks(
+    window: &ResidentWindow,
+    generation: u64,
+    writer: &mut DevelopAudioWriter,
+    control: &Control,
+    buffered: &mut VecDeque<ProjectedBlock>,
+    retained: &mut Vec<ProjectedChunk>,
+    notify: impl Fn(&DevelopAudioWriter),
+) -> Option<String> {
+    let mut last_checkpoint = Instant::now();
+    let write_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut pending_bytes = 0;
+        loop {
+            let wait = (pending_bytes != 0)
+                .then(|| CHECKPOINT_PERIOD.saturating_sub(last_checkpoint.elapsed()));
+            let block = match buffered
+                .pop_front()
+                .map_or_else(|| receive_preview(window, &control.preview, wait), Ok)
+            {
+                Ok(block) => block,
+                Err(RecvTimeoutError::Disconnected) => break,
+                Err(RecvTimeoutError::Timeout) => {
+                    report_progress(window, control, writer.checkpoint()?);
+                    notify(writer);
+                    last_checkpoint = Instant::now();
+                    pending_bytes = 0;
+                    continue;
+                }
+            };
+            let chunk = project(generation, block);
+            // Keep a reference through panic unwinding and handoff. Normal
+            // append moves custody to the writer until WAV+JCR checkpoint.
+            retained.push(chunk.clone());
+            let progress = match writer.append_projected(chunk, &|| false) {
+                Ok(progress) => progress,
+                Err(AppendFailure::NotAccepted { reason, .. }) => return Err(reason),
+                Err(AppendFailure::Retained { reason }) => {
+                    retained.pop();
+                    return Err(reason);
+                }
+            };
+            retained.pop();
+            pending_bytes = progress.pending_bytes;
+            if last_checkpoint.elapsed() >= CHECKPOINT_PERIOD
+                || progress.pending_bytes >= CHECKPOINT_BYTES
+            {
+                report_progress(window, control, writer.checkpoint()?);
+                notify(writer);
+                last_checkpoint = Instant::now();
+                pending_bytes = 0;
+            } else {
+                report_progress(window, control, progress);
+                notify(writer);
+            }
+        }
+        Ok(())
+    }))
+    .unwrap_or_else(|_| Err("录音写入异常中断".into()));
+    if let Err(detail) = write_result {
+        control.writer_failed.store(true, Ordering::Release);
+        drain_unwritten(window, generation, buffered, retained);
+        Some(detail)
+    } else {
+        None
+    }
+}
+
+fn report_progress(window: &ResidentWindow, control: &Control, progress: DevelopAudioProgress) {
+    window.mark_durable(progress.durable_frames);
+    control.progress(progress);
+}
+
+fn retain_history(
+    retained: &mut Vec<ProjectedChunk>,
+    history: Option<ProjectedBlock>,
+    generation: u64,
+    durable_frames: u64,
+) {
+    if let Some(history) = history {
+        if durable_frames < history.frames
+            && !retained
+                .iter()
+                .any(|chunk| Arc::ptr_eq(&chunk.samples, &history.samples))
+        {
+            retained.push(project(generation, history));
+        }
+    }
+}
+
+fn drain_unwritten(
+    window: &ResidentWindow,
+    generation: u64,
+    buffered: &mut VecDeque<ProjectedBlock>,
+    retained: &mut Vec<ProjectedChunk>,
+) {
+    // Close only this window and keep its originals even if the sink has failed.
+    retained.extend(buffered.drain(..).map(|block| project(generation, block)));
+    while let Ok(block) = window.receive(None) {
+        retained.push(project(generation, block));
+    }
+}
+
+fn project(generation: u64, block: ProjectedBlock) -> ProjectedChunk {
+    ProjectedChunk {
+        source_generation: generation,
+        first_source_frame: block.start_frame,
+        samples: block.samples,
+    }
+}
+
+fn settle_writer(
+    run: &mut DevelopRunWriter,
+    control: &Control,
+    conclusion: RunWriterConclusion,
+) -> Result<()> {
+    let result = run.finish(conclusion);
+    control.progress(run.progress());
+    control.update(|status| match result.as_ref() {
+        Ok(RunWriterSettlement::Saved {
+            audio_id,
+            journal_warning,
+        }) => {
+            status.phase = "saved";
+            status.audio_id = Some(audio_id.clone());
+            status.detail = journal_warning.clone();
+        }
+        Ok(RunWriterSettlement::Canceled { detail }) => {
+            status.phase = "canceled";
+            status.detail = Some(detail.clone());
+            status.code = Some("MANUAL_STOP");
+        }
+        Ok(RunWriterSettlement::Failed { detail }) => {
+            status.phase = "failed";
+            status.detail = Some(detail.clone());
+            status.code = Some("CAPTURE_FAILED");
+        }
+        Err(_) => {}
+    });
+    result.map(|_| ())
+}
+
+fn truncate_summary(detail: &mut String) {
+    let limit = 4096;
+    if detail.len() > limit {
+        let mut boundary = limit;
+        while !detail.is_char_boundary(boundary) {
+            boundary -= 1;
+        }
+        detail.truncate(boundary);
+    }
+}
+
+fn retry_store<T>(mut operation: impl FnMut() -> Result<T>) -> Result<T> {
+    let mut uncertain = None;
+    for delay in [25, 75, 150] {
+        match operation() {
+            Err(error @ ("CAPTURE_STORE_COMMIT_UNCERTAIN", _)) => {
+                uncertain = Some(error);
+                thread::sleep(Duration::from_millis(delay));
+            }
+            Err(("CAPTURE_STORE_DATABASE", _)) => thread::sleep(Duration::from_millis(delay)),
+            done => return done,
+        }
+    }
+    match operation() {
+        Err(error @ ("CAPTURE_STORE_DATABASE", _)) => Err(uncertain.unwrap_or(error)),
+        result => result,
+    }
+}
+
+pub(crate) fn new_uuid() -> Result<String> {
+    let mut bytes = [0_u8; 16];
+    getrandom::fill(&mut bytes).map_err(internal)?;
+    bytes[6] = bytes[6] & 0x0f | 0x40;
+    bytes[8] = bytes[8] & 0x3f | 0x80;
+    let hex = bytes
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    Ok(format!(
+        "{}-{}-{}-{}-{}",
+        &hex[..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..]
+    ))
+}
+
+fn internal(error: impl std::fmt::Display) -> (&'static str, String) {
+    ("CAPTURE_WORKER", error.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use jingchen_backend::{plc_trigger::TriggerId, qpc_alignment::TriggerQpc};
+    use std::sync::mpsc::sync_channel;
+
+    #[test]
+    fn resident_writer_starts_without_waiting_for_an_existing_analysis_commit() {
+        let resources = Arc::new(RuntimeResources::default());
+        let commit = resources.begin(Work::AnalysisCommit).unwrap();
+        let mut recorder = ManualRecorder::new(resources.resident_sources());
+        let (entered, observed) = sync_channel(1);
+        let (release, resume) = sync_channel(1);
+        recorder
+            .enqueue(7, 1, CaptureTrigger::Manual, &resources, move |_, _, _| {
+                entered.send(()).unwrap();
+                resume.recv_timeout(Duration::from_secs(2)).unwrap();
+                Ok(())
+            })
+            .unwrap();
+        // This reply arrives while the original commit is still held. The
+        // real PLC caller attaches its existing cursor in this same closure.
+        observed.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert!(resources.capture_active());
+        assert_eq!(resources.capture_generation(), 1);
+        release.send(()).unwrap();
+        recorder.shutdown();
+        assert_eq!(resources.capture_generation(), 2);
+        drop(commit);
+    }
+
+    #[test]
+    fn a_later_recording_does_not_discard_an_unknown_commit_record() {
+        let resources = Arc::new(RuntimeResources::default());
+        let old = Arc::new(Control::new());
+        old.update(|status| { status.phase = "commit_pending"; status.output = Some(PathBuf::from("previous.wav")); });
+        let worker = thread::spawn(|| {});
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while !worker.is_finished() {
+            assert!(Instant::now() < deadline);
+            thread::yield_now();
+        }
+        let mut recorder = ManualRecorder {
+            jobs: vec![Job { session:1, config_id:7, trigger:CaptureTrigger::Manual, run_id:"uncertain-run".into(),
+                control:old, worker }],
+            fleet: resources.resident_sources(), recovery_worker:None, scans: ScanLedger::default(), preview:None,
+        };
+        let (entered, observed) = sync_channel(1);
+        let (release, resume) = sync_channel(1);
+        recorder.enqueue(7, 1, CaptureTrigger::Manual, &resources, move |_, _, _| {
+            entered.send(()).unwrap();
+            resume.recv_timeout(Duration::from_secs(2)).unwrap();
+            Ok(())
+        }).unwrap();
+        observed.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert_eq!(recorder.jobs.len(), 2);
+        assert_eq!(recorder.jobs[0].run_id, "uncertain-run");
+        assert!(recorder.jobs[0].has_uncertain_commit());
+        release.send(()).unwrap();
+        recorder.shutdown();
+    }
+
+    fn test_projected(start: u64, samples: &[f32]) -> ProjectedBlock {
+        ProjectedBlock { start_frame: start, frames: samples.len() as u64, samples: Arc::from(samples) }
+    }
+
+    #[test]
+    fn preparation_drains_original_blocks_and_joins_after_stop() {
+        let failed = Arc::new(AtomicBool::new(false));
+        let source_ended = Arc::new(AtomicBool::new(false));
+        let (send_block, blocks) = sync_channel(4);
+        let (received, observed) = sync_channel(4);
+        let (started, prep_started) = sync_channel(1);
+        let (release, prep_release) = sync_channel(1);
+        let (finished, wait_finished) = sync_channel(1);
+        let f = Arc::clone(&failed);
+        let ended = Arc::clone(&source_ended);
+        let waiter = thread::spawn(move || {
+            let mut buffer = VecDeque::new();
+            let result = prepare_while_draining(&f, &mut buffer, (64, 8),
+                |timeout| { let item = blocks.recv_timeout(timeout); if item.is_ok() { received.send(()).unwrap(); } item },
+                || ended.load(Ordering::Acquire),
+                move || { started.send(()).unwrap(); prep_release.recv().unwrap(); 19 }).unwrap();
+            finished.send((result, buffer)).unwrap();
+        });
+        prep_started.recv_timeout(Duration::from_secs(1)).unwrap();
+        send_block.send(test_projected(12, &[1.0, -0.0])).unwrap();
+        send_block.send(test_projected(14, &[3.0])).unwrap();
+        observed.recv_timeout(Duration::from_secs(1)).unwrap();
+        observed.recv_timeout(Duration::from_secs(1)).unwrap();
+        // An operator stop ends the source, but cannot abandon the still-live
+        // prepare result or discard the two observed blocks.
+        source_ended.store(true, Ordering::Release);
+        drop(send_block);
+        assert!(matches!(wait_finished.try_recv(), Err(TryRecvError::Empty)));
+        release.send(()).unwrap();
+        let ((result, exceeded), buffer) = wait_finished.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert_eq!(result.unwrap(), 19);
+        assert!(!exceeded && !failed.load(Ordering::Acquire));
+        assert_eq!(buffer.len(), 2);
+        assert_eq!(buffer[0].start_frame, 12);
+        assert_eq!(buffer[0].samples[1].to_bits(), (-0.0f32).to_bits());
+        assert_eq!(buffer[1].start_frame, 14);
+        waiter.join().unwrap();
+    }
+
+    #[test]
+    fn preparation_capacity_keeps_last_block_and_leaves_tail_in_feed() {
+        let failed = Arc::new(AtomicBool::new(false));
+        let (send_block, blocks) = sync_channel(1);
+        let (started, prep_started) = sync_channel(1);
+        let (release, prep_release) = sync_channel(1);
+        let (finished, wait_finished) = sync_channel(1);
+        let f = Arc::clone(&failed);
+        let waiter = thread::spawn(move || {
+            let mut buffer = VecDeque::new();
+            let result = prepare_while_draining(&f, &mut buffer, (8, 2),
+                |timeout| blocks.recv_timeout(timeout), || false,
+                move || { started.send(()).unwrap(); prep_release.recv().unwrap(); 23 }).unwrap();
+            finished.send((result, buffer, blocks)).unwrap();
+        });
+        prep_started.recv_timeout(Duration::from_secs(1)).unwrap();
+        send_block.send(test_projected(100, &[1.0, 2.0, 3.0])).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while !failed.load(Ordering::Acquire) {
+            assert!(Instant::now() < deadline);
+            thread::yield_now();
+        }
+        send_block.send(test_projected(103, &[4.0])).unwrap();
+        release.send(()).unwrap();
+        let ((result, exceeded), buffer, blocks) = wait_finished.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert_eq!(result.unwrap(), 23);
+        assert!(exceeded);
+        assert_eq!(buffer.len(), 1);
+        assert_eq!(&*buffer[0].samples, &[1.0, 2.0, 3.0]);
+        let tail = blocks.try_recv().unwrap();
+        assert_eq!((tail.start_frame, &*tail.samples), (103, &[4.0][..]));
+        waiter.join().unwrap();
+    }
+
+    #[test]
+    fn completed_source_at_capacity_waits_without_inventing_failure() {
+        let failed = Arc::new(AtomicBool::new(false));
+        let ended = Arc::new(AtomicBool::new(true));
+        let (send_block, blocks) = sync_channel(1);
+        let (started, prep_started) = sync_channel(1);
+        let (release, prep_release) = sync_channel(1);
+        let (finished, wait_finished) = sync_channel(1);
+        let (checked, boundary_seen) = sync_channel(1);
+        let f = Arc::clone(&failed);
+        let source_ended = Arc::clone(&ended);
+        let waiter = thread::spawn(move || {
+            let mut buffer = VecDeque::new();
+            let result = prepare_while_draining(&f, &mut buffer, (8, 2),
+                |timeout| blocks.recv_timeout(timeout), || { let _ = checked.try_send(()); source_ended.load(Ordering::Acquire) },
+                move || { started.send(()).unwrap(); prep_release.recv().unwrap(); 42 }).unwrap();
+            finished.send((result, buffer)).unwrap();
+        });
+        prep_started.recv_timeout(Duration::from_secs(1)).unwrap();
+        send_block.send(test_projected(0, &[1.0, 2.0, 3.0])).unwrap();
+        drop(send_block);
+        boundary_seen.recv_timeout(Duration::from_secs(1)).unwrap();
+        release.send(()).unwrap();
+        let ((result, exceeded), buffer) = wait_finished.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert_eq!(result.unwrap(), 42);
+        assert!(!exceeded && !failed.load(Ordering::Acquire));
+        assert_eq!(buffer.len(), 1);
+        waiter.join().unwrap();
+    }
+
+    #[test]
+    fn preparation_custody_is_released_only_after_original_samples_are_saved() {
+        let temp = tempfile::tempdir().unwrap();
+        let data = temp.path().join("data");
+        let control = Control::new();
+        let owner = Arc::new(());
+        let observed = Arc::downgrade(&owner);
+        control.retain_preparation_custody(Some(PreparationCustody::Test(owner)));
+        control.retain_recovery(
+            RecoveryContext {
+                data_dir: data.clone(),
+                run_id: "c00d1400-7c99-42d6-8cf3-7ee579d9377e".into(),
+                sample_rate: 48_000,
+                source_channels: 1,
+                columns: vec![0],
+                generation: 1,
+                window_start: 12,
+                target: 2,
+            },
+            VolatileRecovery {
+                projected: vec![ProjectedChunk { source_generation: 1, first_source_frame: 12, samples: Arc::from([1.0, -0.0]) }],
+                raw_tail: None,
+            },
+        );
+        assert!(control.persist_recovery().is_err());
+        assert!(observed.upgrade().is_some());
+        assert!(control.volatile_recovery.lock().unwrap().is_some());
+        std::fs::create_dir(&data).unwrap();
+        control.persist_recovery().unwrap();
+        assert!(observed.upgrade().is_none());
+        assert!(control.volatile_recovery.lock().unwrap().is_none());
+        assert!(control.status.lock().unwrap().recovery_path.is_some());
+        let empty_owner = Arc::new(());
+        let empty_observed = Arc::downgrade(&empty_owner);
+        control.retain_preparation_custody(Some(PreparationCustody::Test(empty_owner)));
+        control.persist_recovery().unwrap();
+        assert!(empty_observed.upgrade().is_none());
+    }
+
+    #[test]
+    fn plc_origin_checks_the_exact_source_generation_and_canonical_observation() {
+        let event = DetectedTrigger {
+            id: TriggerId {
+                generation: 9_007_199_254_740_993,
+                sequence: u64::MAX - 1,
+            },
+            observed: TriggerQpc::new(i64::MAX - 1, 10_000_000).unwrap(),
+            audio_generation: NonZeroU64::new(42),
+        };
+        assert!(CaptureOrigin::plc_observed_cursor(0, event, 8192).is_err());
+        assert!(CaptureOrigin::plc_observed_cursor(
+            11,
+            DetectedTrigger {
+                audio_generation: None,
+                ..event
+            },
+            8192
+        )
+        .is_err());
+        let origin = CaptureOrigin::plc_observed_cursor(11, event, 8192).unwrap();
+        assert!(matches!(origin.capture_trigger(), CaptureTrigger::Plc));
+        assert!(origin.trigger(8193).is_err());
+        let frozen_config = json!({"config":{"plc_id":11}});
+        let trigger = origin.trigger(8192).unwrap();
+        assert_eq!(trigger["trigger_clock_verified"], false);
+        assert_eq!(trigger["mode"], "plc_observed_cursor");
+        let observed = &trigger["plc_observation"];
+        assert_eq!(observed["trigger_generation"], "9007199254740993");
+        assert_eq!(observed["trigger_sequence"], (u64::MAX - 1).to_string());
+        assert_eq!(observed["qpc_ticks"], (i64::MAX - 1).to_string());
+        assert_eq!(observed["audio_generation"], "42");
+        let read = PlcObservedCursor::read(observed).unwrap();
+        assert!(read.matches_run(&frozen_config, 42, 48000));
+        assert!(!read.matches_run(&frozen_config, 43, 48000));
+        assert!(!read.matches_run(&json!({"config":{"plc_id":12}}), 42, 48000));
+        let mut ambiguous = observed.clone();
+        ambiguous["trigger_sequence"] = json!(u64::MAX - 1);
+        assert!(PlcObservedCursor::read(&ambiguous).is_none());
+    }
+
+    #[test]
+    fn source_modes_bind_known_frame_domains_without_claiming_a_clock() {
+        assert_eq!(
+            CaptureOrigin::FreshStream.trigger(0).unwrap(),
+            json!({"mode":"fresh_stream","trigger_clock_verified":false})
+        );
+        assert!(CaptureOrigin::FreshStream.trigger(8192).is_err());
+        assert_eq!(
+            CaptureOrigin::ResidentCursor.trigger(8192).unwrap(),
+            json!({"mode":"resident_cursor","trigger_clock_verified":false})
+        );
+        assert_eq!(
+            CaptureOrigin::ScannerCursor.trigger(8192).unwrap(),
+            json!({"mode":"scanner_resident_cursor","trigger_clock_verified":false})
+        );
+        assert!(matches!(CaptureOrigin::ScannerCursor.capture_trigger(), CaptureTrigger::Scanner));
+    }
+
+    fn scanner_params() -> Value {
+        json!({"config_id":"7", "config_generation":null, "scan_id":"scan-1", "workorder":{"sn":" SN-01 "}})
+    }
+
+    #[test]
+    fn scanner_identity_is_bounded_and_requires_an_explicit_generation() {
+        let params = scanner_params();
+        let request = ScannerRequest::parse(&params).unwrap();
+        assert_eq!(request.sn, "SN-01");
+        for bad in [
+            json!({"config_id":"7","scan_id":"x","workorder":{"sn":"A"}}),
+            json!({"config_id":"07","config_generation":null,"scan_id":"x","workorder":{"sn":"A"}}),
+            json!({"config_id":"7","config_generation":null,"scan_id":"x/x","workorder":{"sn":"A"}}),
+            json!({"config_id":"7","config_generation":null,"scan_id":"x","workorder":{"sn":"  "}}),
+            json!({"config_id":"7","config_generation":null,"scan_id":"x","workorder":{"sn":"A\nB"}}),
+        ] {
+            assert!(ScannerRequest::parse(&bad).is_err());
+        }
+    }
+
+    #[test]
+    fn scanner_session_reservation_never_replays_or_conflates_declarations() {
+        let request = ScannerRequest::parse(&scanner_params()).unwrap();
+        let mut ledger = ScanLedger::default();
+        ledger.reserve(8, &request).unwrap();
+        assert_eq!(ledger.reserve(8, &request).unwrap_err().0, "SCAN_OUTCOME_UNKNOWN");
+        let mut different = scanner_params();
+        different["workorder"]["sn"] = json!("SN-02");
+        let different = ScannerRequest::parse(&different).unwrap();
+        assert_eq!(ledger.reserve(8, &different).unwrap_err().0, "SCAN_ID_CONFLICT");
+        ledger.mark_started(8, "scan-1", "run-original");
+        let duplicate = ledger.reserve(8, &request).unwrap_err();
+        assert_eq!(duplicate.0, "SCAN_DUPLICATE");
+        assert!(duplicate.1.contains("run-original"));
+        // A new authenticated session deliberately starts a new bounded scope.
+        ledger.reserve(9, &request).unwrap();
+        assert_eq!(ledger.reserve(9, &request).unwrap_err().0, "SCAN_OUTCOME_UNKNOWN");
+    }
+
+    #[test]
+    fn shutdown_requires_worker_completion_and_preserves_unwritten_samples() {
+        let control = Arc::new(Control::new());
+        let (release, wait) = sync_channel(0);
+        let worker = thread::spawn(move || wait.recv().unwrap());
+        let mut recorder = ManualRecorder {
+            jobs: vec![Job {
+                session: 1,
+                config_id: 2,
+                trigger: CaptureTrigger::Manual,
+                run_id: "test-run".into(),
+                control: Arc::clone(&control),
+                worker,
+            }],
+            ..ManualRecorder::default()
+        };
+        assert_eq!(
+            recorder.try_shutdown(Duration::ZERO).unwrap_err().0,
+            "CAPTURE_SHUTDOWN_PENDING"
+        );
+        assert!(control.canceled.load(Ordering::Acquire));
+        control.retain_recovery(
+            RecoveryContext {
+                data_dir: PathBuf::new(),
+                run_id: "test-run".into(),
+                sample_rate: 0,
+                source_channels: 1,
+                columns: vec![0],
+                generation: 1,
+                window_start: 0,
+                target: 1,
+            },
+            VolatileRecovery {
+                projected: vec![ProjectedChunk {
+                    source_generation: 1,
+                    first_source_frame: 0,
+                    samples: Arc::from([0.25_f32]),
+                }],
+                raw_tail: None,
+            },
+        );
+        release.send(()).unwrap();
+        assert_eq!(
+            recorder.try_shutdown(Duration::from_secs(1)).unwrap_err().0,
+            "CAPTURE_RECOVERY_PENDING"
+        );
+        assert_eq!(recorder.runtime_phase(), "recovery_pending");
+        assert_eq!(
+            control
+                .volatile_recovery
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .audio
+                .projected[0]
+                .samples
+                .as_ref(),
+            &[0.25]
+        );
+        control.volatile_recovery.lock().unwrap().take();
+        recorder.try_shutdown(Duration::from_secs(1)).unwrap();
+        recorder.shutdown();
+    }
+}
