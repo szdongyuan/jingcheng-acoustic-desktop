@@ -37,6 +37,7 @@ export function ConfigPlcBindingField({ binding, selected, editing, onSelect, in
           : `${profile.name || `PLC ${profile.plc_id}`}${profile.ip ? ` · ${profile.ip}` : ''}`}
       </option>)}
     </select></label>
+    {inline && binding.profiles.length === 0 && <p className="disabled-hint">尚未配置 PLC 参数，请前往「硬件 → PLC硬件」点击「新增 PLC」添加工位 IP、端口与地址偏移。</p>}
     {binding.requiresPlc && <p className="hardware-warning">当前配置使用 PLC 电流表，须保留 PLC 绑定。</p>}
   </>;
 }

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type FormEvent } from 'react';
+import { useEffect, useRef, useState, type FormEvent, type MutableRefObject } from 'react';
 import { dictionary } from './analysisData';
 import { newToolchainDraft, readToolchainStatus, toolchainRecipe, type ToolchainDraft, type ToolchainStatus } from './aiRegistryData';
 import { errorMessage, invoke, invokeAiRegistry } from './backend';
@@ -20,9 +20,10 @@ function display(value: unknown): string {
   return typeof value === 'object' ? JSON.stringify(value) : String(value);
 }
 
-export function AiPage({ canManage = false, canWrite = false, onDialogChange, onUncertain }: {
+export function AiPage({ canManage = false, canWrite = false, leaveGuard, onDialogChange, onUncertain }: {
   canManage?: boolean;
   canWrite?: boolean;
+  leaveGuard?: MutableRefObject<((proceed: () => void) => void) | null>;
   onDialogChange?: (open: boolean) => void;
   onUncertain?: () => void;
 } = {}) {
@@ -45,6 +46,7 @@ export function AiPage({ canManage = false, canWrite = false, onDialogChange, on
   const [verification, setVerification] = useState<{ id: string; uncertain: boolean } | null>(null);
   const inFlight = useRef(false);
   const lifetime = useRef(0);
+  const detailForId = useRef<string | null>(null);
 
   useEffect(() => {
     let active = true;
@@ -60,16 +62,24 @@ export function AiPage({ canManage = false, canWrite = false, onDialogChange, on
 
   useEffect(() => {
     if (!canManage) {
+      detailForId.current = null;
       setEditor(null); setCreating(false); setDetailLoading(false); setOperation(null);
       setConfirmation(null); setVerification(null); setDetailError(''); setNotice('');
       return;
     }
-    if (creating || selectedId === null) { setDetailLoading(false); return; }
+    if (creating || selectedId === null) {
+      detailForId.current = null;
+      if (!creating && selectedId === null) setEditor(prev => (prev === null ? prev : null));
+      setDetailLoading(false);
+      return;
+    }
     let active = true;
-    setDetailLoading(true); setDetailError('');
+    if (detailForId.current !== selectedId) setDetailLoading(true);
+    setDetailError('');
     void invokeAiRegistry('ai.toolchain_status', { toolchain_id: selectedId }).then(reply => {
       if (!active) return;
       const saved = reply.ok ? readToolchainStatus(reply.value, selectedId) : null;
+      detailForId.current = selectedId;
       setEditor(saved ? { draft: saved.draft, saved } : null);
       if (!saved) setDetailError(reply.ok ? '无法确认工具链详情。' : reply.error.message);
       setDetailLoading(false);
@@ -81,7 +91,7 @@ export function AiPage({ canManage = false, canWrite = false, onDialogChange, on
   const pages = Math.max(1, Math.ceil(total / (pageSize || 50)));
   const busy = operation !== null;
   const dirty = editor !== null && (editor.saved === null || JSON.stringify(editor.draft) !== JSON.stringify(editor.saved.draft));
-  const navLocked = canManage && (dirty || busy || confirmation !== null);
+  const navLocked = canManage && (busy || confirmation !== null);
   useEffect(() => {
     if (navLocked) onDialogChange?.(true);
     return () => { if (navLocked) onDialogChange?.(false); };
@@ -95,7 +105,8 @@ export function AiPage({ canManage = false, canWrite = false, onDialogChange, on
   };
 
   function changeSelection(id: string | null) {
-    setEditor(null); setCreating(false); setSelectedId(id);
+    if (id === null) setEditor(null);
+    setCreating(false); setSelectedId(id);
     setVerification(null); setDetailError(''); setNotice('');
   }
 
@@ -104,6 +115,13 @@ export function AiPage({ canManage = false, canWrite = false, onDialogChange, on
     if (dirty) setConfirmation({ kind: 'discard', proceed });
     else proceed();
   }
+  const discardThenRef = useRef(discardThen);
+  discardThenRef.current = discardThen;
+  useEffect(() => {
+    if (!leaveGuard) return;
+    leaveGuard.current = proceed => discardThenRef.current(proceed);
+    return () => { leaveGuard.current = null; };
+  }, [leaveGuard]);
 
   function refresh() {
     discardThen(() => {
@@ -247,11 +265,15 @@ export function AiPage({ canManage = false, canWrite = false, onDialogChange, on
 
   return <>
     <section className="panel develop-ai-page" aria-labelledby="ai-management-heading" inert={confirmation !== null}>
-      <div className="section-title"><h2 id="ai-management-heading">AI管理</h2></div>
-      {error && <div className="error-banner" role="alert">读取 AI 工具链失败：{error}{' '}
-        <button className="secondary compact" disabled={lockSelection} onClick={refresh}>重新读取</button>
-      </div>}
-      {notice && <div className="success-banner" role="status">{notice}</div>}
+      <div className="section-title">
+        <h2 id="ai-management-heading">AI管理</h2>
+        {(error || notice) && <div className="develop-ai-header-notices">
+          {error && <span className="error-banner inline-banner" role="alert">读取 AI 工具链失败：{error}{' '}
+            <button type="button" className="secondary compact" disabled={lockSelection} onClick={refresh}>重新读取</button>
+          </span>}
+          {notice && <span className="success-banner inline-banner" role="status">{notice}</span>}
+        </div>}
+      </div>
       <div className="develop-ai-layout">
       <div className="develop-ai-sidebar">
         <div className="develop-management-actions">
@@ -270,7 +292,7 @@ export function AiPage({ canManage = false, canWrite = false, onDialogChange, on
             <strong>{row.display_name || row.toolchain_id} ({display(row.version)})</strong>
             <small>{row.toolchain_id}{row.enabled === false || row.enabled === 0 ? ' · 已停用' : ''}</small>
           </button>)}
-          {loading && <div className="list-empty">正在读取工具链…</div>}
+          {loading && !rows.length && <div className="list-empty">正在读取工具链…</div>}
         </div>
         {(pages > 1 || page > 1) && <div className="develop-management-pagination">
           <button className="secondary compact" disabled={lockSelection || page <= 1} onClick={() => changePage(page - 1)}>上一页</button>
@@ -279,13 +301,8 @@ export function AiPage({ canManage = false, canWrite = false, onDialogChange, on
         </div>}
       </div>
       <section className="develop-ai-detail" aria-label="工具链详情">
-        {canManage && detailError && <p className="error-banner" role="alert">{detailError}</p>}
-        {canManage && !canWrite && <p className="disabled-hint">录音或 PLC 监听期间，编辑暂不可用。</p>}
-        {canManage && verification && <p className="hardware-warning" role="status">
-          {verification.uncertain ? '操作结果尚未确认。' : '工具链已变化。'}{' '}
-          <button type="button" className="link-button" disabled={busy} onClick={checkSaved}>核对工具链</button>
-        </p>}
-        {canManage && draft ? <form onSubmit={save} data-testid="ai-toolchain-editor" className="develop-ai-editor">
+        {canManage && !draft && detailError && <p className="error-banner" role="alert">{detailError}</p>}
+        {canManage && draft ? <form onSubmit={save} data-testid="ai-toolchain-editor" className="develop-ai-editor" data-busy={detailLoading ? 'true' : undefined}>
           <fieldset className="develop-ai-form" disabled={disabled}>
             <label>显示名称<input name="display_name" required value={draft.display_name} onChange={event => editField('display_name', event.target.value)} /></label>
             <label>版本<input name="version" value={draft.version} onChange={event => editField('version', event.target.value)} /></label>
@@ -316,6 +333,14 @@ export function AiPage({ canManage = false, canWrite = false, onDialogChange, on
             </details>
           </fieldset>
           <div className="develop-management-actions develop-ai-save">
+            <div className="develop-ai-save-status">
+              {detailError && <span className="error-banner inline-banner" role="alert">{detailError}</span>}
+              {!canWrite && <span className="disabled-hint inline-pill-hint">录音或 PLC 监听期间，编辑暂不可用。</span>}
+              {verification && <span className="hardware-warning inline-banner" role="status">
+                {verification.uncertain ? '操作结果尚未确认。' : '工具链已变化。'}{' '}
+                <button type="button" className="link-button" disabled={busy} onClick={checkSaved}>核对工具链</button>
+              </span>}
+            </div>
             {dirty && <button className="secondary" type="button" disabled={busy || verification !== null} onClick={cancelDraft}>取消编辑</button>}
             <button className="primary" type="submit" disabled={disabled || !dirty}>{operation === 'save' ? '正在保存…' : '保存'}</button>
           </div>

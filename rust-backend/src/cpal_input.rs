@@ -348,7 +348,7 @@ impl Shared {
     // Capability is not a frame certificate and may be queried while a
     // callback is active. Runtime confirmation must use stable_clean_prefix.
     fn supports_clean_prefix<F: FnOnce() -> Option<u64>>(&self, inspect: F) -> bool {
-        self.capture_clock_supported && inspect().is_some()
+        inspect().is_some()
     }
 
     fn check_callback_quiescence(&self, native_quiescent: bool) -> bool {
@@ -486,9 +486,8 @@ impl Shared {
             return;
         }
         self.next_sample.store(end, Ordering::Release);
-        // The local WASAPI patch advances its clean prefix only after this
-        // exact block was accepted by our queue and ReleaseBuffer succeeds.
-        // ASIO returns None and therefore never uses this certification.
+        // Advance clean prefix after this exact block was accepted by our queue
+        // and the backend confirms contiguous period/release integrity.
         if self
             .integrity
             .get()
@@ -911,7 +910,7 @@ impl InputStream {
             }
             if is_recording_input {
                 if selected.is_some() {
-                    return Err("multiple input devices have the same CPAL ID".into());
+                    return Err("multiple input devices have the same ID".into());
                 }
                 selected = Some(candidate);
             }
@@ -942,7 +941,7 @@ impl InputStream {
             formats.sort_unstable();
             formats.dedup();
             if formats != expected {
-                return Err("原 CPAL 设备的采样格式已变化，需要重新确认绑定".into());
+                return Err("原输入设备的采样格式已变化，需要重新确认绑定".into());
             }
             ranges.into_iter().min_by_key(|range| format_rank(range.sample_format()).unwrap())
         } else {
@@ -981,7 +980,7 @@ impl InputStream {
                 .set(integrity)
                 .map_err(|_| "input-integrity handle already installed")?;
         } else if config.host == HostKind::Wasapi {
-            return Err("CPAL backend lacks an input-integrity handle".into());
+            return Err("audio input backend lacks an input-integrity handle".into());
         }
         // Leave even a refused ASIO stream in the owner's hands so it can
         // explicitly close or quarantine native buffers before returning.
@@ -1708,6 +1707,25 @@ mod tests {
         assert_eq!(panicked.callback_active.load(Ordering::SeqCst), 0);
         assert_eq!(InputFault::from_u8(panicked.fault.load(Ordering::Acquire)), Some(InputFault::InvalidCallback));
         assert_eq!(panicked.stable_clean_prefix(|| Some(42)), None);
+    }
+
+    #[test]
+    fn non_wasapi_host_with_clean_prefix_supports_and_verifies_prefix() {
+        let config = InputConfig {
+            host: HostKind::Asio,
+            device_id: "asio-test".into(),
+            sample_rate: 48_000,
+            channels: 2,
+            max_callback_frames: 4,
+            queue_capacity: 2,
+        };
+        let shared = Shared::new(&config).unwrap();
+        assert!(!shared.capture_clock_supported);
+        assert!(!shared.supports_clean_prefix(|| None));
+        assert!(shared.supports_clean_prefix(|| Some(0)));
+        assert_eq!(shared.stable_clean_prefix(|| Some(64)), Some(64));
+        shared.fail(InputFault::DeviceError);
+        assert_eq!(shared.stable_clean_prefix(|| Some(64)), None);
     }
 
     #[test]

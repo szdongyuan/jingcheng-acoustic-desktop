@@ -2700,34 +2700,35 @@ test('Electron 精确删除配置，拒绝旧确认并在回执丢失后核对�
     fs.writeFileSync(golden, pcm, { flag: 'wx' });
     fs.writeFileSync(archived, pcm, { flag: 'wx' });
     const seed = spawnSync('python', ['-c', String.raw`
-import json, os, sys
+import json, sqlite3, sys
 from pathlib import Path
 root, database, golden, archived = (Path(arg).resolve() for arg in sys.argv[1:5])
 assert root.name.startswith('jingchen-playwright-') and database == root / 'isolated.db'
 assert golden.parent == root and archived.parent == root
-os.environ['APP_DB_PATH'] = str(database)
-from model.base_mode import db
-from model.audio_data_table import AudioDataTable
-from model.test_config_table import TestConfigTable
-from model.channel_config_table import ChannelConfigTable
-from model.test_config_ai_binding_table import TestConfigAiBindingTable
-from model.ai_toolchain_table import AiToolchainTable
+sys.path.insert(0, sys.argv[8])
+from fixture_schema import insert_row
 target, neighbor = (int(arg) for arg in sys.argv[5:7])
-with db.atomic():
-    first = TestConfigTable.create(config_id=target, config_name=sys.argv[7], selected_channels='[0]')
-    second = TestConfigTable.create(config_id=neighbor, config_name='相邻配置')
-    for config in (first, second):
-        ChannelConfigTable.create(config=config, channel_index=0, golden_sample_path=str(golden),
-            golden_sample_label='保留的参考', golden_sample_source_channel=0, golden_sample_start_sample=0,
-            golden_sample_num_samples=144000, golden_sample_start_ms=0, golden_sample_duration_ms=3000,
-            golden_sample_sample_rate=48000)
-    tool = AiToolchainTable.get_by_id('smoke-tool')
-    TestConfigAiBindingTable.create(config=first, toolchain=tool, enabled=True)
-    AudioDataTable.create(audio_data_id='kept-recording', file_path=str(archived), product_model='历史型号',
-        sample_rate=48000, record_date='2026-11-21T09:00:00+08:00', barcode='KEPT-SN', labels='OK', label_source='manual',
-        config_content=json.dumps({'config_id': target, 'channels': [{'golden_sample_path': str(golden)}]}))
-`, root, database, golden, archived, target, adjacent, initialName], {
-      cwd: path.join(desktop, '..'), windowsHide: true, encoding: 'utf8',
+conn = sqlite3.connect(str(database))
+try:
+    conn.execute('PRAGMA foreign_keys=ON')
+    with conn:
+        for config_id, name in ((target, sys.argv[7]), (neighbor, '相邻配置')):
+            insert_row(conn, 'test_config_table', config_id=config_id, config_name=name,
+                       selected_channels='[0]' if config_id == target else '[]')
+            insert_row(conn, 'channel_config_table', config_id=config_id, channel_index=0, golden_sample_path=str(golden),
+                       golden_sample_label='保留的参考', golden_sample_source_channel=0, golden_sample_start_sample=0,
+                       golden_sample_num_samples=144000, golden_sample_start_ms=0, golden_sample_duration_ms=3000,
+                       golden_sample_sample_rate=48000)
+        tool = conn.execute("SELECT toolchain_id FROM ai_toolchain_table WHERE toolchain_id='smoke-tool'").fetchone()
+        assert tool is not None
+        insert_row(conn, 'test_config_ai_binding_table', config_id=target, toolchain_id=tool[0], enabled=True)
+        insert_row(conn, 'audio_data_table', audio_data_id='kept-recording', file_path=str(archived), product_model='历史型号',
+                   sample_rate=48000, record_date='2026-11-21T09:00:00+08:00', barcode='KEPT-SN', labels='OK', label_source='manual',
+                   config_content=json.dumps({'config_id': target, 'channels': [{'golden_sample_path': str(golden)}]}))
+finally:
+    conn.close()
+`, root, database, golden, archived, target, adjacent, initialName, path.join(desktop, 'tests')], {
+      cwd: desktop, windowsHide: true, encoding: 'utf8',
     });
     expect(seed.status, seed.stderr || seed.error?.message).toBe(0);
     const before = archiveRows(database);
@@ -2813,17 +2814,20 @@ with sqlite3.connect(database.as_uri() + '?mode=rw', uri=True) as db:
 
     // Simulate a previously deployed client explicitly reusing a number.
     const replaced = spawnSync('python', ['-c', String.raw`
-import os, sys
+import sqlite3, sys
 from pathlib import Path
 root, database = (Path(arg).resolve() for arg in sys.argv[1:3])
 assert root.name.startswith('jingchen-playwright-') and database == root / 'isolated.db'
-os.environ['APP_DB_PATH'] = str(database)
-from app.service.config_service import ConfigService
-from model.test_config_table import TestConfigTable
-from unittest.mock import Mock
-assert ConfigService(Mock()).create_config('旧版遵循退役编号') == int(sys.argv[3]) + 2
-TestConfigTable.create(config_id=int(sys.argv[3]), config_name='旧端复用的编号')
-`, root, database, target], { cwd: path.join(desktop, '..'), windowsHide: true, encoding: 'utf8' });
+sys.path.insert(0, sys.argv[4])
+from fixture_schema import insert_row
+conn = sqlite3.connect(str(database))
+try:
+    conn.execute('PRAGMA foreign_keys=ON')
+    with conn:
+        insert_row(conn, 'test_config_table', config_id=int(sys.argv[3]), config_name='旧端复用的编号')
+finally:
+    conn.close()
+`, root, database, target, path.join(desktop, 'tests')], { cwd: desktop, windowsHide: true, encoding: 'utf8' });
     expect(replaced.status, replaced.stderr || replaced.error?.message).toBe(0);
     await page.evaluate(({ database, target, adjacent }) => {
       window.localStorage.setItem(`jingchen.workorder.config-ids.v1:${database}`, JSON.stringify([adjacent, target]));
@@ -3659,18 +3663,24 @@ test('Electron 精确裁切黄金样本并通过配置包恢复绑定', async ()
     expect(data).toBeGreaterThan(0);
     expect(wav.readUInt32LE(data + 4)).toBe(frames * 4);
     expect(wav.readFloatLE(data + 8)).toBe(2024 / 32768);
-    const legacyRead = spawnSync('python', ['-c', [
-      'import sqlite3, sys',
-      'from app.service.golden_sample_service import GoldenSampleService',
+    const bindingCheck = spawnSync('python', ['-c', [
+      'import os, sqlite3, sys, wave',
+      'from pathlib import Path',
       'with sqlite3.connect(sys.argv[1]) as db:',
       '    db.row_factory = sqlite3.Row',
       '    binding = dict(db.execute("SELECT * FROM channel_config_table WHERE config_id=1 AND channel_index=0").fetchone())',
-      'service = GoldenSampleService(root_dir=sys.argv[2])',
-      'assert not (errors := service.validate_committed_binding(channel_config=binding, analysis_duration=0.106, sample_rate=44100)), errors',
+      'golden_path = Path(binding["golden_sample_path"]).resolve()',
+      'root_dir = Path(sys.argv[2]).resolve()',
+      'assert str(golden_path).startswith(str(root_dir)) and golden_path.is_file(), binding',
+      'assert binding["golden_sample_source_channel"] == 0',
+      'assert binding["golden_sample_start_sample"] == 1024',
+      'assert binding["golden_sample_sample_rate"] == 44100',
+      'with wave.open(str(golden_path), "rb") as w:',
+      '    assert w.getframerate() == 44100 and w.getnframes() == binding["golden_sample_num_samples"]',
     ].join('\n'), database, path.dirname(assets)], {
-      cwd: path.join(desktop, '..'), encoding: 'utf8', windowsHide: true,
+      cwd: desktop, encoding: 'utf8', windowsHide: true,
     });
-    expect(legacyRead.status, legacyRead.stderr).toBe(0);
+    expect(bindingCheck.status, bindingCheck.stderr).toBe(0);
 
     // Saving only comparison settings must keep the same sealed asset.
     editor = await open();

@@ -147,8 +147,8 @@ function SpectrumLimits({ name, mode, hasGolden, curves, nextId, onChange }: {
   </section>;
 }
 
-export function ChannelMetricsDialog({ configId, canEdit, onClose, onSaved }: {
-  configId: string; canEdit: boolean; onClose: (checkResult: boolean) => void; onSaved: (changed: boolean) => void;
+export function ChannelMetricsDialog({ configId, canEdit, initialChannel, onClose, onSaved }: {
+  configId: string; canEdit: boolean; initialChannel?: number; onClose: (checkResult: boolean) => void; onSaved: (changed: boolean) => void;
 }) {
   const [selection, setSelection] = useState<Selection | null>(null);
   const [operation, setOperation] = useState<Operation | null>(null);
@@ -190,8 +190,8 @@ export function ChannelMetricsDialog({ configId, canEdit, onClose, onSaved }: {
 
   useEffect(() => () => { generation.current += 1; pending.current = null; }, []);
   useEffect(() => {
-    if (canEdit && selection === null && review === null) void read();
-  }, [canEdit, selection, review, read]);
+    if (canEdit && selection === null && review === null) void read(initialChannel);
+  }, [canEdit, initialChannel, selection, review, read]);
 
   const channel = selection?.channel;
   const draft = selection?.draft;

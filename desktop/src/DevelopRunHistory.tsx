@@ -1,8 +1,10 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState, type MutableRefObject } from 'react';
 import { dictionary } from './analysisData';
 import { errorMessage, invoke } from './backend';
 import { DevelopCaptureRecovery } from './DevelopCaptureRecovery';
 import type { HistoricalDashboardSelection } from './developHistoricalDashboard';
+import { DevelopPlaybackControls, verifiedChannelIds, type DevelopPlayback, type DevelopPlaybackTarget } from './developPlayback';
+import type { HistoricalAnalysisCache } from './historicalAnalysisCache';
 import { isTestConfigId } from './TestConfigSelector';
 import './DevelopRunHistory.css';
 
@@ -12,6 +14,9 @@ type HistoryEntry = {
   configId: string;
   configName: string | null;
   sn: string | null;
+  model: string | null;
+  torque: number | null;
+  torqueSource: string | null;
   state: string;
   judgment: string | null;
   judgmentSource: string | null;
@@ -24,11 +29,13 @@ type HistoryEntry = {
   manualRevision: string | null | undefined;
   successfulAttemptId: string | null;
   recoverable: boolean;
+  audio: DevelopPlaybackTarget | null;
   summary: Map<string, Record<string, unknown>>;
 };
 type HistoryPage = { available: boolean; reason: string | null; entries: HistoryEntry[]; next: Cursor | null };
 type ManualTarget = {
   runId: string;
+  configId: string;
   expected: { causal_revision: string; manual_judgment_revision: string | null; latest_successful_attempt_id: string };
   faultTypes: string[];
   judgment: 'PASS' | 'FAIL';
@@ -38,6 +45,15 @@ type ManualTarget = {
 
 const pageSize = 20;
 const maxPreviousPages = 100;
+const preCommitRejectionCodes = new Set([
+  'MANUAL_JUDGMENT_CANCELLED', 'STALE_RUN', 'RUN_RESULT_BUSY', 'BACKEND_BUSY',
+  'CAPTURE_BUSY', 'INVALID_ARGUMENT', 'UNAUTHENTICATED', 'FORBIDDEN',
+]);
+function errorCode(failure: unknown): string | null {
+  if (!failure || typeof failure !== 'object') return null;
+  const code = (failure as { code?: unknown }).code;
+  return typeof code === 'string' && code.length > 0 ? code : null;
+}
 const metrics = [
   ['spl', '峰值声压级'], ['loudness', '峰值响度'], ['stft_score', '频谱得分'], ['ai', 'AI 分析'],
 ] as const;
@@ -144,6 +160,16 @@ function nullableText(value: unknown): string | null | undefined {
   return value === null ? null : text(value) ?? undefined;
 }
 
+function readAudio(runId: string, state: string, row: Record<string, unknown>): DevelopPlaybackTarget | null {
+  if (state === 'ACTIVE') return null;
+  const raw = dictionary(row.audio);
+  const audioId = raw ? text(raw.audio_id, 128) : null;
+  const channels = raw?.channel_count;
+  if (!audioId || typeof channels !== 'number' || !Number.isInteger(channels) || channels < 1) return null;
+  const channelIds = verifiedChannelIds(row.ingress_kind, row.selected_channels, channels);
+  return channelIds ? { runId, audioId, channels, channelIds } : { runId, audioId, channels };
+}
+
 function attemptId(value: unknown): string | null {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
   return text((value as Record<string, unknown>).attempt_id, 128);
@@ -175,6 +201,9 @@ function readPage(value: unknown, configIds: readonly string[], previous: Cursor
     seen.add(runId);
     return { runId, configId, state,
       configName: text(row.config_name), sn: text(row.sn),
+      model: text(row.model),
+      torque: typeof row.torque === 'number' && Number.isFinite(row.torque) ? row.torque : null,
+      torqueSource: text(row.torque_source, 64),
       judgment: text(row.judgment, 64), judgmentSource: text(row.judgment_source, 64),
       faultType: nullableText(row.fault_type), faultLabel: text(row.fault_label), faultTypes: faultTypes(row.fault_types),
       showManualButtons: row.manual_judgment_buttons_visible === true,
@@ -183,6 +212,7 @@ function readPage(value: unknown, configIds: readonly string[], previous: Cursor
       manualRevision: row.manual_judgment_revision === null ? null : revision(row.manual_judgment_revision, true) ?? undefined,
       successfulAttemptId: attemptId(row.latest_successful_attempt),
       recoverable: row.ingress_kind === 'CAPTURED' && row.trigger_source === 'MANUAL' && row.audio === null,
+      audio: readAudio(runId, state, row),
       summary: readSummary(row.summary_payload) };
   });
   return { available: page.available, reason, entries, next };
@@ -214,7 +244,7 @@ function readTarget(value: unknown, entry: HistoryEntry): ManualTarget {
     throw new Error('运行记录已变化，请刷新历史后重新核对。');
   const largest = BigInt(causal) > BigInt(manual ?? '0') ? BigInt(causal) : BigInt(manual ?? '0');
   if (largest >= 9223372036854775807n) throw new Error('运行判定版本已达上限。');
-  return { runId: entry.runId, expected: { causal_revision: causal, manual_judgment_revision: manual,
+  return { runId: entry.runId, configId: entry.configId, expected: { causal_revision: causal, manual_judgment_revision: manual,
     latest_successful_attempt_id: latest }, faultTypes: names, judgment: data.judgment,
     judgmentSource: data.judgment_source, faultType: fault };
 }
@@ -263,11 +293,28 @@ function unavailableReason(reason: string | null): string {
   return reason ? `运行历史不可用：${reason}` : '运行历史当前不可用。';
 }
 
-export function DevelopRunHistory({ configIds, supported, available, manualJudgmentSupported = false, captureRecoverySupported = false, activityRevision = 0, openedDashboardRunId, onDashboardSelection, onFollowLatestChange, onJudgmentSettled, onHistoryRefresh }: {
+export type DevelopRunHistoryCache = {
+  configKey: string;
+  cursor: Cursor | null;
+  previous: (Cursor | null)[];
+  page: HistoryPage | null;
+  selectedRun: string | null;
+  followLatest: boolean;
+  previousLatest: string | null | undefined;
+  awaitingSettledHead: string | null;
+  pushedSelectionKey: string | null;
+};
+
+export function DevelopRunHistory({ configIds, supported, available, manualJudgmentSupported = false, captureRecoverySupported = false, activityRevision = 0, liveRunActive = false, historyCache, stateCache, playback, playbackAvailable = false, openedDashboardRunId, onDashboardSelection, onFollowLatestChange, onJudgmentSettled, onHistoryRefresh }: {
   configIds: readonly string[]; supported: boolean; available: boolean; manualJudgmentSupported?: boolean;
   openedDashboardRunId?: string;
   captureRecoverySupported?: boolean;
   activityRevision?: number;
+  liveRunActive?: boolean;
+  historyCache?: HistoricalAnalysisCache;
+  stateCache?: MutableRefObject<DevelopRunHistoryCache | null>;
+  playback?: DevelopPlayback;
+  playbackAvailable?: boolean;
   onDashboardSelection?: (selection: HistoricalDashboardSelection | null) => void;
   onFollowLatestChange?: (enabled: boolean) => void;
   onJudgmentSettled?: (runId: string) => void;
@@ -277,10 +324,11 @@ export function DevelopRunHistory({ configIds, supported, available, manualJudgm
   const requestedConfigs = useMemo(() => JSON.parse(configKey) as string[], [configKey]);
   const validSelection = requestedConfigs.length <= 100 && new Set(requestedConfigs).size === requestedConfigs.length
     && requestedConfigs.every(id => isTestConfigId(id) && /^[1-9]\d*$/.test(id));
-  const [cursor, setCursor] = useState<Cursor | null>(null);
-  const [previous, setPrevious] = useState<(Cursor | null)[]>([]);
-  const [page, setPage] = useState<HistoryPage | null>(null);
-  const [selectedRun, setSelectedRun] = useState<string | null>(null);
+  const initialCached = stateCache?.current?.configKey === configKey ? stateCache.current : null;
+  const [cursor, setCursor] = useState<Cursor | null>(() => initialCached?.cursor ?? null);
+  const [previous, setPrevious] = useState<(Cursor | null)[]>(() => initialCached?.previous ?? []);
+  const [page, setPage] = useState<HistoryPage | null>(() => initialCached?.page ?? null);
+  const [selectedRun, setSelectedRun] = useState<string | null>(() => initialCached?.selectedRun ?? null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [refresh, setRefresh] = useState(0);
@@ -291,21 +339,48 @@ export function DevelopRunHistory({ configIds, supported, available, manualJudgm
   const [submitting, setSubmitting] = useState(false);
   const [needsReadback, setNeedsReadback] = useState(false);
   const [notice, setNotice] = useState<{ runId: string; message: string; uncertain: boolean } | null>(null);
-  const [followLatest, setFollowLatest] = useState(true);
-  const followSetting = useRef(true);
+  const [followLatest, setFollowLatest] = useState(() => initialCached?.followLatest ?? true);
+  const followSetting = useRef(followLatest);
   followSetting.current = followLatest;
-  const previousLatest = useRef<string | null | undefined>(undefined);
+  const previousLatest = useRef<string | null | undefined>(initialCached ? initialCached.previousLatest : undefined);
+  const awaitingSettledHead = useRef<string | null>(initialCached?.awaitingSettledHead ?? null);
+  const pushedSelectionKey = useRef<string | null>(initialCached?.pushedSelectionKey ?? null);
   const jumpToLatest = useRef(false);
   const list = useRef<HTMLDivElement>(null);
   const targetEpoch = useRef(0);
   const writeInFlight = useRef(false);
   const mounted = useRef(false);
+  const openedDashboardRunIdRef = useRef(openedDashboardRunId);
+  openedDashboardRunIdRef.current = openedDashboardRunId;
+  const onDashboardSelectionRef = useRef(onDashboardSelection);
+  onDashboardSelectionRef.current = onDashboardSelection;
+  const historyScopeEpoch = useRef(0);
+  const historyActiveToken = useRef<symbol | null>(null);
+  const historyQueued = useRef(false);
+  const historyRetryTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const historyRetryCount = useRef(0);
+  const runHistoryFetchRef = useRef<() => void>(() => {});
   const selectedEntry = page?.entries.find(entry => entry.runId === selectedRun) ?? null;
   const targetReadable = supported && available && manualJudgmentSupported && !busy && !submitting && !needsReadback
     && page?.available === true && selectedEntry !== null && selectedEntry.state !== 'ACTIVE'
     && selectedEntry.showManualButtons && selectedEntry.targetAvailable;
   const latestTargetReadable = useRef(targetReadable);
   latestTargetReadable.current = targetReadable;
+
+  useEffect(() => {
+    if (!stateCache) return;
+    stateCache.current = {
+      configKey,
+      cursor,
+      previous,
+      page,
+      selectedRun,
+      followLatest,
+      previousLatest: previousLatest.current,
+      awaitingSettledHead: awaitingSettledHead.current,
+      pushedSelectionKey: pushedSelectionKey.current,
+    };
+  }, [stateCache, configKey, cursor, previous, page, selectedRun, followLatest]);
 
   useEffect(() => {
     mounted.current = true;
@@ -315,68 +390,193 @@ export function DevelopRunHistory({ configIds, supported, available, manualJudgm
   useEffect(() => { onFollowLatestChange?.(followLatest); }, [followLatest, onFollowLatestChange]);
 
   useEffect(() => {
-    let active = true;
+    const scopeEpoch = ++historyScopeEpoch.current;
+    if (historyRetryTimer.current !== null) {
+      clearTimeout(historyRetryTimer.current);
+      historyRetryTimer.current = null;
+    }
+    historyQueued.current = false;
+    historyRetryCount.current = 0;
+
     if (!supported || !available || !validSelection || requestedConfigs.length === 0) {
       setBusy(false);
-      return () => { active = false; };
+      runHistoryFetchRef.current = () => {};
+      return () => {
+        historyScopeEpoch.current += 1;
+        historyQueued.current = false;
+      };
     }
-    setBusy(true);
-    setError('');
-    const params: Record<string, unknown> = { config_ids: requestedConfigs, limit: pageSize, include_summaries: true };
-    if (cursor) params.cursor = cursor;
-    invoke<unknown>('runs.history', params).then(value => {
-      if (!active) return;
-      const nextPage = readPage(value, requestedConfigs, cursor);
-      setPage(nextPage);
-      if (nextPage.available) setNeedsReadback(false);
-      const first = nextPage.entries[0] ?? null;
-      const headId = first?.runId ?? null;
-      const headChanged = cursor === null && nextPage.available && previousLatest.current !== undefined
-        && previousLatest.current !== headId;
-      if (cursor === null && nextPage.available) previousLatest.current = headId;
-      if (nextPage.available && cursor === null && followSetting.current && (headChanged || jumpToLatest.current)) {
-        jumpToLatest.current = false;
-        if (list.current) list.current.scrollTop = 0;
-        setSelectedRun(first?.runId ?? null);
-        onDashboardSelection?.(dashboardSelection(first));
-      } else {
-        setSelectedRun(current => nextPage.entries.some(entry => entry.runId === current)
-          ? current : first?.runId ?? null);
+
+    const fetchHistory = () => {
+      if (scopeEpoch !== historyScopeEpoch.current) return;
+      if (historyRetryTimer.current !== null) {
+        clearTimeout(historyRetryTimer.current);
+        historyRetryTimer.current = null;
       }
-    }).catch(failure => {
-      if (active) { setPage(null); setSelectedRun(null); setError(errorMessage(failure)); }
-    }).finally(() => { if (active) setBusy(false); });
-    return () => { active = false; };
-  }, [supported, available, validSelection, requestedConfigs, cursor, refresh, activityRevision, onDashboardSelection]);
+      if (historyActiveToken.current !== null) {
+        historyQueued.current = true;
+        return;
+      }
+      const token = Symbol('runs.history');
+      historyActiveToken.current = token;
+      setBusy(true);
+      setError('');
+      const params: Record<string, unknown> = { config_ids: requestedConfigs, limit: pageSize, include_summaries: true };
+      if (cursor) params.cursor = cursor;
+      invoke<unknown>('runs.history', params).then(value => {
+        if (scopeEpoch !== historyScopeEpoch.current) return;
+        historyRetryCount.current = 0;
+        const nextPage = readPage(value, requestedConfigs, cursor);
+        setPage(nextPage);
+        if (nextPage.available) setNeedsReadback(false);
+        const first = nextPage.entries[0] ?? null;
+        const headId = first?.runId ?? null;
+        const headChanged = cursor === null && nextPage.available && previousLatest.current !== undefined
+          && previousLatest.current !== headId;
+        if (cursor === null && nextPage.available) previousLatest.current = headId;
+        const notifySelection = onDashboardSelectionRef.current;
+        const currentOpenedRunId = openedDashboardRunIdRef.current;
+        if (nextPage.available && cursor === null && followSetting.current) {
+          if (headChanged || jumpToLatest.current) {
+            jumpToLatest.current = false;
+            if (list.current) list.current.scrollTop = 0;
+          }
+          setSelectedRun(first?.runId ?? null);
+          if (!first) {
+            awaitingSettledHead.current = null;
+            if (pushedSelectionKey.current !== 'null' || currentOpenedRunId !== undefined) {
+              pushedSelectionKey.current = 'null';
+              notifySelection?.(null);
+            }
+          } else if (first.state !== 'ACTIVE' || first.successfulAttemptId !== null) {
+            awaitingSettledHead.current = null;
+            const nextSel = dashboardSelection(first);
+            const nextKey = nextSel ? JSON.stringify(nextSel) : 'null';
+            if (nextKey !== pushedSelectionKey.current || (nextSel && currentOpenedRunId !== nextSel.runId)) {
+              pushedSelectionKey.current = nextKey;
+              notifySelection?.(nextSel);
+            }
+          } else {
+            awaitingSettledHead.current = first.runId;
+          }
+        } else {
+          setSelectedRun(current => nextPage.entries.some(entry => entry.runId === current)
+            ? current : first?.runId ?? null);
+          if (currentOpenedRunId && nextPage.available) {
+            const opened = nextPage.entries.find(entry => entry.runId === currentOpenedRunId);
+            const nextSel = opened && (opened.state !== 'ACTIVE' || opened.successfulAttemptId !== null)
+              ? dashboardSelection(opened) : null;
+            const nextKey = nextSel ? JSON.stringify(nextSel) : null;
+            if (nextSel && nextKey !== pushedSelectionKey.current) {
+              pushedSelectionKey.current = nextKey;
+              notifySelection?.(nextSel);
+            }
+          }
+        }
+      }).catch(failure => {
+        if (scopeEpoch !== historyScopeEpoch.current) return;
+        const message = errorMessage(failure);
+        if ((message.includes('已取消') || message.includes('已有后台查询或判定正在执行')) && historyRetryCount.current < 8) {
+          historyRetryCount.current += 1;
+          historyRetryTimer.current = setTimeout(() => {
+            historyRetryTimer.current = null;
+            runHistoryFetchRef.current();
+          }, 120);
+          return;
+        }
+        if (!message.includes('已取消')) setError(message);
+      }).finally(() => {
+        if (historyActiveToken.current === token) historyActiveToken.current = null;
+        if (scopeEpoch === historyScopeEpoch.current) {
+          if (historyQueued.current) {
+            historyQueued.current = false;
+            runHistoryFetchRef.current();
+          } else if (historyRetryTimer.current === null) {
+            setBusy(false);
+          }
+        }
+      });
+    };
+
+    runHistoryFetchRef.current = fetchHistory;
+    return () => {
+      historyScopeEpoch.current += 1;
+      historyQueued.current = false;
+      if (historyRetryTimer.current !== null) {
+        clearTimeout(historyRetryTimer.current);
+        historyRetryTimer.current = null;
+      }
+      if (runHistoryFetchRef.current === fetchHistory) runHistoryFetchRef.current = () => {};
+    };
+  }, [supported, available, validSelection, requestedConfigs, cursor]);
+
+  useEffect(() => {
+    runHistoryFetchRef.current();
+  }, [supported, available, validSelection, requestedConfigs, cursor, refresh, activityRevision]);
 
   useEffect(() => {
     let active = true;
     const epoch = ++targetEpoch.current;
-    setTarget(null);
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    let retries = 0;
     setTargetError('');
     if (!targetReadable || !selectedEntry) {
+      setTarget(null);
       setTargetBusy(false);
       return () => { active = false; };
     }
+    setTarget(previous => previous?.value.runId === selectedEntry.runId ? previous : null);
     setTargetBusy(true);
-    invoke<unknown>('runs.manual_judgment_target', { run_id: selectedEntry.runId }).then(value => {
-      if (!active || epoch !== targetEpoch.current || !latestTargetReadable.current) return;
-      setTarget({ value: readTarget(value, selectedEntry), epoch });
-    }).catch(failure => {
-      if (active && epoch === targetEpoch.current && latestTargetReadable.current) setTargetError(errorMessage(failure));
-    }).finally(() => {
-      if (active && epoch === targetEpoch.current) setTargetBusy(false);
-    });
-    return () => { active = false; };
+    const loadTarget = () => {
+      invoke<unknown>('runs.manual_judgment_target', { run_id: selectedEntry.runId }).then(value => {
+        if (!active || epoch !== targetEpoch.current || !latestTargetReadable.current) return;
+        setTarget({ value: readTarget(value, selectedEntry), epoch });
+        setTargetBusy(false);
+      }).catch(failure => {
+        if (!active || epoch !== targetEpoch.current || !latestTargetReadable.current) return;
+        const message = errorMessage(failure);
+        if ((message.includes('已有后台查询或判定正在执行') || message.includes('已取消') || message.includes('已让位')) && retries < 8) {
+          retries += 1;
+          timer = setTimeout(() => {
+            timer = null;
+            if (active && epoch === targetEpoch.current && latestTargetReadable.current) loadTarget();
+          }, 120);
+          return;
+        }
+        setTargetError(message);
+        setTargetBusy(false);
+      });
+    };
+    loadTarget();
+    return () => {
+      active = false;
+      if (timer !== null) clearTimeout(timer);
+    };
   }, [targetReadable, selectedEntry, selectionEpoch]);
 
   useEffect(() => {
     if (!openedDashboardRunId || busy || page?.available !== true) return;
     const opened = page.entries.find(entry => entry.runId === openedDashboardRunId);
     if (!opened) return;
-    setSelectedRun(opened.runId);
-    onDashboardSelection?.(dashboardSelection(opened));
-  }, [busy, openedDashboardRunId, onDashboardSelection, page]);
+      setSelectedRun(opened.runId);
+      const nextSel = dashboardSelection(opened);
+      const nextKey = nextSel ? JSON.stringify(nextSel) : null;
+      if (nextKey !== pushedSelectionKey.current) {
+        pushedSelectionKey.current = nextKey;
+        onDashboardSelection?.(nextSel);
+      }
+    }, [busy, openedDashboardRunId, onDashboardSelection, page]);
+
+  useEffect(() => {
+    if (!historyCache || !onDashboardSelection || !available || liveRunActive || page?.available !== true) return;
+    let active = true;
+    const candidates = page.entries
+      .filter(entry => entry.runId !== selectedRun && entry.state === 'SUCCEEDED' && entry.successfulAttemptId !== null)
+      .map(entry => dashboardSelection(entry))
+      .filter((selection): selection is HistoricalDashboardSelection => selection !== null);
+    if (candidates.length > 0) historyCache.prefetch(candidates, () => active);
+    return () => { active = false; };
+  }, [historyCache, onDashboardSelection, available, liveRunActive, page, selectedRun]);
 
   function invalidateTarget() {
     targetEpoch.current += 1;
@@ -390,23 +590,32 @@ export function DevelopRunHistory({ configIds, supported, available, manualJudgm
     setNeedsReadback(true);
     setRefresh(value => value + 1);
   }
-  function selectRun(runId: string) {
-    if (writeInFlight.current) return;
+  function applySelection(runId: string) {
     invalidateTarget();
     setSelectedRun(runId);
     setSelectionEpoch(value => value + 1);
-    onDashboardSelection?.(dashboardSelection(page?.entries.find(entry => entry.runId === runId) ?? null));
+    const nextSel = dashboardSelection(page?.entries.find(entry => entry.runId === runId) ?? null);
+    pushedSelectionKey.current = nextSel ? JSON.stringify(nextSel) : null;
+    onDashboardSelection?.(nextSel);
+  }
+  function selectRun(runId: string) {
+    if (writeInFlight.current) return;
+    setFollowLatest(liveRunActive ? false : page?.entries[0]?.runId === runId);
+    applySelection(runId);
   }
   function toggleFollowLatest() {
-    if (writeInFlight.current || busy) return;
-    setFollowLatest(!followLatest);
-    if (followLatest) return;
+    if (writeInFlight.current || submitting) return;
+    const enabling = !followLatest;
+    setFollowLatest(enabling);
+    if (!enabling) return;
     if (cursor) {
       jumpToLatest.current = true;
       invalidateTarget();
-      setPrevious([]); setCursor(null); setPage(null); setSelectedRun(null);
+      setPrevious([]); setCursor(null); setSelectedRun(null);
     } else if (page?.entries.length) {
-      selectRun(page.entries[0].runId);
+      const first = page.entries[0];
+      awaitingSettledHead.current = first.state === 'ACTIVE' && first.successfulAttemptId === null ? first.runId : null;
+      applySelection(first.runId);
       if (list.current) list.current.scrollTop = 0;
     } else {
       onDashboardSelection?.(null);
@@ -423,16 +632,38 @@ export function DevelopRunHistory({ configIds, supported, available, manualJudgm
     writeInFlight.current = true;
     setSubmitting(true);
     invalidateTarget();
-    setNeedsReadback(true);
     setNotice(null);
     try {
       const receipt = await invoke<unknown>('runs.judge_manual', { run_id: snapshot.runId, expected: snapshot.expected,
         judgment, fault_type: fault });
       validateReceipt(receipt, snapshot, judgment, fault);
-      if (mounted.current) setNotice({ runId: snapshot.runId, message: '人工判定已保存。', uncertain: false });
+      const causal = BigInt(snapshot.expected.causal_revision);
+      const prevManual = BigInt(snapshot.expected.manual_judgment_revision ?? '0');
+      const nextManual = ((causal > prevManual ? causal : prevManual) + 1n).toString();
+      historyCache?.promoteManualJudgment({
+        runId: snapshot.runId,
+        configId: snapshot.configId,
+        causalRevision: snapshot.expected.causal_revision,
+        manualRevision: nextManual,
+        successfulAttemptId: snapshot.expected.latest_successful_attempt_id,
+      }, judgment, fault);
+      if (mounted.current) {
+        setNeedsReadback(true);
+        setNotice({ runId: snapshot.runId, message: '人工判定已保存。', uncertain: false });
+      }
     } catch (failure) {
-      if (mounted.current) setNotice({ runId: snapshot.runId,
-        message: `人工判定提交结果未确认，请核对最新记录；不会自动重复提交。${errorMessage(failure)}`, uncertain: true });
+      if (mounted.current) {
+        const code = errorCode(failure);
+        const preCommit = code !== null && preCommitRejectionCodes.has(code);
+        setNeedsReadback(!preCommit);
+        setNotice({
+          runId: snapshot.runId,
+          message: preCommit
+            ? `人工判定未完成：${errorMessage(failure)}`
+            : `人工判定提交结果未确认，请核对最新记录；不会自动重复提交。${errorMessage(failure)}`,
+          uncertain: !preCommit,
+        });
+      }
     } finally {
       writeInFlight.current = false;
       if (mounted.current) {
@@ -449,18 +680,26 @@ export function DevelopRunHistory({ configIds, supported, available, manualJudgm
     invalidateTarget();
     setCursor(previous[previous.length - 1]);
     setPrevious(items => items.slice(0, -1));
-    setPage(null); setSelectedRun(null);
+    setSelectedRun(null);
   }
   function next() {
     if (!page?.next || busy || !available || writeInFlight.current) return;
     invalidateTarget();
     setPrevious(items => [...items.slice(-(maxPreviousPages - 1)), cursor]);
     setCursor(page.next);
-    setPage(null); setSelectedRun(null);
+    setSelectedRun(null);
   }
+
+  const headingNotice = error
+    ? { text: `读取失败：${error}`, error: true }
+    : !available && page
+      ? { text: '刷新已暂停', error: false }
+      : null;
 
   return <aside className="develop-run-history" aria-label="结果历史" data-testid="develop-run-history">
     <div className="develop-run-history-heading"><h2>历史结果</h2>
+      {headingNotice && <span className={`inline-pill-hint${headingNotice.error ? ' error' : ''}`}
+        role={headingNotice.error ? 'alert' : 'status'} title={headingNotice.text}>{headingNotice.text}</span>}
       <button type="button" className="secondary compact" disabled={!supported || !available || !validSelection || !requestedConfigs.length || busy || submitting}
         onClick={refreshHistory}>刷新</button>
     </div>
@@ -471,12 +710,10 @@ export function DevelopRunHistory({ configIds, supported, available, manualJudgm
       : !requestedConfigs.length ? <p className="develop-run-history-message">请选择配置查看运行历史。</p>
       : !available && !page ? <p className="develop-run-history-message">当前暂停读取运行历史。</p>
       : <>
-        {!available && page && <p className="develop-run-history-message">当前暂停刷新，以下为上次读取的结果。</p>}
-        {busy && <p className="develop-run-history-message" role="status">正在读取运行历史…</p>}
-        {error && <p className="develop-run-history-error" role="alert">读取失败：{error}</p>}
+        {busy && !page && <p className="develop-run-history-message" role="status">正在读取运行历史…</p>}
         {page && !page.available && <p className="develop-run-history-message" role="status">{unavailableReason(page.reason)}</p>}
         {page?.available && page.entries.length === 0 && <p className="develop-run-history-message">本批没有运行记录。</p>}
-        {page?.available && <div className="develop-run-list" ref={list}>
+        {page?.available && <div className="develop-run-list" ref={list} data-busy={busy ? 'true' : 'false'}>
           {page.entries.map(entry => {
             const selected = entry.runId === selectedRun;
             const result = runStatus(entry);
@@ -485,26 +722,39 @@ export function DevelopRunHistory({ configIds, supported, available, manualJudgm
             const editable = !!current && targetReadable && !targetBusy && !submitting;
             const alreadySaved = (judgment: 'PASS' | 'FAIL', fault: string | null) => current?.judgmentSource === 'MANUAL'
               && current.judgment === judgment && current.faultType === fault;
+            const manualStatus = !manualJudgmentSupported
+              ? { text: '人工判定提交尚未接入', role: undefined as 'status' | 'alert' | undefined, error: false }
+              : submitting
+                ? { text: '正在保存人工判定…', role: 'status' as const, error: false }
+                : notice?.runId === entry.runId
+                  ? { text: notice.message, role: (notice.uncertain ? 'alert' : 'status') as 'alert' | 'status', error: notice.uncertain }
+                  : targetError
+                    ? { text: `核对失败：${targetError}`, role: 'alert' as const, error: true }
+                    : targetBusy
+                      ? { text: '正在核对人工判定目标…', role: 'status' as const, error: false }
+                      : !entry.targetAvailable
+                        ? { text: '该运行当前没有可核对的人工判定目标。', role: undefined, error: false }
+                        : null;
             return <article className={`develop-run-card ${result.tone} ${selected ? 'selected' : ''}`} key={entry.runId}
               onClick={event => { if ((event.target as Element).closest?.('.develop-run-measurements')) selectRun(entry.runId); }}>
               <button type="button" className="develop-run-select" aria-pressed={selected}
                 disabled={submitting} aria-label={`选择运行 ${entry.runId}`} onClick={() => selectRun(entry.runId)}>
                 <strong className="develop-run-config">配置：{entry.configName || `ID ${entry.configId}`}</strong>
-                <span>SN：{entry.sn || '—'}</span>
-                <span className="develop-run-summary-caption">结果摘要</span>
-                <strong className={`develop-run-conclusion ${result.tone}`}>{result.label}{result.tone === 'fail' && entry.faultType && `：${entry.faultType}`}</strong>
+                <span>SN：{entry.sn || '—'}{entry.model ? ` · 型号：${entry.model}` : ''}{entry.torque !== null ? ` · 扭矩：${entry.torque.toFixed(2)} N·m` : ''}</span>
+                <strong className={`develop-run-conclusion ${result.tone}`}>{result.label}{result.tone === 'fail' && entry.faultType && entry.faultType !== '不良' && `：${entry.faultType}`}</strong>
                 {recorded && <span>{recorded}{entry.judgment === 'FAIL' && entry.faultLabel ? `：${entry.faultLabel}` : ''}</span>}
               </button>
               <HistoryMeasurements entry={entry} />
               {selected && captureRecoverySupported && entry.recoverable &&
                 <DevelopCaptureRecovery key={entry.runId} runId={entry.runId} available={available && !submitting} />}
+              {selected && playback && entry.audio &&
+                <DevelopPlaybackControls compact target={entry.audio} controller={playback} available={Boolean(playbackAvailable)} />}
               {selected && entry.state !== 'ACTIVE' && entry.showManualButtons && <div className="develop-run-manual">
-                {!manualJudgmentSupported && <p>人工判定提交尚未接入，以下仅展示该次运行的配置。</p>}
-                {manualJudgmentSupported && !entry.targetAvailable && <p>该运行当前没有可核对的人工判定目标。</p>}
-                {manualJudgmentSupported && targetBusy && <p role="status">正在核对人工判定目标…</p>}
-                {manualJudgmentSupported && targetError && <p className="develop-run-history-error" role="alert">核对失败：{targetError}</p>}
-                {submitting && <p role="status">正在保存人工判定…</p>}
-                {notice?.runId === entry.runId && <p role={notice.uncertain ? 'alert' : 'status'}>{notice.message}</p>}
+                <div className="develop-run-action-bar">
+                  {manualStatus ? <span className={`develop-run-status-line${manualStatus.error ? ' error' : ''}`}
+                    role={manualStatus.role} title={manualStatus.text}>{manualStatus.text}</span>
+                    : <span className="develop-run-status-line muted" aria-hidden="true">人工判定</span>}
+                </div>
                 {entry.faultTypes === null ? <p>该运行的故障类型配置不可用。</p> : <div className="develop-run-manual-grid">
                   <button type="button" disabled={!editable || alreadySaved('PASS', null)} onClick={() => void submitJudgment('PASS', null)}>√ 合格</button>
                   {entry.faultTypes.length ? entry.faultTypes.map(name => <button type="button" disabled={!editable || alreadySaved('FAIL', name)}
@@ -518,7 +768,7 @@ export function DevelopRunHistory({ configIds, supported, available, manualJudgm
         {page?.available && <div className="develop-run-pagination">
           <button type="button" className="secondary compact" disabled={!available || busy || submitting || !previous.length} onClick={back}>上一批</button>
           <button type="button" className="secondary compact" disabled={!available || busy || submitting || !page.next} onClick={next}>下一批</button>
-          <button type="button" className="secondary compact develop-run-follow" disabled={busy || submitting} aria-pressed={followLatest}
+          <button type="button" className="secondary compact develop-run-follow" disabled={submitting} aria-pressed={followLatest}
             title={followLatest ? '新结果到达时自动跟随' : '当前结果已固定，点击跟随最新'} onClick={toggleFollowLatest}>跟随最新</button>
         </div>}
       </>}

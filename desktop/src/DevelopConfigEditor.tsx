@@ -16,11 +16,12 @@ function Action({ action }: { action: ConfigAction }) {
   </button>;
 }
 
-export function DevelopConfigEditor({ config, fields, disabled, dirty, saving, error, editProblem, saveBlocked, needsReadback,
-  onEdit, onSave, onCancel, onReadback, faultAction, plcAction, outputAction, inputFields, plcField, channelSelection, settings, channelSettings }: {
+export function DevelopConfigEditor({ config, fields, disabled, loading = false, dirty, saving, error, editProblem, saveBlocked, needsReadback,
+  onEdit, onSave, onCancel, onReadback, faultAction, plcAction, outputAction, inputFields, plcField, channelSelection, vibrationChannel, onOpenChannelMetrics, onOpenChannelGolden, settings, channelSettings }: {
   config: Record<string, unknown>;
   fields: GlobalFields;
   disabled: boolean;
+  loading?: boolean;
   dirty: boolean;
   saving: boolean;
   error: string;
@@ -37,33 +38,44 @@ export function DevelopConfigEditor({ config, fields, disabled, dirty, saving, e
   inputFields?: ReactNode;
   plcField?: ReactNode;
   channelSelection?: number[];
+  vibrationChannel?: number | null;
+  onOpenChannelMetrics?: (channelIndex: number) => void;
+  onOpenChannelGolden?: (channelIndex: number) => void;
   settings: ConfigAction[];
   channelSettings: ConfigAction[];
 }) {
   const faultNames = savedArray(config.fault_types_json).filter((value): value is string => typeof value === 'string');
   const channels = channelSelection ?? savedArray(config.selected_channels)
     .filter((value): value is number => typeof value === 'number' && Number.isInteger(value) && value >= 0);
+  const vibChannel = vibrationChannel !== undefined ? vibrationChannel
+    : (typeof config.vibration_view_channel_index === 'number' ? config.vibration_view_channel_index : null);
   const manualJudgment = config.manual_judgment_buttons_visible === true || config.manual_judgment_buttons_visible === 1;
   const plcId = config.plc_id_exact ?? config.plc_id;
   const plcLabel = typeof config.plc_device_label === 'string' ? config.plc_device_label.trim() : '';
   function submit(event: FormEvent) { event.preventDefault(); onSave(); }
 
-  return <form className="develop-config-editor" onSubmit={submit} noValidate>
+  return <form className="develop-config-editor" data-busy={loading ? 'true' : undefined} onSubmit={submit} noValidate>
     <div className="develop-config-sections">
       <section className="develop-config-section" aria-labelledby="develop-global-parameters">
-        <h2 id="develop-global-parameters">全局参数</h2>
+        <div className="develop-config-section-title">
+          <h2 id="develop-global-parameters">全局参数</h2>
+          <label className="checkbox-label"><input type="checkbox" checked={fields.allowIncomplete} disabled={disabled}
+            onChange={event => onEdit('allowIncomplete', event.target.checked)} />允许分析不完整录音</label>
+        </div>
         <div className="develop-config-fields">
           <label>配置名称<input value={fields.name} maxLength={4096} disabled={disabled} onChange={event => onEdit('name', event.target.value)} /></label>
-          <label>录音时长（秒）<input type="number" min="0.1" max="3600" step="any" value={fields.record} disabled={disabled} onChange={event => onEdit('record', event.target.value)} /></label>
-          <label>分析时长（秒）<input type="number" min="0.1" max="3600" step="any" value={fields.analysis} disabled={disabled} onChange={event => onEdit('analysis', event.target.value)} /></label>
-          <label>起始分析时间（毫秒）<input type="number" min="0" max="3600000" step="1" value={fields.offset} disabled={disabled} onChange={event => onEdit('offset', event.target.value)} /></label>
+          <div className="develop-config-timing-row">
+            <label>录音时长（秒）<input type="number" min="0.1" max="3600" step="any" value={fields.record} disabled={disabled} onChange={event => onEdit('record', event.target.value)} /></label>
+            <label>分析时长（秒）<input type="number" min="0.1" max="3600" step="any" value={fields.analysis} disabled={disabled} onChange={event => onEdit('analysis', event.target.value)} /></label>
+            <label>起始分析时间（毫秒）<input type="number" min="0" max="3600000" step="1" value={fields.offset} disabled={disabled} onChange={event => onEdit('offset', event.target.value)} /></label>
+          </div>
         </div>
-        <label className="checkbox-label"><input type="checkbox" checked={fields.allowIncomplete} disabled={disabled}
-          onChange={event => onEdit('allowIncomplete', event.target.checked)} />允许分析不完整录音</label>
       </section>
       <section className="develop-config-section" aria-labelledby="develop-judgment-settings">
-        <h2 id="develop-judgment-settings">人工标注</h2>
-        <p>主页人工标注按钮{manualJudgment ? '已显示' : '已隐藏'}</p>
+        <div className="develop-config-section-title">
+          <h2 id="develop-judgment-settings">人工标注</h2>
+          <span className="subtle-tag">主页人工标注按钮{manualJudgment ? '已显示' : '已隐藏'}</span>
+        </div>
         <div className="develop-config-field-action"><span>故障类型</span><output>{faultNames.length ? faultNames.join('、') : '未选择'}</output>
           {faultAction && <Action action={faultAction} />}
         </div>
@@ -80,7 +92,21 @@ export function DevelopConfigEditor({ config, fields, disabled, dirty, saving, e
       </section>}
       <div className="develop-config-section-actions">{settings.map(action => <Action key={action.label} action={action} />)}</div>
       {channels.length ? <section className="develop-config-section">
-        <h2>通道设置</h2><p>{channels.map(channel => `输入${channel + 1}`).join('、')}</p>
+        <h2>通道设置</h2>
+        <div className="develop-config-channel-rows">
+          {channels.map((channel, index) => <div key={channel} className="develop-config-channel-row">
+            <span className="develop-config-channel-label">
+              通道 {index + 1} · 输入 {channel + 1}
+              {vibChannel === channel ? '（振动通道）' : '（声学通道）'}
+            </span>
+            <div className="record-actions">
+              {onOpenChannelMetrics && <button type="button" className="secondary compact" disabled={saving || disabled}
+                onClick={() => onOpenChannelMetrics(channel)}>输入 {channel + 1} 声学参数</button>}
+              {onOpenChannelGolden && <button type="button" className="secondary compact" disabled={saving || disabled}
+                onClick={() => onOpenChannelGolden(channel)}>输入 {channel + 1} 黄金样本</button>}
+            </div>
+          </div>)}
+        </div>
         <div className="record-actions">{channelSettings.map(action => <Action key={action.label} action={action} />)}</div>
       </section> : <p className="develop-config-input-empty">请先选择输入设备及录音通道</p>}
     </div>

@@ -169,3 +169,17 @@ fn low_frequency_levels_outside_the_model_report_an_error() {
         Err(LoudnessError::LowFrequencyLevelOutOfRange)
     );
 }
+
+#[test]
+fn band_outer_blocking_matches_single_sample_and_arbitrary_chunk_partitions_bit_exact() {
+    let signal = tone(1000.0, |i| 55.0 + 35.0 * (i as f64 / SAMPLE_COUNT as f64));
+    let expected = trace(&signal, 1);
+    for chunk_size in [7, 137, 320, 1024, SAMPLE_COUNT] {
+        let actual = trace(&signal, chunk_size);
+        assert_eq!(actual.len(), expected.len());
+        for ((af, av), (ef, ev)) in actual.into_iter().zip(&expected) {
+            assert_eq!(af, *ef);
+            assert_eq!(av.to_bits(), ev.to_bits(), "chunk_size={chunk_size} frame={af}");
+        }
+    }
+}

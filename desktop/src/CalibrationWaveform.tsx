@@ -1,0 +1,76 @@
+import { useEffect, useRef } from 'react';
+
+export type EnvelopePoint = { min: number | null; max: number | null };
+
+export function CalibrationWaveform({
+  envelope,
+  scale = 1,
+  unit = 'FS',
+  duration = 1,
+}: {
+  envelope: EnvelopePoint[];
+  scale?: number;
+  unit?: string;
+  duration?: number;
+}) {
+  const canvas = useRef<HTMLCanvasElement>(null);
+
+  useEffect(() => {
+    const node = canvas.current;
+    if (!node) return;
+    const draw = () => {
+      const width = node.clientWidth || 640;
+      const height = 140;
+      const dpr = window.devicePixelRatio || 1;
+      node.width = width * dpr;
+      node.height = height * dpr;
+      const ctx = node.getContext('2d');
+      if (!ctx) return;
+      ctx.scale(dpr, dpr);
+      ctx.fillStyle = '#f7fafb';
+      ctx.fillRect(0, 0, width, height);
+      ctx.strokeStyle = '#dce5ea';
+      ctx.lineWidth = 1;
+      for (let i = 0; i <= 4; i++) {
+        const y = 20 + i * 25;
+        ctx.beginPath();
+        ctx.moveTo(38, y);
+        ctx.lineTo(width - 12, y);
+        ctx.stroke();
+      }
+      ctx.fillStyle = '#637583';
+      ctx.font = '11px sans-serif';
+      ctx.fillText(`+${scale.toPrecision(3)} ${unit}`, 4, 12);
+      ctx.fillText('0', 8, 74);
+      ctx.fillText(`−${scale.toPrecision(3)}`, 4, 121);
+      ctx.fillText('0 s', 38, 138);
+      ctx.fillText(`${duration.toFixed(2)} s`, width - 54, 138);
+      const points = envelope.slice(0, 512);
+      ctx.strokeStyle = '#32838c';
+      ctx.beginPath();
+      let hasFinite = false;
+      points.forEach((point, i) => {
+        if (point.min == null || point.max == null || !Number.isFinite(point.min) || !Number.isFinite(point.max)) return;
+        hasFinite = true;
+        const x = 38 + (i / Math.max(1, points.length - 1)) * (width - 50);
+        ctx.moveTo(x, 70 - Math.max(-1, Math.min(1, point.min)) * 50);
+        ctx.lineTo(x, 70 - Math.max(-1, Math.min(1, point.max)) * 50);
+      });
+      ctx.stroke();
+      if (!hasFinite) ctx.fillText('尚无采样', width / 2 - 25, 65);
+    };
+    draw();
+    const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(draw);
+    observer?.observe(node);
+    return () => observer?.disconnect();
+  }, [envelope, scale, unit, duration]);
+
+  return (
+    <canvas
+      className="calibration-waveform"
+      ref={canvas}
+      aria-label={`波形 ${unit} · ${duration} 秒`}
+      role="img"
+    />
+  );
+}

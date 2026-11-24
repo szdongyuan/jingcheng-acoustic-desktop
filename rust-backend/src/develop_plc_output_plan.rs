@@ -581,6 +581,45 @@ impl FrozenPlcOutput {
         Ok(writes)
     }
 
+    pub(crate) fn limit_writes(
+        &self,
+        model: &str,
+        reals: &[(&str, f32); 7],
+    ) -> Result<Vec<S7Write>, String> {
+        let mut writes = Vec::with_capacity(8);
+        for (name, value) in reals {
+            let Some(field) = limit_real_field(name) else {
+                continue;
+            };
+            if let Some(Address::Real32 { byte }) = self.find(field) {
+                if !value.is_finite() {
+                    return Err(format!("PLC {:?} 限值不是有限 REAL 数值", field));
+                }
+                writes.push(S7Write::Real32 {
+                    field,
+                    db: self.station.db,
+                    byte,
+                    big_endian: value.to_be_bytes(),
+                });
+            }
+        }
+        if let Some(Address::String { byte, capacity }) = self.find(Field::OutputModel) {
+            if model.is_ascii()
+                && !model.as_bytes().contains(&0)
+                && model.len() <= usize::from(capacity)
+            {
+                writes.push(string_write(
+                    Field::OutputModel,
+                    self.station.db,
+                    byte,
+                    capacity,
+                    model,
+                )?);
+            }
+        }
+        Ok(writes)
+    }
+
     fn find(&self, field: Field) -> Option<Address> {
         self.mappings
             .iter()
@@ -724,6 +763,19 @@ fn validate_ranges(mappings: &[Mapping]) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+fn limit_real_field(name: &str) -> Option<Field> {
+    match name {
+        "res_spl_limit_up_offset" => Some(Field::SplLimitUp),
+        "res_spl_limit_down_offset" => Some(Field::SplLimitDown),
+        "res_loudness_limit_up_offset" => Some(Field::LoudnessLimitUp),
+        "res_loudness_limit_down_offset" => Some(Field::LoudnessLimitDown),
+        "res_vibrate_limit_up_offset" => Some(Field::VibrationLimitUp),
+        "res_vibrate_limit_down_offset" => Some(Field::VibrationLimitDown),
+        "res_ai_score_limit_down_offset" => Some(Field::AiScoreLimitDown),
+        _ => None,
+    }
 }
 
 fn string_write(
@@ -1208,5 +1260,44 @@ mod tests {
         assert!(plan.check_string_headers(&mut io).is_err());
         io.headers.insert(32, vec![36]);
         assert!(plan.check_string_headers(&mut io).is_err());
+    }
+
+    #[test]
+    fn limit_writes_emit_configured_real_limits_and_ascii_model() {
+        let db = fixture();
+        db.execute(
+            "UPDATE plc_field_offset_table SET res_product_model_offset='160.0', res_spl_limit_up_offset='128.0', res_ai_score_limit_down_offset='132.0'",
+            [],
+        )
+        .unwrap();
+        let mut declared = contract();
+        declared.output_model_capacity = Some(36);
+        let plan = load(&db, declared).unwrap();
+        let reals = [
+            ("res_spl_limit_up_offset", 88.5_f32),
+            ("res_spl_limit_down_offset", -1.0_f32),
+            ("res_loudness_limit_up_offset", -1.0_f32),
+            ("res_loudness_limit_down_offset", -1.0_f32),
+            ("res_vibrate_limit_up_offset", -1.0_f32),
+            ("res_vibrate_limit_down_offset", -1.0_f32),
+            ("res_ai_score_limit_down_offset", 0.65_f32),
+        ];
+        let writes = plan.limit_writes("M-100", &reals).unwrap();
+        assert_eq!(writes.len(), 3);
+        assert!(matches!(writes[0], S7Write::Real32 { field: Field::SplLimitUp, db: 7, byte: 128, .. }));
+        assert!(matches!(writes[1], S7Write::Real32 { field: Field::AiScoreLimitDown, db: 7, byte: 132, .. }));
+        assert_eq!(
+            writes[2],
+            S7Write::String {
+                field: Field::OutputModel,
+                db: 7,
+                header_byte: 160,
+                capacity: 36,
+                length_and_body: b"\x05M-100".to_vec(),
+            }
+        );
+        // Non-ASCII fallback model skips OutputModel write rather than failing arm.
+        let skipped = plan.limit_writes("中文配置", &reals).unwrap();
+        assert_eq!(skipped.len(), 2);
     }
 }

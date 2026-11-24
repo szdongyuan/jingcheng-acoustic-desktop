@@ -50,7 +50,7 @@ pub(crate) fn call(method: &str, db_path: &Path, params: &Value) -> Result<Value
         .ok_or_else(|| invalid("配置 ID 无效"))?;
     match method {
         "config.current_meter_status" => {
-            let conn = database::open_config_check(db_path).map_err(database_error)?;
+            let conn = database::open_configuration(db_path, true).map_err(database_error)?;
             status(&conn, config_id)
         }
         "config.update_current_meter" => {
@@ -65,7 +65,7 @@ pub(crate) fn call(method: &str, db_path: &Path, params: &Value) -> Result<Value
                 .ok_or_else(|| invalid("电流表设置版本无效，请重新读取"))?;
             let settings = MeterSettings::parse(&params["settings"]).map_err(invalid)?;
             let settings = serde_json::to_value(settings).map_err(database_error)?;
-            let mut conn = database::open_writable(db_path).map_err(database_error)?;
+            let mut conn = database::open_configuration(db_path, false).map_err(database_error)?;
             update(&mut conn, config_id, revision, settings)
         }
         _ => Err(("METHOD_NOT_FOUND", "未知的电流表设置操作".into())),

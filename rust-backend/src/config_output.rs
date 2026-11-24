@@ -305,6 +305,12 @@ pub(crate) fn read_frozen_output(
     }
 }
 
+/// Non-mutating output binding lookup inside an existing capture snapshot transaction.
+/// Missing columns or uninitialized registry tables degrade gracefully to `None`.
+pub(crate) fn frozen_in_transaction(tx: &Transaction<'_>, config_id: i64) -> Option<FrozenOutput> {
+    read_frozen_output(tx, config_id).ok().flatten()
+}
+
 fn frozen(registry: Registry, slot: &Slot, legacy: &LegacyOutput) -> Option<FrozenOutput> {
     match slot {
         Slot::Absent => None,

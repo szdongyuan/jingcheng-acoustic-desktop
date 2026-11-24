@@ -117,7 +117,10 @@ export function TestConfigSelector({ canLookup, selected, setSelected, persisten
       const index = items.findIndex(item => item.config_id === configId);
       const target = index + step;
       if (index < 0 || target < 0 || target >= items.length) return items;
-      const next = [...items]; [next[index], next[target]] = [next[target], next[index]]; return next;
+      const next = [...items];
+      const [moved] = next.splice(index, 1);
+      next.splice(target, 0, moved);
+      return next;
     });
   }
   const next = () => {

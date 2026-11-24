@@ -73,16 +73,19 @@ pub(crate) struct FrozenImport {
     info: WavInfo,
     config: Value,
     calibration: Value,
+    golden_references: Option<Value>,
     frames: [u64; 2],
     warnings: Vec<String>,
 }
 
 pub(crate) fn freeze(
     tx: &Transaction<'_>,
+    data_dir: &Path,
     config_id: i64,
     expected_generation: Option<&str>,
     info: WavInfo,
     request: &ImportRequest,
+    canceled: &impl Fn() -> bool,
 ) -> Result<FrozenImport> {
     media_format(info)?;
     let generation = ConfigIdHistory::read(tx)
@@ -127,29 +130,85 @@ pub(crate) fn freeze(
         &mut warnings,
     )?;
     let ai_binding = &raw["ai_binding"];
-    let requires_ai = !mapped.is_empty()
-        && !ai_binding.is_null()
-        && !matches!(ai_binding["enabled"], Value::Bool(false))
-        && ai_binding["enabled"].as_i64() != Some(0);
-    if requires_ai {
-        warnings.push("此配置要求 AI，当前导入仅保存录音，未启动分析。".into());
-        config["ai_binding"] = ai_binding.clone();
-    }
+    let ai_enabled = if mapped.is_empty() || ai_binding.is_null() {
+        false
+    } else {
+        match (&ai_binding["enabled"], ai_binding["enabled"].as_i64()) {
+            (Value::Bool(false), _) | (_, Some(0)) => false,
+            (Value::Bool(true), _) | (_, Some(1)) => true,
+            _ => {
+                return Err((
+                    "ANALYSIS_AI_CONFIG",
+                    "离线导入的 AI 绑定启用状态无效".into(),
+                ))
+            }
+        }
+    };
+    let base_timeout = (2.0 * (end - start)).max(30.0);
+    let (execution_timeout_seconds, frozen_toolchain) = if ai_enabled {
+        let toolchain_id = ai_binding["toolchain_id"]
+            .as_str()
+            .map(str::trim)
+            .filter(|id| crate::ai_settings::valid_id(id))
+            .ok_or(("ANALYSIS_AI_CONFIG", "已启用的 AI 绑定缺少有效工具链编号".to_owned()))?;
+        let override_ms = match ai_binding.get("timeout_ms") {
+            None | Some(Value::Null) => None,
+            Some(value) => Some(value.as_i64().filter(|ms| *ms > 0).ok_or((
+                "ANALYSIS_AI_CONFIG",
+                "AI 绑定的超时设置无效".to_owned(),
+            ))?),
+        };
+        let toolchain = crate::develop_capture_plan::freeze_toolchain(tx, toolchain_id, override_ms)
+            .map_err(|detail| ("ANALYSIS_AI_CONFIG", detail.to_owned()))?;
+        let mut frozen_binding = ai_binding.clone();
+        if let Some(obj) = frozen_binding.as_object_mut() {
+            obj.insert("state".into(), json!("metadata_frozen"));
+        }
+        config["ai_binding"] = frozen_binding;
+        let ai_timeout = toolchain["timeout_seconds"].as_f64().unwrap_or_default();
+        (base_timeout + ai_timeout, Some(toolchain))
+    } else {
+        (base_timeout, None)
+    };
+    let mapped_channels: Vec<u16> = mapped.iter().copied().collect();
+    let frozen_goldens = jingchen_backend::develop_goldens::DevelopGoldens::freeze_for_import(
+        &data_dir.join("golden_samples"),
+        &config,
+        &mapped_channels,
+        canceled,
+    )
+    .map_err(|error| invalid(error.to_string()))?;
+    warnings.extend(frozen_goldens.warnings);
+    let golden_references = if let Some(goldens) = frozen_goldens.goldens {
+        Some(json!({"state":"frozen","evidence":goldens.import_evidence()}))
+    } else if !frozen_goldens.missing_required_channels.is_empty() {
+        Some(json!({
+            "state": "unavailable",
+            "missing_channels": frozen_goldens.missing_required_channels,
+            "detail": "部分通道黄金样本不可用，本次导入不进行黄金样本对比判定",
+        }))
+    } else {
+        None
+    };
     let envelope = json!({
         "schema":"analysis-input/v1","config":config,
         "workorder":{"import_ingress":{"schema":crate::develop_analysis_store::IMPORTED_INGRESS_SCHEMA}},
         "channel_mapping":mapping,
         "analysis":{"window_start_seconds":start,"window_end_seconds":end,
-            "algorithm_revision":if requires_ai { crate::develop_capture_plan::AI_UNAVAILABLE_REVISION } else { "legacy-judgment/v1" },
-            "execution_timeout_seconds":(2.0*(end-start)).max(30.0),"queue_timeout_seconds":null,"toolchain":null},
+            "algorithm_revision":"legacy-judgment/v1",
+            "execution_timeout_seconds":execution_timeout_seconds,"queue_timeout_seconds":null,"toolchain":frozen_toolchain},
     });
     bounded_json(&envelope)?;
     bounded_json(&calibration)?;
+    if let Some(ref goldens) = golden_references {
+        bounded_json(goldens)?;
+    }
     Ok(FrozenImport {
         config_id,
         info,
         config: envelope,
         calibration,
+        golden_references,
         frames,
         warnings,
     })
@@ -299,6 +358,8 @@ struct ImportWitness {
     verified_at: String,
     config_json: String,
     calibration_json: String,
+    #[serde(default)]
+    golden_references: Option<Value>,
     frames: [u64; 2],
     warnings: Vec<String>,
 }
@@ -309,11 +370,16 @@ impl ImportWitness {
     }
 
     fn hardware_json(&self) -> Result<String> {
-        bounded_json(&json!({"import_artifact":{
+        let mut obj = Map::new();
+        obj.insert("import_artifact".into(), json!({
             "schema":WITNESS_SCHEMA,"audio_id":self.ids.audio_id,"save_job_id":self.ids.save_job_id,
             "full_wav_sha256":self.sha256,"file_id":self.file_id,"directory_file_id":self.directory_file_id,
             "analysis_frame_range":{"start_frame":self.frames[0].to_string(),"end_frame":self.frames[1].to_string()},
-        }}))
+        }));
+        if let Some(goldens) = &self.golden_references {
+            obj.insert("golden_references".into(), goldens.clone());
+        }
+        bounded_json(&Value::Object(obj))
     }
 }
 
@@ -481,6 +547,7 @@ pub(crate) fn prepare(
         verified_at,
         config_json: bounded_json(&frozen.config)?,
         calibration_json: bounded_json(&frozen.calibration)?,
+        golden_references: frozen.golden_references,
         frames: frozen.frames,
         warnings: frozen.warnings,
     };
@@ -1062,7 +1129,7 @@ mod tests {
         let bytes = make_wav(&path, false);
         let mut original = ImportedSource::open(&path).unwrap();
         let tx = config.unchecked_transaction().unwrap();
-        let frozen = freeze(&tx, 1, None, original.info(), &request()).unwrap();
+        let frozen = freeze(&tx, &root, 1, None, original.info(), &request(), &|| false).unwrap();
         assert_eq!(frozen.frames, [1, 4]);
         assert_eq!(
             frozen.config["channel_mapping"]["assignments"][0],
@@ -1133,8 +1200,8 @@ mod tests {
         wrong
             .assignments
             .push(ChannelAssignment::Chart { wav_channel: 2 });
-        assert!(freeze(&tx, 1, None, original.info(), &wrong).is_err());
-        let frozen = freeze(&tx, 1, None, original.info(), &request()).unwrap();
+        assert!(freeze(&tx, &root, 1, None, original.info(), &wrong, &|| false).is_err());
+        let frozen = freeze(&tx, &root, 1, None, original.info(), &request(), &|| false).unwrap();
         tx.commit().unwrap();
         let result = prepare(&db, ids(), &mut original, frozen, &|| false);
         assert!(matches!(result, Err(("IMPORT_FORMAT_UNSUPPORTED", _))));
@@ -1142,7 +1209,7 @@ mod tests {
         let storage = Connection::open(&db).unwrap();
         storage.pragma_update(None, "user_version", 3).unwrap();
         let tx = config.unchecked_transaction().unwrap();
-        let frozen = freeze(&tx, 1, None, original.info(), &request()).unwrap();
+        let frozen = freeze(&tx, &root, 1, None, original.info(), &request(), &|| false).unwrap();
         tx.commit().unwrap();
         let prepared = prepare(&db, ids(), &mut original, frozen, &|| false).unwrap();
         let (receipt, _) = prepared.commit(&|| false, || Ok(())).unwrap();

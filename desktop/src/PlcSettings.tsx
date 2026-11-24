@@ -6,16 +6,21 @@ import {
   draftFromPlc, isPlcId, isPlcRevision, newPlcDraft, parsePlcProfileStatus, plcLinkLabels, plcNumberFields, plcOffsetGroups,
   preparePlcDraft, readPlcLink, readPlcProfiles, type AddressKey, type PlcDraft, type PlcLink, type PlcProfileStatus, type PlcProfileSummary,
 } from './plcSettingsData';
+import { TorqueConfigDialog, TorqueRulesDialog } from './TorqueDialogs';
 
-type Dialog = { kind: 'create' } | { kind: 'edit' | 'delete'; profile: PlcProfileSummary };
+type ProfileDialog = { kind: 'create' } | { kind: 'edit' | 'delete'; profile: PlcProfileSummary };
+type Dialog = ProfileDialog
+  | { kind: 'torque_config'; profile: PlcProfileSummary }
+  | { kind: 'torque_rules' };
 type Check = 'stale' | 'uncertain';
 type Catalog = { profiles: PlcProfileSummary[]; startupSupported: boolean | undefined };
 
-export function PlcSettings({ supported, linksSupported = false, permitted, blocked, onDialogChange, extraActions, productionControls, develop = false }: {
-  supported: boolean; linksSupported?: boolean; permitted: boolean; blocked: boolean; onDialogChange?: (open: boolean) => void;
+export function PlcSettings({ supported, linksSupported = false, torqueSupported = false, permitted, blocked, onDialogChange, extraActions, productionControls, develop = false, dedicated = false }: {
+  supported: boolean; linksSupported?: boolean; torqueSupported?: boolean; permitted: boolean; blocked: boolean; onDialogChange?: (open: boolean) => void;
   extraActions?: ReactNode;
   productionControls?: ReactNode;
   develop?: boolean;
+  dedicated?: boolean;
 }) {
   const [catalog, setCatalog] = useState<Catalog | null>(null);
   const [selectedId, setSelectedId] = useState('');
@@ -95,13 +100,30 @@ export function PlcSettings({ supported, linksSupported = false, permitted, bloc
   }, [reload]);
 
   return <section className="panel legacy-card plc-settings">
-    <h2>PLC设置</h2>
+    <div className="panel-heading">
+      <h2>{dedicated ? 'PLC硬件' : 'PLC设置'}</h2>
+      {dedicated && canView && <span className="audio-hardware-count">{profiles ? `工位 ${profiles.length}` : '读取中…'}</span>}
+    </div>
     {canView ? <>
       <label>PLC 工位<select value={selectedId} disabled={!canEdit || busy || dialogOpen || !profiles?.length}
         onChange={event => { selectedScope.current = event.target.value; setSelectedId(event.target.value); setNotice(''); }}>
         {!profiles?.length && <option value="">{busy ? '正在读取工位…' : profiles ? '暂无已保存工位' : '尚未读取工位列表'}</option>}
         {profiles?.map(row => <option key={row.plc_id} value={row.plc_id}>{row.name || `PLC ${row.plc_id}`} · ID {row.plc_id}{row.ip && ` · ${row.ip}`}</option>)}
       </select></label>
+      {dedicated && profiles && profiles.length > 0 && <div className="plc-station-table-wrap">
+        <table className="plc-station-table" aria-label="已配置 PLC 工位">
+          <thead><tr><th>ID</th><th>工位名称</th><th>PLC 地址</th></tr></thead>
+          <tbody>{profiles.map(row => {
+            const active = row.plc_id === selectedId;
+            return <tr key={row.plc_id} className={active ? 'selected' : undefined} aria-selected={active}
+              onClick={() => { if (!canEdit || busy || dialogOpen) return; selectedScope.current = row.plc_id; setSelectedId(row.plc_id); setNotice(''); }}>
+              <td>{row.plc_id}</td>
+              <td>{row.name || `PLC ${row.plc_id}`}</td>
+              <td>{row.ip || '—'}</td>
+            </tr>;
+          })}</tbody>
+        </table>
+      </div>}
       {linksSupported && selected && <PlcLinkControls key={selected.plc_id} plcId={selected.plc_id} isSelected={isSelected}
         enabled={canEdit && !busy && !dialogOpen && !listError} standbyOnly={develop} />}
       <div className="record-actions legacy-hardware-actions">
@@ -111,9 +133,18 @@ export function PlcSettings({ supported, linksSupported = false, permitted, bloc
           onClick={() => { if (selected) open({ kind: 'edit', profile: selected }); }}>编辑 PLC</button>
         <button type="button" className="secondary compact" disabled={!canEdit || busy || dialogOpen || !selected || !!listError}
           onClick={() => { if (selected) open({ kind: 'delete', profile: selected }); }}>删除 PLC</button>
+        {torqueSupported && <>
+          <button type="button" className="secondary compact" disabled={!canEdit || busy || dialogOpen || !selected || !!listError}
+            onClick={() => { if (selected) open({ kind: 'torque_config', profile: selected }); }}>扭矩设置</button>
+          <button type="button" className="secondary compact" disabled={!canEdit || busy || dialogOpen || !!listError}
+            onClick={() => open({ kind: 'torque_rules' })}>扭矩规则</button>
+        </>}
         <button type="button" className="secondary compact" disabled={!canEdit || busy || dialogOpen} onClick={() => void reload()}>刷新 PLC 列表</button>
         {extraActions}
       </div>
+      {!busy && profiles && profiles.length === 0 && !listError && (
+        <p className="disabled-hint">点击「新增 PLC」配置 IP/端口、机架/槽号、DB 号及读写地址偏移；工艺 PLC 参数请在「工艺 PLC」中配置。</p>
+      )}
       {blocked && !dialogOpen && <p className="disabled-hint">录音和已连接的生产检测结束后可编辑 PLC 设置。</p>}
       {listError && <p className="statistics-error" role="alert">{listError}</p>}
       {notice && <p role="status">{notice}</p>}
@@ -122,8 +153,14 @@ export function PlcSettings({ supported, linksSupported = false, permitted, bloc
       {extraActions && <div className="record-actions legacy-hardware-actions">{extraActions}</div>}
     </>}
     {productionControls}
-    {dialog && createPortal(<PlcProfileDialog dialog={dialog} canEdit={canEdit} startupSupported={catalog?.startupSupported} reload={reload} develop={develop}
-      onClose={close} onFinished={finish} />, document.body)}
+    {dialog && (dialog.kind === 'create' || dialog.kind === 'edit' || dialog.kind === 'delete') && createPortal(
+      <PlcProfileDialog dialog={dialog} canEdit={canEdit} startupSupported={catalog?.startupSupported} reload={reload} develop={develop}
+        onClose={close} onFinished={finish} />, document.body)}
+    {dialog && dialog.kind === 'torque_config' && createPortal(
+      <TorqueConfigDialog plcId={dialog.profile.plc_id} plcName={dialog.profile.name} disabled={!canEdit}
+        onClose={() => close(null)} onSaved={message => finish(message, dialog.profile.plc_id)} />, document.body)}
+    {dialog && dialog.kind === 'torque_rules' && createPortal(
+      <TorqueRulesDialog disabled={!canEdit} onClose={() => close(null)} />, document.body)}
   </section>;
 }
 
@@ -234,7 +271,7 @@ function PlcLinkControls({ plcId, isSelected, enabled, standbyOnly }: {
 }
 
 function PlcProfileDialog({ dialog, canEdit, startupSupported, reload, onClose, onFinished, develop }: {
-  dialog: Dialog; canEdit: boolean; startupSupported: boolean | undefined; reload: () => Promise<PlcProfileSummary[] | null>;
+  dialog: ProfileDialog; canEdit: boolean; startupSupported: boolean | undefined; reload: () => Promise<PlcProfileSummary[] | null>;
   onClose: (needsCheck: Check | null) => void; onFinished: (message: string, preferredId?: string) => void;
   develop: boolean;
 }) {

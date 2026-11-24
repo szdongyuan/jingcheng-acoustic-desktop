@@ -29,7 +29,7 @@ const MAX_JSON_BYTES: usize = 1024 * 1024;
 const POLL_INTERVAL: Duration = Duration::from_millis(5);
 const RESULT_FENCE: Duration = Duration::from_millis(20);
 
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 pub(crate) enum ExecutionMode {
     #[serde(rename = "oneshot_process")]
     Oneshot,
@@ -37,7 +37,7 @@ pub(crate) enum ExecutionMode {
     Resident,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct CommandSpec {
     pub entrypoint: String,
     pub package_dir: PathBuf,
@@ -89,13 +89,21 @@ pub(crate) struct RunOutcome {
     pub stderr_excerpt: String,
 }
 
+const MAX_RESIDENT_TOOLCHAINS: usize = 6;
+
 #[derive(Default)]
 pub(crate) struct Supervisor {
-    resident: Option<(CommandSpec, Process)>,
-    closing: Option<Process>,
+    residents: Vec<(CommandSpec, Process)>,
+    closing: Vec<Process>,
 }
 
 impl Supervisor {
+    pub(crate) fn has_resident(&self, spec: &CommandSpec) -> bool {
+        self.residents
+            .iter()
+            .any(|(existing, process)| existing == spec && idle_ready(process))
+    }
+
     pub(crate) fn run(
         &mut self,
         spec: &CommandSpec,
@@ -124,17 +132,27 @@ impl Supervisor {
         }
     }
 
-    /// Stop the retained process tree and confirm that no member or pipe
-    /// worker remains. An unresolved tree is retained for another check.
-    pub(crate) fn shutdown(&mut self) -> bool {
-        if let Some(process) = self.closing.take() {
+    fn drain_closing(&mut self) -> bool {
+        let pending = std::mem::take(&mut self.closing);
+        let mut all_closed = true;
+        for process in pending {
             if !self.close(process).0 {
-                return false;
+                all_closed = false;
             }
         }
-        self.resident
-            .take()
-            .is_none_or(|(_, process)| self.close(process).0)
+        all_closed
+    }
+
+    /// Stop the retained process trees and confirm that no member or pipe
+    /// worker remains. Unresolved trees are retained for another check.
+    pub(crate) fn shutdown(&mut self) -> bool {
+        let mut all_closed = self.drain_closing();
+        for (_, process) in std::mem::take(&mut self.residents) {
+            if !self.close(process).0 {
+                all_closed = false;
+            }
+        }
+        all_closed
     }
 
     fn execute(
@@ -146,10 +164,8 @@ impl Supervisor {
         observed: &mut Observation,
     ) -> Result<Value, RunError> {
         deadline.check()?;
-        if let Some(process) = self.closing.take() {
-            if !self.close(process).0 {
-                return Err(RunError::Process("上一次 AI 进程关闭尚未确认".into()));
-            }
+        if !self.drain_closing() {
+            return Err(RunError::Process("上一次 AI 进程关闭尚未确认".into()));
         }
         let request_id = request_id(request)?;
         let files = RunFiles::prepare(work_dir, request)?;
@@ -167,12 +183,17 @@ impl Supervisor {
             None
         };
 
-        let reused = match self.resident.take() {
-            Some((previous, process)) if resident && previous == *spec && idle_ready(&process) => {
+        let existing = self
+            .residents
+            .iter()
+            .position(|(previous, _)| previous == spec)
+            .map(|index| self.residents.remove(index).1);
+        let reused = match existing {
+            Some(process) if resident && idle_ready(&process) => {
                 process.clear_excerpts();
                 Some(process)
             }
-            Some((_, process)) => {
+            Some(process) => {
                 if !self.close(process).0 {
                     return Err(RunError::Process("上一个驻留 AI 进程关闭尚未确认".into()));
                 }
@@ -180,6 +201,14 @@ impl Supervisor {
             }
             None => None,
         };
+        if reused.is_none() && resident {
+            while self.residents.len() >= MAX_RESIDENT_TOOLCHAINS {
+                let (_, oldest) = self.residents.remove(0);
+                if !self.close(oldest).0 {
+                    return Err(RunError::Process("上一个驻留 AI 进程关闭尚未确认".into()));
+                }
+            }
+        }
 
         let process = match reused {
             Some(process) => process,
@@ -209,7 +238,11 @@ impl Supervisor {
                 }
                 if response.is_ok() && idle_ready(&process) {
                     (observed.stdout, observed.stderr) = process.excerpts();
-                    self.resident = Some((spec.clone(), process));
+                    while self.residents.len() >= MAX_RESIDENT_TOOLCHAINS {
+                        let (_, oldest) = self.residents.remove(0);
+                        let _ = self.close(oldest);
+                    }
+                    self.residents.push((spec.clone(), process));
                     return response;
                 }
                 let (closed, failure, stdout, stderr) = self.close(process);
@@ -259,7 +292,7 @@ impl Supervisor {
         let failure = process.failure();
         let (stdout, stderr) = process.excerpts();
         if !closed {
-            self.closing = Some(process);
+            self.closing.push(process);
         }
         (closed, failure, stdout, stderr)
     }

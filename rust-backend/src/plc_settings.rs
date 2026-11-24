@@ -701,6 +701,87 @@ fn save(
     })
 }
 
+fn offset_bit_range(name: &str, text: &str) -> std::result::Result<(u64, u64), String> {
+    let (byte, suffix) = text.trim().split_once('.').unwrap_or((text.trim(), ""));
+    let byte = byte
+        .parse::<u32>()
+        .ok()
+        .filter(|byte| *byte <= 0x1f_ffff)
+        .ok_or_else(|| format!("PLC 字段 {name} 的地址无效"))?;
+    let bit = matches!(
+        name,
+        "start_signal_offset"
+            | "res_finish_signal_offset"
+            | "res_result_offset"
+            | "res_testing_signal_offset"
+    );
+    let (first, width) = if bit {
+        let bit = suffix
+            .parse::<u8>()
+            .ok()
+            .filter(|bit| *bit < 8)
+            .ok_or_else(|| format!("PLC 字段 {name} 的位号无效"))?;
+        (u64::from(byte) * 8 + u64::from(bit), 1u64)
+    } else {
+        if !suffix.bytes().all(|digit| digit == b'0') {
+            return Err(format!("PLC 字段 {name} 的字节地址无效"));
+        }
+        let width = if matches!(
+            name,
+            "rotation_speed_offset"
+                | "sn_code_offset"
+                | "product_model_offset"
+                | "res_error_code_offset"
+                | "res_sn_code_offset"
+                | "res_product_model_offset"
+        ) {
+            16
+        } else {
+            32
+        };
+        (u64::from(byte) * 8, width)
+    };
+    let end = first + width;
+    if end > (u64::from(0x1f_ffffu32) + 1) * 8 {
+        return Err(format!("PLC 字段 {name} 超出 DB 地址范围"));
+    }
+    Ok((first, end))
+}
+
+pub(crate) fn table_offset_bit_ranges(
+    tx: &Transaction<'_>,
+    plc_id: i64,
+) -> Result<Vec<(String, u64, u64)>> {
+    let table_cols = columns(tx, "plc_field_offset_table")?;
+    let selected: Vec<&'static str> = profile_offset_names()
+        .filter(|name| table_cols.contains(*name))
+        .collect();
+    if selected.is_empty() {
+        return Ok(Vec::new());
+    }
+    let query = format!(
+        "SELECT {} FROM main.plc_field_offset_table WHERE plc_id = ?1 LIMIT 1",
+        selected.join(",")
+    );
+    let mut stmt = tx.prepare(&query).map_err(db_error)?;
+    let mut rows = stmt.query([plc_id]).map_err(db_error)?;
+    let Some(row) = rows.next().map_err(db_error)? else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::new();
+    for (idx, name) in selected.iter().enumerate() {
+        if let ValueRef::Text(bytes) = row.get_ref(idx).map_err(db_error)? {
+            let text = std::str::from_utf8(bytes).map_err(db_error)?;
+            if !text.trim().is_empty() {
+                if let Ok((first, end)) = offset_bit_range(name, text) {
+                    out.push(((*name).to_owned(), first, end));
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// Validate the two develop-only addresses against every statically known
 /// address. STRING bodies remain unknown here: the explicit protocol contract
 /// must still validate full capacities before factory activation.
@@ -714,49 +795,7 @@ fn validate_develop_offsets(offsets: &Offsets) -> std::result::Result<(), String
         let Some(text) = value(name) else {
             continue;
         };
-        let (byte, suffix) = text.trim().split_once('.').unwrap_or((text.trim(), ""));
-        let byte = byte
-            .parse::<u32>()
-            .ok()
-            .filter(|byte| *byte <= 0x1f_ffff)
-            .ok_or_else(|| format!("PLC 字段 {name} 的地址无效"))?;
-        let bit = matches!(
-            name,
-            "start_signal_offset"
-                | "res_finish_signal_offset"
-                | "res_result_offset"
-                | "res_testing_signal_offset"
-        );
-        let (first, width) = if bit {
-            let bit = suffix
-                .parse::<u8>()
-                .ok()
-                .filter(|bit| *bit < 8)
-                .ok_or_else(|| format!("PLC 字段 {name} 的位号无效"))?;
-            (u64::from(byte) * 8 + u64::from(bit), 1u64)
-        } else {
-            if !suffix.bytes().all(|digit| digit == b'0') {
-                return Err(format!("PLC 字段 {name} 的字节地址无效"));
-            }
-            let width = if matches!(
-                name,
-                "rotation_speed_offset"
-                    | "sn_code_offset"
-                    | "product_model_offset"
-                    | "res_error_code_offset"
-                    | "res_sn_code_offset"
-                    | "res_product_model_offset"
-            ) {
-                16
-            } else {
-                32
-            };
-            (u64::from(byte) * 8, width)
-        };
-        let end = first + width;
-        if end > (u64::from(0x1f_ffffu32) + 1) * 8 {
-            return Err(format!("PLC 字段 {name} 超出 DB 地址范围"));
-        }
+        let (first, end) = offset_bit_range(name, text)?;
         let extra = matches!(name, "rotation_speed_offset" | "res_testing_signal_offset");
         let writable = !matches!(
             name,
@@ -798,6 +837,7 @@ fn delete(conn: &mut Connection, id: i64, revision: &str) -> Result<PlcReply> {
             [id],
         )?;
     }
+    crate::develop_torque::delete_for_plc(&tx, id).map_err(db_error)?;
     write_one(&tx, "DELETE FROM main.plc_table WHERE id=?1", [id])?;
     commit(tx)?;
     Ok(PlcReply {

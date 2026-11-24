@@ -121,7 +121,7 @@ export function prepareConfigInputEdit(snapshot: InputStatus, draft: InputDraft,
   const gain = draft.monitor_gain_db.trim() ? Number(draft.monitor_gain_db) : NaN;
   const validChannels = !!device && channels.length >= 1 && channels.length <= 2
     && new Set(channels).size === channels.length && channels.every(hasChannel);
-  if (!Number.isFinite(gain) || gain < -60 || gain > 24 || orphaned
+  if (!Number.isFinite(gain) || gain < -60 || gain > 35 || orphaned
     || (draft.hardware_id !== null && (!validChannels
       || (draft.vibration_view_channel_index !== null && !channels.includes(draft.vibration_view_channel_index))
       || (draft.monitor_channel_index !== null && !hasChannel(draft.monitor_channel_index))))
@@ -209,7 +209,15 @@ export function ConfigInputFields({ snapshot, draft, develop, editing, onDraft, 
             </label>;
           })}</div>
         </fieldset>
-        {channels.length > 0 && <p><strong>录音顺序</strong> {channels.map(index => `输入${index + 1}`).join('、')}</p>}
+        {inline && channels.length > 0 && <div className="develop-channel-order-row">
+          <p title="同步多通道录音，不是先后轮流录音；决定 WAV 声道序号、图表的第一/第二选中通道以及默认监听通道。">
+            <strong>通道顺序</strong>{' '}
+            {channels.map((index, slot) => `通道 ${slot + 1} = 输入${index + 1}`).join('，')}
+            <span className="muted">（同步录音，决定 WAV 声道与图表通道映射）</span>
+          </p>
+          {channels.length === 2 && <button type="button" className="secondary compact" disabled={!editing}
+            onClick={() => onDraft({ ...draft, selected_channels: [channels[1], channels[0]] })}>交换通道顺序</button>}
+        </div>}
       </> : <div className="config-input-grid">
         <label><span id="config-input-channel-first">录音通道 1</span><select aria-labelledby="config-input-channel-first"
           value={channels[0] ?? ''} disabled={!editing || oversized} onChange={event => chooseChannel(0, selectedIndex(event.target.value))}>
@@ -220,7 +228,7 @@ export function ConfigInputFields({ snapshot, draft, develop, editing, onDraft, 
           <option value="">不录制第 2 路</option>{channelOptions(channels[1], channels[0])}
         </select></label>
       </div>}
-      {channels.length === 2 && <button type="button" className="secondary" disabled={!editing}
+      {!inline && channels.length === 2 && <button type="button" className="secondary" disabled={!editing}
         onClick={() => onDraft({ ...draft, selected_channels: [channels[1], channels[0]] })}>交换通道顺序</button>}
       {inline && channels.some(index => !hasChannel(index)) && <p className="hardware-warning">已保存的录音顺序包含当前硬件没有的通道。</p>}
       {inline && !oversized && channels.some(index => !hasChannel(index)) &&
@@ -242,7 +250,7 @@ export function ConfigInputFields({ snapshot, draft, develop, editing, onDraft, 
         </select></label>
       </div>
     </>}
-    <label>监听增益（dB）<input type="number" required={!inline} min={-60} max={24} step="any" value={draft.monitor_gain_db} disabled={!editing}
+    <label>监听增益（dB）<input type="number" required={!inline} min={-60} max={35} step="any" value={draft.monitor_gain_db} disabled={!editing}
       onChange={event => onDraft({ ...draft, monitor_gain_db: event.target.value })} /></label>
     {incompatible > 0 && <>
       <p className="hardware-warning">有 {incompatible} 个黄金样本绑定与所选输入不兼容。清除绑定后，依赖黄金样本的判定项将保持待判定，直到重新绑定匹配的样本。</p>

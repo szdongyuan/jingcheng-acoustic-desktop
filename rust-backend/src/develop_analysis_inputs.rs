@@ -236,7 +236,7 @@ impl FrozenDevelopAnalysis {
     pub fn analyze_verified_pcm(
         &self,
         source: impl Read + Seek,
-        cancelled: impl Fn() -> bool,
+        cancelled: impl Fn() -> bool + Sync,
     ) -> Result<RecordAnalysis, AnalysisError> {
         if cancelled() {
             return Err(AnalysisError::Cancelled);
@@ -275,7 +275,7 @@ impl FrozenDevelopAnalysis {
         &self,
         source: impl Read + Seek,
         goldens: &mut crate::develop_goldens::DevelopGoldens,
-        cancelled: impl Fn() -> bool,
+        cancelled: impl Fn() -> bool + Sync,
     ) -> Result<RecordAnalysis, AnalysisError> {
         if cancelled() {
             return Err(AnalysisError::Cancelled);

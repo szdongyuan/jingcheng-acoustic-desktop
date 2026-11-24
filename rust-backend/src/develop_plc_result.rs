@@ -251,6 +251,25 @@ fn validate_observed_workorder(station: &StationRunPlan) -> Result<()> {
     if let Some(speed) = order.rotation_speed {
         expected.insert("rotation_speed".into(), json!(speed));
     }
+    if station.plc.torque_configured() {
+        if order.torque.is_none() || order.torque_source.is_none() || order.torque_status.is_none() {
+            return Err(invalid("PLC 扭矩字段与冻结扭矩配置不一致"));
+        }
+        if let Some(torque) = order.torque {
+            if !torque.is_finite() {
+                return Err(invalid("PLC 扭矩数值无效"));
+            }
+            expected.insert("torque".into(), json!(f64::from(torque)));
+        }
+        if let Some(source) = &order.torque_source {
+            expected.insert("torque_source".into(), json!(source));
+        }
+        if let Some(status) = &order.torque_status {
+            expected.insert("torque_status".into(), json!(status));
+        }
+    } else if order.torque.is_some() || order.torque_source.is_some() || order.torque_status.is_some() {
+        return Err(invalid("未启用 PLC 扭矩配置却存在扭矩数据"));
+    }
     if !same_json(
         &station.capture.config_snapshot["workorder"],
         &Value::Object(expected),
@@ -458,6 +477,48 @@ impl<'de> Deserialize<'de> for NativeCharts {
     }
 }
 
+const DISABLED_METRIC: f64 = -1.0;
+
+fn stft_score_disabled(frozen: &Value, selected: &[u16], vibration: Option<u64>) -> bool {
+    let Some(channels) = frozen["config"]["channels"].as_array() else {
+        return false;
+    };
+    let mut has_sound = false;
+    for &index in selected {
+        if vibration == Some(u64::from(index)) {
+            continue;
+        }
+        has_sound = true;
+        let disabled = channels
+            .iter()
+            .find(|channel| channel["channel_index"].as_u64() == Some(u64::from(index)))
+            .and_then(|channel| channel["stft_score_enabled"].as_bool())
+            == Some(false);
+        if !disabled {
+            return false;
+        }
+    }
+    has_sound
+}
+
+fn apply_disabled_metric_sentinels(
+    values: &mut OutputValues,
+    frozen: &Value,
+    selected: &[u16],
+    vibration: Option<u64>,
+    ai_disabled: bool,
+) {
+    if vibration.is_none() {
+        values.vibration.get_or_insert(DISABLED_METRIC);
+    }
+    if ai_disabled {
+        values.ai_score.get_or_insert(DISABLED_METRIC);
+    }
+    if values.score.is_none() && stft_score_disabled(frozen, selected, vibration) {
+        values.score = Some(DISABLED_METRIC);
+    }
+}
+
 fn project_metrics(
     result: &NativeResult,
     station: &StationRunPlan,
@@ -509,14 +570,23 @@ fn project_metrics(
     )
     .map_err(invalid)?;
     validate_result_ai(result, ai, expected_pass)?;
+    let ai_disabled = ai.is_none();
     let vibration = frozen["config"]["vibration_view_channel_index"].as_u64();
-    extract_metrics(
+    let mut values = extract_metrics(
         result,
         &station.capture.physical_columns,
         vibration,
         station.workorder.sn.clone(),
         ai,
-    )
+    )?;
+    apply_disabled_metric_sentinels(
+        &mut values,
+        frozen,
+        &station.capture.physical_columns,
+        vibration,
+        ai_disabled,
+    );
+    Ok(values)
 }
 
 fn validate_result_ai(
@@ -901,5 +971,52 @@ mod tests {
                 .0,
             "CANCELLED"
         );
+    }
+
+    #[test]
+    fn disabled_config_metrics_use_legacy_sentinel_while_enabled_missing_metrics_fail() {
+        let mut values = OutputValues {
+            sn: Some("SN-1".into()),
+            score: None,
+            spl: Some(68.0),
+            loudness: Some(2.1),
+            vibration: None,
+            ai_score: None,
+        };
+        let disabled_frozen = json!({
+            "config": {
+                "channels": [
+                    {"channel_index": 0, "stft_score_enabled": false},
+                    {"channel_index": 2, "stft_score_enabled": false}
+                ]
+            }
+        });
+        apply_disabled_metric_sentinels(&mut values, &disabled_frozen, &[0, 2], None, true);
+        assert_eq!(values.score, Some(-1.0));
+        assert_eq!(values.vibration, Some(-1.0));
+        assert_eq!(values.ai_score, Some(-1.0));
+        assert_eq!(values.spl, Some(68.0));
+        assert_eq!(values.loudness, Some(2.1));
+
+        let mut enabled_missing = OutputValues {
+            sn: Some("SN-2".into()),
+            score: None,
+            spl: Some(68.0),
+            loudness: Some(2.1),
+            vibration: None,
+            ai_score: None,
+        };
+        let enabled_frozen = json!({
+            "config": {
+                "channels": [
+                    {"channel_index": 0, "stft_score_enabled": true},
+                    {"channel_index": 2, "stft_score_enabled": false}
+                ]
+            }
+        });
+        apply_disabled_metric_sentinels(&mut enabled_missing, &enabled_frozen, &[0, 2], Some(2), false);
+        assert_eq!(enabled_missing.score, None);
+        assert_eq!(enabled_missing.vibration, None);
+        assert_eq!(enabled_missing.ai_score, None);
     }
 }

@@ -242,12 +242,13 @@ impl ImportedSource {
             None => Some(false),
         };
         let offline = OfflineSource::for_pinned(self.wav.get_ref(), self.wav.info().frames);
+        let mut golden = GoldenSamples::new(golden_root);
         let mut analysis = analyze_stream(
             &mut self.wav,
             config,
             calibration,
             request,
-            golden_root,
+            &mut golden,
             ai_required,
             &offline,
             &is_cancelled,
@@ -296,20 +297,51 @@ pub fn analyze_wav(
     golden_root: Option<&Path>,
     is_cancelled: impl Fn() -> bool,
 ) -> Result<ImportAnalysis, AnalysisError> {
-    check_cancelled(&is_cancelled)?;
+    let mut golden = GoldenSamples::new(golden_root);
+    analyze_wav_inner(source, config, calibration, request, &mut golden, Some(false), &is_cancelled)
+}
+
+/// Analyze a portable reader using pre-pinned develop golden references and explicit AI requirement.
+#[cfg(windows)]
+pub fn analyze_wav_with_goldens(
+    source: impl Read + Seek,
+    config: &Value,
+    calibration: &Value,
+    request: &ImportRequest,
+    goldens: Option<&mut crate::develop_goldens::DevelopGoldens>,
+    ai_required: Option<bool>,
+    is_cancelled: impl Fn() -> bool,
+) -> Result<ImportAnalysis, AnalysisError> {
+    let mut golden = match goldens {
+        Some(goldens) => GoldenSamples::new_develop(goldens),
+        None => GoldenSamples::new(None),
+    };
+    analyze_wav_inner(source, config, calibration, request, &mut golden, ai_required, &is_cancelled)
+}
+
+fn analyze_wav_inner(
+    source: impl Read + Seek,
+    config: &Value,
+    calibration: &Value,
+    request: &ImportRequest,
+    golden: &mut GoldenSamples<'_>,
+    ai_required: Option<bool>,
+    is_cancelled: &impl Fn() -> bool,
+) -> Result<ImportAnalysis, AnalysisError> {
+    check_cancelled(is_cancelled)?;
     let mut wav = WavStream::open(source)?;
     let mut analysis = analyze_stream(
         &mut wav,
         config,
         calibration,
         request,
-        golden_root,
-        Some(false),
+        golden,
+        ai_required,
         &OfflineSource::default(),
-        &is_cancelled,
+        is_cancelled,
     )?;
     let lanes = overview_lanes(wav.info(), &analysis, config, calibration, request);
-    let result = overview::compute(&mut wav, &lanes, &is_cancelled);
+    let result = overview::compute(&mut wav, &lanes, is_cancelled);
     apply_overview(&mut analysis, result)?;
     Ok(analysis)
 }
@@ -375,7 +407,7 @@ fn analyze_stream(
     config: &Value,
     calibration: &Value,
     request: &ImportRequest,
-    golden_root: Option<&Path>,
+    golden: &mut GoldenSamples<'_>,
     ai_required: Option<bool>,
     offline: &OfflineSource,
     is_cancelled: &impl Fn() -> bool,
@@ -413,7 +445,6 @@ fn analyze_stream(
         );
     }
 
-    let mut golden = GoldenSamples::new(golden_root);
     let mut loudness_budget = ScanBudget::new();
     let mut dsp = DspEngine::new();
     let mut channels = Vec::with_capacity(assignments.len());
@@ -1029,12 +1060,13 @@ mod tests {
             }],
         };
         let mut wav = WavStream::open(Cursor::new(source)).unwrap();
+        let mut no_goldens = GoldenSamples::new(None);
         let result = analyze_stream(
             &mut wav,
             &config,
             &calibration,
             &request,
-            None,
+            &mut no_goldens,
             Some(false),
             &OfflineSource::default(),
             &|| false,

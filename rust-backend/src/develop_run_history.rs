@@ -4,18 +4,22 @@
 //! four card measurements and two averages from verified analysis results.
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, HashMap, VecDeque},
     fs,
     io::ErrorKind,
-    path::Path,
-    time::{Duration, Instant},
+    path::{Path, PathBuf},
+    sync::{Mutex, OnceLock},
+    time::{Duration, Instant, SystemTime},
 };
 
 use rusqlite::{
     limits::Limit, params, params_from_iter, types::Value as SqlValue, Connection, OpenFlags,
     OptionalExtension, Row, Transaction,
 };
-use serde::{de::{SeqAccess, Visitor}, Deserialize, Deserializer, Serialize};
+use serde::{
+    de::{IgnoredAny, MapAccess, SeqAccess, Visitor},
+    Deserialize, Deserializer, Serialize,
+};
 use serde_json::{json, Value};
 
 use crate::develop_run_judgment::{develop_uuid, read_saved_result};
@@ -29,6 +33,98 @@ const MAX_SNAPSHOT_BYTES: i64 = 1024 * 1024;
 const MAX_SHORT_TEXT_BYTES: usize = 4096;
 const QUERY_WINDOW: Duration = Duration::from_secs(2);
 const CARD_RESULT_BYTES: u64 = 12 * 1024 * 1024;
+const CARD_SUMMARY_CACHE_CAPACITY: usize = 256;
+const CARD_SUMMARY_SETTLE_WINDOW: Duration = Duration::from_millis(50);
+
+#[derive(Clone, Eq, PartialEq, Hash)]
+struct CardSummaryCacheKey {
+    base_dir: PathBuf,
+    attempt_id: String,
+    judgment: String,
+    stored_result: String,
+}
+
+struct CachedCardSummaryEntry {
+    key: CardSummaryCacheKey,
+    artifact_meta: Option<(PathBuf, u64, SystemTime)>,
+    displayed_config_id: Option<i64>,
+    summary: Option<HistoryCardSummary>,
+}
+
+#[derive(Default)]
+struct CardSummaryCache {
+    entries: VecDeque<CachedCardSummaryEntry>,
+}
+
+impl CardSummaryCache {
+    fn get_if_valid(&mut self, key: &CardSummaryCacheKey) -> Option<(Option<i64>, Option<HistoryCardSummary>)> {
+        let index = self.entries.iter().position(|entry| &entry.key == key)?;
+        if let Some((path, expected_len, expected_mtime)) = &self.entries[index].artifact_meta {
+            let Ok(meta) = fs::symlink_metadata(path) else {
+                self.entries.remove(index);
+                return None;
+            };
+            let Ok(modified) = meta.modified() else {
+                self.entries.remove(index);
+                return None;
+            };
+            if !meta.is_file() || meta.len() != *expected_len || modified != *expected_mtime {
+                self.entries.remove(index);
+                return None;
+            }
+        }
+        let entry = self.entries.remove(index).expect("located cache index");
+        let result = (entry.displayed_config_id, entry.summary.clone());
+        self.entries.push_back(entry);
+        Some(result)
+    }
+
+    fn insert(&mut self, entry: CachedCardSummaryEntry) {
+        if let Some(index) = self.entries.iter().position(|existing| existing.key == entry.key) {
+            self.entries.remove(index);
+        } else if self.entries.len() >= CARD_SUMMARY_CACHE_CAPACITY {
+            self.entries.pop_front();
+        }
+        self.entries.push_back(entry);
+    }
+}
+
+fn card_summary_cache() -> &'static Mutex<CardSummaryCache> {
+    static CACHE: OnceLock<Mutex<CardSummaryCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(CardSummaryCache::default()))
+}
+
+fn settled_artifact_metadata(
+    db_path: &Path,
+    stored_result: &str,
+) -> Option<Option<(PathBuf, u64, SystemTime)>> {
+    #[derive(Deserialize)]
+    struct ArtifactPathHint<'a> {
+        schema: &'a str,
+        artifact_file: &'a str,
+        compressed_bytes: u64,
+    }
+    if stored_result.trim_start().contains("\"judgment\"")
+        && !stored_result.contains("analysis-result-artifact/v1")
+    {
+        return Some(None);
+    }
+    let hint = serde_json::from_str::<ArtifactPathHint<'_>>(stored_result).ok()?;
+    if hint.schema != "analysis-result-artifact/v1" {
+        return None;
+    }
+    let path = db_path.parent()?.join("run_results").join(hint.artifact_file);
+    let meta = fs::symlink_metadata(&path).ok()?;
+    if !meta.is_file() || meta.len() != hint.compressed_bytes {
+        return None;
+    }
+    let modified = meta.modified().ok()?;
+    let settled = SystemTime::now()
+        .duration_since(modified)
+        .ok()
+        .is_some_and(|age| age >= CARD_SUMMARY_SETTLE_WINDOW);
+    settled.then_some(Some((path, hint.compressed_bytes, modified)))
+}
 
 type RpcError = (&'static str, String);
 type Result<T> = std::result::Result<T, RpcError>;
@@ -177,6 +273,90 @@ pub(crate) fn archive_with_cancellation(
 ) -> Result<Value> {
     let filters = ArchiveFilters::parse(params.get("filters"))?;
     read_history(db_path, Query::parse(params, Some(filters))?, cancelled)
+}
+
+const MAX_SELECT_IDS: usize = 10_000;
+
+pub(crate) fn archive_select_ids_with_cancellation(
+    db_path: &Path,
+    params: &Value,
+    cancelled: impl Fn() -> bool + Clone + Send + 'static,
+) -> Result<Value> {
+    let filters = ArchiveFilters::parse(params.get("filters"))?;
+    let limit = match params.get("limit") {
+        None => MAX_SELECT_IDS,
+        Some(value) => value
+            .as_u64()
+            .and_then(|count| usize::try_from(count).ok())
+            .filter(|count| (1..=MAX_SELECT_IDS).contains(count))
+            .ok_or_else(|| invalid(&format!("全选记录数应为 1 至 {MAX_SELECT_IDS}")))?,
+    };
+    if cancelled() {
+        return Err(cancelled_error());
+    }
+    let Some(mut conn) = open_read_only(db_path)? else {
+        return Ok(json!({
+            "available": false,
+            "reason": "database_missing",
+            "run_ids": [],
+            "total_matched": 0,
+            "truncated": false
+        }));
+    };
+    let deadline = Instant::now() + QUERY_WINDOW;
+    let interrupt = cancelled.clone();
+    conn.progress_handler(500, Some(move || interrupt() || Instant::now() >= deadline));
+    let result = (|| -> Result<(Vec<String>, i64, bool)> {
+        let tx = conn.transaction().map_err(db_error)?;
+        schema_version(&tx)?;
+        let mut conditions = Vec::new();
+        let mut args = Vec::new();
+        push_archive_filters(&filters, &mut conditions, &mut args);
+        let where_clause = if conditions.is_empty() {
+            String::new()
+        } else {
+            format!("WHERE {}", conditions.join(" AND "))
+        };
+        let total_matched: i64 = tx
+            .query_row(
+                &format!("SELECT COUNT(*) FROM main.run {where_clause}"),
+                params_from_iter(&args),
+                |row| row.get(0),
+            )
+            .map_err(db_error)?;
+        args.push(SqlValue::Integer((limit + 1) as i64));
+        let sql = format!(
+            "SELECT run_id FROM main.run {where_clause}
+             ORDER BY accepted_at COLLATE BINARY DESC, run_id COLLATE BINARY DESC LIMIT ?"
+        );
+        let mut run_ids = {
+            let mut stmt = tx.prepare(&sql).map_err(db_error)?;
+            let mapped = stmt
+                .query_map(params_from_iter(&args), |row| row.get::<_, String>(0))
+                .map_err(db_error)?;
+            mapped.collect::<rusqlite::Result<Vec<_>>>().map_err(db_error)?
+        };
+        let truncated = run_ids.len() > limit;
+        run_ids.truncate(limit);
+        tx.commit().map_err(db_error)?;
+        Ok((run_ids, total_matched, truncated))
+    })();
+    if cancelled() {
+        return Err(cancelled_error());
+    }
+    if Instant::now() >= deadline && result.is_err() {
+        return Err((
+            "RUN_HISTORY_TIMEOUT",
+            "运行历史读取超时，请缩小查询范围后重试".into(),
+        ));
+    }
+    let (run_ids, total_matched, truncated) = result?;
+    Ok(json!({
+        "available": true,
+        "run_ids": run_ids,
+        "total_matched": total_matched,
+        "truncated": truncated,
+    }))
 }
 
 fn read_history(
@@ -427,7 +607,7 @@ struct SavedCardReview {
     summary_payload: Option<HistoryCardSummary>,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 struct HistoryCardSummary {
     #[serde(default, deserialize_with = "card_metric_rows")]
     rows: Vec<Value>,
@@ -471,22 +651,61 @@ fn card_metric_rows<'de, D: Deserializer<'de>>(deserializer: D) -> std::result::
 impl ProjectedRun {
     fn card_summary(&self, db_path: &Path, cancelled: &impl Fn() -> bool) -> Option<HistoryCardSummary> {
         let attempt = self.latest_successful_attempt.as_ref()?;
-        if !attempt.audio_matches_run || !develop_uuid(&attempt.audio_id) { return None }
+        if !attempt.audio_matches_run || !develop_uuid(&attempt.audio_id) {
+            return None;
+        }
+        let stored_result = attempt.stored_result.as_deref()?;
+        let judgment = attempt.judgment.as_deref()?;
+        let cache_key = db_path.parent().map(|base_dir| CardSummaryCacheKey {
+            base_dir: base_dir.to_path_buf(),
+            attempt_id: attempt.attempt_id.clone(),
+            judgment: judgment.to_owned(),
+            stored_result: stored_result.to_owned(),
+        });
+        if let Some(key) = &cache_key {
+            if let Ok(mut cache) = card_summary_cache().lock() {
+                if let Some((displayed_config_id, summary)) = cache.get_if_valid(key) {
+                    if cancelled() {
+                        return None;
+                    }
+                    if displayed_config_id.is_some_and(|id| id != self.run.config_id) {
+                        return None;
+                    }
+                    return summary;
+                }
+            }
+        }
         let review = read_saved_result::<SavedCardReview>(
             db_path,
-            attempt.stored_result.as_deref()?,
+            stored_result,
             &attempt.attempt_id,
-            attempt.judgment.as_deref()?,
+            judgment,
             CARD_RESULT_BYTES,
             cancelled,
-        ).ok()?.result;
-        if review.displayed_config_id.is_some_and(|id| id != self.run.config_id) { return None }
+        )
+        .ok()?
+        .result;
+        if let (Some(key), Some(artifact_meta)) =
+            (cache_key, settled_artifact_metadata(db_path, stored_result))
+        {
+            if let Ok(mut cache) = card_summary_cache().lock() {
+                cache.insert(CachedCardSummaryEntry {
+                    key,
+                    artifact_meta,
+                    displayed_config_id: review.displayed_config_id,
+                    summary: review.summary_payload.clone(),
+                });
+            }
+        }
+        if review.displayed_config_id.is_some_and(|id| id != self.run.config_id) {
+            return None;
+        }
         review.summary_payload
     }
 
     fn wire(self, summary: Option<HistoryCardSummary>) -> Value {
         let run = self.run;
-        let frozen = frozen_fields(run.config_snapshot_json.as_deref(), run.config_id);
+        let (frozen, judgment_permitted) = frozen_fields(run.config_snapshot_json.as_deref(), run.config_id);
         let flags = if crate::develop_run_judgment::develop_uuid(&run.run_id)
             && crate::develop_run_judgment::valid_terminal_revision(
                 &run.state,
@@ -500,11 +719,7 @@ impl ProjectedRun {
                 .latest_attempt
                 .as_ref()
                 .is_some_and(|attempt| matches!(attempt.state.as_str(), "QUEUED" | "RUNNING"))
-            && crate::develop_run_judgment::permitted_fault_types(
-                run.config_snapshot_json.as_deref(),
-                run.config_id,
-            )
-            .is_some()
+            && judgment_permitted
         {
             self.latest_successful_attempt
                 .as_ref()
@@ -520,6 +735,9 @@ impl ProjectedRun {
             (false, false)
         };
 
+        let selected_channels = (run.ingress_kind == "CAPTURED")
+            .then_some(frozen.selected_channels)
+            .flatten();
         let fault_label = match run.judgment.as_deref() {
             Some("PASS") => Some("良品"),
             Some("FAIL") => Some(run.fault_type.as_deref().unwrap_or("不良")),
@@ -528,7 +746,9 @@ impl ProjectedRun {
         let mut entry = json!({
             "run_id":run.run_id,"config_id":run.config_id.to_string(),
             "config_name":frozen.config_name,"sn":frozen.sn,"model":frozen.model,
+            "torque":frozen.torque,"torque_source":frozen.torque_source,"torque_status":frozen.torque_status,
             "config_snapshot_available":frozen.available,"fault_types":frozen.fault_types,
+            "selected_channels":selected_channels,
             "manual_judgment_buttons_visible":frozen.manual_judgment_buttons_visible,
             "manual_judgment_target_available":flags.0,"manual_judgment_allowed":flags.1,
             "ingress_kind":run.ingress_kind,"trigger_source":run.trigger_source,
@@ -554,62 +774,248 @@ struct FrozenFields {
     config_name: Option<String>,
     sn: Option<String>,
     model: Option<String>,
+    torque: Option<f64>,
+    torque_source: Option<String>,
+    torque_status: Option<String>,
     fault_types: Option<Vec<String>>,
+    selected_channels: Option<Vec<u16>>,
     manual_judgment_buttons_visible: Option<bool>,
 }
 
-fn frozen_fields(source: Option<&str>, config_id: i64) -> FrozenFields {
-    let Some(snapshot) = source.and_then(|text| serde_json::from_str::<Value>(text).ok()) else {
-        return FrozenFields::default();
+#[derive(Default, Deserialize)]
+struct CompactConfig {
+    config_id: Option<Value>,
+    config_name: Option<Value>,
+    label: Option<Value>,
+    fault_types: Option<Value>,
+    selected_channels: Option<Value>,
+    manual_judgment_buttons_visible: Option<Value>,
+}
+
+#[derive(Default, Deserialize)]
+struct CompactWorkorder {
+    sn: Option<Value>,
+    sn_code: Option<Value>,
+    model: Option<Value>,
+    product_model: Option<Value>,
+    torque: Option<Value>,
+    torque_source: Option<Value>,
+    #[serde(rename = "torqueSource")]
+    torque_source_camel: Option<Value>,
+    torque_status: Option<Value>,
+    #[serde(rename = "torqueStatus")]
+    torque_status_camel: Option<Value>,
+}
+
+struct CompactSnapshot {
+    schema: Option<String>,
+    config_present: bool,
+    config_valid_object: bool,
+    config: CompactConfig,
+    workorder_is_object: bool,
+    workorder: Option<CompactWorkorder>,
+    has_channel_mapping_object: bool,
+    has_analysis_object: bool,
+    unknown_top_level: bool,
+    root_config: CompactConfig,
+}
+
+struct CompactSnapshotSeed(Option<CompactSnapshot>);
+
+impl<'de> Deserialize<'de> for CompactSnapshotSeed {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        struct RootVisitor;
+        impl<'de> Visitor<'de> for RootVisitor {
+            type Value = CompactSnapshotSeed;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("frozen snapshot object")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> std::result::Result<Self::Value, A::Error> {
+                let mut state = CompactSnapshot {
+                    schema: None,
+                    config_present: false,
+                    config_valid_object: false,
+                    config: CompactConfig::default(),
+                    workorder_is_object: false,
+                    workorder: None,
+                    has_channel_mapping_object: false,
+                    has_analysis_object: false,
+                    unknown_top_level: false,
+                    root_config: CompactConfig::default(),
+                };
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "schema" => {
+                            state.schema = map.next_value::<Option<Value>>()?.and_then(|v| v.as_str().map(str::to_owned));
+                        }
+                        "config" => {
+                            state.config_present = true;
+                            if let Ok(cfg) = map.next_value::<CompactConfig>() {
+                                state.config_valid_object = true;
+                                state.config = cfg;
+                            }
+                        }
+                        "workorder" => {
+                            if let Ok(workorder) = map.next_value::<CompactWorkorder>() {
+                                state.workorder_is_object = true;
+                                state.workorder = Some(workorder);
+                            }
+                        }
+                        "channel_mapping" => {
+                            state.has_channel_mapping_object = map.next_value::<ObjectOnly>().is_ok();
+                        }
+                        "analysis" => {
+                            state.has_analysis_object = map.next_value::<ObjectOnly>().is_ok();
+                        }
+                        "config_id" => {
+                            state.unknown_top_level = true;
+                            state.root_config.config_id = map.next_value::<Option<Value>>()?;
+                        }
+                        "config_name" => {
+                            state.unknown_top_level = true;
+                            state.root_config.config_name = map.next_value::<Option<Value>>()?;
+                        }
+                        "label" => {
+                            state.unknown_top_level = true;
+                            state.root_config.label = map.next_value::<Option<Value>>()?;
+                        }
+                        "fault_types" => {
+                            state.unknown_top_level = true;
+                            state.root_config.fault_types = map.next_value::<Option<Value>>()?;
+                        }
+                        "selected_channels" => {
+                            state.unknown_top_level = true;
+                            state.root_config.selected_channels = map.next_value::<Option<Value>>()?;
+                        }
+                        "manual_judgment_buttons_visible" => {
+                            state.unknown_top_level = true;
+                            state.root_config.manual_judgment_buttons_visible = map.next_value::<Option<Value>>()?;
+                        }
+                        _ => {
+                            state.unknown_top_level = true;
+                            let _ = map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(CompactSnapshotSeed(Some(state)))
+            }
+        }
+        deserializer.deserialize_any(RootVisitor).or(Ok(CompactSnapshotSeed(None)))
+    }
+}
+
+struct ObjectOnly;
+impl<'de> Deserialize<'de> for ObjectOnly {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        struct ObjectVisitor;
+        impl<'de> Visitor<'de> for ObjectVisitor {
+            type Value = ObjectOnly;
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a JSON object")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> std::result::Result<Self::Value, A::Error> {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(ObjectOnly)
+            }
+        }
+        deserializer.deserialize_map(ObjectVisitor)
+    }
+}
+
+fn frozen_fields(source: Option<&str>, config_id: i64) -> (FrozenFields, bool) {
+    let Some(text) = source else {
+        return (FrozenFields::default(), false);
     };
-    let Some(root) = snapshot.as_object() else {
-        return FrozenFields::default();
+    let Ok(CompactSnapshotSeed(Some(parsed))) = serde_json::from_str::<CompactSnapshotSeed>(text) else {
+        return (FrozenFields::default(), false);
     };
-    let config = match root.get("config") {
-        Some(value) => match value.as_object() {
-            Some(config) => config,
-            None => return FrozenFields::default(),
-        },
-        None => root,
-    };
+    if parsed.config_present && !parsed.config_valid_object {
+        return (FrozenFields::default(), false);
+    }
+    let config = if parsed.config_present { &parsed.config } else { &parsed.root_config };
     if config
-        .get("config_id")
+        .config_id
+        .as_ref()
         .is_some_and(|id| id.as_i64().or_else(|| id.as_str()?.parse().ok()) != Some(config_id))
     {
-        return FrozenFields::default();
+        return (FrozenFields::default(), false);
     }
     let names = config
-        .get("fault_types")
-        .or_else(|| root.get("fault_types"));
+        .fault_types
+        .as_ref()
+        .or(parsed.root_config.fault_types.as_ref());
     let fault_types = names
         .and_then(|names| serde_json::from_value::<Vec<String>>(names.clone()).ok())
         .and_then(|names| crate::fault_types::normalize_fault_types(&names).ok());
-    let workorder = root.get("workorder").and_then(Value::as_object);
-    FrozenFields {
+    let selected_channels = config
+        .selected_channels
+        .as_ref()
+        .and_then(parse_selected_channels);
+    let visible_bool = config
+        .manual_judgment_buttons_visible
+        .as_ref()
+        .and_then(Value::as_bool);
+    let config_name = pick_value_text(config.config_name.as_ref(), config.label.as_ref());
+    let judgment_permitted = parsed.schema.as_deref() == Some("analysis-input/v1")
+        && !parsed.unknown_top_level
+        && parsed.config_present
+        && parsed.config_valid_object
+        && parsed.workorder_is_object
+        && parsed.has_channel_mapping_object
+        && parsed.has_analysis_object
+        && config_id > 0
+        && config.config_id.as_ref().and_then(Value::as_i64) == Some(config_id)
+        && config.config_name.as_ref().and_then(Value::as_str).is_some_and(|name| !name.trim().is_empty() && !name.contains('\0'))
+        && config.fault_types.is_some()
+        && fault_types.is_some()
+        && visible_bool == Some(true);
+
+    let workorder = parsed.workorder.as_ref();
+    let fields = FrozenFields {
         available: true,
-        config_name: pick_text(config, "config_name", "label"),
-        sn: workorder.and_then(|workorder| pick_text(workorder, "sn", "sn_code")),
-        model: workorder.and_then(|workorder| pick_text(workorder, "model", "product_model")),
+        config_name,
+        sn: workorder.and_then(|w| pick_value_text(w.sn.as_ref(), w.sn_code.as_ref())),
+        model: workorder.and_then(|w| pick_value_text(w.model.as_ref(), w.product_model.as_ref())),
+        torque: workorder
+            .and_then(|w| w.torque.as_ref())
+            .and_then(Value::as_f64)
+            .filter(|value| value.is_finite()),
+        torque_source: workorder.and_then(|w| pick_value_text(w.torque_source.as_ref(), w.torque_source_camel.as_ref())),
+        torque_status: workorder.and_then(|w| pick_value_text(w.torque_status.as_ref(), w.torque_status_camel.as_ref())),
         fault_types,
-        manual_judgment_buttons_visible: config
-            .get("manual_judgment_buttons_visible")
-            .and_then(Value::as_bool),
+        selected_channels,
+        manual_judgment_buttons_visible: visible_bool,
+    };
+    (fields, judgment_permitted)
+}
+
+fn parse_selected_channels(value: &Value) -> Option<Vec<u16>> {
+    let items = value.as_array()?;
+    if items.is_empty() || items.len() > 256 {
+        return None;
     }
+    let mut seen = BTreeSet::new();
+    let mut channels = Vec::with_capacity(items.len());
+    for item in items {
+        let ch = item.as_u64().and_then(|n| u16::try_from(n).ok())?;
+        if !seen.insert(ch) {
+            return None;
+        }
+        channels.push(ch);
+    }
+    Some(channels)
+}
+
+fn pick_value_text(primary: Option<&Value>, alternate: Option<&Value>) -> Option<String> {
+    [primary, alternate].into_iter().flatten().find_map(|value| {
+        bounded_text(value.as_str()?, MAX_SHORT_TEXT_BYTES).map(|text| text.trim().to_owned())
+    })
 }
 
 fn bounded_text(text: &str, limit: usize) -> Option<&str> {
     (!text.trim().is_empty() && text.len() <= limit && !text.contains('\0')).then_some(text)
-}
-
-fn pick_text(
-    map: &serde_json::Map<String, Value>,
-    primary: &str,
-    alternate: &str,
-) -> Option<String> {
-    [primary, alternate].into_iter().find_map(|name| {
-        bounded_text(map.get(name)?.as_str()?, MAX_SHORT_TEXT_BYTES)
-            .map(|text| text.trim().to_owned())
-    })
 }
 
 fn snapshot(
@@ -628,16 +1034,30 @@ fn snapshot(
         None
     };
 
+    if cancelled() {
+        return Err(cancelled_error());
+    }
+    for run in &rows {
+        run.cursor()?;
+    }
+    let run_ids: Vec<&str> = rows.iter().map(|run| run.run_id.as_str()).collect();
+    let mut audios = audios_for_runs(&tx, &run_ids)?;
+    if cancelled() {
+        return Err(cancelled_error());
+    }
+    let mut latest_attempts = attempts_for_runs(&tx, &run_ids, &audios, false)?;
+    if cancelled() {
+        return Err(cancelled_error());
+    }
+    let mut successful_attempts = attempts_for_runs(&tx, &run_ids, &audios, true)?;
     let mut projected = Vec::with_capacity(rows.len());
     for run in rows {
         if cancelled() {
             return Err(cancelled_error());
         }
-        run.cursor()?;
-        let audio = audio_for_run(&tx, &run.run_id)?;
-        let audio_id = audio.as_ref().map(|audio| audio.audio_id.as_str());
-        let latest_attempt = attempt_for_run(&tx, &run.run_id, audio_id, false)?;
-        let latest_successful_attempt = attempt_for_run(&tx, &run.run_id, audio_id, true)?;
+        let audio = audios.remove(&run.run_id);
+        let latest_attempt = latest_attempts.remove(&run.run_id);
+        let latest_successful_attempt = successful_attempts.remove(&run.run_id);
         projected.push(ProjectedRun {
             run,
             audio,
@@ -649,6 +1069,77 @@ fn snapshot(
     Ok((version, projected, next_cursor))
 }
 
+fn push_archive_filters(archive: &ArchiveFilters, filters: &mut Vec<String>, args: &mut Vec<SqlValue>) {
+    if let Some(values) = &archive.judgments {
+        let conditions: Vec<_> = values
+            .iter()
+            .map(|value| match value.as_str() {
+                "PASS" => "judgment='PASS'",
+                "FAIL" => "judgment='FAIL'",
+                _ => "judgment IS NULL",
+            })
+            .collect();
+        filters.push(if conditions.is_empty() {
+            "0".into()
+        } else {
+            format!("({})", conditions.join(" OR "))
+        });
+    }
+    if let Some(judgment) = archive.judgment.as_deref() {
+        if judgment == "unjudged" {
+            filters.push("judgment IS NULL".into());
+        } else {
+            filters.push("judgment=? COLLATE BINARY".into());
+            args.push(SqlValue::Text(judgment.into()));
+        }
+    }
+    if let Some(value) = &archive.fault_type {
+        let mut conditions = vec!["instr(lower(coalesce(fault_type,'')),lower(?))>0"];
+        let needle = value.to_ascii_lowercase();
+        if "良品".contains(&needle) {
+            conditions.push("judgment='PASS'");
+        }
+        if ["不良", "ng", "不良（ng）", "不良(ng)"]
+            .iter()
+            .any(|name| name.contains(&needle))
+        {
+            conditions.push("(judgment='FAIL' AND trim(coalesce(fault_type,''))='')");
+        }
+        filters.push(format!("({})", conditions.join(" OR ")));
+        args.push(SqlValue::Text(value.clone()));
+    }
+    for (value, condition) in [
+        (&archive.accepted_from_utc, "accepted_at COLLATE BINARY>=?"),
+        (&archive.accepted_before_utc, "accepted_at COLLATE BINARY<?"),
+    ] {
+        if let Some(value) = value {
+            filters.push(condition.into());
+            args.push(SqlValue::Text(value.clone()));
+        }
+    }
+    for (value, primary, legacy, exact) in [
+        (&archive.sn, "sn", "sn_code", false),
+        (&archive.model, "model", "product_model", false),
+        (&archive.model_exact, "model", "product_model", true),
+    ] {
+        if let Some(value) = value {
+            let field = format!(
+                "CASE WHEN typeof(config_snapshot_json)='text'
+                     AND length(CAST(config_snapshot_json AS BLOB))<=? AND json_valid(config_snapshot_json)
+                     THEN coalesce(json_extract(config_snapshot_json,'$.workorder.{primary}'),
+                          json_extract(config_snapshot_json,'$.workorder.{legacy}')) END"
+            );
+            filters.push(if exact {
+                format!("({field})=? COLLATE NOCASE")
+            } else {
+                format!("instr(lower({field}),lower(?))>0")
+            });
+            args.push(SqlValue::Integer(MAX_SNAPSHOT_BYTES));
+            args.push(SqlValue::Text(value.clone()));
+        }
+    }
+}
+
 fn run_page(tx: &Transaction<'_>, query: &Query) -> Result<Vec<RunRow>> {
     if query.archive.is_none() && query.selected.is_empty() {
         return Ok(Vec::new());
@@ -657,60 +1148,7 @@ fn run_page(tx: &Transaction<'_>, query: &Query) -> Result<Vec<RunRow>> {
     let mut args = Vec::with_capacity(query.selected.len() + 4);
     args.push(SqlValue::Integer(MAX_SNAPSHOT_BYTES));
     if let Some(archive) = &query.archive {
-        if let Some(values) = &archive.judgments {
-            let conditions: Vec<_> = values.iter().map(|value| match value.as_str() {
-                "PASS" => "judgment='PASS'",
-                "FAIL" => "judgment='FAIL'",
-                _ => "judgment IS NULL",
-            }).collect();
-            filters.push(if conditions.is_empty() { "0".into() }
-                else { format!("({})", conditions.join(" OR ")) });
-        }
-        if let Some(judgment) = archive.judgment.as_deref() {
-            if judgment == "unjudged" {
-                filters.push("judgment IS NULL".into());
-            } else {
-                filters.push("judgment=? COLLATE BINARY".into());
-                args.push(SqlValue::Text(judgment.into()));
-            }
-        }
-        if let Some(value) = &archive.fault_type {
-            let mut conditions = vec!["instr(lower(coalesce(fault_type,'')),lower(?))>0"];
-            let needle = value.to_ascii_lowercase();
-            if "良品".contains(&needle) { conditions.push("judgment='PASS'"); }
-            if ["不良", "ng", "不良（ng）", "不良(ng)"].iter().any(|name| name.contains(&needle)) {
-                conditions.push("(judgment='FAIL' AND trim(coalesce(fault_type,''))='')");
-            }
-            filters.push(format!("({})", conditions.join(" OR ")));
-            args.push(SqlValue::Text(value.clone()));
-        }
-        for (value, condition) in [
-            (&archive.accepted_from_utc, "accepted_at COLLATE BINARY>=?"),
-            (&archive.accepted_before_utc, "accepted_at COLLATE BINARY<?"),
-        ] {
-            if let Some(value) = value {
-                filters.push(condition.into());
-                args.push(SqlValue::Text(value.clone()));
-            }
-        }
-        for (value, primary, legacy, exact) in [
-            (&archive.sn, "sn", "sn_code", false),
-            (&archive.model, "model", "product_model", false),
-            (&archive.model_exact, "model", "product_model", true),
-        ] {
-            if let Some(value) = value {
-                let field = format!(
-                    "CASE WHEN typeof(config_snapshot_json)='text'
-                         AND length(CAST(config_snapshot_json AS BLOB))<=? AND json_valid(config_snapshot_json)
-                         THEN coalesce(json_extract(config_snapshot_json,'$.workorder.{primary}'),
-                              json_extract(config_snapshot_json,'$.workorder.{legacy}')) END"
-                );
-                filters.push(if exact { format!("({field})=? COLLATE NOCASE") }
-                    else { format!("instr(lower({field}),lower(?))>0") });
-                args.push(SqlValue::Integer(MAX_SNAPSHOT_BYTES));
-                args.push(SqlValue::Text(value.clone()));
-            }
-        }
+        push_archive_filters(archive, &mut filters, &mut args);
     } else {
         let placeholders = vec!["?"; query.selected.len()].join(",");
         filters.push(format!("config_id IN ({placeholders})"));
@@ -736,6 +1174,99 @@ fn run_page(tx: &Transaction<'_>, query: &Query) -> Result<Vec<RunRow>> {
         .query_map(params_from_iter(&args), RunRow::read)
         .map_err(db_error)?;
     rows.collect::<rusqlite::Result<Vec<_>>>().map_err(db_error)
+}
+
+fn audios_for_runs(tx: &Transaction<'_>, run_ids: &[&str]) -> Result<HashMap<String, AudioRow>> {
+    if run_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let placeholders = vec!["?"; run_ids.len()].join(",");
+    let sql = format!(
+        "SELECT run_id,audio_id,source_kind,container_format,sample_rate_hz,channel_count,
+            frame_count,duration_ms,closed_verified_at
+         FROM main.audio WHERE run_id COLLATE BINARY IN ({placeholders})"
+    );
+    let mut stmt = tx.prepare(&sql).map_err(db_error)?;
+    let mut rows = stmt.query(params_from_iter(run_ids.iter().copied())).map_err(db_error)?;
+    let mut result = HashMap::with_capacity(run_ids.len());
+    while let Some(row) = rows.next().map_err(db_error)? {
+        let run_id: String = row.get(0).map_err(db_error)?;
+        let audio = AudioRow {
+            audio_id: row.get(1).map_err(db_error)?,
+            source_kind: row.get(2).map_err(db_error)?,
+            container_format: row.get(3).map_err(db_error)?,
+            sample_rate_hz: row.get(4).map_err(db_error)?,
+            channel_count: row.get(5).map_err(db_error)?,
+            frame_count: row.get::<_, u64>(6).map_err(db_error)?.to_string(),
+            duration_ms: row.get::<_, u64>(7).map_err(db_error)?.to_string(),
+            closed_verified_at: row.get(8).map_err(db_error)?,
+        };
+        if result.insert(run_id, audio).is_some() {
+            return Err(("RUN_HISTORY_SCHEMA", "同一运行存在多条音频凭据".into()));
+        }
+    }
+    Ok(result)
+}
+
+fn attempts_for_runs(
+    tx: &Transaction<'_>,
+    run_ids: &[&str],
+    audios: &HashMap<String, AudioRow>,
+    successful: bool,
+) -> Result<HashMap<String, AttemptRow>> {
+    if run_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let placeholders = vec!["?"; run_ids.len()].join(",");
+    let (state_filter, order) = if successful {
+        ("AND state='SUCCEEDED'", "terminal_at DESC,attempt_id DESC")
+    } else {
+        ("", "queued_at DESC,attempt_id DESC")
+    };
+    let sql = format!(
+        "SELECT run_id,attempt_id,audio_id,attempt_kind,state,judgment,error_code,queued_at,started_at,
+            terminal_at,result_payload_json IS NOT NULL,
+            CASE WHEN ? AND typeof(result_payload_json)='text' AND length(CAST(result_payload_json AS BLOB))<=?
+                 THEN result_payload_json END
+         FROM main.analysis_attempt
+         WHERE run_id COLLATE BINARY IN ({placeholders}) {state_filter}
+         ORDER BY run_id COLLATE BINARY,{order}"
+    );
+    let mut args = Vec::with_capacity(run_ids.len() + 2);
+    args.push(SqlValue::Integer(i64::from(successful)));
+    args.push(SqlValue::Integer(crate::develop_run_judgment::MAX_DB_RESULT_BYTES));
+    args.extend(run_ids.iter().map(|id| SqlValue::Text((*id).to_owned())));
+    let mut stmt = tx.prepare(&sql).map_err(db_error)?;
+    let mut rows = stmt.query(params_from_iter(args)).map_err(db_error)?;
+    let mut result = HashMap::with_capacity(run_ids.len());
+    while let Some(row) = rows.next().map_err(db_error)? {
+        let run_id: String = row.get(0).map_err(db_error)?;
+        if result.contains_key(&run_id) {
+            continue;
+        }
+        let audio_id: String = row.get(2).map_err(db_error)?;
+        let audio_matches_run = audios
+            .get(&run_id)
+            .is_some_and(|audio| audio.audio_id == audio_id);
+        result.insert(
+            run_id,
+            AttemptRow {
+                attempt_id: row.get(1).map_err(db_error)?,
+                audio_id,
+                attempt_kind: row.get(3).map_err(db_error)?,
+                state: row.get(4).map_err(db_error)?,
+                judgment: row.get(5).map_err(db_error)?,
+                error_code: row.get(6).map_err(db_error)?,
+                queued_at: row.get(7).map_err(db_error)?,
+                started_at: row.get(8).map_err(db_error)?,
+                terminal_at: row.get(9).map_err(db_error)?,
+                has_result_payload: row.get(10).map_err(db_error)?,
+                audio_matches_run,
+                stored_result: row.get(11).map_err(db_error)?,
+            },
+        );
+    }
+    Ok(result)
 }
 
 fn audio_for_run(tx: &Transaction<'_>, run_id: &str) -> Result<Option<AudioRow>> {
@@ -1110,5 +1641,83 @@ mod tests {
             "RUN_HISTORY_CANCELLED"
         );
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn batched_snapshot_matches_multi_attempt_runs_and_caches_verified_summaries() {
+        const RUN_A: &str = "00000000-0000-4000-8000-000000000401";
+        const RUN_B: &str = "00000000-0000-4000-8000-000000000402";
+        const AUDIO_A: &str = "00000000-0000-4000-8000-000000000501";
+        const ATTEMPT_A1: &str = "00000000-0000-4000-8000-000000000601";
+        const ATTEMPT_A2: &str = "00000000-0000-4000-8000-000000000602";
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("run_v2.db");
+        let conn = run_fixture(&path);
+        let config = json!({
+            "schema": "analysis-input/v1",
+            "config": {
+                "config_id": 7,
+                "config_name": "批量测试",
+                "selected_channels": [2, 5],
+                "fault_types": ["异响"],
+                "manual_judgment_buttons_visible": true
+            },
+            "workorder": {"sn": "SN-BATCH-1", "model": "M-BATCH"},
+            "channel_mapping": {"schema": "audio-channel-map/v1", "channel_order": [2, 5]},
+            "analysis": {"noise": vec![0.0; 64]}
+        });
+        record(&conn, RUN_A, 7, "2026-11-22T00:00:05.000000Z", &config);
+        record(&conn, RUN_B, 7, "2026-11-22T00:00:04.000000Z", &config);
+        conn.execute(
+            "INSERT INTO audio VALUES(?1,?2,'CAPTURED_AUDIO','WAV_PCM',48000,2,144000,3000,'2026-11-22T00:00:05.000000Z','a.wav')",
+            params![AUDIO_A, RUN_A],
+        ).unwrap();
+
+        let payload = json!({"judgment":"PASS","result":{
+            "displayed_config_id":7,
+            "summary_payload":{"rows":[
+                {"item_key":"spl","actual_display":"66.50 dB SPL","status":"PASS"},
+                {"item_key":"spl_average","actual_display":"61.00 dB SPL"}
+            ]}
+        }}).to_string();
+        let digest = format!("{:x}", Sha256::digest(payload.as_bytes()));
+        let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(payload.as_bytes()).unwrap();
+        let compressed = encoder.finish().unwrap();
+        let result_dir = root.path().join("run_results");
+        fs::create_dir(&result_dir).unwrap();
+        let artifact_file = result_dir.join(format!("{ATTEMPT_A1}.{digest}.json.zlib"));
+        fs::write(&artifact_file, &compressed).unwrap();
+        let reference = json!({"schema":"analysis-result-artifact/v1","codec":"zlib",
+            "artifact_file":format!("{ATTEMPT_A1}.{digest}.json.zlib"),
+            "sha256":digest,"compressed_bytes":compressed.len(),"uncompressed_bytes":payload.len(),"judgment":"PASS"}).to_string();
+        conn.execute_batch(&format!(
+            "INSERT INTO analysis_attempt VALUES('{ATTEMPT_A1}','{RUN_A}','{AUDIO_A}','INITIAL','SUCCEEDED','PASS',NULL,'2026-11-22T00:00:05.000000Z','2026-11-22T00:00:05.000000Z','2026-11-22T00:00:06.000000Z','{}');
+             INSERT INTO analysis_attempt VALUES('{ATTEMPT_A2}','{RUN_A}','{AUDIO_A}','REANALYSIS','FAILED',NULL,'ERR','2026-11-22T00:00:07.000000Z',NULL,'2026-11-22T00:00:08.000000Z',NULL);",
+            reference.replace('\'', "''")
+        )).unwrap();
+
+        let params = json!({"config_ids":["7"],"include_summaries":true});
+        let first = list(&path, &params).unwrap();
+        assert_eq!(first["entries"].as_array().unwrap().len(), 2);
+        assert_eq!(first["entries"][0]["run_id"], RUN_A);
+        assert_eq!(first["entries"][0]["selected_channels"], json!([2, 5]));
+        assert_eq!(first["entries"][0]["manual_judgment_target_available"], true);
+        assert_eq!(first["entries"][0]["latest_attempt"]["attempt_id"], ATTEMPT_A2);
+        assert_eq!(first["entries"][0]["latest_successful_attempt"]["attempt_id"], ATTEMPT_A1);
+        assert_eq!(first["entries"][0]["summary_payload"]["rows"][0]["actual_display"], "66.50 dB SPL");
+        assert_eq!(first["entries"][1]["run_id"], RUN_B);
+        assert_eq!(first["entries"][1]["audio"], Value::Null);
+
+        // Age cache settle window by waiting past CARD_SUMMARY_SETTLE_WINDOW, populate cache, then delete artifact.
+        std::thread::sleep(Duration::from_millis(75));
+        let cached_populate = list(&path, &params).unwrap();
+        assert_eq!(cached_populate["entries"][0]["summary_payload"]["rows"][0]["actual_display"], "66.50 dB SPL");
+        let cached_hit = list(&path, &params).unwrap();
+        assert_eq!(cached_hit["entries"][0]["summary_payload"], cached_populate["entries"][0]["summary_payload"]);
+
+        fs::remove_file(&artifact_file).unwrap();
+        let after_delete = list(&path, &params).unwrap();
+        assert!(after_delete["entries"][0].get("summary_payload").is_none());
     }
 }

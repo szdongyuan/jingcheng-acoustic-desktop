@@ -33,3 +33,11 @@ windows-sys = { version = "0.61", features = ["Wdk_Foundation", "Wdk_Storage_Fil
 [patch.crates-io]
 cpal = { path = "vendor/cpal" }
 asio-sys = { path = "vendor/asio-sys" }
+
+[profile.dev]
+opt-level = 2
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 3
+debug = 0

@@ -32,10 +32,12 @@ struct Progress {
     stopped: AtomicBool,
     native_failure: OnceLock<Arc<AtomicBool>>,
     has_input: AtomicBool,
+    published_frames: AtomicU64,
     rendered_frames: AtomicU64,
     non_silent_frames: AtomicU64,
     dropped_frames: AtomicU64,
     underruns: AtomicU64,
+    discontinuities: AtomicU64,
 }
 
 /// The lifetime of the logical PCM tap, independent of native stream teardown.
@@ -86,11 +88,21 @@ impl LiveMonitorControl {
             underruns: self.0.underruns.load(Ordering::Relaxed),
         }
     }
+
+    pub fn published_frames(&self) -> u64 {
+        self.0.published_frames.load(Ordering::Acquire)
+    }
+
+    pub fn discontinuities(&self) -> u64 {
+        self.0.discontinuities.load(Ordering::Relaxed)
+    }
+
     fn count_dropped(&self, frames: usize) {
         if frames != 0 {
             self.0
                 .dropped_frames
                 .fetch_add(frames as u64, Ordering::Relaxed);
+            self.0.discontinuities.fetch_add(1, Ordering::Relaxed);
         }
     }
 }
@@ -111,6 +123,9 @@ pub struct LiveMonitorReceiver {
     control: LiveMonitorControl,
     gain: f32,
     prebuffer_frames: usize,
+    fade_in_total: usize,
+    fade_in_pos: usize,
+    max_age: Duration,
     queued: VecDeque<Packet>,
     queued_frames: usize,
     offset: usize,
@@ -125,15 +140,62 @@ pub fn live_monitor_channel(
     source_channel: usize,
     gain_db: f64,
 ) -> Result<(LiveMonitorSender, LiveMonitorReceiver, LiveMonitorControl), String> {
+    live_monitor_channel_with_config(
+        sample_rate,
+        input_channels,
+        source_channel,
+        gain_db,
+        CAPACITY_MS,
+        PREBUFFER_MS,
+        0,
+        MAX_AGE,
+    )
+}
+
+/// Allocate a bounded packet pool with custom ring capacity, prebuffer, and fade-in ramp.
+pub fn live_monitor_channel_with_options(
+    sample_rate: u32,
+    input_channels: usize,
+    source_channel: usize,
+    gain_db: f64,
+    capacity_ms: usize,
+    prebuffer_ms: usize,
+    fade_in_ms: usize,
+) -> Result<(LiveMonitorSender, LiveMonitorReceiver, LiveMonitorControl), String> {
+    if capacity_ms == 0 || capacity_ms > 5_000 || prebuffer_ms > capacity_ms || fade_in_ms > 5_000 {
+        return Err("音频监听缓冲或淡入参数无效".into());
+    }
+    live_monitor_channel_with_config(
+        sample_rate,
+        input_channels,
+        source_channel,
+        gain_db,
+        capacity_ms,
+        prebuffer_ms,
+        fade_in_ms,
+        Duration::from_millis(capacity_ms.saturating_add(100) as u64),
+    )
+}
+
+fn live_monitor_channel_with_config(
+    sample_rate: u32,
+    input_channels: usize,
+    source_channel: usize,
+    gain_db: f64,
+    capacity_ms: usize,
+    prebuffer_ms: usize,
+    fade_in_ms: usize,
+    max_age: Duration,
+) -> Result<(LiveMonitorSender, LiveMonitorReceiver, LiveMonitorControl), String> {
     if !(1..=MAX_SAMPLE_RATE).contains(&sample_rate)
         || source_channel >= input_channels
-        || !(-60.0..=24.0).contains(&gain_db)
+        || !(-60.0..=35.0).contains(&gain_db)
     {
         return Err("音频监听通道、采样率或增益无效".into());
     }
     let rate = sample_rate as usize;
     let packet_frames = rate.div_ceil(200).min(MAX_PACKET_FRAMES);
-    let slots = (rate * CAPACITY_MS)
+    let slots = (rate * capacity_ms)
         .div_ceil(1000)
         .div_ceil(packet_frames)
         .max(2);
@@ -177,7 +239,10 @@ pub fn live_monitor_channel(
             ready: ready_rx,
             control: control.clone(),
             gain: 10.0_f64.powf(gain_db / 20.0) as f32,
-            prebuffer_frames: (rate * PREBUFFER_MS).div_ceil(1000),
+            prebuffer_frames: (rate * prebuffer_ms).div_ceil(1000),
+            fade_in_total: (rate * fade_in_ms).div_ceil(1000),
+            fade_in_pos: 0,
+            max_age,
             queued,
             queued_frames: 0,
             offset: 0,
@@ -189,15 +254,19 @@ pub fn live_monitor_channel(
 }
 
 impl LiveMonitorSender {
-    pub(super) fn matches_source(&self, sample_rate: u32, input_channels: usize) -> bool {
+    pub fn matches_source(&self, sample_rate: u32, input_channels: usize) -> bool {
         self.sample_rate == sample_rate && self.input_channels == input_channels
     }
 
-    pub(super) fn stop(&self) {
+    pub fn stop(&self) {
         self.control.stop();
     }
 
-    pub(super) fn publish(&mut self, start_frame: u64, observed_at: Instant, pcm: &[f32]) {
+    pub fn is_stopped(&self) -> bool {
+        self.control.is_stopped()
+    }
+
+    pub fn publish(&mut self, start_frame: u64, observed_at: Instant, pcm: &[f32]) {
         if self.control.is_stopped() || pcm.is_empty() || pcm.len() % self.input_channels != 0 {
             return;
         }
@@ -236,6 +305,7 @@ impl LiveMonitorSender {
             }
             packet.frames += take;
             if packet.frames == packet.samples.len() {
+                let pushed_frames = packet.frames as u64;
                 if let Err(PushError::Full(mut packet)) = self.ready.push(packet) {
                     // The fixed pool cannot fill `ready` while the sender
                     // holds a packet. Keep ownership even on failure.
@@ -245,6 +315,10 @@ impl LiveMonitorSender {
                     self.pending = Some(packet);
                     return;
                 }
+                self.control
+                    .0
+                    .published_frames
+                    .fetch_add(pushed_frames, Ordering::Release);
                 let has_input = &self.control.0.has_input;
                 if !has_input.load(Ordering::Relaxed) {
                     has_input.store(true, Ordering::Release);
@@ -303,8 +377,15 @@ impl LiveMonitorReceiver {
                 .chunks_exact_mut(output_channels)
                 .zip(&packet.samples[self.offset..self.offset + take])
             {
+                let sample_gain = if self.fade_in_pos < self.fade_in_total {
+                    let factor = self.fade_in_pos as f32 / self.fade_in_total as f32;
+                    self.fade_in_pos += 1;
+                    self.gain * factor
+                } else {
+                    self.gain
+                };
                 let value = if sample.is_finite() {
-                    (sample * self.gain).clamp(-1.0, 1.0)
+                    (sample * sample_gain).clamp(-1.0, 1.0)
                 } else {
                     0.0
                 };
@@ -330,6 +411,8 @@ impl LiveMonitorReceiver {
         self.playing = written == requested;
         if !self.playing {
             self.control.0.underruns.fetch_add(1, Ordering::Relaxed);
+            self.control.0.discontinuities.fetch_add(1, Ordering::Relaxed);
+            self.fade_in_pos = 0;
         }
         self.control
             .0
@@ -346,19 +429,21 @@ impl LiveMonitorReceiver {
         while self
             .queued
             .front()
-            .is_some_and(|packet| expired(packet, now))
+            .is_some_and(|packet| expired(packet, now, self.max_age))
         {
             self.discard_front();
             self.playing = false;
+            self.fade_in_pos = 0;
         }
         for _ in 0..self.ready.buffer().capacity() {
             let Ok(packet) = self.ready.pop() else {
                 break;
             };
-            if expired(&packet, now) {
+            if expired(&packet, now, self.max_age) {
                 self.control.count_dropped(packet.frames);
                 self.recycle(packet);
                 self.playing = false;
+                self.fade_in_pos = 0;
                 continue;
             }
             if self
@@ -367,10 +452,16 @@ impl LiveMonitorReceiver {
             {
                 // Leave time to prebuffer again. Never splice disparate input
                 // intervals into one callback to cover a missing packet.
+                let mut cleared = false;
                 while !self.queued.is_empty() {
                     self.discard_front();
+                    cleared = true;
+                }
+                if !cleared {
+                    self.control.0.discontinuities.fetch_add(1, Ordering::Relaxed);
                 }
                 self.playing = false;
+                self.fade_in_pos = 0;
             }
             self.expected_next = Some(packet.end_frame());
             self.queued_frames += packet.frames;
@@ -406,8 +497,8 @@ impl Drop for LiveMonitorReceiver {
     }
 }
 
-fn expired(packet: &Packet, now: Instant) -> bool {
-    now.saturating_duration_since(packet.observed_at) >= MAX_AGE
+fn expired(packet: &Packet, now: Instant, max_age: Duration) -> bool {
+    now.saturating_duration_since(packet.observed_at) >= max_age
 }
 
 #[cfg(test)]
@@ -544,5 +635,42 @@ mod tests {
             assert_eq!(output, [sample; 160]);
             assert_eq!(control.snapshot().dropped_frames, 4);
         }
+    }
+
+    #[test]
+    fn options_support_500ms_buffer_60ms_prebuffer_50ms_fade_in_and_35db_gain_cap() {
+        assert!(live_monitor_channel_with_options(1000, 1, 0, 36.0, 500, 60, 50).is_err());
+        let (mut tx, mut rx, control) =
+            live_monitor_channel_with_options(1000, 2, 1, 35.0, 500, 60, 50).unwrap();
+        assert!(tx.matches_source(1000, 2));
+        assert!(!tx.is_stopped());
+
+        let base = Instant::now();
+        // Send 59 frames (one short of 60ms prebuffer at 1kHz, packet_frames = 5 -> 55 published < 60).
+        let input: Vec<f32> = (0..120).flat_map(|_| [0.0_f32, 0.01_f32]).collect();
+        tx.publish(0, base, &input[..59 * 2]);
+        assert_eq!(control.published_frames(), 55);
+        let mut output = [9.0_f32; 50];
+        assert_eq!(rx.fill_at(&mut output, 1, base), 0);
+        assert_eq!(output, [0.0; 50]);
+
+        // Publish remainder so prebuffer >= 60 is met, and advance clock >200ms (still < 600ms max_age!).
+        tx.publish(59, base, &input[59 * 2..]);
+        assert_eq!(control.published_frames(), 120);
+        let later = base + Duration::from_millis(350);
+        assert_eq!(rx.fill_at(&mut output, 1, later), 50);
+        // Frame 0 starts at factor 0.0 (silence), frame 25 is 0.5 * 10^(35/20) * 0.01 (~0.281),
+        // and all samples saturate cleanly at +/-1.0.
+        assert_eq!(output[0], 0.0);
+        let expected_mid = (0.01_f32 * (10.0_f64.powf(35.0 / 20.0) as f32) * 0.5).clamp(-1.0, 1.0);
+        assert!((output[25] - expected_mid).abs() < 1e-5);
+        assert_eq!(control.discontinuities(), 0);
+
+        // Trigger a gap to verify discontinuity counter & fade-in reset on recovery.
+        tx.publish(200, later, &input);
+        let mut small = [0.0_f32; 20];
+        assert_eq!(rx.fill_at(&mut small, 1, later), 20);
+        assert_eq!(small[0], 0.0);
+        assert!(control.discontinuities() >= 1);
     }
 }

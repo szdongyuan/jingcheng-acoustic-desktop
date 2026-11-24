@@ -1,0 +1,619 @@
+/* Acquisition hardware spreadsheet table & calibration modal modeled on microphone-scan-studio */
+
+.develop-audio-hardware-page {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  padding: 10px 12px;
+  gap: 8px;
+}
+
+.audio-hardware-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  min-height: 28px;
+}
+
+.audio-hardware-toolbar-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.audio-hardware-toolbar-left h2 {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--ind-ink, #1c2e49);
+}
+
+.audio-hardware-count {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 10px;
+  background: #eaf0f7;
+  color: #36506e;
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.audio-hardware-toolbar-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.audio-table-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  border: 1px solid #d6dee8;
+  border-radius: 4px;
+  background: #ffffff;
+}
+
+.audio-table {
+  table-layout: fixed;
+  border-collapse: collapse;
+  font-size: 12px;
+  color: #1c2e49;
+}
+
+.audio-table th {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  height: 28px;
+  padding: 3px 6px;
+  border: 1px solid #d6dee8;
+  border-top: 0;
+  background: #e9eef5;
+  color: #233a57;
+  font-weight: 600;
+  text-align: left;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  cursor: grab;
+  touch-action: none;
+  user-select: none;
+}
+
+.audio-table th:first-child,
+.audio-table td:first-child {
+  border-left: 0;
+}
+
+.audio-table th:focus-visible {
+  outline: 2px solid #3278bd;
+  outline-offset: -2px;
+}
+
+.audio-table td {
+  height: 30px;
+  padding: 2px 5px;
+  border: 1px solid #d6dee8;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  vertical-align: middle;
+  background: #ffffff;
+}
+
+.audio-table tbody tr:hover:not(.audio-blank-row) td {
+  background: #f6f9fd;
+}
+
+.audio-table tbody tr.audio-draft-row td {
+  background: #f4f8ff;
+}
+
+.audio-table tbody tr:focus-visible {
+  outline: 2px solid #3278bd;
+  outline-offset: -2px;
+}
+
+.audio-table input:not([type='checkbox']),
+.audio-table select {
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  height: 23px;
+  min-height: 23px;
+  padding: 1px 5px;
+  border: 1px solid #cfd8e4;
+  border-radius: 2px;
+  background: #ffffff;
+  color: #1c2e49;
+  font-size: 12px;
+  text-overflow: ellipsis;
+}
+
+.audio-table input:not([type='checkbox']):focus-visible,
+.audio-table select:focus-visible {
+  outline: 2px solid #3278bd;
+  outline-offset: -1px;
+}
+
+.audio-table button {
+  height: 23px;
+  min-height: 23px;
+  padding: 1px 7px;
+  font-size: 12px;
+  white-space: nowrap;
+  border-radius: 3px;
+}
+
+.audio-column-resize {
+  position: absolute;
+  right: 0;
+  top: 0;
+  bottom: 0;
+  width: 7px;
+  cursor: col-resize;
+  touch-action: none;
+  user-select: none;
+}
+
+.audio-column-resize:hover,
+.audio-column-resize:focus-visible {
+  background: #3278bd55;
+  outline: 1px solid #3278bd;
+  outline-offset: -1px;
+}
+
+.audio-table .audio-calibration {
+  white-space: nowrap;
+}
+
+.audio-table .audio-calibration > span {
+  margin-right: 4px;
+}
+
+.audio-number-unit {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  min-width: 0;
+}
+
+.audio-number-unit > span {
+  flex-shrink: 0;
+  color: #5b6a7e;
+  font-size: 11px;
+}
+
+.audio-table .audio-disabled td {
+  background: #f2f4f7;
+  color: #68768a;
+}
+
+.audio-table .calibration-button {
+  flex: none;
+  border: 1px solid #91aac5;
+  border-radius: 3px;
+  background: #eaf2fc;
+  color: #234d7b;
+}
+
+.audio-table .calibration-button.calibration-unset {
+  border: 1px dashed #c74747;
+  background: #fff2f2;
+  color: #a82f2f;
+}
+
+.audio-table .calibration-button.calibration-review {
+  border: 1px solid #a96c1c;
+  background: #fff5df;
+  color: #805010;
+}
+
+.audio-table .calibration-button:hover:not(:disabled) {
+  filter: brightness(0.96);
+}
+
+.audio-status-cell {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 5px;
+  min-width: 0;
+}
+
+.audio-status-ok {
+  color: #1f6b43;
+  font-weight: 600;
+}
+
+.audio-warning {
+  color: #9a5b14;
+  font-weight: 600;
+}
+
+.audio-error-text {
+  color: #b42318;
+  font-weight: 600;
+}
+
+.audio-muted {
+  color: #6c7a8e;
+}
+
+.audio-row-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.audio-rate-unit {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  min-width: 0;
+}
+
+.audio-rate-unit > input {
+  flex: 1;
+  min-width: 0;
+}
+
+.audio-rate-unit > span {
+  flex: none;
+  color: #6c7a8e;
+  font-size: 11px;
+}
+
+.audio-blank-row td {
+  height: 30px;
+  background: #fafbfd;
+  cursor: context-menu;
+}
+
+.audio-blank-row:hover td {
+  background: #f1f6fc;
+}
+
+.audio-blank-hint {
+  color: #8c99ac;
+  font-size: 11px;
+}
+
+.audio-context-menu {
+  position: fixed;
+  z-index: 1200;
+  min-width: 132px;
+  max-width: calc(100vw - 16px);
+  padding: 4px;
+  background: #ffffff;
+  border: 1px solid #aebfd2;
+  border-radius: 4px;
+  box-shadow: 0 6px 20px rgba(27, 48, 67, 0.18);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.audio-context-menu button {
+  width: 100%;
+  justify-content: flex-start;
+  text-align: left;
+  border: 0;
+  border-radius: 3px;
+  background: transparent;
+  color: #243349;
+  padding: 5px 8px;
+  min-height: 26px;
+  font-size: 12px;
+}
+
+.audio-context-menu button:hover:not(:disabled) {
+  background: #eaf1fb;
+  color: #1c4a86;
+}
+
+.audio-context-menu button.audio-menu-danger:not(:disabled) {
+  color: #a82f2f;
+}
+
+.audio-context-menu button.audio-menu-danger:hover:not(:disabled) {
+  background: #fff1f1;
+}
+
+.audio-column-menu {
+  width: 190px;
+  max-height: calc(100vh - 16px);
+  overflow-y: auto;
+}
+
+.audio-note-dialog {
+  width: 430px;
+  max-width: calc(100vw - 24px);
+}
+
+.audio-note-context {
+  overflow-wrap: anywhere;
+  margin: 0;
+  color: #51667d;
+  font-size: 12px;
+}
+
+.audio-note-label {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 12px;
+  color: #34445c;
+}
+
+.audio-note-label textarea {
+  min-height: 90px;
+  resize: vertical;
+  width: 100%;
+}
+
+/* Calibration modal modeled strictly on microphone-scan-studio */
+.calibration-dialog {
+  width: min(760px, calc(100vw - 32px));
+  max-width: calc(100vw - 32px);
+  max-height: calc(100dvh - 32px);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.calibration-channel-selector {
+  padding: 16px 16px 0;
+}
+
+.calibration-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12px;
+  color: #4b5d75;
+  min-width: 0;
+}
+
+.calibration-field-label {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 6px;
+}
+
+.calibration-unit {
+  font-size: 11px;
+  color: #7c899c;
+}
+
+.calibration-field select,
+.calibration-field input {
+  height: 28px;
+  font-size: 12px;
+}
+
+.calibration-main {
+  min-width: 0;
+  padding: 12px 16px 16px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.calibration-context {
+  color: #5c6e7a;
+  font-size: 12px;
+  margin: 0 0 4px;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.calibration-rebind-inline {
+  margin-left: 4px;
+}
+
+.calibration-summary-block p {
+  margin: 2px 0;
+  font-size: 13px;
+  color: #1c2e49;
+  font-variant-numeric: tabular-nums;
+}
+
+.calibration-waveform {
+  display: block;
+  width: 100%;
+  height: 140px;
+  border: 1px solid #dce5ea;
+  margin-top: 4px;
+}
+
+.calibration-fields {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(100px, 1fr));
+  gap: 12px;
+}
+
+.calibration-reading {
+  font-size: 28px;
+  font-variant-numeric: tabular-nums;
+  margin-top: 6px;
+  color: #1c2e49;
+}
+
+.calibration-status-line {
+  margin: 0;
+  font-size: 12px;
+  color: #34445c;
+}
+
+.calibration-progress {
+  width: 100%;
+  height: 10px;
+}
+
+.calibration-result {
+  margin: 2px 0;
+  font-size: 20px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: #1c2e49;
+}
+
+.calibration-result span {
+  display: block;
+  font-size: 12px;
+  font-weight: 400;
+  margin-top: 4px;
+}
+
+.calibration-applied-copy {
+  margin: 0;
+  font-size: 12px;
+  font-weight: 600;
+  color: #1f6b43;
+}
+
+.calibration-actions,
+.calibration-tools,
+.calibration-subheading {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 8px;
+}
+
+.calibration-subheading {
+  margin: 0 0 6px;
+}
+
+.calibration-subheading h3 {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+  color: #233a57;
+}
+
+.calibration-tools {
+  border-top: 1px solid #dce5ea;
+  padding-top: 10px;
+}
+
+.calibration-tools button {
+  font-size: 12px;
+}
+
+.calibration-dialog-footer {
+  display: flex;
+  justify-content: flex-end;
+  padding: 10px 16px;
+  border-top: 1px solid #dce5ea;
+  background: #f8fafc;
+}
+
+.audio-error-dialog {
+  width: min(420px, calc(100vw - 32px));
+}
+
+@media (max-width: 520px) {
+  .calibration-fields {
+    grid-template-columns: 1fr;
+  }
+}
+
+/* Dedicated PLC Hardware Page */
+.develop-plc-page {
+  display: grid;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  grid-template-columns: minmax(0, 1.35fr) minmax(340px, 1fr);
+  gap: 10px;
+}
+
+.develop-plc-page > section {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  overflow-y: auto;
+  gap: 10px;
+}
+
+.develop-plc-page .plc-settings > label {
+  max-width: 480px;
+}
+
+.develop-plc-production-panel .control-buttons {
+  margin-top: 0;
+  flex-wrap: wrap;
+}
+
+.develop-plc-production-panel .control-buttons button {
+  width: auto;
+}
+
+.plc-station-table-wrap {
+  border: 1px solid #d6dee8;
+  border-radius: 4px;
+  overflow: auto;
+  max-height: 220px;
+  background: #ffffff;
+}
+
+.plc-station-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+
+.plc-station-table th,
+.plc-station-table td {
+  padding: 5px 8px;
+  border-bottom: 1px solid #e3e9f0;
+  text-align: left;
+  white-space: nowrap;
+}
+
+.plc-station-table th {
+  position: sticky;
+  top: 0;
+  background: #e9eef5;
+  color: #233a57;
+  font-weight: 600;
+}
+
+.plc-station-table tbody tr {
+  cursor: pointer;
+}
+
+.plc-station-table tbody tr:hover {
+  background: #f4f8fd;
+}
+
+.plc-station-table tbody tr.selected {
+  background: #e5f0ff;
+  color: #164486;
+  font-weight: 600;
+}
+
+@media (max-width: 900px) {
+  .develop-plc-page {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

@@ -440,8 +440,8 @@ fn decoded_selection(raw: Option<&Value>) -> Option<Vec<u16>> {
 }
 
 fn validate_selection(edit: &InputEdit, asset: Option<&ManagedInputAsset>) -> Result<()> {
-    if !(-60.0..=24.0).contains(&edit.monitor_gain_db) {
-        return Err(invalid("监听增益须为 -60 至 24 dB"));
+    if !(-60.0..=35.0).contains(&edit.monitor_gain_db) {
+        return Err(invalid("监听增益须为 -60 至 35 dB"));
     }
     let selected = &edit.selected_channels;
     let Some(asset) = asset else {

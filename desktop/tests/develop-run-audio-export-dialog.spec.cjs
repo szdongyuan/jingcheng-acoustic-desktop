@@ -213,10 +213,39 @@ function createOfflinePcm24(file) {
 
 function verifyNativeZip(target, recordings, options) {
   const code = String.raw`
-import hashlib, io, json, sys, wave, zipfile
+import hashlib, io, json, re, sys, unicodedata, wave, zipfile
 from pathlib import Path
-from app.service.run_record_export.manifests import validate_declared_members
-from app.service.run_record_export.naming import record_directory
+
+_INVALID_SN_CHARS = frozenset('<>:"/\\|?*')
+_RESERVED_NAMES = frozenset({"CON", "PRN", "AUX", "NUL"} | {f"COM{i}" for i in range(1, 10)} | {f"LPT{i}" for i in range(1, 10)})
+
+def sanitize_sn_segment(sn):
+    value = "".join("_" if c in _INVALID_SN_CHARS or unicodedata.category(c) == "Cc" else c for c in sn.strip())
+    value = re.sub(r"_+", "_", value).rstrip(" .") or "无SN"
+    if value.split(".", 1)[0].upper() in _RESERVED_NAMES:
+        value = f"_{value}"
+    return value[:48].rstrip(" .") or "无SN"
+
+def record_directory(sequence, sn):
+    return f"records/{sequence:06d}_{sanitize_sn_segment(sn)}"
+
+def validate_declared_members(*, root_manifest, record_manifests, members):
+    root = json.loads(root_manifest)
+    declared = {"export_manifest.json"}
+    if root.get("artifacts", {}).get("excel"):
+        declared.add(root["artifacts"]["excel"])
+    if root.get("artifacts", {}).get("database"):
+        declared.add(root["artifacts"]["database"])
+    for entry in root.get("records", []):
+        mpath = entry["manifest"]
+        assert mpath in record_manifests, mpath
+        declared.add(mpath)
+        rec = json.loads(record_manifests[mpath])
+        for ch in rec.get("audio", {}).get("channels", []):
+            declared.add(ch["path"])
+        if rec.get("current", {}).get("path"):
+            declared.add(rec["current"]["path"])
+    assert declared == members, (declared ^ members)
 
 target, recordings_json = sys.argv[1:]
 recordings = json.loads(recordings_json)

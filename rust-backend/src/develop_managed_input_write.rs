@@ -51,7 +51,7 @@ pub(crate) fn register(
     let device = exact_device(catalog, request.host, &request.device_id)?;
     matching_formats(device, request.sample_rate_hz, request.input_channels)?;
     let device_name = normalized(&device.name, 256)
-        .ok_or_else(|| invalid("CPAL 输入设备名称不符合受管输入规范"))?;
+        .ok_or_else(|| invalid("输入设备名称不符合规范"))?;
     let host_name = match request.host {
         HostKind::Wasapi => "Windows WASAPI",
         HostKind::Asio => "ASIO",
@@ -234,7 +234,7 @@ pub(crate) fn save_calibration(
     path: &Path,
     request: &SaveCalibration,
 ) -> Result<ManagedInputAsset> {
-    save_calibration_inner(path, request, |_| Ok(()))
+    save_calibration_inner(path, request, |_| Ok(())).map(|(asset, ())| asset)
 }
 
 #[cfg(feature = "production-audio")]
@@ -244,23 +244,25 @@ pub(crate) fn save_measured_calibration(
     store: &NativeBindingStore<'_>,
     expected: &NativeBinding,
 ) -> Result<ManagedInputAsset> {
-    save_calibration_inner(path, request, |tx| {
+    let (asset, held) = save_calibration_inner(path, request, |tx| {
         store.hold_current(tx, request.hardware_id, expected)
-    })
+    })?;
+    store.commit_held_for_calibration(held, &asset, expected)?;
+    Ok(asset)
 }
 
 fn save_calibration_inner<Guard>(
     path: &Path,
     request: &SaveCalibration,
     lock_binding: impl FnOnce(&Transaction<'_>) -> Result<Guard>,
-) -> Result<ManagedInputAsset> {
+) -> Result<(ManagedInputAsset, Guard)> {
     let correction = request.correction_db;
     if !correction.is_finite() || !(-400.0..=400.0).contains(&correction) {
         return Err(invalid("请输入有限且在 -400 至 400 dB 内的校准修正值"));
     }
     let hardware_revision = checked_revision(request.expected_hardware_revision, false)?;
     let calibration_revision = checked_revision(request.expected_calibration_revision, true)?;
-    let (asset, _binding_lock) = write(path, |tx| {
+    write(path, |tx| {
         let previous = load(tx, request.hardware_id)?;
         if previous.hardware_revision != request.expected_hardware_revision
             || previous.calibration_revision != request.expected_calibration_revision
@@ -299,8 +301,7 @@ fn save_calibration_inner<Guard>(
             return Err(stale());
         }
         Ok((load(tx, request.hardware_id)?, binding_lock))
-    })?;
-    Ok(asset)
+    })
 }
 
 fn write<T>(

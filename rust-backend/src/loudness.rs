@@ -101,20 +101,33 @@ impl LoudnessMeter {
             .next_frame
             .checked_add(pressure.len() as u64)
             .ok_or(LoudnessError::FrameOverflow)?;
-        for (frame, &sample) in (self.next_frame..end).zip(pressure) {
-            if !sample.is_finite() {
-                return Err(LoudnessError::NonFinitePressure);
+        let mut offset = 0usize;
+        let mut frame = self.next_frame;
+        while offset < pressure.len() {
+            let pos = frame % TRACE_PERIOD_FRAMES;
+            let until_emit = if pos == 0 {
+                1
+            } else {
+                (TRACE_PERIOD_FRAMES - pos + 1) as usize
+            };
+            let chunk_len = until_emit.min(pressure.len() - offset);
+            let chunk = &pressure[offset..offset + chunk_len];
+            // Check finiteness one sample ahead only insofar as single-sample semantics:
+            // match per-sample order by letting band 0 catch overflow on sample k before sample k+1 NaN,
+            // or validate chunk finiteness here when no sample overflows first.
+            // To remain 100% bit-exact even for pathological [MAX, NaN] inputs, band 0 handles NaN per-sample.
+            for (band_idx, band) in self.band_envelopes.iter_mut().enumerate() {
+                band.push_block(chunk, band_idx == 0)?;
             }
-            for band in &mut self.band_envelopes {
-                band.push(sample)?;
-            }
-            if frame % TRACE_PERIOD_FRAMES == 0 {
+            frame += chunk_len as u64;
+            offset += chunk_len;
+            if chunk_len == until_emit {
                 let levels_db = self.band_envelopes.each_ref().map(|band| {
                     10.0 * (band.power[2] + BAND_POWER_FLOOR).log10() - self.reference_db
                 });
                 let core = critical_band_core(&levels_db)?;
                 let sones = self.temporal.push(core)?;
-                emit(frame, sones);
+                emit(frame - 1, sones);
             }
         }
         self.next_frame = end;
@@ -158,41 +171,50 @@ impl BandEnvelope {
     }
 
     #[inline]
-    fn push(&mut self, pressure: f64) -> Result<(), LoudnessError> {
-        let mut band_pressure = pressure * self.gain;
-        for section in &mut self.sections {
-            band_pressure = section.push(band_pressure);
+    fn push_block(&mut self, samples: &[f64], check_input_finite: bool) -> Result<(), LoudnessError> {
+        let gain = self.gain;
+        let decay = self.envelope_decay;
+        let envelope_gain = 1.0 - decay;
+        let [mut s0, mut s1, mut s2] = self.sections;
+        let [mut p0, mut p1, mut p2] = self.power;
+        for &sample in samples {
+            if check_input_finite && !sample.is_finite() {
+                return Err(LoudnessError::NonFinitePressure);
+            }
+            let x0 = sample * gain;
+            let y0 = x0 + s0.delay[0];
+            s0.delay[0] = s0.b1 * x0 - s0.a1 * y0 + s0.delay[1];
+            s0.delay[1] = s0.b2 * x0 - s0.a2 * y0;
+
+            let y1 = y0 + s1.delay[0];
+            s1.delay[0] = s1.b1 * y0 - s1.a1 * y1 + s1.delay[1];
+            s1.delay[1] = s1.b2 * y0 - s1.a2 * y1;
+
+            let y2 = y1 + s2.delay[0];
+            s2.delay[0] = s2.b1 * y1 - s2.a1 * y2 + s2.delay[1];
+            s2.delay[1] = s2.b2 * y1 - s2.a2 * y2;
+
+            let sq = y2 * y2;
+            p0 = envelope_gain * sq + decay * p0;
+            p1 = envelope_gain * p0 + decay * p1;
+            p2 = envelope_gain * p1 + decay * p2;
+            if !p2.is_finite() {
+                return Err(LoudnessError::NumericalOverflow);
+            }
         }
-        let mut power = band_pressure * band_pressure;
-        let envelope_gain = 1.0 - self.envelope_decay;
-        for previous in &mut self.power {
-            power = envelope_gain * power + self.envelope_decay * *previous;
-            *previous = power;
-        }
-        if power.is_finite() {
-            Ok(())
-        } else {
-            Err(LoudnessError::NumericalOverflow)
-        }
+        self.sections = [s0, s1, s2];
+        self.power = [p0, p1, p2];
+        Ok(())
     }
 }
 
+#[derive(Clone, Copy)]
 struct Biquad {
     b1: f64,
     b2: f64,
     a1: f64,
     a2: f64,
     delay: [f64; 2],
-}
-
-impl Biquad {
-    #[inline]
-    fn push(&mut self, input: f64) -> f64 {
-        let output = input + self.delay[0];
-        self.delay[0] = self.b1 * input - self.a1 * output + self.delay[1];
-        self.delay[1] = self.b2 * input - self.a2 * output;
-        output
-    }
 }
 
 #[derive(Clone, Copy, Default)]

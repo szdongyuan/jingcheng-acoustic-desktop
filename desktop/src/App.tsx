@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type Dispatch, type FormEvent, type KeyboardEvent, type ReactNode, type SetStateAction } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type Dispatch, type FormEvent, type KeyboardEvent, type MutableRefObject, type ReactNode, type SetStateAction } from 'react';
 import { errorMessage, invoke, invokeDashboardLayout, invokeHistoricalReport } from './backend';
 import UserDialog, { type UserDialogKind } from './UserDialog';
 import { DevicesPage } from './HardwarePage';
@@ -7,15 +7,15 @@ import { ConfigsPage, type ConfigLeaveGuard } from './ConfigPage';
 import { TestConfigSelector, type SelectionPersistence, type TestConfigChoice } from './TestConfigSelector';
 import { useTestConfigSelection } from './useTestConfigSelection';
 import { usePlayback, type PlaybackController } from './playback';
-import { useDevelopPlayback } from './developPlayback';
+import { useDevelopPlayback, type DevelopPlayback } from './developPlayback';
 import { emptyWorkorder, useManualCapture, type ManualCapture, type Workorder } from './manualCapture';
 import { RecordingRecoveryDialog } from './RecordingRecoveryDialog';
 import { AnalysisDashboard, HistoricalAnalysisDashboard, LiveRecordingDashboard, useRecordingAnalysis } from './AnalysisDashboard';
 import { HistoricalAnalysisCache } from './historicalAnalysisCache';
-import { DevelopRunHistory } from './DevelopRunHistory';
+import { DevelopRunHistory, type DevelopRunHistoryCache } from './DevelopRunHistory';
 import { DevelopArchive } from './DevelopArchive';
 import { DevelopPlcStandby, orderedPlcBindings, useDevelopPlcStandby, type StandbyView } from './DevelopPlcStandby';
-import { DevelopManualRecorder } from './DevelopManualRecorder';
+import { DevelopManualRecorder, useDevelopCaptureSession, type DevelopCaptureSession } from './DevelopManualRecorder';
 import { DevelopFactoryStatus, useDevelopFactory, type DevelopFactory } from './developFactory';
 import { DevelopPlcProductionControls } from './DevelopPlcProductionControls';
 import type { HistoricalDashboardSelection } from './developHistoricalDashboard';
@@ -38,7 +38,7 @@ export { ConfigsPage } from './ConfigPage';
 
 type Role = '管理员' | '工程师' | '操作员';
 type User = { username: string; role: Role };
-type Page = 'test' | 'records' | 'configs' | 'devices' | 'ai';
+type Page = 'test' | 'records' | 'configs' | 'devices' | 'plc' | 'ai';
 type Status = {
   database: { path?: string; ready: boolean; error?: string; schema?: string };
   recording?: { phase?: string; resources_busy?: boolean };
@@ -74,6 +74,28 @@ const nav: { id: Page; title: string }[] = [
   { id: 'ai', title: 'AI管理' },
   { id: 'devices', title: '硬件' },
 ];
+const developCapturePhaseLabels: Record<string, string> = {
+  idle: '待录音',
+  preparing: '准备录音',
+  capturing: '录音中',
+  saving: '同步并校验录音',
+  saved: '录音已保存，待分析',
+  canceled: '录音已停止',
+  failed: '录音未完成',
+  commit_pending: '录音登记待核对',
+  'analysis:idle': '待分析',
+  'analysis:verifying': '核验录音',
+  'analysis:queued': '等待分析',
+  'analysis:running': '分析中',
+  'analysis:saving': '保存分析结果',
+  'analysis:succeeded': '分析已保存',
+  'analysis:no_result': '分析未形成判定',
+  'analysis:failed': '分析未完成',
+  'analysis:canceled': '分析已取消',
+  'analysis:interrupted': '分析已中断',
+  'analysis:commit_pending': '分析登记待核对',
+  'analysis:outcome_unknown': '分析结果待核对',
+};
 
 function DisplayError({ children }: { children: ReactNode }) {
   return <div className="error-banner" role="alert"><span>!</span><div>{children}</div></div>;
@@ -126,19 +148,23 @@ function App() {
   const [user, setUser] = useState<User | null>(null);
   const databasePath = status?.database?.path;
   const databaseSchema = status?.database?.schema;
+  const develop = databaseSchema === 'develop';
   const historyCache = useMemo(() => user && databasePath && databaseSchema === 'develop'
-    ? new HistoricalAnalysisCache() : undefined, [user, databasePath, databaseSchema]);
+    ? new HistoricalAnalysisCache(undefined, 24) : undefined, [user, databasePath, databaseSchema]);
   useEffect(() => () => historyCache?.clear(), [historyCache]);
+  const dashboardCache = useMemo(() => new Map<string, DashboardPresentation>(), [user, databasePath, develop]);
+  const runHistoryStateCache = useRef<DevelopRunHistoryCache | null>(null);
+  const statisticsCache = useRef<{ total: number; ok: number; ng: number; abnormal?: number } | null>(null);
   const plcLimitReceipts = useMemo(() => new Map<string, string>(), [user]);
   const playback = usePlayback();
-  const developPlaybackAvailable = status?.database?.schema === 'develop' && status?.capabilities?.develop_playback === true;
+  const developPlaybackAvailable = develop && status?.capabilities?.develop_playback === true;
   const developPlayback = useDevelopPlayback(user, developPlaybackAvailable);
   const { beginSession, endSession } = playback;
   const manualAvailable = status?.capabilities?.manual_capture === true;
   const scanAvailable = status?.capabilities?.scan_trigger === true;
   const plcAvailable = status?.capabilities?.plc === true;
   const factory = useFactory(user, plcAvailable);
-  const developFactorySupported = status?.database?.schema === 'develop' && status?.capabilities?.develop_factory === true;
+  const developFactorySupported = develop && status?.capabilities?.develop_factory === true;
   const developFactory = useDevelopFactory(user, developFactorySupported);
   const factoryLocked = factory.locked || developFactory.locked;
   const manualCapture = useManualCapture(user, manualAvailable || scanAvailable || plcAvailable, factory.job,
@@ -146,6 +172,14 @@ function App() {
   const [workorder, setWorkorder] = useState<Workorder>(emptyWorkorder);
   const [page, setPage] = useState<Page>('test');
   const configLeaveGuard = useRef<ConfigLeaveGuard['current']>(null);
+  const aiLeaveGuard = useRef<((proceed: () => void) => void) | null>(null);
+  const [developPhase, setDevelopPhase] = useState('idle');
+  const [historicalSelection, setHistoricalSelection] = useState<HistoricalDashboardSelection | null>(null);
+  const [historyFollowsLatest, setHistoryFollowsLatest] = useState(true);
+  const [historyEpoch, setHistoryEpoch] = useState(0);
+  const [statisticsRevision, setStatisticsRevision] = useState(0);
+  const [liveHandoff, setLiveHandoff] = useState<{ runId: string; configId: string; mode: 'live' | 'settling' } | null>(null);
+  const [developScanRun, setDevelopScanRun] = useState<string | null>(null);
   const [logoutError, setLogoutError] = useState('');
   const [exportActive, setExportActive] = useState(false);
   const [bindingActive, setBindingActive] = useState(false);
@@ -285,14 +319,151 @@ function App() {
     && !playbackIsActive(playback) && !['starting', 'playing', 'stopping', 'unknown'].includes(clipPhase ?? '')
     && status?.database?.ready === true && recordingIdle(operationalStatus);
   const deletion = useRecordDeletion(user, deletionSupported, deletionAllowed);
-  const develop = status?.database?.schema === 'develop';
+  const developManualSupported = develop && status?.capabilities?.develop_manual_recording === true;
+  const developAnalysisSupported = developManualSupported && status?.capabilities?.develop_record_analysis === true;
+  const developLivePreviewCapable = status?.capabilities?.develop_live_preview === true;
+  const developHistoricalDashboard = develop && status?.capabilities?.develop_historical_dashboard === true;
+  const historyFollowsLatestRef = useRef(historyFollowsLatest);
+  historyFollowsLatestRef.current = historyFollowsLatest;
+  const livePreviewCapableRef = useRef(developLivePreviewCapable);
+  livePreviewCapableRef.current = developLivePreviewCapable;
+  const handleDevelopLive = useCallback((recording: { runId: string; configId: string } | null) => {
+    setLiveHandoff(previous => {
+      if (recording) {
+        if (previous?.mode === 'live' && previous.runId === recording.runId && previous.configId === recording.configId) {
+          return previous;
+        }
+        return { runId: recording.runId, configId: recording.configId, mode: 'live' };
+      }
+      if (!previous) return null;
+      if (previous.mode === 'settling') return previous;
+      return historyFollowsLatestRef.current && livePreviewCapableRef.current
+        ? { ...previous, mode: 'settling' }
+        : null;
+    });
+  }, []);
+  const handleDevelopTerminal = useCallback((info?: { runId?: string; phase?: string }) => {
+    setStatisticsRevision(value => value + 1);
+    setHistoryEpoch(epoch => epoch + 1);
+    if (info?.runId && info.phase && info.phase !== 'succeeded' && info.phase !== 'saved') {
+      setLiveHandoff(cur => (cur?.mode === 'settling' && cur.runId === info.runId ? null : cur));
+    }
+  }, []);
+  const factoryRunStates = useRef<Map<string, string> | null>(null);
+  const factoryStations = developFactory.view.confirmed ? developFactory.view.snapshot?.stations : undefined;
+  useEffect(() => {
+    if (!factoryStations) {
+      factoryRunStates.current = null;
+      return;
+    }
+    const previous = factoryRunStates.current;
+    const next = new Map<string, string>();
+    const anyCapturing = factoryStations.some(item => item.runId && item.runPhase === 'capturing');
+    for (const station of factoryStations) {
+      const stateKey = `${station.runId ?? ''}:${station.runPhase ?? ''}`;
+      next.set(station.configId, stateKey);
+      if (previous === null) {
+        if (station.runId && station.runPhase === 'capturing') {
+          handleDevelopLive({ runId: station.runId, configId: station.configId });
+        }
+        continue;
+      }
+      if (previous.get(station.configId) === stateKey) continue;
+      if (station.runId && station.runPhase === 'capturing') {
+        handleDevelopLive({ runId: station.runId, configId: station.configId });
+        setHistoryEpoch(epoch => epoch + 1);
+      } else if (station.runPhase === 'analyzing') {
+        if (!anyCapturing) handleDevelopLive(null);
+        setHistoryEpoch(epoch => epoch + 1);
+      } else if (station.runPhase === 'sending_result' || station.runPhase === 'confirmed') {
+        if (!anyCapturing) handleDevelopLive(null);
+        handleDevelopTerminal(station.runId ? { runId: station.runId, phase: 'succeeded' } : undefined);
+      } else if (station.runPhase === 'faulted') {
+        if (!anyCapturing) handleDevelopLive(null);
+        handleDevelopTerminal(station.runId ? { runId: station.runId, phase: 'failed' } : undefined);
+      }
+    }
+    factoryRunStates.current = next;
+  }, [factoryStations, handleDevelopLive, handleDevelopTerminal]);
+  const canStartDevelopLocalSession = !factoryLocked || developFactory?.permitsLocalCapture === true;
+  const developRecorderAvailable = Boolean(user && !loggingOut && operationalStatus?.database?.ready === true && canStartDevelopLocalSession);
+  const developCaptureSession = useDevelopCaptureSession({
+    enabled: Boolean(user && developManualSupported),
+    configs: selectedConfigs,
+    available: developRecorderAvailable,
+    controlsEnabled: !loggingOut,
+    analysisSupported: developAnalysisSupported,
+    focusRun: developScanRun,
+    onLiveRun: handleDevelopLive,
+    onTerminalObservation: handleDevelopTerminal,
+    onPhaseChange: setDevelopPhase,
+  });
+  const appHistoryConfigIds = useMemo(() => selectedConfigs.map(config => config.config_id), [selectedConfigs]);
+  const appShownHistory = developHistoricalDashboard && historicalSelection && appHistoryConfigIds.includes(historicalSelection.configId)
+    ? historicalSelection : null;
+  const appSettlingLiveRun = liveHandoff?.mode === 'settling' ? liveHandoff : null;
+  useEffect(() => {
+    if (!user || !databasePath) {
+      runHistoryStateCache.current = null;
+      statisticsCache.current = null;
+      setHistoricalSelection(null);
+      setHistoryFollowsLatest(true);
+      setHistoryEpoch(0);
+      setStatisticsRevision(0);
+      setLiveHandoff(null);
+      setDevelopScanRun(null);
+      setDevelopPhase('idle');
+    }
+  }, [user, databasePath]);
+  useEffect(() => {
+    if (!historyFollowsLatest && appSettlingLiveRun) {
+      setLiveHandoff(cur => (cur?.mode === 'settling' ? null : cur));
+    }
+  }, [historyFollowsLatest, appSettlingLiveRun]);
+  useEffect(() => {
+    if (!appSettlingLiveRun) return;
+    const settlingId = appSettlingLiveRun.runId;
+    const timer = window.setTimeout(() => {
+      setLiveHandoff(cur => (cur?.mode === 'settling' && cur.runId === settlingId ? null : cur));
+    }, 30_000);
+    return () => window.clearTimeout(timer);
+  }, [appSettlingLiveRun]);
+  useEffect(() => {
+    if (!appSettlingLiveRun || !appShownHistory || appShownHistory.runId !== appSettlingLiveRun.runId) return;
+    if (!historyCache || !developHistoricalDashboard || loggingOut || operationalStatus?.database?.ready !== true) {
+      setLiveHandoff(cur => (cur?.mode === 'settling' && cur.runId === appSettlingLiveRun.runId ? null : cur));
+      return;
+    }
+    if (historyCache.peek(appShownHistory)) {
+      setLiveHandoff(cur => (cur?.mode === 'settling' && cur.runId === appShownHistory.runId ? null : cur));
+      return;
+    }
+    let active = true;
+    void historyCache.read(appShownHistory, () => active)
+      .then(() => {
+        if (active) setLiveHandoff(cur => (cur?.mode === 'settling' && cur.runId === appShownHistory.runId ? null : cur));
+      })
+      .catch(() => {
+        if (active) setLiveHandoff(cur => (cur?.mode === 'settling' && cur.runId === appShownHistory.runId ? null : cur));
+      });
+    return () => { active = false; };
+  }, [appSettlingLiveRun, appShownHistory, historyCache, developHistoricalDashboard, loggingOut, operationalStatus?.database?.ready]);
+  useEffect(() => {
+    if (page !== 'test' || !appSettlingLiveRun || appShownHistory?.runId === appSettlingLiveRun.runId) return;
+    const timer = window.setInterval(() => {
+      setHistoryEpoch(epoch => epoch + 1);
+    }, 400);
+    return () => window.clearInterval(timer);
+  }, [page, appSettlingLiveRun, appShownHistory?.runId]);
   const developTestPage = develop && page === 'test';
+  const developConfigPage = develop && page === 'configs';
   function leaveCurrentPage(action: () => void) {
     if (page === 'configs' && configLeaveGuard.current) configLeaveGuard.current(action);
+    else if (page === 'ai' && aiLeaveGuard.current) aiLeaveGuard.current(action);
     else action();
   }
   if (!user) return <Login status={status} statusError={statusError} exportWarnings={exportWarnings} clearExportWarning={clearExportWarning} configurationOutcomeWarnings={configurationOutcomeWarnings} refreshStatus={refreshStatus} onLogin={value => { beginSession(); setUser(value); }} />;
-  return <div className={`app-shell${develop ? ' develop-app-shell' : ''}${developTestPage ? ' develop-test-shell' : ''}`}>
+  return <div className={`app-shell${develop ? ' develop-app-shell' : ''}${developTestPage ? ' develop-test-shell' : ''}${developConfigPage ? ' develop-config-shell' : ''}`}>
     <div className="workspace">
       <LegacyTopbar user={user} page={page} status={status} factory={factory} developFactory={developFactorySupported ? developFactory : undefined}
         processPlcLink={processPlc.link} exportActive={exportActive || bindingActive || configDialogActive || loggingOut} userMenuOpen={userMenuOpen} onMenuChange={setUserMenuOpen}
@@ -307,13 +478,36 @@ function App() {
           developFactory={developFactorySupported ? developFactory : undefined}
           standbyObservation={standbyView}
           historyCache={historyCache}
+          dashboardCache={dashboardCache}
+          runHistoryStateCache={runHistoryStateCache}
+          statisticsCache={statisticsCache}
+          historicalSelection={historicalSelection}
+          setHistoricalSelection={setHistoricalSelection}
+          historyFollowsLatest={historyFollowsLatest}
+          setHistoryFollowsLatest={setHistoryFollowsLatest}
+          historyEpoch={historyEpoch}
+          setHistoryEpoch={setHistoryEpoch}
+          statisticsRevision={statisticsRevision}
+          setStatisticsRevision={setStatisticsRevision}
+          liveHandoff={liveHandoff}
+          setLiveHandoff={setLiveHandoff}
+          developCaptureSession={developManualSupported ? developCaptureSession : undefined}
+          scanRun={developScanRun}
+          setScanRun={setDevelopScanRun}
+          developPhase={developPhase}
+          developPlayback={developPlaybackAvailable ? developPlayback : undefined}
+          developPlaybackAvailable={developPlaybackAvailable}
+          onDevelopPhaseChange={setDevelopPhase}
           controlsEnabled={!loggingOut} onImportDialogChange={onConfigDialogChange} selectionPersistence={selectionPersistence}
           onReturnRecovered={() => setPage('records')} />}
         {page === 'records' && (status?.database?.schema === 'develop'
           ? <DevelopArchive supported={status.capabilities?.develop_run_archive === true}
             historyCache={historyCache}
-            available={!loggingOut && !captureBusy && !factoryLocked && status.database.ready === true}
+            available={!loggingOut && !captureBusy && status.database.ready === true}
             exportSupported={status.capabilities?.develop_run_audio_export === true}
+            dataExportSupported={status.capabilities?.develop_run_data_export === true}
+            deleteSupported={status.capabilities?.develop_run_delete === true}
+            selectIdsSupported={status.capabilities?.develop_archive_select_ids === true}
             faultTypesSupported={status.capabilities?.develop_archive_fault_types === true}
             importSupported={status.capabilities?.develop_offline_import === true}
             importPreviewSupported={status.capabilities?.develop_import_preview === true}
@@ -330,15 +524,52 @@ function App() {
           productionSelection={develop ? { selected: selectedConfigs, apply: setSelectedConfigs, available: canReadSelection && !selectionPersistence.restoring, persistence: selectionPersistence } : undefined}
           leaveGuard={configLeaveGuard} onConfigRenamed={revalidateConfigSelection}
           plcLimitReceipts={plcLimitReceipts} onDialogChange={onConfigDialogChange} onImportUncertain={warnAboutImport} onInputUncertain={warnAboutInput} onOutputUncertain={warnAboutOutput} onScanUncertain={warnAboutScan} onMetricsUncertain={warnAboutMetrics} onCurrentMeterUncertain={warnAboutCurrentMeter} onAiUncertain={warnAboutAi} onDashboardLayoutUncertain={warnAboutDashboardLayout} onConfigDeleted={onConfigDeleted} onConfigDeletionUncertain={warnAboutConfigDeletion} />}
-        {page === 'devices' && <DevicesPage status={operationalStatus} role={user.role} factoryLocked={factoryLocked}
+        {page === 'devices' && <DevicesPage section={develop ? 'audio' : 'all'} status={operationalStatus} role={user.role} factoryLocked={factoryLocked}
+          onBindingDialogChange={onBindingDialogChange} onCalibrationSettled={refreshStatus} processPlc={processPlc} />}
+        {page === 'plc' && <DevicesPage section="plc" status={operationalStatus} role={user.role} factoryLocked={factoryLocked}
           plcProduction={developFactorySupported && <DevelopPlcProductionControls factory={developFactory} configs={selectedConfigs}
             canConnect={canReadSelection && !selectionPersistence.restoring && !exportActive && !bindingActive && !configDialogActive}
-            canDisconnect={!loggingOut} observation={standbyView} />}
+            canDisconnect={!loggingOut} canSyncLimits={maintenanceRole && status?.capabilities?.plc_limit_sync === true} observation={standbyView} />}
           onBindingDialogChange={onBindingDialogChange} onCalibrationSettled={refreshStatus} processPlc={processPlc} />}
         {page === 'ai' && <AiPage canManage={maintenanceRole && !loggingOut && status?.database?.ready === true && status?.capabilities?.ai_registry_edit === true}
-          canWrite={recordingIdle(operationalStatus) && !factoryLocked} onDialogChange={onConfigDialogChange} onUncertain={warnAboutAiRegistry} />}
+          canWrite={recordingIdle(operationalStatus) && !factoryLocked} leaveGuard={aiLeaveGuard} onDialogChange={onConfigDialogChange} onUncertain={warnAboutAiRegistry} />}
       </main>
-      {!develop && <footer className="footer"><span>智能电机检测系统</span><span>记录数据以本地数据库为准</span></footer>}
+      {develop
+        ? <footer className="industrial-statusbar" aria-label="系统状态栏">
+          <div className="industrial-statusbar-group">
+            <span className="industrial-statusbar-item"><span className={`dot ${status?.database?.ready ? 'green' : 'red'}`} />{status?.database?.ready ? '配置与运行库就绪' : '数据库异常'}</span>
+            <span className="industrial-statusbar-item"><span className={`dot ${developFactory?.view.snapshot?.armId != null ? 'blue' : 'amber'}`} />{developFactory ? `PLC：${developFactory.label}` : 'PLC 生产触发：待命'}</span>
+            {developFactory?.view.snapshot?.liveMonitor?.enabled && <span className="industrial-statusbar-item" data-testid="develop-monitor-statusbar"
+              title={developFactory.view.snapshot.liveMonitor.error || developFactory.view.snapshot.liveMonitor.output_device || '实时监听'}>
+              <span className={`dot ${developFactory.view.snapshot.liveMonitor.error ? 'red' : developFactory.view.snapshot.liveMonitor.active ? 'green' : 'amber'}`} />
+              {developFactory.view.snapshot.liveMonitor.error
+                ? '监听异常'
+                : developFactory.view.snapshot.liveMonitor.active
+                  ? `监听中 CH${(developFactory.view.snapshot.liveMonitor.source_channel ?? 0) + 1}`
+                  : '监听待命'}
+            </span>}
+            <span className="industrial-statusbar-item"><span className={`dot ${
+              status?.capabilities?.develop_manual_recording
+                ? (developPhase === 'preparing' || developPhase === 'capturing' || developPhase === 'saving'
+                  || developPhase === 'analysis:verifying' || developPhase === 'analysis:queued'
+                  || developPhase === 'analysis:running' || developPhase === 'analysis:saving'
+                    ? 'blue'
+                    : developPhase === 'failed' || developPhase === 'analysis:failed'
+                      || developPhase === 'analysis:interrupted' || developPhase === 'analysis:outcome_unknown'
+                      ? 'red' : 'green')
+                : (recordingIdle(operationalStatus) ? 'green' : 'blue')
+            }`} />{
+              status?.capabilities?.develop_manual_recording
+                ? `采集：${developCapturePhaseLabels[developPhase] ?? '待录音'}`
+                : (status?.recording?.phase ? `采集：${capturePhaseLabels[status.recording.phase as ManualCapture['state']['phase']] ?? status.recording.phase}` : '采集待命')
+            }</span>
+          </div>
+          <div className="industrial-statusbar-group">
+            <span>{user.username} · {user.role}</span>
+            <span>智能电机声学检测系统</span>
+          </div>
+        </footer>
+        : <footer className="footer"><span>智能电机检测系统</span><span>记录数据以本地数据库为准</span></footer>}
       {userDialog && <UserDialog key={userDialog} kind={userDialog} username={user.username} onClose={() => setUserDialog(null)} />}
     </div>
   </div>;
@@ -352,14 +583,56 @@ export function LegacyTopbar({ user, page, status, factory, developFactory, proc
 }) {
   const develop = status?.database?.schema === 'develop';
   const recordsAllowed = develop && status.capabilities?.develop_run_archive === true;
+  const [hardwareMenuOpen, setHardwareMenuOpen] = useState(false);
+  const hardwareMenuRef = useRef<HTMLDivElement | null>(null);
+  const hardwareDisabled = exportActive || user.role === '操作员';
+  const hardwareActive = page === 'devices' || page === 'plc';
+
+  useEffect(() => {
+    if (!hardwareMenuOpen) return;
+    if (hardwareDisabled) { setHardwareMenuOpen(false); return; }
+    const onPointerDown = (event: PointerEvent) => {
+      if (event.target instanceof Node && !hardwareMenuRef.current?.contains(event.target)) {
+        setHardwareMenuOpen(false);
+      }
+    };
+    const onKeyDown = (event: globalThis.KeyboardEvent) => {
+      if (event.key === 'Escape') setHardwareMenuOpen(false);
+    };
+    document.addEventListener('pointerdown', onPointerDown, true);
+    document.addEventListener('keydown', onKeyDown, true);
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown, true);
+      document.removeEventListener('keydown', onKeyDown, true);
+    };
+  }, [hardwareMenuOpen, hardwareDisabled]);
+
   return <header className="legacy-topbar"><div className="legacy-brand">{develop
     ? <img className="develop-app-logo" src={originalApplicationLogo} width={28} height={28} alt="" />
-    : <div className="brand-mark">精</div>}<strong>智能电机检测</strong></div><nav className="legacy-nav" aria-label="主导航">{nav.map(item => <button key={item.id} className={page === item.id ? 'active' : ''} disabled={exportActive || (user.role === '操作员' && item.id !== 'test' && !(recordsAllowed && item.id === 'records'))} onClick={() => { onPageChange(item.id); onMenuChange(false); }}>{item.title}</button>)}</nav>
-    <div className="user-menu"><button className="legacy-user-button" disabled={exportActive} aria-expanded={userMenuOpen} onClick={() => onMenuChange(!userMenuOpen)}>用户 ▾</button>{userMenuOpen && <div className="user-menu-panel"><div className="user-menu-identity">{user.username} · {user.role}</div><button onClick={onLogout}>切换用户</button>{user.role === '管理员' && <><button onClick={() => { onMenuChange(false); onUserDialog('add'); }}>添加用户</button><button onClick={() => { onMenuChange(false); onUserDialog('delete'); }}>删除用户</button></>}<button onClick={() => { onMenuChange(false); onUserDialog('password'); }}>修改密码</button></div>}</div>
-    <div className="legacy-plc">{developFactory || factory?.available || factory?.snapshot?.arm_id
-      ? <span role="status" aria-label="PLC 监听状态">PLC：{developFactory?.label ?? factory?.label}</span>
-      : status?.database?.schema === 'develop' ? 'PLC 生产触发：未接入' : 'PLC：未接入'}　　<span role="status" aria-label="工艺 PLC 状态" data-testid="process-plc-topbar">工艺：{status?.capabilities?.process_plc === true
-        ? processPlcLink ? processLinkLabels[processPlcLink.phase] : '状态待核对' : '未接入'}</span></div>
+    : <div className="brand-mark">精</div>}<strong>智能电机检测</strong></div><nav className="legacy-nav" aria-label="主导航">{nav.map(item => {
+      if (develop && item.id === 'devices') {
+        return <div key={item.id} className="nav-dropdown" ref={hardwareMenuRef}>
+          <button type="button" className={`nav-dropdown-trigger${hardwareActive ? ' active' : ''}`}
+            aria-label={item.title} disabled={hardwareDisabled} aria-haspopup="menu" aria-expanded={hardwareMenuOpen}
+            onClick={() => { setHardwareMenuOpen(open => !open); onMenuChange(false); }}>{item.title}</button>
+          {hardwareMenuOpen && <div className="user-menu-panel nav-dropdown-panel" role="menu" aria-label="硬件菜单">
+            <button type="button" role="menuitem" className={page === 'devices' ? 'active-item' : undefined}
+              onClick={() => { setHardwareMenuOpen(false); onMenuChange(false); onPageChange('devices'); }}>采集硬件</button>
+            <button type="button" role="menuitem" className={page === 'plc' ? 'active-item' : undefined}
+              onClick={() => { setHardwareMenuOpen(false); onMenuChange(false); onPageChange('plc'); }}>PLC硬件</button>
+          </div>}
+        </div>;
+      }
+      return <button key={item.id} className={page === item.id ? 'active' : ''} disabled={exportActive || (user.role === '操作员' && item.id !== 'test' && !(recordsAllowed && item.id === 'records'))} onClick={() => { setHardwareMenuOpen(false); onPageChange(item.id); onMenuChange(false); }}>{item.title}</button>;
+    })}</nav>
+    <div className="user-menu"><button className="legacy-user-button" disabled={exportActive} aria-expanded={userMenuOpen} onClick={() => { setHardwareMenuOpen(false); onMenuChange(!userMenuOpen); }}>用户 ▾</button>{userMenuOpen && <div className="user-menu-panel"><div className="user-menu-identity">{user.username} · {user.role}</div><button onClick={onLogout}>切换用户</button>{user.role === '管理员' && <><button onClick={() => { onMenuChange(false); onUserDialog('add'); }}>添加用户</button><button onClick={() => { onMenuChange(false); onUserDialog('delete'); }}>删除用户</button></>}<button onClick={() => { onMenuChange(false); onUserDialog('password'); }}>修改密码</button></div>}</div>
+    <div className="legacy-plc">
+      <span className="topbar-led"><span className={`dot ${developFactory?.view.snapshot?.armId != null || factory?.snapshot?.arm_id ? 'blue' : developFactory || factory?.available ? 'green' : 'amber'}`} />{developFactory || factory?.available || factory?.snapshot?.arm_id
+        ? <span role="status" aria-label="PLC 监听状态">PLC：{developFactory?.label ?? factory?.label}</span>
+        : status?.database?.schema === 'develop' ? 'PLC 生产触发：未接入' : 'PLC：未接入'}</span>
+      <span className="topbar-led"><span className={`dot ${status?.capabilities?.process_plc === true && processPlcLink?.phase === 'connected' ? 'green' : 'amber'}`} /><span role="status" aria-label="工艺 PLC 状态" data-testid="process-plc-topbar">工艺：{status?.capabilities?.process_plc === true
+        ? processPlcLink ? processLinkLabels[processPlcLink.phase] : '状态待核对' : '未接入'}</span></span>
+    </div>
     {(!develop || !status?.database?.ready) && <div className="legacy-db" title={status?.database?.path}><span className={`dot ${status?.database?.ready ? 'green' : 'amber'}`} />{status?.database?.ready ? '数据库已连接' : '连接异常'}</div>}</header>;
 }
 
@@ -378,6 +651,9 @@ const captureMonitorLabels = {
   starting: '正在启动监听', listening: '正在监听', unavailable: '监听不可用', stopped: '监听已停止',
 } as const;
 
+type LiveHandoffState = { runId: string; configId: string; mode: 'live' | 'settling' } | null;
+type TodayStatistics = { total: number; ok: number; ng: number; abnormal?: number };
+
 type TestPageProps = {
   status: Status | null; selectedConfigs?: TestConfigChoice[]; setSelectedConfigs?: Dispatch<SetStateAction<TestConfigChoice[]>>;
   selectionPersistence?: SelectionPersistence;
@@ -386,6 +662,26 @@ type TestPageProps = {
   developFactory?: DevelopFactory;
   standbyObservation?: StandbyView | null;
   onImportDialogChange?: (open: boolean) => void;
+  developPlayback?: DevelopPlayback;
+  developPlaybackAvailable?: boolean;
+  onDevelopPhaseChange?: (phase: string) => void;
+  dashboardCache?: Map<string, DashboardPresentation>;
+  runHistoryStateCache?: MutableRefObject<DevelopRunHistoryCache | null>;
+  statisticsCache?: MutableRefObject<TodayStatistics | null>;
+  historicalSelection?: HistoricalDashboardSelection | null;
+  setHistoricalSelection?: Dispatch<SetStateAction<HistoricalDashboardSelection | null>>;
+  historyFollowsLatest?: boolean;
+  setHistoryFollowsLatest?: Dispatch<SetStateAction<boolean>>;
+  historyEpoch?: number;
+  setHistoryEpoch?: Dispatch<SetStateAction<number>>;
+  statisticsRevision?: number;
+  setStatisticsRevision?: Dispatch<SetStateAction<number>>;
+  liveHandoff?: LiveHandoffState;
+  setLiveHandoff?: Dispatch<SetStateAction<LiveHandoffState>>;
+  developCaptureSession?: DevelopCaptureSession;
+  scanRun?: string | null;
+  setScanRun?: Dispatch<SetStateAction<string | null>>;
+  developPhase?: string;
 };
 
 function recordingIdle(status: Status | null) {
@@ -393,27 +689,55 @@ function recordingIdle(status: Status | null) {
     && ['unavailable', 'not_ready', 'idle', 'stopped'].includes(status?.recording?.phase || '');
 }
 
-function useIdleDashboard(config: TestConfigChoice | undefined, enabled: boolean, develop: boolean, databasePath: string | undefined) {
+function cacheDashboardLayout(cache: Map<string, DashboardPresentation> | undefined, key: string, dashboard: DashboardPresentation) {
+  if (!cache) return;
+  cache.delete(key);
+  cache.set(key, dashboard);
+  while (cache.size > 16) {
+    const oldest = cache.keys().next().value;
+    if (oldest === undefined) break;
+    cache.delete(oldest);
+  }
+}
+
+function useIdleDashboard(
+  config: TestConfigChoice | undefined,
+  enabled: boolean,
+  develop: boolean,
+  databasePath: string | undefined,
+  cache?: Map<string, DashboardPresentation>,
+  captureInFlight = false,
+) {
   const configId = config?.config_id;
   const generation = develop ? config?.config_generation : undefined;
   const key = JSON.stringify([databasePath ?? null, configId ?? null, generation ?? null, develop]);
-  const [saved, setSaved] = useState<{ key: string; dashboard: DashboardPresentation | null; loading: boolean; error: string | null } | null>(null);
+  const [saved, setSaved] = useState<{ key: string; dashboard: DashboardPresentation | null; loading: boolean; error: string | null } | null>(() => {
+    const cached = cache?.get(key) ?? null;
+    return cached ? { key, dashboard: cached, loading: enabled, error: null } : null;
+  });
   useEffect(() => {
     if (!enabled || !isFactoryConfigId(configId)) return;
     const requestedId = configId;
     let active = true;
     let timer: number | undefined;
-    setSaved(previous => !develop && previous?.key === key && previous.dashboard
-      ? { ...previous, loading: true, error: null } : { key, dashboard: null, loading: true, error: null });
-    const fail = (error: string) => setSaved(previous => !develop && previous?.key === key && previous.dashboard
-      ? { ...previous, loading: false, error } : { key, dashboard: null, loading: false, error });
+    const cached = cache?.get(key) ?? null;
+    setSaved(previous => {
+      const preserved = previous?.key === key && previous.dashboard ? previous.dashboard : cached;
+      return { key, dashboard: preserved, loading: true, error: null };
+    });
+    const fail = (error: string) => setSaved(previous => {
+      const preserved = previous?.key === key && previous.dashboard ? previous.dashboard : (cache?.get(key) ?? null);
+      return { key, dashboard: preserved, loading: false, error };
+    });
     async function read(retries: number) {
       const reply = await invokeDashboardLayout('test.dashboard_layout', { config_id: requestedId,
         ...(generation ? { config_generation: generation } : {}) });
       if (!active) return;
       if (!reply.ok) {
-        if (reply.error.code === 'BACKEND_BUSY' && retries > 0) {
-          timer = window.setTimeout(() => void read(retries - 1), 150);
+        if ((reply.error.code === 'BACKEND_BUSY' || reply.error.code === 'CAPTURE_BUSY') && retries > 0) {
+          timer = window.setTimeout(() => void read(retries - 1), 200);
+        } else if (reply.error.code === 'CAPTURE_BUSY') {
+          fail('');
         } else {
           fail(reply.error.message);
         }
@@ -429,12 +753,17 @@ function useIdleDashboard(config: TestConfigChoice | undefined, enabled: boolean
         fail('已保存的结果布局无效或版本不受支持。');
         return;
       }
+      cacheDashboardLayout(cache, key, dashboard);
       setSaved({ key, dashboard, loading: false, error: null });
     }
     void read(3);
     return () => { active = false; window.clearTimeout(timer); };
-  }, [key, configId, generation, enabled, develop]);
-  return saved?.key === key ? saved : { key, dashboard: null, loading: enabled, error: null };
+  }, [key, configId, generation, enabled, develop, captureInFlight, cache]);
+  const cached = cache?.get(key) ?? null;
+  if (saved?.key === key) {
+    return saved.dashboard || !cached ? saved : { ...saved, dashboard: cached };
+  }
+  return { key, dashboard: cached, loading: enabled, error: null };
 }
 
 function partialCaptureScope(receipt: ManualCapture['state'] | undefined, configs: readonly TestConfigChoice[]):
@@ -471,7 +800,15 @@ export function TestPage(props: TestPageProps) {
 }
 
 function TestPageContent({ status, selectedConfigs: configs, setSelectedConfigs, capture, factory, developFactory, workorder = emptyWorkorder, setWorkorder,
-  controlsEnabled = true, onImportDialogChange, imported, selectionPersistence, onReturnRecovered, standbyObservation, historyCache }: TestPageProps & {
+  controlsEnabled = true, onImportDialogChange, imported, selectionPersistence, onReturnRecovered, standbyObservation, historyCache,
+  developPlayback, developPlaybackAvailable, onDevelopPhaseChange,
+  dashboardCache, runHistoryStateCache, statisticsCache,
+  historicalSelection: liftedHistoricalSelection, setHistoricalSelection: liftedSetHistoricalSelection,
+  historyFollowsLatest: liftedHistoryFollowsLatest, setHistoryFollowsLatest: liftedSetHistoryFollowsLatest,
+  historyEpoch: liftedHistoryEpoch, setHistoryEpoch: liftedSetHistoryEpoch,
+  statisticsRevision: liftedStatisticsRevision, setStatisticsRevision: liftedSetStatisticsRevision,
+  liveHandoff: liftedLiveHandoff, setLiveHandoff: liftedSetLiveHandoff,
+  developCaptureSession, scanRun: liftedScanRun, setScanRun: liftedSetScanRun, developPhase }: TestPageProps & {
     selectedConfigs: TestConfigChoice[]; setSelectedConfigs: Dispatch<SetStateAction<TestConfigChoice[]>>;
     imported: ReturnType<typeof useImportedAudio>;
     onReturnRecovered?: () => void;
@@ -482,9 +819,15 @@ function TestPageContent({ status, selectedConfigs: configs, setSelectedConfigs,
   const developRecording = developSchema && status?.capabilities?.develop_manual_recording === true;
   const developRecordingAnalysis = developRecording && status?.capabilities?.develop_record_analysis === true;
   const historyConfigIds = configs.map(config => config.config_id);
-  const [historicalSelection, setHistoricalSelection] = useState<HistoricalDashboardSelection | null>(null);
-  const [historyFollowsLatest, setHistoryFollowsLatest] = useState(true);
-  const [historyEpoch, setHistoryEpoch] = useState(0);
+  const [localHistoricalSelection, setLocalHistoricalSelection] = useState<HistoricalDashboardSelection | null>(null);
+  const [localHistoryFollowsLatest, setLocalHistoryFollowsLatest] = useState(true);
+  const [localHistoryEpoch, setLocalHistoryEpoch] = useState(0);
+  const historicalSelection = liftedHistoricalSelection !== undefined ? liftedHistoricalSelection : localHistoricalSelection;
+  const setHistoricalSelection = liftedSetHistoricalSelection ?? setLocalHistoricalSelection;
+  const historyFollowsLatest = liftedHistoryFollowsLatest !== undefined ? liftedHistoryFollowsLatest : localHistoryFollowsLatest;
+  const setHistoryFollowsLatest = liftedSetHistoryFollowsLatest ?? setLocalHistoryFollowsLatest;
+  const historyEpoch = liftedHistoryEpoch !== undefined ? liftedHistoryEpoch : localHistoryEpoch;
+  const setHistoryEpoch = liftedSetHistoryEpoch ?? setLocalHistoryEpoch;
   const historicalDashboard = developSchema && status?.capabilities?.develop_historical_dashboard === true;
   const shownHistory = historicalDashboard && historicalSelection && historyConfigIds.includes(historicalSelection.configId)
     ? historicalSelection : null;
@@ -513,7 +856,7 @@ function TestPageContent({ status, selectedConfigs: configs, setSelectedConfigs,
   const judgment = useRecordingJudgment(analyzedCapture?.jobId ?? null, analyzedCapture?.audioDataId ?? null, judgmentAvailable);
   const storedJudgment = judgment.state?.phase === 'ready' ? judgment.state.value : null;
   const statisticsAvailable = !developSchema || status?.capabilities?.develop_today_statistics === true;
-  const statisticsCanRefresh = statisticsAvailable && recordingIdle(status);
+  const statisticsCanRefresh = statisticsAvailable && (developSchema ? status?.database?.ready === true : recordingIdle(status));
   const configReadsAvailable = status?.database?.ready === true && recordingIdle(status);
   const importSupported = status?.capabilities?.imported_audio_analysis === true;
   const canImport = imported.available;
@@ -527,14 +870,26 @@ function TestPageContent({ status, selectedConfigs: configs, setSelectedConfigs,
   const canStartDevelopLocal = !factoryLocked || developFactory?.permitsLocalCapture === true;
   const layoutReadSupported = status?.capabilities?.config_dashboard_layout_read === true
     || status?.capabilities?.config_dashboard_layout_edit === true;
-  const layoutReadEnabled = layoutReadSupported && configReadsAvailable && controlsEnabled && !capture?.blocked && (developSchema || !factoryLocked);
-  const idleDashboard = useIdleDashboard(primaryConfig, layoutReadEnabled, developSchema, status?.database?.path);
+  const layoutReadEnabled = layoutReadSupported
+    && (developSchema ? status?.database?.ready === true : configReadsAvailable)
+    && controlsEnabled && !capture?.blocked && (developSchema || !factoryLocked);
+  const [localLiveHandoff, setLocalLiveHandoff] = useState<LiveHandoffState>(null);
+  const liveHandoff = liftedLiveHandoff !== undefined ? liftedLiveHandoff : localLiveHandoff;
+  const setLiveHandoff = liftedSetLiveHandoff ?? setLocalLiveHandoff;
+  const [localStatisticsRevision, setLocalStatisticsRevision] = useState(0);
+  const statisticsRevision = liftedStatisticsRevision !== undefined ? liftedStatisticsRevision : localStatisticsRevision;
+  const setStatisticsRevision = liftedSetStatisticsRevision ?? setLocalStatisticsRevision;
+  const developCaptureInFlight = Boolean(
+    developCaptureSession?.active
+    || liveHandoff?.mode === 'live'
+    || developPhase === 'preparing' || developPhase === 'capturing' || developPhase === 'saving'
+    || !recordingIdle(status),
+  );
+  const idleDashboard = useIdleDashboard(primaryConfig, layoutReadEnabled, developSchema, status?.database?.path, dashboardCache, developCaptureInFlight);
   const frozenDashboard = !awaitingPlcJob && capture?.state.configId === recordingConfigId
     ? capture?.state.dashboard : null;
   const requestedDashboard = (analyzedCapture || partial) && frozenDashboard ? frozenDashboard : idleDashboard.dashboard;
   const analysisHasDashboard = analysis.status?.phase === 'complete' && !!analysis.status.result.dashboard;
-  const developLayoutUnresolved = developSchema && !!primaryConfig && !requestedDashboard && !analysisHasDashboard
-    && !imported.review?.dashboard && !liveJob;
   const factoryAllowsManual = !developFactory?.locked && (factory?.permitsManualStart?.(primaryConfig?.config_id) ?? !factoryLocked);
   const manualDuringArm = !!plcSnapshot?.arm_id && factoryAllowsManual;
   const armConfigIds = configs.map(config => config.config_id);
@@ -549,10 +904,79 @@ function TestPageContent({ status, selectedConfigs: configs, setSelectedConfigs,
     && /^[1-9]\d*$/.test(primaryConfig.config_id) && judgment.state?.phase !== 'saving';
   const canScan = localEntryReady && scanAvailable && validFactorySelection(armConfigIds) && judgment.state?.phase !== 'saving';
   const developScan = developRecording && status?.capabilities?.develop_scan_trigger === true;
-  const [developLive, setDevelopLive] = useState<{ runId: string; configId: string } | null>(null);
-  const showDevelopLive = !!developLive && controlsEnabled && status?.capabilities?.develop_live_preview === true;
+  const developLivePreviewCapable = status?.capabilities?.develop_live_preview === true;
+  const liftedSessionActive = developCaptureSession !== undefined;
+  const historyFollowsLatestRef = useRef(historyFollowsLatest);
+  historyFollowsLatestRef.current = historyFollowsLatest;
+  const livePreviewCapableRef = useRef(developLivePreviewCapable);
+  livePreviewCapableRef.current = developLivePreviewCapable;
+  const handleDevelopLive = useCallback((recording: { runId: string; configId: string } | null) => {
+    setLiveHandoff(previous => {
+      if (recording) {
+        if (previous?.mode === 'live' && previous.runId === recording.runId && previous.configId === recording.configId) {
+          return previous;
+        }
+        return { runId: recording.runId, configId: recording.configId, mode: 'live' };
+      }
+      if (!previous) return null;
+      if (previous.mode === 'settling') return previous;
+      return historyFollowsLatestRef.current && livePreviewCapableRef.current
+        ? { ...previous, mode: 'settling' }
+        : null;
+    });
+  }, [setLiveHandoff]);
+  const handleDevelopTerminal = useCallback((info?: { runId?: string; phase?: string }) => {
+    setStatisticsRevision(value => value + 1);
+    setHistoryEpoch(epoch => epoch + 1);
+    if (info?.runId && info.phase && info.phase !== 'succeeded' && info.phase !== 'saved') {
+      setLiveHandoff(cur => (cur?.mode === 'settling' && cur.runId === info.runId ? null : cur));
+    }
+  }, [setStatisticsRevision, setHistoryEpoch, setLiveHandoff]);
+  const showDevelopLive = liveHandoff?.mode === 'live' && controlsEnabled && developLivePreviewCapable;
+  const settlingLiveRun = liveHandoff?.mode === 'settling' ? liveHandoff : null;
+  useEffect(() => {
+    if (liftedSessionActive) return;
+    if (!historyFollowsLatest && settlingLiveRun) {
+      setLiveHandoff(cur => (cur?.mode === 'settling' ? null : cur));
+    }
+  }, [liftedSessionActive, historyFollowsLatest, settlingLiveRun, setLiveHandoff]);
+  useEffect(() => {
+    if (liftedSessionActive || !settlingLiveRun) return;
+    const settlingId = settlingLiveRun.runId;
+    const timer = window.setTimeout(() => {
+      setLiveHandoff(cur => (cur?.mode === 'settling' && cur.runId === settlingId ? null : cur));
+    }, 30_000);
+    return () => window.clearTimeout(timer);
+  }, [liftedSessionActive, settlingLiveRun, setLiveHandoff]);
+  useEffect(() => {
+    if (liftedSessionActive || !settlingLiveRun || !shownHistory || shownHistory.runId !== settlingLiveRun.runId) return;
+    if (!historyCache || !historicalDashboard || !controlsEnabled || status?.database?.ready !== true) {
+      setLiveHandoff(cur => (cur?.mode === 'settling' && cur.runId === settlingLiveRun.runId ? null : cur));
+      return;
+    }
+    if (historyCache.peek(shownHistory)) {
+      setLiveHandoff(cur => (cur?.mode === 'settling' && cur.runId === shownHistory.runId ? null : cur));
+      return;
+    }
+    let active = true;
+    void historyCache.read(shownHistory, () => active)
+      .then(() => {
+        if (active) setLiveHandoff(cur => (cur?.mode === 'settling' && cur.runId === shownHistory.runId ? null : cur));
+      })
+      .catch(() => {
+        if (active) setLiveHandoff(cur => (cur?.mode === 'settling' && cur.runId === shownHistory.runId ? null : cur));
+      });
+    return () => { active = false; };
+  }, [liftedSessionActive, settlingLiveRun, shownHistory, historyCache, historicalDashboard, controlsEnabled, status?.database?.ready, setLiveHandoff]);
+  const activeDevelopLive = showDevelopLive
+    ? liveHandoff
+    : (settlingLiveRun && controlsEnabled && developLivePreviewCapable && historyFollowsLatest ? settlingLiveRun : null);
+  const developLayoutUnresolved = developSchema && !!primaryConfig && !requestedDashboard && !analysisHasDashboard
+    && !imported.review?.dashboard && !liveJob && !activeDevelopLive;
   const scanSending = useRef(false);
-  const [scanRun, setScanRun] = useState<string | null>(null);
+  const [localScanRun, setLocalScanRun] = useState<string | null>(null);
+  const scanRun = liftedScanRun !== undefined ? liftedScanRun : localScanRun;
+  const setScanRun = liftedSetScanRun ?? setLocalScanRun;
   const [scanError, setScanError] = useState('');
   function scanBarcode(event: KeyboardEvent<HTMLInputElement>) {
     if ((!canScan && !developScan) || event.key !== 'Enter' || event.repeat || event.nativeEvent.isComposing || event.keyCode === 229
@@ -566,11 +990,12 @@ function TestPageContent({ status, selectedConfigs: configs, setSelectedConfigs,
       if (!config) { setScanError('扫码录音前请选择一个配置。'); return; }
       scanSending.current = true;
       setScanError('');
+      const trimmedModel = workorder.product_model.trim();
       void invoke<{ run_id: string }>('develop.capture_scan', {
         config_id: config.config_id,
         config_generation: config.config_generation ?? null,
         scan_id: crypto.randomUUID(),
-        workorder: { sn: barcode },
+        workorder: trimmedModel ? { sn: barcode, model: trimmedModel } : { sn: barcode },
       }).then(receipt => {
         if (typeof receipt?.run_id !== 'string' || !receipt.run_id) throw new Error('请在当前任务中核对扫码录音。');
         setScanRun(receipt.run_id);
@@ -600,9 +1025,8 @@ function TestPageContent({ status, selectedConfigs: configs, setSelectedConfigs,
   const plcOrder = showPlcWorkorder ? plcSnapshot?.workorder : null;
   const shownWorkorder = !showPlcWorkorder ? workorder : plcOrder ? { barcode: plcOrder.sn, product_model: plcOrder.model } : emptyWorkorder;
   // Do not collapse while the operator is still adding a second selection.
-  const [statistics, setStatistics] = useState<{ total: number; ok: number; ng: number; abnormal?: number } | null>(null);
+  const [statistics, setStatistics] = useState<TodayStatistics | null>(() => statisticsCache?.current ?? null);
   const [statisticsError, setStatisticsError] = useState('');
-  const [statisticsRevision, setStatisticsRevision] = useState(0);
   const statisticsInFlight = useRef(false);
   const statisticsQueued = useRef(false);
   const statisticsRefresh = useRef<() => void>(() => {});
@@ -635,9 +1059,16 @@ function TestPageContent({ status, selectedConfigs: configs, setSelectedConfigs,
           if (value?.available !== true || numbers.some(number => !Number.isSafeInteger(number) || (number as number) < 0)
             || value.total !== value.ok + value.ng + (value.abnormal as number)) throw new Error('今日统计回执无效。');
         }
+        if (statisticsCache) statisticsCache.current = value;
         setStatistics(value); setStatisticsError('');
       })
-      .catch(err => { if (active) { setStatistics(null); setStatisticsError(errorMessage(err)); } })
+      .catch(err => {
+        if (!active) return;
+        const message = errorMessage(err);
+        if (message.includes('已取消')) return;
+        if (!statisticsCache?.current) setStatistics(null);
+        setStatisticsError(message);
+      })
       .finally(() => {
         statisticsInFlight.current = false;
         if (statisticsQueued.current) { statisticsQueued.current = false; statisticsRefresh.current(); }
@@ -653,7 +1084,7 @@ function TestPageContent({ status, selectedConfigs: configs, setSelectedConfigs,
       window.clearInterval(timer);
       if (statisticsRefresh.current === refresh) statisticsRefresh.current = () => {};
     };
-  }, [statisticsRevision, statisticsCanRefresh, developSchema]);
+  }, [statisticsRevision, statisticsCanRefresh, developSchema, statisticsCache]);
   const manualWorkorderFields = <>
     {plcOrder && factoryLocked && <p className="disabled-hint">PLC 工单</p>}
     <label>条码 SN<input disabled={!workorderEnabled} value={shownWorkorder.barcode} placeholder="请输入条码"
@@ -661,7 +1092,7 @@ function TestPageContent({ status, selectedConfigs: configs, setSelectedConfigs,
       title={developScan ? '选择一个启用扫码触发的配置后，在条码框按回车录音' : undefined}
       onChange={event => { const barcode = event.target.value; setWorkorder?.(previous => ({ ...previous, barcode })); }} /></label>
     {scanAvailable && <p id="scan-trigger-help" className="disabled-hint">扫码结束在条码框回车，使用首个开启扫码触发的所选配置。</p>}
-    {developScan && scanError && <p role="alert" className="error-banner">{scanError}</p>}
+    {developScan && scanError && <span role="alert" className="inline-pill-hint error" title={scanError}>{scanError}</span>}
     <label>产品型号<input disabled={!workorderEnabled} value={shownWorkorder.product_model} placeholder="请输入产品型号" onChange={event => { const product_model = event.target.value; setWorkorder?.(previous => ({ ...previous, product_model })); }} /></label>
   </>;
   return <><div className={`legacy-test-layout${developSchema ? ' develop-test-layout' : ''}`} inert={importDialogOpen}><div className="legacy-test-left">
@@ -682,12 +1113,11 @@ function TestPageContent({ status, selectedConfigs: configs, setSelectedConfigs,
     <section className="panel legacy-card control-panel">
       {developRecording ? <DevelopManualRecorder configs={configs} workorder={workorder} controlsEnabled={controlsEnabled}
         analysisStartAvailable={!factoryLocked}
-        focusRun={scanRun} onLiveRun={setDevelopLive}
-        onTerminalObservation={() => { setStatisticsRevision(value => value + 1); setHistoryEpoch(epoch => epoch + 1); }}
-        analysisSupported={developRecordingAnalysis} onOpenAnalysis={selection => {
-          setHistoricalSelection(selection);
-          setHistoryEpoch(epoch => epoch + 1);
-        }}
+        focusRun={scanRun} onLiveRun={handleDevelopLive}
+        onPhaseChange={onDevelopPhaseChange}
+        onTerminalObservation={handleDevelopTerminal}
+        analysisSupported={developRecordingAnalysis}
+        session={developCaptureSession}
         available={status?.database?.ready === true && canStartDevelopLocal} /> : <>
       <div className="panel-heading"><h2>控制面板</h2><span className="status-badge" role="status">{awaitingPlcJob ? '准备录音' : capture ? capturePhaseLabels[capture.state.phase] : recording ? '状态待确认' : '不可用'}</span></div>
       <div className="control-buttons">
@@ -737,30 +1167,44 @@ function TestPageContent({ status, selectedConfigs: configs, setSelectedConfigs,
       </div>}
       {status?.capabilities?.config_check && <SavedConfigCheck key={configReadsAvailable ? primaryConfig?.config_id : 'unavailable'} config={primaryConfig} available={configReadsAvailable} />}
     </section>
-    <section className="panel legacy-card"><div className="panel-heading"><h2>今日数据统计</h2><button className="secondary compact" disabled={!statisticsCanRefresh} onClick={() => setStatisticsRevision(value => value + 1)}>刷新</button></div><div className="legacy-statistics"><span style={developSchema ? { gridColumn:'auto' } : undefined}>今日总测试数：<strong>{statistics?.total ?? '—'}</strong></span>{developSchema && <span>录制异常数：<strong>{statistics?.abnormal ?? '—'}</strong></span>}<span>OK数：<strong>{statistics?.ok ?? '—'}</strong></span><span>NG数：<strong>{statistics?.ng ?? '—'}</strong></span></div>{statisticsAvailable && !statisticsCanRefresh && <p className="disabled-hint">录音状态未确认或测试进行中，统计刷新已暂停。</p>}{statisticsError && <p className="statistics-error" role="alert">读取失败：{statisticsError}</p>}</section>
+    <section className="panel legacy-card"><div className="panel-heading"><h2>今日数据统计</h2>{statisticsError ? <span className="inline-pill-hint error" role="alert" title={`读取失败：${statisticsError}`}>读取失败：{statisticsError}</span> : statisticsAvailable && !statisticsCanRefresh ? <span className="inline-pill-hint" title="录音状态未确认或测试进行中，统计刷新已暂停。">刷新已暂停</span> : null}<button className="secondary compact" disabled={!statisticsCanRefresh} onClick={() => setStatisticsRevision(value => value + 1)}>刷新</button></div><div className="legacy-statistics"><span style={developSchema ? { gridColumn:'auto' } : undefined}>今日总测试数：<strong>{statistics?.total ?? '—'}</strong></span>{developSchema && <span>录制异常数：<strong>{statistics?.abnormal ?? '—'}</strong></span>}<span>OK数：<strong>{statistics?.ok ?? '—'}</strong></span><span>NG数：<strong>{statistics?.ng ?? '—'}</strong></span></div></section>
     <VideoPreview />
   </div>{developSchema && <DevelopRunHistory key={JSON.stringify(historyConfigIds)} configIds={historyConfigIds} activityRevision={historyEpoch}
     supported={status?.capabilities?.develop_run_history === true}
     manualJudgmentSupported={status?.capabilities?.develop_manual_judgment === true}
     captureRecoverySupported={status?.capabilities?.develop_capture_recovery === true}
+    liveRunActive={Boolean(activeDevelopLive)}
+    historyCache={historyCache}
+    stateCache={runHistoryStateCache}
+    playback={developPlayback}
+    playbackAvailable={controlsEnabled && status?.database?.ready === true && !showDevelopLive && !factoryLocked && developPlaybackAvailable === true}
     openedDashboardRunId={shownHistory?.runId} onDashboardSelection={historicalDashboard ? setHistoricalSelection : undefined}
     onFollowLatestChange={setHistoryFollowsLatest}
-    onJudgmentSettled={runId => {
-      historyCache?.invalidate(runId);
+    onJudgmentSettled={() => {
       setStatisticsRevision(value => value + 1);
     }}
-    onHistoryRefresh={() => historyCache?.clear()}
-    available={controlsEnabled && configReadsAvailable && !capture?.blocked} />}
+    available={controlsEnabled && status?.database?.ready === true} />}
     <div className="legacy-dashboard">{!developSchema && <div className="notice compact-notice"><span>i</span><div>{manualAvailable
     ? factory?.available ? <strong>支持手动录音和 PLC 自动检测</strong>
       : <><strong>{analysisAvailable ? '支持手动录音和录音后分析' : '支持手动录音'}</strong>
         <p>{analysisAvailable ? 'PLC 控制尚未接入。' : '实时分析及 PLC 控制尚未接入。'}</p></>
     : importSupported ? <strong>支持导入音频分析</strong>
       : <><strong>检测功能尚未接入</strong><p>录音、实时分析及 PLC 控制当前不可用，请继续使用原版程序执行产线检测。</p></>}</div></div>}
-    {showDevelopLive && (!shownHistory || historyFollowsLatest) ? <LiveRecordingDashboard key={developLive.runId} jobId={developLive.runId}
-      configId={developLive.configId} dashboard={primaryConfig?.config_id === developLive.configId ? requestedDashboard : undefined} develop />
-    : shownHistory ? <HistoricalAnalysisDashboard key={JSON.stringify(shownHistory)} selection={shownHistory} cache={historyCache}
-      available={controlsEnabled && configReadsAvailable} />
+    {activeDevelopLive && (!shownHistory || historyFollowsLatest) ? <LiveRecordingDashboard key={activeDevelopLive.runId} jobId={activeDevelopLive.runId}
+      configId={activeDevelopLive.configId}
+      dashboard={primaryConfig?.config_id === activeDevelopLive.configId
+        ? requestedDashboard
+        : dashboardCache?.get(JSON.stringify([
+          status?.database?.path ?? null,
+          activeDevelopLive.configId,
+          configs.find(item => item.config_id === activeDevelopLive.configId)?.config_generation ?? null,
+          developSchema,
+        ])) ?? undefined}
+      develop />
+    : shownHistory ? <HistoricalAnalysisDashboard selection={shownHistory} cache={historyCache}
+      fallbackLayout={requestedDashboard?.layout}
+      available={controlsEnabled && status?.database?.ready === true}
+      onStale={() => setHistoryEpoch(value => value + 1)} />
     : developLayoutUnresolved ? <div className="panel legacy-card" role={idleDashboard.error ? 'alert' : 'status'}>
       {idleDashboard.error ? `无法读取已保存的结果布局：${idleDashboard.error}`
         : !isFactoryConfigId(primaryConfig?.config_id) ? '所选配置编号无效，无法读取结果布局。'

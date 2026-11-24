@@ -3,7 +3,8 @@ import { dictionary } from './analysisData';
 import { invokeDashboardLayout } from './backend';
 import {
   dashboardChannelTitles, dashboardChannelsFor, dashboardMaxColumns, dashboardMaxRows, dashboardPanelTitles,
-  defaultDashboardLayout, parseDashboardLayout, type DashboardChannel, type DashboardLayout, type DashboardPanel, type DashboardPanelType,
+  defaultDashboardLayout, defaultDevelopDashboardLayout, parseDashboardLayout, parseDevelopDashboardLayout,
+  type DashboardChannel, type DashboardLayout, type DashboardPanel, type DashboardPanelType,
 } from './dashboardLayout';
 import './DashboardLayoutDialog.css';
 
@@ -30,14 +31,15 @@ function physicalChannel(value: unknown): value is number {
   return typeof value === 'number' && Number.isInteger(value) && value >= 0 && value <= 65_535;
 }
 
-function readSnapshot(raw: unknown, configId: string): LayoutSnapshot | null {
+function readSnapshot(raw: unknown, configId: string, develop = false): LayoutSnapshot | null {
   const value = dictionary(raw);
   if (!value || value.config_id !== configId || typeof value.revision !== 'string' || !value.revision
     || !Array.isArray(value.selected_channels) || value.selected_channels.length > 1024
     || !value.selected_channels.every(physicalChannel) || new Set(value.selected_channels).size !== value.selected_channels.length
     || (value.vibration_channel !== null && (!physicalChannel(value.vibration_channel) || !value.selected_channels.includes(value.vibration_channel)))
     || typeof value.uses_default !== 'boolean' || (value.changed !== undefined && typeof value.changed !== 'boolean')) return null;
-  const layout = parseDashboardLayout(value.layout, value.selected_channels.length);
+  const parse = develop ? parseDevelopDashboardLayout : parseDashboardLayout;
+  const layout = parse(value.layout, value.selected_channels.length);
   return layout ? { revision: value.revision, layout, selectedChannels: value.selected_channels,
     vibrationChannel: value.vibration_channel, usesDefault: value.uses_default, changed: value.changed } : null;
 }
@@ -134,7 +136,7 @@ function LayoutPreview({ layout, selected, target, snapshot, canMove, onCell, on
 
   return <div className="dashboard-layout-preview-scroll" ref={frame}>
     <div ref={grid} className="dashboard-layout-preview" data-testid="dashboard-layout-preview"
-      style={{ gridTemplateColumns: 'repeat(' + layout.columns + ',minmax(0,1fr))', gridTemplateRows: 'repeat(' + layout.rows + ',48px)' }}>
+      style={{ gridTemplateColumns: 'repeat(' + layout.columns + ',minmax(0,1fr))', gridTemplateRows: 'repeat(' + layout.rows + ',56px)' }}>
       {cells.map((cell, index) => <div key={index} className="dashboard-layout-cell" aria-hidden="true"
         style={{ ...placement(cell), background: target?.row === cell.row && target.column === cell.column ? '#dcefe9' : undefined }}
         onClick={() => { if (canMove) onCell(cell); }} />)}
@@ -152,10 +154,12 @@ function LayoutPreview({ layout, selected, target, snapshot, canMove, onCell, on
   </div>;
 }
 
-export function DashboardLayoutDialog({ configId, canEdit, onClose, onSaved }: {
-  configId: string; canEdit: boolean;
+export function DashboardLayoutDialog({ configId, canEdit, develop = false, onClose, onSaved }: {
+  configId: string; canEdit: boolean; develop?: boolean;
   onClose: (uncertain: boolean, checked: boolean) => void; onSaved: (changed: boolean) => void;
 }) {
+  const parseLayout = develop ? parseDevelopDashboardLayout : parseDashboardLayout;
+  const standardDefaultLayout = develop ? defaultDevelopDashboardLayout : defaultDashboardLayout;
   const [snapshot, setSnapshot] = useState<LayoutSnapshot | null>(null);
   const [draft, setDraft] = useState<DashboardLayout | null>(null);
   const [selected, setSelected] = useState('');
@@ -186,13 +190,15 @@ export function DashboardLayoutDialog({ configId, canEdit, onClose, onSaved }: {
     return run('read', async active => {
       const reply = await invokeDashboardLayout('config.dashboard_layout_status', { config_id: configId });
       if (!active()) return;
-      const current = reply.ok ? readSnapshot(reply.value, configId) : null;
+      const current = reply.ok ? readSnapshot(reply.value, configId, develop) : null;
       if (!current) { setError(reply.ok ? '无法确认此配置的布局回执。' : reply.error.message); return; }
-      const first = current.layout.panels.find(panel => panel.type === 'result_summary')!;
-      setSnapshot(current); setDraft(current.layout); setSelected(first.id); setPosition(positionText(first));
+      const first = (develop ? current.layout.panels[0] : current.layout.panels.find(panel => panel.type === 'result_summary'))
+        ?? current.layout.panels[0];
+      setSnapshot(current); setDraft(current.layout);
+      setSelected(first?.id ?? ''); setPosition(first ? positionText(first) : null);
       setTarget(null); setRemoveRowText('1'); setCheck(reason === 'uncertain' ? reason : null); setChecked(reason === 'uncertain');
     });
-  }, [canEdit, configId, run]);
+  }, [canEdit, configId, develop, run]);
   useEffect(() => { if (snapshot === null && check === null) void read(); }, [snapshot, check, read]);
 
   const panel = draft?.panels.find(item => item.id === selected);
@@ -212,10 +218,13 @@ export function DashboardLayoutDialog({ configId, canEdit, onClose, onSaved }: {
 
   function acceptLayout(next: DashboardLayout, selectedId: string, failure: string) {
     if (!snapshot || !editing) return false;
-    const normalized = parseDashboardLayout(next, snapshot.selectedChannels.length);
+    const normalized = parseLayout(next, snapshot.selectedChannels.length);
     if (!normalized) { setError(failure); return false; }
     const selection = normalized.panels.find(item => item.id === selectedId) ?? normalized.panels[0];
-    setDraft(normalized); setSelected(selection.id); setPosition(positionText(selection)); setTarget(null); setError('');
+    setDraft(normalized);
+    setSelected(selection?.id ?? '');
+    setPosition(selection ? positionText(selection) : null);
+    setTarget(null); setError('');
     setRemoveRowText(value => Number(value) > normalized.rows ? String(normalized.rows) : value);
     return true;
   }
@@ -270,7 +279,7 @@ export function DashboardLayoutDialog({ configId, canEdit, onClose, onSaved }: {
         else if (reply.error.code === 'COMMIT_UNCERTAIN' || reply.error.requestMayHaveBeenSent) setCheck('uncertain');
         return;
       }
-      const saved = readSnapshot(reply.value, configId);
+      const saved = readSnapshot(reply.value, configId, develop);
       if (!saved || saved.usesDefault || typeof saved.changed !== 'boolean'
         || saved.vibrationChannel !== snapshot.vibrationChannel || JSON.stringify(saved.selectedChannels) !== JSON.stringify(snapshot.selectedChannels)
         || JSON.stringify(saved.layout) !== JSON.stringify(draft)) {
@@ -300,7 +309,7 @@ export function DashboardLayoutDialog({ configId, canEdit, onClose, onSaved }: {
       {check === 'uncertain' && !checked && <p className="hardware-warning" role="status">保存结果待核对。</p>}
       {checked && <p role="status">以下为当前已保存的结果展示布局。</p>}
       {snapshot?.usesDefault && <p className="disabled-hint">当前使用默认布局。保存可将预览中的布局写入配置。</p>}
-      {draft && snapshot && panel && position && <fieldset className="dashboard-layout-draft" disabled={!editing}>
+      {draft && snapshot && <fieldset className="dashboard-layout-draft" disabled={!editing}>
         <div className="dashboard-layout-grid-controls">
           <div className="dashboard-layout-actions">
             <label>布局列数<select name="layout_columns" value={draft.columns} disabled={!gridEditing}
@@ -324,40 +333,42 @@ export function DashboardLayoutDialog({ configId, canEdit, onClose, onSaved }: {
           </select></label>
           <div className="dashboard-layout-actions">
             <button className="secondary compact" type="button" disabled={!gridEditing || !freeCell} onClick={addPanel}>添加面板</button>
-            <button className="secondary compact" type="button" disabled={!gridEditing || panel.type === 'result_summary'}
+            <button className="secondary compact" type="button" disabled={!gridEditing || !panel || (!develop && panel.type === 'result_summary')}
               onClick={() => acceptLayout({ ...draft, panels: draft.panels.filter(item => item.id !== selected) }, selected, '请保留结果摘要面板。')}>移除面板</button>
           </div>
-          <label>面板顺序<select name="panel_id" value={selected} onChange={event => choosePanel(event.target.value)}>
-            {draft.panels.map(item => <option key={item.id} value={item.id}>
-              {dashboardPanelTitles[item.type]} · 第 {item.row + 1} 行第 {item.column + 1} 列
-            </option>)}
-          </select></label>
-          <div className="dashboard-layout-actions">
-            <button className="secondary compact" type="button" disabled={!gridEditing || selectedIndex <= 0} onClick={() => reorder(-1)}>上移顺序</button>
-            <button className="secondary compact" type="button" disabled={!gridEditing || selectedIndex >= draft.panels.length - 1} onClick={() => reorder(1)}>下移顺序</button>
-          </div>
-          <label>面板通道<select name="panel_channel" value={panel.channel} disabled={!gridEditing || panel.type === 'result_summary'}
-            onChange={event => editPanel(selected, { channel: event.target.value as DashboardChannel })}>
-            {dashboardChannelsFor(panel.type).map(channel => <option key={channel} value={channel}
-              disabled={channel === 'selected_1' && !snapshot.selectedChannels.length || channel === 'selected_2' && snapshot.selectedChannels.length < 2}>
-              {channelLabel(channel, snapshot)}
-            </option>)}
-          </select></label>
-          <div className="dashboard-layout-coordinates">
-            {positionFields.map(field => <label key={field.key}>{field.label}<input type="number" min="1"
-              max={field.key === 'column' || field.key === 'column_span' ? draft.columns : draft.rows} name={field.name} value={position[field.key]}
-              onChange={event => setPosition({ ...position, [field.key]: event.target.value })} /></label>)}
-          </div>
-          <div className="dashboard-layout-actions">
-            <button type="button" className="secondary compact" disabled={!positionDirty} onClick={applyPosition}>应用位置</button>
-            <button type="button" className="secondary compact" disabled={!positionDirty} onClick={() => { setPosition(positionText(panel)); setError(''); }}>撤销位置修改</button>
-          </div>
+          {panel && position ? <>
+            <label>面板顺序<select name="panel_id" value={selected} onChange={event => choosePanel(event.target.value)}>
+              {draft.panels.map(item => <option key={item.id} value={item.id}>
+                {dashboardPanelTitles[item.type]} · 第 {item.row + 1} 行第 {item.column + 1} 列
+              </option>)}
+            </select></label>
+            <div className="dashboard-layout-actions">
+              <button className="secondary compact" type="button" disabled={!gridEditing || selectedIndex <= 0} onClick={() => reorder(-1)}>上移顺序</button>
+              <button className="secondary compact" type="button" disabled={!gridEditing || selectedIndex >= draft.panels.length - 1} onClick={() => reorder(1)}>下移顺序</button>
+            </div>
+            <label>面板通道<select name="panel_channel" value={panel.channel} disabled={!gridEditing || panel.type === 'result_summary'}
+              onChange={event => editPanel(selected, { channel: event.target.value as DashboardChannel })}>
+              {dashboardChannelsFor(panel.type).map(channel => <option key={channel} value={channel}
+                disabled={channel === 'selected_1' && !snapshot.selectedChannels.length || channel === 'selected_2' && snapshot.selectedChannels.length < 2}>
+                {channelLabel(channel, snapshot)}
+              </option>)}
+            </select></label>
+            <div className="dashboard-layout-coordinates">
+              {positionFields.map(field => <label key={field.key}>{field.label}<input type="number" min="1"
+                max={field.key === 'column' || field.key === 'column_span' ? draft.columns : draft.rows} name={field.name} value={position[field.key]}
+                onChange={event => setPosition({ ...position, [field.key]: event.target.value })} /></label>)}
+            </div>
+            <div className="dashboard-layout-actions">
+              <button type="button" className="secondary compact" disabled={!positionDirty} onClick={applyPosition}>应用位置</button>
+              <button type="button" className="secondary compact" disabled={!positionDirty} onClick={() => { setPosition(positionText(panel)); setError(''); }}>撤销位置修改</button>
+            </div>
+          </> : <p className="disabled-hint">当前网格暂无面板，请选择面板类型后点击「添加面板」。</p>}
         </div>
       </fieldset>}
       {positionDirty && <p className="disabled-hint">请先应用面板位置，再保存布局。</p>}
       <div className="modal-actions">
         {draft && <button className="secondary" type="button" disabled={!gridEditing}
-          onClick={() => acceptLayout(defaultDashboardLayout, 'summary', '无法载入默认布局。')}>还原默认布局</button>}
+          onClick={() => acceptLayout(standardDefaultLayout, standardDefaultLayout.panels[0]?.id ?? '', '无法载入默认布局。')}>还原默认布局</button>}
         <button className="secondary" type="button" disabled={operation === 'save'} onClick={close}>{checked ? '完成' : '取消'}</button>
         {(!snapshot || check) && !checked && operation !== 'read' && <button className="secondary" type="button" disabled={!canEdit || operation !== null}
           onClick={() => void read(check)}>{check === 'uncertain' ? '核对已保存布局' : '重新读取布局'}</button>}

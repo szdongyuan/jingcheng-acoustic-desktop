@@ -2,6 +2,7 @@
 //! socket starts with a baseline. The capture supervisor receives the edge
 //! before this worker performs any workorder or storage operation.
 
+use crate::develop_plc_output_plan::S7Write;
 use crate::develop_plc_trigger_input::{
     FrozenPlcInput, PollFailure, StartObservation, TriggerReader,
 };
@@ -38,6 +39,7 @@ pub(crate) struct StationObservation {
     pub(crate) detail: Option<String>,
 }
 
+#[derive(Debug)]
 pub(crate) enum StationError {
     Disconnected(String),
     Fault(String),
@@ -56,12 +58,16 @@ impl StationWorker {
         audio: Arc<ActiveAudioGeneration>,
         previous_socket: Option<Arc<AtomicBool>>,
         activate: Arc<AtomicBool>,
+        initial_limits: Vec<S7Write>,
         mut on_trigger: impl FnMut(
                 &mut S7Transport,
                 &mut TriggerReader,
                 StartObservation,
                 &Arc<AtomicBool>,
             ) -> Result<(), StationError>
+            + Send
+            + 'static,
+        mut on_poll: impl FnMut(&mut S7Transport, &mut TriggerReader, &Arc<AtomicBool>) -> Result<(), StationError>
             + Send
             + 'static,
     ) -> Result<Self, String> {
@@ -102,15 +108,22 @@ impl StationWorker {
                                 endpoint.rack,
                                 endpoint.slot,
                             ) {
-                                Ok(mut io) => poll_connection(
-                                    &mut io,
-                                    &mut reader,
-                                    &audio,
-                                    &clock,
-                                    &stop,
-                                    &view,
-                                    &mut on_trigger,
-                                ),
+                                Ok(mut io) => {
+                                    apply_initial_limits(&mut io, &initial_limits, &stop).and_then(
+                                        |()| {
+                                            poll_connection(
+                                                &mut io,
+                                                &mut reader,
+                                                &audio,
+                                                &clock,
+                                                &stop,
+                                                &view,
+                                                &mut on_trigger,
+                                                &mut on_poll,
+                                            )
+                                        },
+                                    )
+                                }
                                 Err(detail) => Err(StationError::Disconnected(detail)),
                             };
                             match result {
@@ -208,6 +221,7 @@ fn poll_connection<T: PlcTransport>(
         StartObservation,
         &Arc<AtomicBool>,
     ) -> Result<(), StationError>,
+    on_poll: &mut impl FnMut(&mut T, &mut TriggerReader, &Arc<AtomicBool>) -> Result<(), StationError>,
 ) -> Result<(), StationError> {
     let poll = reader.plan().settings.poll_interval();
     while !stop.load(Ordering::Acquire) {
@@ -230,7 +244,16 @@ fn poll_connection<T: PlcTransport>(
                     "PLC 触发状态需要核对，电平 {level}，观察时间 {observed_at:?}，{error:?}"
                 )),
             })?;
-        let level = read.level;
+        // An idle reconnect establishes a fresh polling baseline with no
+        // unresolved trigger in flight, so clear the closed gap before the next
+        // rising edge arrives. Keep gaps intact when a pending trigger exists.
+        if matches!(read.observation, Observation::Reconnected { .. })
+            && reader.tracker().pending().is_none()
+        {
+            if let Some(gap) = reader.tracker().observation_gap() {
+                let _ = reader.tracker_mut().acknowledge_observation_gap(gap);
+            }
+        }
         if matches!(read.observation, Observation::Detected(_)) {
             update(view, reader, Phase::Pending, None);
             // Preserve evidence without dispatching a new capture if the
@@ -240,9 +263,10 @@ fn poll_connection<T: PlcTransport>(
             }
             on_trigger(io, reader, read, stop)?;
         }
+        on_poll(io, reader, stop)?;
         let phase = if reader.tracker().pending().is_some() {
             Phase::Pending
-        } else if level {
+        } else if reader.tracker().last_level() == Some(true) {
             Phase::WaitingForLow
         } else {
             Phase::Ready
@@ -255,9 +279,59 @@ fn poll_connection<T: PlcTransport>(
     Ok(())
 }
 
+fn apply_initial_limits(
+    io: &mut impl PlcTransport,
+    writes: &[S7Write],
+    stop: &AtomicBool,
+) -> Result<(), StationError> {
+    for op in writes {
+        if let S7Write::String {
+            field,
+            db,
+            header_byte,
+            capacity,
+            ..
+        } = op
+        {
+            let header = io
+                .read_bytes(*db, *header_byte, 1)
+                .map_err(StationError::Disconnected)?;
+            if header.as_slice() != [*capacity] {
+                return Err(StationError::Disconnected(format!(
+                    "PLC {:?} STRING 容量头与协议声明不符",
+                    field
+                )));
+            }
+        }
+    }
+    for op in writes {
+        if stop.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let result = match op {
+            S7Write::Real32 {
+                db,
+                byte,
+                big_endian,
+                ..
+            } => io.write_bytes(*db, *byte, big_endian),
+            S7Write::String {
+                db,
+                header_byte,
+                length_and_body,
+                ..
+            } => io.write_bytes(*db, header_byte + 1, length_and_body),
+            _ => continue,
+        };
+        result.map_err(StationError::Disconnected)?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::develop_plc_output_plan::Field;
     use rusqlite::Connection;
     use std::{collections::VecDeque, num::NonZeroU64};
 
@@ -329,6 +403,7 @@ mod tests {
                 events.push(trigger);
                 Ok(())
             },
+            &mut |_, _, _| Ok(()),
         );
         assert!(matches!(error, Err(StationError::Disconnected(_))));
         assert_eq!(events.len(), 1);
@@ -336,5 +411,251 @@ mod tests {
         assert_eq!(reader.tracker().pending().unwrap().event, events[0]);
         assert!(reader.tracker().observation_gap().is_some());
         assert_eq!(view.lock().unwrap().phase, Phase::Pending);
+    }
+
+    struct ScriptedLimitIo {
+        header: Vec<u8>,
+        writes: Vec<(u16, u32, Vec<u8>)>,
+    }
+
+    impl PlcTransport for ScriptedLimitIo {
+        fn read_bytes(&mut self, _: u16, _: u32, _: usize) -> Result<Vec<u8>, String> {
+            Ok(self.header.clone())
+        }
+
+        fn write_bytes(&mut self, db: u16, start: u32, data: &[u8]) -> Result<(), String> {
+            self.writes.push((db, start, data.to_vec()));
+            Ok(())
+        }
+
+        fn write_bit(&mut self, _: u16, _: u32, _: u8, _: bool) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn initial_limits_verify_string_capacity_before_writing_reals_and_model() {
+        let writes = vec![
+            S7Write::Real32 {
+                field: Field::SplLimitUp,
+                db: 7,
+                byte: 128,
+                big_endian: 85.0_f32.to_be_bytes(),
+            },
+            S7Write::String {
+                field: Field::OutputModel,
+                db: 7,
+                header_byte: 160,
+                capacity: 36,
+                length_and_body: b"\x03M-1".to_vec(),
+            },
+        ];
+        let stop = AtomicBool::new(false);
+        let mut wrong = ScriptedLimitIo {
+            header: vec![12],
+            writes: Vec::new(),
+        };
+        assert!(matches!(
+            apply_initial_limits(&mut wrong, &writes, &stop),
+            Err(StationError::Disconnected(_))
+        ));
+        assert!(wrong.writes.is_empty());
+
+        let mut ok = ScriptedLimitIo {
+            header: vec![36],
+            writes: Vec::new(),
+        };
+        apply_initial_limits(&mut ok, &writes, &stop).unwrap();
+        assert_eq!(
+            ok.writes,
+            vec![
+                (7, 128, 85.0_f32.to_be_bytes().to_vec()),
+                (7, 161, b"\x03M-1".to_vec()),
+            ]
+        );
+    }
+
+    fn fixture_plan(
+        start_offset: &str,
+        sn_offset: Option<&str>,
+        model_offset: Option<&str>,
+        speed_offset: Option<&str>,
+    ) -> FrozenPlcInput {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE test_config_table(config_id INTEGER PRIMARY KEY, plc_id INTEGER);
+            CREATE TABLE plc_table(id INTEGER PRIMARY KEY, plc_name TEXT, plc_ip TEXT, plc_rack INTEGER,
+                plc_slot INTEGER, plc_db_number INTEGER, plc_poll_interval_ms INTEGER, plc_reconnect_interval_ms INTEGER);
+            CREATE TABLE plc_field_offset_table(plc_id INTEGER PRIMARY KEY, start_signal_offset TEXT,
+                sn_code_offset TEXT, product_model_offset TEXT, rotation_speed_offset TEXT);
+            INSERT INTO test_config_table VALUES(9,21);
+            INSERT INTO plc_table VALUES(21,'工位 A','127.0.0.1:1102',0,1,7,1,1);",
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO plc_field_offset_table VALUES(21, ?1, ?2, ?3, ?4)",
+            rusqlite::params![start_offset, sn_offset, model_offset, speed_offset],
+        )
+        .unwrap();
+        FrozenPlcInput::load(&db, 9, None).unwrap()
+    }
+
+    struct WorkorderScriptedInput {
+        levels: VecDeque<u8>,
+        db: Vec<u8>,
+    }
+
+    impl WorkorderScriptedInput {
+        fn new(levels: Vec<u8>) -> Self {
+            Self {
+                levels: levels.into(),
+                db: vec![0; 128],
+            }
+        }
+
+        fn set_s7_string(&mut self, offset: usize, capacity: u8, text: &str) {
+            let bytes = text.as_bytes();
+            self.db[offset] = capacity;
+            self.db[offset + 1] = u8::try_from(bytes.len()).unwrap();
+            self.db[offset + 2..offset + 2 + bytes.len()].copy_from_slice(bytes);
+        }
+    }
+
+    impl PlcTransport for WorkorderScriptedInput {
+        fn read_bytes(&mut self, _: u16, start: u32, len: usize) -> Result<Vec<u8>, String> {
+            if start == 0 && len == 1 {
+                return self
+                    .levels
+                    .pop_front()
+                    .map(|value| vec![value])
+                    .ok_or_else(|| "disconnected".into());
+            }
+            let begin = usize::try_from(start).unwrap();
+            Ok(self.db[begin..begin + len].to_vec())
+        }
+
+        fn write_bytes(&mut self, _: u16, _: u32, _: &[u8]) -> Result<(), String> {
+            panic!("station input worker sent an unsolicited write")
+        }
+
+        fn write_bit(&mut self, _: u16, _: u32, _: u8, _: bool) -> Result<(), String> {
+            panic!("station input worker sent an unsolicited reset")
+        }
+    }
+
+    #[test]
+    fn idle_reconnect_clears_observation_gap_so_next_trigger_can_read_workorder() {
+        let plan = fixture_plan("0.0", Some("62.0"), Some("80.0"), Some("6.0"));
+        let mut reader = TriggerReader::new(plan, 4).unwrap();
+        // Simulate failed S7 connect attempts before the PLC comes online.
+        reader.disconnected();
+        assert!(reader.tracker().observation_gap().is_some());
+
+        let audio = ActiveAudioGeneration::new(0);
+        audio.publish(NonZeroU64::new(8).unwrap()).unwrap();
+        let clock = QpcClock::new().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let view = Mutex::new(StationObservation {
+            phase: Phase::Connecting,
+            pending: None,
+            gap: None,
+            overflow: None,
+            detail: None,
+        });
+        let mut io = WorkorderScriptedInput::new(vec![0, 0, 1]);
+        io.set_s7_string(62, 16, "SIM-SN-0001");
+        io.set_s7_string(80, 36, "JC-M400");
+        io.db[6..8].copy_from_slice(&1500_i16.to_be_bytes());
+
+        let mut read_orders = Vec::new();
+        let outcome = poll_connection(
+            &mut io,
+            &mut reader,
+            &audio,
+            &clock,
+            &stop,
+            &view,
+            &mut |transport, owner, observed, stop_flag| {
+                let Observation::Detected(trigger) = observed.observation else {
+                    panic!("expected rising edge");
+                };
+                assert_eq!(owner.tracker().observation_gap(), None);
+                let order = owner.read_workorder(transport, trigger.id).unwrap();
+                read_orders.push(order);
+                stop_flag.store(true, Ordering::Release);
+                Ok(())
+            },
+            &mut |_, _, _| Ok(()),
+        );
+        assert!(outcome.is_ok());
+        assert_eq!(read_orders.len(), 1);
+        assert_eq!(read_orders[0].sn.as_deref(), Some("SIM-SN-0001"));
+        assert_eq!(read_orders[0].model.as_deref(), Some("JC-M400"));
+        assert_eq!(read_orders[0].rotation_speed, Some(1500));
+        assert_eq!(view.lock().unwrap().gap, None);
+    }
+
+    #[test]
+    fn disconnect_with_pending_trigger_keeps_observation_gap_after_reconnect() {
+        let plan = fixture_plan("0.0", None, None, None);
+        let mut reader = TriggerReader::new(plan, 5).unwrap();
+        let audio = ActiveAudioGeneration::new(0);
+        audio.publish(NonZeroU64::new(8).unwrap()).unwrap();
+        let clock = QpcClock::new().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let view = Mutex::new(StationObservation {
+            phase: Phase::Connecting,
+            pending: None,
+            gap: None,
+            overflow: None,
+            detail: None,
+        });
+
+        let mut io_first = WorkorderScriptedInput::new(vec![0, 1]);
+        poll_connection(
+            &mut io_first,
+            &mut reader,
+            &audio,
+            &clock,
+            &stop,
+            &view,
+            &mut |_, owner, observed, stop_flag| {
+                let Observation::Detected(trigger) = observed.observation else {
+                    panic!("expected rising edge");
+                };
+                owner
+                    .tracker_mut()
+                    .submit(trigger.id, |_| {
+                        jingchen_backend::plc_trigger::Submission::Submitted
+                    })
+                    .unwrap();
+                stop_flag.store(true, Ordering::Release);
+                Ok(())
+            },
+            &mut |_, _, _| Ok(()),
+        )
+        .unwrap();
+
+        reader.disconnected();
+        stop.store(false, Ordering::Release);
+        let mut io_reconnect = WorkorderScriptedInput::new(vec![1]);
+        poll_connection(
+            &mut io_reconnect,
+            &mut reader,
+            &audio,
+            &clock,
+            &stop,
+            &view,
+            &mut |_, _, _, _| panic!("unexpected second trigger"),
+            &mut |_, _, stop_flag| {
+                stop_flag.store(true, Ordering::Release);
+                Ok(())
+            },
+        )
+        .unwrap();
+
+        assert!(reader.tracker().pending().is_some());
+        assert!(reader.tracker().observation_gap().is_some());
+        assert!(view.lock().unwrap().gap.is_some());
     }
 }

@@ -8,8 +8,8 @@ mod live_monitor;
 mod live_preview;
 
 pub use live_monitor::{
-    live_monitor_channel, LiveMonitorControl, LiveMonitorReceiver, LiveMonitorSender,
-    LiveMonitorSnapshot,
+    live_monitor_channel, live_monitor_channel_with_options, LiveMonitorControl,
+    LiveMonitorReceiver, LiveMonitorSender, LiveMonitorSnapshot,
 };
 pub use live_preview::{
     live_preview_channel, LivePreviewChunk, LivePreviewReceiver, LivePreviewSender,
@@ -6156,7 +6156,7 @@ impl CpalCaptureWorker {
                 })
                 .unwrap_or_else(|| "no backend diagnostic".into());
             return Some(format!(
-                "CPAL capture integrity fault bits: 0x{bits:x}, {detail}"
+                "audio input capture integrity fault bits: 0x{bits:x}, {detail}"
             ));
         }
         self.input

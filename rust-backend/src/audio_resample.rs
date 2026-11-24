@@ -155,14 +155,18 @@ impl PolyphaseKernel {
             if sample % 4096 == 0 {
                 check_cancelled(cancelled)?;
             }
-            let position = offset.unsigned_abs() * self.resolution;
-            let base = (position / self.scale) as usize;
-            let value = self.weights[base];
-            let remainder = position % self.scale;
-            let weight = if remainder == 0 {
-                value
+            let weight = if self.resolution == self.scale {
+                self.weights[offset.unsigned_abs() as usize]
             } else {
-                value + (self.weights[base + 1] - value) * remainder as f64 / self.scale as f64
+                let position = offset.unsigned_abs() * self.resolution;
+                let base = (position / self.scale) as usize;
+                let value = self.weights[base];
+                let remainder = position % self.scale;
+                if remainder == 0 {
+                    value
+                } else {
+                    value + (self.weights[base + 1] - value) * remainder as f64 / self.scale as f64
+                }
             };
             // Preserve the exact multiplication order and ascending sum.
             level += input(sample) * weight * self.gain;
@@ -634,6 +638,36 @@ mod tests {
             assert_eq!(result, Err(ResampleError::Cancelled.to_string()));
             assert_eq!(calls, 1);
             assert_eq!(stream.produced_frames(), 0);
+        }
+    }
+
+    #[test]
+    fn exact_grid_polyphase_fast_path_matches_general_interpolation_formula() {
+        for (source_rate, target_rate) in [(44_100, 48_000), (48_000, 44_100), (16_000, 48_000)] {
+            let ratio = RateRatio::new(source_rate, target_rate).unwrap();
+            let kernel = PolyphaseKernel::new(ratio, &|| false).unwrap();
+            assert_eq!(kernel.resolution, kernel.scale);
+            let source: Vec<f64> = (0..1024).map(|i| (i as f64 * 0.13).sin()).collect();
+            for frame in [0u64, 1, 7, 160, 511] {
+                let fast = kernel.filter(kernel.support(frame, source.len() as u64), |idx| source[idx as usize], &|| false).unwrap();
+                let support = kernel.support(frame, source.len() as u64);
+                let mut offset = support.first_offset;
+                let mut slow = 0.0;
+                for sample in support.first..=support.last {
+                    let position = offset.unsigned_abs() * kernel.resolution;
+                    let base = (position / kernel.scale) as usize;
+                    let value = kernel.weights[base];
+                    let remainder = position % kernel.scale;
+                    let weight = if remainder == 0 {
+                        value
+                    } else {
+                        value + (kernel.weights[base + 1] - value) * remainder as f64 / kernel.scale as f64
+                    };
+                    slow += source[sample as usize] * weight * kernel.gain;
+                    offset += kernel.ratio.up as i64;
+                }
+                assert_eq!(fast.to_bits(), slow.to_bits(), "{source_rate}->{target_rate} frame {frame}");
+            }
         }
     }
 }

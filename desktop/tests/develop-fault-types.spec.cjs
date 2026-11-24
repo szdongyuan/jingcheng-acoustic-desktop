@@ -309,6 +309,7 @@ test('develop 两配置故障字典和终态人工判定经 UI 保存及重启�
       window.webContents.setBackgroundThrottling(false);
       if (window.isMaximized()) window.unmaximize();
       window.setContentSize(size.width, size.height);
+      if (!window.isVisible()) window.showInactive();
       session.defaultSession.setPermissionRequestHandler((_contents, _permission, callback) => callback(false));
       session.defaultSession.setPermissionCheckHandler(() => false);
     }, viewport);

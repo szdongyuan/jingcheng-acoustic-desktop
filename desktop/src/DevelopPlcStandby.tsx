@@ -56,9 +56,6 @@ export function useDevelopPlcStandby(selected: readonly TestConfigChoice[], supp
     // One request at a time. Cleanup invalidates late replies on selection,
     // logout, navigation, or capture gating changes.
     const refresh = async () => {
-      // Do not leave an old "connected" badge visible while the next
-      // backend call is stalled or the connection has been lost.
-      if (active) setView(previous => previous?.key === key ? { ...previous, observation: 'pending' } : previous);
       try {
         const response = await invoke<unknown>('develop.plc_standby', { selections: JSON.parse(key) });
         const parsed = parseRows(response, selected);
@@ -100,12 +97,15 @@ export function DevelopPlcStandby({ selected, supported, available, observation,
 }) {
   const local = useDevelopPlcStandby(selected, supported, available && observation === undefined);
   const current = observation === undefined ? local : observation;
+  const standbyHint = !supported ? { text: '尚未提供待机状态', error: false }
+    : selected.length > 16 ? { text: '最多同时核对 16 个配置', error: true }
+    : current?.error ? { text: `PLC 待机核对失败：${current.error}`, error: true }
+    : current?.observation === 'unavailable' ? { text: 'PLC 待机重试中', error: false }
+    : supported && !available && activeStations.length === 0 && selected.length > 0 ? { text: 'PLC 状态待核对', error: false }
+    : null;
   return <div className="develop-plc-standby" aria-label="工位待机状态">
-    {!supported && <p className="disabled-hint">当前后端尚未提供待机连接状态。</p>}
-    {supported && !available && activeStations.length === 0 && selected.length > 0 && <p role="status" className="disabled-hint">PLC 状态待核对。</p>}
-    {selected.length > 16 && <p role="alert" className="statistics-error">同时核对待机连接最多支持 16 个配置，请减少选择。</p>}
-    {current?.error && <p role="alert" className="statistics-error">PLC 待机核对失败：{current.error}</p>}
-    {current?.observation === 'unavailable' && !current.error && <p role="status" className="disabled-hint">PLC 绑定暂不可核对，将继续重试。</p>}
+    {standbyHint && <span className={`develop-plc-standby-badge${standbyHint.error ? ' error' : ''}`}
+      role={standbyHint.error ? 'alert' : 'status'} title={standbyHint.text}>{standbyHint.text}</span>}
     <div className="develop-plc-stations">{selected.slice(0, 16).map((config, index) => {
       const row = current?.rows[index];
       const active = activeStations.find(item => item.configId === config.config_id
@@ -120,7 +120,7 @@ export function DevelopPlcStandby({ selected, supported, available, observation,
         <p>{station}</p>
         <div className="develop-plc-workorder"><span>条码 SN <strong>{workorderValue(active?.workorder?.sn)}</strong></span>
           <span>产品型号 <strong>{workorderValue(active?.workorder?.model)}</strong></span>
-          <span>扭矩 <strong>未读取</strong></span></div>
+          <span>扭矩 <strong>{formatTorque(active?.workorder)}</strong></span></div>
       </article>;
     })}</div>
   </div>;
@@ -128,4 +128,14 @@ export function DevelopPlcStandby({ selected, supported, available, observation,
 
 function workorderValue(value: string | null | undefined): string {
   return value === '' ? '—' : value ?? '未读取';
+}
+
+function formatTorque(workorder: DevelopFactoryStation['workorder'] | undefined): string {
+  if (!workorder || workorder.torque === null || workorder.torque === undefined) return '未读取';
+  const suffix = workorder.torqueSource === 'rule_writeback'
+    ? '（规则回写）'
+    : workorder.torqueStatus === 'unmatched'
+      ? '（未匹配）'
+      : '';
+  return `${workorder.torque.toFixed(2)} N·m${suffix}`;
 }

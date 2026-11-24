@@ -16,8 +16,8 @@
   max-height: 240px;
   overflow: auto;
   padding: 12px;
-  border: 1px solid #dfe8eb;
-  border-radius: 6px;
+  border: 1px solid var(--ind-border, #d4dce6);
+  border-radius: 5px;
 }
 
 .fault-options .checkbox-label span,
@@ -40,5 +40,5 @@
 .fault-catalog td {
   padding: 8px;
   text-align: left;
-  border-bottom: 1px solid #e2eaed;
+  border-bottom: 1px solid var(--ind-border-subtle, #e3e9f0);
 }

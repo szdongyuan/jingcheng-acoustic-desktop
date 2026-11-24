@@ -920,4 +920,29 @@ mod tests {
         assert_eq!(count(&writer, CONFIG_TABLE), 2);
         assert!(!has_table(&writer, "jingchen_config_id_history_v1").unwrap());
     }
+
+    #[test]
+    fn deletes_develop_schema_configuration_with_managed_audio_input_table() {
+        let (_dir, path, writer) = fixture();
+        writer
+            .execute_batch(
+                "CREATE TABLE managed_audio_input_table(hardware_id INTEGER PRIMARY KEY, alias TEXT);
+                 INSERT INTO managed_audio_input_table VALUES(1, 'Dongyuan 6CH');
+                 CREATE TABLE channel_config_table(channel_config_id INTEGER PRIMARY KEY,
+                    config_id INTEGER, channel_index INTEGER);
+                 INSERT INTO channel_config_table VALUES(10, 9007199254740993, 0), (11, 9007199254740994, 0);",
+            )
+            .unwrap();
+        let api = ConfigDeletion::default();
+        let prepared = prepare(&api, &path);
+        assert_eq!(prepared["channels_removed"], 1);
+        assert_eq!(
+            api.call("config.delete", SESSION, &path, &confirmation(&prepared))
+                .unwrap(),
+            json!({"config_id":CONFIG.to_string(),"deleted":true})
+        );
+        assert_eq!(count(&writer, CONFIG_TABLE), 1);
+        assert_eq!(count(&writer, CHANNELS), 1);
+        assert_eq!(count(&writer, "managed_audio_input_table"), 1);
+    }
 }

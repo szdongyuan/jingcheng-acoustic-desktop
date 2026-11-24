@@ -28,7 +28,7 @@ use serde_json::{json, Value};
 
 use crate::{develop_run_history::schema_version, develop_run_judgment::develop_uuid};
 
-const BUSY_WINDOW: Duration = Duration::from_millis(25);
+const BUSY_WINDOW: Duration = Duration::from_millis(150);
 const MAX_SNAPSHOT_BYTES: usize = 1024 * 1024;
 const MAX_TEXT_BYTES: usize = 4096;
 type StoreError = (&'static str, String);

@@ -8,7 +8,6 @@ this fixture itself never opens those ports.
 
 from __future__ import annotations
 
-import ast
 from contextlib import closing
 import hashlib
 import json
@@ -22,31 +21,21 @@ import wave
 import zlib
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT))
+TESTS_DIR = Path(__file__).resolve().parent
+if str(TESTS_DIR) not in sys.path:
+    sys.path.insert(0, str(TESTS_DIR))
 
-from peewee import SqliteDatabase
-from base.utils import get_mac_address
-from model.ai_toolchain_table import AiToolchainTable
-from model.analysis_attempt_table import AnalysisAttemptTable
-from model.audio_table import AudioTable
-from model.channel_config_table import ChannelConfigTable
-from model.malfunction_type_table import MalfunctionTypeTable, ensure_builtin_malfunction_type
-from model.managed_audio_input_table import ManagedAudioInputTable
-from model.plc_field_offset_table import PlcFieldOffsetTable
-from model.plc_table import PlcTable
-from model.run_table import RunTable
-from model.system_info_table import SystemInfoTable
-from model.test_config_ai_binding_table import TestConfigAiBindingTable
-from model.test_config_table import TestConfigTable
-from model.users_table import UsersTable
-
-
-CONFIG_MODELS = (
-    PlcTable, PlcFieldOffsetTable, TestConfigTable, ChannelConfigTable, AiToolchainTable,
-    TestConfigAiBindingTable, ManagedAudioInputTable, MalfunctionTypeTable,
-    UsersTable, SystemInfoTable,
+from fixture_schema import (
+    CONFIG_TABLES,
+    RUN_PERSISTENCE_APPLICATION_ID,
+    RUN_PERSISTENCE_USER_VERSION,
+    create_run_tables,
+    create_settings_tables,
+    ensure_builtin_malfunction_type,
+    get_mac_address,
+    insert_row,
 )
-RUN_MODELS = (RunTable, AudioTable, AnalysisAttemptTable)
+
 PASSWORD = "fixture-only-password"
 MANUAL_RUN_IDS = (
     "00000000-0000-4000-8000-000000000201",
@@ -102,23 +91,7 @@ def create_synthetic_audio(path: Path, sound_hz: float, vibration_hz: float) -> 
 
 
 def run_schema_markers() -> tuple[int, int]:
-    # Read literal constants without importing the run-persistence package.
-    # Its package initializer is not needed for creating the actual models.
-    source = ROOT / "app" / "service" / "run_persistence" / "schema.py"
-    tree = ast.parse(source.read_text(encoding="utf-8"), filename=str(source))
-    wanted = {"RUN_PERSISTENCE_APPLICATION_ID", "RUN_PERSISTENCE_USER_VERSION"}
-    result: dict[str, int] = {}
-    for node in tree.body:
-        if isinstance(node, ast.Assign):
-            for target in node.targets:
-                if isinstance(target, ast.Name) and target.id in wanted:
-                    value = ast.literal_eval(node.value)
-                    if type(value) is not int:
-                        raise ValueError("invalid develop run database marker")
-                    result[target.id] = value
-    if result.keys() != wanted:
-        raise ValueError("develop run database markers are missing")
-    return result["RUN_PERSISTENCE_APPLICATION_ID"], result["RUN_PERSISTENCE_USER_VERSION"]
+    return RUN_PERSISTENCE_APPLICATION_ID, RUN_PERSISTENCE_USER_VERSION
 
 
 def create(paths: dict[str, Path]) -> None:
@@ -145,12 +118,11 @@ def create(paths: dict[str, Path]) -> None:
         plc_reconnect = 1000
 
     create_empty_file(paths["database"])
-    db = SqliteDatabase(str(paths["database"]), pragmas={"foreign_keys": 1})
-    db.bind(CONFIG_MODELS)
-    db.connect()
+    db = sqlite3.connect(str(paths["database"]))
     try:
-        db.create_tables(CONFIG_MODELS)
-        with db.atomic():
+        db.execute("PRAGMA foreign_keys=ON")
+        create_settings_tables(db, CONFIG_TABLES)
+        with db:
             mac = get_mac_address()
             for name, role in (
                 ("fixture_admin", "Admin"),
@@ -158,21 +130,24 @@ def create(paths: dict[str, Path]) -> None:
                 ("fixture_operator", "Operator"),
             ):
                 digest = hashlib.sha1((mac + name + PASSWORD).encode()).hexdigest()
-                UsersTable.create(user_name=name, password=digest, access_level=role)
-            plcs = [
-                PlcTable.create(
-                    id=11, plc_name="隔离 PLC 甲", plc_ip=plc_endpoints[0],
-                    plc_rack=0, plc_slot=1, plc_db_number=1, plc_open_state=plc_open,
-                    plc_reconnect_interval_ms=plc_reconnect,
-                ),
-                PlcTable.create(
-                    id=22, plc_name="隔离 PLC 乙", plc_ip=plc_endpoints[1],
-                    plc_rack=0, plc_slot=2, plc_db_number=2, plc_open_state=plc_open,
-                    plc_reconnect_interval_ms=plc_reconnect,
-                ),
-            ]
-            hardware = ManagedAudioInputTable.create(
-                hardware_id=5, alias="隔离音频设备", stable_backend_uid="fixture-only-input",
+                insert_row(db, "users_table", user_name=name, password=digest, access_level=role)
+            plcs = [11, 22]
+            insert_row(
+                db, "plc_table",
+                id=11, plc_name="隔离 PLC 甲", plc_ip=plc_endpoints[0],
+                plc_rack=0, plc_slot=1, plc_db_number=1, plc_open_state=plc_open,
+                plc_reconnect_interval_ms=plc_reconnect,
+            )
+            insert_row(
+                db, "plc_table",
+                id=22, plc_name="隔离 PLC 乙", plc_ip=plc_endpoints[1],
+                plc_rack=0, plc_slot=2, plc_db_number=2, plc_open_state=plc_open,
+                plc_reconnect_interval_ms=plc_reconnect,
+            )
+            hardware_id = 5
+            insert_row(
+                db, "managed_audio_input_table",
+                hardware_id=hardware_id, alias="隔离音频设备", stable_backend_uid="fixture-only-input",
                 descriptor_device_name="Fixture input", descriptor_hostapi_name="Windows WASAPI",
                 descriptor_sample_rate_hz=48000, descriptor_input_channels=2,
                 calibration_json=json.dumps({
@@ -184,26 +159,31 @@ def create(paths: dict[str, Path]) -> None:
                     ],
                 }, separators=(",", ":")),
             )
-            tool = AiToolchainTable.create(
-                toolchain_id="fixture-tool", display_name="隔离工具",
+            toolchain_id = "fixture-tool"
+            insert_row(
+                db, "ai_toolchain_table",
+                toolchain_id=toolchain_id, display_name="隔离工具",
                 entrypoint="not-executed", package_dir=str(paths["application"]),
                 params_json='{"sentinel":"unchanged"}',
             )
-            for index, plc in enumerate(plcs):
-                config = TestConfigTable.create(
-                    config_id=101 + index, config_name=("故障配置甲", "故障配置乙")[index],
-                    plc=plc, input_hardware_device_id=hardware.hardware_id,
+            for index, plc_id in enumerate(plcs):
+                config_id = 101 + index
+                insert_row(
+                    db, "test_config_table",
+                    config_id=config_id, config_name=("故障配置甲", "故障配置乙")[index],
+                    plc_id=plc_id, input_hardware_device_id=hardware_id,
                     selected_channels="[0,1]", vibration_view_channel_index=1,
                     input_device_samplerate=SAMPLE_RATE, record_duration=5, analysis_duration=3,
                 )
                 for channel in (0, 1):
-                    ChannelConfigTable.create(config=config, channel_index=channel, fft_nfft=2048 + index)
-                TestConfigAiBindingTable.create(
-                    config=config, toolchain=tool, enabled=False,
+                    insert_row(db, "channel_config_table", config_id=config_id, channel_index=channel, fft_nfft=2048 + index)
+                insert_row(
+                    db, "test_config_ai_binding_table",
+                    config_id=config_id, toolchain_id=toolchain_id, enabled=False,
                     params_json='{"binding":"unchanged"}',
                 )
-            SystemInfoTable.create(name="fixture_guard", value="unchanged")
-            ensure_builtin_malfunction_type()
+            insert_row(db, "system_info_table", name="fixture_guard", value="unchanged")
+            ensure_builtin_malfunction_type(db)
     finally:
         db.close()
 
@@ -211,20 +191,17 @@ def create(paths: dict[str, Path]) -> None:
     # are real develop model tables, never a fake Rust recording or PLC result.
     create_synthetic_audio(paths["audio"], 220.0, 80.0)
     create_empty_file(paths["run_db"])
-    runs = SqliteDatabase(str(paths["run_db"]), pragmas={"foreign_keys": 1})
-    runs.bind(RUN_MODELS)
-    runs.connect()
+    runs = sqlite3.connect(str(paths["run_db"]))
     try:
-        runs.create_tables(RUN_MODELS)
-        app_id, version = run_schema_markers()
-        runs.execute_sql(f"PRAGMA application_id={app_id}")
-        runs.execute_sql(f"PRAGMA user_version={version}")
-        with runs.atomic():
+        runs.execute("PRAGMA foreign_keys=ON")
+        create_run_tables(runs)
+        with runs:
             # Preserve the same instant in develop's canonical six-microsecond UTC format.
             timestamp = "2025-12-31T16:00:00.000000Z"
             run_id = "00000000-0000-4000-8000-000000000101"
             audio_id = "00000000-0000-4000-8000-000000000102"
-            RunTable.create(
+            insert_row(
+                runs, "run",
                 run_id=run_id, ingress_kind="CAPTURED", trigger_source="PLC",
                 config_id=101, hardware_id=5, causal_revision=1,
                 config_snapshot_json='{"sentinel":"history"}',
@@ -234,7 +211,8 @@ def create(paths: dict[str, Path]) -> None:
                 judged_at=timestamp, terminal_code="COMPLETED", accepted_at=timestamp,
                 terminal_at=timestamp, updated_at=timestamp,
             )
-            AudioTable.create(
+            insert_row(
+                runs, "audio",
                 audio_id=audio_id, save_job_id="00000000-0000-4000-8000-000000000103",
                 run_id=run_id, source_kind="CAPTURED_AUDIO", source_identity="fixture",
                 content_revision=1, final_path=str(paths["audio"]), container_format="WAV_PCM",
@@ -242,7 +220,8 @@ def create(paths: dict[str, Path]) -> None:
                 byte_size=paths["audio"].stat().st_size, closed_verified_at=timestamp,
                 created_at=timestamp,
             )
-            AnalysisAttemptTable.create(
+            insert_row(
+                runs, "analysis_attempt",
                 attempt_id="00000000-0000-4000-8000-000000000104",
                 run_id=run_id, audio_id=audio_id, attempt_kind="INITIAL",
                 state="SUCCEEDED", judgment="FAIL", result_payload_json='{"fixture":true}',
@@ -282,11 +261,10 @@ def seed_judgments(paths: dict[str, Path]) -> None:
         raise ValueError("unexpected source chart channels")
     artifact_root = paths["audio"].parent / "run_results"
     artifact_root.mkdir()
-    runs = SqliteDatabase(paths["run_db"].as_uri() + "?mode=rw", uri=True, pragmas={"foreign_keys": 1})
-    runs.bind(RUN_MODELS)
-    runs.connect()
+    runs = sqlite3.connect(paths["run_db"].as_uri() + "?mode=rw", uri=True)
     try:
-        with runs.atomic():
+        runs.execute("PRAGMA foreign_keys=ON")
+        with runs:
             for index, (config_id, name, faults, visible, selected, vibration_channel, sample_rate, layout) in enumerate(configs):
                 selected_channels = json.loads(selected)
                 if selected_channels != [0, 1] or vibration_channel != 1 or sample_rate != SAMPLE_RATE or layout is not None:
@@ -310,7 +288,8 @@ def seed_judgments(paths: dict[str, Path]) -> None:
                     "channel_mapping": {},
                     "analysis": {},
                 }
-                RunTable.create(
+                insert_row(
+                    runs, "run",
                     run_id=run_id, ingress_kind="CAPTURED", trigger_source="PLC", hardware_id=5,
                     config_id=config_id, causal_revision=8, config_snapshot_json=json.dumps(frozen, ensure_ascii=False),
                     hardware_snapshot_json="{}", calibration_snapshot_json="{}",
@@ -318,7 +297,8 @@ def seed_judgments(paths: dict[str, Path]) -> None:
                     judged_at=timestamp, terminal_code="OK", accepted_at=timestamp,
                     terminal_at=timestamp, updated_at=timestamp,
                 )
-                AudioTable.create(
+                insert_row(
+                    runs, "audio",
                     audio_id=audio_id, save_job_id=save_id, run_id=run_id, source_kind="CAPTURED_AUDIO",
                     source_identity=f"judgment-fixture-{config_id}", content_revision=1, final_path=str(audio),
                     container_format="WAV_PCM", sample_rate_hz=SAMPLE_RATE, channel_count=2, frame_count=FRAMES,
@@ -359,7 +339,8 @@ def seed_judgments(paths: dict[str, Path]) -> None:
                     "compressed_bytes": len(compressed), "uncompressed_bytes": len(payload),
                     "judgment": "PASS", "sha256": payload_digest,
                 }
-                AnalysisAttemptTable.create(
+                insert_row(
+                    runs, "analysis_attempt",
                     attempt_id=attempt_id, run_id=run_id, audio_id=audio_id, attempt_kind="INITIAL",
                     state="SUCCEEDED", judgment="PASS", result_payload_json=json.dumps(reference),
                     queued_at=timestamp, started_at=timestamp, terminal_at=timestamp, updated_at=timestamp,

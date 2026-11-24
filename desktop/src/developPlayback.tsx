@@ -2,7 +2,28 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { dictionary } from './analysisData';
 import { errorMessage, invoke } from './backend';
 
-export type DevelopPlaybackTarget = { runId: string; audioId: string; channels: number };
+export type DevelopPlaybackTarget = {
+  runId: string;
+  audioId: string;
+  channels: number;
+  channelIds?: readonly number[];
+};
+
+export function verifiedChannelIds(ingressKind: unknown, selectedChannels: unknown, channelCount: number): number[] | undefined {
+  if (ingressKind !== 'CAPTURED' || !Array.isArray(selectedChannels) || selectedChannels.length !== channelCount) {
+    return undefined;
+  }
+  const seen = new Set<number>();
+  const valid: number[] = [];
+  for (const value of selectedChannels) {
+    if (typeof value !== 'number' || !Number.isInteger(value) || value < 0 || seen.has(value)) {
+      return undefined;
+    }
+    seen.add(value);
+    valid.push(value);
+  }
+  return valid;
+}
 
 const labels = {
   idle: '', starting: '正在启动播放', playing: '正在播放', stopping: '正在停止播放',
@@ -123,7 +144,7 @@ export function useDevelopPlayback(owner: object | null, enabled: boolean) {
     return () => window.clearInterval(timer);
   }, [playing, refresh]);
 
-  const play = useCallback(async (target: DevelopPlaybackTarget) => {
+  const play = useCallback(async (target: DevelopPlaybackTarget, channelId?: number | null) => {
     const scope = session.current;
     if (!scope || !enabled || scope.command || activePhases.has(scope.state.phase) || scope.state.phase === 'unknown') return;
     scope.command = true;
@@ -133,7 +154,11 @@ export function useDevelopPlayback(owner: object | null, enabled: boolean) {
     const pending = { phase: 'starting', target, playbackId: null, message: '' } satisfies State;
     publish(scope, pending);
     try {
-      const response = dictionary(await invoke('develop.playback_start', { run_id: target.runId, audio_id: target.audioId }));
+      const params: Record<string, unknown> = { run_id: target.runId, audio_id: target.audioId };
+      if (typeof channelId === 'number' && Number.isInteger(channelId) && channelId >= 0) {
+        params.channel_indices = [channelId];
+      }
+      const response = dictionary(await invoke('develop.playback_start', params));
       if (!matchesTarget(response, target) || typeof response?.playback_id !== 'string' || !response.playback_id) {
         throw new Error('回放回执与所选录音不一致。');
       }
@@ -162,20 +187,35 @@ export function useDevelopPlayback(owner: object | null, enabled: boolean) {
 
 export type DevelopPlayback = ReturnType<typeof useDevelopPlayback>;
 
-export function DevelopPlaybackControls({ target, controller, available }: {
-  target: DevelopPlaybackTarget; controller: DevelopPlayback; available: boolean;
+export function DevelopPlaybackControls({ target, controller, available, compact = false }: {
+  target: DevelopPlaybackTarget; controller: DevelopPlayback; available: boolean; compact?: boolean;
 }) {
   const { state, play, stop, refresh, release } = controller;
   const { runId, audioId, channels } = target;
+  const targetKey = `${runId}:${audioId}`;
+  const [channelState, setChannelState] = useState<{ key: string; value: string }>({ key: targetKey, value: '' });
+  const selectedChannel = channelState.key === targetKey ? channelState.value : '';
+  useEffect(() => {
+    setChannelState({ key: targetKey, value: '' });
+  }, [targetKey]);
   useEffect(() => () => release({ runId, audioId, channels }), [runId, audioId, channels, release]);
   const selected = sameTarget(state.target, target);
   const busy = activePhases.has(state.phase);
   const uncertain = state.phase === 'unknown';
   const canStop = selected && !!state.playbackId && (state.phase === 'starting' || state.phase === 'playing');
-  return <div className="playback-notice" role="group" aria-label="历史录音回放">
-    <button type="button" className="secondary compact" disabled={!available || busy || uncertain} onClick={() => void play(target)}>播放录音</button>
+  const chosenChannel = selectedChannel === '' ? null : Number(selectedChannel);
+  return <div className={compact ? 'playback-notice develop-playback-compact' : 'playback-notice'} role="group" aria-label="历史录音回放">
+    <button type="button" className="secondary compact" disabled={!available || busy || uncertain} onClick={() => void play(target, chosenChannel)}>播放录音</button>
     <button type="button" className="secondary compact" disabled={!canStop} onClick={() => void stop(target)}>停止播放</button>
-    <span>{channels} 个声道</span>
+    {channels > 1 && <select aria-label="回放声道" value={selectedChannel} disabled={!available || busy || uncertain}
+      onChange={event => setChannelState({ key: targetKey, value: event.target.value })}>
+      <option value="">全部通道</option>
+      {Array.from({ length: channels }, (_, index) => {
+        const id = target.channelIds?.[index] ?? index;
+        return <option key={`${index}:${id}`} value={String(id)}>{`通道 ${id + 1}`}</option>;
+      })}
+    </select>}
+    {!compact && <span>{channels} 个声道</span>}
     {(selected && state.phase !== 'idle' || busy || uncertain) && <span role="status" className={uncertain || state.phase === 'failed' ? 'playback-warning' : undefined}>
       {selected ? labels[state.phase] : busy ? '另一条录音正在播放或停止' : labels.unknown}
       {selected && state.message ? ` · ${state.message}` : ''}

@@ -95,46 +95,55 @@ test('develop maintains a registered Dongyuan input and saves its configuration'
     await page.getByLabel('密码').fill('disposable-dongyuan-password');
     await page.getByRole('button', { name: '登 录' }).click();
     await page.getByRole('button', { name: '硬件', exact: true }).click();
+    await page.getByRole('menuitem', { name: '采集硬件', exact: true }).click();
     const inventory = () => page.evaluate(() => window.backend.invoke('devices.managed_inputs'));
     const previous = (await inventory()).inputs;
-    await page.getByRole('button', { name: '刷新系统设备', exact: true }).click();
-    const device = page.getByLabel('系统输入设备');
+    await page.locator('tr.audio-blank-row').click({ button: 'right' });
+    await page.getByRole('menuitem', { name: '新增输入', exact: true }).click();
+    const addedRow = page.locator('table[aria-label="采集输入硬件"] tbody tr:not(.audio-blank-row)').last();
+    const draftNameInput = addedRow.locator('td[data-column="name"] input');
+    await draftNameInput.fill('隔离新增董源');
+    await draftNameInput.press('Enter');
+    const device = page.getByLabel('隔离新增董源设备', { exact: true });
     const dongyuan = device.getByRole('option', { name: /dongyuan/i });
     await expect(dongyuan).toHaveCount(1, { timeout: 15_000 });
     await device.selectOption(await dongyuan.getAttribute('value'));
-    const format = page.getByLabel('输入格式');
-    const supported = await format.getByRole('option').allTextContents();
-    const position = supported.findIndex(text => {
-      const match = text.match(/(\d+)–(\d+) Hz/);
-      return match && !text.startsWith('1 通道') && Number(match[1]) <= 48000 && Number(match[2]) >= 48000;
-    });
-    expect(position).toBeGreaterThan(0);
-    await format.selectOption({ index: position });
-    await page.getByLabel('设备别名', { exact: true }).fill('隔离新增董源');
-    await page.getByRole('button', { name: '添加设备', exact: true }).click();
-    await expect(page.getByText('受管输入已登记并绑定。', { exact: true })).toBeVisible({ timeout: 20_000 });
+    const addedRowByName = page.locator('tr[aria-label="隔离新增董源通道行"]');
+    await expect(addedRowByName.getByText('已映射', { exact: true })).toBeVisible({ timeout: 20_000 });
+    await expect(addedRowByName.getByText('手动参数', { exact: true })).toBeVisible({ timeout: 20_000 });
     const created = (await inventory()).inputs.find(input => input.alias === '隔离新增董源');
-    expect(created).toMatchObject({ hardware_revision: '1', calibration_revision: '0', stable_backend_uid: null });
-    expect(created.calibration.channels.every(channel => !channel.trusted && channel.correction_db === null)).toBe(true);
+    expect(created).toMatchObject({ hardware_revision: '2', calibration_revision: '1', stable_backend_uid: null });
+    expect(created.calibration.channels[0].trusted).toBe(true);
+    expect(created.calibration.channels.slice(1).every(channel => !channel.trusted && channel.correction_db === null)).toBe(true);
     const binding = hardware_id => page.evaluate(id => window.backend.invoke('devices.native_binding', { hardware_id: id }), hardware_id);
     const bound = await binding(created.hardware_id);
-    expect(bound).toMatchObject({ state: 'bound', binding_revision: '1' });
+    expect(bound).toMatchObject({ state: 'bound', binding_revision: '1', binding: { hardware_revision: '2' } });
 
-    await page.getByLabel('设备别名', { exact: true }).fill('隔离重命名董源');
-    await page.getByRole('button', { name: '保存别名', exact: true }).click();
-    await expect(page.getByText('设备别名已保存。', { exact: true })).toBeVisible();
+    const aliasInput = page.getByLabel('隔离新增董源名称', { exact: true });
+    await aliasInput.fill('隔离重命名董源');
+    await aliasInput.press('Enter');
+    await expect(page.locator('tr[aria-label="隔离重命名董源通道行"]')).toBeVisible({ timeout: 10_000 });
+    await expect.poll(async () => (await inventory()).inputs.find(i => i.hardware_id === created.hardware_id)?.alias).toBe('隔离重命名董源');
     expect(await binding(created.hardware_id)).toEqual(bound);
 
-    await page.getByLabel('校准通道', { exact: true }).selectOption('0');
-    await page.getByLabel('校准修正（dB）', { exact: true }).fill('1.5');
-    await page.getByRole('button', { name: '保存通道校准', exact: true }).click();
-    await expect(page.getByText('通道校准已保存，请核对本机绑定。', { exact: true })).toBeVisible();
+    await page.getByRole('button', { name: '隔离重命名董源校准', exact: true }).click();
+    const calDialog = page.getByRole('dialog', { name: '通道校准', exact: true });
+    await expect(calDialog).toBeVisible();
+    await calDialog.getByRole('button', { name: '校准设置…', exact: true }).click();
+    await calDialog.getByLabel('灵敏度', { exact: true }).fill('500');
+    await calDialog.getByRole('button', { name: '应用参数', exact: true }).click();
+    await expect(calDialog.getByLabel('当前灵敏度', { exact: true })).toContainText('500', { timeout: 10_000 });
+    await calDialog.getByRole('button', { name: '关闭对话框', exact: true }).click();
+    await expect(calDialog).toHaveCount(0);
     const after = (await inventory()).inputs;
     const calibrated = after.find(input => input.hardware_id === created.hardware_id);
-    expect(calibrated).toMatchObject({ alias: '隔离重命名董源', hardware_revision: '2', calibration_revision: '1' });
-    expect(calibrated.calibration.channels[0]).toMatchObject({ trusted: true, correction_db: 1.5, channel_calibration_revision: '1' });
+    expect(calibrated).toMatchObject({ alias: '隔离重命名董源', hardware_revision: '3', calibration_revision: '2' });
+    expect(calibrated.calibration.channels[0]).toMatchObject({ trusted: true, channel_calibration_revision: '2' });
+    expect(Math.abs(calibrated.calibration.channels[0].correction_db - 99.99999999999999)).toBeLessThan(0.05);
     expect(after.filter(input => input.hardware_id !== created.hardware_id)).toEqual(previous);
-    expect(await binding(created.hardware_id)).toMatchObject({ state: 'stale', binding_revision: '1' });
+    expect(await binding(created.hardware_id)).toMatchObject({
+      state: 'bound', binding_revision: '1', binding: { hardware_revision: '3' },
+    });
 
     await page.getByRole('button', { name: '配置', exact: true }).click();
     await page.getByRole('button', { name: /隔离董源 Wasapi 完整录音/ }).click();
@@ -162,12 +171,8 @@ test('develop maintains a registered Dongyuan input and saves its configuration'
     const navigation = page.getByRole('navigation', { name: '主导航' });
     async function confirmRemoveDevice() {
       await navigation.getByRole('button', { name: '硬件', exact: true }).click();
-      await page.getByRole('radio', { name: '选择 隔离重命名董源', exact: true }).check();
-      await page.getByRole('button', { name: '移除设备', exact: true }).click();
-      const removal = page.getByRole('dialog', { name: '确认移除', exact: true });
-      await expect(removal).toContainText('隔离重命名董源');
-      await removal.getByRole('button', { name: '确认移除', exact: true }).click();
-      await expect(removal).toHaveCount(0);
+      await page.getByRole('menuitem', { name: '采集硬件', exact: true }).click();
+      await page.getByRole('button', { name: '删除隔离重命名董源', exact: true }).click();
     }
     await confirmRemoveDevice();
     await expect(page.getByRole('alert').filter({ hasText: '仍有检测配置引用此设备' })).toBeVisible();
@@ -179,7 +184,7 @@ test('develop maintains a registered Dongyuan input and saves its configuration'
     await expect(inputReceipt).toBeVisible();
     await expect(inputDevice).toHaveValue('');
     await confirmRemoveDevice();
-    await expect(page.getByRole('status').filter({ hasText: '设备已移除。' })).toBeVisible();
+    await expect.poll(async () => (await inventory()).inputs.length).toBe(previous.length);
     expect((await inventory()).inputs).toEqual(previous);
     fs.writeFileSync(info.outputPath('develop-managed-dongyuan.json'), JSON.stringify({
       hardwareId: created.hardware_id, bindingRevision: bound.binding_revision,
@@ -226,6 +231,13 @@ test('develop records the selected configuration through the Electron controls',
         '--use-fake-device-for-media-stream', `--user-data-dir=${profile}`],
     });
     const page = await app.firstWindow();
+    await app.evaluate(({ BrowserWindow }) => {
+      const w = BrowserWindow.getAllWindows()[0];
+      if (w) {
+        w.webContents.setBackgroundThrottling(false);
+        if (!w.isVisible()) w.showInactive();
+      }
+    });
     const activeProfile = await app.evaluate(({ app }) => app.getPath('userData'));
     expect(path.resolve(activeProfile).toLowerCase()).toBe(path.resolve(profile).toLowerCase());
     const availability = await page.evaluate(() => window.backend.invoke('system.status'));
@@ -267,11 +279,11 @@ test('develop records the selected configuration through the Electron controls',
     if (fixture.analysis) {
       await expect(page.getByText('分析已保存', { exact: true })).toBeVisible({ timeout: 30_000 });
       await expect(todayTotal).toHaveText(`今日总测试数：${before + 1}`);
-      await page.getByRole('button', { name: '查看已保存分析', exact: true }).click();
+      await expect(page.getByRole('button', { name: '查看已保存分析', exact: true })).toHaveCount(0);
       await expect(page.getByRole('heading', { name: /历史分析/ })).toHaveCount(0);
-      await expect(page.locator('.configured-dashboard-grid canvas').first()).toBeVisible();
+      await expect(page.locator('.configured-dashboard-grid canvas').first()).toBeVisible({ timeout: 15_000 });
       const recordingCard = page.locator('.develop-run-card').filter({ has: page.getByRole('button', { name: `选择运行 ${captured.run_id}`, exact: true }) });
-      await expect(recordingCard.getByText('SN：PLAYWRIGHT-DONGYUAN', { exact: true })).toBeVisible();
+      await expect(recordingCard.getByText('SN：PLAYWRIGHT-DONGYUAN · 型号：隔离实录', { exact: true })).toBeVisible();
       await expect(recordingCard.getByRole('table', { name: '检测结果明细' })).toBeVisible();
       if (process.env.JINGCHEN_VERIFY_WASAPI_OUTPUT === '1') {
         expect(availability.capabilities.develop_playback).toBe(true);
@@ -361,7 +373,7 @@ test('develop records the selected configuration through the Electron controls',
       await start.click();
       await expect.poll(async () => (await statuses()).some(run => run.config_id === left.config_id
         && run.phase === 'capturing' && run.received_frames > 0), { intervals }).toBe(true);
-      await expect(start).toBeDisabled();
+      await expect(start).toBeEnabled();
       await page.evaluate(config_id => window.backend.invoke('develop.capture_start', {
         config_id, workorder: { barcode: 'PLAYWRIGHT-OVERLAP-B' },
       }), right.config_id);

@@ -129,7 +129,7 @@ fn open_stream<T: Send + 'static>(
                         stream
                             .capture_integrity_handle()
                             .is_none()
-                            .then(|| "CPAL backend lacks an input-integrity handle".to_owned())
+                            .then(|| "audio input backend lacks an input-integrity handle".to_owned())
                     }),
                 (Mode::Playback, cpal::platform::StreamInner::Asio(stream)) => {
                     stream.exclusive_output_startup_error().map(str::to_owned)

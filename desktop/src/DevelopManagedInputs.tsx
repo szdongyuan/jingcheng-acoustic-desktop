@@ -1,109 +1,63 @@
-import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { errorMessage, invoke } from './backend';
-import { RecordedCalibration, type ManagedCalibrationSelection, type useRecordedCalibration } from './RecordedCalibration';
-import './DevelopManagementPages.css';
+import {
+  DEFAULT_CARD_V_PEAK,
+  DEFAULT_SENSITIVITY_MV_PA,
+  cleanNumericText,
+  correctionDbFromPhysical,
+  sanitizeDeviceText,
+  sensitivityMvPaFromCorrectionDb,
+} from './audioReadings';
+import { AudioCalibrationModal } from './AudioCalibrationModal';
+import {
+  AudioColumnMenu,
+  AudioRowContextMenu,
+  ChannelNoteModal,
+  useAudioColumnMenu,
+  useAudioRowMenu,
+  type RowMenuAction,
+} from './AudioHardwareMenus';
+import { useAudioColumnLayout, type AudioColumnId } from './audioHardwareLayout';
+import {
+  WORKBENCH_STORAGE_KEY,
+  emptyWorkbench,
+  exactNumber,
+  maxChannelsFor,
+  newChannelRow,
+  parseWorkbenchDocument,
+  pickDefaultRate,
+  protocolLabel,
+  readBinding,
+  reconcileWorkbench,
+  rowCalibrationStatus,
+  rowChainRangeSpl,
+  rowConnectionStatus,
+  savedHost,
+  suggestUniqueAlias,
+  supportedFormatsOf,
+  supportedRatesForDevice,
+  type BindingState,
+  type BindingStatus,
+  type ChannelRow,
+  type InputDevice,
+  type InputHost,
+  type ManagedInput,
+  type WorkbenchDocument,
+} from './audioChannelModel';
+import './AudioHardwareTable.css';
 
-type InputHost = 'Wasapi' | 'Asio';
-type InputFormat = { channels: number; min_sample_rate: number; max_sample_rate: number; sample_format: string };
-type InputDevice = { host: InputHost; id: string; name: string; formats: InputFormat[] };
-type ManagedInput = {
-  hardware_id: string;
-  hardware_revision: string;
-  calibration_revision: string;
-  alias: string;
-  descriptor: { device_name: string; hostapi_name: string; sample_rate_hz: number; input_channels: number };
-  calibration: { channels: { channel_index: number; trusted: boolean; correction_db: number | null }[] };
-};
-type NativeBinding = {
-  hardware_id: string;
-  hardware_revision: string;
-  binding_revision: string;
-  host: InputHost;
-  device_id: string;
-  device_name: string;
-  sample_rate_hz: number;
-  channel_count: number;
-  sample_formats: string[];
-};
-type BindingState = {
-  state: 'unbound' | 'bound' | 'stale';
-  binding: NativeBinding | null;
-  binding_revision: string | null;
-  detail?: string;
-};
-type BindingStatus = { pending: true } | { pending: false; result: BindingState } | { pending: false; error: string };
-type ScanResult = { generation: number; devices: InputDevice[] };
-
-const SUPPORTED_FORMATS = new Set(['F32', 'F64', 'I8', 'I16', 'I24', 'I32', 'U8', 'U16', 'U24', 'U32']);
-
-function exactNumber(value: unknown): value is string {
-  return typeof value === 'string' && /^[1-9]\d{0,18}$/.test(value);
-}
-
-function savedHost(name: string): InputHost | null {
-  if (name === 'Windows WASAPI') return 'Wasapi';
-  if (name === 'ASIO') return 'Asio';
-  return null;
-}
-
-function hostLabel(host: InputHost) {
-  return host === 'Wasapi' ? 'WASAPI' : 'ASIO';
-}
-
-function hasGeometry(rate: number, channels: number) {
-  return Number.isInteger(rate) && rate > 0 && rate <= 0xffffffff
-    && Number.isInteger(channels) && channels > 0 && channels <= 508;
-}
-
-function eligibleDevices(devices: InputDevice[], asset: ManagedInput, host: InputHost) {
-  const rate = asset.descriptor.sample_rate_hz;
-  const channels = asset.descriptor.input_channels;
-  const counts = new Map<string, number>();
-  const candidates = devices.filter(device => device?.host === host && typeof device.id === 'string' && !!device.id.trim());
-  for (const device of candidates) counts.set(device.id, (counts.get(device.id) ?? 0) + 1);
-  return candidates.filter(device => counts.get(device.id) === 1 && typeof device.name === 'string'
-    && !!device.name.trim() && Array.isArray(device.formats) && device.formats.some(format => format
-      && format.channels === channels && SUPPORTED_FORMATS.has(format.sample_format)
-      && Number.isInteger(format.min_sample_rate) && Number.isInteger(format.max_sample_rate)
-      && format.min_sample_rate > 0 && format.min_sample_rate <= rate && format.max_sample_rate >= rate));
-}
-
-function readBinding(reply: BindingState, asset: ManagedInput): BindingState {
-  if (!reply || (reply.binding_revision !== null && !exactNumber(reply.binding_revision))) {
-    throw new Error('本机绑定版本无效');
-  }
-  if (reply.state === 'unbound' && reply.binding === null && reply.binding_revision === null) return reply;
-  if (reply.state === 'stale' && reply.binding === null) return reply;
-  const binding = reply.binding;
-  if (reply.state !== 'bound' || !binding || reply.binding_revision === null
-      || binding.binding_revision !== reply.binding_revision || binding.hardware_id !== asset.hardware_id
-      || typeof binding.device_id !== 'string' || !binding.device_id
-      || typeof binding.device_name !== 'string' || !binding.device_name
-      || !Array.isArray(binding.sample_formats) || !binding.sample_formats.length
-      || !binding.sample_formats.every(format => SUPPORTED_FORMATS.has(format))) {
-    throw new Error('本机绑定信息不完整，请重新核对');
-  }
-  if (binding.hardware_revision !== asset.hardware_revision
-      || binding.host !== savedHost(asset.descriptor.hostapi_name)
-      || binding.sample_rate_hz !== asset.descriptor.sample_rate_hz
-      || binding.channel_count !== asset.descriptor.input_channels) {
-    return {
-      state: 'stale', binding: null, binding_revision: reply.binding_revision,
-      detail: '当前 CPAL 绑定与受管输入的驱动或规格不一致，请刷新设备并重新确认。',
-    };
-  }
-  return reply;
-}
-
-function bindingLabel(status: BindingStatus) {
-  if (status.pending) return '核对中';
-  if ('error' in status) return '核对失败';
-  return { unbound: '未绑定', bound: '已绑定', stale: '绑定已过期' }[status.result.state];
-}
-
-export function DevelopManagedInputs({ supported, permitted, blocked, refresh, onBusyChange,
-  canWrite, canRemove = false, registration, registerAction, refreshSystem, onRetry, alias, onAliasChange,
-  selectedRegistration, plcSettings, measuredCalibration }: {
+export function DevelopManagedInputs({
+  supported,
+  permitted,
+  blocked,
+  refresh,
+  onBusyChange,
+  canWrite,
+  canRemove = false,
+  workbenchSupported = false,
+  calibrationCaptureEnabled = false,
+  onRetry,
+}: {
   supported: boolean;
   permitted: boolean;
   blocked: boolean;
@@ -111,468 +65,1290 @@ export function DevelopManagedInputs({ supported, permitted, blocked, refresh, o
   onBusyChange: (busy: boolean) => void;
   canWrite: boolean;
   canRemove?: boolean;
-  registration?: ReactNode;
-  registerAction?: ReactNode;
-  refreshSystem?: ReactNode;
+  workbenchSupported?: boolean;
+  calibrationCaptureEnabled?: boolean;
   onRetry: () => void;
-  alias: string;
-  onAliasChange: (alias: string) => void;
-  selectedRegistration: string;
-  plcSettings: ReactNode;
-  measuredCalibration?: ReturnType<typeof useRecordedCalibration>;
 }) {
   const [inventory, setInventory] = useState<ManagedInput[] | null>(null);
+  const [workbench, setWorkbench] = useState<WorkbenchDocument | null>(null);
   const [loadError, setLoadError] = useState('');
-  const [selectedId, setSelectedId] = useState('');
-  const [selectedChannel, setSelectedChannel] = useState<{ hardwareId: string; index: number } | null>(null);
-  const [busy, setBusy] = useState<'binding' | 'editing' | null>(null);
-  const [bindingStatus, setBindingStatus] = useState<BindingStatus>({ pending: true });
-  const [aliasNotice, setAliasNotice] = useState('');
-  const [aliasFailure, setAliasFailure] = useState('');
-  const [removal, setRemoval] = useState<ManagedInput | null>(null);
-  const removing = useRef(false);
-  const savingAlias = useRef(false);
-  const lastRegistration = useRef('');
+  const [bindings, setBindings] = useState<Record<string, BindingStatus>>({});
+  const [scannedByHost, setScannedByHost] = useState<Record<InputHost, InputDevice[] | null>>({ Wasapi: null, Asio: null });
+  const [scanErrors, setScanErrors] = useState<Partial<Record<InputHost, string>>>({});
+  const [scanBusy, setScanBusy] = useState(false);
+  const [cellDrafts, setCellDrafts] = useState<Record<string, string>>({});
+  const [rowBusy, setRowBusy] = useState<Record<string, boolean>>({});
+  const [mutating, setMutating] = useState(false);
+  const [feedback, setFeedback] = useState<{ text: string; error: boolean } | null>(null);
+  const [noteRowId, setNoteRowId] = useState<string | null>(null);
+  const [calibrationRowId, setCalibrationRowId] = useState<string | null>(null);
+
+  const mountedRef = useRef(true);
+  const scanInFlightRef = useRef(false);
+  const scanGenerationRef = useRef(0);
+  const returnFocusRowRef = useRef<string | null>(null);
+  const tableWrapRef = useRef<HTMLDivElement | null>(null);
+
+  const columns = useAudioColumnLayout();
+  const columnMenu = useAudioColumnMenu();
+  const anyRowBusy = Object.values(rowBusy).some(Boolean);
+  const editsBlocked = blocked || mutating || anyRowBusy;
+  const rowMenu = useAudioRowMenu(editsBlocked || !!noteRowId || !!calibrationRowId);
 
   useEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
+  }, []);
+
+  useEffect(() => {
+    onBusyChange(mutating || anyRowBusy || !!calibrationRowId);
+  }, [mutating, anyRowBusy, calibrationRowId, onBusyChange]);
+
+  useEffect(() => () => onBusyChange(false), [onBusyChange]);
+
+  const loadStoredWorkbench = useCallback(async (): Promise<WorkbenchDocument> => {
+    if (workbenchSupported) {
+      try {
+        const reply = await invoke<unknown>('devices.channel_workbench_get');
+        return parseWorkbenchDocument(reply);
+      } catch {
+        /* Fall back gracefully if workbench file hasn't been created or localStorage exists */
+      }
+    }
+    try {
+      const saved = globalThis.localStorage?.getItem(WORKBENCH_STORAGE_KEY);
+      if (saved) return parseWorkbenchDocument(JSON.parse(saved));
+    } catch {
+      /* Ignore corrupt local preference */
+    }
+    return emptyWorkbench();
+  }, [workbenchSupported]);
+
+  const persistWorkbench = useCallback(async (nextDoc: WorkbenchDocument) => {
+    try {
+      globalThis.localStorage?.setItem(WORKBENCH_STORAGE_KEY, JSON.stringify(nextDoc));
+    } catch {
+      /* Preference caching must never block operation */
+    }
+    if (!workbenchSupported) return;
+    try {
+      await invoke('devices.channel_workbench_save', nextDoc);
+    } catch (error) {
+      if (mountedRef.current) {
+        setFeedback({ text: `通道配置保存失败：${sanitizeDeviceText(errorMessage(error))}`, error: true });
+      }
+    }
+  }, [workbenchSupported]);
+
+  const checkBinding = useCallback(async (asset: ManagedInput): Promise<BindingStatus> => {
+    setBindings(previous => ({ ...previous, [asset.hardware_id]: { pending: true } }));
+    try {
+      const reply = await invoke<BindingState>('devices.native_binding', { hardware_id: asset.hardware_id });
+      const resolved: BindingStatus = { pending: false, result: readBinding(reply, asset) };
+      if (mountedRef.current) {
+        setBindings(previous => ({ ...previous, [asset.hardware_id]: resolved }));
+      }
+      return resolved;
+    } catch (error) {
+      const resolved: BindingStatus = { pending: false, error: sanitizeDeviceText(errorMessage(error)) };
+      if (mountedRef.current) {
+        setBindings(previous => ({ ...previous, [asset.hardware_id]: resolved }));
+      }
+      return resolved;
+    }
+  }, []);
+
+  const refreshInventoryAndBindings = useCallback(async () => {
     if (!supported || !permitted) return;
-    let active = true;
-    setInventory(null);
     setLoadError('');
-    void invoke<{ inputs: ManagedInput[] }>('devices.managed_inputs')
-      .then(reply => {
-        if (!active) return;
-        if (!Array.isArray(reply?.inputs)
-          || !reply.inputs.every(input => exactNumber(input?.hardware_id) && exactNumber(input.hardware_revision)
-            && typeof input.alias === 'string' && typeof input.descriptor?.device_name === 'string'
-            && typeof input.descriptor.hostapi_name === 'string')
-          || new Set(reply.inputs.map(input => input.hardware_id)).size !== reply.inputs.length) {
-          throw new Error('受管输入列表无效');
-        }
-        setInventory(reply.inputs);
-        if (lastRegistration.current !== selectedRegistration && reply.inputs.some(input => input.hardware_id === selectedRegistration)) {
-          lastRegistration.current = selectedRegistration;
-          setSelectedId(selectedRegistration);
-        } else {
-          setSelectedId(previous => reply.inputs.some(input => input.hardware_id === previous) ? previous : reply.inputs[0]?.hardware_id ?? '');
-        }
-      })
-      .catch(error => { if (active) setLoadError(errorMessage(error)); });
-    return () => { active = false; };
-  }, [supported, permitted, refresh, selectedRegistration]);
-
-  const notifyBindingBusy = useCallback((value: boolean) => {
-    setBusy(value ? 'binding' : null);
-    onBusyChange(value);
-  }, [onBusyChange]);
-  const notifyEditingBusy = useCallback((value: boolean) => {
-    setBusy(value ? 'editing' : null);
-    onBusyChange(value);
-  }, [onBusyChange]);
-
-  const ready = supported && permitted && inventory !== null;
-  const selected = ready ? inventory.find(input => input.hardware_id === selectedId) : undefined;
-  const channelIndex = selectedChannel && selectedChannel.hardwareId === selected?.hardware_id ? selectedChannel.index : 0;
-  const activeBinding = !bindingStatus.pending && 'result' in bindingStatus && bindingStatus.result.state === 'bound'
-    ? bindingStatus.result.binding : null;
-  const measuredSelection: ManagedCalibrationSelection | null = selected && activeBinding
-    && activeBinding.hardware_id === selected.hardware_id && activeBinding.hardware_revision === selected.hardware_revision
-    && (selected.calibration_revision === '0' || exactNumber(selected.calibration_revision))
-    && channelIndex >= 0 && channelIndex < activeBinding.channel_count
-    && selected.calibration?.channels?.some(channel => channel.channel_index === channelIndex)
-    ? { hardwareId: selected.hardware_id, hardwareRevision: selected.hardware_revision, bindingRevision: activeBinding.binding_revision,
-      channelIndex, calibrationRevision: selected.calibration_revision } : null;
-  const measuring = measuredCalibration?.operationActive === true;
-  const editsBlocked = blocked || !!busy || measuring;
-  const measuredId = measuredCalibration?.view.job?.hardwareId ?? measuredCalibration?.view.pendingStart?.hardwareId;
-  const measuredName = inventory?.find(input => input.hardware_id === measuredId)?.alias;
-  const selectedAlias = selected?.alias;
-  useEffect(() => {
-    if (ready) onAliasChange(selectedAlias ?? '');
-  }, [ready, selectedId, selectedAlias, onAliasChange]);
-
-  function selectInput(hardwareId: string) {
-    if (busy || measuring || selectedId === hardwareId) return;
-    setAliasNotice('');
-    setAliasFailure('');
-    setBindingStatus({ pending: true });
-    setSelectedChannel(null);
-    setSelectedId(hardwareId);
-  }
-
-  const savedInput = (updated: ManagedInput) => {
-    if (updated.hardware_revision !== selected?.hardware_revision) setBindingStatus({ pending: true });
-    setInventory(previous => previous?.map(input => input.hardware_id === updated.hardware_id ? updated : input) ?? null);
-  };
-
-  async function saveAlias() {
-    const value = alias.trim();
-    if (!selected || editsBlocked || savingAlias.current || !value || value === selected.alias) return;
-    savingAlias.current = true;
-    notifyEditingBusy(true);
-    setAliasFailure('');
-    setAliasNotice('');
     try {
-      const { managed_input: updated } = await invoke<{ managed_input: ManagedInput }>('devices.rename_managed_input', {
-        hardware_id: selected.hardware_id, expected_hardware_revision: selected.hardware_revision,
-        expected_alias: selected.alias, alias: value,
-      });
-      if (updated?.hardware_id !== selected.hardware_id || updated.alias !== value) throw new Error('设备别名回执与所选设备不一致');
-      savedInput(updated);
-      setAliasNotice('设备别名已保存。');
-    } catch (error) {
-      setAliasFailure(errorMessage(error));
-    } finally {
-      savingAlias.current = false;
-      notifyEditingBusy(false);
-    }
-  }
-
-  function confirmRemoval() {
-    if (!canRemove || !permitted || !selected || editsBlocked || removal) return;
-    setRemoval(selected);
-    setAliasNotice('');
-    setAliasFailure('');
-    onBusyChange(true);
-  }
-
-  function closeRemoval() {
-    if (removing.current) return;
-    setRemoval(null);
-    onBusyChange(false);
-  }
-
-  async function removeInput() {
-    if (!removal || !canRemove || !permitted || editsBlocked || removing.current
-      || selected?.hardware_id !== removal.hardware_id || selected.hardware_revision !== removal.hardware_revision) return;
-    removing.current = true;
-    notifyEditingBusy(true);
-    setAliasFailure('');
-    try {
-      const reply = await invoke<{ hardware_id: string; hardware_revision: string; removed: boolean }>('devices.remove_managed_input', {
-        hardware_id: removal.hardware_id, expected_hardware_revision: removal.hardware_revision,
-      });
-      if (reply?.removed !== true || reply.hardware_id !== removal.hardware_id || reply.hardware_revision !== removal.hardware_revision) {
-        throw new Error('移除回执与所选设备不一致，请核对设备列表。');
+      const [inputsReply, initialDoc] = await Promise.all([
+        invoke<{ inputs: ManagedInput[] }>('devices.managed_inputs'),
+        workbench ? Promise.resolve(workbench) : loadStoredWorkbench(),
+      ]);
+      if (!mountedRef.current) return;
+      if (
+        !Array.isArray(inputsReply?.inputs)
+        || !inputsReply.inputs.every(input => exactNumber(input?.hardware_id) && exactNumber(input.hardware_revision)
+          && typeof input.alias === 'string' && typeof input.descriptor?.device_name === 'string'
+          && typeof input.descriptor.hostapi_name === 'string')
+        || new Set(inputsReply.inputs.map(input => input.hardware_id)).size !== inputsReply.inputs.length
+      ) {
+        throw new Error('输入硬件列表无效');
       }
-      setInventory(previous => previous?.filter(input => input.hardware_id !== removal.hardware_id) ?? null);
-      setSelectedId('');
-      setAliasNotice('设备已移除。');
+      const nextBindings: Record<string, BindingStatus> = {};
+      await Promise.all(inputsReply.inputs.map(async asset => {
+        try {
+          const reply = await invoke<BindingState>('devices.native_binding', { hardware_id: asset.hardware_id });
+          nextBindings[asset.hardware_id] = { pending: false, result: readBinding(reply, asset) };
+        } catch (error) {
+          nextBindings[asset.hardware_id] = { pending: false, error: sanitizeDeviceText(errorMessage(error)) };
+        }
+      }));
+      if (!mountedRef.current) return;
+      const reconciled = reconcileWorkbench(initialDoc, inputsReply.inputs, nextBindings);
+      setInventory(inputsReply.inputs);
+      setBindings(nextBindings);
+      setWorkbench(reconciled.doc);
+      if (reconciled.changed) {
+        void persistWorkbench(reconciled.doc);
+      }
     } catch (error) {
-      setAliasFailure(errorMessage(error));
-    } finally {
-      removing.current = false;
-      setRemoval(null);
-      notifyEditingBusy(false);
-      onRetry();
+      if (mountedRef.current) setLoadError(sanitizeDeviceText(errorMessage(error)));
     }
-  }
-
-  return <><div className="develop-hardware-layout" inert={!!removal}>
-    <section className="panel legacy-card develop-device-inventory" aria-labelledby="develop-input-heading">
-      <div className="section-title"><h2 id="develop-input-heading">输入硬件管理</h2></div>
-      {!permitted ? <p className="disabled-hint">管理员或工程师可管理输入硬件。</p>
-        : !supported ? <p className="disabled-hint">当前后端未提供本机输入绑定。</p>
-        : <>
-          <div className="develop-device-toolbar">
-            <span>{ready ? `已管理 ${inventory.length} 台输入设备` : '正在读取输入设备…'}</span>
-            {refreshSystem}
-          </div>
-          {registration}
-          {canWrite && <div className="develop-management-actions">
-            {registerAction}
-            <button type="button" className="secondary" disabled={editsBlocked || !selected || !alias.trim() || alias.trim() === selected.alias}
-              onClick={() => void saveAlias()}>保存别名</button>
-            {canRemove && <button type="button" className="secondary develop-remove-input" disabled={editsBlocked || !selected}
-              onClick={confirmRemoval}>移除设备</button>}
-          </div>}
-          {aliasNotice && <p role="status">{aliasNotice}</p>}
-          {aliasFailure && <p role="alert" className="statistics-error">{aliasFailure}</p>}
-          {loadError && <div className="error-banner" role="alert">读取受管输入失败：{loadError}{' '}
-            <button className="secondary compact" type="button" disabled={measuring} onClick={onRetry}>重新读取</button>
-          </div>}
-        </>}
-      {ready && <>
-        <div className="table-wrap develop-device-table"><table aria-label="受管输入设备">
-          <thead><tr><th>ID</th><th>别名</th><th>系统设备</th><th>输入通道</th><th>驱动</th><th>采样率</th><th>状态</th></tr></thead>
-          <tbody>{inventory.map(input => {
-            const descriptor = input.descriptor;
-            const active = input.hardware_id === selectedId;
-            return <tr key={input.hardware_id} aria-selected={active} className={active ? 'hardware-selected' : undefined}
-              onClick={() => selectInput(input.hardware_id)}>
-              <td className="nowrap"><input type="radio" name="develop-managed-input" aria-label={'选择 ' + input.alias}
-                checked={active} disabled={!!busy || measuring} onClick={event => event.stopPropagation()}
-                onChange={() => selectInput(input.hardware_id)} /> {input.hardware_id}</td>
-              <td title={input.alias}>{input.alias}</td><td title={descriptor.device_name}>{descriptor.device_name}</td>
-              <td>{descriptor.input_channels}</td><td>{descriptor.hostapi_name}</td>
-              <td className="nowrap">{descriptor.sample_rate_hz} Hz</td>
-              <td>{active ? bindingLabel(bindingStatus) : '—'}</td>
-            </tr>;
-          })}</tbody>
-        </table>{!inventory.length && <div className="table-empty">暂无受管输入设备。</div>}</div>
-        {selected && <details className="develop-native-binding"><summary>本机输入绑定</summary>
-          <NativeInputBinding key={selected.hardware_id + ':' + selected.hardware_revision}
-            asset={selected} blocked={blocked || busy === 'editing' || measuring} status={bindingStatus} setStatus={setBindingStatus} onBusyChange={notifyBindingBusy} />
-        </details>}
-      </>}
-    </section>
-    <aside className="develop-hardware-side">
-      <section className="panel legacy-card">
-        <h2>输入设备通道</h2>
-        {selected ? <>
-          <p>{selected.alias}</p>
-          <ul className="develop-device-channels" aria-label="物理输入通道">
-            {(selected.calibration?.channels ?? []).map(channel => <li key={channel.channel_index}>In{channel.channel_index + 1}</li>)}
-          </ul>
-          <p className="disabled-hint">到「配置」的「录音输入」选择各方案使用的通道。</p>
-        </> : <p className="disabled-hint">选择一台输入设备后查看通道。</p>}
-      </section>
-      <section className="panel legacy-card">
-        <h2>麦克风输入校准</h2>
-        {canWrite && selected ? <ManagedCalibrationSettings key={selected.hardware_id} asset={selected} blocked={editsBlocked}
-          channelIndex={channelIndex} onChannelChange={index => setSelectedChannel({ hardwareId: selected.hardware_id, index })}
-          onBusyChange={notifyEditingBusy} onSaved={savedInput} /> : <p className="disabled-hint">选择一台受管输入设备后设置校准。</p>}
-        {measuredCalibration && <>
-          {selected && !measuredSelection && !measuring
-            && <p className="disabled-hint">核对本机输入绑定后可开始录音校准。</p>}
-          <RecordedCalibration controller={measuredCalibration} selection={measuredSelection} blocked={blocked || !!busy}
-            deviceName={measuredName} />
-        </>}
-      </section>
-      {plcSettings}
-    </aside>
-  </div>{removal && <div className="modal-backdrop"><section className="user-modal" role="dialog" aria-modal="true" aria-labelledby="remove-managed-input-title"
-    onKeyDown={event => { if (event.key === 'Escape') closeRemoval(); }}>
-    <header className="modal-heading"><h2 id="remove-managed-input-title">确认移除</h2></header>
-    <div className="user-form"><p>移除「{removal.alias}」将同时移除该设备的全部通道校准值。</p>
-      <div className="modal-actions">
-        <button type="button" className="secondary" disabled={!!busy} autoFocus onClick={closeRemoval}>取消</button>
-        <button type="button" className="secondary develop-remove-input"
-          disabled={!canRemove || !permitted || editsBlocked || selected?.hardware_id !== removal.hardware_id || selected.hardware_revision !== removal.hardware_revision}
-          onClick={() => void removeInput()}>{busy ? '正在移除…' : '确认移除'}</button>
-      </div>
-    </div>
-  </section></div>}</>;
-}
-
-function ManagedCalibrationSettings({ asset, blocked, onBusyChange, onSaved, channelIndex, onChannelChange }: {
-  asset: ManagedInput;
-  blocked: boolean;
-  onBusyChange: (busy: boolean) => void;
-  onSaved: (asset: ManagedInput) => void;
-  channelIndex: number;
-  onChannelChange: (index: number) => void;
-}) {
-  const [change, setChange] = useState<string | null>(null);
-  const [notice, setNotice] = useState('');
-  const [failure, setFailure] = useState('');
-  const busy = useRef(false);
-  const channels = asset.calibration?.channels ?? [];
-  const channel = channels.find(channel => channel.channel_index === channelIndex);
-  const correction = change ?? (channel?.correction_db?.toString() ?? '');
-
-  async function save() {
-    if (blocked || busy.current) return;
-    const identity = { hardware_id: asset.hardware_id, expected_hardware_revision: asset.hardware_revision };
-    busy.current = true;
-    onBusyChange(true);
-    setFailure('');
-    setNotice('');
-    try {
-      const response = await invoke<{ managed_input: ManagedInput }>('devices.save_managed_calibration', {
-        ...identity, expected_calibration_revision: asset.calibration_revision,
-        channel_index: channelIndex, correction_db: Number(correction),
-      });
-      if (response.managed_input?.hardware_id !== asset.hardware_id) throw new Error('设备更新回执与选择不一致');
-      onSaved(response.managed_input);
-      setChange(null);
-      setNotice('通道校准已保存，请核对本机绑定。');
-    } catch (error) {
-      setFailure(errorMessage(error));
-    } finally {
-      busy.current = false;
-      onBusyChange(false);
-    }
-  }
-
-  return <div className="develop-microphone-calibration">
-    <div className="develop-hardware-form">
-      <label><span id="develop-managed-calibration-channel">校准通道</span>
-        <select aria-labelledby="develop-managed-calibration-channel" value={channelIndex} disabled={blocked || !channels.length}
-        onChange={event => { onChannelChange(Number(event.target.value)); setChange(null); }}>
-        {channels.map(channel => <option value={channel.channel_index} key={channel.channel_index}>
-          {`In${channel.channel_index + 1} · ${channel.trusted ? '已校准' : '未校准'}`}
-        </option>)}
-      </select></label>
-      <label>校准修正（dB）<input type="number" step="any" value={correction} disabled={blocked || !channel}
-        onChange={event => setChange(event.target.value)} /></label>
-      <button type="button" className="primary"
-        disabled={blocked || !channel || !correction.trim() || !Number.isFinite(Number(correction))}
-        onClick={() => void save()}>保存通道校准</button>
-    </div>
-    {notice && <p role="status">{notice}</p>}
-    {failure && <p role="alert">{failure}</p>}
-  </div>;
-}
-
-function NativeInputBinding({ asset, blocked, status, setStatus, onBusyChange }: {
-  asset: ManagedInput;
-  blocked: boolean;
-  status: BindingStatus;
-  setStatus: (status: BindingStatus) => void;
-  onBusyChange: (busy: boolean) => void;
-}) {
-  const [refresh, setRefresh] = useState(0);
-  const [scan, setScan] = useState<ScanResult | null>(null);
-  const [scanError, setScanError] = useState('');
-  const [selectedId, setSelectedId] = useState('');
-  const [busy, setBusy] = useState<'scan' | 'bind' | null>(null);
-  const [applyError, setApplyError] = useState('');
-  const [notice, setNotice] = useState('');
-  const operation = useRef(false);
-  const mounted = useRef(true);
-  const scope = useRef({ blocked, generation: 0 });
-  if (scope.current.blocked !== blocked) scope.current = { blocked, generation: scope.current.generation + 1 };
-  const host = savedHost(asset.descriptor.hostapi_name);
-  const geometry = hasGeometry(asset.descriptor.sample_rate_hz, asset.descriptor.input_channels);
-  const currentScan = scan?.generation === scope.current.generation ? scan : null;
-  const selected = currentScan?.devices.find(device => device.id === selectedId);
-  const snapshot = !status.pending && 'result' in status ? status.result : null;
-  const binding = snapshot?.binding;
-  const canScan = !blocked && !busy && host !== null && geometry;
-  const canBind = canScan && !!selected && !!snapshot;
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [supported, permitted, loadStoredWorkbench, persistWorkbench]);
 
   useEffect(() => {
-    mounted.current = true;
-    return () => {
-      mounted.current = false;
-      if (operation.current) {
-        operation.current = false;
-        onBusyChange(false);
+    void refreshInventoryAndBindings();
+  }, [refreshInventoryAndBindings, refresh]);
+
+  const scanAllHosts = useCallback(async (manual = false) => {
+    if (!supported || !permitted || blocked || scanInFlightRef.current) return;
+    scanInFlightRef.current = true;
+    const generation = ++scanGenerationRef.current;
+    setScanBusy(true);
+    if (manual) setFeedback(null);
+    const nextDevices: Record<InputHost, InputDevice[] | null> = { Wasapi: null, Asio: null };
+    const nextErrors: Partial<Record<InputHost, string>> = {};
+    try {
+      for (const host of ['Wasapi', 'Asio'] as const) {
+        try {
+          const list = await invoke<InputDevice[]>('devices.enumerate', { host });
+          if (!mountedRef.current || scanGenerationRef.current !== generation) return;
+          if (!Array.isArray(list)) throw new Error('系统设备列表无效');
+          nextDevices[host] = list;
+        } catch (error) {
+          if (!mountedRef.current || scanGenerationRef.current !== generation) return;
+          nextDevices[host] = [];
+          nextErrors[host] = sanitizeDeviceText(errorMessage(error));
+        }
       }
+      if (!mountedRef.current || scanGenerationRef.current !== generation) return;
+      setScannedByHost(nextDevices);
+      setScanErrors(nextErrors);
+      if (manual) {
+        const count = (nextDevices.Wasapi?.length ?? 0) + (nextDevices.Asio?.length ?? 0);
+        setFeedback({
+          text: count > 0 ? `已刷新系统设备（共 ${count} 个输入端点）。` : '已刷新，未发现系统输入设备。',
+          error: false,
+        });
+      }
+    } finally {
+      scanInFlightRef.current = false;
+      if (mountedRef.current) setScanBusy(false);
+    }
+  }, [supported, permitted, blocked]);
+
+  useEffect(() => {
+    if (supported && permitted && !blocked) {
+      void scanAllHosts(false);
+    }
+  }, [supported, permitted, blocked, scanAllHosts]);
+
+  const updateWorkbench = useCallback((updater: (doc: WorkbenchDocument) => WorkbenchDocument, save = true) => {
+    setWorkbench(previous => {
+      if (!previous) return previous;
+      const next = updater(previous);
+      if (save) void persistWorkbench(next);
+      return next;
+    });
+  }, [persistWorkbench]);
+
+  const saveChannelCalibration = useCallback(async (
+    asset: ManagedInput,
+    channelIndex: number,
+    vPeak: number,
+    sensitivityMvPa: number,
+  ): Promise<ManagedInput> => {
+    const correctionDb = correctionDbFromPhysical(vPeak, sensitivityMvPa);
+    if (correctionDb == null || correctionDb < -400 || correctionDb > 400) {
+      throw new Error('灵敏度与采集卡量程对应的修正值超出有效范围');
+    }
+    const response = await invoke<{ managed_input: ManagedInput }>('devices.save_managed_calibration', {
+      hardware_id: asset.hardware_id,
+      expected_hardware_revision: asset.hardware_revision,
+      expected_calibration_revision: asset.calibration_revision,
+      channel_index: channelIndex,
+      correction_db: correctionDb,
+    });
+    const updated = response?.managed_input;
+    if (!updated || updated.hardware_id !== asset.hardware_id) {
+      throw new Error('校准更新回执与当前设备不一致');
+    }
+    setInventory(previous => previous?.map(item => item.hardware_id === updated.hardware_id ? updated : item) ?? null);
+    await checkBinding(updated);
+    return updated;
+  }, [checkBinding]);
+
+  const findBoundHardwareForEndpoint = useCallback((host: InputHost, endpointId: string): ManagedInput | undefined => {
+    if (!inventory) return undefined;
+    return inventory.find(asset => {
+      if (savedHost(asset.descriptor.hostapi_name) !== host) return false;
+      const status = bindings[asset.hardware_id];
+      return status && !status.pending && 'result' in status && status.result.binding?.device_id === endpointId;
+    });
+  }, [inventory, bindings]);
+
+  const bindHardwareToEndpoint = useCallback(async (
+    asset: ManagedInput,
+    host: InputHost,
+    endpoint: InputDevice,
+    knownRevision: string | null,
+  ): Promise<BindingState> => {
+    const reply = await invoke<BindingState>('devices.bind_native_input', {
+      hardware_id: asset.hardware_id,
+      expected_hardware_revision: asset.hardware_revision,
+      expected_binding_revision: knownRevision,
+      host,
+      device_id: endpoint.id,
+    });
+    const confirmed = readBinding(reply, asset);
+    if (confirmed.state !== 'bound' || confirmed.binding?.device_id !== endpoint.id) {
+      throw new Error('设备绑定回执不完整');
+    }
+    if (mountedRef.current) {
+      setBindings(previous => ({ ...previous, [asset.hardware_id]: { pending: false, result: confirmed } }));
+    }
+    return confirmed;
+  }, []);
+
+  const quickRebindHardware = useCallback(async (hardwareId: string) => {
+    const asset = inventory?.find(item => item.hardware_id === hardwareId);
+    if (!asset) throw new Error('设备不存在');
+    const host = savedHost(asset.descriptor.hostapi_name);
+    if (!host) throw new Error('不支持的驱动协议');
+    const devices = scannedByHost[host] ?? [];
+    const compatible = devices.filter(device =>
+      supportedFormatsOf(device).some(format =>
+        format.channels === asset.descriptor.input_channels
+        && format.min_sample_rate <= asset.descriptor.sample_rate_hz
+        && asset.descriptor.sample_rate_hz <= format.max_sample_rate,
+      ),
+    );
+    const exactName = compatible.filter(device => device.name === asset.descriptor.device_name);
+    const endpoint = exactName.length === 1 ? exactName[0] : compatible.length === 1 ? compatible[0] : null;
+    if (!endpoint) throw new Error('未找到匹配的在线输入设备，请点击「刷新设备」或在表格重选设备');
+    const currentStatus = bindings[asset.hardware_id];
+    const priorRev = currentStatus && !currentStatus.pending && 'result' in currentStatus
+      ? currentStatus.result.binding_revision : null;
+    await bindHardwareToEndpoint(asset, host, endpoint, priorRev);
+    if (mountedRef.current) {
+      setFeedback({ text: `「${asset.alias}」已确认设备绑定。`, error: false });
+    }
+  }, [inventory, scannedByHost, bindings, bindHardwareToEndpoint]);
+
+  const handleAddRow = useCallback(() => {
+    if (!canWrite || editsBlocked || !workbench) return;
+    setFeedback(null);
+    const row = newChannelRow(workbench.rows);
+    updateWorkbench(doc => ({ ...doc, rows: [...doc.rows, row] }));
+  }, [canWrite, editsBlocked, workbench, updateWorkbench]);
+
+  const selectDeviceForRow = useCallback(async (row: ChannelRow, endpointId: string) => {
+    if (!canWrite || editsBlocked || !workbench || !inventory) return;
+    setFeedback(null);
+    if (!endpointId) {
+      updateWorkbench(doc => ({
+        ...doc,
+        rows: doc.rows.map(item => item.id === row.id ? {
+          ...item,
+          hardware_id: null,
+          device_id: null,
+          device_name: null,
+          sample_rate: null,
+          physical_channel: 1,
+        } : item),
+      }));
+      return;
+    }
+    const host = row.protocol;
+    const endpoints = scannedByHost[host] ?? [];
+    const endpoint = endpoints.find(item => item.id === endpointId);
+    if (!endpoint) return;
+    const formats = supportedFormatsOf(endpoint);
+    if (!formats.length) {
+      setFeedback({ text: '所选系统设备没有可用的输入采样格式。', error: true });
+      return;
+    }
+
+    setRowBusy(previous => ({ ...previous, [row.id]: true }));
+    try {
+      let asset = findBoundHardwareForEndpoint(host, endpoint.id);
+      if (!asset) {
+        // Only match an existing unbound/stale ManagedInput that belongs to this row or isn't already linked to another row
+        const candidateUnbound = inventory.find(item => {
+          if (savedHost(item.descriptor.hostapi_name) !== host || item.descriptor.device_name !== endpoint.name) return false;
+          const usedElsewhere = workbench.rows.some(other => other.id !== row.id && other.hardware_id === item.hardware_id);
+          if (usedElsewhere && item.hardware_id !== row.hardware_id) return false;
+          const status = bindings[item.hardware_id];
+          const state = status && !status.pending && 'result' in status ? status.result.state : null;
+          return (state === 'unbound' || state === 'stale') && formats.some(f =>
+            f.channels === item.descriptor.input_channels
+            && f.min_sample_rate <= item.descriptor.sample_rate_hz
+            && item.descriptor.sample_rate_hz <= f.max_sample_rate,
+          );
+        });
+        if (candidateUnbound) {
+          const status = bindings[candidateUnbound.hardware_id];
+          const priorRev = status && !status.pending && 'result' in status ? status.result.binding_revision : null;
+          await bindHardwareToEndpoint(candidateUnbound, host, endpoint, priorRev);
+          asset = candidateUnbound;
+        }
+      }
+
+      let createdNew = false;
+      if (!asset) {
+        const rates = supportedRatesForDevice(endpoint, 1);
+        const rate = pickDefaultRate(rates) ?? formats[0].min_sample_rate;
+        const maxCh = maxChannelsFor(endpoint, rate) || formats[0].channels;
+        const alias = suggestUniqueAlias(row.name || endpoint.name, inventory);
+        const registered = await invoke<{ managed_input: ManagedInput }>('devices.register_managed_input', {
+          host,
+          device_id: endpoint.id,
+          alias,
+          sample_rate: rate,
+          channels: maxCh,
+        });
+        const created = registered?.managed_input;
+        if (!created || !exactNumber(created.hardware_id) || !exactNumber(created.hardware_revision)) {
+          throw new Error('登记输入设备回执不完整');
+        }
+        await bindHardwareToEndpoint(created, host, endpoint, null);
+        asset = created;
+        createdNew = true;
+        if (mountedRef.current) {
+          setInventory(previous => previous ? [...previous, created] : [created]);
+        }
+      }
+
+      // Pick an unused physical channel on that asset when the user adds another channel row on the same device
+      const usedChannels = new Set(
+        workbench.rows.filter(item => item.id !== row.id && item.hardware_id === asset?.hardware_id).map(item => item.physical_channel),
+      );
+      let nextPhysicalChannel = Math.max(1, Math.min(asset.descriptor.input_channels, row.physical_channel));
+      if (usedChannels.has(nextPhysicalChannel)) {
+        const free = Array.from({ length: asset.descriptor.input_channels }, (_, i) => i + 1).find(ch => !usedChannels.has(ch));
+        if (free) nextPhysicalChannel = free;
+      }
+
+      const channelInfo = asset.calibration?.channels?.find(ch => ch.channel_index === nextPhysicalChannel - 1);
+      const vPeak = row.full_scale_v_peak ?? DEFAULT_CARD_V_PEAK;
+      let sensitivityMvPa = row.sensitivity_mv_pa ?? DEFAULT_SENSITIVITY_MV_PA;
+      let calibrationSource = row.calibration_source ?? 'manual';
+
+      if (channelInfo?.trusted && channelInfo.correction_db != null) {
+        const derived = sensitivityMvPaFromCorrectionDb(channelInfo.correction_db, vPeak);
+        if (derived != null) {
+          sensitivityMvPa = derived;
+          calibrationSource = 'manual';
+        }
+      } else {
+        // Persist default 1000 mV/Pa (+ card range) to backend so this channel is calibrated right away
+        asset = await saveChannelCalibration(asset, nextPhysicalChannel - 1, vPeak, sensitivityMvPa);
+        calibrationSource = 'manual';
+      }
+
+      const finalAsset = asset;
+      updateWorkbench(doc => ({
+        ...doc,
+        known_hardware_ids: createdNew && !doc.known_hardware_ids.includes(finalAsset.hardware_id)
+          ? [...doc.known_hardware_ids, finalAsset.hardware_id]
+          : doc.known_hardware_ids,
+        rows: doc.rows.map(item => item.id === row.id ? {
+          ...item,
+          hardware_id: finalAsset.hardware_id,
+          device_id: endpoint.id,
+          device_name: endpoint.name,
+          physical_channel: nextPhysicalChannel,
+          sample_rate: finalAsset.descriptor.sample_rate_hz,
+          full_scale_v_peak: vPeak,
+          sensitivity_mv_pa: sensitivityMvPa,
+          calibration_source: calibrationSource,
+        } : item),
+      }));
+    } catch (error) {
+      if (mountedRef.current) {
+        setFeedback({ text: `设置系统设备失败：${sanitizeDeviceText(errorMessage(error))}`, error: true });
+      }
+    } finally {
+      if (mountedRef.current) setRowBusy(previous => ({ ...previous, [row.id]: false }));
+    }
+  }, [
+    canWrite, editsBlocked, workbench, inventory, scannedByHost, bindings,
+    findBoundHardwareForEndpoint, bindHardwareToEndpoint, saveChannelCalibration, updateWorkbench,
+  ]);
+
+  const commitName = useCallback(async (row: ChannelRow, raw: string) => {
+    const key = `${row.id}:name`;
+    setCellDrafts(prev => {
+      const next = { ...prev };
+      delete next[key];
+      return next;
+    });
+    const trimmed = raw.trim();
+    if (!canWrite || editsBlocked || !trimmed || trimmed === row.name || !workbench || !inventory) return;
+    const sameHardwareRows = row.hardware_id ? workbench.rows.filter(item => item.hardware_id === row.hardware_id) : [];
+    const asset = row.hardware_id ? inventory.find(item => item.hardware_id === row.hardware_id) : undefined;
+    if (asset && sameHardwareRows.length === 1) {
+      setRowBusy(prev => ({ ...prev, [row.id]: true }));
+      try {
+        const nextAlias = suggestUniqueAlias(trimmed, inventory, asset.hardware_id);
+        const { managed_input: updated } = await invoke<{ managed_input: ManagedInput }>('devices.rename_managed_input', {
+          hardware_id: asset.hardware_id,
+          expected_hardware_revision: asset.hardware_revision,
+          expected_alias: asset.alias,
+          alias: nextAlias,
+        });
+        if (mountedRef.current && updated?.hardware_id === asset.hardware_id) {
+          setInventory(prev => prev?.map(item => item.hardware_id === updated.hardware_id ? updated : item) ?? null);
+        }
+      } catch (error) {
+        if (mountedRef.current) {
+          setFeedback({ text: `更新名称失败：${sanitizeDeviceText(errorMessage(error))}`, error: true });
+          return;
+        }
+      } finally {
+        if (mountedRef.current) setRowBusy(prev => ({ ...prev, [row.id]: false }));
+      }
+    }
+    updateWorkbench(doc => ({
+      ...doc,
+      rows: doc.rows.map(item => item.id === row.id ? { ...item, name: trimmed } : item),
+    }));
+  }, [canWrite, editsBlocked, workbench, inventory, updateWorkbench]);
+
+  const commitPhysicalValues = useCallback(async (row: ChannelRow, nextVPeak: number, nextSensitivityMvPa: number) => {
+    if (!canWrite || !workbench || !inventory) return;
+    const asset = row.hardware_id ? inventory.find(item => item.hardware_id === row.hardware_id) : undefined;
+    setRowBusy(prev => ({ ...prev, [row.id]: true }));
+    setFeedback(null);
+    try {
+      if (asset) {
+        await saveChannelCalibration(asset, row.physical_channel - 1, nextVPeak, nextSensitivityMvPa);
+      }
+      updateWorkbench(doc => ({
+        ...doc,
+        rows: doc.rows.map(item => item.id === row.id ? {
+          ...item,
+          full_scale_v_peak: nextVPeak,
+          sensitivity_mv_pa: nextSensitivityMvPa,
+          calibration_source: 'manual',
+          last_calibrated_at_ms: Date.now(),
+        } : item),
+      }));
+    } catch (error) {
+      if (mountedRef.current) {
+        setFeedback({ text: `保存参数失败：${sanitizeDeviceText(errorMessage(error))}`, error: true });
+      }
+      throw error;
+    } finally {
+      if (mountedRef.current) setRowBusy(prev => ({ ...prev, [row.id]: false }));
+    }
+  }, [canWrite, workbench, inventory, saveChannelCalibration, updateWorkbench]);
+
+  const commitCellNumber = useCallback((row: ChannelRow, kind: 'range' | 'sens', raw: string) => {
+    const key = `${row.id}:${kind}`;
+    setCellDrafts(prev => {
+      const next = { ...prev };
+      delete next[key];
+      return next;
+    });
+    if (!canWrite || editsBlocked) return;
+    const parsed = Number(raw.trim());
+    if (!raw.trim() || !Number.isFinite(parsed) || parsed <= 0) {
+      setFeedback({ text: kind === 'range' ? '采集卡量程必须大于 0 V。' : '灵敏度必须大于 0 mV/Pa。', error: true });
+      return;
+    }
+    const prevRange = row.full_scale_v_peak ?? DEFAULT_CARD_V_PEAK;
+    const prevSens = row.sensitivity_mv_pa ?? DEFAULT_SENSITIVITY_MV_PA;
+    if (kind === 'range') {
+      if (Math.abs(parsed - prevRange) < 1e-12) return;
+      void commitPhysicalValues(row, parsed, prevSens).catch(() => {});
+    } else {
+      if (Math.abs(parsed - prevSens) < 1e-12) return;
+      void commitPhysicalValues(row, prevRange, parsed).catch(() => {});
+    }
+  }, [canWrite, editsBlocked, commitPhysicalValues]);
+
+  const changePhysicalChannel = useCallback(async (row: ChannelRow, nextCh: number) => {
+    if (!canWrite || editsBlocked || !inventory || nextCh === row.physical_channel) return;
+    const asset = row.hardware_id ? inventory.find(item => item.hardware_id === row.hardware_id) : undefined;
+    if (!asset) {
+      updateWorkbench(doc => ({
+        ...doc,
+        rows: doc.rows.map(item => item.id === row.id ? { ...item, physical_channel: nextCh } : item),
+      }));
+      return;
+    }
+    const channelData = asset.calibration?.channels?.find(ch => ch.channel_index === nextCh - 1);
+    const vPeak = row.full_scale_v_peak ?? DEFAULT_CARD_V_PEAK;
+    let nextSens = row.sensitivity_mv_pa ?? DEFAULT_SENSITIVITY_MV_PA;
+    let nextSource = row.calibration_source;
+    if (channelData?.trusted && channelData.correction_db != null) {
+      const derived = sensitivityMvPaFromCorrectionDb(channelData.correction_db, vPeak);
+      if (derived != null) {
+        nextSens = derived;
+        nextSource = 'manual';
+      }
+    } else if (nextSens > 0) {
+      setRowBusy(prev => ({ ...prev, [row.id]: true }));
+      try {
+        await saveChannelCalibration(asset, nextCh - 1, vPeak, nextSens);
+        nextSource = 'manual';
+      } catch (error) {
+        if (mountedRef.current) {
+          setFeedback({ text: `切换通道校准同步失败：${sanitizeDeviceText(errorMessage(error))}`, error: true });
+        }
+        return;
+      } finally {
+        if (mountedRef.current) setRowBusy(prev => ({ ...prev, [row.id]: false }));
+      }
+    }
+    updateWorkbench(doc => ({
+      ...doc,
+      rows: doc.rows.map(item => item.id === row.id ? {
+        ...item,
+        physical_channel: nextCh,
+        sensitivity_mv_pa: nextSens,
+        calibration_source: nextSource,
+      } : item),
+    }));
+  }, [canWrite, editsBlocked, inventory, saveChannelCalibration, updateWorkbench]);
+
+  const changeRowRate = useCallback(async (row: ChannelRow, nextRate: number) => {
+    if (!canWrite || editsBlocked || !workbench || !inventory || nextRate === row.sample_rate) return;
+    if (!row.hardware_id) {
+      updateWorkbench(doc => ({
+        ...doc,
+        rows: doc.rows.map(item => item.id === row.id ? { ...item, sample_rate: nextRate } : item),
+      }));
+      return;
+    }
+    const oldAsset = inventory.find(item => item.hardware_id === row.hardware_id);
+    if (!oldAsset) return;
+    const status = bindings[oldAsset.hardware_id];
+    const binding = status && !status.pending && 'result' in status ? status.result.binding : null;
+    if (!binding) {
+      setFeedback({ text: '请先确认设备绑定后再修改采样率。', error: true });
+      return;
+    }
+    const endpoint = (scannedByHost[binding.host] ?? []).find(item => item.id === binding.device_id);
+    if (!endpoint) {
+      setFeedback({ text: '设备离线，请先点击「刷新设备」确认可用采样率。', error: true });
+      return;
+    }
+    const maxCh = maxChannelsFor(endpoint, nextRate);
+    const affectedRows = workbench.rows.filter(item => item.hardware_id === oldAsset.hardware_id);
+    if (affectedRows.some(item => item.physical_channel > maxCh)) {
+      setFeedback({ text: `当前设备在 ${nextRate} Hz 下仅支持 ${maxCh} 通道。`, error: true });
+      return;
+    }
+    setMutating(true);
+    setFeedback(null);
+    let tempId: string | null = null;
+    let tempRev = '1';
+    try {
+      const tempAlias = suggestUniqueAlias(`${oldAsset.alias}-${nextRate}`, inventory);
+      const regReply = await invoke<{ managed_input: ManagedInput }>('devices.register_managed_input', {
+        host: binding.host,
+        device_id: endpoint.id,
+        alias: tempAlias,
+        sample_rate: nextRate,
+        channels: maxCh,
+      });
+      let replacement = regReply.managed_input;
+      tempId = replacement.hardware_id;
+      tempRev = replacement.hardware_revision;
+      await bindHardwareToEndpoint(replacement, binding.host, endpoint, null);
+      for (const ch of oldAsset.calibration?.channels ?? []) {
+        if (ch.trusted && ch.correction_db != null && ch.channel_index < maxCh) {
+          const calReply = await invoke<{ managed_input: ManagedInput }>('devices.save_managed_calibration', {
+            hardware_id: replacement.hardware_id,
+            expected_hardware_revision: replacement.hardware_revision,
+            expected_calibration_revision: replacement.calibration_revision,
+            channel_index: ch.channel_index,
+            correction_db: ch.correction_db,
+          });
+          replacement = calReply.managed_input;
+          tempRev = replacement.hardware_revision;
+        }
+      }
+      await invoke('devices.remove_managed_input', {
+        hardware_id: oldAsset.hardware_id,
+        expected_hardware_revision: oldAsset.hardware_revision,
+      });
+      const renamedReply = await invoke<{ managed_input: ManagedInput }>('devices.rename_managed_input', {
+        hardware_id: replacement.hardware_id,
+        expected_hardware_revision: replacement.hardware_revision,
+        expected_alias: replacement.alias,
+        alias: oldAsset.alias,
+      });
+      replacement = renamedReply.managed_input;
+      tempId = null;
+      const newBinding = await invoke<BindingState>('devices.bind_native_input', {
+        hardware_id: replacement.hardware_id,
+        expected_hardware_revision: replacement.hardware_revision,
+        expected_binding_revision: '1',
+        host: binding.host,
+        device_id: endpoint.id,
+      });
+      setInventory(prev => prev?.map(item => item.hardware_id === oldAsset.hardware_id ? replacement : item) ?? null);
+      setBindings(prev => {
+        const next = { ...prev };
+        delete next[oldAsset.hardware_id];
+        next[replacement.hardware_id] = { pending: false, result: readBinding(newBinding, replacement) };
+        return next;
+      });
+      updateWorkbench(doc => ({
+        version: 1,
+        known_hardware_ids: [...doc.known_hardware_ids.filter(id => id !== oldAsset.hardware_id), replacement.hardware_id],
+        rows: doc.rows.map(item => item.hardware_id === oldAsset.hardware_id
+          ? { ...item, hardware_id: replacement.hardware_id, sample_rate: nextRate }
+          : item),
+      }));
+    } catch (error) {
+      if (tempId) {
+        try {
+          await invoke('devices.remove_managed_input', { hardware_id: tempId, expected_hardware_revision: tempRev });
+        } catch {
+          /* Best-effort rollback cleanup */
+        }
+      }
+      if (mountedRef.current) {
+        setFeedback({ text: `切换采样率失败：${sanitizeDeviceText(errorMessage(error))}`, error: true });
+      }
+    } finally {
+      if (mountedRef.current) setMutating(false);
+    }
+  }, [canWrite, editsBlocked, workbench, inventory, bindings, scannedByHost, bindHardwareToEndpoint, updateWorkbench]);
+
+  const handleDeleteRow = useCallback(async (row: ChannelRow) => {
+    if (!workbench || !inventory || editsBlocked) return;
+    setFeedback(null);
+    const siblingCount = row.hardware_id
+      ? workbench.rows.filter(item => item.id !== row.id && item.hardware_id === row.hardware_id).length
+      : 0;
+    const asset = row.hardware_id ? inventory.find(item => item.hardware_id === row.hardware_id) : undefined;
+    if (asset && siblingCount === 0) {
+      if (!canRemove) {
+        setFeedback({ text: '当前无移除底层输入设备权限。', error: true });
+        return;
+      }
+      setRowBusy(prev => ({ ...prev, [row.id]: true }));
+      try {
+        const reply = await invoke<{ hardware_id: string; hardware_revision: string; removed: boolean }>('devices.remove_managed_input', {
+          hardware_id: asset.hardware_id,
+          expected_hardware_revision: asset.hardware_revision,
+        });
+        if (reply?.removed !== true || reply.hardware_id !== asset.hardware_id) {
+          throw new Error('移除设备回执与当前选择不一致');
+        }
+        setInventory(prev => prev?.filter(item => item.hardware_id !== asset.hardware_id) ?? null);
+        updateWorkbench(doc => ({
+          version: 1,
+          known_hardware_ids: doc.known_hardware_ids.filter(id => id !== asset.hardware_id),
+          rows: doc.rows.filter(item => item.id !== row.id),
+        }));
+      } catch (error) {
+        if (mountedRef.current) {
+          setFeedback({ text: sanitizeDeviceText(errorMessage(error)), error: true });
+        }
+      } finally {
+        if (mountedRef.current) setRowBusy(prev => ({ ...prev, [row.id]: false }));
+      }
+      return;
+    }
+    updateWorkbench(doc => ({
+      ...doc,
+      rows: doc.rows.filter(item => item.id !== row.id),
+    }));
+  }, [workbench, inventory, editsBlocked, canRemove, updateWorkbench]);
+
+  const openCalibration = useCallback((row: ChannelRow) => {
+    if (editsBlocked) return;
+    returnFocusRowRef.current = row.id;
+    setCalibrationRowId(row.id);
+  }, [editsBlocked]);
+
+  const closeCalibration = useCallback(() => {
+    const focusId = returnFocusRowRef.current;
+    setCalibrationRowId(null);
+    const focusButton = () => {
+      if (!mountedRef.current || !focusId) return;
+      const buttons = tableWrapRef.current?.querySelectorAll<HTMLButtonElement>('button[data-calibration-row]');
+      Array.from(buttons ?? []).find(button => button.dataset.calibrationRow === focusId)?.focus();
+      returnFocusRowRef.current = null;
     };
-  }, [onBusyChange]);
-
-  useEffect(() => {
-    let current = true;
-    setStatus({ pending: true });
-    void invoke<BindingState>('devices.native_binding', { hardware_id: asset.hardware_id })
-      .then(value => { if (current) setStatus({ pending: false, result: readBinding(value, asset) }); })
-      .catch(error => { if (current) setStatus({ pending: false, error: errorMessage(error) }); });
-    return () => { current = false; };
-  }, [asset, refresh, setStatus]);
-
-  function runOperation(kind: 'scan' | 'bind') {
-    operation.current = true;
-    setBusy(kind);
-    onBusyChange(true);
-  }
-
-  function endOperation() {
-    operation.current = false;
-    if (mounted.current) {
-      setBusy(null);
-      onBusyChange(false);
+    if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
+      window.requestAnimationFrame(focusButton);
+    } else {
+      focusButton();
     }
-  }
+  }, []);
 
-  async function enumerate() {
-    if (operation.current || !canScan || !host) return;
-    const generation = scope.current.generation;
-    const current = () => mounted.current && scope.current.generation === generation;
-    runOperation('scan');
-    setScan(null);
-    setSelectedId('');
-    setScanError('');
-    setApplyError('');
-    setNotice('');
-    try {
-      const devices = await invoke<InputDevice[]>('devices.enumerate', { host });
-      if (!current()) return;
-      if (!Array.isArray(devices)) throw new Error('系统输入设备列表无效');
-      setScan({ generation, devices: eligibleDevices(devices, asset, host) });
-    } catch (error) {
-      if (current()) setScanError(errorMessage(error));
-    } finally {
-      endOperation();
+  const handleAppliedCapture = useCallback(async (rowId: string, candidateMvPa: number) => {
+    updateWorkbench(doc => ({
+      ...doc,
+      rows: doc.rows.map(item => item.id === rowId ? {
+        ...item,
+        sensitivity_mv_pa: candidateMvPa,
+        calibration_source: 'acoustic_capture',
+        last_calibrated_at_ms: Date.now(),
+      } : item),
+    }));
+    await refreshInventoryAndBindings();
+  }, [updateWorkbench, refreshInventoryAndBindings]);
+
+  const noteRow = workbench?.rows.find(item => item.id === noteRowId) ?? null;
+
+  const rowMenuActions: RowMenuAction[] = useMemo(() => {
+    if (!rowMenu.anchor) return [];
+    if (rowMenu.anchor.rowId === null) {
+      return canWrite ? [{ id: 'add', label: '新增输入', disabled: editsBlocked, onSelect: handleAddRow }] : [];
     }
-  }
-
-  async function apply() {
-    if (operation.current || !canBind || !host || !selected || !snapshot) return;
-    runOperation('bind');
-    setApplyError('');
-    setNotice('');
-    try {
-      const reply = await invoke<BindingState>('devices.bind_native_input', {
-        hardware_id: asset.hardware_id,
-        expected_hardware_revision: asset.hardware_revision,
-        expected_binding_revision: snapshot.binding_revision,
-        host,
-        device_id: selected.id,
+    const target = workbench?.rows.find(item => item.id === rowMenu.anchor?.rowId);
+    if (!target) return [];
+    const actions: RowMenuAction[] = [
+      {
+        id: 'note',
+        label: target.sensor_notes ? '编辑备注' : '添加备注',
+        disabled: editsBlocked,
+        onSelect: () => setNoteRowId(target.id),
+      },
+      {
+        id: 'calibrate',
+        label: '校准…',
+        disabled: editsBlocked,
+        onSelect: () => openCalibration(target),
+      },
+    ];
+    if (canRemove) {
+      actions.push({
+        id: 'delete',
+        label: '删除',
+        danger: true,
+        disabled: editsBlocked,
+        onSelect: () => void handleDeleteRow(target),
       });
-      if (!mounted.current) return;
-      const confirmed = readBinding(reply, asset);
-      const revision = snapshot.binding_revision === null ? 1n : BigInt(snapshot.binding_revision) + 1n;
-      if (confirmed.state !== 'bound' || confirmed.binding?.device_id !== selected.id
-          || confirmed.binding_revision !== revision.toString()) {
-        throw new Error('返回的绑定与所选设备或预期版本不一致');
-      }
-      setStatus({ pending: false, result: confirmed });
-      setNotice('本机 CPAL 绑定已保存。');
-    } catch (error) {
-      if (mounted.current) {
-        setApplyError(errorMessage(error));
-        setStatus({ pending: true });
-        setRefresh(value => value + 1);
-      }
-    } finally {
-      if (mounted.current) {
-        setScan(null);
-        setSelectedId('');
-      }
-      endOperation();
     }
-  }
+    return actions;
+  }, [rowMenu.anchor, canWrite, canRemove, editsBlocked, workbench?.rows, handleAddRow, openCalibration, handleDeleteRow]);
 
-  return <div className="legacy-formats" aria-label="当前输入的本机绑定">
-    <strong>{asset.alias} · {bindingLabel(status)}</strong>
-    {binding && <div className="binding-details">
-      <strong>{binding.device_name} · {hostLabel(binding.host)}</strong>
-      <span className="binding-id">设备 ID　{binding.device_id}</span>
-      <span>{binding.sample_rate_hz} Hz · {binding.channel_count} 通道 · {binding.sample_formats.join('、')}</span>
-    </div>}
-    {snapshot?.state === 'stale' && <p className="hardware-warning">{snapshot.detail || '绑定已过期，请刷新受管设备后重新绑定。'}</p>}
-    {!status.pending && 'error' in status && <div className="error-banner" role="alert">核对本机绑定失败：{status.error}</div>}
-    {scanError && <div className="error-banner" role="alert">扫描本机输入失败：{scanError}</div>}
-    {applyError && <div className="error-banner" role="alert">绑定结果未确认：{applyError}。请核对当前绑定，再重新扫描选择。</div>}
-    {notice && <div className="success-banner" role="status">{notice}</div>}
-    {!host && <p className="disabled-hint">该受管输入的驱动无法与 WASAPI 或 ASIO 对应。</p>}
-    {host && !geometry && <p className="disabled-hint">该受管输入的采样率或通道数无法用于 CPAL 录音。</p>}
-    {blocked && <p className="disabled-hint">当前录音或 PLC 控制占用资源，暂不能扫描或修改绑定。</p>}
-    {host === 'Asio' && <p className="disabled-hint">ASIO 标识对应驱动，请核对驱动当前连接的物理设备。</p>}
-    {host && geometry && <div className="legacy-hardware-discovery">
-      <label>兼容的 CPAL 输入
-        <select value={selected?.id ?? ''} disabled={blocked || !!busy || !currentScan?.devices.length}
-          onChange={event => setSelectedId(event.target.value)}>
-          <option value="">{busy === 'scan' ? '正在扫描…' : !currentScan ? '请先扫描 ' + hostLabel(host)
-            : currentScan.devices.length ? '请选择本机输入设备' : '未发现兼容输入'}</option>
-          {currentScan?.devices.map(device => <option key={device.id} value={device.id}>{device.name} · {device.id}</option>)}
-        </select>
-      </label>
-      <button type="button" className="secondary" disabled={!canScan} onClick={() => void enumerate()}>
-        {busy === 'scan' ? '扫描中…' : '扫描 ' + hostLabel(host)}
-      </button>
-    </div>}
-    {selected && <p className="binding-id">所选设备 ID　{selected.id}</p>}
-    <div className="record-actions legacy-hardware-actions">
-      <button type="button" className="secondary" disabled={!!busy || status.pending} onClick={() => {
-        setStatus({ pending: true });
-        setRefresh(value => value + 1);
-      }}>重新核对绑定</button>
-      <button type="button" className="primary" disabled={!canBind} onClick={() => void apply()}>
-        {busy === 'bind' ? '保存中…' : '应用本机绑定'}
-      </button>
-    </div>
-  </div>;
+  const ready = supported && permitted && inventory !== null && workbench !== null;
+  const scanErrorSummary = [
+    scanErrors.Wasapi ? `WASAPI: ${scanErrors.Wasapi}` : '',
+    scanErrors.Asio ? `ASIO: ${scanErrors.Asio}` : '',
+  ].filter(Boolean).join('；');
+
+  return (
+    <section className="panel develop-audio-hardware-page" aria-labelledby="develop-audio-hardware-heading">
+      <div className="audio-hardware-toolbar">
+        <div className="audio-hardware-toolbar-left">
+          <h2 id="develop-audio-hardware-heading">采集硬件</h2>
+          {permitted && supported && (
+            <>
+              <span className="audio-hardware-count">
+                {ready ? `输入 ${workbench.rows.length}` : '正在读取…'}
+              </span>
+              <button
+                type="button"
+                className="secondary compact"
+                disabled={editsBlocked || scanBusy}
+                onClick={() => void scanAllHosts(true)}
+              >
+                {scanBusy ? '刷新中…' : '刷新设备'}
+              </button>
+              {canWrite && (
+                <button
+                  type="button"
+                  className="primary compact"
+                  disabled={editsBlocked || !ready}
+                  onClick={handleAddRow}
+                >
+                  新增输入
+                </button>
+              )}
+            </>
+          )}
+        </div>
+        <div className="audio-hardware-toolbar-right">
+          {blocked && <span className="inline-pill-hint">当前录音或 PLC 监听中，暂不可修改采集硬件</span>}
+          {scanErrorSummary && !feedback && (
+            <span className="inline-pill-hint error" role="alert" title={scanErrorSummary}>
+              {scanErrorSummary}
+            </span>
+          )}
+          {feedback && (
+            <span
+              className={`inline-pill-hint${feedback.error ? ' error' : ' ok'}`}
+              role={feedback.error ? 'alert' : 'status'}
+              title={feedback.text}
+            >
+              {feedback.text}
+            </span>
+          )}
+        </div>
+      </div>
+
+      {!permitted ? (
+        <p className="disabled-hint">管理员或工程师可管理采集硬件。</p>
+      ) : !supported ? (
+        <p className="disabled-hint">当前后端未提供输入硬件配置。</p>
+      ) : (
+        <>
+          {loadError && (
+            <div className="error-banner" role="alert">
+              读取采集硬件失败：{loadError}{' '}
+              <button className="secondary compact" type="button" onClick={onRetry}>重新读取</button>
+            </div>
+          )}
+
+          {ready && (
+            <div className="audio-table-scroll" ref={tableWrapRef}>
+              <table
+                className="audio-table"
+                aria-label="采集输入硬件"
+                style={{ width: `${columns.total}px`, minWidth: '100%' }}
+              >
+                <colgroup>
+                  {columns.columns.map(column => (
+                    <col key={column.id} data-column={column.id} style={{ width: `${columns.widths[column.id]}px` }} />
+                  ))}
+                </colgroup>
+                <thead>
+                  <tr>
+                    {columns.columns.map(column => (
+                      <th
+                        key={column.id}
+                        aria-label={column.label}
+                        data-column={column.id}
+                        tabIndex={0}
+                        title="拖动排序；Alt+方向键调整顺序；右键选择列"
+                        onPointerDown={event => columns.startReorder(column.id, event)}
+                        onContextMenu={columnMenu.context}
+                        onKeyDown={event => {
+                          if (event.target !== event.currentTarget) return;
+                          if (event.altKey && (event.key === 'ArrowLeft' || event.key === 'ArrowRight')) {
+                            event.preventDefault();
+                            columns.shift(column.id, event.key === 'ArrowLeft' ? -1 : 1);
+                            return;
+                          }
+                          columnMenu.keyboard(event);
+                        }}
+                      >
+                        {column.label}
+                        <span
+                          role="separator"
+                          tabIndex={0}
+                          aria-label={`调整${column.label}列宽`}
+                          aria-orientation="vertical"
+                          aria-valuemin={column.min}
+                          aria-valuemax={columns.maxWidth}
+                          aria-valuenow={columns.widths[column.id]}
+                          className="audio-column-resize"
+                          onPointerDown={event => columns.startResize(column.id, event)}
+                          onKeyDown={event => {
+                            if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
+                            event.preventDefault();
+                            event.stopPropagation();
+                            const step = event.shiftKey ? 24 : 8;
+                            columns.resize(column.id, columns.widths[column.id] + (event.key === 'ArrowRight' ? step : -step));
+                          }}
+                        />
+                      </th>
+                    ))}
+                  </tr>
+                </thead>
+                <tbody>
+                  {workbench.rows.map(row => {
+                    const busy = rowBusy[row.id] === true;
+                    const rowDisabled = editsBlocked || busy || !canWrite;
+                    const endpoints = scannedByHost[row.protocol] ?? [];
+                    const dupCounts = new Map<string, number>();
+                    for (const item of endpoints) dupCounts.set(item.id, (dupCounts.get(item.id) ?? 0) + 1);
+                    const currentBinding = row.hardware_id ? bindings[row.hardware_id] : undefined;
+                    const activeBinding = currentBinding && !currentBinding.pending && 'result' in currentBinding
+                      && currentBinding.result.state === 'bound' ? currentBinding.result.binding : null;
+                    const activeEndpoint = endpoints.find(item => item.id === (activeBinding?.device_id ?? row.device_id));
+                    const maxChannel = Math.max(
+                      activeEndpoint ? maxChannelsFor(activeEndpoint, row.sample_rate) : 0,
+                      row.hardware_id ? (inventory.find(i => i.hardware_id === row.hardware_id)?.descriptor.input_channels ?? 0) : 0,
+                    );
+                    const rates = activeEndpoint ? supportedRatesForDevice(activeEndpoint, row.physical_channel)
+                      : (row.sample_rate ? [row.sample_rate] : []);
+                    const statusInfo = rowConnectionStatus(row, inventory, bindings, scannedByHost);
+                    const calStatus = rowCalibrationStatus(row, inventory);
+                    const chainRange = rowChainRangeSpl(row);
+                    const selectedEndpointValue = activeBinding?.device_id ?? (row.hardware_id && !activeEndpoint ? '__offline__' : '');
+
+                    const nameDraftKey = `${row.id}:name`;
+                    const nameValue = Object.hasOwn(cellDrafts, nameDraftKey) ? cellDrafts[nameDraftKey] : row.name;
+                    const sensDraftKey = `${row.id}:sens`;
+                    const sensValue = Object.hasOwn(cellDrafts, sensDraftKey)
+                      ? cellDrafts[sensDraftKey]
+                      : cleanNumericText(row.sensitivity_mv_pa);
+                    const rangeDraftKey = `${row.id}:range`;
+                    const rangeValue = Object.hasOwn(cellDrafts, rangeDraftKey)
+                      ? cellDrafts[rangeDraftKey]
+                      : cleanNumericText(row.full_scale_v_peak ?? DEFAULT_CARD_V_PEAK);
+
+                    const cells: Record<AudioColumnId, ReactNode> = {
+                      enabled: (
+                        <td key="enabled" data-column="enabled">
+                          <input
+                            type="checkbox"
+                            aria-label={`${row.name}启用`}
+                            checked={row.enabled}
+                            disabled={rowDisabled}
+                            onChange={event => updateWorkbench(doc => ({
+                              ...doc,
+                              rows: doc.rows.map(item => item.id === row.id ? { ...item, enabled: event.target.checked } : item),
+                            }))}
+                          />
+                        </td>
+                      ),
+                      name: (
+                        <td key="name" data-column="name" title={row.name}>
+                          <input
+                            type="text"
+                            aria-label={`${row.name}名称`}
+                            value={nameValue}
+                            disabled={rowDisabled}
+                            onChange={event => setCellDrafts(prev => ({ ...prev, [nameDraftKey]: event.target.value }))}
+                            onBlur={event => void commitName(row, event.target.value)}
+                            onKeyDown={event => {
+                              if (event.key === 'Enter') {
+                                event.preventDefault();
+                                void commitName(row, event.currentTarget.value);
+                              } else if (event.key === 'Escape') {
+                                event.preventDefault();
+                                setCellDrafts(prev => {
+                                  const next = { ...prev };
+                                  delete next[nameDraftKey];
+                                  return next;
+                                });
+                              }
+                            }}
+                          />
+                        </td>
+                      ),
+                      device: (
+                        <td
+                          key="device"
+                          data-column="device"
+                          className="audio-device"
+                          title={[row.device_name, statusInfo.detail].filter(Boolean).join('；') || undefined}
+                        >
+                          <select
+                            aria-label={`${row.name}设备`}
+                            className={statusInfo.tone === 'warn' || statusInfo.tone === 'error' ? 'audio-warning' : undefined}
+                            value={selectedEndpointValue}
+                            disabled={rowDisabled}
+                            onChange={event => void selectDeviceForRow(row, event.target.value)}
+                          >
+                            <option value="">选择设备</option>
+                            {selectedEndpointValue === '__offline__' && row.device_name && (
+                              <option value="__offline__">{row.device_name}（离线）</option>
+                            )}
+                            {activeBinding && !endpoints.some(item => item.id === activeBinding.device_id) && (
+                              <option value={activeBinding.device_id}>{activeBinding.device_name}（离线）</option>
+                            )}
+                            {endpoints.map((endpoint, idx) => {
+                              const duplicate = (dupCounts.get(endpoint.id) ?? 0) > 1;
+                              const usable = !!endpoint.id && supportedFormatsOf(endpoint).length > 0 && !duplicate;
+                              return (
+                                <option key={`${endpoint.id}-${idx}`} value={endpoint.id} disabled={!usable}>
+                                  {endpoint.name}{duplicate ? '（ID重复）' : supportedFormatsOf(endpoint).length ? '' : '（能力不可用）'}
+                                </option>
+                              );
+                            })}
+                          </select>
+                        </td>
+                      ),
+                      channel: (
+                        <td key="channel" data-column="channel" title={`CH${row.physical_channel}`}>
+                          <select
+                            aria-label={`${row.name}通道`}
+                            value={row.physical_channel}
+                            disabled={rowDisabled || maxChannel <= 0}
+                            onChange={event => void changePhysicalChannel(row, Number(event.target.value))}
+                          >
+                            {row.physical_channel > maxChannel && (
+                              <option value={row.physical_channel}>CH{row.physical_channel}</option>
+                            )}
+                            {Array.from({ length: maxChannel }, (_, i) => (
+                              <option key={i} value={i + 1}>CH{i + 1}</option>
+                            ))}
+                          </select>
+                        </td>
+                      ),
+                      'chain-range': (
+                        <td
+                          key="chain-range"
+                          data-column="chain-range"
+                          title="链路正弦满量程的 RMS 等效声压级，并非麦克风最大声压级"
+                        >
+                          {chainRange === null ? '未校准' : `${chainRange.toFixed(2)} dB SPL`}
+                        </td>
+                      ),
+                      sensitivity: (
+                        <td
+                          key="sensitivity"
+                          data-column="sensitivity"
+                          title={`${sensValue || '未标定'} mV/Pa`}
+                        >
+                          <div className="audio-number-unit">
+                            <input
+                              type="number"
+                              step="any"
+                              aria-label={`${row.name}灵敏度`}
+                              value={sensValue}
+                              disabled={rowDisabled}
+                              onChange={event => setCellDrafts(prev => ({ ...prev, [sensDraftKey]: event.target.value }))}
+                              onBlur={event => commitCellNumber(row, 'sens', event.target.value)}
+                              onKeyDown={event => {
+                                if (event.key === 'Enter') {
+                                  event.preventDefault();
+                                  commitCellNumber(row, 'sens', event.currentTarget.value);
+                                } else if (event.key === 'Escape') {
+                                  event.preventDefault();
+                                  setCellDrafts(prev => {
+                                    const next = { ...prev };
+                                    delete next[sensDraftKey];
+                                    return next;
+                                  });
+                                }
+                              }}
+                            />
+                            <span>mV/Pa</span>
+                          </div>
+                        </td>
+                      ),
+                      'card-range': (
+                        <td
+                          key="card-range"
+                          data-column="card-range"
+                          title="采集卡峰值电压（Vpeak）；正数幅值"
+                        >
+                          <div className="audio-number-unit">
+                            <span>±</span>
+                            <input
+                              type="number"
+                              step="any"
+                              aria-label={`${row.name}量程`}
+                              value={rangeValue}
+                              disabled={rowDisabled}
+                              onChange={event => setCellDrafts(prev => ({ ...prev, [rangeDraftKey]: event.target.value }))}
+                              onBlur={event => commitCellNumber(row, 'range', event.target.value)}
+                              onKeyDown={event => {
+                                if (event.key === 'Enter') {
+                                  event.preventDefault();
+                                  commitCellNumber(row, 'range', event.currentTarget.value);
+                                } else if (event.key === 'Escape') {
+                                  event.preventDefault();
+                                  setCellDrafts(prev => {
+                                    const next = { ...prev };
+                                    delete next[rangeDraftKey];
+                                    return next;
+                                  });
+                                }
+                              }}
+                            />
+                            <span>V</span>
+                          </div>
+                        </td>
+                      ),
+                      calibration: (
+                        <td key="calibration" data-column="calibration" className="audio-calibration" title={calStatus}>
+                          <span className={calStatus === '需复核' ? 'audio-warning' : 'audio-muted'}>{calStatus}</span>
+                          <button
+                            type="button"
+                            data-calibration-row={row.id}
+                            className={`calibration-button${calStatus === '未标定' ? ' calibration-unset' : calStatus === '需复核' ? ' calibration-review' : ''}`}
+                            disabled={rowDisabled}
+                            onClick={() => openCalibration(row)}
+                            aria-label={`${row.name}校准`}
+                          >
+                            校准…
+                          </button>
+                        </td>
+                      ),
+                      protocol: (
+                        <td key="protocol" data-column="protocol" title={protocolLabel(row.protocol)}>
+                          <select
+                            aria-label={`${row.name}协议`}
+                            value={row.protocol}
+                            disabled={rowDisabled}
+                            onChange={event => {
+                              const nextProtocol = event.target.value as InputHost;
+                              updateWorkbench(doc => ({
+                                ...doc,
+                                rows: doc.rows.map(item => item.id === row.id ? {
+                                  ...item,
+                                  protocol: nextProtocol,
+                                  hardware_id: null,
+                                  device_id: null,
+                                  device_name: null,
+                                  sample_rate: null,
+                                  physical_channel: 1,
+                                } : item),
+                              }));
+                            }}
+                          >
+                            <option value="Wasapi">WASAPI</option>
+                            <option value="Asio">ASIO</option>
+                          </select>
+                        </td>
+                      ),
+                      rate: (
+                        <td key="rate" data-column="rate" title={row.sample_rate ? `${row.sample_rate} Hz` : '未配置'}>
+                          <select
+                            aria-label={`${row.name}采样率`}
+                            value={row.sample_rate ?? ''}
+                            disabled={rowDisabled || !rates.length}
+                            onChange={event => void changeRowRate(row, Number(event.target.value))}
+                          >
+                            <option value="" disabled>未配置</option>
+                            {row.sample_rate && !rates.includes(row.sample_rate) && (
+                              <option value={row.sample_rate}>{row.sample_rate} Hz</option>
+                            )}
+                            {rates.map(rate => (
+                              <option key={rate} value={rate}>{rate} Hz</option>
+                            ))}
+                          </select>
+                        </td>
+                      ),
+                      status: (
+                        <td key="status" data-column="status" title={statusInfo.detail || statusInfo.label}>
+                          <div className="audio-status-cell">
+                            <span
+                              className={
+                                statusInfo.tone === 'ok' ? 'audio-status-ok'
+                                  : statusInfo.tone === 'warn' ? 'audio-warning'
+                                    : statusInfo.tone === 'error' ? 'audio-error-text' : 'audio-muted'
+                              }
+                            >
+                              {statusInfo.label}
+                            </span>
+                            {statusInfo.label === '待确认' && row.hardware_id && (
+                              <button
+                                type="button"
+                                className="secondary"
+                                disabled={rowDisabled}
+                                onClick={() => void quickRebindHardware(row.hardware_id!).catch(error => {
+                                  setFeedback({ text: sanitizeDeviceText(errorMessage(error)), error: true });
+                                })}
+                              >
+                                确认
+                              </button>
+                            )}
+                          </div>
+                        </td>
+                      ),
+                      actions: (
+                        <td key="actions" data-column="actions">
+                          <button
+                            type="button"
+                            className="secondary develop-remove-input"
+                            aria-label={`删除${row.name}`}
+                            disabled={rowDisabled || (!canRemove && !!row.hardware_id && workbench.rows.filter(i => i.hardware_id === row.hardware_id).length <= 1)}
+                            onClick={() => void handleDeleteRow(row)}
+                          >
+                            删除
+                          </button>
+                        </td>
+                      ),
+                    };
+
+                    return (
+                      <tr
+                        key={row.id}
+                        tabIndex={0}
+                        aria-label={`${row.name}通道行`}
+                        className={!row.enabled ? 'audio-disabled' : ''}
+                        onContextMenu={event => rowMenu.openContext(row.id, event)}
+                        onKeyDown={event => rowMenu.openKeyboard(row.id, event)}
+                      >
+                        {columns.columns.map(column => cells[column.id])}
+                      </tr>
+                    );
+                  })}
+
+                  <tr
+                    className="audio-blank-row"
+                    tabIndex={0}
+                    aria-label="输入空白行"
+                    onContextMenu={event => rowMenu.openContext(null, event)}
+                    onKeyDown={event => rowMenu.openKeyboard(null, event)}
+                  >
+                    {columns.columns.map(column => (
+                      <td key={column.id} data-column={column.id} />
+                    ))}
+                  </tr>
+                </tbody>
+              </table>
+
+              {columnMenu.anchor && (
+                <AudioColumnMenu
+                  anchor={columnMenu.anchor}
+                  label="输入列"
+                  columns={columns.registry}
+                  visible={columns.visible}
+                  toggle={columns.toggle}
+                  close={columnMenu.close}
+                />
+              )}
+
+              {rowMenu.anchor && (
+                <AudioRowContextMenu
+                  anchor={rowMenu.anchor}
+                  actions={rowMenuActions}
+                  close={rowMenu.close}
+                />
+              )}
+            </div>
+          )}
+        </>
+      )}
+
+      {noteRow && (
+        <ChannelNoteModal
+          rowId={noteRow.id}
+          rowName={noteRow.name}
+          deviceName={noteRow.device_name}
+          physicalChannel={noteRow.physical_channel}
+          initialText={noteRow.sensor_notes}
+          busy={editsBlocked}
+          onSave={text => {
+            updateWorkbench(doc => ({
+              ...doc,
+              rows: doc.rows.map(item => item.id === noteRow.id ? { ...item, sensor_notes: text } : item),
+            }));
+          }}
+          onClose={() => setNoteRowId(null)}
+        />
+      )}
+
+      {calibrationRowId && workbench && inventory && workbench.rows.length > 0 && (
+        <AudioCalibrationModal
+          rows={workbench.rows}
+          inventory={inventory}
+          bindings={bindings}
+          initialRowId={calibrationRowId}
+          blocked={blocked}
+          canWrite={canWrite}
+          captureEnabled={calibrationCaptureEnabled}
+          onSavePhysicalParams={async (rowId, vPeak, sensitivityMvPa) => {
+            const target = workbench.rows.find(item => item.id === rowId);
+            if (!target) throw new Error('通道行已不存在');
+            await commitPhysicalValues(target, vPeak, sensitivityMvPa);
+          }}
+          onAppliedCapture={handleAppliedCapture}
+          onQuickRebind={quickRebindHardware}
+          onClose={closeCalibration}
+        />
+      )}
+    </section>
+  );
 }

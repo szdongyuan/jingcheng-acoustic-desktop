@@ -23,6 +23,35 @@ type Phase = 'selected' | 'saving' | 'registered' | 'uncertain' | 'published_unr
 type Receipt = { warnings: string[] };
 type Readback = { phase: Phase; detail: string; receipt: Receipt | null };
 type Operation = 'configs' | 'pick' | 'save' | 'read' | 'release';
+type AnalysisFeedback = { phase: string; judgment: string | null; detail: string };
+
+const terminalAnalysisPhases = new Set(['succeeded', 'no_result', 'failed', 'canceled', 'interrupted', 'outcome_unknown', 'commit_pending']);
+
+function formatAnalysisFeedback(feedback: AnalysisFeedback): string {
+  switch (feedback.phase) {
+    case 'idle':
+    case 'verifying':
+    case 'queued':
+      return '正在排队分析…';
+    case 'running':
+      return '正在分析音频与特征…';
+    case 'succeeded':
+      return feedback.judgment === 'PASS' ? '分析完成：合格 (PASS)'
+        : feedback.judgment === 'FAIL' ? '分析完成：不合格 (FAIL)' : '分析完成';
+    case 'no_result':
+      return `无判定结果 (NO_RESULT)${feedback.detail ? `：${feedback.detail}` : ''}`;
+    case 'failed':
+      return `分析失败${feedback.detail ? `：${feedback.detail}` : ''}`;
+    case 'canceled':
+    case 'interrupted':
+      return '分析已中断';
+    case 'commit_pending':
+    case 'outcome_unknown':
+      return `分析结果待核对${feedback.detail ? `：${feedback.detail}` : ''}`;
+    default:
+      return '';
+  }
+}
 
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const knownPhases = new Set<unknown>(['selected', 'saving', 'registered', 'uncertain', 'published_unregistered', 'staged_only', 'failed']);
@@ -121,6 +150,7 @@ export function DevelopOfflineImport({ blocked, onDialogChange, onSaved }: {
   const [mappingPage, setMappingPage] = useState(0);
   const [submitted, setSubmitted] = useState(false);
   const [status, setStatus] = useState<Readback | null>(null);
+  const [analysisFeedback, setAnalysisFeedback] = useState<AnalysisFeedback | null>(null);
   const [operation, setOperation] = useState<Operation | null>(null);
   const [problem, setProblem] = useState('');
   const alive = useRef(false);
@@ -166,6 +196,7 @@ export function DevelopOfflineImport({ blocked, onDialogChange, onSaved }: {
     setMappingPage(0);
     setSubmitted(false);
     setStatus(null);
+    setAnalysisFeedback(null);
   }
 
   function readConfigs(query: string, pages: (string | null)[]) {
@@ -223,6 +254,35 @@ export function DevelopOfflineImport({ blocked, onDialogChange, onSaved }: {
     const poll = window.setTimeout(() => void perform('read', () => checkStatus(selection)), 750);
     return () => window.clearTimeout(poll);
   }, [checkStatus, open, operation, perform, problem, selection, status]);
+
+  useEffect(() => {
+    if (!open || !submitted || !selection || status?.phase !== 'registered') return;
+    if (analysisFeedback && terminalAnalysisPhases.has(analysisFeedback.phase)) return;
+    let cancelled = false;
+    const pollAnalysis = async () => {
+      try {
+        const reply = dictionary(await invoke('develop.analysis_status', {
+          run_id: selection.run_id,
+          audio_id: selection.audio_id,
+        }));
+        if (cancelled || !alive.current || !reply || typeof reply.phase !== 'string') return;
+        const next: AnalysisFeedback = {
+          phase: reply.phase,
+          judgment: typeof reply.judgment === 'string' ? reply.judgment : null,
+          detail: typeof reply.detail === 'string' ? reply.detail : '',
+        };
+        setAnalysisFeedback(next);
+        if (terminalAnalysisPhases.has(next.phase)) {
+          onSaved?.();
+        }
+      } catch {
+        // Ignore transient polling failures if analysis_status is mocked out or unavailable.
+      }
+    };
+    const delay = analysisFeedback ? 500 : 120;
+    const timer = window.setTimeout(() => { void pollAnalysis(); }, delay);
+    return () => { cancelled = true; window.clearTimeout(timer); };
+  }, [analysisFeedback, onSaved, open, selection, status?.phase, submitted]);
 
   function submit(event: FormEvent) {
     event.preventDefault();
@@ -368,6 +428,9 @@ export function DevelopOfflineImport({ blocked, onDialogChange, onSaved }: {
           </fieldset>
         </>}
         {submitted && status?.phase === 'registered' && <p className="success-banner" role="status">录音已保存，待分析</p>}
+        {submitted && status?.phase === 'registered' && analysisFeedback && formatAnalysisFeedback(analysisFeedback) && (
+          <p className="develop-import-analysis-status" role="status">{formatAnalysisFeedback(analysisFeedback)}</p>
+        )}
         {status?.receipt?.warnings.length ? <ul className="hardware-warning">{status.receipt.warnings.map((warning, i) => <li key={i}>{warning}</li>)}</ul> : null}
         {submitted && status?.phase !== 'registered' && (!operation || status) && <p className="hardware-warning" role="status">
           {status ? pendingLabels[status.phase] : '本次导入结果待核对。'} {status?.detail}

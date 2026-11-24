@@ -18,7 +18,8 @@ export type ChannelAnalysis = {
   splTrace: Levels | null;
   loudness: LoudnessTrace | null;
   vibration: { time: number[]; rms: AnalysisSample[]; peaks: AnalysisSample[];
-    frequencyTime: number[]; fundamental: AnalysisSample[]; dominant: AnalysisSample[] } | null;
+    frequencyTime: number[]; fundamental: AnalysisSample[]; dominant: AnalysisSample[];
+    overallRms?: number | null; overallPeak?: number | null; overallCrest?: number | null } | null;
   warnings: string[];
 };
 type LimitCheck = { channel: number | null; metric: string; status: 'ok' | 'ng' | 'unavailable'; detail: string };
@@ -83,7 +84,12 @@ function parseVibration(raw: unknown): ChannelAnalysis['vibration'] {
   const peaks = samples(data.peak_values, time.length);
   const fundamental = samples(data.fundamental_frequency_values_hz, frequencyTime.length);
   const dominant = samples(data.dominant_frequency_values_hz, frequencyTime.length);
-  return rms && peaks && fundamental && dominant ? { time, rms, peaks, frequencyTime, fundamental, dominant } : null;
+  const overallRms = finite(data.overall_rms) ? data.overall_rms : null;
+  const overallPeak = finite(data.overall_peak) ? data.overall_peak : null;
+  const overallCrest = finite(data.overall_crest_factor) ? data.overall_crest_factor : null;
+  return rms && peaks && fundamental && dominant
+    ? { time, rms, peaks, frequencyTime, fundamental, dominant, overallRms, overallPeak, overallCrest }
+    : null;
 }
 
 function parseLoudness(raw: unknown): LoudnessTrace | null {

@@ -9,6 +9,7 @@ use crate::develop_capture_store::{
     AcceptedCapture, CaptureStore, CaptureTerminal, CaptureTrigger, CaptureWavSeal,
     NonAnalysisTerminalState, PlcObservedCursor, VerifiedCaptureAudio,
 };
+use crate::develop_live_monitor::DevelopLiveMonitor;
 use crate::develop_native_binding::{NativeBinding, NativeBindingStore};
 use crate::develop_resident_actor::{
     ResidentEnd, ResidentFleet, ResidentSource, ResidentWindow, MAX_RECORDINGS,
@@ -108,6 +109,9 @@ impl PlcCaptureCheckpoint {
 pub(crate) struct ManualRecorder {
     jobs: Vec<Job>,
     fleet: Arc<ResidentFleet>,
+    live_monitor: Arc<DevelopLiveMonitor>,
+    saved_notify: Arc<AtomicBool>,
+    wake_handle: crate::WakeHandle,
     recovery_worker: Option<JoinHandle<()>>,
     scans: ScanLedger,
     preview: Option<preview::Hub>,
@@ -133,6 +137,7 @@ struct ScannerRequest {
     config_generation: Option<String>,
     scan_id: String,
     sn: String,
+    model: Option<String>,
 }
 
 impl ScannerRequest {
@@ -175,7 +180,21 @@ impl ScannerRequest {
             })
             .ok_or_else(invalid)?
             .to_owned();
-        Ok(Self { config_id, config_generation, scan_id, sn })
+        let raw_model = params["workorder"]
+            .get("model")
+            .or_else(|| params["workorder"].get("product_model"));
+        let model = match raw_model {
+            None | Some(Value::Null) => None,
+            Some(Value::String(raw)) => {
+                let trimmed = raw.trim();
+                if trimmed.len() > 1024 || trimmed.chars().any(char::is_control) {
+                    return Err(invalid());
+                }
+                (!trimmed.is_empty()).then(|| trimmed.to_owned())
+            }
+            Some(_) => return Err(invalid()),
+        };
+        Ok(Self { config_id, config_generation, scan_id, sn, model })
     }
 
     fn declaration(&self) -> [u8; 32] {
@@ -188,6 +207,14 @@ impl ScannerRequest {
         }
         digest.update((self.sn.len() as u64).to_le_bytes());
         digest.update(self.sn.as_bytes());
+        match &self.model {
+            Some(model) => {
+                digest.update([1]);
+                digest.update((model.len() as u64).to_le_bytes());
+                digest.update(model.as_bytes());
+            }
+            None => digest.update([0]),
+        }
         digest.finalize().into()
     }
 }
@@ -236,6 +263,8 @@ struct Job {
 struct Control {
     canceled: Arc<AtomicBool>,
     writer_failed: Arc<AtomicBool>,
+    saved_notify: Arc<AtomicBool>,
+    wake: crate::WakeHandle,
     status: Mutex<Status>,
     volatile_recovery: Mutex<Option<Arc<PendingRecovery>>>,
     preparation_custody: Mutex<Option<PreparationCustody>>,
@@ -292,10 +321,16 @@ struct Status {
 }
 
 impl Control {
-    fn new() -> Self {
+    fn new(saved_notify: Arc<AtomicBool>) -> Self {
+        Self::with_wake(saved_notify, crate::WakeHandle::default())
+    }
+
+    fn with_wake(saved_notify: Arc<AtomicBool>, wake: crate::WakeHandle) -> Self {
         Self {
             canceled: Arc::new(AtomicBool::new(false)),
             writer_failed: Arc::new(AtomicBool::new(false)),
+            saved_notify,
+            wake,
             status: Mutex::new(Status {
                 phase: "preparing",
                 frame_origin: "resident_cursor",
@@ -442,10 +477,29 @@ impl ManualRecorder {
         Self {
             jobs: Vec::new(),
             fleet,
+            live_monitor: Arc::new(DevelopLiveMonitor::default()),
+            saved_notify: Arc::new(AtomicBool::new(false)),
+            wake_handle: crate::WakeHandle::default(),
             recovery_worker: None,
             scans: ScanLedger::default(),
             preview: preview::Hub::start().ok(),
         }
+    }
+
+    pub(crate) fn set_wake_handle(&mut self, wake_handle: crate::WakeHandle) {
+        self.wake_handle = wake_handle;
+    }
+
+    pub(crate) fn take_saved_notification(&self) -> bool {
+        self.saved_notify.swap(false, Ordering::AcqRel)
+    }
+
+    pub(crate) fn has_active_workers(&self) -> bool {
+        self.jobs.iter().any(|job| !job.worker.is_finished())
+    }
+
+    pub(crate) fn live_monitor_snapshot(&self) -> Value {
+        self.live_monitor.snapshot()
     }
 
     pub(crate) fn runtime_phase(&self) -> &'static str {
@@ -477,13 +531,23 @@ impl ManualRecorder {
         session: u64,
         resources: &Arc<RuntimeResources>,
     ) -> Result<Value> {
+        let live_monitor = Arc::clone(&self.live_monitor);
         self.enqueue(
             config_id,
             session,
             CaptureTrigger::Manual,
             resources,
             move |run_id, control, fleet| {
-                capture(config_path, config_id, workorder, None, run_id, control, fleet)
+                capture(
+                    config_path,
+                    config_id,
+                    workorder,
+                    None,
+                    run_id,
+                    control,
+                    fleet,
+                    &live_monitor,
+                )
             },
         )
     }
@@ -501,9 +565,22 @@ impl ManualRecorder {
         self.scans.reserve(session, &request)?;
         let scan_id = request.scan_id.clone();
         let config_id = request.config_id;
-        let workorder = json!({"barcode":request.sn.clone()});
+        let mut workorder = json!({"barcode": request.sn.clone()});
+        if let Some(model) = &request.model {
+            workorder["product_model"] = json!(model);
+        }
+        let live_monitor = Arc::clone(&self.live_monitor);
         let outcome = self.enqueue(config_id, session, CaptureTrigger::Scanner, resources, move |run_id, control, fleet| {
-            capture(config_path, config_id, workorder, Some(request), run_id, control, fleet)
+            capture(
+                config_path,
+                config_id,
+                workorder,
+                Some(request),
+                run_id,
+                control,
+                fleet,
+                &live_monitor,
+            )
         });
         if let Ok(value) = &outcome {
             if let Some(run_id) = value["run_id"].as_str() {
@@ -519,35 +596,51 @@ impl ManualRecorder {
         session: u64,
         resources: &Arc<RuntimeResources>,
     ) -> Result<Value> {
-        self.enqueue(
-            request.station.capture().config_id,
-            session,
-            CaptureTrigger::Plc,
-            resources,
-            move |run_id, control, _| capture_plc(request, run_id, control),
-        )
+        self.try_start_plc(request, session, resources)
+            .map_err(|(_, error)| error)
     }
 
-    fn enqueue(
+    pub(crate) fn try_start_plc(
         &mut self,
-        config_id: i64,
+        request: PlcRecordingRequest,
         session: u64,
-        trigger: CaptureTrigger,
         resources: &Arc<RuntimeResources>,
-        perform: impl FnOnce(String, &Control, &ResidentFleet) -> Result<()> + Send + 'static,
-    ) -> Result<Value> {
+    ) -> std::result::Result<Value, (Option<PlcRecordingRequest>, (&'static str, String))> {
+        let config_id = request.station.capture().config_id;
+        let lease = match self.reserve_enqueue(config_id, resources) {
+            Ok(lease) => lease,
+            Err(error @ ("BACKEND_BUSY" | "CAPTURE_BUSY" | "ANALYSIS_COMMIT_PENDING", _)) => {
+                return Err((Some(request), error));
+            }
+            Err(error) => return Err((None, error)),
+        };
+        let live_monitor = Arc::clone(&self.live_monitor);
+        self.spawn_with_lease(
+            config_id,
+            session,
+            CaptureTrigger::Plc,
+            lease,
+            move |run_id, control, _| capture_plc(request, run_id, control, &live_monitor),
+        )
+        .map_err(|error| (None, error))
+    }
+
+    fn reserve_enqueue(
+        &self,
+        _config_id: i64,
+        resources: &Arc<RuntimeResources>,
+    ) -> Result<crate::runtime_resources::Lease> {
         if self.jobs.iter().any(Job::has_recovery) {
             return Err((
                 "CAPTURE_RECOVERY_PENDING",
                 "仍有未落盘的录音采样，内存中的原样本已保留".into(),
             ));
         }
-        let active = self.jobs.iter().filter(|job| !job.worker.is_finished());
-        if active.clone().any(|job| job.config_id == config_id) || active.count() >= MAX_RECORDINGS
-        {
+        let total_unfinished = self.jobs.iter().filter(|job| !job.worker.is_finished()).count();
+        if total_unfinished >= MAX_RECORDINGS {
             return Err((
                 "CAPTURE_BUSY",
-                "此配置已有录音，或同时录音数已达上限".into(),
+                "同时录音数已达上限，请等待任一录音完成后重试".into(),
             ));
         }
         if self.jobs.len() >= RECENT_RUNS && !self.jobs.iter().any(|job| {
@@ -559,9 +652,34 @@ impl ManualRecorder {
         // share the same process-owned storage token. Acquire before spawning
         // so the original trigger ticket can attach without waiting for the
         // analysis transaction to finish.
-        let lease = resources.begin(Work::ResidentCapture)?;
+        resources.begin(Work::ResidentCapture)
+    }
+
+    fn enqueue(
+        &mut self,
+        config_id: i64,
+        session: u64,
+        trigger: CaptureTrigger,
+        resources: &Arc<RuntimeResources>,
+        perform: impl FnOnce(String, &Control, &ResidentFleet) -> Result<()> + Send + 'static,
+    ) -> Result<Value> {
+        let lease = self.reserve_enqueue(config_id, resources)?;
+        self.spawn_with_lease(config_id, session, trigger, lease, perform)
+    }
+
+    fn spawn_with_lease(
+        &mut self,
+        config_id: i64,
+        session: u64,
+        trigger: CaptureTrigger,
+        lease: crate::runtime_resources::Lease,
+        perform: impl FnOnce(String, &Control, &ResidentFleet) -> Result<()> + Send + 'static,
+    ) -> Result<Value> {
         let run_id = new_uuid()?;
-        let control = Arc::new(Control::new());
+        let control = Arc::new(Control::with_wake(
+            Arc::clone(&self.saved_notify),
+            self.wake_handle.clone(),
+        ));
         if let Some(preview) = &self.preview { preview.register(&control.preview); }
         let job_control = Arc::clone(&control);
         let job_run = run_id.clone();
@@ -587,21 +705,29 @@ impl ManualRecorder {
                     });
                 }
                 let _ = job_control.persist_recovery();
+                job_control.wake.wake();
             })
             .map_err(internal)?;
-        self.jobs.retain(|job| {
-            !job.worker.is_finished()
+        let prior = std::mem::take(&mut self.jobs);
+        for job in prior {
+            if !job.worker.is_finished()
                 || job.has_recovery()
                 || job.has_uncertain_commit()
                 || (job.session == session && job.config_id != config_id)
-        });
+            {
+                self.jobs.push(job);
+            } else {
+                let _ = job.worker.join();
+            }
+        }
         if self.jobs.len() >= RECENT_RUNS {
             if let Some(index) = self
                 .jobs
                 .iter()
                 .position(|job| job.worker.is_finished() && !job.has_recovery() && !job.has_uncertain_commit())
             {
-                self.jobs.remove(index);
+                let retired = self.jobs.remove(index);
+                let _ = retired.worker.join();
             }
         }
         self.jobs.push(Job {
@@ -646,6 +772,7 @@ impl ManualRecorder {
             .cloned()
             .unwrap_or_else(|| json!({"phase":"idle"}));
         result["runs"] = Value::Array(runs);
+        result["live_monitor"] = self.live_monitor.snapshot();
         Ok(result)
     }
 
@@ -670,13 +797,17 @@ impl ManualRecorder {
                 job.control.canceled.store(true, Ordering::Release);
             }
         }
+        self.live_monitor.stop_all();
         self.fleet.retire();
     }
 
     pub(crate) fn try_shutdown(&mut self, timeout: Duration) -> Result<()> {
         self.stop_session();
         let started = Instant::now();
-        while !self.fleet.finished() || self.jobs.iter().any(|job| !job.worker.is_finished()) {
+        while !self.fleet.finished()
+            || self.live_monitor.is_active()
+            || self.jobs.iter().any(|job| !job.worker.is_finished())
+        {
             if started.elapsed() >= timeout {
                 return Err((
                     "CAPTURE_SHUTDOWN_PENDING",
@@ -726,6 +857,7 @@ impl ManualRecorder {
             let _ = job.worker.join();
             controls.push(job.control);
         }
+        self.live_monitor.shutdown();
         self.fleet.join();
         if let Some(worker) = self.recovery_worker.take() {
             let _ = worker.join();
@@ -789,6 +921,54 @@ impl Job {
     }
 }
 
+struct MonitorRunGuard {
+    live_monitor: Arc<DevelopLiveMonitor>,
+    run_id: String,
+}
+
+impl MonitorRunGuard {
+    fn new(live_monitor: &Arc<DevelopLiveMonitor>, run_id: &str) -> Self {
+        Self {
+            live_monitor: Arc::clone(live_monitor),
+            run_id: run_id.to_owned(),
+        }
+    }
+}
+
+impl Drop for MonitorRunGuard {
+    fn drop(&mut self) {
+        self.live_monitor.finish_run(&self.run_id);
+    }
+}
+
+fn attach_live_monitor(
+    live_monitor: &Arc<DevelopLiveMonitor>,
+    run_id: &str,
+    plan: &CapturePlan,
+    binding: &NativeBinding,
+    source: &Arc<ResidentSource>,
+) -> (
+    MonitorRunGuard,
+    Option<jingchen_backend::capture_worker::LiveMonitorSender>,
+) {
+    let guard = MonitorRunGuard::new(live_monitor, run_id);
+    let monitor_source = Arc::clone(source);
+    let sender = live_monitor.start_for_window(
+        run_id,
+        plan.config_id,
+        plan,
+        plan.spec.sample_rate,
+        usize::from(binding.channel_count),
+        move || {
+            monitor_source
+                .try_share_wasapi_monitor()
+                .map(Some)
+                .map_err(|(_, detail)| detail)
+        },
+    );
+    (guard, sender)
+}
+
 fn capture(
     config_path: PathBuf,
     config_id: i64,
@@ -797,6 +977,7 @@ fn capture(
     run_id: String,
     control: &Control,
     fleet: &ResidentFleet,
+    live_monitor: &Arc<DevelopLiveMonitor>,
 ) -> Result<()> {
     let data = database::configured_base_directory().join("data");
     let binding_path = data.join("develop_cpal_bindings.db");
@@ -828,6 +1009,7 @@ fn capture(
         }
         result => result?,
     };
+    let source = Arc::new(source);
     let ticket = source.cursor_observer()?.observe().map_err(|error| {
         (
             "CAPTURE_SOURCE_FAULT",
@@ -840,12 +1022,15 @@ fn capture(
             "扫码后的驻留源代次已变化，请核对本次请求".into(),
         ));
     }
-    let window = match source.attach(
+    let (_monitor_guard, monitor_sender) =
+        attach_live_monitor(live_monitor, &run_id, &plan, &binding, &source);
+    let window = match source.attach_with_monitor(
         ticket,
         plan.physical_columns.clone(),
         plan.spec.expected_frames,
         Arc::clone(&control.canceled),
         Arc::clone(&control.writer_failed),
+        monitor_sender,
     ) {
         Ok(window) => window,
         Err(_) if control.canceled.load(Ordering::Acquire) => {
@@ -871,7 +1056,12 @@ fn capture(
     )
 }
 
-fn capture_plc(request: PlcRecordingRequest, run_id: String, control: &Control) -> Result<()> {
+fn capture_plc(
+    request: PlcRecordingRequest,
+    run_id: String,
+    control: &Control,
+    live_monitor: &Arc<DevelopLiveMonitor>,
+) -> Result<()> {
     let observation = request.ticket.observation();
     let generation = observation.generation;
     let base_plan = request.station.capture();
@@ -887,12 +1077,15 @@ fn capture_plc(request: PlcRecordingRequest, run_id: String, control: &Control) 
         ));
     }
     let data = database::configured_base_directory().join("data");
-    let window = request.source.attach(
+    let (_monitor_guard, monitor_sender) =
+        attach_live_monitor(live_monitor, &run_id, base_plan, binding, &request.source);
+    let window = request.source.attach_with_monitor(
         request.ticket,
         base_plan.physical_columns.clone(),
         base_plan.spec.expected_frames,
         Arc::clone(&control.canceled),
         Arc::clone(&control.writer_failed),
+        monitor_sender,
     )?;
     control.preview.configure(base_plan, generation, window.source_start);
     let base = CaptureWrite {
@@ -1802,7 +1995,7 @@ fn read_plan(
         )?
         .ok_or((
             "NATIVE_BINDING_REQUIRED",
-            "请在硬件设置确认此受管输入对应的本机 CPAL 设备".into(),
+            "请先在采集硬件中确认此输入设备对应的系统设备".into(),
         ))?;
     tx.commit().map_err(internal)?;
     Ok((plan, binding))
@@ -1836,6 +2029,7 @@ fn copy_blocks(
     notify: impl Fn(&DevelopAudioWriter),
 ) -> Option<String> {
     let mut last_checkpoint = Instant::now();
+    let mut checkpoint_flushed = false;
     let write_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let mut pending_bytes = 0;
         loop {
@@ -1850,6 +2044,7 @@ fn copy_blocks(
                 Err(RecvTimeoutError::Timeout) => {
                     report_progress(window, control, writer.checkpoint()?);
                     notify(writer);
+                    checkpoint_flushed = true;
                     last_checkpoint = Instant::now();
                     pending_bytes = 0;
                     continue;
@@ -1869,11 +2064,13 @@ fn copy_blocks(
             };
             retained.pop();
             pending_bytes = progress.pending_bytes;
-            if last_checkpoint.elapsed() >= CHECKPOINT_PERIOD
+            if !checkpoint_flushed
+                || last_checkpoint.elapsed() >= CHECKPOINT_PERIOD
                 || progress.pending_bytes >= CHECKPOINT_BYTES
             {
                 report_progress(window, control, writer.checkpoint()?);
                 notify(writer);
+                checkpoint_flushed = true;
                 last_checkpoint = Instant::now();
                 pending_bytes = 0;
             } else {
@@ -1951,6 +2148,8 @@ fn settle_writer(
             status.phase = "saved";
             status.audio_id = Some(audio_id.clone());
             status.detail = journal_warning.clone();
+            control.saved_notify.store(true, Ordering::Release);
+            control.wake.wake();
         }
         Ok(RunWriterSettlement::Canceled { detail }) => {
             status.phase = "canceled";
@@ -1980,7 +2179,7 @@ fn truncate_summary(detail: &mut String) {
 
 fn retry_store<T>(mut operation: impl FnMut() -> Result<T>) -> Result<T> {
     let mut uncertain = None;
-    for delay in [25, 75, 150] {
+    for delay in [40, 100, 200, 350] {
         match operation() {
             Err(error @ ("CAPTURE_STORE_COMMIT_UNCERTAIN", _)) => {
                 uncertain = Some(error);
@@ -2053,7 +2252,7 @@ mod tests {
     #[test]
     fn a_later_recording_does_not_discard_an_unknown_commit_record() {
         let resources = Arc::new(RuntimeResources::default());
-        let old = Arc::new(Control::new());
+        let old = Arc::new(Control::new(Arc::new(AtomicBool::new(false))));
         old.update(|status| { status.phase = "commit_pending"; status.output = Some(PathBuf::from("previous.wav")); });
         let worker = thread::spawn(|| {});
         let deadline = Instant::now() + Duration::from_secs(1);
@@ -2064,7 +2263,13 @@ mod tests {
         let mut recorder = ManualRecorder {
             jobs: vec![Job { session:1, config_id:7, trigger:CaptureTrigger::Manual, run_id:"uncertain-run".into(),
                 control:old, worker }],
-            fleet: resources.resident_sources(), recovery_worker:None, scans: ScanLedger::default(), preview:None,
+            fleet: resources.resident_sources(),
+            live_monitor: Arc::new(DevelopLiveMonitor::default()),
+            saved_notify: Arc::new(AtomicBool::new(false)),
+            wake_handle: crate::WakeHandle::default(),
+            recovery_worker:None,
+            scans: ScanLedger::default(),
+            preview:None,
         };
         let (entered, observed) = sync_channel(1);
         let (release, resume) = sync_channel(1);
@@ -2078,6 +2283,34 @@ mod tests {
         assert_eq!(recorder.jobs[0].run_id, "uncertain-run");
         assert!(recorder.jobs[0].has_uncertain_commit());
         release.send(()).unwrap();
+        recorder.shutdown();
+    }
+
+    #[test]
+    fn allows_overlapping_captures_on_same_config_up_to_max_recordings() {
+        let resources = Arc::new(RuntimeResources::default());
+        let mut recorder = ManualRecorder::new(resources.resident_sources());
+        let (entered_tx, entered_rx) = sync_channel(MAX_RECORDINGS);
+        let mut releases = Vec::new();
+        for _ in 0..MAX_RECORDINGS {
+            let (release_tx, release_rx) = sync_channel(1);
+            let entered = entered_tx.clone();
+            releases.push(release_tx);
+            recorder.enqueue(7, 1, CaptureTrigger::Manual, &resources, move |_, _, _| {
+                let _ = entered.send(());
+                let _ = release_rx.recv_timeout(Duration::from_secs(2));
+                Ok(())
+            }).unwrap();
+        }
+        for _ in 0..MAX_RECORDINGS {
+            entered_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        }
+        let err = recorder.enqueue(7, 1, CaptureTrigger::Manual, &resources, |_, _, _| Ok(()))
+            .unwrap_err();
+        assert_eq!(err.0, "CAPTURE_BUSY");
+        for release in releases {
+            let _ = release.send(());
+        }
         recorder.shutdown();
     }
 
@@ -2193,7 +2426,7 @@ mod tests {
     fn preparation_custody_is_released_only_after_original_samples_are_saved() {
         let temp = tempfile::tempdir().unwrap();
         let data = temp.path().join("data");
-        let control = Control::new();
+        let control = Control::new(Arc::new(AtomicBool::new(false)));
         let owner = Arc::new(());
         let observed = Arc::downgrade(&owner);
         control.retain_preparation_custody(Some(PreparationCustody::Test(owner)));
@@ -2296,12 +2529,28 @@ mod tests {
         let params = scanner_params();
         let request = ScannerRequest::parse(&params).unwrap();
         assert_eq!(request.sn, "SN-01");
+        assert_eq!(request.model, None);
+
+        let with_model = json!({"config_id":"7", "config_generation":null, "scan_id":"scan-1",
+            "workorder":{"sn":" SN-01 ", "model":" M-100 "}});
+        assert_eq!(ScannerRequest::parse(&with_model).unwrap().model.as_deref(), Some("M-100"));
+
+        let with_product_model = json!({"config_id":"7", "config_generation":null, "scan_id":"scan-1",
+            "workorder":{"sn":" SN-01 ", "product_model":" PM-200 "}});
+        assert_eq!(ScannerRequest::parse(&with_product_model).unwrap().model.as_deref(), Some("PM-200"));
+
+        let empty_model = json!({"config_id":"7", "config_generation":null, "scan_id":"scan-1",
+            "workorder":{"sn":" SN-01 ", "model":"   "}});
+        assert_eq!(ScannerRequest::parse(&empty_model).unwrap().model, None);
+
         for bad in [
             json!({"config_id":"7","scan_id":"x","workorder":{"sn":"A"}}),
             json!({"config_id":"07","config_generation":null,"scan_id":"x","workorder":{"sn":"A"}}),
             json!({"config_id":"7","config_generation":null,"scan_id":"x/x","workorder":{"sn":"A"}}),
             json!({"config_id":"7","config_generation":null,"scan_id":"x","workorder":{"sn":"  "}}),
             json!({"config_id":"7","config_generation":null,"scan_id":"x","workorder":{"sn":"A\nB"}}),
+            json!({"config_id":"7","config_generation":null,"scan_id":"x","workorder":{"sn":"A","model":"M\nB"}}),
+            json!({"config_id":"7","config_generation":null,"scan_id":"x","workorder":{"sn":"A","model":123}}),
         ] {
             assert!(ScannerRequest::parse(&bad).is_err());
         }
@@ -2317,6 +2566,11 @@ mod tests {
         different["workorder"]["sn"] = json!("SN-02");
         let different = ScannerRequest::parse(&different).unwrap();
         assert_eq!(ledger.reserve(8, &different).unwrap_err().0, "SCAN_ID_CONFLICT");
+
+        let mut with_model = scanner_params();
+        with_model["workorder"]["model"] = json!("MOD-1");
+        let with_model = ScannerRequest::parse(&with_model).unwrap();
+        assert_eq!(ledger.reserve(8, &with_model).unwrap_err().0, "SCAN_ID_CONFLICT");
         ledger.mark_started(8, "scan-1", "run-original");
         let duplicate = ledger.reserve(8, &request).unwrap_err();
         assert_eq!(duplicate.0, "SCAN_DUPLICATE");
@@ -2328,7 +2582,7 @@ mod tests {
 
     #[test]
     fn shutdown_requires_worker_completion_and_preserves_unwritten_samples() {
-        let control = Arc::new(Control::new());
+        let control = Arc::new(Control::new(Arc::new(AtomicBool::new(false))));
         let (release, wait) = sync_channel(0);
         let worker = thread::spawn(move || wait.recv().unwrap());
         let mut recorder = ManualRecorder {
@@ -2389,5 +2643,50 @@ mod tests {
         control.volatile_recovery.lock().unwrap().take();
         recorder.try_shutdown(Duration::from_secs(1)).unwrap();
         recorder.shutdown();
+    }
+
+    #[test]
+    fn reserve_enqueue_reports_backend_busy_until_reader_lease_drops() {
+        let resources = Arc::new(RuntimeResources::default());
+        let reader_lease = resources.begin(Work::DatabaseRead).unwrap();
+        let recorder = ManualRecorder::default();
+        assert_eq!(recorder.reserve_enqueue(7, &resources).err().unwrap().0, "BACKEND_BUSY");
+        drop(reader_lease);
+        let capture_lease = recorder.reserve_enqueue(7, &resources).unwrap();
+        drop(capture_lease);
+    }
+
+    #[test]
+    fn saved_notification_tracks_active_workers_and_saved_settlement() {
+        let (release, wait) = sync_channel(0);
+        let worker = thread::spawn(move || wait.recv().unwrap());
+        let saved_notify = Arc::new(AtomicBool::new(false));
+        let control = Arc::new(Control::new(Arc::clone(&saved_notify)));
+        let recorder = ManualRecorder {
+            jobs: vec![Job {
+                session: 1,
+                config_id: 2,
+                trigger: CaptureTrigger::Manual,
+                run_id: "notify-run".into(),
+                control: Arc::clone(&control),
+                worker,
+            }],
+            saved_notify: Arc::clone(&saved_notify),
+            ..ManualRecorder::default()
+        };
+        assert!(recorder.has_active_workers());
+        assert!(!recorder.take_saved_notification());
+
+        control.saved_notify.store(true, Ordering::Release);
+        assert!(recorder.take_saved_notification());
+        assert!(!recorder.take_saved_notification());
+
+        release.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while recorder.has_active_workers() {
+            assert!(Instant::now() < deadline);
+            thread::yield_now();
+        }
+        assert!(!recorder.has_active_workers());
     }
 }

@@ -16,8 +16,8 @@ function releaseSource(source: GoldenSource | null) {
   if (source) void invokeGolden('config.golden_release_source', { source_token: source.token });
 }
 
-export function GoldenSampleDialog({ configId, canEdit, onClose, onSaved }: {
-  configId: string; canEdit: boolean; onClose: (checkResult: boolean) => void; onSaved: () => void;
+export function GoldenSampleDialog({ configId, canEdit, initialChannel, onClose, onSaved }: {
+  configId: string; canEdit: boolean; initialChannel?: number; onClose: (checkResult: boolean) => void; onSaved: () => void;
 }) {
   const [status, setStatus] = useState<GoldenStatus | null>(null);
   const [channelIndex, setChannelIndex] = useState<number | null>(null);
@@ -92,14 +92,14 @@ export function GoldenSampleDialog({ configId, canEdit, onClose, onSaved }: {
 
   useEffect(() => {
     lifecycle.current += 1;
-    void read(null, false);
+    void read(initialChannel ?? null, false);
     return () => {
       lifecycle.current += 1;
       operation.current = null;
       releaseSource(sourceOwner.current);
       sourceOwner.current = null;
     };
-  }, [read]);
+  }, [initialChannel, read]);
 
   const channel = status?.channels.find(item => item.index === channelIndex);
   const required = status?.analysisFrames ?? null;

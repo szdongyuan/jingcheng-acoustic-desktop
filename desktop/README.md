@@ -1,8 +1,8 @@
 # Electron 宿主
 
-本工作树以 develop 为基线。配置与运行档案分开使用 `data/jingchen.db` 和 `data/run_v2.db`。手动、扫码和 PLC 生产录音、初次分析、历史回放、人工判定及音频批量 ZIP 已接入。Windows 构建、交替验收和剩余迁移项目见 [交接记录](../MIGRATION.md)。
+本工作树以 develop 为基线，并已移除旧版 PyQt6 源码与 Python 依赖。配置与运行档案分开使用 `data/jingchen.db` 和 `data/run_v2.db`。手动、扫码和 PLC 生产录音（WASAPI／ASIO 持续前缀校验）、多通道错位／同通道与振动通道映射、WASAPI 非阻塞实时监听、PLC 工单扭矩（实值与 SN／型号规则覆盖写回）与工艺 PLC（独立 DB 连接读取）、双温驻留 AI 工具链与配置阈值覆盖、PLC 限值与型号同步、现场协议登记、初次分析、历史回放、12 类故障人工判定与跨页批量编辑、数据 Excel／混合 ZIP／DB／CSV 导出与通用批量删除，以及离线导入（含完整 AI 与黄金样本重采样）均已接入。Windows 构建、交替验收和现场硬件核对清单见 [交接记录](../MIGRATION.md)。
 
-构建界面与侧车后，从本目录运行 `npx playwright test tests/develop-fault-types.spec.cjs --workers=1 --reporter=line`，可在隔离库中核对双配置的十项故障设置和终态人工判定。用例生成独立用户配置和临时数据库，PLC 仅使用本机回环，采集设备保持关闭。使用其他构建目录时，将 `JINGCHEN_DEVELOP_TEST_BACKEND` 设为被测侧车的绝对路径。
+构建界面与侧车后，从本目录串行运行 `npx playwright test tests/develop-full-random-e2e.spec.cjs --workers=1 --reporter=line`，可在真实董源 WASAPI 输入＋董源扬声器环境下一键闭环验证双模拟站＋工艺 DB 2、双配置错位／同通道切换、18 轮随机连续交替触发、双温 AI、扭矩与规则优先、实时监听零丢帧及 12 项故障分类跨页批量修改。另可运行 `npx playwright test tests/develop-fault-types.spec.cjs --workers=1 --reporter=line`，在无采集硬件条件下单独核对双配置的十项故障设置和终态人工判定。用例生成独立用户配置和临时数据库，PLC 仅使用本机回环。使用其他构建目录时，将 `JINGCHEN_DEVELOP_TEST_BACKEND` 设为被测侧车的绝对路径。
 
 使用交接记录生成的 WASAPI 夹具，将 `JINGCHEN_DEVELOP_WASAPI_FIXTURE` 设为夹具根目录，再运行 `npx playwright test tests/develop-run-audio-export-dialog.spec.cjs --workers=1 --reporter=line`。该用例复核单条和批量 ZIP、PCM24 导入、正式初次分析和预览。
 
@@ -12,7 +12,7 @@
 
 ## 干净启动
 
-完成交接记录中的构建后，可用生成的隔离库查看界面。请在仓库根目录的新 PowerShell 窗口运行，Python 依赖使用根目录的 `requirements.txt`。本次启动使用独立的 Electron 用户目录和本机测试账户。
+完成交接记录中的构建后，可用生成的隔离库查看界面。请在仓库根目录的新 PowerShell 窗口运行，隔离夹具和验证脚本仅依赖 Python 3.12+ 标准库，无需安装 `requirements.txt`。本次启动使用独立的 Electron 用户目录和本机测试账户。
 
 ```powershell
 $smokeRoot = Join-Path ([System.IO.Path]::GetTempPath()) ('jingchen-develop-faults-' + [guid]::NewGuid().ToString('N'))

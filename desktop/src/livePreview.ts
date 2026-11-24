@@ -20,9 +20,30 @@ type PreviewState = {
 };
 
 const pollInterval = 125;
+const MAX_CACHED_DEVELOP_PREVIEWS = 4;
 const noLoudness = new Map<number, LiveLoudness>();
 const waiting: PreviewState = { phase: 'waiting', snapshot: null, sources: [], current: null, loudness: noLoudness };
+const developPreviewCache = new Map<string, { after: string | null; state: PreviewState }>();
 let requestInFlight: Promise<unknown> | null = null;
+
+function previewCacheKey(jobId: string, configId: string) {
+  return `${jobId}\0${configId}`;
+}
+
+function readDevelopPreviewCache(jobId: string, configId: string) {
+  return developPreviewCache.get(previewCacheKey(jobId, configId)) ?? null;
+}
+
+function writeDevelopPreviewCache(jobId: string, configId: string, after: string | null, state: PreviewState) {
+  const key = previewCacheKey(jobId, configId);
+  developPreviewCache.delete(key);
+  developPreviewCache.set(key, { after, state });
+  while (developPreviewCache.size > MAX_CACHED_DEVELOP_PREVIEWS) {
+    const oldest = developPreviewCache.keys().next().value;
+    if (oldest === undefined) break;
+    developPreviewCache.delete(oldest);
+  }
+}
 
 function isUint64(raw: unknown): raw is string {
   return typeof raw === 'string' && /^(?:0|[1-9]\d{0,19})$/.test(raw) && BigInt(raw) <= 18_446_744_073_709_551_615n;
@@ -65,17 +86,18 @@ function parseLoudness(raw: unknown): ReadonlyMap<number, LiveLoudness> {
   return readings.size ? readings : noLoudness;
 }
 
-function parseSnapshot(raw: unknown, channelLimit: number): PreviewSnapshot | null {
+function parseSnapshot(raw: unknown, channelLimit: number, develop = false): PreviewSnapshot | null {
   const data = dictionary(raw);
   if (!data || !finite(data.sample_rate) || !Number.isSafeInteger(data.sample_rate) || data.sample_rate <= 0
     || !Array.isArray(data.channels) || data.channels.length < 1 || data.channels.length > channelLimit) return null;
+  const stftLimits = develop ? { frequencies: 72, times: 512 } : { frequencies: 72, times: 64 };
   const channels: PreviewChannel[] = [];
   for (const item of data.channels) {
     const channel = dictionary(item);
     if (!channel || !finite(channel.source_channel) || !Number.isSafeInteger(channel.source_channel) || channel.source_channel < 0
       || channels.some(current => current.source === channel.source_channel)) return null;
     const waveform = parseWaveform(channel.waveform, 160);
-    const stft = parseStft(channel.stft, '相对 dB', { frequencies: 72, times: 64 });
+    const stft = parseStft(channel.stft, '相对 dB', stftLimits);
     const emptyWaveform = Array.isArray(channel.waveform) && channel.waveform.length === 0;
     if ((!waveform && !emptyWaveform) || (channel.stft !== null && !stft)) return null;
     channels.push({ source: channel.source_channel, waveform, stft, spl: parseLiveSpl(channel.spl) });
@@ -85,19 +107,31 @@ function parseSnapshot(raw: unknown, channelLimit: number): PreviewSnapshot | nu
 
 /** Called only by the dashboard mounted for one active job and configuration. */
 export function useLivePreview(jobId: string, configId: string, develop = false): PreviewState {
-  const [scoped, setScoped] = useState<{ jobId: string; configId: string; develop: boolean; state: PreviewState } | null>(null);
+  const [scoped, setScoped] = useState<{ jobId: string; configId: string; develop: boolean; state: PreviewState } | null>(() => {
+    if (!develop) return null;
+    const cached = readDevelopPreviewCache(jobId, configId);
+    return cached ? { jobId, configId, develop, state: cached.state } : null;
+  });
 
   useEffect(() => {
     let active = true;
     let ended = false;
-    let after: string | null = null;
+    const cached = develop ? readDevelopPreviewCache(jobId, configId) : null;
+    let after: string | null = cached?.after ?? null;
     let timer: number | undefined;
-    let state = waiting;
+    let state = cached?.state ?? waiting;
+    if (cached) {
+      setScoped(prev => (prev?.jobId === jobId && prev.configId === configId && prev.develop === develop && prev.state === cached.state
+        ? prev : { jobId, configId, develop, state: cached.state }));
+    }
     const publish = (phase: PreviewState['phase'], snapshot: PreviewSnapshot | null, current: CurrentTrace | null,
       loudness: PreviewState['loudness']) => {
       if (phase === state.phase && snapshot === state.snapshot && current === state.current && loudness === state.loudness) return;
       const sources = snapshot && snapshot !== state.snapshot ? snapshot.channels.map(channel => channel.source) : state.sources;
       state = { phase, snapshot, sources, current, loudness };
+      if (develop && phase === 'ready' && snapshot) {
+        writeDevelopPreviewCache(jobId, configId, after, state);
+      }
       setScoped({ jobId, configId, develop, state });
     };
     const unavailable = () => {
@@ -121,7 +155,12 @@ export function useLivePreview(jobId: string, configId: string, develop = false)
         const reply = dictionary(await request);
         if (!active) return;
         if (!reply || reply[develop ? 'run_id' : 'job_id'] !== jobId || reply.config_id !== configId) { unavailable(); return; }
-        if (reply.phase === 'ended') { ended = true; publish('ended', null, null, noLoudness); return; }
+        if (reply.phase === 'ended') {
+          ended = true;
+          if (develop) developPreviewCache.delete(previewCacheKey(jobId, configId));
+          publish('ended', null, null, noLoudness);
+          return;
+        }
 
         const hasCurrent = Object.hasOwn(reply, 'current');
         const current = parseCurrentTrace(hasCurrent ? reply.current : dictionary(reply.snapshot)?.current);
@@ -153,7 +192,7 @@ export function useLivePreview(jobId: string, configId: string, develop = false)
           publish(state.phase, state.snapshot, unchangedCurrent, loudness);
           return;
         }
-        const snapshot = parseSnapshot(reply.snapshot, develop ? 8 : 2);
+        const snapshot = parseSnapshot(reply.snapshot, develop ? 8 : 2, develop);
         if (!snapshot) { audioUnavailable(); return; }
         after = revision;
         publish('ready', snapshot, current, loudness);
@@ -161,7 +200,7 @@ export function useLivePreview(jobId: string, configId: string, develop = false)
         if (active) unavailable();
       } finally {
         requestInFlight = null;
-        if (active && !ended) timer = window.setTimeout(poll, develop ? 250 : pollInterval);
+        if (active && !ended) timer = window.setTimeout(poll, develop ? 125 : pollInterval);
       }
     }
 

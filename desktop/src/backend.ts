@@ -3,6 +3,16 @@ import type { HistoricalReportMethod } from './historicalReportData';
 export type BackendEvent = { event: string; data: unknown };
 export type DevelopRunAudioSelection = { run_id: string; audio_id: string };
 export type DevelopRunAudioExportRequest = DevelopRunAudioSelection | { selections: readonly DevelopRunAudioSelection[] };
+export type RunDataExportOptions = {
+  include_excel: boolean;
+  include_audio: boolean;
+  include_database: boolean;
+  include_current_csv: boolean;
+};
+export type DevelopRunDataExportRequest = {
+  run_ids: readonly string[];
+  options: RunDataExportOptions;
+};
 export type PlaybackMethod = 'records.play' | 'records.stop_playback' | 'records.playback_status';
 export type RecordDeletionMethod = 'records.delete_prepare' | 'records.delete_status' | 'records.delete' | 'records.delete_cancel';
 export type ConfigDeletionMethod = 'config.delete_prepare' | 'config.delete' | 'config.delete_status';
@@ -12,7 +22,8 @@ export type FactoryMethod = 'factory.status' | 'factory.arm' | 'factory.disarm';
 export type PlcSettingsMethod = 'plc.profiles' | 'plc.profile_status' | 'plc.save_profile' | 'plc.delete_profile'
   | 'plc.link_status' | 'plc.set_link' | 'config.plc_status' | 'config.update_plc'
   | 'plc.process_status' | 'plc.process_settings' | 'plc.process_save' | 'plc.process_set_link'
-  | 'plc.process_read_start' | 'plc.process_read_status' | 'plc.limit_status' | 'plc.sync_limits';
+  | 'plc.process_read_start' | 'plc.process_read_status' | 'plc.limit_status' | 'plc.sync_limits'
+  | 'plc.torque_config_get' | 'plc.torque_config_save' | 'plc.torque_rules_list' | 'plc.torque_rule_save' | 'plc.torque_rule_delete';
 export type JudgmentMethod = 'test.judge_manual' | 'test.judgment_status';
 export type GoldenMethod = 'config.golden_status' | 'config.golden_pick_source' | 'config.golden_source_preview' | 'config.golden_apply' | 'config.golden_release_source';
 export type ConfigPackageMethod = 'config.package_pick_import' | 'config.package_status' | 'config.package_apply' | 'config.package_release' | 'config.export';
@@ -46,6 +57,7 @@ declare global {
   interface Window {
     backend?: {
       exportDevelopRunAudio?(request: DevelopRunAudioExportRequest): Promise<unknown>;
+      exportDevelopRunData?(request: DevelopRunDataExportRequest): Promise<unknown>;
       writeChartOutput?(request: import('./chartOutput').ChartOutputRequest): Promise<unknown>;
       invokeSpectrumCsv?(method: SpectrumCsvQuery['method'], params: SpectrumCsvQuery['params']): Promise<unknown>;
       invoke<T = unknown>(method: string, params?: Record<string, unknown>): Promise<T>;
@@ -105,6 +117,11 @@ export function invokePlayback(method: PlaybackMethod, params: Record<string, un
 export function exportDevelopRunAudio(params: DevelopRunAudioExportRequest) {
   const request = window.backend?.exportDevelopRunAudio;
   return requestOperation(request && (() => request(params)), '录音导出');
+}
+
+export function exportDevelopRunData(params: DevelopRunDataExportRequest) {
+  const request = window.backend?.exportDevelopRunData;
+  return requestOperation(request && (() => request(params)), '数据导出');
 }
 
 export function invokeArchiveFaultTypes(method: ArchiveFaultTypesMethod, params: Record<string, unknown>) {

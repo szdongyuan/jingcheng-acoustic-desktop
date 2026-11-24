@@ -1,6 +1,7 @@
 //! Configuration and frame geometry frozen under a single develop DB snapshot.
 
 use crate::develop_managed_inputs::{self, ManagedInputAsset};
+use jingchen_backend::audio_output::FrozenOutput;
 use jingchen_backend::develop_analysis_inputs::{FrozenDevelopAnalysis, RegisteredPcmFacts};
 use jingchen_backend::develop_goldens::DevelopGoldens;
 use jingchen_backend::wav_store::{WavContainer, WavSpec};
@@ -31,6 +32,7 @@ pub(crate) struct CapturePlan {
     pub(crate) spec: WavSpec,
     pub(crate) config_snapshot: Value,
     pub(crate) calibration_snapshot: Value,
+    pub(crate) frozen_output: Option<FrozenOutput>,
 }
 
 impl CapturePlan {
@@ -87,21 +89,35 @@ impl CapturePlan {
             .ok_or_else(missing_hardware)?;
         let hardware = develop_managed_inputs::read_by_hardware_id(tx, hardware_id)?
             .ok_or_else(missing_hardware)?;
-        Self::freeze(
+        let frozen_output = crate::config_output::frozen_in_transaction(tx, config_id);
+        Self::freeze_with(
             raw,
             config_id,
             hardware,
             workorder,
             read_capture_ai(tx, config_id),
+            frozen_output,
         )
     }
 
+    #[cfg(test)]
     fn freeze(
         raw: Value,
         config_id: i64,
         hardware: ManagedInputAsset,
         workorder: &Value,
         ai: Option<CaptureAi>,
+    ) -> Result<Self> {
+        Self::freeze_with(raw, config_id, hardware, workorder, ai, None)
+    }
+
+    fn freeze_with(
+        raw: Value,
+        config_id: i64,
+        hardware: ManagedInputAsset,
+        workorder: &Value,
+        ai: Option<CaptureAi>,
+        frozen_output: Option<FrozenOutput>,
     ) -> Result<Self> {
         let row = &raw["config"];
         let columns: Vec<u16> = row["selected_channels"]
@@ -207,6 +223,7 @@ impl CapturePlan {
             spec,
             config_snapshot,
             calibration_snapshot,
+            frozen_output,
         })
     }
 }
@@ -280,7 +297,9 @@ fn read_capture_ai(tx: &Transaction<'_>, config_id: i64) -> Option<CaptureAi> {
         }
     };
     let recipe = match (enabled, toolchain_id.as_deref(), &timeout) {
-        (Some(true), Some(id), Ok(override_ms)) => freeze_toolchain(tx, id, *override_ms),
+        (Some(true), Some(id), Ok(override_ms)) => {
+            freeze_toolchain_for_config(tx, id, *override_ms, Some(config_id))
+        }
         (None, _, _) => Err("AI 绑定的启用设置无效"),
         (_, None, _) => Err("已启用的 AI 绑定缺少有效工具链编号"),
         _ => Err("AI 绑定的超时设置无效"),
@@ -300,10 +319,87 @@ fn read_capture_ai(tx: &Transaction<'_>, config_id: i64) -> Option<CaptureAi> {
     Some(CaptureAi { binding, toolchain })
 }
 
+fn read_binding_decision_threshold(
+    tx: &Transaction<'_>,
+    config_id: i64,
+    toolchain_id: &str,
+) -> std::result::Result<Option<Value>, &'static str> {
+    let has_params_json = {
+        let mut stmt = tx
+            .prepare("PRAGMA table_info(test_config_ai_binding_table)")
+            .map_err(|_| "无法读取 AI 绑定表结构")?;
+        let mut rows = stmt.query([]).map_err(|_| "无法查询 AI 绑定表结构")?;
+        let mut found = false;
+        while let Some(row) = rows.next().map_err(|_| "无法读取 AI 绑定列信息")? {
+            if row.get::<_, String>(1).ok().as_deref() == Some("params_json") {
+                found = true;
+                break;
+            }
+        }
+        found
+    };
+    if !has_params_json {
+        return Ok(None);
+    }
+    let mut stmt = tx
+        .prepare(
+            "SELECT params_json FROM main.test_config_ai_binding_table
+             WHERE config_id = ?1 AND toolchain_id = ?2 AND enabled = 1 LIMIT 2",
+        )
+        .map_err(|_| "无法读取 AI 绑定参数")?;
+    let mut rows = stmt
+        .query((config_id, toolchain_id))
+        .map_err(|_| "无法查询 AI 绑定参数")?;
+    let Some(row) = rows.next().map_err(|_| "无法读取 AI 绑定参数行")? else {
+        return Ok(None);
+    };
+    let raw = match row.get::<_, Option<String>>(0) {
+        Ok(Some(text)) => text,
+        Ok(None) => return Ok(None),
+        Err(_) => return Err("AI 绑定参数格式无效"),
+    };
+    if rows
+        .next()
+        .map_err(|_| "无法校验 AI 绑定唯一性")?
+        .is_some()
+    {
+        return Err("配置存在多条启用的 AI 绑定");
+    }
+    if raw.trim().is_empty() {
+        return Ok(None);
+    }
+    if raw.len() > crate::ai_settings::MAX_PARAMS_BYTES {
+        return Err("AI 绑定参数超出长度限制");
+    }
+    let parsed: Value = serde_json::from_str(&raw).map_err(|_| "AI 绑定参数 JSON 无效")?;
+    let Some(obj) = parsed.as_object() else {
+        return Err("AI 绑定参数必须是 JSON 对象");
+    };
+    let Some(threshold) = obj.get("decision_threshold").filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    let Some(number) = threshold
+        .as_f64()
+        .filter(|v| v.is_finite() && (0.0..=1.0).contains(v))
+    else {
+        return Err("AI 绑定 decision_threshold 必须是 0 到 1 之间的有限数字");
+    };
+    Ok(Some(json!(number)))
+}
+
 pub(crate) fn freeze_toolchain(
     tx: &Transaction<'_>,
     id: &str,
     override_ms: Option<i64>,
+) -> std::result::Result<Value, &'static str> {
+    freeze_toolchain_for_config(tx, id, override_ms, None)
+}
+
+pub(crate) fn freeze_toolchain_for_config(
+    tx: &Transaction<'_>,
+    id: &str,
+    override_ms: Option<i64>,
+    config_id: Option<i64>,
 ) -> std::result::Result<Value, &'static str> {
     let (_, tool) = config_read::get_import_dependencies_in_transaction(tx, None, Some(id))
         .map_err(|_| "无法读取 AI 工具链登记")?;
@@ -329,7 +425,7 @@ pub(crate) fn freeze_toolchain(
         }
         _ => return Err("AI 工具链参数超限或不是文本"),
     };
-    let (directory, params) = crate::ai_settings::runtime_recipe(
+    let (directory, mut params) = crate::ai_settings::runtime_recipe(
         entrypoint,
         package_dir,
         tool["protocol_version"].as_i64().unwrap_or(0),
@@ -338,6 +434,13 @@ pub(crate) fn freeze_toolchain(
         params_text,
     )
     .map_err(|_| "AI 工具链的配置无效")?;
+    if let Some(config_id) = config_id {
+        if let Some(threshold) = read_binding_decision_threshold(tx, config_id, id)? {
+            if let Some(map) = params.as_object_mut() {
+                map.insert("decision_threshold".into(), threshold);
+            }
+        }
+    }
     let version = |key: &str| match &tool[key] {
         Value::Null => Ok(""),
         Value::String(value)

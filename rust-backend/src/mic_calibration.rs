@@ -215,6 +215,30 @@ impl Window {
         Self::with_channels(sample_rate, 1, 0)
     }
 
+    /// 1-second settling prefix followed by `duration_seconds` (2..=30) active measurement window.
+    pub fn mono_with_duration(
+        sample_rate: u32,
+        duration_seconds: u8,
+    ) -> Result<Self, MeasureError> {
+        if sample_rate == 0 || !(2..=30).contains(&duration_seconds) {
+            return Err(MeasureError::Capture("校准采样率或有效录制时长无效".into()));
+        }
+        let rate = u64::from(sample_rate);
+        let start_frame = rate;
+        let end_frame = (1 + u64::from(duration_seconds)) * rate;
+        Ok(Self {
+            channels: 1,
+            physical_index: 0,
+            target_frames: end_frame,
+            received_frames: 0,
+            start_frame,
+            end_frame,
+            samples: 0,
+            mean: 0.0,
+            squared_deviation: 0.0,
+        })
+    }
+
     fn with_channels(
         sample_rate: u32,
         channels: u16,

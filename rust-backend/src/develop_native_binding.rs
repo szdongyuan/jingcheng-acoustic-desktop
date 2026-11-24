@@ -61,7 +61,7 @@ impl NativeBinding {
         let device = exact_device(catalog, self.host, &self.device_id)?;
         let formats = matching_formats(device, self.sample_rate_hz, self.channel_count)?;
         if formats != self.sample_formats {
-            return Err(stale("原 CPAL 设备的采样格式已变化，需要重新确认绑定"));
+            return Err(stale("原输入设备的采样格式已变化，需要重新确认绑定"));
         }
         Ok(())
     }
@@ -141,7 +141,7 @@ impl<'path> NativeBindingStore<'path> {
         let host = managed_host(&asset)?;
         let conn = self
             .open(Access::Hold)?
-            .ok_or_else(|| stale("本机 CPAL 绑定已不存在，请重新测量"))?;
+            .ok_or_else(|| stale("本机设备绑定已不存在，请重新确认绑定"))?;
         conn.execute_batch("BEGIN IMMEDIATE").map_err(db_error)?;
         require_schema(&conn, false)?;
         if self
@@ -149,15 +149,130 @@ impl<'path> NativeBindingStore<'path> {
             .as_ref()
             != Some(expected)
         {
-            return Err(stale("本机 CPAL 绑定已变化，请重新测量"));
+            return Err(stale("本机设备绑定已变化，请重新确认绑定"));
         }
         Ok(conn)
     }
 
-    /// Use a freshly read managed configuration and a catalog from explicit
-    /// CPAL enumeration. All changes are compare-and-swap on this machine's
-    /// sidecar. A new confirmation increments the revision even when the
-    /// selected endpoint and hardware are unchanged.
+    #[cfg(feature = "production-audio")]
+    pub(crate) fn commit_held_for_calibration(
+        &self,
+        held: Connection,
+        asset: &ManagedInputAsset,
+        expected: &NativeBinding,
+    ) -> Result<NativeBinding> {
+        let machine = self.machine()?;
+        let host = managed_host(asset)?;
+        let hardware_signature = hardware_signature(asset)?;
+        let (rate, channels) = native_geometry(asset)?;
+        if host != expected.host
+            || hardware_signature != expected.hardware_signature
+            || rate != expected.sample_rate_hz
+            || channels != expected.channel_count
+        {
+            return Err(stale("受管输入描述已改变，无法沿用原设备绑定"));
+        }
+        let binding_revision = expected
+            .binding_revision
+            .checked_add(1)
+            .filter(|revision| *revision <= i64::MAX as u64)
+            .ok_or_else(|| stale("本机设备绑定版本超出范围"))?;
+        let changed = held
+            .execute(
+                "UPDATE main.native_input_binding
+                 SET hardware_revision=?1, binding_revision=?2
+                 WHERE machine_fingerprint=?3 AND hardware_id=?4 AND binding_revision=?5",
+                params![
+                    asset.hardware_revision as i64,
+                    binding_revision as i64,
+                    machine,
+                    asset.hardware_id as i64,
+                    expected.binding_revision as i64,
+                ],
+            )
+            .map_err(db_error)?;
+        if changed != 1 {
+            return Err(stale("本机设备绑定未通过版本核对"));
+        }
+        held.execute_batch("COMMIT").map_err(|error| {
+            (
+                "NATIVE_BINDING_COMMIT_UNCERTAIN",
+                format!("本机设备绑定同步结果待核对，请刷新列表：{error}"),
+            )
+        })?;
+        Ok(NativeBinding {
+            hardware_revision: asset.hardware_revision,
+            binding_revision,
+            ..expected.clone()
+        })
+    }
+
+    pub(crate) fn preserve_after_calibration(
+        &self,
+        asset: &ManagedInputAsset,
+        previous_hardware_revision: u64,
+    ) -> Result<Option<NativeBinding>> {
+        match fs::symlink_metadata(self.sidecar) {
+            Ok(known) if known.is_file() && !known.file_type().is_symlink() => {}
+            _ => return Ok(None),
+        }
+        let host = managed_host(asset)?;
+        let expected_signature = hardware_signature(asset)?;
+        let (rate, channels) = native_geometry(asset)?;
+        let machine = self.machine()?;
+        let mut conn = self
+            .open(Access::Bind)?
+            .ok_or_else(|| db_error("绑定数据库无法打开"))?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(db_error)?;
+        require_schema(&tx, false)?;
+        let Some(prior) = read_record(&tx, &machine, asset.hardware_id as i64)? else {
+            return Ok(None);
+        };
+        if prior.hardware_revision != previous_hardware_revision
+            || prior.host != host
+            || prior.hardware_signature != expected_signature
+            || prior.sample_rate_hz != rate
+            || prior.channel_count != channels
+        {
+            return Ok(None);
+        }
+        let binding_revision = prior
+            .binding_revision
+            .checked_add(1)
+            .filter(|revision| *revision <= i64::MAX as u64)
+            .ok_or_else(|| stale("本机设备绑定版本超出范围"))?;
+        let changed = tx
+            .execute(
+                "UPDATE main.native_input_binding
+                 SET hardware_revision=?1, binding_revision=?2
+                 WHERE machine_fingerprint=?3 AND hardware_id=?4 AND binding_revision=?5",
+                params![
+                    asset.hardware_revision as i64,
+                    binding_revision as i64,
+                    machine,
+                    asset.hardware_id as i64,
+                    prior.binding_revision as i64,
+                ],
+            )
+            .map_err(db_error)?;
+        if changed != 1 {
+            return Err(stale("本机设备绑定未通过版本核对"));
+        }
+        tx.commit().map_err(|error| {
+            (
+                "NATIVE_BINDING_COMMIT_UNCERTAIN",
+                format!("本机设备绑定同步结果待核对，请重新读取：{error}"),
+            )
+        })?;
+        Ok(Some(NativeBinding {
+            hardware_revision: asset.hardware_revision,
+            binding_revision,
+            ..prior
+        }))
+    }
+
     pub(crate) fn bind(
         &self,
         configuration: &Connection,
@@ -169,7 +284,7 @@ impl<'path> NativeBindingStore<'path> {
             return Err(stale("受管输入硬件版本已变化"));
         }
         if request.host != managed_host(&asset)? {
-            return Err(invalid("请选择与受管输入驱动一致的 CPAL 端点"));
+            return Err(invalid("请选择与受管输入驱动一致的系统设备"));
         }
         let device = exact_device(catalog, request.host, &request.device_id)?;
         let (sample_rate_hz, channel_count) = native_geometry(&asset)?;
@@ -177,7 +292,7 @@ impl<'path> NativeBindingStore<'path> {
         let machine = self.machine()?;
         let hardware_signature = hardware_signature(&asset)?;
         if !endpoint_text(&device.name, MAX_DEVICE_NAME_BYTES) {
-            return Err(invalid("CPAL 设备描述无效"));
+            return Err(invalid("输入设备描述无效"));
         }
         let mut conn = self
             .open(Access::Bind)?
@@ -190,13 +305,13 @@ impl<'path> NativeBindingStore<'path> {
         let prior = read_record(&tx, &machine, request.hardware_id)?;
         let prior_revision = prior.as_ref().map(|binding| binding.binding_revision);
         if prior_revision != request.expected_binding_revision {
-            return Err(stale("本机 CPAL 绑定已变化，请重新读取当前版本"));
+            return Err(stale("本机设备绑定已变化，请重新读取当前版本"));
         }
         let binding_revision = prior_revision
             .unwrap_or(0)
             .checked_add(1)
             .filter(|revision| *revision <= i64::MAX as u64)
-            .ok_or_else(|| stale("本机 CPAL 绑定版本超出范围"))?;
+            .ok_or_else(|| stale("本机设备绑定版本超出范围"))?;
         let formats_json = serde_json::to_string(&sample_formats).map_err(db_error)?;
         let changed = tx.execute(
             "INSERT INTO main.native_input_binding
@@ -218,12 +333,12 @@ impl<'path> NativeBindingStore<'path> {
             ],
         ).map_err(db_error)?;
         if changed != 1 {
-            return Err(stale("本机 CPAL 绑定未通过版本核对"));
+            return Err(stale("本机设备绑定未通过版本核对"));
         }
         tx.commit().map_err(|error| {
             (
                 "NATIVE_BINDING_COMMIT_UNCERTAIN",
-                format!("CPAL 绑定提交结果待核对，请重新读取绑定：{error}"),
+                format!("设备绑定提交结果待核对，请重新读取绑定：{error}"),
             )
         })?;
 
@@ -243,11 +358,11 @@ impl<'path> NativeBindingStore<'path> {
 
     fn open(&self, access: Access) -> Result<Option<Connection>> {
         if !self.sidecar.is_absolute() || self.sidecar.file_name().is_none() {
-            return Err(invalid("CPAL 绑定数据库需要绝对文件路径"));
+            return Err(invalid("设备绑定数据库需要绝对文件路径"));
         }
         match fs::symlink_metadata(self.sidecar) {
             Ok(known) if known.is_file() && !known.file_type().is_symlink() => {}
-            Ok(_) => return Err(db_error("CPAL 绑定数据库路径并非普通文件")),
+            Ok(_) => return Err(db_error("设备绑定数据库路径并非普通文件")),
             Err(error)
                 if error.kind() == ErrorKind::NotFound && !matches!(access, Access::Bind) =>
             {
@@ -294,7 +409,7 @@ fn managed_asset(conn: &Connection, hardware_id: i64) -> Result<ManagedInputAsse
 
 fn require_hardware_id(id: i64) -> Result<()> {
     if id <= 0 {
-        return Err(invalid("CPAL 绑定需要有效的受管输入 ID"));
+        return Err(invalid("设备绑定需要有效的受管输入 ID"));
     }
     Ok(())
 }
@@ -320,7 +435,7 @@ fn require_current_asset(
         || channels != binding.channel_count
     {
         return Err(stale(
-            "受管输入描述或硬件版本已改变，需要重新确认 CPAL 绑定",
+            "输入设备配置或硬件版本已改变，请重新确认绑定",
         ));
     }
     Ok(())
@@ -339,7 +454,7 @@ fn hardware_signature(asset: &ManagedInputAsset) -> Result<String> {
 fn native_geometry(asset: &ManagedInputAsset) -> Result<(u32, u16)> {
     let rate = asset.descriptor.sample_rate_hz;
     if rate < 1.0 || rate > f64::from(u32::MAX) || rate.fract() != 0.0 {
-        return Err(invalid("受管输入采样率无法由 CPAL 精确表示"));
+        return Err(invalid("受管输入采样率无效"));
     }
     Ok((rate as u32, asset.descriptor.input_channels))
 }
@@ -350,16 +465,16 @@ pub(crate) fn exact_device<'a>(
     id: &str,
 ) -> Result<&'a InputDevice> {
     if !endpoint_text(id, MAX_DEVICE_ID_BYTES) {
-        return Err(invalid("请显式指定有效的 CPAL 设备 ID"));
+        return Err(invalid("请指定有效的输入设备 ID"));
     }
     let mut matches = catalog
         .iter()
         .filter(|device| device.host == host && device.id == id);
     let device = matches
         .next()
-        .ok_or_else(|| stale("当前 CPAL 枚举中找不到指定 host 和 ID 的输入设备"))?;
+        .ok_or_else(|| stale("当前系统设备列表中未找到所选输入设备"))?;
     if matches.next().is_some() {
-        return Err(stale("当前 CPAL 枚举返回重复的输入设备 ID"));
+        return Err(stale("当前系统设备列表返回重复的输入设备 ID"));
     }
     Ok(device)
 }
@@ -381,7 +496,7 @@ pub(crate) fn matching_formats(
         .map(|format| format.sample_format.as_str())
         .collect();
     if formats.is_empty() {
-        return Err(stale("此 CPAL 输入不支持受管输入的确切采样率和物理通道数"));
+        return Err(stale("所选系统设备不支持当前采样率和物理通道数"));
     }
     Ok(formats.into_iter().map(str::to_owned).collect())
 }
@@ -435,7 +550,7 @@ fn read_record(db: &Connection, machine: &str, hardware_id: i64) -> Result<Optio
     let host = match host.as_str() {
         "WASAPI" => HostKind::Wasapi,
         "ASIO" => HostKind::Asio,
-        _ => return Err(db_error("本机 CPAL 绑定记录的 host 无效")),
+        _ => return Err(db_error("本机设备绑定记录的驱动类型无效")),
     };
     let sample_formats: Vec<String> = serde_json::from_str(&formats_json).map_err(db_error)?;
     if hardware_revision == 0
@@ -451,7 +566,7 @@ fn read_record(db: &Connection, machine: &str, hardware_id: i64) -> Result<Optio
             .all(|format| native_sample_format(format))
         || sample_formats.windows(2).any(|pair| pair[0] >= pair[1])
     {
-        return Err(db_error("本机 CPAL 绑定记录无效"));
+        return Err(db_error("本机设备绑定记录无效"));
     }
     Ok(Some(NativeBinding {
         hardware_id: hardware_id as u64,
@@ -511,7 +626,7 @@ fn require_schema(conn: &Connection, writable: bool) -> Result<()> {
     }
     Err((
         "NATIVE_BINDING_SCHEMA",
-        "文件不是受支持的本机 CPAL 绑定数据库".into(),
+        "文件不是受支持的本机设备绑定数据库".into(),
     ))
 }
 
@@ -548,7 +663,7 @@ fn stale(message: &str) -> BindingError {
 fn db_error(error: impl std::fmt::Display) -> BindingError {
     (
         "NATIVE_BINDING_DATABASE",
-        format!("无法访问本机 CPAL 绑定：{error}"),
+        format!("无法访问本机设备绑定：{error}"),
     )
 }
 
@@ -840,5 +955,88 @@ mod tests {
         assert_eq!(new.binding_revision, 3);
         assert_ne!(first.hardware_signature, new.hardware_signature);
         assert_eq!(other.binding_revision(HARDWARE).unwrap(), Some(1));
+    }
+
+    #[test]
+    fn calibration_revision_advance_preserves_matching_native_binding() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("develop_cpal_bindings.db");
+        let store = NativeBindingStore {
+            sidecar: &path,
+            fingerprint: machine_a,
+        };
+        let config = install_managed_schema();
+        let request = BindNativeInput {
+            hardware_id: HARDWARE,
+            expected_hardware_revision: HARDWARE_REVISION,
+            expected_binding_revision: None,
+            host: HostKind::Wasapi,
+            device_id: "endpoint-a".into(),
+        };
+        let catalog = [endpoint(HostKind::Wasapi, "endpoint-a", "I16")];
+        let original = store.bind(&config, &request, &catalog).unwrap();
+
+        config
+            .execute(
+                "UPDATE managed_audio_input_table SET hardware_revision = hardware_revision + 1",
+                [],
+            )
+            .unwrap();
+        let updated_asset = crate::develop_managed_inputs::read_by_hardware_id(&config, HARDWARE)
+            .unwrap()
+            .unwrap();
+        let preserved = store
+            .preserve_after_calibration(&updated_asset, HARDWARE_REVISION)
+            .unwrap()
+            .expect("calibration revision bump should preserve existing native binding");
+        assert_eq!(preserved.hardware_revision, HARDWARE_REVISION + 1);
+        assert_eq!(preserved.binding_revision, original.binding_revision + 1);
+        assert_eq!(
+            store.current(&config, HARDWARE).unwrap().unwrap(),
+            preserved
+        );
+
+        #[cfg(feature = "production-audio")]
+        {
+            let hold = store.hold_current(&config, HARDWARE, &preserved).unwrap();
+            config
+                .execute(
+                    "UPDATE managed_audio_input_table SET hardware_revision = hardware_revision + 1",
+                    [],
+                )
+                .unwrap();
+            let next_asset =
+                crate::develop_managed_inputs::read_by_hardware_id(&config, HARDWARE)
+                    .unwrap()
+                    .unwrap();
+            let committed = store
+                .commit_held_for_calibration(hold, &next_asset, &preserved)
+                .unwrap();
+            assert_eq!(committed.hardware_revision, HARDWARE_REVISION + 2);
+            assert_eq!(committed.binding_revision, preserved.binding_revision + 1);
+            assert_eq!(
+                store.current(&config, HARDWARE).unwrap().unwrap(),
+                committed
+            );
+        }
+
+        // An unexpected descriptor change must still fail validation.
+        config
+            .execute(
+                "UPDATE managed_audio_input_table SET descriptor_device_name='更换声卡', hardware_revision=hardware_revision+1",
+                [],
+            )
+            .unwrap();
+        let mismatched = crate::develop_managed_inputs::read_by_hardware_id(&config, HARDWARE)
+            .unwrap()
+            .unwrap();
+        assert!(store
+            .preserve_after_calibration(&mismatched, HARDWARE_REVISION + 2)
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            store.current(&config, HARDWARE).unwrap_err().0,
+            "NATIVE_BINDING_STALE"
+        );
     }
 }

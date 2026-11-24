@@ -1,14 +1,30 @@
-.develop-plc-standby { display: grid; gap: 5px; }
+.develop-plc-standby { position: relative; display: grid; gap: 5px; }
 .develop-plc-standby p { margin: 0; }
+.develop-plc-standby-badge {
+  position: absolute;
+  top: -22px;
+  right: 0;
+  max-width: 240px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 1px 6px;
+  border-radius: 3px;
+  font-size: 11px;
+  background: var(--ind-surface-subtle, #f5f7fa);
+  border: 1px solid var(--ind-border-subtle, #e2e8f0);
+  color: var(--ind-muted, #526075);
+}
+.develop-plc-standby-badge.error { color: #991b1b; background: var(--ind-ng-soft, #fef2f2); border-color: var(--ind-ng-border, #fecaca); }
 .develop-plc-stations { display: grid; gap: 6px; max-height: 320px; overflow-y: auto; }
-.develop-plc-station { border: 1px solid #dbe4ed; border-radius: 6px; padding: 7px 9px; background: #f8fbfe; min-width: 0; }
-.develop-plc-station-header { display: flex; justify-content: space-between; gap: 8px; }
-.develop-plc-station-header strong { overflow-wrap: anywhere; }
-.develop-plc-station-header [role="status"] { flex: none; color: #405f7c; font-size: 12px; }
-.develop-plc-station > p { color: #5b7184; font-size: 12px; }
-.develop-plc-workorder { display: grid; gap: 3px; margin-top: 4px; font-size: 12px; color: #5b7184; }
+.develop-plc-station { border: 1px solid var(--ind-border, #c5d1df); border-left: 3px solid #64748b; border-radius: 5px; padding: 6px 8px; background: var(--ind-surface-subtle, #f5f7fa); min-width: 0; }
+.develop-plc-station-header { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.develop-plc-station-header strong { overflow-wrap: anywhere; color: var(--ind-ink, #152033); font-size: 12px; }
+.develop-plc-station-header [role="status"] { flex: none; padding: 1px 6px; border-radius: 3px; background: var(--ind-accent-soft, #e8f0fe); border: 1px solid #bfdbfe; color: var(--ind-accent, #1d5fd6); font-size: 11px; font-weight: 700; }
+.develop-plc-station > p { color: var(--ind-muted, #526075); font-size: 11px; }
+.develop-plc-workorder { display: grid; gap: 3px; margin-top: 4px; font-size: 11px; color: var(--ind-muted, #526075); }
 .develop-plc-workorder span { display: grid; grid-template-columns: 80px minmax(0, 1fr); align-items: center; gap: 8px; }
-.develop-plc-workorder strong { display: block; min-height: 21px; padding: 2px 7px; border: 1px solid #e1e8ec; border-radius: 4px; background: #fff; color: #405f7c; font-weight: 400; overflow-wrap: anywhere; }
+.develop-plc-workorder strong { display: block; min-height: 20px; padding: 2px 6px; border: 1px solid var(--ind-border, #c5d1df); border-radius: 4px; background: #fff; color: var(--ind-ink, #152033); font-family: 'Cascadia Mono', 'Consolas', 'Segoe UI', monospace; font-size: 11px; font-weight: 600; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
 /* Keep the two selected workorders and controls visible at the reference size. */
 .develop-test-layout .test-config-list { height: 85px; }
 .develop-workorder-disclosure > summary, .develop-config-disclosure > summary {

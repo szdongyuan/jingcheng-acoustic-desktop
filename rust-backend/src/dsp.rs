@@ -148,7 +148,7 @@ fn periodic_hann(size: usize, index: usize) -> f64 {
     }
 }
 
-pub(crate) struct StftWindow {
+pub struct StftWindow {
     fft: Arc<dyn Fft<f64>>,
     weights: Vec<f64>,
     weight_sum: f64,
@@ -158,7 +158,7 @@ pub(crate) struct StftWindow {
 
 impl StftWindow {
     /// Compute one complete window from already validated samples.
-    pub(crate) fn levels(&mut self, samples: &[f64]) -> impl Iterator<Item = f64> + '_ {
+    pub fn levels(&mut self, samples: &[f64]) -> impl Iterator<Item = f64> + '_ {
         assert_eq!(samples.len(), self.weights.len());
         for ((bin, &sample), &weight) in self.buffer.iter_mut().zip(samples).zip(&self.weights) {
             *bin = Complex::new(sample * weight, 0.0);
@@ -168,6 +168,11 @@ impl StftWindow {
         self.buffer[..self.weights.len() / 2 + 1]
             .iter()
             .map(|bin| 20.0 * (bin.norm() / self.weight_sum).max(MAGNITUDE_FLOOR).log10())
+    }
+
+    pub fn levels_into(&mut self, samples: &[f64], out: &mut Vec<f64>) {
+        out.clear();
+        out.extend(self.levels(samples));
     }
 }
 
@@ -425,7 +430,7 @@ impl DspEngine {
         Self::default()
     }
 
-    pub(crate) fn stft_window(&mut self, size: usize) -> StftWindow {
+    pub fn stft_window(&mut self, size: usize) -> StftWindow {
         let fft = self.planner.plan_fft_forward(size);
         let scratch = vec![Complex::new(0.0, 0.0); fft.get_inplace_scratch_len()];
         let weights: Vec<f64> = (0..size).map(|i| periodic_hann(size, i)).collect();
@@ -750,10 +755,30 @@ impl OctaveFilterBank {
             .len()
             .checked_add(pad * 2)
             .ok_or(DspError::AllocationFailed)?;
-        let mut extended = Vec::new();
-        extended
+        let mut source_extended = Vec::new();
+        source_extended
             .try_reserve_exact(size)
             .map_err(|_| DspError::AllocationFailed)?;
+        for index in (1..=pad).rev() {
+            source_extended.push(2.0 * samples[0] - samples[index]);
+        }
+        source_extended.extend_from_slice(samples);
+        let last = samples.len() - 1;
+        for index in 0..pad {
+            source_extended.push(2.0 * samples[last] - samples[last - 1 - index]);
+        }
+        if source_extended[..pad]
+            .iter()
+            .chain(&source_extended[size - pad..])
+            .any(|x| !x.is_finite())
+        {
+            return Err(DspError::NumericalInstability);
+        }
+        let first = source_extended[0];
+        let mut work = Vec::new();
+        work.try_reserve_exact(size)
+            .map_err(|_| DspError::AllocationFailed)?;
+        work.resize(size, 0.0);
         let mut frequencies = Vec::new();
         let mut levels_db = Vec::new();
         frequencies
@@ -763,59 +788,16 @@ impl OctaveFilterBank {
             .try_reserve_exact(self.bands.len())
             .map_err(|_| DspError::AllocationFailed)?;
         for band in &self.bands {
-            extended.clear();
-            for index in (1..=pad).rev() {
-                extended.push(2.0 * samples[0] - samples[index]);
-            }
-            for block in samples.chunks(4096) {
-                if cancelled() {
-                    return Err(DspError::Cancelled);
-                }
-                extended.extend_from_slice(block);
-            }
-            let last = samples.len() - 1;
-            for index in 0..pad {
-                extended.push(2.0 * samples[last] - samples[last - 1 - index]);
-            }
-            if extended[..pad]
-                .iter()
-                .chain(&extended[size - pad..])
-                .any(|x| !x.is_finite())
-            {
-                return Err(DspError::NumericalInstability);
-            }
-            let first = extended[0];
-            filter_sos(&mut extended, &band.sections, first, cancelled)?;
-            let final_value = *extended.last().unwrap();
-            filter_sos_blocks(
-                extended
-                    .rchunks_mut(4096)
-                    .map(|block| block.iter_mut().rev()),
-                &band.sections,
-                final_value,
+            let level = evaluate_octave_band(
+                band,
+                &source_extended,
+                &mut work,
+                first,
+                pad,
+                samples.len(),
+                weighting,
                 cancelled,
             )?;
-            let mut sum = 0.0;
-            for block in extended[pad..pad + samples.len()].chunks(4096) {
-                if cancelled() {
-                    return Err(DspError::Cancelled);
-                }
-                for &value in block {
-                    sum += value * value;
-                }
-            }
-            if !sum.is_finite() {
-                return Err(DspError::NumericalInstability);
-            }
-            let rms = (sum / samples.len() as f64).sqrt();
-            let level = if rms <= 0.0 {
-                f64::NEG_INFINITY
-            } else {
-                20.0 * rms.log10() + weight_db(band.center, weighting)
-            };
-            if level.is_nan() || level == f64::INFINITY {
-                return Err(DspError::NumericalInstability);
-            }
             frequencies.push(band.center);
             levels_db.push(level);
         }
@@ -824,6 +806,171 @@ impl OctaveFilterBank {
             levels_db,
         })
     }
+
+    /// Parallel counterpart of `compute_cancellable` for `Sync` cancellation
+    /// callbacks. Produces bit-for-bit identical output in original band order.
+    pub(crate) fn compute_cancellable_sync(
+        &self,
+        samples: &[f64],
+        weighting: &str,
+        cancelled: &(impl Fn() -> bool + Sync),
+    ) -> Result<Spectrum, DspError> {
+        if self.bands.len() < 4 || samples.len() < 16_384 {
+            return self.compute_cancellable(samples, weighting, cancelled);
+        }
+        let workers = std::thread::available_parallelism()
+            .map(|count| count.get())
+            .unwrap_or(1)
+            .clamp(1, 8)
+            .min(self.bands.len());
+        if workers <= 1 {
+            return self.compute_cancellable(samples, weighting, cancelled);
+        }
+        if cancelled() {
+            return Err(DspError::Cancelled);
+        }
+        if !matches!(weighting, "A" | "C" | "Z") {
+            return Err(DspError::InvalidWeighting);
+        }
+        for block in samples.chunks(4096) {
+            if cancelled() {
+                return Err(DspError::Cancelled);
+            }
+            valid_samples(block)?;
+        }
+        let pad = 27usize.min(samples.len() - 1);
+        let size = samples
+            .len()
+            .checked_add(pad * 2)
+            .ok_or(DspError::AllocationFailed)?;
+        let mut source_extended = Vec::new();
+        source_extended
+            .try_reserve_exact(size)
+            .map_err(|_| DspError::AllocationFailed)?;
+        for index in (1..=pad).rev() {
+            source_extended.push(2.0 * samples[0] - samples[index]);
+        }
+        source_extended.extend_from_slice(samples);
+        let last = samples.len() - 1;
+        for index in 0..pad {
+            source_extended.push(2.0 * samples[last] - samples[last - 1 - index]);
+        }
+        if source_extended[..pad]
+            .iter()
+            .chain(&source_extended[size - pad..])
+            .any(|x| !x.is_finite())
+        {
+            return Err(DspError::NumericalInstability);
+        }
+        let first = source_extended[0];
+        let sample_len = samples.len();
+        let abort = std::sync::atomic::AtomicBool::new(false);
+        let chunk_size = self.bands.len().div_ceil(workers);
+        let chunk_results: Vec<Result<Vec<(f64, f64)>, DspError>> = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(workers);
+            for bands_chunk in self.bands.chunks(chunk_size) {
+                let source_ref = &source_extended;
+                let abort_ref = &abort;
+                handles.push(scope.spawn(move || {
+                    let mut work = Vec::new();
+                    work.try_reserve_exact(size)
+                        .map_err(|_| DspError::AllocationFailed)?;
+                    work.resize(size, 0.0);
+                    let mut out = Vec::with_capacity(bands_chunk.len());
+                    let check = || abort_ref.load(std::sync::atomic::Ordering::Relaxed) || cancelled();
+                    for band in bands_chunk {
+                        match evaluate_octave_band(
+                            band,
+                            source_ref,
+                            &mut work,
+                            first,
+                            pad,
+                            sample_len,
+                            weighting,
+                            &check,
+                        ) {
+                            Ok(level) => out.push((band.center, level)),
+                            Err(err) => {
+                                abort_ref.store(true, std::sync::atomic::Ordering::Relaxed);
+                                return Err(err);
+                            }
+                        }
+                    }
+                    Ok(out)
+                }));
+            }
+            handles
+                .into_iter()
+                .map(|handle| {
+                    handle
+                        .join()
+                        .unwrap_or(Err(DspError::NumericalInstability))
+                })
+                .collect()
+        });
+        let mut frequencies = Vec::new();
+        let mut levels_db = Vec::new();
+        frequencies
+            .try_reserve_exact(self.bands.len())
+            .map_err(|_| DspError::AllocationFailed)?;
+        levels_db
+            .try_reserve_exact(self.bands.len())
+            .map_err(|_| DspError::AllocationFailed)?;
+        for chunk in chunk_results {
+            for (center, level) in chunk? {
+                frequencies.push(center);
+                levels_db.push(level);
+            }
+        }
+        Ok(Spectrum {
+            frequencies,
+            levels_db,
+        })
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_octave_band(
+    band: &OctaveBand,
+    source_extended: &[f64],
+    work: &mut [f64],
+    first: f64,
+    pad: usize,
+    sample_len: usize,
+    weighting: &str,
+    cancelled: &impl Fn() -> bool,
+) -> Result<f64, DspError> {
+    work.copy_from_slice(source_extended);
+    filter_sos(work, &band.sections, first, cancelled)?;
+    let final_value = *work.last().unwrap();
+    filter_sos_blocks(
+        work.rchunks_mut(4096).map(|block| block.iter_mut().rev()),
+        &band.sections,
+        final_value,
+        cancelled,
+    )?;
+    let mut sum = 0.0;
+    for block in work[pad..pad + sample_len].chunks(4096) {
+        if cancelled() {
+            return Err(DspError::Cancelled);
+        }
+        for &value in block {
+            sum += value * value;
+        }
+    }
+    if !sum.is_finite() {
+        return Err(DspError::NumericalInstability);
+    }
+    let rms = (sum / sample_len as f64).sqrt();
+    let level = if rms <= 0.0 {
+        f64::NEG_INFINITY
+    } else {
+        20.0 * rms.log10() + weight_db(band.center, weighting)
+    };
+    if level.is_nan() || level == f64::INFINITY {
+        return Err(DspError::NumericalInstability);
+    }
+    Ok(level)
 }
 
 /// SciPy's butter(4, [low, high], fs=rate, output="sos"):
@@ -1070,6 +1217,31 @@ fn octave_processing_can_cancel_between_filter_blocks() {
 
 #[cfg(test)]
 #[test]
+fn octave_parallel_matches_sequential_bit_for_bit() {
+    let bank = OctaveFilterBank::new(48_000.0).unwrap();
+    let samples: Vec<f64> = (0..48_000)
+        .map(|i| {
+            let t = i as f64 / 48_000.0;
+            0.3 * (2.0 * PI * 1000.0 * t).sin() + 0.15 * (2.0 * PI * 250.0 * t).cos()
+        })
+        .collect();
+    let seq = bank.compute_cancellable(&samples, "A", &|| false).unwrap();
+    let par = bank
+        .compute_cancellable_sync(&samples, "A", &|| false)
+        .unwrap();
+    assert_eq!(seq.frequencies, par.frequencies);
+    assert_eq!(seq.levels_db.len(), par.levels_db.len());
+    for (a, b) in seq.levels_db.iter().zip(&par.levels_db) {
+        assert_eq!(a.to_bits(), b.to_bits());
+    }
+    assert_eq!(
+        bank.compute_cancellable_sync(&samples, "A", &|| true),
+        Err(DspError::Cancelled)
+    );
+}
+
+#[cfg(test)]
+#[test]
 fn octave_processing_rejects_overflow_in_the_last_samples_filter_state() {
     let identity = SosSection {
         b: [1.0, 0.0, 0.0],
@@ -1086,6 +1258,15 @@ fn octave_processing_rejects_overflow_in_the_last_samples_filter_state() {
     );
 }
 
+struct WeightedPlanCache {
+    len: usize,
+    forward: Arc<dyn Fft<f64>>,
+    inverse: Arc<dyn Fft<f64>>,
+    gains: Vec<f64>,
+    buffer: Vec<Complex<f64>>,
+    scratch: Vec<Complex<f64>>,
+}
+
 /// Stateful exponential pressure-squared detector. A/C weighting is applied
 /// to each individual block as in the current Python implementation.
 pub struct SplDetector {
@@ -1094,6 +1275,7 @@ pub struct SplDetector {
     weighting: String,
     alpha: f64,
     state: Option<f64>,
+    weighted_cache: Option<WeightedPlanCache>,
 }
 
 impl SplDetector {
@@ -1108,6 +1290,7 @@ impl SplDetector {
             weighting: weighting.to_owned(),
             alpha: 1.0 - (-1.0 / (rate * time_constant)).exp(),
             state: None,
+            weighted_cache: None,
         })
     }
 
@@ -1116,14 +1299,72 @@ impl SplDetector {
             return Ok(f64::NEG_INFINITY);
         }
         valid_samples(samples)?;
-        let weighted = self
-            .engine
-            .frequency_weighted(samples, self.rate, &self.weighting);
-        let initial =
-            || weighted.iter().map(|value| value * value).sum::<f64>() / weighted.len() as f64;
-        let mut state = self.state.unwrap_or_else(initial);
-        for value in weighted {
-            state = self.alpha * value * value + (1.0 - self.alpha) * state;
+        let size = samples.len();
+        let mut state = if matches!(self.weighting.as_str(), "A" | "C") {
+            let need_rebuild = self
+                .weighted_cache
+                .as_ref()
+                .is_none_or(|cache| cache.len != size);
+            if need_rebuild {
+                let forward = self.engine.planner.plan_fft_forward(size);
+                let inverse = self.engine.planner.plan_fft_inverse(size);
+                let scratch_len = forward
+                    .get_inplace_scratch_len()
+                    .max(inverse.get_inplace_scratch_len());
+                let mut gains = Vec::with_capacity(size);
+                for i in 0..size {
+                    let frequency = i.min(size - i) as f64 * self.rate / size as f64;
+                    gains.push(10.0_f64.powf(weight_db(frequency, &self.weighting) / 20.0));
+                }
+                self.weighted_cache = Some(WeightedPlanCache {
+                    len: size,
+                    forward,
+                    inverse,
+                    gains,
+                    buffer: vec![Complex::new(0.0, 0.0); size],
+                    scratch: vec![Complex::new(0.0, 0.0); scratch_len],
+                });
+            }
+            let cache = self.weighted_cache.as_mut().expect("initialized above");
+            for (slot, &sample) in cache.buffer.iter_mut().zip(samples) {
+                *slot = Complex::new(sample, 0.0);
+            }
+            cache
+                .forward
+                .process_with_scratch(&mut cache.buffer, &mut cache.scratch);
+            for (bin, &gain) in cache.buffer.iter_mut().zip(&cache.gains) {
+                *bin *= gain;
+            }
+            cache
+                .inverse
+                .process_with_scratch(&mut cache.buffer, &mut cache.scratch);
+            let denom = size as f64;
+            let initial_sum = cache
+                .buffer
+                .iter()
+                .map(|c| {
+                    let v = c.re / denom;
+                    v * v
+                })
+                .sum::<f64>();
+            let mut next_state = self.state.unwrap_or(initial_sum / denom);
+            for c in &cache.buffer {
+                let value = c.re / denom;
+                next_state = self.alpha * value * value + (1.0 - self.alpha) * next_state;
+            }
+            next_state
+        } else {
+            let denom = size as f64;
+            let mut next_state = self.state.unwrap_or_else(|| {
+                samples.iter().map(|&value| value * value).sum::<f64>() / denom
+            });
+            for &value in samples {
+                next_state = self.alpha * value * value + (1.0 - self.alpha) * next_state;
+            }
+            next_state
+        };
+        if state < 0.0 && state > -1e-24 {
+            state = 0.0;
         }
         self.state = Some(state);
         Ok(if state <= 0.0 {
@@ -1135,5 +1376,32 @@ impl SplDetector {
 
     pub fn reset(&mut self) {
         self.state = None;
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn cached_spl_detector_matches_direct_frequency_weighted_across_chunks_and_resizes() {
+    for weighting in ["A", "C", "Z"] {
+        let mut detector = SplDetector::new(48_000.0, weighting, 0.125).unwrap();
+        let mut engine = DspEngine::new();
+        let alpha = 1.0 - (-1.0_f64 / (48_000.0 * 0.125)).exp();
+        let mut ref_state: Option<f64> = None;
+        for chunk_len in [2400usize, 2400, 1200, 2400] {
+            let samples: Vec<f64> = (0..chunk_len)
+                .map(|i| 0.25 * (2.0 * PI * 1000.0 * i as f64 / 48_000.0).sin())
+                .collect();
+            let got = detector.process(&samples).unwrap();
+            let weighted = engine.frequency_weighted(&samples, 48_000.0, weighting);
+            let mut s = ref_state.unwrap_or_else(|| {
+                weighted.iter().map(|v| v * v).sum::<f64>() / weighted.len() as f64
+            });
+            for v in weighted {
+                s = alpha * v * v + (1.0 - alpha) * s;
+            }
+            ref_state = Some(s);
+            let expected = 10.0 * (s / REF_PRESSURE.powi(2)).log10();
+            assert!((got - expected).abs() < 1e-12, "{weighting} {chunk_len}: {got} vs {expected}");
+        }
     }
 }

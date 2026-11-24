@@ -1,42 +1,33 @@
 # 精诚电机 - 声学检测系统
 
-> 开发计划与进度追踪见 [Roadmap Issue](../../issues/1)
+基于 **Electron 39 + React 19 + TypeScript + Rust (`jingchen-backend` / CPAL)** 的电机声学与振动工业检测桌面应用（已完成从原版 PyQt6 架构的全量重构）。
 
-## 已完成
+## 目录结构
 
-### 应用框架
-- PyQt6 主窗口与标签页导航（测试 / 数据管理 / 配置 / 硬件）
-- 事件总线模块间通信（EventBus 信号机制）
-- 全局样式与状态栏
-- 日志系统（滚动文件日志 + UI 日志面板）
-- SQLite 数据库 ORM（Peewee）与自动建表
+- `desktop/`：Electron 主进程、Preload IPC 桥、React 19 工业精密浅灰界面、TypeScript 类型检查与 Playwright／Node 测试。
+- `rust-backend/`：Rust 侧车后端（CPAL WASAPI/ASIO 音频采集与实时前缀完整性校验、DSP 声学／振动计算、S7 PLC 控制、SQLite 配置与运行库读写、Excel/ZIP 导出、本地 AI 执行与回放），内含自研补丁 `vendor/cpal`。
+- `assets/`：应用图标及静态品牌资源。
+- `scripts/`：独立硬件验收及已删音频保守恢复脚本（仅依赖 Python 3.12+ 标准库）。
+- `MIGRATION.md` & `desktop/README.md`：重构功能清单、Windows 构建环境要求与验收命令说明。
 
-### 硬件选择
-- 声卡设备枚举（支持 ASIO）
-- 输入 / 监听设备选择与持久化
-- Host API 分组显示
-- 设备变更通知其他模块
+## 开发、构建与测试
 
-### 输入校准
-- 标准声压级选择（94 dB / 114 dB）
-- 通道选择与录音
-- 平均声压级计算与偏差显示
+在仓库根目录启动 PowerShell，设置 `LIBCLANG_PATH`（LLVM `libclang.dll` 目录）与 `CPAL_ASIO_DIR`（ASIO SDK 根目录）后执行：
 
-### 测试配置管理
-- 配置 CRUD（新建 / 删除 / 列表 / 加载）
-- 全局参数编辑（采样率、分析时长、录音时长等）
-- 按通道独立配置（STFT、SPL、FFT 频段限值、1/3 倍频程限值）
-- 折叠分组面板
-- 输入校验与约束（上下限联动、浮点数限制）
-- 配置持久化到数据库
+```powershell
+# 1. 构建与测试 Rust 侧车（含 WASAPI / ASIO）
+cargo build --locked --manifest-path .\rust-backend\Cargo.toml --features production-audio
+cargo test --locked --manifest-path .\rust-backend\Cargo.toml --features production-audio --lib --bin jingchen-backend
+cargo test --locked --manifest-path .\rust-backend\Cargo.toml --features production-audio --tests
 
-### 测试页面布局
-- 工单输入面板
-- 测试控制面板（启动 / 停止 / 手动判定）
-- 结果展示面板（PASS/FAIL、AI 评分、SPL 值）
-- 分析图表占位（频谱 / STFT / SPL / 倍频程）
-- 视频画面占位
-- 模拟测试流程（TestService demo）
+# 2. 构建、单元测试与端到端验收桌面端（含真实董源声卡的测试务必单 worker 串行运行）
+npm --prefix .\desktop ci
+npm --prefix .\desktop run build
+npm --prefix .\desktop test
+npx --prefix .\desktop playwright test tests/develop-fault-types.spec.cjs tests/develop-dongyuan.spec.cjs tests/develop-full-random-e2e.spec.cjs --workers=1 --reporter=line
+```
+
+## 业务说明
 
 ### 可选 AI 合格分数阈值
 

@@ -6,6 +6,7 @@ import {
   dashboardPanelTitles, parseDashboardLayout, parseDevelopDashboardLayout, resolveDashboardChannel,
   type DashboardLayout, type DashboardPanel, type DashboardPhysicalChannel,
 } from './dashboardLayout';
+import { stftScoreMetrics, vibrationFrequencyMetrics, vibrationPulseMetrics } from './vibrationMetrics';
 
 export type HistoricalDashboardSelection = {
   runId: string;
@@ -27,6 +28,7 @@ export type HistoricalDashboardPanel = {
   channel: number | null;
   channelLabel: string | null;
   plot: HistoricalDashboardPlot | null;
+  metricPills?: string[];
 };
 export type DevelopHistoricalDashboard = {
   runId: string;
@@ -206,6 +208,36 @@ function plotFor(
   }
 }
 
+function panelMetricPills(panel: DashboardPanel, charts: Record<string, unknown> | null): string[] {
+  if (!charts) return [];
+  if (panel.type === 'stft' || panel.type === 'vibration_stft') {
+    return stftScoreMetrics(dictionary(charts.stft_score)?.summary_score);
+  }
+  const vibration = dictionary(charts.vibration);
+  if (!vibration) return [];
+  if (panel.type === 'vibration_frequency_stability') {
+    const x = orderedAxis(vibration.frequency_times_sec);
+    if (!x) return [];
+    const fundamental = samples(vibration.fundamental_frequency_values_hz, x.length) ?? [];
+    const dominant = samples(vibration.dominant_frequency_values_hz, x.length) ?? [];
+    return vibrationFrequencyMetrics(fundamental, dominant);
+  }
+  if (panel.type === 'vibration_pulse') {
+    const x = orderedAxis(vibration.times_sec);
+    if (!x) return [];
+    const rms = samples(vibration.rms_values, x.length) ?? [];
+    const peak = samples(vibration.peak_values, x.length) ?? [];
+    return vibrationPulseMetrics(
+      rms,
+      peak,
+      finite(vibration.overall_rms) ? vibration.overall_rms : null,
+      finite(vibration.overall_peak) ? vibration.overall_peak : null,
+      finite(vibration.overall_crest_factor) ? vibration.overall_crest_factor : null,
+    );
+  }
+  return [];
+}
+
 export function parseDevelopHistoricalDashboard(
   raw: unknown, expected: HistoricalDashboardSelection,
 ): DevelopHistoricalDashboard | null {
@@ -238,10 +270,14 @@ export function parseDevelopHistoricalDashboard(
   const panels: HistoricalDashboardPanel[] = (layout?.panels ?? []).map(panel => {
     const title = dashboardPanelTitles[panel.type];
     const channel = resolveDashboardChannel(panel, physical) ?? null;
-    const plot = channel === null ? null : plotFor(panel, title, dictionary(charts?.[String(channel)]));
+    const channelCharts = channel === null ? null : dictionary(charts?.[String(channel)]);
+    const plot = channelCharts ? plotFor(panel, title, channelCharts) : null;
     const channelLabel = channel === null ? null : text(labels?.[String(channel)]) ?? '通道 ' + (channel + 1);
     if (plot) plot.props.viewportKey = [expected.runId, expected.successfulAttemptId, panel.id, channel].join('/');
-    return { panel, title, channel, channelLabel, plot };
+    const metricPills = panelMetricPills(panel, channelCharts);
+    return metricPills.length > 0
+      ? { panel, title, channel, channelLabel, plot, metricPills }
+      : { panel, title, channel, channelLabel, plot };
   });
   return {
     runId: expected.runId,

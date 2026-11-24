@@ -14,3 +14,5 @@ dist/
 packaging/
 release/
 .test-temp-*/
+test-results/
+desktop/test-results/

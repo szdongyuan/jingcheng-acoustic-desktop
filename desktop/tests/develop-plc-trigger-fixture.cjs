@@ -461,6 +461,7 @@ async function runElectron(executable, root, scratch, settings, configs, station
     await chooser.getByRole('button', { name: '确定', exact: true }).click();
     await expect(chooser).toHaveCount(0);
     await navigation.getByRole('button', { name: '硬件', exact: true }).click();
+    await page.getByRole('menuitem', { name: 'PLC硬件', exact: true }).click();
     const connect = page.getByRole('button', { name: '连接所选工位', exact: true });
     await expect(connect).toBeEnabled();
     expect(await status()).toMatchObject({ phase: 'idle', arm_id: null });
@@ -494,6 +495,7 @@ async function runElectron(executable, root, scratch, settings, configs, station
     if (alternating) {
       const observed = await runAlternating({ page, root, scratch, configs, geometry, stations, ready, status });
       await navigation.getByRole('button', { name: '硬件', exact: true }).click();
+      await page.getByRole('menuitem', { name: 'PLC硬件', exact: true }).click();
       await page.getByRole('button', { name: '断开检测连接', exact: true }).click();
       await expect.poll(status, { timeout: 20000 }).toMatchObject({ phase: 'idle', arm_id: null, stations: [] });
       const proof = await verifyAlternating({ page, root, scratch, observed });
@@ -596,6 +598,7 @@ async function runElectron(executable, root, scratch, settings, configs, station
       assert.deepEqual(stations.map(station => station.writes.length), previousWrites, 'no PLC bit or result was written for the busy station');
 
       await navigation.getByRole('button', { name: '硬件', exact: true }).click();
+      await page.getByRole('menuitem', { name: 'PLC硬件', exact: true }).click();
       await page.getByRole('button', { name: '断开检测连接', exact: true }).click();
       let idle;
       await expect.poll(async () => {
@@ -684,6 +687,7 @@ async function main() {
       if (mode !== 'read-only') {
         station.memory.writeInt16BE(0, 72);
         station.setText(84, 15, '');
+        if (alternating) station.setText(192, 36, '');
       }
     }
     if (mode === 'lost') stations[0].loseNextStartAcknowledgement();

@@ -200,6 +200,8 @@ test('camera preview releases a late stream, retries unavailable devices and han
     });
     assert.equal(status(), '摄像头已断开。');
     assert.equal(video().srcObject, null);
+    assert.equal(panel().querySelector('[aria-label="放大视频预览"]'), null);
+    assert.equal(panel().querySelector('[aria-label="恢复视频预览大小"]').disabled, true);
     await retry();
     assert.equal(pending.length, 4);
     const hidden = cameraStream(window);
@@ -209,6 +211,51 @@ test('camera preview releases a late stream, retries unavailable devices and han
     });
     assert.equal(hidden.track.readyState, 'ended');
     assert.equal(video().srcObject, null);
+  });
+});
+
+test('camera preview shrinks and resizes by border drag and resets cleanly with 恢复', async () => {
+  const backend = manualUiBackend(async method => {
+    assert.equal(method, 'test.capture_status');
+    return { ok: true, value: { phase: 'idle', job_id: null } };
+  });
+  await withMountedPage(React.createElement(pages.default), backend, async (document, window) => {
+    const camera = cameraStream(window);
+    cameraFixture(window, async () => camera.stream);
+    await loginDesktop(document, window);
+    assert.equal(document.querySelector('[aria-label="放大视频预览"]'), null);
+    const card = () => document.querySelector('.legacy-video');
+    const restore = () => document.querySelector('[aria-label="恢复视频预览大小"]');
+    const topHandle = () => document.querySelector('[data-testid="video-resize-top"]');
+    const rightHandle = () => document.querySelector('[data-testid="video-resize-right"]');
+    assert.equal(restore().disabled, true);
+    card().getBoundingClientRect = () => ({ left: 0, top: 500, right: 320, bottom: 720, width: 320, height: 220 });
+
+    // Drag top border down by 110px -> shrinks height to 110px.
+    await React.act(async () => {
+      topHandle().dispatchEvent(new window.MouseEvent('pointerdown', { bubbles: true, button: 0, clientX: 100, clientY: 500 }));
+      window.dispatchEvent(new window.MouseEvent('pointermove', { bubbles: true, clientX: 100, clientY: 610 }));
+      window.dispatchEvent(new window.MouseEvent('pointerup', { bubbles: true, clientX: 100, clientY: 610 }));
+    });
+    assert.equal(card().style.height, '110px');
+    assert.equal(restore().disabled, false);
+
+    // Drag right border left to shrink width to 200px.
+    await React.act(async () => {
+      rightHandle().dispatchEvent(new window.MouseEvent('pointerdown', { bubbles: true, button: 0, clientX: 320, clientY: 600 }));
+      window.dispatchEvent(new window.MouseEvent('pointermove', { bubbles: true, clientX: 200, clientY: 600 }));
+      window.dispatchEvent(new window.MouseEvent('pointerup', { bubbles: true, clientX: 200, clientY: 600 }));
+    });
+    assert.equal(card().style.width, '200px');
+    assert.equal(card().style.height, '110px');
+
+    // Click 恢复 -> restores default sizing and keeps camera stream alive.
+    await React.act(async () => restore().click());
+    assert.equal(card().style.width, '');
+    assert.equal(card().style.height, '');
+    assert.equal(restore().disabled, true);
+    assert.equal(camera.track.readyState, 'live');
+    assert.equal(document.querySelector('.legacy-video video[aria-label="摄像头画面"]').srcObject, camera.stream);
   });
 });
 
@@ -1362,35 +1409,264 @@ test('hardware CRUD uses the selected format and never rescans after writes', as
   });
 });
 
-test('develop hardware keeps the device inventory separate from channels, calibration and PLC settings', async () => {
-  const asset = { hardware_id: '5', hardware_revision: '1', alias: '参考输入',
+test('develop topbar splits Hardware into Acquisition Hardware and PLC Hardware menu items', async () => {
+  const chosen = [];
+  const base = {
+    user: { username: 'admin', role: '管理员' }, page: 'test',
+    status: { database: { ready: true, schema: 'develop' }, capabilities: { develop_run_archive: true, process_plc: true } },
+    exportActive: false, userMenuOpen: false, onMenuChange() {}, onPageChange(next) { chosen.push(next); }, onLogout() {}, onUserDialog() {},
+  };
+  await withMountedPage(React.createElement(pages.LegacyTopbar, base), async () => ({}), async (document, window, root) => {
+    const nav = document.querySelector('nav[aria-label="主导航"]');
+    const trigger = nav.querySelector('button.nav-dropdown-trigger');
+    assert.equal(trigger.textContent, '硬件');
+    assert.equal(trigger.getAttribute('aria-expanded'), 'false');
+    assert.equal(document.querySelector('[role="menu"][aria-label="硬件菜单"]'), null);
+    await React.act(async () => trigger.click());
+    const menu = document.querySelector('[role="menu"][aria-label="硬件菜单"]');
+    assert.ok(menu);
+    assert.deepEqual([...menu.querySelectorAll('[role="menuitem"]')].map(item => item.textContent), ['采集硬件', 'PLC硬件']);
+    await React.act(async () => menu.querySelectorAll('[role="menuitem"]')[0].click());
+    assert.deepEqual(chosen, ['devices']);
+    assert.equal(document.querySelector('[role="menu"][aria-label="硬件菜单"]'), null);
+    await React.act(async () => root.render(React.createElement(pages.LegacyTopbar, { ...base, page: 'plc' })));
+    assert.ok(nav.querySelector('button.nav-dropdown-trigger').className.includes('active'));
+    await React.act(async () => nav.querySelector('button.nav-dropdown-trigger').click());
+    await React.act(async () => document.querySelectorAll('[role="menuitem"]')[1].click());
+    assert.deepEqual(chosen, ['devices', 'plc']);
+    await React.act(async () => nav.querySelector('button.nav-dropdown-trigger').click());
+    await React.act(async () => document.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true })));
+    assert.equal(document.querySelector('[role="menu"][aria-label="硬件菜单"]'), null);
+    await React.act(async () => root.render(React.createElement(pages.LegacyTopbar, { ...base, user: { username: 'op', role: '操作员' } })));
+    assert.equal(nav.querySelector('button.nav-dropdown-trigger').disabled, true);
+  });
+});
+
+test('develop hardware splits Acquisition Hardware table from dedicated PLC Hardware page and respects locks and roles', async () => {
+  const asset = { hardware_id: '5', hardware_revision: '1', calibration_revision: '0', alias: '参考输入',
     descriptor: { device_name: '参考输入设备', hostapi_name: 'Windows WASAPI', sample_rate_hz: 48000, input_channels: 2 },
     calibration: { channels: [{ channel_index: 0, trusted: false, correction_db: null },
-      { channel_index: 1, trusted: true, correction_db: -1 }] } };
+      { channel_index: 1, trusted: true, correction_db: 93.97940008672037 }] } };
+  const calls = [];
   const backend = async (method, params) => {
+    calls.push([method, params]);
     if (method === 'devices.managed_inputs') return { inputs: [asset] };
+    if (method === 'devices.channel_workbench_get') return null;
+    if (method === 'devices.channel_workbench_save') return params;
     assert.equal(method, 'devices.native_binding');
     assert.deepEqual(params, { hardware_id: '5' });
     return { state: 'unbound', binding: null, binding_revision: null };
   };
-  const view = role => React.createElement(pages.DevicesPage, { role, factoryLocked: true,
+  const view = (role, section = 'audio') => React.createElement(pages.DevicesPage, { role, section, factoryLocked: true,
     status: { database: { schema: 'develop' }, recording: { phase: 'idle' },
-      capabilities: { develop_native_input_binding: true, develop_managed_input_write: true } },
+      capabilities: {
+        develop_native_input_binding: true,
+        develop_managed_input_write: true,
+        develop_managed_input_remove: true,
+        develop_channel_workbench: true,
+      } },
     plcProduction: React.createElement('button', null, '结束生产接管'),
   });
-  await withMountedPage(view('工程师'), backend, async (document, _window, root) => {
-    const table = document.querySelector('table[aria-label="受管输入设备"]');
+  await withMountedPage(view('工程师', 'audio'), backend, async (document, _window, root) => {
+    const table = document.querySelector('table[aria-label="采集输入硬件"]');
+    assert.ok(table);
     assert.deepEqual([...table.querySelectorAll('th')].map(cell => cell.textContent),
-      ['ID', '别名', '系统设备', '输入通道', '驱动', '采样率', '状态']);
-    assert.equal(document.querySelector('.develop-hardware-form input[placeholder="输入设备别名"]').value, '参考输入');
-    assert.deepEqual([...document.querySelectorAll('.develop-hardware-side h2')].map(heading => heading.textContent),
-      ['输入设备通道', '麦克风输入校准', 'PLC设置']);
-    assert.deepEqual([...document.querySelectorAll('.develop-device-channels li')].map(channel => channel.textContent), ['In1', 'In2']);
-    assert.equal(goldenButton(document, '保存通道校准').disabled, true);
-    assert.equal(goldenButton(document.querySelector('.plc-settings'), '结束生产接管').disabled, false);
-    await React.act(async () => root.render(view('操作员')));
-    assert.equal(document.querySelector('table[aria-label="受管输入设备"]'), null);
+      ['名称', '设备', '通道', '链路量程', '灵敏度', '采集卡量程', '校准', '协议', '采样率', '状态', '操作']);
+    assert.doesNotMatch(document.body.textContent, /回环|输出通道|PLC设置|CPAL/i);
+    assert.equal(document.querySelector('input[aria-label="参考输入 CH1名称"]').value, '参考输入 CH1');
+    assert.equal(document.querySelector('input[aria-label="参考输入 CH1灵敏度"]').value, '1000');
+    assert.equal(document.querySelector('input[aria-label="参考输入 CH1量程"]').value, '1');
+    assert.equal(document.querySelector('button[aria-label="参考输入 CH1校准"]').disabled, true);
+    assert.equal(document.querySelector('tr.audio-blank-row') !== null, true);
+    assert.equal(calls.some(([method]) => method === 'devices.enumerate'), false, 'must not enumerate audio devices while factoryLocked');
+    await React.act(async () => root.render(view('工程师', 'plc')));
+    assert.equal(document.querySelector('table[aria-label="采集输入硬件"]'), null);
+    assert.equal(document.querySelector('.develop-plc-page .plc-settings h2').textContent, 'PLC硬件');
+    assert.equal(goldenButton(document.querySelector('.develop-plc-production-panel'), '结束生产接管').disabled, false);
+    await React.act(async () => root.render(view('操作员', 'audio')));
+    assert.equal(document.querySelector('table[aria-label="采集输入硬件"]'), null);
     assert.doesNotMatch(document.body.textContent, /参考输入/);
+  });
+});
+
+test('acquisition hardware table supports one-click rebind, inline range/sensitivity calibration preserving binding, modal calibration, notes, blank-row add, and column menu', async () => {
+  let asset = {
+    hardware_id: '1', hardware_revision: '26', calibration_revision: '25', alias: '董源 6CH 声卡',
+    descriptor: { device_name: '麦克风 (Dongyuan)', hostapi_name: 'Windows WASAPI', sample_rate_hz: 48000, input_channels: 2 },
+    calibration: {
+      channels: [
+        { channel_index: 0, trusted: true, correction_db: 93.97940008672037 },
+        { channel_index: 1, trusted: false, correction_db: null },
+      ],
+    },
+  };
+  let workbenchDoc = null;
+  let bindingState = {
+    state: 'stale', binding: null, binding_revision: '4',
+    detail: '受管输入描述或硬件版本已改变，需要重新确认设备绑定',
+  };
+  const bindCalls = [];
+  const calCalls = [];
+  const scannedWasapi = [{
+    host: 'Wasapi', id: 'wasapi:dongyuan-1', name: '麦克风 (Dongyuan)',
+    formats: [{ channels: 2, min_sample_rate: 48000, max_sample_rate: 48000, sample_format: 'F32' }],
+  }];
+  const backend = async (method, params) => {
+    if (method === 'devices.managed_inputs') return { inputs: [asset] };
+    if (method === 'devices.channel_workbench_get') return workbenchDoc;
+    if (method === 'devices.channel_workbench_save') {
+      workbenchDoc = params;
+      return params;
+    }
+    if (method === 'devices.native_binding') return bindingState;
+    if (method === 'devices.enumerate') return params.host === 'Wasapi' ? scannedWasapi : [];
+    if (method === 'devices.bind_native_input') {
+      bindCalls.push(params);
+      const nextRev = String(Number(params.expected_binding_revision ?? '0') + 1);
+      bindingState = {
+        state: 'bound',
+        binding_revision: nextRev,
+        binding: {
+          hardware_id: asset.hardware_id, hardware_revision: asset.hardware_revision, binding_revision: nextRev,
+          host: params.host, device_id: params.device_id, device_name: '麦克风 (Dongyuan)',
+          sample_rate_hz: 48000, channel_count: 2, sample_formats: ['F32'],
+        },
+      };
+      return bindingState;
+    }
+    if (method === 'devices.save_managed_calibration') {
+      calCalls.push(params);
+      asset = {
+        ...asset,
+        hardware_revision: String(Number(asset.hardware_revision) + 1),
+        calibration_revision: String(Number(asset.calibration_revision) + 1),
+        calibration: {
+          channels: asset.calibration.channels.map(ch =>
+            ch.channel_index === params.channel_index ? { ...ch, trusted: true, correction_db: params.correction_db } : ch,
+          ),
+        },
+      };
+      if (bindingState.state === 'bound' && bindingState.binding) {
+        bindingState = {
+          ...bindingState,
+          binding: {
+            ...bindingState.binding,
+            hardware_revision: asset.hardware_revision,
+          },
+        };
+      }
+      return { managed_input: asset };
+    }
+    throw new Error(`unexpected ${method}`);
+  };
+  const page = React.createElement(pages.DevicesPage, {
+    role: '管理员', section: 'audio', factoryLocked: false,
+    status: {
+      database: { schema: 'develop' }, recording: { phase: 'idle' },
+      capabilities: {
+        develop_native_input_binding: true,
+        develop_managed_input_write: true,
+        develop_managed_input_remove: true,
+        develop_channel_workbench: true,
+        develop_mic_calibration: true,
+      },
+    },
+  });
+  await withMountedPage(page, backend, async (document, window) => {
+    assert.doesNotMatch(document.body.textContent, /CPAL/i);
+    assert.match(document.body.textContent, /待确认/);
+    const confirmBtn = goldenButton(document, '确认');
+    assert.ok(confirmBtn && !confirmBtn.disabled);
+    await React.act(async () => confirmBtn.click());
+    assert.equal(bindCalls.length, 1);
+    assert.equal(bindCalls[0].expected_hardware_revision, '26');
+    assert.equal(bindCalls[0].expected_binding_revision, '4');
+    assert.match(document.body.textContent, /已映射/);
+    assert.doesNotMatch(document.body.textContent, /待确认|绑定已过期/);
+
+    // Edit card range inline to 2 V -> computes correction_db and keeps binding valid (no second bind call, no stale!)
+    const ch2Row = document.querySelector('tr[aria-label="董源 6CH 声卡 CH2通道行"]');
+    const rangeInput = ch2Row.querySelector('input[aria-label="董源 6CH 声卡 CH2量程"]');
+    await changeImportedField(window, rangeInput, '2');
+    await React.act(async () => {
+      rangeInput.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+    });
+    assert.equal(calCalls.length, 1);
+    assert.equal(calCalls[0].channel_index, 1);
+    assert.ok(Math.abs(calCalls[0].correction_db - 100.0) < 0.05);
+    assert.equal(bindCalls.length, 1, 'calibration must preserve existing binding on the backend without invalidating it');
+    assert.doesNotMatch(document.body.textContent, /待确认|绑定已过期/);
+    assert.match(ch2Row.querySelector('td[data-column="chain-range"]').textContent, /96\.99 dB SPL/);
+
+    // Edit sensitivity inline to 500 mV/Pa -> updates correction_db and preserves binding
+    const sensInput = ch2Row.querySelector('input[aria-label="董源 6CH 声卡 CH2灵敏度"]');
+    await changeImportedField(window, sensInput, '500');
+    await React.act(async () => {
+      sensInput.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+    });
+    assert.equal(calCalls.length, 2);
+    assert.doesNotMatch(document.body.textContent, /待确认|绑定已过期/);
+
+    // Open calibration modal -> waveform, live SPL area, settings sub-view with card range & sensitivity
+    await React.act(async () => document.querySelector('button[aria-label="董源 6CH 声卡 CH2校准"]').click());
+    const dialog = document.querySelector('[role="dialog"][aria-labelledby="audio-calibration-title"]');
+    assert.ok(dialog);
+    assert.ok(dialog.querySelector('canvas.calibration-waveform'));
+    assert.ok(dialog.querySelector('select[aria-label="校准通道"]'));
+    assert.ok(dialog.querySelector('p[aria-label="当前灵敏度"]'));
+    assert.ok(dialog.querySelector('p[aria-label="采集链量程"]'));
+    assert.ok(goldenButton(dialog, '测试录制'));
+    assert.ok(goldenButton(dialog, '重新校准'));
+    await React.act(async () => goldenButton(dialog, '校准设置…').click());
+    assert.equal(dialog.querySelector('h3').textContent, '校准设置');
+    assert.ok(dialog.querySelector('input[aria-label="采集卡量程"]'));
+    assert.ok(dialog.querySelector('input[aria-label="灵敏度"]'));
+    assert.ok(dialog.querySelector('select[aria-label="校准器级别"]'));
+    assert.ok(dialog.querySelector('input[aria-label="频率"]'));
+    assert.ok(dialog.querySelector('input[aria-label="级别修正"]'));
+    assert.ok(dialog.querySelector('input[aria-label="有效录制时长"]'));
+    await React.act(async () => goldenButton(dialog, '应用参数').click());
+    assert.equal(document.querySelector('[role="dialog"][aria-labelledby="audio-calibration-title"]').querySelector('button[aria-label="关闭对话框"]') !== null, true);
+    await React.act(async () => dialog.querySelector('button[aria-label="关闭对话框"]').click());
+    assert.equal(document.querySelector('[role="dialog"][aria-labelledby="audio-calibration-title"]'), null);
+
+    // Right-click data row opens 添加备注 -> opens 通道备注 dialog
+    const ch1Row = document.querySelector('tr[aria-label="董源 6CH 声卡 CH1通道行"]');
+    await React.act(async () => ch1Row.dispatchEvent(new window.MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 40, clientY: 40 })));
+    const dataMenu = document.querySelector('[role="menu"][aria-label="采集硬件行操作"]');
+    assert.ok(dataMenu);
+    await React.act(async () => goldenButton(dataMenu, '添加备注').click());
+    const noteDialog = document.querySelector('[role="dialog"][aria-label="通道备注"]');
+    assert.ok(noteDialog);
+    const noteArea = noteDialog.querySelector('textarea[aria-label="通道备注"]');
+    await React.act(async () => {
+      Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value').set.call(noteArea, '工位A主麦');
+      noteArea.dispatchEvent(new window.Event('input', { bubbles: true }));
+    });
+    await React.act(async () => goldenButton(noteDialog, '应用').click());
+    assert.equal(document.querySelector('[role="dialog"][aria-label="通道备注"]'), null);
+    assert.equal(workbenchDoc.rows[0].sensor_notes, '工位A主麦');
+
+    // Right-click blank row opens 新增输入 -> appends new channel row with defaults (1 V / 1000 mV/Pa)
+    const blankRow = document.querySelector('tr.audio-blank-row');
+    await React.act(async () => blankRow.dispatchEvent(new window.MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 40, clientY: 40 })));
+    const blankMenu = document.querySelector('[role="menu"][aria-label="采集硬件行操作"]');
+    await React.act(async () => goldenButton(blankMenu, '新增输入').click());
+    const addedSens = document.querySelector('input[aria-label="输入 3灵敏度"]');
+    const addedRange = document.querySelector('input[aria-label="输入 3量程"]');
+    assert.equal(addedSens.value, '1000');
+    assert.equal(addedRange.value, '1');
+
+    // Right-click table header opens column visibility menu and toggles optional 启用 column
+    const firstHeader = document.querySelector('table[aria-label="采集输入硬件"] th');
+    await React.act(async () => firstHeader.dispatchEvent(new window.MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 20, clientY: 20 })));
+    const colMenu = document.querySelector('[role="menu"][aria-label="输入列"]');
+    assert.ok(colMenu);
+    const enabledItem = colMenu.querySelector('button[aria-label="启用"]');
+    assert.equal(enabledItem.getAttribute('aria-checked'), 'false');
+    await React.act(async () => enabledItem.click());
+    assert.ok(document.querySelector('table[aria-label="采集输入硬件"] th[data-column="enabled"]'));
+    assert.doesNotMatch(document.body.textContent, /CPAL/i);
   });
 });
 
@@ -8167,5 +8443,944 @@ test('channel metrics keeps stale writes separate from uncertain commits and nev
     await React.act(async () => { goldenButton(dialog, '关闭并刷新').click(); });
     assert.match(document.body.textContent, /核对已保存的设置/);
     assert.equal(document.querySelector('[role=dialog]'), null);
+  });
+});
+
+test('develop dashboard layout v2 editor supports multi-row multi-channel layouts without summary panel', async () => {
+  const { defaultDevelopDashboardLayout } = await server.ssrLoadModule('/src/dashboardLayout.ts');
+  const calls = [];
+  const developStatus = {
+    database: { schema: 'develop' },
+    recording: { phase: 'idle' },
+    capabilities: { config_dashboard_layout_edit: true },
+  };
+  const developConfig = {
+    config_id: 9007199254740992, config_id_exact: dashboardConfigId, config_name: '结果布局验收',
+    record_duration: 5, analysis_duration: 2, analysis_window_offset_ms: 0,
+    allow_incomplete_recording_analysis: 0, updated_time: '2026-11-21 15:00:00',
+  };
+  const backend = async (method, params) => {
+    if (method === 'config.list') return { configs: [developConfig], total: 1, page: 1, page_size: 50 };
+    assert.equal(method, 'config.get');
+    assert.deepEqual(params, { config_id: dashboardConfigId });
+    return { config: developConfig, channels: [], ai_binding: null };
+  };
+  backend.invokeDashboardLayout = async (method, params) => {
+    calls.push([method, params]);
+    if (method === 'config.dashboard_layout_status') {
+      return goldenSuccess(dashboardStatus(defaultDevelopDashboardLayout, 'dev-layout-1', false));
+    }
+    assert.equal(method, 'config.update_dashboard_layout');
+    return goldenSuccess({ ...dashboardStatus(params.layout, 'dev-layout-2', false), changed: true });
+  };
+  const developPage = () => React.createElement(pages.ConfigsPage, { role: '工程师', status: developStatus });
+  await withMountedPage(developPage(), backend, async (document, window) => {
+    await React.act(async () => document.querySelector('[data-testid="dashboard-layout-open"]').click());
+    const dialog = document.querySelector('[data-testid="dashboard-layout-dialog"]');
+    assert.ok(dialog, 'develop layout dialog should open');
+    const field = name => dialog.querySelector('[name="' + name + '"]');
+    const click = name => React.act(async () => audioImportButton(dialog, name).click());
+    const change = (name, value) => changeImportedField(window, field(name), value);
+
+    // Clear existing default panels and arrange 2 columns x 3 rows:
+    // Row 0: Ch1 STFT + Ch2 STFT; Row 1: Ch1 SPL + Ch2 Loudness; Row 2: Ch1 Octave + Ch2 Octave
+    for (const id of ['stft_acoustic', 'spectrum_acoustic', 'octave_acoustic', 'vibration_frequency', 'vibration_pulse']) {
+      await change('panel_id', id);
+      await click('移除面板');
+    }
+    assert.equal(dialog.querySelectorAll('[data-testid="dashboard-layout-panel"]').length, 0);
+    await change('layout_columns', '2');
+    await click('添加行');
+
+    const desired = [
+      ['stft', 'selected_1'], ['stft', 'selected_2'],
+      ['spl', 'selected_1'], ['loudness', 'selected_2'],
+      ['octave', 'selected_1'], ['octave', 'selected_2'],
+    ];
+    for (const [type, channel] of desired) {
+      await change('panel_type', type);
+      await click('添加面板');
+      await change('panel_channel', channel);
+    }
+    assert.equal(dialog.querySelectorAll('[data-testid="dashboard-layout-panel"]').length, 6);
+    await click('保存布局');
+    assert.equal(calls.length, 2);
+    assert.equal(calls[1][0], 'config.update_dashboard_layout');
+    assert.equal(calls[1][1].layout.version, 2);
+    assert.deepEqual(calls[1][1].layout.panels.map(panel => [panel.type, panel.channel, panel.row, panel.column]), [
+      ['stft', 'selected_1', 0, 0], ['stft', 'selected_2', 0, 1],
+      ['spl', 'selected_1', 1, 0], ['loudness', 'selected_2', 1, 1],
+      ['octave', 'selected_1', 2, 0], ['octave', 'selected_2', 2, 1],
+    ]);
+    assert.match(document.body.textContent, /结果展示布局已保存/);
+  });
+});
+
+test('develop configuration opens sub-dialogs directly without false unsaved prompts and selects per-channel metrics', async () => {
+  const { defaultDevelopDashboardLayout } = await server.ssrLoadModule('/src/dashboardLayout.ts');
+  const fixture = developConfigEditorFixture(async () => ({ ok: true, value: { config_id_exact: '1', changed: false, warnings: [] } }));
+  const { id, config, backend, leaveGuard } = fixture;
+  config.selected_channels = '[0,2]';
+  backend.invokeAiBinding = async (method, params) => {
+    assert.equal(method, 'config.ai_status');
+    return {
+      ok: true,
+      value: {
+        config_id: id, enabled: false, toolchain_id: null, timeout_ms: null, revision: 'ai-rev-1',
+        toolchains: [{ toolchain_id: 't1', display_name: 'Model A', version: '1.0', enabled: true, default_timeout_ms: 5000 }],
+      },
+    };
+  };
+  backend.invokeChannelMetrics = async (method, params) => {
+    assert.equal(method, 'config.channel_metrics_status');
+    assert.equal(params.config_id, id);
+    return { ok: true, value: { config_id: id, channels: [metricChannel(0), metricChannel(2)] } };
+  };
+  backend.invokeDashboardLayout = async method => {
+    assert.equal(method, 'config.dashboard_layout_status');
+    return goldenSuccess({ config_id: id, revision: 'l-1', layout: defaultDevelopDashboardLayout, selected_channels: [0, 2], vibration_channel: null, uses_default: false });
+  };
+  const page = () => React.createElement(pages.ConfigsPage, {
+    role: '工程师',
+    leaveGuard,
+    status: {
+      database: { schema: 'develop' },
+      recording: { phase: 'idle' },
+      capabilities: {
+        config_input_edit: true, config_plc_edit: true, config_ai_edit: true,
+        config_channel_metrics_edit: true, config_dashboard_layout_edit: true,
+      },
+    },
+  });
+  await withMountedPage(page(), backend, async (document, window) => {
+    const root = document.querySelector('.develop-config-editor');
+    const nameField = inputControl(root, '配置名称');
+    await React.act(async () => {
+      Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set.call(nameField, '仅本地改名未保存');
+      nameField.dispatchEvent(new window.Event('input', { bubbles: true }));
+    });
+    // Opening sub-dialogs must NOT show "配置有未保存的更改".
+    await React.act(async () => { document.querySelector('[data-testid="config-ai-open"]').click(); });
+    assert.equal(document.querySelector('#config-unsaved-title'), null);
+    assert.ok(document.querySelector('[aria-labelledby="config-ai-title"]'));
+    await React.act(async () => { goldenButton(document, '取消').click(); });
+
+    // Per-channel metrics quick button opens pre-selected to channel index 2 (输入 3).
+    await React.act(async () => { goldenButton(document, '输入 3 声学参数').click(); });
+    assert.equal(document.querySelector('#config-unsaved-title'), null);
+    const metricsDialog = document.querySelector('.channel-metrics-modal');
+    assert.ok(metricsDialog);
+    assert.equal(metricsField(metricsDialog, '物理通道').value, '2');
+    await React.act(async () => { goldenButton(metricsDialog, '取消').click(); });
+
+    // Unsupported export button is hidden in develop toolbar.
+    assert.equal(
+      [...document.querySelectorAll('.develop-config-toolbar button')].some(btn => btn.textContent.trim() === '导出'),
+      false,
+    );
+
+    // Leaving the config via leaveGuard still shows the unsaved changes guard.
+    await React.act(async () => { leaveGuard.current(() => {}); });
+    assert.ok(document.querySelector('#config-unsaved-title'));
+  });
+});
+
+test('DevelopRunHistory unfollows during live capture, submits manual judgment, and re-follows on click', async () => {
+  const { DevelopRunHistory } = await server.ssrLoadModule('/src/DevelopRunHistory.tsx');
+  let entries = [
+    {
+      run_id: 'run-active',
+      config_id: '1',
+      config_name: '默认配置',
+      sn: 'SN-NEW',
+      model: 'M1',
+      torque: 9.5,
+      torque_source: 'PLC',
+      state: 'ACTIVE',
+      accepted_at: '2026-11-22 10:00:05 UTC',
+      judgment: null,
+      judgment_source: 'NONE',
+      fault_type: null,
+      fault_label: null,
+      fault_types: ['异响'],
+      manual_judgment_buttons_visible: false,
+      manual_judgment_target_available: false,
+      causal_revision: '0',
+      manual_judgment_revision: null,
+      latest_successful_attempt: null,
+      ingress_kind: 'CAPTURED',
+      trigger_source: 'MANUAL',
+      selected_channels: [0, 2],
+      audio: null,
+      summary_payload: null,
+    },
+    {
+      run_id: 'run-done',
+      config_id: '1',
+      config_name: '默认配置',
+      sn: 'SN-OLD',
+      model: 'M1',
+      torque: 9.5,
+      torque_source: 'PLC',
+      state: 'SUCCEEDED',
+      accepted_at: '2026-11-22 10:00:00 UTC',
+      judgment: 'PASS',
+      judgment_source: 'AUTOMATIC',
+      fault_type: null,
+      fault_label: '良品',
+      fault_types: ['异响'],
+      manual_judgment_buttons_visible: true,
+      manual_judgment_target_available: true,
+      causal_revision: '1',
+      manual_judgment_revision: null,
+      latest_successful_attempt: { attempt_id: 'att-done' },
+      ingress_kind: 'CAPTURED',
+      trigger_source: 'MANUAL',
+      selected_channels: [0, 2],
+      audio: { audio_id: 'audio-done', channel_count: 2 },
+      summary_payload: null,
+    },
+  ];
+  const calls = [];
+  const followChanges = [];
+  const backend = async (method, params) => {
+    calls.push([method, params]);
+    if (method === 'runs.history') {
+      return { available: true, reason: null, entries, next_cursor: null };
+    }
+    if (method === 'runs.manual_judgment_target') {
+      const done = entries[1];
+      return {
+        run_id: done.run_id,
+        manual_judgment_allowed: true,
+        fault_types: done.fault_types,
+        judgment: done.judgment,
+        judgment_source: done.judgment_source,
+        fault_type: done.fault_type,
+        expected: {
+          causal_revision: done.causal_revision,
+          manual_judgment_revision: done.manual_judgment_revision,
+          latest_successful_attempt_id: 'att-done',
+        },
+      };
+    }
+    if (method === 'runs.judge_manual') {
+      assert.equal(params.run_id, 'run-done');
+      assert.equal(params.judgment, 'FAIL');
+      assert.equal(params.fault_type, '异响');
+      entries = [
+        entries[0],
+        {
+          ...entries[1],
+          judgment: 'FAIL',
+          judgment_source: 'MANUAL',
+          fault_type: '异响',
+          fault_label: '异响',
+          manual_judgment_revision: '2',
+        },
+      ];
+      return {
+        outcome: 'committed',
+        run_id: 'run-done',
+        causal_revision: '1',
+        manual_judgment_revision: '2',
+        latest_successful_attempt_id: 'att-done',
+        judgment: 'FAIL',
+        judgment_source: 'MANUAL',
+        fault_type: '异响',
+        fault_label: '异响',
+        judged_at: '2026-11-22 10:01:00 UTC',
+      };
+    }
+    throw new Error(`unexpected method ${method}`);
+  };
+  await withMountedPage(
+    React.createElement(DevelopRunHistory, {
+      configIds: ['1'],
+      supported: true,
+      available: true,
+      manualJudgmentSupported: true,
+      liveRunActive: true,
+      onFollowLatestChange: enabled => followChanges.push(enabled),
+    }),
+    backend,
+    async document => {
+      assert.equal(followChanges.at(-1), true);
+      const followButton = () => document.querySelector('button.develop-run-follow');
+      assert.equal(followButton().getAttribute('aria-pressed'), 'true');
+
+      await React.act(async () => {
+        document.querySelector('button[aria-label="选择运行 run-done"]').click();
+      });
+      assert.equal(followChanges.at(-1), false);
+      assert.equal(followButton().getAttribute('aria-pressed'), 'false');
+
+      const judgeBtn = () => [...document.querySelectorAll('.develop-run-manual-grid button')]
+        .find(button => button.textContent.trim() === '异响');
+      assert.ok(judgeBtn() && !judgeBtn().disabled);
+      await React.act(async () => { judgeBtn().click(); });
+      assert.ok(calls.some(([method]) => method === 'runs.judge_manual'));
+      assert.match(document.body.textContent, /人工判定已保存/);
+
+      await React.act(async () => { followButton().click(); });
+      assert.equal(followChanges.at(-1), true);
+      assert.equal(followButton().getAttribute('aria-pressed'), 'true');
+    },
+  );
+});
+
+test('DevelopPlaybackControls sends selected physical channel_indices or omits for all channels', async () => {
+  const { DevelopPlaybackControls, useDevelopPlayback } = await server.ssrLoadModule('/src/developPlayback.tsx');
+  const startCalls = [];
+  const owner = { id: 1 };
+  const target = { runId: 'r1', audioId: 'a1', channels: 3, channelIds: [0, 2, 5] };
+  function Harness() {
+    const controller = useDevelopPlayback(owner, true);
+    return React.createElement(DevelopPlaybackControls, { target, controller, available: true, compact: true });
+  }
+  const backend = async (method, params) => {
+    if (method === 'develop.playback_start') {
+      startCalls.push(params);
+      return { run_id: 'r1', audio_id: 'a1', playback_id: `pb-${startCalls.length}` };
+    }
+    if (method === 'develop.playback_status') {
+      return { phase: 'completed', playback_id: params.playback_id, run_id: 'r1', audio_id: 'a1', message: '' };
+    }
+    if (method === 'develop.playback_stop') return { stopped: true };
+    throw new Error(`unexpected method ${method}`);
+  };
+  await withMountedPage(React.createElement(Harness), backend, async (document, window) => {
+    const select = document.querySelector('select[aria-label="回放声道"]');
+    assert.ok(select);
+    assert.deepEqual([...select.querySelectorAll('option')].map(opt => [opt.value, opt.textContent]), [
+      ['', '全部通道'], ['0', '通道 1'], ['2', '通道 3'], ['5', '通道 6'],
+    ]);
+
+    await React.act(async () => {
+      select.value = '2';
+      select.dispatchEvent(new window.Event('change', { bubbles: true }));
+    });
+    await React.act(async () => { goldenButton(document, '播放录音').click(); });
+    assert.deepEqual(startCalls[0], { run_id: 'r1', audio_id: 'a1', channel_indices: [2] });
+
+    await React.act(async () => {
+      select.value = '';
+      select.dispatchEvent(new window.Event('change', { bubbles: true }));
+    });
+    await React.act(async () => { goldenButton(document, '播放录音').click(); });
+    assert.deepEqual(startCalls[1], { run_id: 'r1', audio_id: 'a1' });
+    assert.equal(Object.prototype.hasOwnProperty.call(startCalls[1], 'channel_indices'), false);
+  });
+});
+
+test('AiPage uses leaveGuard confirmation for dirty edits instead of locking navigation', async () => {
+  const toolchain = {
+    toolchain_id: 'tool-1', display_name: '工具一', version: 'v1', entrypoint: 'local-command',
+    package_dir: 'C:\\registered\\tool', protocol_version: 1, execution_mode: 'oneshot_process',
+    default_timeout_ms: 30000, params_json: '{}', enabled: true, description: '',
+  };
+  const leaveGuard = { current: null };
+  const dialogEvents = [];
+  const backend = async method => {
+    assert.equal(method, 'ai.list_toolchains');
+    return { toolchains: [toolchain], total: 1, page: 1, page_size: 50 };
+  };
+  backend.invokeAiRegistry = async method => {
+    assert.equal(method, 'ai.toolchain_status');
+    return goldenSuccess({ toolchain_id: 'tool-1', toolchain, revision: 'rev-1', linked_count: 0 });
+  };
+  await withMountedPage(
+    React.createElement(pages.AiPage, {
+      canManage: true,
+      canWrite: true,
+      leaveGuard,
+      onDialogChange: open => dialogEvents.push(open),
+    }),
+    backend,
+    async (document, window) => {
+      const nameInput = document.querySelector('[data-testid="ai-toolchain-editor"] [name="display_name"]');
+      assert.ok(nameInput);
+      await React.act(async () => {
+        Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set.call(nameInput, '已修改名称');
+        nameInput.dispatchEvent(new window.Event('input', { bubbles: true }));
+      });
+      assert.equal(dialogEvents.includes(true), false);
+
+      let proceeded = false;
+      await React.act(async () => { leaveGuard.current(() => { proceeded = true; }); });
+      assert.equal(proceeded, false);
+      assert.ok(document.querySelector('#ai-confirm-title'));
+      assert.match(document.querySelector('#ai-confirm-title').textContent, /放弃未保存的修改/);
+
+      const dialog = document.querySelector('[role="dialog"]');
+      await React.act(async () => { goldenButton(dialog, '放弃修改').click(); });
+      assert.equal(proceeded, true);
+    },
+  );
+});
+
+test('HistoricalAnalysisDashboard renders unified single-row card headings with lane pill and metric pills', async () => {
+  const { HistoricalAnalysisDashboard } = await server.ssrLoadModule('/src/AnalysisDashboard.tsx');
+  const fixture = require('./fixtures/develop-historical-dashboard.json');
+  const selection = {
+    runId: fixture.run_id,
+    configId: fixture.config_id,
+    causalRevision: fixture.causal_revision,
+    manualRevision: fixture.manual_judgment_revision,
+    successfulAttemptId: fixture.latest_successful_attempt_id,
+  };
+  const backend = async method => {
+    assert.equal(method, 'runs.historical_dashboard');
+    return fixture;
+  };
+  await withMountedPage(
+    React.createElement(HistoricalAnalysisDashboard, { selection, available: true }),
+    backend,
+    async document => {
+      const cards = [...document.querySelectorAll('.configured-dashboard-grid .legacy-card')];
+      assert.equal(cards.length, fixture.frozen_config.result_dashboard_layout.panels.length);
+      let cardsWithMetrics = 0;
+      let cardsWithoutMetrics = 0;
+      for (const card of cards) {
+        const heading = card.querySelector(':scope > .panel-heading.analysis-card-heading');
+        assert.ok(heading);
+        const group = heading.querySelector(':scope > .analysis-card-title-group');
+        assert.ok(group);
+        assert.ok(group.querySelector(':scope > h2'));
+        const lane = group.querySelector(':scope > span.dashboard-lane');
+        if (card.dataset.dashboardType === 'result_summary') {
+          assert.equal(lane, null);
+        } else {
+          assert.ok(lane);
+        }
+        assert.equal(card.querySelectorAll('p.dashboard-lane').length, 0);
+        const pills = heading.querySelector(':scope > .chart-metric-pills');
+        if (pills) {
+          assert.ok(pills.querySelectorAll('.chart-metric-pill').length > 0);
+          cardsWithMetrics += 1;
+        } else {
+          cardsWithoutMetrics += 1;
+        }
+      }
+      assert.ok(cardsWithMetrics > 0);
+      assert.ok(cardsWithoutMetrics > 0);
+    },
+  );
+});
+
+test('HistoricalAnalysisDashboard keeps previous grid mounted with floating notice during loading and error', async () => {
+  const { HistoricalAnalysisDashboard } = await server.ssrLoadModule('/src/AnalysisDashboard.tsx');
+  const fixture = require('./fixtures/develop-historical-dashboard.json');
+  const firstSelection = {
+    runId: fixture.run_id,
+    configId: fixture.config_id,
+    causalRevision: fixture.causal_revision,
+    manualRevision: fixture.manual_judgment_revision,
+    successfulAttemptId: fixture.latest_successful_attempt_id,
+  };
+  const secondRunId = '00000000-0000-4000-8000-000000009999';
+  const secondSelection = { ...firstSelection, runId: secondRunId };
+  let rejectSecond = null;
+  let calls = 0;
+  const backend = (method, params) => {
+    assert.equal(method, 'runs.historical_dashboard');
+    calls += 1;
+    if (params.run_id === fixture.run_id) return Promise.resolve(fixture);
+    assert.equal(params.run_id, secondRunId);
+    return new Promise((_, reject) => { rejectSecond = reject; });
+  };
+  await withMountedPage(
+    React.createElement(HistoricalAnalysisDashboard, { selection: firstSelection, available: true }),
+    backend,
+    async (document, _window, root) => {
+      assert.ok(document.querySelector('.configured-dashboard-grid'));
+      const stage = () => document.querySelector('.historical-dashboard-stage');
+      assert.equal(stage().dataset.loading, 'false');
+
+      await React.act(async () => {
+        root.render(React.createElement(HistoricalAnalysisDashboard, { selection: secondSelection, available: true }));
+      });
+      assert.equal(calls, 2);
+      assert.ok(document.querySelector('.configured-dashboard-grid'));
+      assert.equal(stage().dataset.loading, 'true');
+      const loadingNotice = stage().querySelector('.dashboard-floating-notice[role="status"]');
+      assert.ok(loadingNotice);
+      assert.match(loadingNotice.textContent, /正在读取已保存的历史分析/);
+
+      await React.act(async () => {
+        rejectSecond(new Error('历史摘要查询超时'));
+        await Promise.resolve();
+      });
+      assert.ok(document.querySelector('.configured-dashboard-grid'));
+      const errorNotice = stage().querySelector('.dashboard-floating-notice.error[role="alert"]');
+      assert.ok(errorNotice);
+      assert.match(errorNotice.textContent, /历史摘要查询超时/);
+      assert.ok(goldenButton(errorNotice, '重新读取'));
+    },
+  );
+});
+
+test('DevelopArchive renders export notice inline inside section-title without shifting table rows', async () => {
+  const { DevelopArchive } = await server.ssrLoadModule('/src/DevelopArchive.tsx');
+  const first = archiveFixtureRow(1);
+  const backend = async () => ({ available: true, entries: [first], next_cursor: null });
+  const page = React.createElement(DevelopArchive, {
+    supported: true,
+    available: true,
+    exportSupported: true,
+    importSupported: false,
+    importPreviewSupported: false,
+    onExportingChange() {},
+    onImportDialogChange() {},
+  });
+  await withMountedPage(page, backend, async (document, window) => {
+    window.backend.exportDevelopRunAudio = async request => ({
+      ok: true,
+      value: { cancelled: false, selections: request.selections },
+    });
+    await React.act(async () => {
+      document.querySelector(`[aria-label="选择运行 ${first.run_id}"]`).click();
+    });
+    await React.act(async () => {
+      goldenButton(document, '导出').click();
+    });
+    const inlineNotice = document.querySelector(
+      '.develop-archive > .section-title .develop-archive-title-notices .success-banner.inline-banner[role="status"]',
+    );
+    assert.ok(inlineNotice);
+    assert.match(inlineNotice.textContent, /录音 ZIP 已保存/);
+    assert.equal(document.querySelectorAll('.develop-archive .success-banner').length, 1);
+  });
+});
+
+test('AnalysisLines and AnalysisHeatmap reuse the same canvas DOM node across viewportKey changes and reset zoom synchronously', async () => {
+  const { AnalysisLines, AnalysisHeatmap } = await server.ssrLoadModule('/src/AnalysisCharts.tsx');
+  const drawnTexts = [];
+  let clearCount = 0;
+  const installCanvasSpy = canvas => {
+    canvas.getBoundingClientRect = () => ({
+      left: 0, top: 0, right: 360, bottom: 220, width: 360, height: 220,
+    });
+    canvas.getContext = () => ({
+      setTransform() {},
+      clearRect() { clearCount += 1; },
+      fillRect() {},
+      strokeRect() {},
+      beginPath() {},
+      rect() {},
+      clip() {},
+      moveTo() {},
+      lineTo() {},
+      stroke() {},
+      save() {},
+      restore() {},
+      translate() {},
+      rotate() {},
+      fillText(text) { drawnTexts.push(String(text)); },
+      measureText(text) { return { width: String(text).length * 6 }; },
+      createLinearGradient() { return { addColorStop() {} }; },
+      drawImage() {},
+    });
+  };
+  const backend = async () => ({});
+  await withMountedPage(
+    React.createElement(AnalysisLines, {
+      label: '频谱',
+      x: [100, 500, 1000],
+      series: [{ label: '幅值', values: [-30, -10, -25] }],
+      xUnit: '频率 (Hz)',
+      yUnit: 'dB',
+      viewportKey: 'run-1',
+    }),
+    backend,
+    async (document, window, root) => {
+      const canvas = document.querySelector('canvas');
+      assert.ok(canvas);
+      installCanvasSpy(canvas);
+
+      // Zoom in manually via wheel event inside the plot area.
+      await React.act(async () => {
+        canvas.dispatchEvent(new window.WheelEvent('wheel', {
+          deltaY: -120, deltaMode: 0, clientX: 180, clientY: 110, bubbles: true, cancelable: true,
+        }));
+      });
+      const zoomedTexts = drawnTexts.splice(0);
+      assert.equal(zoomedTexts.includes('1k') && zoomedTexts.includes('100'), false);
+
+      // Switching viewportKey must keep the exact same <canvas> element and paint reset full bounds synchronously.
+      const beforeClears = clearCount;
+      await React.act(async () => {
+        root.render(React.createElement(AnalysisLines, {
+          label: '频谱',
+          x: [100, 500, 1000],
+          series: [{ label: '幅值', values: [-20, -15, -28] }],
+          xUnit: '频率 (Hz)',
+          yUnit: 'dB',
+          viewportKey: 'run-2',
+        }));
+      });
+      assert.strictEqual(document.querySelector('canvas'), canvas);
+      assert.ok(clearCount > beforeClears);
+      const resetTexts = drawnTexts.splice(0);
+      assert.ok(resetTexts.includes('100'));
+      assert.ok(resetTexts.includes('1k'));
+
+      // Verify AnalysisHeatmap also keeps its canvas DOM element across viewportKey switches.
+      await React.act(async () => {
+        root.render(React.createElement(AnalysisHeatmap, {
+          times: [0.1, 0.2],
+          frequencies: [250, 500],
+          levels: [[-50, -40], [-45, -35]],
+          levelUnit: 'dB',
+          viewportKey: 'hm-1',
+        }));
+      });
+      const hmCanvas = document.querySelector('canvas');
+      assert.ok(hmCanvas);
+      await React.act(async () => {
+        root.render(React.createElement(AnalysisHeatmap, {
+          times: [0.1, 0.2],
+          frequencies: [250, 500],
+          levels: [[-30, -25], [-20, -15]],
+          levelUnit: 'dB',
+          viewportKey: 'hm-2',
+        }));
+      });
+      assert.strictEqual(document.querySelector('canvas'), hmCanvas);
+    },
+  );
+});
+
+test('DevelopArchive review modal prefetches adjacent rows into historyCache for instant stepping', async () => {
+  const { DevelopArchive } = await server.ssrLoadModule('/src/DevelopArchive.tsx');
+  const { HistoricalAnalysisCache } = await server.ssrLoadModule('/src/historicalAnalysisCache.ts');
+  const fixture = require('./fixtures/develop-historical-dashboard.json');
+  const row1 = {
+    ...archiveFixtureRow(1),
+    config_id: fixture.config_id,
+    causal_revision: fixture.causal_revision,
+    manual_judgment_revision: fixture.manual_judgment_revision,
+    latest_successful_attempt: { attempt_id: fixture.latest_successful_attempt_id, audio_matches_run: true },
+  };
+  const row2 = {
+    ...archiveFixtureRow(2),
+    config_id: fixture.config_id,
+    causal_revision: fixture.causal_revision,
+    manual_judgment_revision: fixture.manual_judgment_revision,
+    latest_successful_attempt: { attempt_id: fixture.latest_successful_attempt_id, audio_matches_run: true },
+  };
+  const targetFor = row => ({
+    runId: row.run_id,
+    configId: row.config_id,
+    causalRevision: row.causal_revision,
+    manualRevision: row.manual_judgment_revision,
+    successfulAttemptId: row.latest_successful_attempt.attempt_id,
+  });
+  const dashboardCalls = [];
+  const backend = async (method, params) => {
+    if (method === 'runs.archive') {
+      return { available: true, entries: [row1, row2], next_cursor: null };
+    }
+    assert.equal(method, 'runs.historical_dashboard');
+    dashboardCalls.push(params.run_id);
+    return { ...fixture, run_id: params.run_id };
+  };
+  const historyCache = new HistoricalAnalysisCache();
+  await withMountedPage(
+    React.createElement(DevelopArchive, {
+      supported: true,
+      available: true,
+      exportSupported: true,
+      importSupported: false,
+      importPreviewSupported: false,
+      historyCache,
+      onExportingChange() {},
+      onImportDialogChange() {},
+    }),
+    backend,
+    async document => {
+      const inspectButtons = [...document.querySelectorAll('tbody button')].filter(button => button.textContent === '查看分析结果');
+      assert.equal(inspectButtons.length, 2);
+      await React.act(async () => { inspectButtons[0].click(); });
+      assert.ok(document.querySelector('.develop-archive-review-toolbar'));
+      // Wait for adjacent 80ms prefetch timer to warm row2 in the background.
+      await React.act(async () => { await new Promise(resolve => setTimeout(resolve, 160)); });
+      assert.ok(historyCache.peek(targetFor(row1)));
+      assert.ok(historyCache.peek(targetFor(row2)));
+      const callsBeforeStep = dashboardCalls.length;
+      await React.act(async () => { goldenButton(document, '下一条').click(); });
+      assert.equal(dashboardCalls.length, callsBeforeStep);
+    },
+  );
+});
+
+test('develop App preserves 3-panel layout, live preview, history cache and auto-shows completed charts across tab switches', async () => {
+  const fixture = require('./fixtures/develop-historical-dashboard.json');
+  const layout3 = {
+    version: 2,
+    rows: 1,
+    columns: 3,
+    panels: [
+      { id: 'p-stft', type: 'stft', channel: 'selected_1', row: 0, column: 0, row_span: 1, column_span: 1 },
+      { id: 'p-fft', type: 'spectrum', channel: 'selected_1', row: 0, column: 1, row_span: 1, column_span: 1 },
+      { id: 'p-oct', type: 'octave', channel: 'selected_1', row: 0, column: 2, row_span: 1, column_span: 1 },
+    ],
+  };
+  const customFixture = {
+    ...fixture,
+    config_id: '42',
+    frozen_config: { ...fixture.frozen_config, selected_channels: [0], result_dashboard_layout: layout3 },
+    review: {
+      ...fixture.review,
+      config_payload: { ...fixture.review.config_payload, selected_channels: [0], result_dashboard_layout: layout3 },
+      chart_payload: { '0': fixture.review.chart_payload['4'] },
+    },
+  };
+  const dbPath = 'C:\\test\\develop-session.db';
+  let captureLatest = { phase: 'idle' };
+  let analysisSnapshot = { phase: 'idle', jobs: [] };
+  let runs = [
+    {
+      run_id: 'run-old',
+      config_id: '42',
+      config_name: '三图配置',
+      sn: 'SN-OLD',
+      model: 'M1',
+      torque: null,
+      torque_source: null,
+      state: 'SUCCEEDED',
+      accepted_at: '2026-11-23 10:00:00 UTC',
+      judgment: 'PASS',
+      judgment_source: 'AUTOMATIC',
+      fault_type: null,
+      fault_label: '良品',
+      fault_types: ['异响'],
+      manual_judgment_buttons_visible: true,
+      manual_judgment_target_available: true,
+      causal_revision: '1',
+      manual_judgment_revision: null,
+      latest_successful_attempt: { attempt_id: 'att-old' },
+      ingress_kind: 'CAPTURED',
+      trigger_source: 'MANUAL',
+      selected_channels: [0],
+      audio: { audio_id: 'aud-old', channel_count: 1 },
+      summary_payload: null,
+    },
+  ];
+  const historicalCalls = [];
+  let previewRevision = 0n;
+  const makeLiveHeatmap = () => ({
+    times_sec: [0, 0.5, 1.0],
+    frequencies_hz: [250, 500, 1000],
+    magnitude_db: [[-40, -35, -30], [-38, -32, -28], [-42, -36, -26]],
+    unit: '相对 dB',
+    color_scale_db: [-100, 0],
+  });
+  const backend = async (method, params) => {
+    if (method === 'system.status') {
+      return {
+        database: { path: dbPath, ready: true, schema: 'develop' },
+        recording: { phase: captureLatest.phase === 'capturing' ? 'capturing' : 'idle', resources_busy: captureLatest.phase === 'capturing' },
+        capabilities: {
+          develop_manual_recording: true,
+          develop_record_analysis: true,
+          develop_live_preview: true,
+          develop_run_history: true,
+          develop_historical_dashboard: true,
+          develop_today_statistics: true,
+          config_dashboard_layout_read: true,
+          config_dashboard_layout_edit: true,
+        },
+      };
+    }
+    if (method === 'auth.login') return { username: params.username, role: params.role };
+    if (method === 'test.restore_config_selection') {
+      return { choices: [{ config_id: '42', config_name: '三图配置' }], missing: [] };
+    }
+    if (method === 'test.dashboard_layout') {
+      return {
+        ok: true,
+        value: {
+          config_id: '42',
+          revision: 'layout-rev-1',
+          layout: layout3,
+          selected_channels: [0],
+          vibration_channel: null,
+          uses_default: false,
+          dashboard_layout: layout3,
+          dashboard_channels: [{ source_channel: 0, kind: 'acoustic' }],
+        },
+      };
+    }
+    if (method === 'test.today_statistics') {
+      return { available: true, total: runs.length, ok: runs.filter(r => r.judgment === 'PASS').length, ng: 0, abnormal: 0 };
+    }
+    if (method === 'develop.capture_status') {
+      const activeRuns = captureLatest.run_id && captureLatest.phase !== 'idle' ? [captureLatest] : [];
+      return { ...captureLatest, runs: activeRuns };
+    }
+    if (method === 'develop.analysis_status') return analysisSnapshot;
+    if (method === 'develop.capture_start') {
+      const runId = params.__runId || (runs[0]?.run_id === 'run-1' || runs.some(r => r.run_id === 'run-1') ? 'run-2' : 'run-1');
+      previewRevision = 0n;
+      captureLatest = { phase: 'capturing', run_id: runId, config_id: '42', target_frames: 48000, durable_frames: 24000, received_frames: 24000, trigger_source: 'MANUAL' };
+      runs = [
+        {
+          run_id: runId,
+          config_id: '42',
+          config_name: '三图配置',
+          sn: null,
+          model: null,
+          torque: null,
+          torque_source: null,
+          state: 'ACTIVE',
+          accepted_at: `2026-11-23 10:0${runs.length}:00 UTC`,
+          judgment: null,
+          judgment_source: 'NONE',
+          fault_type: null,
+          fault_label: null,
+          fault_types: ['异响'],
+          manual_judgment_buttons_visible: false,
+          manual_judgment_target_available: false,
+          causal_revision: '0',
+          manual_judgment_revision: null,
+          latest_successful_attempt: null,
+          ingress_kind: 'CAPTURED',
+          trigger_source: 'MANUAL',
+          selected_channels: [0],
+          audio: null,
+          summary_payload: null,
+        },
+        ...runs,
+      ];
+      return { ...captureLatest, runs: [captureLatest] };
+    }
+    if (method === 'develop.live_preview') {
+      if (captureLatest.phase !== 'capturing' || params.run_id !== captureLatest.run_id) {
+        return { run_id: params.run_id, config_id: '42', phase: 'ended' };
+      }
+      previewRevision += 1n;
+      return {
+        run_id: params.run_id,
+        config_id: '42',
+        phase: 'capturing',
+        revision: previewRevision.toString(),
+        loudness: [],
+        snapshot: {
+          sample_rate: 48000,
+          channels: [{ source_channel: 0, waveform: [], stft: makeLiveHeatmap(), spl: { status: 'measured', weighting: 'A', level_db: 72.5, end_frame: '24000' } }],
+        },
+      };
+    }
+    if (method === 'runs.history') {
+      return { available: true, reason: null, entries: runs, next_cursor: null };
+    }
+    if (method === 'runs.historical_dashboard') {
+      historicalCalls.push(params.run_id);
+      return {
+        ...customFixture,
+        run_id: params.run_id,
+        config_id: '42',
+        causal_revision: '1',
+        manual_judgment_revision: null,
+        latest_successful_attempt_id: params.run_id === 'run-old' ? 'att-old' : `att-${params.run_id}`,
+      };
+    }
+    if (method === 'config.list') {
+      return { configs: [{ config_id: 42, config_id_exact: '42', config_name: '三图配置', record_duration: 1, analysis_duration: 0.8, analysis_window_offset_ms: 0, allow_incomplete_recording_analysis: 0 }], total: 1, page: 1, page_size: 50 };
+    }
+    if (method === 'config.get') {
+      return { config: { config_id: 42, config_id_exact: '42', config_name: '三图配置', record_duration: 1, analysis_duration: 0.8, analysis_window_offset_ms: 0, allow_incomplete_recording_analysis: 0 }, channels: [], ai_binding: null };
+    }
+    return {};
+  };
+  backend.invokeDashboardLayout = async (method, params) => {
+    const val = await backend(method, params);
+    return val?.ok === true ? val : { ok: true, value: val };
+  };
+
+  await withMountedPage(React.createElement(pages.default), backend, async (document, window) => {
+    window.localStorage.setItem(`jingchen.workorder.config-ids.v1:${dbPath}`, JSON.stringify(['42']));
+    await loginDesktop(document, window);
+    await React.act(async () => { await new Promise(resolve => setTimeout(resolve, 60)); });
+
+    const navBtn = label => [...document.querySelectorAll('.legacy-nav button')].find(b => b.textContent.trim() === label);
+    const panelTypes = () => [...document.querySelectorAll('.configured-dashboard-grid [data-dashboard-panel]')].map(el => el.dataset.dashboardType);
+    assert.deepEqual(panelTypes(), ['stft', 'spectrum', 'octave']);
+    assert.deepEqual(historicalCalls, ['run-old']);
+
+    // 1. Start recording run-1 -> navigates to 配置 -> returns to 测试 while still capturing
+    await React.act(async () => goldenButton(document, '▷ 开始测试').click());
+    await React.act(async () => { await new Promise(resolve => setTimeout(resolve, 60)); });
+    assert.deepEqual(panelTypes(), ['stft', 'spectrum', 'octave'], 'must keep 3-panel layout while capturing');
+    assert.match(document.querySelector('.industrial-statusbar').textContent, /采集：录音中/);
+
+    await React.act(async () => navBtn('配置').click());
+    await React.act(async () => { await new Promise(resolve => setTimeout(resolve, 40)); });
+    assert.match(document.querySelector('.industrial-statusbar').textContent, /采集：录音中/);
+
+    await React.act(async () => navBtn('测试').click());
+    // Frame 0 on return to 测试 MUST NOT show 5-card default or CAPTURE_BUSY error or blank history message
+    assert.deepEqual(panelTypes(), ['stft', 'spectrum', 'octave']);
+    assert.doesNotMatch(document.body.textContent, /无法读取已保存的结果布局|正在读取运行历史…|频率稳定性（振动）/);
+    assert.ok(document.querySelector('.develop-run-card'));
+    await React.act(async () => { await new Promise(resolve => setTimeout(resolve, 40)); });
+    assert.deepEqual(panelTypes(), ['stft', 'spectrum', 'octave']);
+
+    // 2. Finish capture -> analysis running -> analysis succeeded (WITHOUT clicking any history card!)
+    captureLatest = { phase: 'saved', run_id: 'run-1', audio_id: 'aud-1', config_id: '42', target_frames: 48000, durable_frames: 48000, trigger_source: 'MANUAL' };
+    analysisSnapshot = { phase: 'running', run_id: 'run-1', audio_id: 'aud-1', attempt_id: 'att-run-1', jobs: [{ phase: 'running', run_id: 'run-1', audio_id: 'aud-1', attempt_id: 'att-run-1' }] };
+    await React.act(async () => { await new Promise(resolve => setTimeout(resolve, 220)); });
+    assert.match(document.querySelector('.industrial-statusbar').textContent, /采集：分析中/);
+
+    runs = runs.map(entry => entry.run_id === 'run-1'
+      ? {
+          ...entry,
+          state: 'SUCCEEDED',
+          judgment: 'PASS',
+          judgment_source: 'AUTOMATIC',
+          fault_label: '良品',
+          manual_judgment_buttons_visible: true,
+          manual_judgment_target_available: true,
+          causal_revision: '1',
+          latest_successful_attempt: { attempt_id: 'att-run-1' },
+          audio: { audio_id: 'aud-1', channel_count: 1 },
+        }
+      : entry);
+    analysisSnapshot = { phase: 'succeeded', run_id: 'run-1', audio_id: 'aud-1', attempt_id: 'att-run-1', jobs: [{ phase: 'succeeded', run_id: 'run-1', audio_id: 'aud-1', attempt_id: 'att-run-1' }] };
+    await React.act(async () => { await new Promise(resolve => setTimeout(resolve, 600)); });
+    assert.match(document.querySelector('.industrial-statusbar').textContent, /采集：分析已保存/);
+    assert.ok(historicalCalls.includes('run-1'), 'must auto-fetch completed run-1 charts without clicking card');
+    assert.deepEqual(panelTypes(), ['stft', 'spectrum', 'octave']);
+    assert.equal(document.querySelectorAll('.configured-dashboard-grid canvas, .configured-dashboard-grid svg').length >= 3, true);
+
+    // 3. Start run-2, switch to 配置, let run-2 finish while on 配置, then switch back to 测试 -> run-2 charts auto-shown!
+    await React.act(async () => goldenButton(document, '▷ 开始测试').click());
+    await React.act(async () => { await new Promise(resolve => setTimeout(resolve, 60)); });
+    await React.act(async () => navBtn('配置').click());
+    captureLatest = { phase: 'saved', run_id: 'run-2', audio_id: 'aud-2', config_id: '42', target_frames: 48000, durable_frames: 48000, trigger_source: 'MANUAL' };
+    runs = runs.map(entry => entry.run_id === 'run-2'
+      ? {
+          ...entry,
+          state: 'SUCCEEDED',
+          judgment: 'PASS',
+          judgment_source: 'AUTOMATIC',
+          fault_label: '良品',
+          manual_judgment_buttons_visible: true,
+          manual_judgment_target_available: true,
+          causal_revision: '1',
+          latest_successful_attempt: { attempt_id: 'att-run-2' },
+          audio: { audio_id: 'aud-2', channel_count: 1 },
+        }
+      : entry);
+    analysisSnapshot = { phase: 'succeeded', run_id: 'run-2', audio_id: 'aud-2', attempt_id: 'att-run-2', jobs: [{ phase: 'succeeded', run_id: 'run-2', audio_id: 'aud-2', attempt_id: 'att-run-2' }] };
+    await React.act(async () => { await new Promise(resolve => setTimeout(resolve, 260)); });
+    assert.match(document.querySelector('.industrial-statusbar').textContent, /采集：分析已保存/);
+
+    await React.act(async () => navBtn('测试').click());
+    await React.act(async () => { await new Promise(resolve => setTimeout(resolve, 600)); });
+    assert.ok(historicalCalls.includes('run-2'), 'must auto-fetch run-2 charts upon returning from 配置 without clicking card');
+    assert.deepEqual(panelTypes(), ['stft', 'spectrum', 'octave']);
+    assert.equal(document.querySelector('.develop-run-card.selected button')?.getAttribute('aria-label'), '选择运行 run-2');
   });
 });

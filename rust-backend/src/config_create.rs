@@ -239,7 +239,6 @@ pub fn rename_config(conn: &mut Connection, config_id: i64, name: &str) -> Resul
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
-    use std::path::Path;
     use std::sync::{Arc, Barrier};
     use std::time::Duration;
 
@@ -282,68 +281,55 @@ mod tests {
     }
 
     #[test]
-    fn python_peewee_creation_and_rust_creation_have_identical_defaults() {
-        let dir = tempfile::tempdir().unwrap();
-        let db = dir.path().join("peewee.db");
-        let project = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
-        let script = r#"
-import sys
-from PyQt6 import QtCore, QtGui, QtWidgets
-from peewee import SqliteDatabase
-from model.plc_table import PlcTable
-from model.test_config_table import TestConfigTable
-from model.channel_config_table import ChannelConfigTable
-from model.ai_toolchain_table import AiToolchainTable
-from model.test_config_ai_binding_table import TestConfigAiBindingTable
-from model.managed_audio_input_table import ManagedAudioInputTable
-from app.service.config_service import ConfigService
-class Signal:
-    def emit(self): pass
-class Bus:
-    config_changed = Signal()
-models = [PlcTable, ManagedAudioInputTable, TestConfigTable, ChannelConfigTable, AiToolchainTable, TestConfigAiBindingTable]
-db = SqliteDatabase(sys.argv[1], pragmas={'foreign_keys': 1})
-db.bind(models, bind_refs=False, bind_backrefs=False)
-db.connect()
-db.create_tables(models)
-ConfigService(Bus()).create_config('Python 原版')
-db.close()
-"#;
-        let result = std::process::Command::new("python")
-            .current_dir(project)
-            .env("QT_QPA_PLATFORM", "offscreen")
-            .env("APP_DB_PATH", &db)
-            .arg("-c")
-            .arg(script)
-            .arg(&db)
-            .output()
-            .expect("Python is required for the legacy compatibility test");
-        assert!(
-            result.status.success(),
-            "legacy fixture failed: {}",
-            String::from_utf8_lossy(&result.stderr)
-        );
-        let mut conn = Connection::open(&db).unwrap();
-        conn.execute_batch("PRAGMA foreign_keys=ON").unwrap();
-        let python_id: i64 = conn
-            .query_row(
-                "SELECT config_id FROM test_config_table WHERE config_name='Python 原版'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
+    fn rust_creation_initializes_all_develop_defaults() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "PRAGMA foreign_keys=ON;
+             CREATE TABLE plc_table(id INTEGER PRIMARY KEY);
+             CREATE TABLE managed_audio_input_table(hardware_id INTEGER PRIMARY KEY);
+             CREATE TABLE ai_toolchain_table(toolchain_id TEXT PRIMARY KEY);
+             CREATE TABLE test_config_table(
+                config_id INTEGER PRIMARY KEY, config_name TEXT NOT NULL UNIQUE,
+                record_duration REAL NOT NULL, analysis_duration REAL NOT NULL,
+                allow_incomplete_recording_analysis INTEGER NOT NULL, scan_triggers_test INTEGER NOT NULL,
+                plc_id INTEGER REFERENCES plc_table(id), plc_device_key TEXT, plc_device_label TEXT,
+                created_time TEXT NOT NULL, updated_time TEXT NOT NULL,
+                input_hardware_device_id INTEGER, input_device_name TEXT, input_device_hostapi TEXT,
+                input_device_samplerate REAL, output_device_name TEXT, output_device_hostapi TEXT,
+                output_device_samplerate REAL, selected_channels TEXT NOT NULL,
+                fault_types_json TEXT NOT NULL DEFAULT '[]',
+                manual_judgment_buttons_visible INTEGER NOT NULL DEFAULT 0,
+                vibration_view_channel_index INTEGER, result_dashboard_layout TEXT,
+                analysis_window_offset_ms INTEGER NOT NULL, monitor_channel_index INTEGER,
+                monitor_gain_db REAL, current_meter_enabled INTEGER NOT NULL,
+                current_meter_source TEXT NOT NULL, current_meter_host TEXT,
+                current_meter_port INTEGER NOT NULL, current_meter_unit_id INTEGER NOT NULL,
+                current_meter_register_type TEXT NOT NULL, current_meter_register_address INTEGER NOT NULL,
+                current_meter_register_count INTEGER NOT NULL, current_meter_data_type TEXT NOT NULL,
+                current_meter_byte_order TEXT NOT NULL, current_meter_word_order TEXT NOT NULL,
+                current_meter_scale REAL NOT NULL, current_meter_offset REAL NOT NULL,
+                current_meter_poll_interval_ms INTEGER NOT NULL, current_meter_timeout_ms INTEGER NOT NULL
+             );
+             CREATE TABLE channel_config_table(channel_config_id INTEGER PRIMARY KEY, config_id INTEGER);
+             CREATE TABLE test_config_ai_binding_table(binding_id INTEGER PRIMARY KEY, config_id INTEGER);",
+        )
+        .unwrap();
         let rust_id = create_config(&mut conn, "  Rust 版本  ").unwrap();
-        let mut python = row_values(&conn, python_id);
-        let mut rust = row_values(&conn, rust_id);
-        for key in ["config_id", "config_name", "created_time", "updated_time"] {
-            python.remove(key);
-            rust.remove(key);
-        }
-        assert_eq!(rust, python);
+        let rust = row_values(&conn, rust_id);
+        assert_eq!(rust.get("config_name"), Some(&Value::Text("Rust 版本".into())));
+        assert_eq!(rust.get("record_duration"), Some(&Value::Real(5.0)));
+        assert_eq!(rust.get("analysis_duration"), Some(&Value::Real(3.0)));
+        assert_eq!(rust.get("allow_incomplete_recording_analysis"), Some(&Value::Integer(0)));
+        assert_eq!(rust.get("scan_triggers_test"), Some(&Value::Integer(0)));
+        assert_eq!(rust.get("selected_channels"), Some(&Value::Text("[]".into())));
+        assert_eq!(rust.get("fault_types_json"), Some(&Value::Text("[]".into())));
+        assert_eq!(rust.get("manual_judgment_buttons_visible"), Some(&Value::Integer(0)));
         assert_eq!(
             rust.get("current_meter_host"),
             Some(&Value::Text("".into()))
         );
+        assert_eq!(rust.get("current_meter_port"), Some(&Value::Integer(502)));
+        assert_eq!(rust.get("current_meter_source"), Some(&Value::Text("modbus_tcp".into())));
         assert_eq!(
             rust.get("result_dashboard_layout"),
             Some(&Value::Text(default_develop_layout().to_string()))
@@ -385,64 +371,20 @@ db.close()
     }
 
     #[test]
-    fn develop_without_optional_fields_matches_python_creation() {
-        let dir = tempfile::tempdir().unwrap();
-        let db = dir.path().join("legacy.db");
-        let conn = Connection::open(&db).unwrap();
+    fn develop_without_optional_fields_preserves_unknown_defaults() {
+        let mut conn = Connection::open_in_memory().unwrap();
         legacy_schema(&conn);
         conn.execute_batch(
             "CREATE TABLE managed_audio_input_table(hardware_id INTEGER PRIMARY KEY);
              ALTER TABLE test_config_table ADD COLUMN fault_types_json TEXT NOT NULL DEFAULT '[]';
              ALTER TABLE test_config_table ADD COLUMN manual_judgment_buttons_visible INTEGER NOT NULL DEFAULT 0;",
         ).unwrap();
-        drop(conn);
-        let project = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
-        let script = r#"
-import sys
-from PyQt6 import QtCore, QtGui, QtWidgets
-from peewee import SqliteDatabase
-from model.test_config_table import TestConfigTable
-from app.service.config_service import ConfigService
-class Signal:
-    def emit(self): pass
-class Bus:
-    config_changed = Signal()
-db = SqliteDatabase(sys.argv[1], pragmas={'foreign_keys': 1})
-db.bind([TestConfigTable], bind_refs=False, bind_backrefs=False)
-db.connect()
-ConfigService(Bus()).create_config('Python 精简库')
-db.close()
-"#;
-        let result = std::process::Command::new("python")
-            .current_dir(project)
-            .env("QT_QPA_PLATFORM", "offscreen")
-            .env("APP_DB_PATH", &db)
-            .arg("-c")
-            .arg(script)
-            .arg(&db)
-            .output()
-            .expect("Python is required for the legacy compatibility test");
-        assert!(
-            result.status.success(),
-            "legacy fixture failed: {}",
-            String::from_utf8_lossy(&result.stderr)
-        );
-        let mut conn = Connection::open(db).unwrap();
-        let python_id: i64 = conn
-            .query_row(
-                "SELECT config_id FROM test_config_table WHERE config_name='Python 精简库'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
         let rust_id = create_config(&mut conn, "Rust 旧库").unwrap();
-        let mut python = row_values(&conn, python_id);
-        let mut rust = row_values(&conn, rust_id);
-        for key in ["config_id", "config_name", "created_time", "updated_time"] {
-            python.remove(key);
-            rust.remove(key);
-        }
-        assert_eq!(rust, python);
+        let rust = row_values(&conn, rust_id);
+        assert_eq!(rust["record_duration"], Value::Real(5.0));
+        assert_eq!(rust["analysis_duration"], Value::Real(3.0));
+        assert_eq!(rust["fault_types_json"], Value::Text("[]".into()));
+        assert_eq!(rust["manual_judgment_buttons_visible"], Value::Integer(0));
         assert_eq!(rust["extra"], Value::Text("preserved".into()));
     }
 

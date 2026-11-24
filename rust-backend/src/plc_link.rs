@@ -26,8 +26,10 @@ const LINK_CLOSING: &str = "工位连接正在关闭或交接";
 #[derive(Default)]
 pub(crate) struct IdleLinks {
     resources: Arc<RuntimeResources>,
-    // The develop standby owner never accepts the legacy limit-write path.
+    // The develop standby-only owner never accepts the legacy limit-write path;
+    // develop_controlled allows idle limit writes while still sharing standby sockets.
     standby_only: bool,
+    develop_controlled: bool,
     session: Option<Arc<AtomicBool>>,
     targets: BTreeMap<i64, Target>,
     workers: BTreeMap<Key, Worker>,
@@ -113,9 +115,13 @@ impl IdleLinks {
         Self { resources, standby_only: true, ..Self::default() }
     }
 
+    pub(crate) fn new_develop_controlled(resources: Arc<RuntimeResources>) -> Self {
+        Self { resources, develop_controlled: true, ..Self::default() }
+    }
+
     /// Replace the selected standby catalog without restarting unchanged sockets.
     pub(crate) fn sync_standby_catalog(&mut self, catalog: Vec<LinkProfile>) -> Result<(), &'static str> {
-        if !self.standby_only || self.session.is_none() {
+        if (!self.standby_only && !self.develop_controlled) || self.session.is_none() {
             return Err("PLC 待机会话不可用");
         }
         let mut targets = BTreeMap::new();
@@ -432,7 +438,8 @@ impl IdleLinks {
             }
         }
         for (key, reconnect) in wanted {
-            match Worker::spawn(key, reconnect, Arc::clone(&self.resources), self.standby_only) {
+            let park_on_capture = self.standby_only || self.develop_controlled;
+            match Worker::spawn(key, reconnect, Arc::clone(&self.resources), park_on_capture, self.standby_only) {
                 Ok(worker) => {
                     self.workers.insert(key, worker);
                 }
@@ -474,6 +481,7 @@ impl Worker {
         (endpoint, rack, slot): Key,
         reconnect: Duration,
         resources: Arc<RuntimeResources>,
+        park_on_capture: bool,
         standby_only: bool,
     ) -> std::io::Result<Self> {
         let stopping = Arc::new(AtomicBool::new(false));
@@ -501,7 +509,7 @@ impl Worker {
                         // Starting a new connection is not necessary for an
                         // active recording. Existing calls remain bounded and
                         // run only on this background thread.
-                        if standby_only && resources.capture_generation() % 2 != 0 {
+                        if park_on_capture && resources.capture_generation() % 2 != 0 {
                             thread::park_timeout(Duration::from_millis(250));
                             continue;
                         }
@@ -744,6 +752,19 @@ mod tests {
         let (attempt, _) = links.limits.manual(10, "standby").unwrap();
         links.offer_limits(attempt, Ok(Some(limit_plan(Some("40")))));
         assert_eq!(links.limits.status(10, Some("standby"))["job"]["phase"], "cancelled");
+        assert!(!links.any_limit_busy());
+    }
+
+    #[test]
+    fn develop_controlled_owner_syncs_catalog_and_accepts_limit_offers_while_idle() {
+        let mut links = IdleLinks::new_develop_controlled(Arc::default());
+        links.start_session(Ok(Vec::new()));
+        links.sync_standby_catalog(Vec::new()).unwrap();
+        let (attempt, _) = links.limits.manual(10, "develop-idle").unwrap();
+        links.offer_limits(attempt, Ok(Some(limit_plan(Some("40")))));
+        // Target is not connected in this unit test, so offer_limits settles as offline
+        // rather than being refused as standby_only.
+        assert_eq!(links.limits.status(10, Some("develop-idle"))["job"]["phase"], "offline");
         assert!(!links.any_limit_busy());
     }
 }

@@ -84,21 +84,75 @@ pub(crate) fn load(conn: &Connection, config_id: i64) -> Result<Option<LimitValu
             reals[index].1 = number;
         }
     }
+    if let Some(threshold) = read_ai_decision_threshold(conn, config_id)? {
+        reals[6].1 = threshold;
+    }
     Ok(Some(LimitValues {
         plc_id: config.plc_id,
-        // The legacy configuration has no separate model field.
         model: config.model,
         reals,
     }))
+}
+
+fn read_ai_decision_threshold(conn: &Connection, config_id: i64) -> Result<Option<f32>, String> {
+    let tables: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('test_config_ai_binding_table', 'ai_toolchain_table')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(read_error)?;
+    if tables < 2 {
+        return Ok(None);
+    }
+    let binding_cols = table_columns(conn, "test_config_ai_binding_table")?;
+    let tool_cols = table_columns(conn, "ai_toolchain_table")?;
+    let b_params = if binding_cols.contains("params_json") { "b.params_json" } else { "NULL" };
+    let t_params = if tool_cols.contains("params_json") { "t.params_json" } else { "NULL" };
+    let mut stmt = conn
+        .prepare(&format!(
+            "SELECT {b_params}, {t_params}, t.enabled
+             FROM main.test_config_ai_binding_table b
+             LEFT JOIN main.ai_toolchain_table t ON t.toolchain_id = b.toolchain_id
+             WHERE b.config_id=?1 AND b.enabled=1 LIMIT 2"
+        ))
+        .map_err(read_error)?;
+    let mut rows = stmt.query([config_id]).map_err(read_error)?;
+    let Some(row) = rows.next().map_err(read_error)? else {
+        return Ok(None);
+    };
+    let b_raw = row.get::<_, Option<String>>(0).map_err(read_error)?;
+    let t_raw = row.get::<_, Option<String>>(1).map_err(read_error)?;
+    let t_enabled = row.get::<_, Option<i64>>(2).map_err(read_error)?;
+    if rows.next().map_err(read_error)?.is_some() {
+        return Err("配置存在多条启用的 AI 绑定".into());
+    }
+    if t_enabled != Some(1) {
+        return Ok(None);
+    }
+    let mut threshold: Option<f64> = None;
+    for raw in [t_raw, b_raw].into_iter().flatten() {
+        let parsed: Value = serde_json::from_str(&raw)
+            .map_err(|err| format!("AI 参数 JSON 无效（{err}）"))?;
+        if let Some(val) = parsed.get("decision_threshold").filter(|v| !v.is_null()) {
+            let number = val
+                .as_f64()
+                .filter(|v| v.is_finite() && (0.0..=1.0).contains(v))
+                .ok_or_else(|| "AI 判定阈值须为 0 到 1 之间的有限数值".to_string())?;
+            threshold = Some(number);
+        }
+    }
+    Ok(threshold.map(|v| v as f32))
 }
 
 fn read_config(conn: &Connection, config_id: i64) -> Result<Option<Config>, String> {
     let columns = table_columns(conn, "test_config_table")?;
     let stored_selection = column_or_null(&columns, "selected_channels");
     let stored_vibration = column_or_null(&columns, "vibration_view_channel_index");
+    let stored_model = column_or_null(&columns, "product_model");
     let mut statement = conn
         .prepare(&format!(
-            "SELECT plc_id,config_name,{stored_selection},{stored_vibration}
+            "SELECT plc_id,config_name,{stored_selection},{stored_vibration},{stored_model}
              FROM main.test_config_table WHERE config_id=?1 LIMIT 2"
         ))
         .map_err(read_error)?;
@@ -112,10 +166,12 @@ fn read_config(conn: &Connection, config_id: i64) -> Result<Option<Config>, Stri
         if plc_id <= 0 {
             return Err("配置的 PLC 绑定编号无效".into());
         }
-        let model = row
-            .get::<_, Option<String>>(1)
-            .map_err(read_error)?
-            .filter(|name| !name.is_empty())
+        let config_name = row.get::<_, Option<String>>(1).map_err(read_error)?;
+        let product_model = row.get::<_, Option<String>>(4).map_err(read_error)?;
+        let model = product_model
+            .map(|m| m.trim().to_owned())
+            .filter(|m| !m.is_empty())
+            .or_else(|| config_name.filter(|name| !name.is_empty()))
             .unwrap_or_else(|| "-1.0".into());
         let selection = match row.get_ref(2).map_err(read_error)? {
             ValueRef::Null => Value::Null,
@@ -380,5 +436,36 @@ mod tests {
         )
         .unwrap();
         assert!(load(&conn, CONFIG_ID).unwrap_err().contains("物理通道 3"));
+    }
+
+    #[test]
+    fn plc_limit_values_prefer_product_model_and_load_ai_decision_threshold() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE test_config_table (
+                config_id INTEGER PRIMARY KEY, config_name TEXT, product_model TEXT, plc_id INTEGER,
+                selected_channels TEXT, vibration_view_channel_index INTEGER
+             );
+             CREATE TABLE channel_config_table (
+                config_id INTEGER, channel_index INTEGER, spl_upper_enabled INTEGER, spl_upper_limit REAL
+             );
+             CREATE TABLE ai_toolchain_table (
+                toolchain_id TEXT PRIMARY KEY, enabled INTEGER, params_json TEXT
+             );
+             CREATE TABLE test_config_ai_binding_table (
+                binding_id INTEGER PRIMARY KEY, config_id INTEGER, enabled INTEGER, toolchain_id TEXT, params_json TEXT
+             );
+             INSERT INTO test_config_table VALUES (10,'显示名称','MOTOR-X1',31,'[0]',NULL);
+             INSERT INTO channel_config_table VALUES (10,0,1,85.0);
+             INSERT INTO ai_toolchain_table VALUES ('tool-1',1,'{\"decision_threshold\":0.4}');
+             INSERT INTO test_config_ai_binding_table VALUES (1,10,1,'tool-1','{\"decision_threshold\":0.75}');",
+        )
+        .unwrap();
+        let values = load(&conn, 10).unwrap().unwrap();
+        assert_eq!(values.model, "MOTOR-X1");
+        assert_eq!(values.reals[0], ("res_spl_limit_up_offset", 85.0));
+        assert_eq!(values.reals[6], ("res_ai_score_limit_down_offset", 0.75));
+        conn.execute("UPDATE test_config_ai_binding_table SET enabled=0", []).unwrap();
+        assert_eq!(load(&conn, 10).unwrap().unwrap().reals[6].1, -1.0);
     }
 }

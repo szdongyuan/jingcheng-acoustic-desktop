@@ -6,7 +6,7 @@ const path = require("node:path");
 const vm = require("node:vm");
 const { BackendError, RustBackend } = require("../dist-electron/backend.js");
 const { isShutdownConfirmed } = require("../dist-electron/shutdown.js");
-const { exportConfig, exportDevelopRunAudio, exportHistoricalReport, exportRecords } = require("../dist-electron/export.js");
+const { exportConfig, exportDevelopRunAudio, exportDevelopRunData, exportHistoricalReport, exportRecords } = require("../dist-electron/export.js");
 
 const fixture = path.join(__dirname, "fixtures", "backend.cjs");
 const start = (options = {}) => new RustBackend({
@@ -462,4 +462,124 @@ test("an interrupted recording export retains its target when the worker continu
     if (fs.existsSync(target)) fs.unlinkSync(target);
     fs.rmdirSync(directory);
   }
+});
+
+test("develop run data export handles xlsx and zip modes, cancellation, and ticket checks", async () => {
+  const runIds = batchPairs(2).map(pair => pair.run_id);
+  const excelOnly = { include_excel: true, include_audio: false, include_database: false, include_current_csv: false };
+  const mixedOpts = { include_excel: true, include_audio: true, include_database: true, include_current_csv: true };
+  const zeroCounts = {
+    selected_runs: 2, exported_runs: 2, skipped_runs: 0,
+    audio_runs_emitted: 0, audio_runs_skipped: 0, audio_files_emitted: 0,
+    current_runs_emitted: 0, current_runs_skipped: 0,
+  };
+  const targetXlsx = path.join(os.tmpdir(), "summary.xlsx");
+  const targetZip = path.join(os.tmpdir(), "bundle.zip");
+
+  const xlsxCalls = [];
+  const xlsxKinds = [];
+  const xlsxReceipt = await exportDevelopRunData({ run_ids: runIds, options: excelOnly }, async kind => {
+    xlsxKinds.push(kind);
+    return targetXlsx;
+  }, async (...args) => {
+    xlsxCalls.push(args);
+    return args[0] === "develop.export_run_data_ticket"
+      ? { ticket: developTicket, output_kind: "xlsx" }
+      : { path: targetXlsx, output_kind: "xlsx", counts: zeroCounts };
+  });
+  assert.deepEqual(xlsxKinds, ["xlsx"]);
+  assert.deepEqual(xlsxReceipt, { cancelled: false, path: targetXlsx, output_kind: "xlsx", counts: zeroCounts });
+  assert.deepEqual(xlsxCalls, [
+    ["develop.export_run_data_ticket", { run_ids: runIds, options: excelOnly }, 60_000],
+    ["develop.export_run_data", { run_ids: runIds, options: excelOnly, target_path: targetXlsx, ticket: developTicket }, 30 * 60_000],
+  ]);
+
+  const zipCalls = [];
+  const zipKinds = [];
+  const zipCounts = { ...zeroCounts, audio_runs_emitted: 2, audio_files_emitted: 4, current_runs_emitted: 1, current_runs_skipped: 1 };
+  const zipReceipt = await exportDevelopRunData({ run_ids: runIds, options: mixedOpts }, async kind => {
+    zipKinds.push(kind);
+    return targetZip;
+  }, async (...args) => {
+    zipCalls.push(args);
+    return args[0] === "develop.export_run_data_ticket"
+      ? { ticket: developTicket, output_kind: "zip" }
+      : { path: targetZip, output_kind: "zip", counts: zipCounts };
+  });
+  assert.deepEqual(zipKinds, ["zip"]);
+  assert.deepEqual(zipReceipt, { cancelled: false, path: targetZip, output_kind: "zip", counts: zipCounts });
+  assert.equal(zipCalls[1][1].target_path, targetZip);
+
+  const cancelCalls = [];
+  const cancelled = await exportDevelopRunData({ run_ids: runIds, options: mixedOpts }, async () => null, async (...args) => {
+    cancelCalls.push(args[0]);
+    return { ticket: developTicket, output_kind: "zip" };
+  });
+  assert.deepEqual(cancelled, { cancelled: true });
+  assert.deepEqual(cancelCalls, ["develop.export_run_data_ticket"]);
+
+  await assert.rejects(exportDevelopRunData({ run_ids: runIds, options: excelOnly },
+    async () => assert.fail("ticket mismatch must not open dialog"),
+    async () => ({ ticket: developTicket, output_kind: "zip" })),
+  error => error.code === "INVALID_REPLY");
+});
+
+test("develop run data export validates inputs and rejects inconsistent receipts", async () => {
+  const [r1, r2] = batchPairs(2).map(pair => pair.run_id);
+  const excelOnly = { include_excel: true, include_audio: false, include_database: false, include_current_csv: false };
+  const allFalse = { include_excel: false, include_audio: false, include_database: false, include_current_csv: false };
+  const overLimitIds = Array.from({ length: 10001 }, (_, idx) =>
+    `00000000-0000-4000-8000-${(idx + 1).toString(16).padStart(12, "0")}`);
+  for (const invalid of [
+    { run_ids: [], options: excelOnly },
+    { run_ids: overLimitIds, options: excelOnly },
+    { run_ids: [r1, r1], options: excelOnly },
+    { run_ids: ["not-a-uuid"], options: excelOnly },
+    { run_ids: [r1, r2], options: allFalse },
+    { run_ids: [r1], options: excelOnly, extra: true },
+  ]) {
+    await assert.rejects(exportDevelopRunData(invalid,
+      async () => assert.fail("invalid request must not open dialog"),
+      async () => assert.fail("invalid request must not invoke backend")),
+    error => error.code === "INVALID_REQUEST" && error.requestMayHaveBeenSent === false);
+  }
+
+  const target = path.join(os.tmpdir(), "bad-receipt.zip");
+  const mixedOpts = { include_excel: true, include_audio: true, include_database: false, include_current_csv: false };
+  const validCounts = {
+    selected_runs: 1, exported_runs: 1, skipped_runs: 0,
+    audio_runs_emitted: 1, audio_runs_skipped: 0, audio_files_emitted: 1,
+    current_runs_emitted: 0, current_runs_skipped: 0,
+  };
+  for (const badReply of [
+    { path: target + ".other", output_kind: "zip", counts: validCounts },
+    { path: target, output_kind: "xlsx", counts: validCounts },
+    { path: target, output_kind: "zip", counts: { ...validCounts, audio_files_emitted: -1 } },
+    { path: target, output_kind: "zip", counts: { ...validCounts, current_runs_skipped: undefined } },
+  ]) {
+    await assert.rejects(exportDevelopRunData({ run_ids: [r1], options: mixedOpts }, async () => target, async method => {
+      return method === "develop.export_run_data_ticket" ? { ticket: developTicket, output_kind: "zip" } : badReply;
+    }), error => error.code === "RUN_DATA_EXPORT_UNCERTAIN" && error.requestMayHaveBeenSent === true);
+  }
+});
+
+test("develop run data preload calls a fixed IPC channel", async () => {
+  let exposed;
+  const calls = [];
+  const source = fs.readFileSync(path.join(__dirname, "../dist-electron/preload.js"), "utf8");
+  vm.runInNewContext(source, {
+    exports: {},
+    require: () => ({
+      contextBridge: { exposeInMainWorld(_name, api) { exposed = api; } },
+      ipcRenderer: {
+        async invoke(...args) { calls.push(args); return { ok: true, value: { cancelled: true } }; },
+      },
+    }),
+  });
+  const payload = {
+    run_ids: [developRun],
+    options: { include_excel: true, include_audio: false, include_database: false, include_current_csv: false },
+  };
+  assert.deepEqual(await exposed.exportDevelopRunData(payload), { ok: true, value: { cancelled: true } });
+  assert.deepEqual(calls, [["develop:export-run-data", payload]]);
 });

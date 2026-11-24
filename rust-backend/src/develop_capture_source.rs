@@ -105,7 +105,7 @@ impl FreshCaptureSource {
             let native_faults = self.input.backend_faults();
             if fault.is_some() || native_faults != 0 {
                 outcome =
-                    SourceOutcome::Failed(format!("CPAL 输入中断 ({fault:?}, {native_faults})"));
+                    SourceOutcome::Failed(format!("音频输入中断 ({fault:?}, {native_faults})"));
                 break;
             }
             match self.next_block(&mut pending, &sender, &mut handed_off) {
@@ -125,7 +125,7 @@ impl FreshCaptureSource {
         let accepted = self.input.accepted_through();
         if !stop.clean() {
             outcome.record_fault(format!(
-                "无法确认 CPAL 输入完整并关闭 ({:?}, {}, {:?})",
+                "无法确认音频输入完整并关闭 ({:?}, {}, {:?})",
                 stop.fault, stop.backend_faults, stop.pause_error,
             ));
         } else if outcome == SourceOutcome::Complete

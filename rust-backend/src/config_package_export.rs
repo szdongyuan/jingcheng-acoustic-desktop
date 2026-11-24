@@ -607,10 +607,9 @@ mod erased_serialize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs::{self, File, OpenOptions};
+    use std::fs::{self, File};
     use std::io::{Cursor, Read};
-    use std::path::{Path, PathBuf};
-    use std::process::Command;
+    use std::path::Path;
     use std::sync::atomic::{AtomicBool, Ordering};
 
     fn config() -> Value {
@@ -1035,136 +1034,6 @@ mod tests {
             ),
             Err(PackageError::Cancelled)
         ));
-    }
-
-    #[test]
-    #[ignore = "requires legacy Python with PyQt6, Peewee, NumPy and SciPy"]
-    fn real_python_package_and_rust_package_import_each_others_content() {
-        let project = std::env::var_os("JINGCHEN_TEST_PROJECT_ROOT")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                Path::new(env!("CARGO_MANIFEST_DIR"))
-                    .parent()
-                    .unwrap()
-                    .to_owned()
-            });
-        let script = project.join("rust-backend/tests/config_package_legacy_fixture.py");
-        let temp = tempfile::tempdir().unwrap();
-        let run = |phase: &str| {
-            let result = Command::new("python")
-                .current_dir(&project)
-                .env("QT_QPA_PLATFORM", "offscreen")
-                .env("OPENBLAS_NUM_THREADS", "1")
-                .env("OMP_NUM_THREADS", "1")
-                .env("MKL_NUM_THREADS", "1")
-                .arg(&script)
-                .arg(phase)
-                .arg(temp.path())
-                .output()
-                .expect("Python is required");
-            assert!(
-                result.status.success(),
-                "legacy {phase} failed: {}",
-                String::from_utf8_lossy(&result.stderr)
-            );
-        };
-        run("generate");
-        let fixture: Value =
-            serde_json::from_slice(&fs::read(temp.path().join("normalized.json")).unwrap())
-                .unwrap();
-        let binding: AiBinding = serde_json::from_value(fixture["ai_binding"].clone()).unwrap();
-        let paths = fixture["sources"].as_array().unwrap();
-        assert_eq!(paths.len(), 2);
-        let mut sources: Vec<File> = paths
-            .iter()
-            .map(|path| File::open(path.as_str().unwrap()).unwrap())
-            .collect();
-        let (first, second) = sources.split_at_mut(1);
-        let first_len = first[0].metadata().unwrap().len();
-        let second_len = second[0].metadata().unwrap().len();
-        let mut assets = [
-            GoldenSampleSource {
-                channel_index: 0,
-                length: first_len,
-                reader: &mut first[0],
-            },
-            GoldenSampleSource {
-                channel_index: 1,
-                length: second_len,
-                reader: &mut second[0],
-            },
-        ];
-        let mut output = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .open(temp.path().join("rust.dy"))
-            .unwrap();
-        let summary = write_config_package(
-            &mut output,
-            &fixture["config"],
-            &binding,
-            &mut assets,
-            "2026-11-17T00:00:00Z",
-            &|| false,
-        )
-        .unwrap();
-        assert_eq!(summary.golden_samples, 2);
-        output.sync_all().unwrap();
-        drop(output);
-
-        let mut default_output = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .open(temp.path().join("rust-default.dy"))
-            .unwrap();
-        let default_summary = write_config_only_package(
-            &mut default_output,
-            &fixture["config"],
-            &binding,
-            "2026-11-17T00:00:00Z",
-            &|| false,
-        )
-        .unwrap();
-        assert_eq!(default_summary.golden_samples, 0);
-        default_output.sync_all().unwrap();
-        drop(default_output);
-
-        // The old exporter uses DEFLATE. This read exercises the same Rust
-        // zip dependency required for eventual import, rather than just
-        // checking that Python can open the new Stored archive.
-        let mut old =
-            zip::ZipArchive::new(File::open(temp.path().join("python.dy")).unwrap()).unwrap();
-        let old_payload: Value =
-            serde_json::from_reader(old.by_name("config/config.json").unwrap()).unwrap();
-        assert_eq!(old_payload["config"], fixture["config"]);
-        assert_eq!(old_payload["ai_binding"], fixture["ai_binding"]);
-        for index in 0..2 {
-            let mut bytes = Vec::new();
-            old.by_name(&format!("golden_samples/channel_{index}.wav"))
-                .unwrap()
-                .read_to_end(&mut bytes)
-                .unwrap();
-            assert_eq!(bytes, fs::read(paths[index].as_str().unwrap()).unwrap());
-        }
-        drop(old);
-        // Rust also reads the old application's default configuration-only
-        // archive, and confirms the original bindings were not altered.
-        let mut old_default =
-            zip::ZipArchive::new(File::open(temp.path().join("python-default.dy")).unwrap())
-                .unwrap();
-        assert_eq!(old_default.len(), 2);
-        let old_manifest: Value =
-            serde_json::from_reader(old_default.by_name("manifest.json").unwrap()).unwrap();
-        assert_eq!(old_manifest["contents"]["golden_samples"], false);
-        let old_payload: Value =
-            serde_json::from_reader(old_default.by_name("config/config.json").unwrap()).unwrap();
-        assert_eq!(old_payload["config"], fixture["config"]);
-        assert_eq!(old_payload["ai_binding"], fixture["ai_binding"]);
-        assert_eq!(old_payload["golden_sample_assets"], json!({}));
-        drop(old_default);
-        run("verify");
     }
 
     fn ai_metadata(include_program: bool) -> AiToolchainMetadata {

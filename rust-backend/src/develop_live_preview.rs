@@ -9,12 +9,14 @@
 //! not the original offline result, a certified meter, or a pass/fail verdict.
 
 use std::collections::VecDeque;
+use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use jingchen_backend::develop_capture_source::ProjectedBlock;
+use jingchen_backend::dsp::{DspEngine, StftWindow};
 use jingchen_backend::live_spl::LiveSpl;
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -27,7 +29,11 @@ const PACKET_SLOTS: usize = 4;
 const MAX_PACKET_BYTES: usize = 256 * 1024;
 const MAX_WAVE_FRAMES: usize = 24_576;
 const MAX_WAVE_POINTS: usize = 160;
-const REFRESH: Duration = Duration::from_millis(250);
+const MAX_STFT_FREQS: usize = 72;
+const MAX_STFT_TIMES: usize = 480;
+const MAX_STFT_NFFT: usize = 2048;
+const MAX_STFT_PENDING: usize = 32_768;
+const REFRESH: Duration = Duration::from_millis(125);
 const INTEREST: Duration = Duration::from_secs(2);
 const MAX_AGE: Duration = Duration::from_millis(750);
 const IDLE: Duration = Duration::from_millis(8);
@@ -45,10 +51,18 @@ struct SplConfig {
     gain_pa_per_unit: f64,
 }
 
+#[derive(Clone, Copy)]
+struct StftSetup {
+    nfft: usize,
+    overlap: f64,
+    color_scale_db: Option<[f64; 2]>,
+}
+
 struct LaneSetup {
     source: u16,
     // None is a vibration lane, not an acoustic pressure reading.
     spl: Option<Result<SplConfig, Unavailable>>,
+    stft: StftSetup,
 }
 
 struct Setup {
@@ -91,7 +105,46 @@ impl Setup {
             } else {
                 Some(Err(Unavailable::Uncalibrated))
             };
-            lanes.push(LaneSetup { source, spl });
+            let nfft = row
+                .and_then(|row| row["stft_nfft"].as_u64())
+                .and_then(|value| usize::try_from(value).ok())
+                .filter(|&value| value >= 256)
+                .map(|value| value.min(MAX_STFT_NFFT))
+                .unwrap_or(1024);
+            let overlap = row
+                .and_then(|row| row["stft_overlap"].as_f64())
+                .filter(|value| value.is_finite() && (0.0..1.0).contains(value))
+                .unwrap_or(0.5);
+            let scale_enabled = row.is_some_and(|row| {
+                row["stft_color_scale_enabled"].as_bool() == Some(true)
+                    || row["stft_color_scale_enabled"].as_i64() == Some(1)
+            });
+            let color_scale_db = if scale_enabled {
+                let min_db = row.and_then(|row| row["stft_color_scale_min_db"].as_f64());
+                let max_db = row.and_then(|row| row["stft_color_scale_max_db"].as_f64());
+                match (min_db, max_db) {
+                    (Some(min), Some(max))
+                        if min.is_finite()
+                            && max.is_finite()
+                            && (-300.0..max).contains(&min)
+                            && max <= 300.0 =>
+                    {
+                        Some([min, max])
+                    }
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            lanes.push(LaneSetup {
+                source,
+                spl,
+                stft: StftSetup {
+                    nfft,
+                    overlap,
+                    color_scale_db,
+                },
+            });
         }
         Ok(Self { sample_rate: plan.spec.sample_rate, generation, start, lanes })
     }
@@ -289,6 +342,7 @@ struct Slot {
 
 fn run(shared: Arc<Shared>) {
     let mut slots: Vec<Slot> = Vec::new();
+    let mut dsp = DspEngine::new();
     while !shared.closed.load(Ordering::Acquire) {
         slots.retain(|slot| slot.view.upgrade().is_some_and(|view| !view.finished.load(Ordering::Acquire)));
         for _ in 0..MAX_RECORDINGS * 2 {
@@ -340,7 +394,7 @@ fn run(shared: Arc<Shared>) {
             // A busy window cannot starve the other five windows.
             for _ in 0..PACKET_SLOTS {
                 let Some(packet) = view.take_packet() else { break };
-                if packet.at.elapsed() > MAX_AGE || !input.push(&packet) {
+                if packet.at.elapsed() > MAX_AGE || !input.push(&packet, Some(&mut dsp)) {
                     input.reset();
                     view.lost();
                     view.discard_packets();
@@ -367,7 +421,184 @@ fn run(shared: Arc<Shared>) {
     }
 }
 
-struct Lane { source: u16, spl: Option<Result<Monitor, Unavailable>> }
+fn bin_groups(len: usize, limit: usize) -> Vec<Range<usize>> {
+    let count = len.min(limit);
+    (0..count).map(|index| index * len / count..(index + 1) * len / count).collect()
+}
+
+struct LiveStft {
+    rate: u32,
+    nfft: usize,
+    hop: usize,
+    color_scale_db: Option<[f64; 2]>,
+    pending: Vec<f64>,
+    cursor_frame: u64,
+    freq_groups: Vec<Range<usize>>,
+    frequencies_hz: Vec<f64>,
+    times_sec: Vec<f64>,
+    columns: Vec<Vec<f64>>,
+    time_stride: usize,
+    stride_count: usize,
+    stride_acc_time: f64,
+    stride_acc_col: Vec<f64>,
+    window: Option<StftWindow>,
+    levels_scratch: Vec<f64>,
+}
+
+impl LiveStft {
+    fn new(rate: u32, setup: StftSetup) -> Option<Self> {
+        let hop = (setup.nfft - (setup.nfft as f64 * setup.overlap) as usize).max(1);
+        let mut times_sec = Vec::new();
+        times_sec.try_reserve_exact(MAX_STFT_TIMES).ok()?;
+        let mut columns = Vec::new();
+        columns.try_reserve_exact(MAX_STFT_TIMES).ok()?;
+        Some(Self {
+            rate,
+            nfft: setup.nfft,
+            hop,
+            color_scale_db: setup.color_scale_db,
+            pending: Vec::new(),
+            cursor_frame: 0,
+            freq_groups: Vec::new(),
+            frequencies_hz: Vec::new(),
+            times_sec,
+            columns,
+            time_stride: 1,
+            stride_count: 0,
+            stride_acc_time: 0.0,
+            stride_acc_col: Vec::new(),
+            window: None,
+            levels_scratch: Vec::new(),
+        })
+    }
+
+    fn reset(&mut self) {
+        self.pending.clear();
+        self.cursor_frame = 0;
+        self.times_sec.clear();
+        self.columns.clear();
+        self.time_stride = 1;
+        self.stride_count = 0;
+        self.stride_acc_time = 0.0;
+        self.stride_acc_col.clear();
+    }
+
+    fn trim_pending(&mut self) {
+        if self.pending.len() > MAX_STFT_PENDING {
+            let drop_frames = self.pending.len() - self.nfft;
+            self.pending.drain(..drop_frames);
+            self.cursor_frame += drop_frames as u64;
+        }
+    }
+
+    fn push_column(&mut self, time_sec: f64, col: Vec<f64>) {
+        if self.columns.len() >= MAX_STFT_TIMES {
+            let pairs = self.columns.len() / 2;
+            let mut compressed_times = Vec::with_capacity(pairs);
+            let mut compressed_cols = Vec::with_capacity(pairs);
+            for i in 0..pairs {
+                compressed_times.push(self.times_sec[i * 2]);
+                let merged = self.columns[i * 2]
+                    .iter()
+                    .zip(&self.columns[i * 2 + 1])
+                    .map(|(&a, &b)| a.max(b))
+                    .collect();
+                compressed_cols.push(merged);
+            }
+            self.times_sec = compressed_times;
+            self.columns = compressed_cols;
+            self.time_stride = self.time_stride.saturating_mul(2);
+        }
+        if self.time_stride <= 1 {
+            self.times_sec.push(time_sec);
+            self.columns.push(col);
+            return;
+        }
+        if self.stride_count == 0 {
+            self.stride_acc_time = time_sec;
+            self.stride_acc_col = col;
+        } else {
+            for (acc, value) in self.stride_acc_col.iter_mut().zip(&col) {
+                *acc = acc.max(*value);
+            }
+        }
+        self.stride_count += 1;
+        if self.stride_count >= self.time_stride {
+            self.stride_count = 0;
+            self.times_sec.push(self.stride_acc_time);
+            self.columns.push(std::mem::take(&mut self.stride_acc_col));
+        }
+    }
+
+    fn flush(&mut self, dsp: &mut DspEngine) {
+        self.trim_pending();
+        if self.pending.len() < self.nfft || self.pending.iter().any(|value| !value.is_finite()) {
+            return;
+        }
+        let mut window = self.window.take().unwrap_or_else(|| dsp.stft_window(self.nfft));
+        let bins = self.nfft / 2 + 1;
+        let rate = f64::from(self.rate);
+        if self.freq_groups.is_empty() {
+            self.freq_groups = bin_groups(bins, MAX_STFT_FREQS);
+            let nfft_f = self.nfft as f64;
+            self.frequencies_hz = self
+                .freq_groups
+                .iter()
+                .map(|group| group.start as f64 * rate / nfft_f)
+                .collect();
+        }
+        let origin_sec = self.cursor_frame as f64 / rate;
+        let half_win = self.nfft as f64 / 2.0;
+        let mut start = 0usize;
+        let mut time_count = 0usize;
+        while start + self.nfft <= self.pending.len() {
+            window.levels_into(&self.pending[start..start + self.nfft], &mut self.levels_scratch);
+            let mut col = Vec::with_capacity(self.freq_groups.len());
+            for group in &self.freq_groups {
+                let peak = self.levels_scratch[group.clone()]
+                    .iter()
+                    .copied()
+                    .filter(|value| value.is_finite())
+                    .fold(f64::NEG_INFINITY, f64::max);
+                col.push(if peak.is_finite() { peak.max(-140.0) } else { -140.0 });
+            }
+            self.push_column(origin_sec + (start as f64 + half_win) / rate, col);
+            time_count += 1;
+            let Some(next) = start.checked_add(self.hop) else {
+                break;
+            };
+            start = next;
+        }
+        self.window = Some(window);
+        let consumed = time_count.saturating_mul(self.hop).min(self.pending.len());
+        self.pending.drain(..consumed);
+        self.cursor_frame += consumed as u64;
+    }
+
+    fn snapshot_value(&self) -> Option<LiveStftSnapshot> {
+        if self.times_sec.is_empty() || self.frequencies_hz.is_empty() {
+            return None;
+        }
+        let freq_count = self.frequencies_hz.len();
+        let time_count = self.times_sec.len();
+        let mut levels_db = vec![Vec::with_capacity(time_count); freq_count];
+        for col in &self.columns {
+            for (freq_idx, value) in col.iter().enumerate() {
+                if let Some(row) = levels_db.get_mut(freq_idx) {
+                    row.push(*value);
+                }
+            }
+        }
+        Some(LiveStftSnapshot {
+            times_sec: self.times_sec.clone(),
+            frequencies_hz: self.frequencies_hz.clone(),
+            levels_db,
+            color_scale_db: self.color_scale_db,
+        })
+    }
+}
+
+struct Lane { source: u16, spl: Option<Result<Monitor, Unavailable>>, stft: LiveStft }
 struct Monitor { weighting: &'static str, detector: LiveSpl }
 
 struct Rolling {
@@ -394,7 +625,8 @@ impl Rolling {
                     .map(|detector| Monitor { weighting:config.weighting, detector })
                     .map_err(|_| Unavailable::InvalidSettings)
             }));
-            lanes.push(Lane { source:lane.source, spl });
+            let stft = LiveStft::new(setup.sample_rate, lane.stft)?;
+            lanes.push(Lane { source:lane.source, spl, stft });
         }
         Some(Self { rate:setup.sample_rate, generation:setup.generation, start:setup.start,
             lanes, samples, capacity_frames, end:None, at:None })
@@ -406,19 +638,31 @@ impl Rolling {
         self.at = None;
         for lane in &mut self.lanes {
             if let Some(Ok(monitor)) = &mut lane.spl { monitor.detector.reset(); }
+            lane.stft.reset();
         }
     }
 
-    fn push(&mut self, packet: &Packet) -> bool {
+    fn push(&mut self, packet: &Packet, mut dsp: Option<&mut DspEngine>) -> bool {
         let Some(frames) = usize::try_from(packet.frames).ok().filter(|frames| *frames > 0) else { return false };
         let Some(end) = packet.start.checked_add(packet.frames) else { return false };
         if packet.start < self.start || frames.checked_mul(self.lanes.len()) != Some(packet.samples.len())
             || packet.samples.iter().any(|sample| !sample.is_finite())
         { return false; }
-        if self.end != Some(packet.start) { self.reset(); }
+        if self.end != Some(packet.start) {
+            self.reset();
+            for lane in &mut self.lanes {
+                lane.stft.cursor_frame = packet.start - self.start;
+            }
+        }
         for frame in packet.samples.chunks_exact(self.lanes.len()) {
             for (column, lane) in self.lanes.iter_mut().enumerate() {
                 if let Some(Ok(monitor)) = &mut lane.spl { monitor.detector.push(frame[column]); }
+                lane.stft.pending.push(f64::from(frame[column]));
+            }
+        }
+        if let Some(dsp) = dsp.as_deref_mut() {
+            for lane in &mut self.lanes {
+                lane.stft.flush(dsp);
             }
         }
         let retained = frames.min(self.capacity_frames);
@@ -460,7 +704,8 @@ impl Rolling {
                     None => Spl::Unavailable { reason:if monitor.detector.has_observation() { "no_signal" } else { "awaiting_samples" } },
                 },
             });
-            channels.push(Channel { source_channel:lane.source, waveform, stft:None, spl });
+            let stft = lane.stft.snapshot_value();
+            channels.push(Channel { source_channel:lane.source, waveform, stft, spl });
         }
         Some(Snapshot { revision, loss, at, sample_rate:self.rate,
             source_generation:self.generation.to_string(), source_start_frame:self.start.to_string(),
@@ -481,8 +726,16 @@ struct Snapshot {
     channels: Vec<Channel>,
 }
 
+#[derive(Clone, Serialize)]
+struct LiveStftSnapshot {
+    times_sec: Vec<f64>,
+    frequencies_hz: Vec<f64>,
+    levels_db: Vec<Vec<f64>>,
+    color_scale_db: Option<[f64; 2]>,
+}
+
 #[derive(Serialize)]
-struct Channel { source_channel: u16, waveform: Vec<WavePoint>, stft: Option<Value>, spl: Option<Spl> }
+struct Channel { source_channel: u16, waveform: Vec<WavePoint>, stft: Option<LiveStftSnapshot>, spl: Option<Spl> }
 
 #[derive(Serialize)]
 struct WavePoint { time_sec: f64, min: f32, max: f32 }
@@ -500,11 +753,12 @@ mod tests {
     use jingchen_backend::develop_analysis_inputs::managed_correction_pa_per_v;
 
     fn setup() -> Setup {
+        let stft = StftSetup { nfft: 1024, overlap: 0.5, color_scale_db: None };
         Setup { sample_rate:48_000, generation:73, start:1000, lanes:vec![
             LaneSetup { source:5, spl:Some(Ok(SplConfig { weighting:"Z", time_constant:0.125,
-                gain_pa_per_unit:managed_correction_pa_per_v(94.0).unwrap() })) },
+                gain_pa_per_unit:managed_correction_pa_per_v(94.0).unwrap() })), stft },
             LaneSetup { source:1, spl:Some(Ok(SplConfig { weighting:"Z", time_constant:0.125,
-                gain_pa_per_unit:managed_correction_pa_per_v(0.0).unwrap() })) },
+                gain_pa_per_unit:managed_correction_pa_per_v(0.0).unwrap() })), stft },
         ] }
     }
 
@@ -515,12 +769,20 @@ mod tests {
     #[test]
     fn calibrated_levels_and_physical_channels_are_frozen() {
         let mut rolling = Rolling::new(&setup()).unwrap();
-        assert!(rolling.push(&packet(1000, 2400)));
+        let mut dsp = DspEngine::new();
+        assert!(rolling.push(&packet(1000, 2400), Some(&mut dsp)));
         let snapshot = rolling.snapshot(1, 0).unwrap();
         assert_eq!((snapshot.source_generation.as_str(), snapshot.source_start_frame.as_str()), ("73", "1000"));
         assert_eq!((snapshot.channels[0].source_channel, snapshot.channels[1].source_channel), (5, 1));
         assert_eq!(snapshot.channels[0].waveform.len(), MAX_WAVE_POINTS);
         assert_eq!(snapshot.channels[0].waveform[0].time_sec, 0.0);
+        let stft = snapshot.channels[0].stft.as_ref().expect("cumulative live stft");
+        let freqs = stft.frequencies_hz.len();
+        let times = stft.times_sec.len();
+        assert!(freqs > 0 && freqs <= MAX_STFT_FREQS);
+        assert!(times > 0);
+        assert_eq!(stft.levels_db.len(), freqs);
+        assert_eq!(stft.levels_db[0].len(), times);
         for (index, expected) in [(0, 94.0), (1, 0.0)] {
             match snapshot.channels[index].spl.as_ref().unwrap() {
                 Spl::Measured { weighting, level_db, .. } => {
@@ -535,8 +797,8 @@ mod tests {
     #[test]
     fn a_gap_discards_old_waveform_and_resets_the_spl_detector() {
         let mut rolling = Rolling::new(&setup()).unwrap();
-        assert!(rolling.push(&packet(1000, 2400)));
-        assert!(rolling.push(&packet(3600, 100)));
+        assert!(rolling.push(&packet(1000, 2400), None));
+        assert!(rolling.push(&packet(3600, 100), None));
         let snapshot = rolling.snapshot(2, 0).unwrap();
         assert_eq!(snapshot.start_frame, "3600");
         assert_eq!(snapshot.end_frame, "3700");
@@ -558,7 +820,7 @@ mod tests {
         assert_eq!(source[0].to_bits(), 1.0_f32.to_bits());
         assert_eq!(source[1].to_bits(), (-0.0_f32).to_bits());
         let mut rolling = Rolling::new(view.setup.get().unwrap().as_ref().unwrap()).unwrap();
-        assert!(rolling.push(&packet(1000, 2400)));
+        assert!(rolling.push(&packet(1000, 2400), None));
         *view.latest.lock().unwrap() = Some(Arc::new(rolling.snapshot(1, 0).unwrap()));
         let reply = view.read("original-run", 5, None, true);
         assert_eq!(reply["run_id"], "original-run");
@@ -627,5 +889,27 @@ mod tests {
         assert_eq!(b["snapshot"]["start_frame"], "9000");
         assert!((a["snapshot"]["channels"][0]["spl"]["level_db"].as_f64().unwrap() - 94.0).abs() < 1e-8);
         assert!((b["snapshot"]["channels"][0]["spl"]["level_db"].as_f64().unwrap() - (94.0 - 20.0 * 2.0_f64.log10())).abs() < 1e-8);
+    }
+
+    #[test]
+    fn cumulative_live_stft_grows_across_packets_and_bounds_long_streams() {
+        let mut rolling = Rolling::new(&setup()).unwrap();
+        let mut dsp = DspEngine::new();
+        rolling.push(&packet(1000, 2048), Some(&mut dsp));
+        let first_len = rolling.snapshot(1, 0).unwrap().channels[0].stft.as_ref().unwrap().times_sec.len();
+        rolling.push(&packet(3048, 2048), Some(&mut dsp));
+        let second = rolling.snapshot(2, 0).unwrap().channels[0].stft.clone().unwrap();
+        let second_len = second.times_sec.len();
+        assert!(second_len > first_len);
+        assert!(second.times_sec[0] >= 0.0);
+
+        // Push > 500 hops to verify time-stride compression keeps time columns bounded.
+        for chunk in 0..140 {
+            rolling.push(&packet(5096 + chunk * 2048, 2048), Some(&mut dsp));
+        }
+        let bounded = rolling.snapshot(3, 0).unwrap().channels[0].stft.clone().unwrap();
+        let times = &bounded.times_sec;
+        assert!(times.len() <= MAX_STFT_TIMES);
+        assert!(*times.last().unwrap() > 4.0);
     }
 }

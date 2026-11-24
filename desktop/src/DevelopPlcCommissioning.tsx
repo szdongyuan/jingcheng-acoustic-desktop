@@ -108,6 +108,7 @@ export function DevelopPlcCommissioning({ blocked, onDialogChange }: {
   const [open, setOpen] = useState(false);
   const [source, setSource] = useState('');
   const [registration, setRegistration] = useState<Registration | null>(null);
+  const [updating, setUpdating] = useState(false);
   const [preview, setPreview] = useState<Declaration | null>(null);
   const [profiles, setProfiles] = useState<Record<string, PlcProfileStatus>>({});
   const [confirmed, setConfirmed] = useState(false);
@@ -158,7 +159,29 @@ export function DevelopPlcCommissioning({ blocked, onDialogChange }: {
     if (mounted.current) setRegistration(result);
   }
 
-  const editable = !blocked && !operation && !submission && registration?.installed === false;
+  const editable = !blocked && !operation && !submission && (registration?.installed === false || updating);
+
+  function beginUpdate() {
+    if (blocked || operation || registration?.installed !== true) return;
+    setSource(JSON.stringify(submittedFields(registration.document), null, 2));
+    setUpdating(true);
+    setPreview(null);
+    setProfiles({});
+    setConfirmed(false);
+    setSubmission(null);
+    setIssue('');
+    setProfileIssue('');
+  }
+
+  function cancelUpdate() {
+    if (operation) return;
+    setUpdating(false);
+    setPreview(null);
+    setProfiles({});
+    setConfirmed(false);
+    setIssue('');
+    setProfileIssue('');
+  }
 
   function makePreview() {
     if (!editable) return;
@@ -201,7 +224,7 @@ export function DevelopPlcCommissioning({ blocked, onDialogChange }: {
     });
   }
 
-  function install() {
+  function submitProtocol(method: 'develop.factory_install_protocol' | 'develop.factory_update_protocol') {
     if (!editable || !preview || !confirmed || pending.current || profileIssue) return;
     const document = preview;
     setConfirmed(false);
@@ -209,9 +232,13 @@ export function DevelopPlcCommissioning({ blocked, onDialogChange }: {
     void run('install', async () => {
       let detail = '';
       try {
-        const reply = dictionary(await invoke('develop.factory_install_protocol', { document }));
+        const reply = dictionary(await invoke(method, { document }));
         if (typeof reply?.sha256 === 'string' && sha256Pattern.test(reply.sha256) && reply.stations === document.stations.length) {
-          if (mounted.current) setSubmission({ document, sha256: reply.sha256 });
+          if (mounted.current) {
+            setSubmission({ document, sha256: reply.sha256 });
+            setUpdating(false);
+            setPreview(null);
+          }
         } else detail = '未收到有效的登记回执。';
       } catch (error) { detail = errorMessage(error); }
       if (!mounted.current) return;
@@ -224,13 +251,14 @@ export function DevelopPlcCommissioning({ blocked, onDialogChange }: {
   const stored = registration?.installed === true ? registration : null;
   const matches = stored && submission && JSON.stringify(stored.document) === JSON.stringify(submission.document)
     && (!submission.sha256 || stored.sha256 === submission.sha256);
-  const visible = stored?.document ?? submission?.document ?? preview;
+  const visible = updating ? (preview ?? undefined) : (stored?.document ?? submission?.document ?? preview);
   const notice = stored ? matches ? '已读回与本次确认一致的登记。' : submission ? '读回的登记与本次确认不一致，请核对文件和摘要。' : '本机已有现场协议登记。'
     : submission && !operation ? '本次登记结果尚未确认，请使用只读核对。' : '';
 
   function close() {
     if (pending.current) return;
     setOpen(false);
+    setUpdating(false);
     setPreview(null);
     setProfiles({});
     setProfileIssue('');
@@ -239,18 +267,20 @@ export function DevelopPlcCommissioning({ blocked, onDialogChange }: {
   }
 
   return <>
-    <button ref={opener} type="button" disabled={blocked} onClick={() => { setOpen(true); void run('status', checkRegistration); }}>现场 PLC 协议</button>
+    <button ref={opener} type="button" className="secondary compact" disabled={blocked} onClick={() => { setOpen(true); void run('status', checkRegistration); }}>现场 PLC 协议</button>
     {open && createPortal(<div className="modal-backdrop"><section ref={dialog} tabIndex={-1} className="user-modal plc-profile-modal" role="dialog" aria-modal="true" aria-labelledby="plc-commissioning-title" aria-busy={operation !== null}
       onKeyDown={event => { if (event.key === 'Escape' && !operation) { event.stopPropagation(); close(); } }}>
-      <h2 id="plc-commissioning-title">现场 PLC 协议登记</h2>
+      <header className="modal-heading"><h2 id="plc-commissioning-title">现场 PLC 协议登记</h2>
+        <button type="button" aria-label="关闭" disabled={!!operation} onClick={close}>×</button></header>
+      <div className="user-form">
       <p>依据现场 PLC 程序和本机已保存的工位地址，登记工厂运行所用的现场声明。</p>
       {blocked && <p role="status">录音或工厂资源占用，登记已暂停。</p>}
       {operation && <p role="status">{operation === 'status' ? '正在读取登记状态…' : operation === 'draft' ? '正在生成只读预览…' : '正在登记并读回核对…'}</p>}
       {notice && <p role="status">{notice}</p>}
       {issue && <p role="alert">{issue}</p>}
-      {profileIssue && !stored && <p role="alert">{profileIssue}。请重新生成预览并核对地址。</p>}
+      {profileIssue && (!stored || updating) && <p role="alert">{profileIssue}。请重新生成预览并核对地址。</p>}
       {stored && <p style={{ overflowWrap: 'anywhere' }}>登记文件 {stored.path}<br />文件 SHA-256 <code>{stored.sha256}</code></p>}
-      {registration?.installed === false && !submission && <>
+      {(registration?.installed === false || updating) && !submission && <>
         <details><summary>现场声明字段</summary>
           <p><code>schema</code> 填 <code>{schema}</code>。<code>stations</code> 列出一至六个工位。</p>
           <p><code>config_id</code>、<code>plc_id</code>、<code>revision</code> 用正整数字符串。<code>config_generation</code> 填实际配置代数，旧记录无代数时填 <code>null</code>。<code>protocol_reference</code> 填现场程序或协议的可追溯编号。</p>
@@ -263,10 +293,13 @@ export function DevelopPlcCommissioning({ blocked, onDialogChange }: {
         <textarea id="plc-commissioning-json" rows={8} maxLength={maxDocumentBytes} spellCheck={false} value={source} disabled={!editable}
           style={{ width: '100%', boxSizing: 'border-box', fontFamily: 'monospace' }}
           onChange={event => { setSource(event.target.value); setPreview(null); setProfiles({}); setConfirmed(false); setIssue(''); setProfileIssue(''); }} />
-        <div className="record-actions"><button type="button" disabled={!editable || !source.trim()} onClick={makePreview}>生成只读预览</button></div>
+        <div className="record-actions">
+          <button type="button" disabled={!editable || !source.trim()} onClick={makePreview}>生成只读预览</button>
+          {updating && <button type="button" disabled={!!operation} onClick={cancelUpdate}>取消更新</button>}
+        </div>
       </>}
-      {visible && <div aria-label={stored ? '已登记的工位' : '工位预览'}>{visible.stations.map(station => {
-        const profile = stored ? undefined : profiles[station.config_id]?.profile;
+      {visible && <div aria-label={stored && !updating ? '已登记的工位' : '工位预览'}>{visible.stations.map(station => {
+        const profile = (stored && !updating) ? undefined : profiles[station.config_id]?.profile;
         return <section key={station.config_id} style={{ overflowWrap: 'anywhere' }}>
           <h3>配置 {station.config_id} · PLC {station.plc_id}</h3>
           <p>配置代数 {station.config_generation ?? '旧记录无代数'} · 协议修订 {station.revision}<br />现场依据 {station.protocol_reference}<br />布局 SHA-256 <code>{station.layout_sha256}</code></p>
@@ -277,11 +310,14 @@ export function DevelopPlcCommissioning({ blocked, onDialogChange }: {
           </details>}
         </section>;
       })}</div>}
-      {preview && !submission && !stored && <label><input type="checkbox" checked={confirmed} disabled={!editable || !!profileIssue} onChange={event => setConfirmed(event.target.checked)} /> 我已按现场程序和保存的工位地址核对上述声明</label>}
+      {preview && !submission && (!stored || updating) && <label className="checkbox-label"><input type="checkbox" checked={confirmed} disabled={!editable || !!profileIssue} onChange={event => setConfirmed(event.target.checked)} /> 我已按现场程序和保存的工位地址核对上述声明</label>}
       <div className="record-actions">
         <button type="button" disabled={!!operation} onClick={() => void run('status', checkRegistration)}>核对登记状态</button>
-        {preview && !submission && !stored && <button type="button" disabled={!editable || !confirmed || !!profileIssue} onClick={install}>确认首次登记</button>}
+        {stored && !updating && <button type="button" disabled={blocked || !!operation} onClick={beginUpdate}>更新现场协议</button>}
+        {preview && !submission && !stored && <button type="button" disabled={!editable || !confirmed || !!profileIssue} onClick={() => submitProtocol('develop.factory_install_protocol')}>确认首次登记</button>}
+        {preview && !submission && stored && updating && <button type="button" disabled={!editable || !confirmed || !!profileIssue} onClick={() => submitProtocol('develop.factory_update_protocol')}>确认更新现场协议</button>}
         <button type="button" disabled={!!operation} onClick={close}>关闭</button>
+      </div>
       </div>
     </section></div>, document.body)}
   </>;

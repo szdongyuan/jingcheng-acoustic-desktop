@@ -35,6 +35,8 @@ pub(crate) enum Work {
     AnalysisCommit,
     #[cfg(windows)]
     FactoryAnalysisCommit,
+    #[cfg(windows)]
+    RunJudgmentCommit,
     DatabaseRead,
     #[cfg(windows)]
     PackageIo,
@@ -57,6 +59,10 @@ struct State {
     analysis_commit: bool,
     #[cfg(windows)]
     analysis_storage: Option<Arc<StorageGuard>>,
+    #[cfg(windows)]
+    judgment_commit: bool,
+    #[cfg(windows)]
+    judgment_storage: Option<Arc<StorageGuard>>,
     readers: usize,
     #[cfg(windows)]
     package_io: bool,
@@ -222,10 +228,13 @@ impl RuntimeResources {
             });
         }
         #[cfg(windows)]
-        let factory_during_capture = work == Work::FactoryAnalysisCommit && state.resident_captures != 0;
+        let shared_during_capture = matches!(
+            work,
+            Work::FactoryAnalysisCommit | Work::RunJudgmentCommit
+        ) && state.resident_captures != 0;
         #[cfg(not(windows))]
-        let factory_during_capture = false;
-        if state.capturing() && !factory_during_capture {
+        let shared_during_capture = false;
+        if state.capturing() && !shared_during_capture {
             return Err((
                 "CAPTURE_BUSY",
                 "录音正在占用设备和存储，请在录音保存后重试".into(),
@@ -235,13 +244,14 @@ impl RuntimeResources {
         #[cfg(windows)]
         let capture_start = capture_start || work == Work::ResidentCapture;
         #[cfg(windows)]
-        let resident_during_commit = work == Work::ResidentCapture && state.analysis_commit;
+        let resident_during_commit =
+            work == Work::ResidentCapture && (state.analysis_commit || state.judgment_commit);
         if capture_start {
             #[cfg(windows)]
-            if state.analysis_commit && !resident_during_commit {
+            if (state.analysis_commit || state.judgment_commit) && !resident_during_commit {
                 return Err((
                     "ANALYSIS_COMMIT_PENDING",
-                    "录音前正在完成一项分析登记".into(),
+                    "录音前正在完成一项分析或判定登记".into(),
                 ));
             }
             #[cfg(windows)]
@@ -260,7 +270,9 @@ impl RuntimeResources {
                 return Err(("BACKEND_BUSY", "已有存储任务正在执行".into()));
             }
             #[cfg(windows)]
-            Work::AnalysisCommit | Work::FactoryAnalysisCommit if state.storage => {
+            Work::AnalysisCommit | Work::FactoryAnalysisCommit | Work::RunJudgmentCommit
+                if state.storage =>
+            {
                 return Err(("BACKEND_BUSY", "已有存储任务正在执行".into()));
             }
             #[cfg(windows)]
@@ -276,13 +288,19 @@ impl RuntimeResources {
             // The commit already owns the cross-process event. Cloning its
             // in-process owner cannot admit another process, and preserves
             // the event until both commit and all resident windows finish.
-            Some(Arc::clone(state.analysis_storage.as_ref().ok_or((
-                "STORAGE_UNAVAILABLE",
-                "分析提交的跨进程存储保护不可用".into(),
-            ))?))
-        } else if factory_during_capture {
-            // The previous station can publish its analysis while the next
-            // station records. Both owners retain the same cross-process lease.
+            Some(Arc::clone(
+                state
+                    .analysis_storage
+                    .as_ref()
+                    .or(state.judgment_storage.as_ref())
+                    .ok_or((
+                        "STORAGE_UNAVAILABLE",
+                        "分析或判定提交的跨进程存储保护不可用".into(),
+                    ))?,
+            ))
+        } else if shared_during_capture {
+            // Completed runs can commit analysis or manual judgment while another
+            // resident window records. Both owners share the cross-process lease.
             Some(Arc::clone(state.resident_storage.as_ref().ok_or((
                 "STORAGE_UNAVAILABLE",
                 "驻留录音的跨进程存储保护不可用".to_string(),
@@ -290,7 +308,11 @@ impl RuntimeResources {
         } else if capture_start
             || matches!(
                 work,
-                Work::DeviceChange | Work::Storage | Work::AnalysisCommit | Work::FactoryAnalysisCommit
+                Work::DeviceChange
+                    | Work::Storage
+                    | Work::AnalysisCommit
+                    | Work::FactoryAnalysisCommit
+                    | Work::RunJudgmentCommit
             )
         {
             Some(acquire_storage_guard()?)
@@ -326,6 +348,12 @@ impl RuntimeResources {
                 state.storage = true;
                 state.analysis_commit = true;
                 state.analysis_storage = recording_storage.as_ref().cloned();
+            }
+            #[cfg(windows)]
+            Work::RunJudgmentCommit => {
+                state.storage = true;
+                state.judgment_commit = true;
+                state.judgment_storage = recording_storage.as_ref().cloned();
             }
             Work::DatabaseRead => state.readers += 1,
             #[cfg(windows)]
@@ -449,6 +477,12 @@ impl Drop for Lease {
                 state.storage = false;
                 state.analysis_commit = false;
                 drop(state.analysis_storage.take());
+            }
+            #[cfg(windows)]
+            Work::RunJudgmentCommit => {
+                state.storage = false;
+                state.judgment_commit = false;
+                drop(state.judgment_storage.take());
             }
             Work::DatabaseRead => state.readers -= 1,
             #[cfg(windows)]
@@ -742,5 +776,91 @@ mod tests {
         assert!(resources.begin(Work::DatabaseRead).is_ok());
         drop(playback);
         assert!(resources.begin(Work::Capture).is_ok());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn run_judgment_commit_coexists_with_resident_capture_and_develop_arm() {
+        for capture_finishes_first in [false, true] {
+            let resources = Arc::new(RuntimeResources::default());
+            #[cfg(feature = "production-audio")]
+            let _arm = resources.begin(Work::DevelopArm).unwrap();
+
+            let capture = resources.begin(Work::ResidentCapture).unwrap();
+            let judgment = resources.begin(Work::RunJudgmentCommit).unwrap();
+            let token = {
+                let state = resources.state.lock().unwrap();
+                let resident_token = state.resident_storage.as_ref().unwrap();
+                assert!(Arc::ptr_eq(
+                    resident_token,
+                    state.judgment_storage.as_ref().unwrap()
+                ));
+                Arc::downgrade(resident_token)
+            };
+            assert!(matches!(
+                resources.begin(Work::RunJudgmentCommit),
+                Err(("BACKEND_BUSY", _))
+            ));
+            if capture_finishes_first {
+                drop(capture);
+                assert!(token.upgrade().is_some());
+                drop(judgment);
+            } else {
+                drop(judgment);
+                assert!(token.upgrade().is_some());
+                drop(capture);
+            }
+            assert!(token.upgrade().is_none());
+            assert!(!resources.storage_busy());
+
+            // Reverse order: judgment starts first, then incoming resident capture joins without BACKEND_BUSY.
+            let judgment = resources.begin(Work::RunJudgmentCommit).unwrap();
+            let capture = resources.begin(Work::ResidentCapture).unwrap();
+            {
+                let state = resources.state.lock().unwrap();
+                assert!(Arc::ptr_eq(
+                    state.judgment_storage.as_ref().unwrap(),
+                    state.resident_storage.as_ref().unwrap(),
+                ));
+            }
+            drop(judgment);
+            drop(capture);
+            assert!(!resources.storage_busy());
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn run_judgment_commit_still_excludes_legacy_capture_and_storage() {
+        let resources = Arc::new(RuntimeResources::default());
+        let judgment = resources.begin(Work::RunJudgmentCommit).unwrap();
+        assert!(matches!(
+            resources.begin(Work::Capture),
+            Err(("ANALYSIS_COMMIT_PENDING", _))
+        ));
+        assert!(matches!(
+            resources.begin(Work::Storage),
+            Err(("BACKEND_BUSY", _))
+        ));
+        assert!(matches!(
+            resources.begin(Work::AnalysisCommit),
+            Err(("BACKEND_BUSY", _))
+        ));
+        drop(judgment);
+
+        let legacy_capture = resources.begin(Work::Capture).unwrap();
+        assert!(matches!(
+            resources.begin(Work::RunJudgmentCommit),
+            Err(("CAPTURE_BUSY", _))
+        ));
+        drop(legacy_capture);
+
+        let storage = resources.begin(Work::Storage).unwrap();
+        assert!(matches!(
+            resources.begin(Work::RunJudgmentCommit),
+            Err(("BACKEND_BUSY", _))
+        ));
+        drop(storage);
+        assert!(resources.begin(Work::RunJudgmentCommit).is_ok());
     }
 }

@@ -131,7 +131,7 @@ pub(crate) struct Standby {
 impl Standby {
     pub(crate) fn new(resources: Arc<RuntimeResources>) -> Self {
         Self {
-            links: IdleLinks::new_standby_only(Arc::clone(&resources)),
+            links: IdleLinks::new_develop_controlled(Arc::clone(&resources)),
             resources,
             session: None,
             key: None,
@@ -140,6 +140,22 @@ impl Standby {
             retry_at: Instant::now(),
             read_error: false,
         }
+    }
+
+    pub(crate) fn links(&self) -> &IdleLinks {
+        &self.links
+    }
+
+    pub(crate) fn links_mut(&mut self) -> &mut IdleLinks {
+        &mut self.links
+    }
+
+    pub(crate) fn invalidate_catalog(&mut self) {
+        self.key = None;
+        self.cache = None;
+        self.pending = None;
+        self.read_error = false;
+        self.retry_at = Instant::now();
     }
 
     /// Call only after a successful authenticated login.

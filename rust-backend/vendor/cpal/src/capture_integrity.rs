@@ -59,6 +59,8 @@ struct ExternalMonitor {
     generation: fn() -> u64,
     active: fn() -> usize,
     baseline: u64,
+    reset_generation: Option<fn() -> u64>,
+    reset_baseline: u64,
 }
 
 impl Default for State {
@@ -84,6 +86,12 @@ impl CaptureIntegrityHandle {
             if generation == u64::MAX || generation != external.baseline {
                 self.latch(OVERRUN);
             }
+            if let Some(reset) = external.reset_generation {
+                let current = reset();
+                if current == u64::MAX || current != external.reset_baseline {
+                    self.latch(RESET);
+                }
+            }
         }
         self.state.faults.load(Ordering::Acquire)
     }
@@ -101,11 +109,12 @@ impl CaptureIntegrityHandle {
             context_b: self.state.diagnostic_b.load(Ordering::Relaxed) })
     }
 
-    /// For a fixed WASAPI input only, the exclusive end frame of the last
-    /// contiguous, flag-checked packet whose callback returned and whose
-    /// `ReleaseBuffer` succeeded and the application acknowledged that exact
-    /// contiguous block as accepted. Other hosts/default endpoints return None.
-    /// This is not proof that those frames were persisted or committed.
+    /// For a WASAPI or certified ASIO input only, the exclusive end frame of
+    /// the last contiguous, flag-checked packet whose callback returned and
+    /// whose buffer release / subsequent-period check succeeded and the
+    /// application acknowledged that exact contiguous block as accepted. Other
+    /// hosts/default endpoints return None. This is not proof that those
+    /// frames were persisted or committed.
     pub fn clean_through_frames(&self) -> Option<u64> {
         self.state.clean_prefix.as_ref().map(|prefix| prefix.load(Ordering::Acquire))
     }
@@ -133,7 +142,30 @@ impl CaptureIntegrityHandle {
     #[cfg(all(target_os = "windows", feature = "asio"))]
     pub(crate) fn with_external(generation: fn() -> u64, active: fn() -> usize) -> Self {
         let baseline = generation();
-        Self { state: Arc::new(State { external: Some(ExternalMonitor { generation, active, baseline }), ..State::default() }) }
+        Self { state: Arc::new(State { external: Some(ExternalMonitor { generation, active, baseline, reset_generation: None, reset_baseline: 0 }), ..State::default() }) }
+    }
+
+    #[cfg(all(target_os = "windows", feature = "asio"))]
+    pub(crate) fn with_external_prefix(
+        generation: fn() -> u64,
+        active: fn() -> usize,
+        reset_generation: fn() -> u64,
+    ) -> Self {
+        let baseline = generation();
+        let reset_baseline = reset_generation();
+        Self {
+            state: Arc::new(State {
+                external: Some(ExternalMonitor {
+                    generation,
+                    active,
+                    baseline,
+                    reset_generation: Some(reset_generation),
+                    reset_baseline,
+                }),
+                clean_prefix: Some(AtomicU64::new(0)),
+                ..State::default()
+            }),
+        }
     }
 
     #[cfg(target_os = "windows")]
@@ -255,5 +287,36 @@ mod tests {
         ACTIVE.store(0, Ordering::Release);
         assert!(handle.is_quiescent());
         assert_eq!(handle.faults(), OVERRUN);
+    }
+
+    #[cfg(all(target_os = "windows", feature = "asio"))]
+    #[test]
+    fn external_prefix_certifies_sequential_blocks_and_latches_reset() {
+        use std::sync::atomic::{AtomicU64, AtomicUsize};
+        static GEN: AtomicU64 = AtomicU64::new(1);
+        static ACTIVE: AtomicUsize = AtomicUsize::new(0);
+        static RESET_GEN: AtomicU64 = AtomicU64::new(3);
+        fn gen() -> u64 { GEN.load(Ordering::Acquire) }
+        fn active() -> usize { ACTIVE.load(Ordering::Acquire) }
+        fn reset() -> u64 { RESET_GEN.load(Ordering::Acquire) }
+
+        let handle = CaptureIntegrityHandle::with_external_prefix(gen, active, reset);
+        assert_eq!(handle.clean_through_frames(), Some(0));
+        assert_eq!(handle.faults(), 0);
+
+        // Publish is gated on application acknowledgement.
+        handle.publish_clean_through(0, 64);
+        assert_eq!(handle.clean_through_frames(), Some(0));
+
+        assert_eq!(handle.acknowledge_input_block(0, 64), Some(true));
+        handle.publish_clean_through(0, 64);
+        assert_eq!(handle.clean_through_frames(), Some(64));
+
+        // Mismatched range does not advance.
+        handle.publish_clean_through(32, 64);
+        assert_eq!(handle.clean_through_frames(), Some(64));
+
+        RESET_GEN.fetch_add(1, Ordering::AcqRel);
+        assert_ne!(handle.faults() & RESET, 0);
     }
 }

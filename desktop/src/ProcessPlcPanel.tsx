@@ -223,7 +223,9 @@ function ProcessPlcDialog({ blocked, status, onClose }: { blocked: boolean; stat
       {draft && <>
         <div className="plc-profile-grid">
           {processConnectionFields.map(([key, label]) => <label key={key}>{label}<input name={key} maxLength={4096}
-            inputMode={key === 'process_ip' ? 'text' : 'numeric'} value={draft[key]} disabled={!fieldsEnabled}
+            inputMode={key === 'process_ip' ? 'text' : 'numeric'}
+            placeholder={key === 'process_ip' ? 'IPv4 或 IPv4:端口' : undefined}
+            value={draft[key]} disabled={!fieldsEnabled}
             onChange={event => { const text = event.target.value; setDraft(value => value && { ...value, [key]: text }); }} /></label>)}
         </div>
         <fieldset className="plc-offset-group"><legend>工艺参数偏移</legend>

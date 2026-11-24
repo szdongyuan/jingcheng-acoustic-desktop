@@ -54,6 +54,25 @@ pub struct DevelopGoldenReference {
     pub file_sha256: [u8; 32],
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImportGoldenEvidence {
+    pub version: u32,
+    pub scope_sha256: [u8; 32],
+    pub configured_sample_rate: u32,
+    #[serde(deserialize_with = "bounded_channels")]
+    pub mapped_channels: Vec<u16>,
+    #[serde(deserialize_with = "bounded_references")]
+    pub references: Vec<DevelopGoldenReference>,
+}
+
+#[derive(Debug)]
+pub struct ImportFrozenGoldens {
+    pub goldens: Option<DevelopGoldens>,
+    pub missing_required_channels: Vec<u16>,
+    pub warnings: Vec<String>,
+}
+
 fn bounded_channels<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> std::result::Result<Vec<u16>, D::Error> {
@@ -100,6 +119,7 @@ struct PinnedReference {
 
 pub struct DevelopGoldens {
     evidence: DevelopGoldenEvidence,
+    import_evidence: Option<ImportGoldenEvidence>,
     references: Vec<PinnedReference>,
 }
 
@@ -158,6 +178,293 @@ impl DevelopGoldens {
 
     pub fn evidence(&self) -> &DevelopGoldenEvidence {
         &self.evidence
+    }
+
+    pub fn import_evidence(&self) -> Option<&ImportGoldenEvidence> {
+        self.import_evidence.as_ref()
+    }
+
+    /// Freeze managed golden samples for mapped offline import channels.
+    /// Allows sample-rate differences relative to imported WAV (resampled at
+    /// analysis time). Missing required goldens are recorded as unverified so
+    /// WAV import can proceed safely as NO_RESULT rather than failing save.
+    pub fn freeze_for_import(
+        managed_root: &Path,
+        config: &Value,
+        mapped_channels: &[u16],
+        cancelled: &impl Fn() -> bool,
+    ) -> Result<ImportFrozenGoldens, AnalysisError> {
+        check_cancelled(cancelled)?;
+        if mapped_channels.is_empty() {
+            return Ok(ImportFrozenGoldens {
+                goldens: None,
+                missing_required_channels: Vec::new(),
+                warnings: Vec::new(),
+            });
+        }
+        let reqs = requests(config, mapped_channels, false)?;
+        if reqs.is_empty() {
+            return Ok(ImportFrozenGoldens {
+                goldens: None,
+                missing_required_channels: Vec::new(),
+                warnings: Vec::new(),
+            });
+        }
+        let configured_rate = record_analysis::value_number(config.get("input_device_samplerate"))
+            .filter(|rate| (1.0..=f64::from(u32::MAX)).contains(rate) && rate.fract() == 0.0)
+            .map(|rate| rate as u32);
+        let lengths = configured_rate
+            .map(|rate| record_analysis::golden_frame_options(config, rate))
+            .transpose()?;
+        let Some((configured_rate, lengths)) = configured_rate.zip(lengths) else {
+            let mut missing = Vec::new();
+            let mut warnings = Vec::new();
+            for req in reqs {
+                if req.required {
+                    missing.push(req.index);
+                    warnings.push(format!(
+                        "通道 {} 的黄金样本配置采样率无效，当前导入分析不参与合格判定。",
+                        u32::from(req.index) + 1
+                    ));
+                }
+            }
+            return Ok(ImportFrozenGoldens {
+                goldens: None,
+                missing_required_channels: missing,
+                warnings,
+            });
+        };
+        let scope_sha256 = import_scope(config, mapped_channels, configured_rate, &reqs)?;
+        if !managed_root.is_absolute() {
+            return Err(unavailable("黄金样本受管目录必须使用可信绝对路径"));
+        }
+        let mut import_evidence = ImportGoldenEvidence {
+            version: 1,
+            scope_sha256,
+            configured_sample_rate: configured_rate,
+            mapped_channels: mapped_channels.to_vec(),
+            references: Vec::new(),
+        };
+        let mut references = Vec::new();
+        let mut total_bytes = 0u64;
+        let mut missing_required_channels = Vec::new();
+        let mut warnings = Vec::new();
+        for request in reqs {
+            check_cancelled(cancelled)?;
+            let opened = open_reference_for_import(
+                managed_root,
+                request.channel,
+                config,
+                configured_rate,
+                lengths,
+                MAX_TOTAL_BYTES - total_bytes,
+                cancelled,
+            );
+            match opened {
+                Ok((reference, item)) => {
+                    match total_bytes
+                        .checked_add(item.file_bytes)
+                        .filter(|bytes| *bytes <= MAX_TOTAL_BYTES)
+                    {
+                        Some(next_total) => {
+                            total_bytes = next_total;
+                            references.push(reference);
+                            import_evidence.references.push(item);
+                        }
+                        None if request.required => {
+                            missing_required_channels.push(request.index);
+                            warnings.push(format!(
+                                "通道 {} 的黄金样本超出读取容量，当前导入分析不参与合格判定。",
+                                u32::from(request.index) + 1
+                            ));
+                        }
+                        None => {}
+                    }
+                }
+                Err(AnalysisError::Cancelled) => return Err(AnalysisError::Cancelled),
+                Err(error) if request.required => {
+                    missing_required_channels.push(request.index);
+                    warnings.push(format!(
+                        "通道 {} 的黄金样本不可用（{error}），当前导入分析不参与合格判定。",
+                        u32::from(request.index) + 1
+                    ));
+                }
+                Err(_) => {}
+            }
+        }
+        check_cancelled(cancelled)?;
+        let goldens = (!references.is_empty() && missing_required_channels.is_empty()).then(|| Self {
+            evidence: DevelopGoldenEvidence {
+                version: 1,
+                scope_sha256,
+                sample_rate: configured_rate,
+                window_frames: 0,
+                source_channels: mapped_channels.to_vec(),
+                references: import_evidence.references.clone(),
+            },
+            import_evidence: Some(import_evidence),
+            references,
+        });
+        Ok(ImportFrozenGoldens {
+            goldens,
+            missing_required_channels,
+            warnings,
+        })
+    }
+
+    /// Reopen verified golden handles frozen at offline import time.
+    pub fn reopen_for_import(
+        managed_root: &Path,
+        config: &Value,
+        mapped_channels: &[u16],
+        expected: &ImportGoldenEvidence,
+        cancelled: &impl Fn() -> bool,
+    ) -> Result<Self, AnalysisError> {
+        check_cancelled(cancelled)?;
+        let reqs = requests(config, mapped_channels, false)?;
+        let configured_rate = record_analysis::value_number(config.get("input_device_samplerate"))
+            .filter(|rate| (1.0..=f64::from(u32::MAX)).contains(rate) && rate.fract() == 0.0)
+            .ok_or_else(|| unavailable("黄金样本绑定的配置采样率无效"))?
+            as u32;
+        let lengths = record_analysis::golden_frame_options(config, configured_rate)?;
+        let scope_sha256 = import_scope(config, mapped_channels, configured_rate, &reqs)?;
+        if expected.version != 1
+            || expected.scope_sha256 != scope_sha256
+            || expected.configured_sample_rate != configured_rate
+            || expected.mapped_channels != mapped_channels
+            || expected.references.len() > usize::from(MAX_CHANNELS)
+        {
+            return Err(unavailable("导入黄金样本凭据与冻结配置不一致"));
+        }
+        if !reqs.is_empty() && !managed_root.is_absolute() {
+            return Err(unavailable("黄金样本受管目录必须使用可信绝对路径"));
+        }
+        let mut remaining = BTreeMap::new();
+        for item in &expected.references {
+            if item.file_bytes == 0
+                || item.file_bytes > MAX_FILE_BYTES
+                || remaining.insert(item.channel_index, item).is_some()
+            {
+                return Err(unavailable("导入黄金样本凭据重复或超限"));
+            }
+        }
+        let mut references = Vec::new();
+        let mut actual_items = Vec::new();
+        let mut total_bytes = 0u64;
+        for request in reqs {
+            check_cancelled(cancelled)?;
+            let Some(previous) = remaining.remove(&request.index) else {
+                if request.required {
+                    return Err(unavailable("本次离线导入缺少必要黄金样本的冻结凭据"));
+                }
+                continue;
+            };
+            let (reference, item) = open_reference_for_import(
+                managed_root,
+                request.channel,
+                config,
+                configured_rate,
+                lengths,
+                MAX_TOTAL_BYTES - total_bytes,
+                cancelled,
+            )?;
+            if previous != &item {
+                return Err(unavailable("黄金样本内容与离线导入冻结凭据不一致"));
+            }
+            total_bytes = total_bytes
+                .checked_add(item.file_bytes)
+                .filter(|bytes| *bytes <= MAX_TOTAL_BYTES)
+                .ok_or_else(|| unavailable("黄金样本总读取量超出容量"))?;
+            references.push(reference);
+            actual_items.push(item);
+        }
+        if !remaining.is_empty() || actual_items != expected.references {
+            return Err(unavailable("导入黄金样本凭据与原通道顺序不一致"));
+        }
+        check_cancelled(cancelled)?;
+        Ok(Self {
+            evidence: DevelopGoldenEvidence {
+                version: 1,
+                scope_sha256,
+                sample_rate: configured_rate,
+                window_frames: 0,
+                source_channels: mapped_channels.to_vec(),
+                references: expected.references.clone(),
+            },
+            import_evidence: Some(expected.clone()),
+            references,
+        })
+    }
+
+    pub(crate) fn load_imported_pinned(
+        &mut self,
+        channel: &Value,
+        config: &Value,
+        target_rate: u32,
+        cancelled: &impl Fn() -> bool,
+    ) -> Result<(Vec<f64>, bool), AnalysisError> {
+        check_cancelled(cancelled)?;
+        let import_ev = self
+            .import_evidence
+            .as_ref()
+            .ok_or_else(|| unavailable("黄金样本不是离线导入冻结凭据"))?;
+        let configured_rate = import_ev.configured_sample_rate;
+        let lengths = record_analysis::golden_frame_options(config, configured_rate)?;
+        let index = channel["channel_index"]
+            .as_u64()
+            .and_then(|value| u16::try_from(value).ok())
+            .ok_or_else(|| unavailable("黄金样本通道无效"))?;
+        let (_, expected_frames) = record_analysis::golden::verify_binding(
+            channel,
+            config.get("input_device_samplerate"),
+            configured_rate,
+            lengths,
+        )?;
+        let reference = self
+            .references
+            .iter_mut()
+            .find(|reference| reference.channel_index == index)
+            .ok_or_else(|| unavailable("本次导入未冻结该黄金样本"))?;
+        if reference.frames != expected_frames {
+            return Err(unavailable("黄金样本帧数已变化"));
+        }
+        reference
+            .file
+            .seek(SeekFrom::Start(0))
+            .map_err(|_| unavailable("无法重新读取黄金样本"))?;
+        let mut wav = WavStream::open(&mut reference.file)?;
+        validate_wav(wav.info(), configured_rate, expected_frames)?;
+        let mut samples = Vec::new();
+        samples
+            .try_reserve_exact(expected_frames)
+            .map_err(|_| unavailable("无法为黄金样本分配内存"))?;
+        samples.resize(expected_frames, 0.0);
+        let mut offset = 0;
+        while offset < expected_frames {
+            check_cancelled(cancelled)?;
+            let end = (offset + 4096).min(expected_frames);
+            let got = wav.read_frames(&mut samples[offset..end])?;
+            if got == 0 {
+                return Err(unavailable("黄金样本提前结束"));
+            }
+            for &value in &samples[offset..offset + got] {
+                if !value.is_finite() {
+                    return Err(unavailable("黄金样本包含非有限数"));
+                }
+            }
+            offset += got;
+        }
+        check_cancelled(cancelled)?;
+        if configured_rate == target_rate {
+            return Ok((samples, false));
+        }
+        let resampled = record_analysis::resample::resample_reference(
+            &samples,
+            configured_rate,
+            target_rate,
+            cancelled,
+        )?;
+        Ok((resampled, true))
     }
 
     fn prepare(
@@ -248,6 +555,7 @@ impl DevelopGoldens {
         check_cancelled(cancelled)?;
         Ok(Self {
             evidence,
+            import_evidence: None,
             references,
         })
     }
@@ -340,7 +648,7 @@ pub fn has_required_goldens(
     config: &Value,
     source_channels: &[u16],
 ) -> Result<bool, AnalysisError> {
-    Ok(requests(config, source_channels)?
+    Ok(requests(config, source_channels, true)?
         .iter()
         .any(|request| request.required))
 }
@@ -351,12 +659,13 @@ pub fn has_requested_goldens(
     config: &Value,
     source_channels: &[u16],
 ) -> Result<bool, AnalysisError> {
-    Ok(!requests(config, source_channels)?.is_empty())
+    Ok(!requests(config, source_channels, true)?.is_empty())
 }
 
 fn requests<'a>(
     config: &'a Value,
     source_channels: &[u16],
+    require_exact_selection: bool,
 ) -> Result<Vec<Request<'a>>, AnalysisError> {
     if source_channels.is_empty() || source_channels.len() > usize::from(MAX_CHANNELS) {
         return Err(unavailable("黄金样本通道数量无效"));
@@ -372,7 +681,14 @@ fn requests<'a>(
         .iter()
         .map(|value| value.as_u64().and_then(|value| u16::try_from(value).ok()))
         .collect::<Option<BTreeSet<_>>>();
-    if selected.len() != source_channels.len() || selected_set.as_ref() != Some(&unique) {
+    let valid_selection = if require_exact_selection {
+        selected.len() == source_channels.len() && selected_set.as_ref() == Some(&unique)
+    } else {
+        selected_set
+            .as_ref()
+            .is_some_and(|set| unique.is_subset(set))
+    };
+    if !valid_selection {
         return Err(unavailable("黄金样本通道与录音不一致"));
     }
     let rows = config["channels"]
@@ -424,16 +740,7 @@ fn requests<'a>(
     Ok(output)
 }
 
-fn scope<'a>(
-    config: &'a Value,
-    source_channels: &[u16],
-    sample_rate: u32,
-    window_frames: u64,
-) -> Result<([u8; 32], Vec<Request<'a>>), AnalysisError> {
-    if sample_rate == 0 || window_frames == 0 {
-        return Err(unavailable("黄金样本分析窗口无效"));
-    }
-    let requests = requests(config, source_channels)?;
+fn golden_channel_rows(requests: &[Request<'_>]) -> Vec<Value> {
     let fields = [
         "golden_sample_path",
         "golden_sample_source_channel",
@@ -449,7 +756,7 @@ fn scope<'a>(
         "fft_band_limits",
         "oct_band_limits",
     ];
-    let channels: Vec<_> = requests
+    requests
         .iter()
         .map(|request| {
             let mut row = serde_json::Map::new();
@@ -462,7 +769,20 @@ fn scope<'a>(
             }
             Value::Object(row)
         })
-        .collect();
+        .collect()
+}
+
+fn scope<'a>(
+    config: &'a Value,
+    source_channels: &[u16],
+    sample_rate: u32,
+    window_frames: u64,
+) -> Result<([u8; 32], Vec<Request<'a>>), AnalysisError> {
+    if sample_rate == 0 || window_frames == 0 {
+        return Err(unavailable("黄金样本分析窗口无效"));
+    }
+    let requests = requests(config, source_channels, true)?;
+    let channels = golden_channel_rows(&requests);
     let value = json!({"schema":"develop-golden-scope/v1","sample_rate":sample_rate,
         "window_frames":window_frames,"source_channels":source_channels,
         "selected_channels":config.get("selected_channels"),
@@ -478,6 +798,30 @@ fn scope<'a>(
     Ok((hash.finalize().into(), requests))
 }
 
+fn import_scope(
+    config: &Value,
+    mapped_channels: &[u16],
+    configured_sample_rate: u32,
+    requests: &[Request<'_>],
+) -> Result<[u8; 32], AnalysisError> {
+    if configured_sample_rate == 0 {
+        return Err(unavailable("黄金样本配置采样率无效"));
+    }
+    let channels = golden_channel_rows(requests);
+    let value = json!({"schema":"develop-import-golden-scope/v1","configured_sample_rate":configured_sample_rate,
+        "mapped_channels":mapped_channels,"selected_channels":config.get("selected_channels"),
+        "analysis_duration":config.get("analysis_duration"),"input_device_samplerate":config.get("input_device_samplerate"),
+        "vibration_view_channel_index":config.get("vibration_view_channel_index"),"channels":channels});
+    let bytes = serde_json::to_vec(&value).map_err(|_| unavailable("黄金样本配置无法编码"))?;
+    if bytes.len() > MAX_SCOPE_BYTES {
+        return Err(unavailable("黄金样本配置超出容量"));
+    }
+    let mut hash = Sha256::new();
+    hash.update(b"jingchen/develop-import-golden-scope/v1\0");
+    hash.update(bytes);
+    Ok(hash.finalize().into())
+}
+
 fn open_reference(
     root: &Path,
     channel: &Value,
@@ -489,6 +833,44 @@ fn open_reference(
 ) -> Result<(PinnedReference, DevelopGoldenReference), AnalysisError> {
     let (path, frames) =
         record_analysis::validate_develop_golden_binding(channel, config, rate, window_frames)?;
+    open_reference_entry(root, channel, path, rate, frames, remaining_bytes, cancelled)
+}
+
+fn open_reference_for_import(
+    root: &Path,
+    channel: &Value,
+    config: &Value,
+    configured_rate: u32,
+    lengths: crate::record_analysis::GoldenFrameOptions,
+    remaining_bytes: u64,
+    cancelled: &impl Fn() -> bool,
+) -> Result<(PinnedReference, DevelopGoldenReference), AnalysisError> {
+    let (path, frames) = record_analysis::golden::verify_binding(
+        channel,
+        config.get("input_device_samplerate"),
+        configured_rate,
+        lengths,
+    )?;
+    open_reference_entry(
+        root,
+        channel,
+        path,
+        configured_rate,
+        frames,
+        remaining_bytes,
+        cancelled,
+    )
+}
+
+fn open_reference_entry(
+    root: &Path,
+    channel: &Value,
+    path: &Path,
+    rate: u32,
+    frames: usize,
+    remaining_bytes: u64,
+    cancelled: &impl Fn() -> bool,
+) -> Result<(PinnedReference, DevelopGoldenReference), AnalysisError> {
     let index = channel["channel_index"]
         .as_u64()
         .and_then(|value| u16::try_from(value).ok())
@@ -780,5 +1162,41 @@ mod tests {
             ..info32
         };
         assert_eq!(develop_normalized_sample(0.25, float).unwrap(), 0.25);
+    }
+
+    #[test]
+    fn import_goldens_freeze_reopen_resample_and_report_missing_required() {
+        let root = tempfile::tempdir().unwrap();
+        let file_path = root.path().join("ref.wav");
+        std::fs::write(&file_path, wav16(&[16384, -16384, 0, 8192, 16384, -16384, 0, 8192])).unwrap();
+        let cfg = config(&file_path);
+        let frozen = DevelopGoldens::freeze_for_import(root.path(), &cfg, &[0], &|| false).unwrap();
+        assert!(frozen.missing_required_channels.is_empty());
+        let mut goldens = frozen.goldens.unwrap();
+        let ev = goldens.import_evidence().unwrap().clone();
+        let (same_rate, resampled_same) = goldens
+            .load_imported_pinned(&cfg["channels"][0], &cfg, 8000, &|| false)
+            .unwrap();
+        assert!(!resampled_same);
+        assert_eq!(same_rate, [0.5, -0.5, 0.0, 0.25, 0.5, -0.5, 0.0, 0.25]);
+        let (up_rate, resampled_diff) = goldens
+            .load_imported_pinned(&cfg["channels"][0], &cfg, 16000, &|| false)
+            .unwrap();
+        assert!(resampled_diff);
+        assert!(up_rate.len() >= 15);
+        drop(goldens);
+
+        let reopened = DevelopGoldens::reopen_for_import(root.path(), &cfg, &[0], &ev, &|| false).unwrap();
+        assert_eq!(reopened.import_evidence(), Some(&ev));
+        drop(reopened);
+
+        std::fs::write(&file_path, wav16(&[0; 8])).unwrap();
+        assert!(DevelopGoldens::reopen_for_import(root.path(), &cfg, &[0], &ev, &|| false).is_err());
+
+        std::fs::remove_file(&file_path).unwrap();
+        let missing = DevelopGoldens::freeze_for_import(root.path(), &cfg, &[0], &|| false).unwrap();
+        assert!(missing.goldens.is_none());
+        assert_eq!(missing.missing_required_channels, vec![0]);
+        assert_eq!(missing.warnings.len(), 1);
     }
 }

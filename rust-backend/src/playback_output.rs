@@ -589,7 +589,7 @@ impl<R: Read + Seek> PlaybackSource<R> {
         range: Range<u64>,
         gain_db: f64,
     ) -> Result<Self, String> {
-        if !(-60.0..=24.0).contains(&gain_db) {
+        if !(-60.0..=35.0).contains(&gain_db) {
             return Err("配置中的监听增益无效".into());
         }
         Self::mixed_clip(wav, vec![channel], range, gain_db)

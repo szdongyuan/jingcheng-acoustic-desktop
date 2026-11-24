@@ -29,7 +29,10 @@ type Status = {
 };
 type TimingSnapshot = { config_name: string; record_duration: number; analysis_duration: number; analysis_window_offset_ms: number; allow_incomplete_recording_analysis: number; updated_time: string | null };
 type BasicDialog = { kind: 'create' } | { kind: 'rename'; id: string } | { kind: 'timing'; id: string; expected: TimingSnapshot } | { kind: 'export'; id: string };
-type Dialog = BasicDialog | { kind: 'golden' | 'input' | 'output' | 'scan' | 'metrics' | 'plc' | 'current-meter' | 'ai' | 'dashboard-layout' | 'delete' | 'fault-types'; id: string } | { kind: 'package-import' | 'production-selection' };
+type Dialog = BasicDialog
+  | { kind: 'golden' | 'metrics'; id: string; initialChannel?: number }
+  | { kind: 'input' | 'output' | 'scan' | 'plc' | 'current-meter' | 'ai' | 'dashboard-layout' | 'delete' | 'fault-types'; id: string }
+  | { kind: 'package-import' | 'production-selection' };
 type Notice = { message: string; warnings?: string[]; checkResult?: boolean };
 type GlobalDraft = { id: string; expected: TimingSnapshot; fields: GlobalFields };
 export type ConfigLeaveGuard = RefObject<((proceed: () => void) => void) | null>;
@@ -133,6 +136,7 @@ export function ConfigsPage({ status = null, role, factoryLocked = false, produc
   const [localPlcLimitReceipts] = useState(() => new Map<string, string>());
   const inFlight = useRef(false);
   const lifetime = useRef(0);
+  const detailConfigIdRef = useRef<string | null>(null);
   const maintenanceRole = role === '管理员' || role === '工程师';
   const canWrite = maintenanceRole && ['unavailable', 'not_ready', 'idle', 'stopped'].includes(status?.recording?.phase || '');
   const goldenAvailable = status?.capabilities?.golden_config === true;
@@ -188,10 +192,29 @@ export function ConfigsPage({ status = null, role, factoryLocked = false, produc
     return () => { active = false; };
   }, [revision, page]);
   useEffect(() => {
-    let active = true; setDetail(null); setDetailError('');
-    if (selected === null) { setDetailBusy(false); return () => { active = false; }; }
-    setDetailBusy(true);
-    invoke<ConfigDetail>('config.get', { config_id: selected }).then(value => { if (active) setDetail(value); }).catch(err => { if (active) setDetailError(errorMessage(err)); }).finally(() => { if (active) setDetailBusy(false); });
+    let active = true;
+    setDetailError('');
+    if (selected === null) {
+      detailConfigIdRef.current = null;
+      setDetail(null);
+      setDetailBusy(false);
+      return () => { active = false; };
+    }
+    const switching = detailConfigIdRef.current !== selected;
+    if (switching) {
+      setDetail(null);
+      setDetailBusy(true);
+    }
+    invoke<ConfigDetail>('config.get', { config_id: selected }).then(value => {
+      if (active) {
+        detailConfigIdRef.current = selected;
+        setDetail(value);
+      }
+    }).catch(err => {
+      if (active) setDetailError(errorMessage(err));
+    }).finally(() => {
+      if (active) setDetailBusy(false);
+    });
     return () => { active = false; };
   }, [selected, revision]);
   useEffect(() => () => { lifetime.current += 1; onDialogChange?.(false); }, [onDialogChange]);
@@ -237,7 +260,9 @@ export function ConfigsPage({ status = null, role, factoryLocked = false, produc
     if (!globalSnapshot || selected === null || !canEditGlobal || readbackRequired || inFlight.current) return;
     setGlobalDraft(previous => {
       const target = previous?.id === selected ? previous : { id: selected, expected: globalSnapshot, fields: globalFields(globalSnapshot) };
-      return { ...target, fields: { ...target.fields, [key]: value } };
+      const nextFields = { ...target.fields, [key]: value };
+      if (JSON.stringify(nextFields) === JSON.stringify(globalFields(target.expected))) return null;
+      return { ...target, fields: nextFields };
     });
     setGlobalError('');
     setNotice(null);
@@ -262,6 +287,53 @@ export function ConfigsPage({ status = null, role, factoryLocked = false, produc
     if (!globalDirty) { proceed(); return; }
     setPendingNavigation(() => proceed);
     onDialogChange?.(true);
+  }
+
+  async function openSubDialog(open: () => void, opts?: { saveInputIfDirty?: boolean; savePlcIfDirty?: boolean }) {
+    if (inFlight.current || pendingNavigation || dialog || selected === null) return;
+    const needInput = !!opts?.saveInputIfDirty && input.dirty;
+    const needPlc = !!opts?.savePlcIfDirty && plc.dirty;
+    if (!needInput && !needPlc) {
+      open();
+      return;
+    }
+    if ((needInput && (!canEditInput || !inputChange)) || (needPlc && (!canEditPlc || !plcChange))) {
+      setGlobalError(editProblem || '请先完善有效配置参数后再打开该设置。');
+      return;
+    }
+    const attempt = lifetime.current;
+    inFlight.current = true;
+    setSaving(true);
+    setGlobalError('');
+    setNotice(null);
+    try {
+      const saved = await invokeConfigInput('config.update_develop_global', {
+        config_id: selected,
+        ...(needInput && inputChange ? { input: inputChange } : {}),
+        ...(needPlc && plcChange ? { plc: plcChange } : {}),
+      });
+      if (attempt !== lifetime.current) return;
+      if (!saved.ok) {
+        if (saved.error.code === 'STALE_CONFIG' || saved.error.code === 'COMMIT_UNCERTAIN' || saved.error.requestMayHaveBeenSent) {
+          setReadbackRequired(true);
+        }
+        setGlobalError(saved.error.message);
+        return;
+      }
+      const reply = dictionary(saved.value);
+      if (reply?.config_id_exact !== selected || typeof reply.changed !== 'boolean') {
+        setReadbackRequired(true);
+        setGlobalError('配置保存回执待核对，请重新读取。');
+        return;
+      }
+      if (needInput) input.syncSaved();
+      if (needPlc) plc.syncSaved();
+      setRevision(value => value + 1);
+      open();
+    } finally {
+      inFlight.current = false;
+      if (attempt === lifetime.current) setSaving(false);
+    }
   }
 
   useEffect(() => {
@@ -301,7 +373,11 @@ export function ConfigsPage({ status = null, role, factoryLocked = false, produc
         setGlobalError('配置保存回执待核对，请重新读取。');
         return false;
       }
-      discardGlobal();
+      setGlobalDraft(null);
+      input.syncSaved();
+      plc.syncSaved();
+      setGlobalError('');
+      setReadbackRequired(false);
       if (timing && timing.config_name.trim() !== timing.expected.config_name) onConfigRenamed?.();
       setRevision(value => value + 1);
       setNotice({ message: reply.changed ? '配置已保存。' : '配置已确认。', warnings: reply.warnings });
@@ -368,9 +444,9 @@ export function ConfigsPage({ status = null, role, factoryLocked = false, produc
     setNotice({ message: `${message}（ID ${result.configId}）。${aiMessage}`, warnings: result.warnings });
     closeImport(false);
   }
-  function openGolden() {
-    if (!canEditGolden || busy || detailBusy || saving || selected === null || !detailMatchesSelection) return;
-    setDialog({ kind: 'golden', id: selected });
+  function openGolden(initialChannel?: number) {
+    if (!canEditGolden || busy || detailBusy || selected === null || !detailMatchesSelection) return;
+    setDialog({ kind: 'golden', id: selected, initialChannel });
     setNotice(null); onDialogChange?.(true);
   }
   function closeGolden(saved: boolean, checkResult = false) {
@@ -434,9 +510,9 @@ export function ConfigsPage({ status = null, role, factoryLocked = false, produc
     setNotice({ message: changed ? '扫码触发设置已保存。' : '扫码触发设置已确认。' });
     closeScan(false);
   }
-  function openMetrics() {
-    if (!canEditMetrics || busy || detailBusy || saving || dialog || selected === null || !detailMatchesSelection) return;
-    setDialog({ kind: 'metrics', id: selected });
+  function openMetrics(initialChannel?: number) {
+    if (!canEditMetrics || busy || detailBusy || dialog || selected === null || !detailMatchesSelection) return;
+    setDialog({ kind: 'metrics', id: selected, initialChannel });
     setNotice(null); onDialogChange?.(true);
   }
   function closeMetrics(checkResult: boolean) {
@@ -452,7 +528,7 @@ export function ConfigsPage({ status = null, role, factoryLocked = false, produc
     closeMetrics(false);
   }
   function openPlc() {
-    if (!canOpenPlc || busy || detailBusy || saving || dialog || selected === null || !detailMatchesSelection) return;
+    if (!canOpenPlc || busy || detailBusy || dialog || selected === null || !detailMatchesSelection) return;
     setDialog({ kind: 'plc', id: selected });
     setNotice(null); onDialogChange?.(true);
   }
@@ -501,7 +577,7 @@ export function ConfigsPage({ status = null, role, factoryLocked = false, produc
     closeAi(false);
   }
   function openDashboardLayout() {
-    if (!canEditDashboardLayout || busy || detailBusy || saving || dialog || selected === null || !detailMatchesSelection) return;
+    if (!canEditDashboardLayout || busy || detailBusy || dialog || selected === null || !detailMatchesSelection) return;
     setDialog({ kind: 'dashboard-layout', id: selected });
     setNotice(null); onDialogChange?.(true);
   }
@@ -621,19 +697,33 @@ export function ConfigsPage({ status = null, role, factoryLocked = false, produc
   }
 
   const shownConfig = detailMatchesSelection ? detail?.config : undefined;
+  const [retainedConfig, setRetainedConfig] = useState<Record<string, unknown> | null>(null);
+  useEffect(() => {
+    if (selected === null) setRetainedConfig(prev => (prev === null ? prev : null));
+    else if (shownConfig) setRetainedConfig(prev => (prev === shownConfig ? prev : shownConfig));
+  }, [selected, shownConfig]);
+  const retainedSnapshot = detailBusy && retainedConfig ? timingSnapshot(retainedConfig) : null;
+  const activeDevelopConfig = shownConfig && fields ? shownConfig : retainedSnapshot && retainedConfig ? retainedConfig : undefined;
+  const activeDevelopFields = shownConfig && fields ? fields : retainedSnapshot ? globalFields(retainedSnapshot) : undefined;
   const editingDisabled = !canEditGlobal || saving || readbackRequired;
-  const action = (label: string, available: boolean, open: () => void, testId?: string) => ({
-    label, disabled: !available || saving, run: () => navigateAfterGlobalEdit(open), testId,
+  const directAction = (label: string, available: boolean, open: () => void, testId?: string) => ({
+    label, disabled: !available || saving, run: () => void openSubDialog(open), testId,
+  });
+  const channelAction = (label: string, available: boolean, open: () => void, testId?: string) => ({
+    label, disabled: !available || saving, run: () => void openSubDialog(open, { saveInputIfDirty: true }), testId,
+  });
+  const plcSyncAction = (label: string, available: boolean, open: () => void) => ({
+    label, disabled: !available || saving, run: () => void openSubDialog(open, { savePlcIfDirty: true }),
   });
   const settings = [
-    dashboardLayoutAvailable && action('结果展示布局', canEditDashboardLayout, openDashboardLayout, 'dashboard-layout-open'),
-    currentMeterAvailable && action('电流表设置', canEditCurrentMeter, openCurrentMeter),
-    aiAvailable && action('AI 设置', canEditAi, openAi, 'config-ai-open'),
-    scanAvailable && action('扫码触发', canEditScan, openScan),
+    dashboardLayoutAvailable && channelAction('结果展示布局', canEditDashboardLayout, openDashboardLayout, 'dashboard-layout-open'),
+    currentMeterAvailable && directAction('电流表设置', canEditCurrentMeter, openCurrentMeter),
+    aiAvailable && directAction('AI 设置', canEditAi, openAi, 'config-ai-open'),
+    scanAvailable && directAction('扫码触发', canEditScan, openScan),
   ].filter(item => item !== false);
   const channelSettings = [
-    metricsAvailable && action('声学参数', canEditMetrics, openMetrics),
-    goldenAvailable && action('黄金样本', canEditGolden, openGolden),
+    metricsAvailable && channelAction('声学参数', canEditMetrics, () => openMetrics()),
+    goldenAvailable && channelAction('黄金样本', canEditGolden, () => openGolden()),
   ].filter(item => item !== false);
   const inputFields = inputAvailable ? <>
     {input.error && <><ErrorBanner message={input.error} /><button type="button" className="secondary"
@@ -651,11 +741,16 @@ export function ConfigsPage({ status = null, role, factoryLocked = false, produc
 
   return <>
     {develop ? <section className="panel develop-config-page" aria-labelledby="develop-config-title">
-      <h1 id="develop-config-title">测试配置管理</h1>
-      {error && <ErrorBanner message={`读取配置失败：${error}`} />}
-      {notice && <div className={notice.checkResult ? 'error-banner' : 'success-banner'} role="status">
-        <div>{notice.message}{!!notice.warnings?.length && <ul className="config-package-warnings">{notice.warnings.map((warning, index) => <li key={index}>{warning}</li>)}</ul>}</div>
-      </div>}
+      <div className="develop-config-header">
+        <h1 id="develop-config-title">测试配置管理</h1>
+        <div className="develop-config-header-notices">
+          {error && <span className="error-banner inline-banner" role="alert" title={`读取配置失败：${error}`}><span>!</span><div>读取配置失败：{error}</div></span>}
+          {notice && <span className={`${notice.checkResult ? 'error-banner' : 'success-banner'} inline-banner`} role="status"
+            title={notice.warnings?.length ? `${notice.message} ${notice.warnings.join(' ')}` : notice.message}>
+            {notice.message}{!!notice.warnings?.length && `（${notice.warnings.join('；')}）`}
+          </span>}
+        </div>
+      </div>
       <div className="develop-config-columns" inert={!!dialog || !!pendingNavigation}>
         <aside className="develop-config-sidebar" aria-label="配置列表">
           <div className="develop-config-toolbar">
@@ -665,8 +760,8 @@ export function ConfigsPage({ status = null, role, factoryLocked = false, produc
               disabled={!canDelete || busy || saving || !current} onClick={() => navigateAfterGlobalEdit(openDeletion)}>删除</button>}
             {importAvailable && <button type="button" className="secondary compact" disabled={!canImport || busy || saving}
               onClick={() => navigateAfterGlobalEdit(openImport)}>导入</button>}
-            <button type="button" className="secondary compact" disabled={!canEditGlobal || saving}
-              onClick={() => navigateAfterGlobalEdit(openExport)}>导出</button>
+            {!develop && <button type="button" className="secondary compact" disabled={!canEditGlobal || saving}
+              onClick={() => navigateAfterGlobalEdit(openExport)}>导出</button>}
           </div>
           {productionSelection && <button type="button" className="secondary" disabled={!productionSelection.available || saving}
             onClick={() => navigateAfterGlobalEdit(openProductionSelection)}>选择使用配置</button>}
@@ -679,7 +774,7 @@ export function ConfigsPage({ status = null, role, factoryLocked = false, produc
                 {row.config_name || `配置 ${id ?? '—'}`}
               </button>;
             })}
-            {busy && <p role="status">正在读取配置…</p>}
+            {busy && !rows.length && <p role="status">正在读取配置…</p>}
           </div>
           {pages > 1 && <div className="pagination config-pagination">
             <button type="button" className="secondary compact" disabled={busy || saving || page <= 1}
@@ -689,15 +784,18 @@ export function ConfigsPage({ status = null, role, factoryLocked = false, produc
           </div>}
         </aside>
         {detailError ? <ErrorBanner message={`读取配置详情失败：${detailError}`} />
-          : detailBusy ? <p className="detail-empty" role="status">正在读取配置详情…</p>
-          : !shownConfig || !fields ? <p className="detail-empty">{shownConfig ? '配置全局参数不可读取。' : rows.length ? '请选择一个配置' : '暂无配置，请点击「新建」创建'}</p>
-          : <DevelopConfigEditor config={shownConfig} fields={fields} disabled={editingDisabled} dirty={globalDirty} saving={saving}
+          : !activeDevelopConfig || !activeDevelopFields ? (detailBusy ? <p className="detail-empty" role="status">正在读取配置详情…</p>
+            : <p className="detail-empty">{shownConfig ? '配置全局参数不可读取。' : rows.length ? '请选择一个配置' : '暂无配置，请点击「新建」创建'}</p>)
+          : <DevelopConfigEditor config={activeDevelopConfig} fields={activeDevelopFields} disabled={editingDisabled || detailBusy} loading={detailBusy} dirty={globalDirty} saving={saving}
             error={globalError} editProblem={editProblem} saveBlocked={savingBlocked} needsReadback={readbackRequired}
             onEdit={editGlobal} onSave={() => void saveGlobal()} onCancel={discardGlobal} onReadback={readGlobal}
-            faultAction={faultTypesAvailable ? action('故障类型管理', canEditFaultTypes, openFaultTypes) : undefined}
-            plcAction={canReadPlcLimits ? action('PLC 限值同步', canOpenPlc, openPlc) : undefined}
-            outputAction={outputAvailable ? action('音频输出', canEditOutput, openOutput) : undefined}
+            faultAction={faultTypesAvailable ? directAction('故障类型管理', canEditFaultTypes, openFaultTypes) : undefined}
+            plcAction={canReadPlcLimits ? plcSyncAction('PLC 限值同步', canOpenPlc, openPlc) : undefined}
+            outputAction={outputAvailable ? directAction('音频输出', canEditOutput, openOutput) : undefined}
             inputFields={inputFields} plcField={plcField} channelSelection={input.ready?.draft.selected_channels}
+            vibrationChannel={input.ready ? input.ready.draft.vibration_view_channel_index : undefined}
+            onOpenChannelMetrics={metricsAvailable && canEditMetrics ? ch => void openSubDialog(() => openMetrics(ch), { saveInputIfDirty: true }) : undefined}
+            onOpenChannelGolden={goldenAvailable && canEditGolden ? ch => void openSubDialog(() => openGolden(ch), { saveInputIfDirty: true }) : undefined}
             settings={settings} channelSettings={channelSettings} />}
       </div>
     </section> : <>
@@ -730,7 +828,7 @@ export function ConfigsPage({ status = null, role, factoryLocked = false, produc
           {inputAvailable && <button className="secondary" disabled={!canEditInput || busy || detailBusy || !!dialog || !detailMatchesSelection} onClick={openInput}>录音输入</button>}
           {outputAvailable && <button className="secondary" disabled={!canEditOutput || busy || detailBusy || !!dialog || !detailMatchesSelection} onClick={openOutput}>音频输出</button>}
           {scanAvailable && <button className="secondary" disabled={!canEditScan || busy || detailBusy || !!dialog || !detailMatchesSelection} onClick={openScan}>扫码触发</button>}
-          {metricsAvailable && <button className="secondary" disabled={!canEditMetrics || busy || detailBusy || !!dialog || !detailMatchesSelection} onClick={openMetrics}>声学参数</button>}
+          {metricsAvailable && <button className="secondary" disabled={!canEditMetrics || busy || detailBusy || !!dialog || !detailMatchesSelection} onClick={() => openMetrics()}>声学参数</button>}
           {faultTypesAvailable && <button type="button" className="secondary"
             disabled={!canEditFaultTypes || busy || detailBusy || !!dialog || !detailMatchesSelection} onClick={openFaultTypes}>故障类型</button>}
           {(plcAvailable || canReadPlcLimits) && <button className="secondary" disabled={!canOpenPlc || busy || detailBusy || !!dialog || !detailMatchesSelection} onClick={openPlc}>PLC 绑定</button>}
@@ -738,7 +836,7 @@ export function ConfigsPage({ status = null, role, factoryLocked = false, produc
           {aiAvailable && <button type="button" className="secondary" data-testid="config-ai-open" disabled={!canEditAi || busy || detailBusy || !!dialog || !detailMatchesSelection} onClick={openAi}>AI 绑定</button>}
           {dashboardLayoutAvailable && <button type="button" className="secondary" data-testid="dashboard-layout-open"
             disabled={!canEditDashboardLayout || busy || detailBusy || !!dialog || !detailMatchesSelection} onClick={openDashboardLayout}>结果展示布局</button>}
-          {goldenAvailable && <button className="secondary" disabled={!canEditGolden || busy || detailBusy || !!dialog || !detailMatchesSelection} onClick={openGolden}>黄金样本</button>}
+          {goldenAvailable && <button className="secondary" disabled={!canEditGolden || busy || detailBusy || !!dialog || !detailMatchesSelection} onClick={() => openGolden()}>黄金样本</button>}
           <button className="secondary" disabled={!canWrite || busy || detailBusy || !!dialog || !detailMatchesSelection} onClick={openExport}>导出配置</button>
         </div></div>{!importAvailable && <p className="disabled-hint">其余配置编辑和配置包导入功能尚未接入。</p>}
         {detailError && <ErrorBanner message={`读取配置详情失败：${detailError}`} />}{detailBusy && <div className="detail-empty">正在读取配置详情…</div>}
@@ -762,8 +860,8 @@ export function ConfigsPage({ status = null, role, factoryLocked = false, produc
         </div>
       </div>
     </section></div>}
-    {dialog?.kind === 'golden' && <GoldenSampleDialog key={dialog.id} configId={dialog.id} canEdit={canEditGolden}
-      onClose={checkResult => closeGolden(false, checkResult)} onSaved={() => closeGolden(true)} />}
+    {dialog?.kind === 'golden' && <GoldenSampleDialog key={`${dialog.id}:${dialog.initialChannel ?? 'default'}`} configId={dialog.id} canEdit={canEditGolden}
+      initialChannel={dialog.initialChannel} onClose={checkResult => closeGolden(false, checkResult)} onSaved={() => closeGolden(true)} />}
     {dialog?.kind === 'package-import' && <ConfigPackageImportDialog canEdit={canImport} aiPackageAvailable={aiPackageAvailable} onClose={closeImport} onImported={onImported} />}
     {dialog?.kind === 'input' && <ConfigInputDialog key={dialog.id} configId={dialog.id} canEdit={canEditInput} develop={status?.database?.schema === 'develop'}
       onClose={closeInput} onSaved={onInputSaved} />}
@@ -771,8 +869,8 @@ export function ConfigsPage({ status = null, role, factoryLocked = false, produc
       onClose={closeOutput} onSaved={onOutputSaved} />}
     {dialog?.kind === 'scan' && <ScanTriggerDialog key={dialog.id} configId={dialog.id} canEdit={canEditScan}
       onClose={closeScan} onSaved={onScanSaved} />}
-    {dialog?.kind === 'metrics' && <ChannelMetricsDialog key={dialog.id} configId={dialog.id} canEdit={canEditMetrics}
-      onClose={closeMetrics} onSaved={onMetricsSaved} />}
+    {dialog?.kind === 'metrics' && <ChannelMetricsDialog key={`${dialog.id}:${dialog.initialChannel ?? 'default'}`} configId={dialog.id} canEdit={canEditMetrics}
+      initialChannel={dialog.initialChannel} onClose={closeMetrics} onSaved={onMetricsSaved} />}
     {dialog?.kind === 'fault-types' && <FaultTypesDialog key={dialog.id} configId={dialog.id} canEdit={canEditFaultTypes}
       onClose={closeDialog} onSaved={() => {
         setRevision(value => value + 1);
@@ -787,7 +885,7 @@ export function ConfigsPage({ status = null, role, factoryLocked = false, produc
     {dialog?.kind === 'ai' && <ConfigAiBindingDialog key={dialog.id} configId={dialog.id} canEdit={canEditAi}
       onClose={closeAi} onSaved={onAiSaved} />}
     {dialog?.kind === 'dashboard-layout' && <DashboardLayoutDialog key={dialog.id} configId={dialog.id} canEdit={canEditDashboardLayout}
-      onClose={closeDashboardLayout} onSaved={onDashboardLayoutSaved} />}
+      develop={develop} onClose={closeDashboardLayout} onSaved={onDashboardLayoutSaved} />}
     {dialog?.kind === 'delete' && <ConfigDeletionDialog key={dialog.id} configId={dialog.id} canDelete={canDelete}
       onClose={closeDeletion} onDeleted={onDeletionConfirmed} />}
     {dialog && isBasicDialog(dialog) && <div className="modal-backdrop"><section className="user-modal" role="dialog" aria-modal="true" aria-labelledby="config-dialog-title"><header className="modal-heading"><h2 id="config-dialog-title">{dialog.kind === 'create' ? '新建配置' : dialog.kind === 'rename' ? '重命名配置' : dialog.kind === 'export' ? '导出配置包' : '录音和分析时长'}</h2><button type="button" aria-label="关闭" disabled={saving} onClick={closeDialog}>×</button></header><form className="user-form" onSubmit={submit}>{dialogError && <ErrorBanner message={dialogError} />}{uncertain && <p className="hardware-warning">{dialog.kind === 'export' ? '结果尚未确认，请检查目标目录。' : '结果尚未确认，请关闭对话框并检查刷新后的列表。'}</p>}{stale && <p className="hardware-warning">配置已变化，请关闭并重新打开。</p>}

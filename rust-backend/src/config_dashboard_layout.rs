@@ -106,8 +106,22 @@ fn config_id(value: &Value) -> Result<i64> {
         .ok_or_else(|| invalid("配置 ID 无效"))
 }
 
+fn normalize_versioned_layout(
+    raw: &Value,
+    selected_channels: Option<usize>,
+    develop: bool,
+) -> std::result::Result<Value, &'static str> {
+    let layout = normalize_presentation_layout(raw, selected_channels)?;
+    let expected_version = if develop { 2 } else { 1 };
+    if layout["version"].as_i64() != Some(expected_version) {
+        return Err("结果布局版本与当前数据库不匹配");
+    }
+    Ok(layout)
+}
+
 struct Snapshot {
     config_id: i64,
+    develop: bool,
     layout: Value,
     selected_channels: Vec<u16>,
     vibration_channel: Option<u16>,
@@ -169,9 +183,6 @@ impl Snapshot {
             }
             _ => stored_value(layout_ref),
         };
-        if develop && raw_layout.is_none() {
-            return Err(invalid("已保存的结果布局无法读取或超出大小限制"));
-        }
         let layout_storage = if presentation {
             [0; 32]
         } else {
@@ -241,14 +252,7 @@ impl Snapshot {
                             .is_empty()
                     })
             })
-            .map(|raw| normalize_presentation_layout(raw, selected_count));
-        let saved_layout = if develop {
-            saved_layout
-                .transpose()
-                .map_err(|error| invalid(&format!("已保存的结果布局无效：{error}")))?
-        } else {
-            saved_layout.and_then(std::result::Result::ok)
-        };
+            .and_then(|raw| normalize_versioned_layout(raw, selected_count, develop).ok());
         let uses_default = saved_layout.is_none();
         let layout = saved_layout.unwrap_or_else(if develop {
             default_develop_layout
@@ -257,6 +261,7 @@ impl Snapshot {
         });
         Ok(Self {
             config_id,
+            develop,
             layout,
             selected_channels,
             vibration_channel,
@@ -340,8 +345,12 @@ fn update(
             "结果布局或通道已变化，请重新读取后保存".into(),
         ));
     }
-    let layout = normalize_presentation_layout(incoming, Some(before.selected_channels.len()))
-        .map_err(|error| ("INVALID_ARGUMENT", format!("结果布局无效（{error}）")))?;
+    let layout = normalize_versioned_layout(
+        incoming,
+        Some(before.selected_channels.len()),
+        before.develop,
+    )
+    .map_err(|error| ("INVALID_ARGUMENT", format!("结果布局无效（{error}）")))?;
     if &layout != incoming {
         return Err(invalid("结果布局须使用标准字段及数据类型"));
     }
@@ -809,6 +818,81 @@ mod tests {
                 )
                 .unwrap(),
             2
+        );
+    }
+
+    #[test]
+    fn develop_enforces_v2_supports_multi_row_layouts_and_falls_back_cleanly() {
+        let mut conn = fixture();
+        conn.execute_batch(
+            "CREATE TABLE managed_audio_input_table(input_id INTEGER PRIMARY KEY);",
+        )
+        .unwrap();
+        // Seed a legacy v1 layout on a develop DB; inspect should fall back safely instead of failing.
+        let legacy_json = serde_json::to_string(&default_layout()).unwrap();
+        conn.execute(
+            "UPDATE test_config_table SET result_dashboard_layout=?1",
+            [legacy_json],
+        )
+        .unwrap();
+
+        let status = inspect(&conn, CONFIG, false).unwrap();
+        assert_eq!(status["uses_default"], true);
+        assert_eq!(status["layout"], default_develop_layout());
+
+        // Cross-version rejection: develop rejects v1 on save.
+        assert_eq!(
+            update(&mut conn, CONFIG, revision(&status), &summary_layout())
+                .unwrap_err()
+                .0,
+            "INVALID_ARGUMENT"
+        );
+
+        // Build a 3-row 2-column v2 multi-channel layout:
+        // Row 0: Ch1 STFT + Ch2 STFT
+        // Row 1: Ch1 SPL + Ch2 Loudness
+        // Row 2: Ch1 Octave + Ch2 Octave
+        let three_row_v2 = json!({
+            "version": 2,
+            "columns": 2,
+            "rows": 3,
+            "panels": [
+                {"id":"r0_c0","type":"stft","row":0,"column":0,"row_span":1,"column_span":1,"channel":"selected_1"},
+                {"id":"r0_c1","type":"stft","row":0,"column":1,"row_span":1,"column_span":1,"channel":"selected_2"},
+                {"id":"r1_c0","type":"spl","row":1,"column":0,"row_span":1,"column_span":1,"channel":"selected_1"},
+                {"id":"r1_c1","type":"loudness","row":1,"column":1,"row_span":1,"column_span":1,"channel":"selected_2"},
+                {"id":"r2_c0","type":"octave","row":2,"column":0,"row_span":1,"column_span":1,"channel":"selected_1"},
+                {"id":"r2_c1","type":"octave","row":2,"column":1,"row_span":1,"column_span":1,"channel":"selected_2"}
+            ]
+        });
+        let saved = update(&mut conn, CONFIG, revision(&status), &three_row_v2).unwrap();
+        assert_eq!(saved["changed"], true);
+        assert_eq!(saved["uses_default"], false);
+        assert_eq!(saved["layout"], three_row_v2);
+
+        // Shrink selected channels to 1 -> editor falls back to default v2 instead of crashing,
+        // while idle presentation keeps placeholders for the saved layout.
+        conn.execute("UPDATE test_config_table SET selected_channels='[5]'", [])
+            .unwrap();
+        let idle = inspect(&conn, CONFIG, true).unwrap();
+        assert_eq!(idle["dashboard_layout"], three_row_v2);
+        let editor = inspect(&conn, CONFIG, false).unwrap();
+        assert_eq!(editor["uses_default"], true);
+        assert_eq!(editor["layout"], default_develop_layout());
+
+        // Legacy rejects v2 on save.
+        let mut legacy_conn = fixture();
+        let legacy_status = inspect(&legacy_conn, CONFIG, false).unwrap();
+        assert_eq!(
+            update(
+                &mut legacy_conn,
+                CONFIG,
+                revision(&legacy_status),
+                &three_row_v2
+            )
+            .unwrap_err()
+            .0,
+            "INVALID_ARGUMENT"
         );
     }
 }

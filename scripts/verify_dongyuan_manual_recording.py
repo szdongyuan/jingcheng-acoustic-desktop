@@ -38,19 +38,22 @@ ACTIVE_PHASES = {"preparing", "starting", "capturing", "stopping", "finalizing"}
 
 
 def create_database(path: Path) -> None:
-    sys.path.insert(0, str(ROOT))
-    from peewee import SqliteDatabase
-    from base.utils import get_mac_address
-    from model.users_table import UsersTable
-    from scripts.verify_rust_legacy_compat import MODELS
+    tests_dir = ROOT / "desktop" / "tests"
+    if str(tests_dir) not in sys.path:
+        sys.path.insert(0, str(tests_dir))
+    from fixture_schema import LEGACY_TABLES, create_settings_tables, get_mac_address, insert_row
 
-    db = SqliteDatabase(str(path), pragmas={"foreign_keys": 1})
-    mac = get_mac_address()
-    with db.bind_ctx(MODELS), db.connection_context():
-        db.create_tables(MODELS)
-        for name, role in (("fixture_admin", "Admin"), ("fixture_operator", "Operator")):
-            digest = hashlib.sha1((mac + name + PASSWORD).encode()).hexdigest()
-            UsersTable.create(user_name=name, password=digest, access_level=role)
+    db = sqlite3.connect(str(path))
+    try:
+        db.execute("PRAGMA foreign_keys=ON")
+        create_settings_tables(db, LEGACY_TABLES)
+        mac = get_mac_address()
+        with db:
+            for name, role in (("fixture_admin", "Admin"), ("fixture_operator", "Operator")):
+                digest = hashlib.sha1((mac + name + PASSWORD).encode()).hexdigest()
+                insert_row(db, "users_table", user_name=name, password=digest, access_level=role)
+    finally:
+        db.close()
 
 
 class Rpc:
@@ -203,25 +206,32 @@ def configure_device(
                          (json.dumps(calibration), hardware["hardware_id"]))
 
     if test_limit:
-        from peewee import SqliteDatabase
-        from model.channel_config_table import ChannelConfigTable
+        tests_dir = ROOT / "desktop" / "tests"
+        if str(tests_dir) not in sys.path:
+            sys.path.insert(0, str(tests_dir))
+        from fixture_schema import insert_row
 
         golden = write_golden_fixture(base, config_key)
         fft_limits = [{"kind": "upper", "points": [{"freq": 970, "limit": 120},
                                                     {"freq": 1030, "limit": 120}]}]
-        db = SqliteDatabase(str(database), pragmas={"foreign_keys": 1})
-        with db.bind_ctx([ChannelConfigTable]), db.connection_context():
-            ChannelConfigTable.create(
-                config=int(config_id), channel_index=SELECTED_CHANNELS[0],
-                spl_average_upper_enabled=True, spl_average_upper_limit=200.0, spl_weighting="Z",
-                fft_band_limits=json.dumps(fft_limits), fft_golden_mode="delta",
-                oct_show_golden_overlay=True, golden_sample_path=str(golden),
-                golden_sample_label="Playwright 1 kHz", golden_sample_source_channel=0,
-                golden_sample_start_sample=0, golden_sample_num_samples=EXPECTED_FRAMES,
-                golden_sample_start_ms=0, golden_sample_duration_ms=SECONDS * 1000,
-                golden_sample_sample_rate=RATE,
-            )
-            ChannelConfigTable.create(config=int(config_id), channel_index=SELECTED_CHANNELS[1])
+        db = sqlite3.connect(str(database))
+        try:
+            db.execute("PRAGMA foreign_keys=ON")
+            with db:
+                insert_row(
+                    db, "channel_config_table",
+                    config_id=int(config_id), channel_index=SELECTED_CHANNELS[0],
+                    spl_average_upper_enabled=True, spl_average_upper_limit=200.0, spl_weighting="Z",
+                    fft_band_limits=json.dumps(fft_limits), fft_golden_mode="delta",
+                    oct_show_golden_overlay=True, golden_sample_path=str(golden),
+                    golden_sample_label="Playwright 1 kHz", golden_sample_source_channel=0,
+                    golden_sample_start_sample=0, golden_sample_num_samples=EXPECTED_FRAMES,
+                    golden_sample_start_ms=0, golden_sample_duration_ms=SECONDS * 1000,
+                    golden_sample_sample_rate=RATE,
+                )
+                insert_row(db, "channel_config_table", config_id=int(config_id), channel_index=SELECTED_CHANNELS[1])
+        finally:
+            db.close()
     summary = rpc.call("test.check_config", {"config_id": config_key})
     assert summary["sample_rate"] == RATE and summary["record_seconds"] == SECONDS, summary
     assert summary["channel_count"] == len(SELECTED_CHANNELS), summary

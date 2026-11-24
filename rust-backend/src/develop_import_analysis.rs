@@ -13,12 +13,13 @@ use std::path::{Path, PathBuf};
 
 use jingchen_backend::{
     anchored_wav::AnchoredDirectory,
+    develop_goldens::{DevelopGoldens, ImportGoldenEvidence},
     legacy_channel::float_value,
     playback_wav::{Container, Encoding, WavInfo},
     record_analysis::{
         imported::{
-            analyze_wav, ChannelAssignment, ImportAnalysis, ImportFrameRange, ImportRequest,
-            ImportedSource,
+            analyze_wav_with_goldens, ChannelAssignment, ImportAnalysis, ImportFrameRange,
+            ImportRequest, ImportedSource,
         },
         JudgmentStatus,
     },
@@ -44,7 +45,7 @@ const SNAPSHOT_LIMIT: usize = 1024 * 1024;
 const COPY_BUFFER: usize = 64 * 1024;
 const MAX_RIFF_BYTES: u64 = u32::MAX as u64 + 8;
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ImportedRegistration {
     pub(crate) run_id: String,
     pub(crate) audio_id: String,
@@ -99,6 +100,8 @@ pub(crate) struct VerifiedImportInput {
     pub(crate) frame_range: ImportFrameRange,
     pub(crate) requires_ai: bool,
     pub(crate) unverified_golden_channels: Vec<u16>,
+    mapped_channels: Vec<u16>,
+    golden_references: Option<Value>,
     config: Value,
     calibration: Value,
     request: ImportRequest,
@@ -106,14 +109,14 @@ pub(crate) struct VerifiedImportInput {
     _directory: AnchoredDirectory,
 }
 
-pub(crate) struct ImportedAcousticResult<'a> {
-    registration: &'a ImportedRegistration,
+pub(crate) struct ImportedAcousticResult {
+    registration: ImportedRegistration,
     pub(crate) analysis: ImportAnalysis,
     pub(crate) requires_ai: bool,
     pub(crate) unverified_golden_channels: Vec<u16>,
 }
 
-impl ImportedAcousticResult<'_> {
+impl ImportedAcousticResult {
     pub(crate) fn matches_registered_audio(&self, audio: &RegisteredAudio) -> bool {
         self.registration.matches_registered_audio(audio)
     }
@@ -132,6 +135,20 @@ impl ImportedAcousticResult<'_> {
 }
 
 impl VerifiedImportInput {
+    pub(crate) fn golden_references(&self) -> Option<&Value> {
+        self.golden_references.as_ref()
+    }
+
+    pub(crate) fn mapped_channels(&self) -> &[u16] {
+        &self.mapped_channels
+    }
+
+    pub(crate) fn verified_wav_path(&mut self) -> Result<PathBuf> {
+        self.source
+            .with_original_wav(|path, _| path.to_owned())
+            .map_err(source_error)
+    }
+
     pub(crate) fn require_initial_source(&self, audio: &RegisteredAudio) -> Result<()> {
         let source = &self.registration;
         if source.run_state != "ACTIVE" || source.causal_revision != 0
@@ -142,11 +159,13 @@ impl VerifiedImportInput {
         Ok(())
     }
 
-    pub(crate) fn analyze_for_attempt(
+    pub(crate) fn analyze_for_attempt_with_goldens(
         &mut self,
         running_revision: i64,
+        goldens: Option<&mut DevelopGoldens>,
+        uses_ai: bool,
         canceled: &impl Fn() -> bool,
-    ) -> Result<ImportedAcousticResult<'_>> {
+    ) -> Result<ImportedAcousticResult> {
         if self.registration.run_state != "ACTIVE"
             || self.registration.causal_revision.checked_add(1) != Some(running_revision)
         {
@@ -155,25 +174,35 @@ impl VerifiedImportInput {
         // The shared attempt store has already committed the exact RUNNING
         // transition. The analysis still rechecks the whole registered source.
         self.registration.causal_revision = running_revision;
-        self.analyze(canceled)
+        self.analyze_with_goldens(goldens, uses_ai, canceled)
     }
 
     pub(crate) fn analyze(
         &mut self,
         canceled: &impl Fn() -> bool,
-    ) -> Result<ImportedAcousticResult<'_>> {
+    ) -> Result<ImportedAcousticResult> {
+        self.analyze_with_goldens(None, false, canceled)
+    }
+
+    fn analyze_with_goldens(
+        &mut self,
+        goldens: Option<&mut DevelopGoldens>,
+        uses_ai: bool,
+        canceled: &impl Fn() -> bool,
+    ) -> Result<ImportedAcousticResult> {
         check_cancel(canceled)?;
         self.recheck()?;
         let analysis = self
             .source
             .with_original_wav(|_, reader| {
                 reader.seek(SeekFrom::Start(0)).map_err(analysis_error)?;
-                analyze_wav(
+                analyze_wav_with_goldens(
                     reader,
                     &self.config,
                     &self.calibration,
                     &self.request,
-                    None,
+                    goldens,
+                    Some(uses_ai),
                     canceled,
                 )
                 .map_err(|error| {
@@ -194,7 +223,7 @@ impl VerifiedImportInput {
         }
         self.recheck()?;
         Ok(ImportedAcousticResult {
-            registration: &self.registration,
+            registration: self.registration.clone(),
             analysis,
             requires_ai: self.requires_ai,
             unverified_golden_channels: self.unverified_golden_channels.clone(),
@@ -278,7 +307,18 @@ pub(crate) fn open(
     let calibration = read_calibration(&registration.calibration_json, &mapped)?;
     let requires_ai =
         !mapped.is_empty() && crate::develop_analysis_store::requires_initial_ai(&envelope);
-    let unverified_golden_channels = golden_channels(&config, &mapped);
+    let mapped_channels: Vec<u16> = mapped.iter().copied().collect();
+    let golden_references = hardware.get("golden_references").cloned();
+    let golden_verified = golden_references.as_ref().is_some_and(|refs| {
+        refs["state"].as_str() == Some("frozen")
+            && serde_json::from_value::<ImportGoldenEvidence>(refs["evidence"].clone())
+                .is_ok_and(|ev| ev.mapped_channels == mapped_channels)
+    });
+    let unverified_golden_channels = if golden_verified {
+        Vec::new()
+    } else {
+        golden_channels(&config, &mapped)
+    };
     let request = ImportRequest {
         start_seconds: frame_range.start_frame as f64 / f64::from(info.sample_rate),
         duration_seconds: (frame_range.end_frame - frame_range.start_frame) as f64
@@ -293,6 +333,8 @@ pub(crate) fn open(
         frame_range,
         requires_ai,
         unverified_golden_channels,
+        mapped_channels,
+        golden_references,
         config,
         calibration,
         request,
@@ -851,6 +893,7 @@ mod tests {
         let tx = config.unchecked_transaction().unwrap();
         let frozen = develop_import_audio::freeze(
             &tx,
+            &dir,
             1,
             None,
             source.info(),
@@ -870,6 +913,7 @@ mod tests {
                     },
                 ],
             },
+            &|| false,
         )
         .unwrap();
         tx.commit().unwrap();
@@ -886,5 +930,347 @@ mod tests {
             db,
             hash: format!("{:x}", Sha256::digest(wav)),
         }
+    }
+
+    fn write_wav_header(buf: &mut Vec<u8>, tag: u16, channels: u16, rate: u32, bits: u16, frames: u32) {
+        let block = channels * (bits / 8);
+        let data_bytes = frames * u32::from(block);
+        buf.extend_from_slice(b"RIFF");
+        buf.extend((36 + data_bytes).to_le_bytes());
+        buf.extend_from_slice(b"WAVEfmt ");
+        buf.extend(16_u32.to_le_bytes());
+        buf.extend(tag.to_le_bytes());
+        buf.extend(channels.to_le_bytes());
+        buf.extend(rate.to_le_bytes());
+        buf.extend((rate * u32::from(block)).to_le_bytes());
+        buf.extend(block.to_le_bytes());
+        buf.extend(bits.to_le_bytes());
+        buf.extend(b"data");
+        buf.extend(data_bytes.to_le_bytes());
+    }
+
+    fn create_full_run_v2_db(db: &Path) {
+        let run_conn = Connection::open(db).unwrap();
+        run_conn.execute_batch(
+            "PRAGMA application_id=1245924688; PRAGMA user_version=3;
+             CREATE TABLE run(run_id TEXT PRIMARY KEY, ingress_kind TEXT NOT NULL, trigger_source TEXT NOT NULL,
+              config_id INTEGER NOT NULL, hardware_id INTEGER, imported_source_identity TEXT, imported_source_path TEXT,
+              imported_expected_frame_count INTEGER, causal_revision INTEGER NOT NULL, config_snapshot_json TEXT NOT NULL,
+              hardware_snapshot_json TEXT NOT NULL, calibration_snapshot_json TEXT NOT NULL, state TEXT NOT NULL,
+              judgment TEXT, judgment_source TEXT NOT NULL, fault_type TEXT, manual_judgment_revision INTEGER,
+              judged_at TEXT, terminal_code TEXT, terminal_summary TEXT, accepted_at TEXT NOT NULL,
+              terminal_at TEXT, updated_at TEXT NOT NULL,
+              CHECK(ingress_kind='IMPORTED' AND trigger_source='IMPORT' AND imported_expected_frame_count>0));
+             CREATE TABLE audio(audio_id TEXT PRIMARY KEY, save_job_id TEXT UNIQUE, run_id TEXT UNIQUE REFERENCES run(run_id),
+              source_kind TEXT, source_identity TEXT, content_revision INTEGER, final_path TEXT COLLATE NOCASE UNIQUE,
+              container_format TEXT, sample_rate_hz INTEGER, channel_count INTEGER, frame_count INTEGER, duration_ms INTEGER,
+              byte_size INTEGER, closed_verified_at TEXT, created_at TEXT,
+              CHECK(source_kind='IMPORTED_SOURCE' AND content_revision=1),
+              UNIQUE(audio_id, run_id));
+             CREATE TABLE analysis_attempt(attempt_id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES run(run_id),
+              audio_id TEXT NOT NULL, attempt_kind TEXT NOT NULL, state TEXT NOT NULL, queued_at TEXT NOT NULL,
+              started_at TEXT, terminal_at TEXT, judgment TEXT, result_payload_json TEXT, error_code TEXT,
+              error_summary TEXT, updated_at TEXT NOT NULL,
+              FOREIGN KEY(audio_id, run_id) REFERENCES audio(audio_id, run_id) ON DELETE RESTRICT);",
+        ).unwrap();
+    }
+
+    #[test]
+    fn imported_pcm24_with_resampled_golden_produces_verdict() {
+        let temporary = tempfile::tempdir().unwrap();
+        let dir = fs::canonicalize(temporary.path()).unwrap();
+        let goldens_dir = dir.join("golden_samples");
+        fs::create_dir_all(&goldens_dir).unwrap();
+        let golden_frames = 4000u32;
+        let mut gwav = Vec::new();
+        write_wav_header(&mut gwav, 1, 1, 8000, 16, golden_frames);
+        for i in 0..golden_frames {
+            let s = ((i as f64 * 0.25).sin() * 8000.0) as i16;
+            gwav.extend_from_slice(&s.to_le_bytes());
+        }
+        let golden_path = goldens_dir.join("ref.wav");
+        fs::write(&golden_path, &gwav).unwrap();
+
+        let db = dir.join("run_v2.db");
+        create_full_run_v2_db(&db);
+
+        let limits = r#"[{"kind":"upper","points":[{"freq":100.0,"limit":80.0},{"freq":3000.0,"limit":80.0}]}]"#;
+        let cal_channels: Vec<String> = (0..8)
+            .map(|i| {
+                format!(
+                    r#"{{"channel_index":{i},"trusted":true,"channel_calibration_revision":1,"correction_db":0.0}}"#
+                )
+            })
+            .collect();
+        let cal_json = format!(r#"{{"version":1,"channels":[{}]}}"#, cal_channels.join(","));
+        let cfg = Connection::open(dir.join("settings.db")).unwrap();
+        cfg.execute_batch(
+            "CREATE TABLE managed_audio_input_table(
+               hardware_id INTEGER PRIMARY KEY AUTOINCREMENT, alias TEXT NOT NULL UNIQUE,
+               hardware_revision INTEGER NOT NULL, stable_backend_uid TEXT UNIQUE,
+               descriptor_device_name TEXT NOT NULL, descriptor_hostapi_name TEXT NOT NULL,
+               descriptor_sample_rate_hz REAL NOT NULL, descriptor_input_channels INTEGER NOT NULL,
+               calibration_revision INTEGER NOT NULL, calibration_json TEXT NOT NULL,
+               created_time TEXT NOT NULL, updated_time TEXT NOT NULL);
+             CREATE TABLE test_config_table(config_id INTEGER PRIMARY KEY, config_name TEXT, selected_channels TEXT,
+               input_hardware_device_id INTEGER, input_device_samplerate REAL, analysis_duration REAL,
+               analysis_window_offset_ms INTEGER, record_duration REAL, fault_types_json TEXT, manual_judgment_buttons_visible INTEGER);
+             INSERT INTO test_config_table VALUES(1,'resampled','[7]',1,8000.0,0.5,0,0.5,'[]',0);
+             CREATE TABLE channel_config_table(channel_config_id INTEGER PRIMARY KEY, config_id INTEGER, channel_index INTEGER,
+               fft_golden_mode TEXT, fft_show_golden_overlay INTEGER, fft_band_limits TEXT,
+               golden_sample_path TEXT, golden_sample_source_channel INTEGER, golden_sample_start_sample INTEGER,
+               golden_sample_num_samples INTEGER, golden_sample_start_ms INTEGER, golden_sample_duration_ms INTEGER,
+               golden_sample_sample_rate REAL);
+             CREATE TABLE test_config_ai_binding_table(config_id INTEGER, enabled INTEGER);"
+        ).unwrap();
+        cfg.execute(
+            "INSERT INTO managed_audio_input_table VALUES(1,'resamp-in',1,'uid-1','Mock In','Windows WASAPI',16000.0,8,1,?1,'now','now')",
+            [&cal_json],
+        ).unwrap();
+        cfg.execute(
+            "INSERT INTO channel_config_table VALUES(1,1,7,'delta',0,?1,?2,0,0,4000,0,500,8000.0)",
+            [limits, golden_path.to_string_lossy().as_ref()],
+        ).unwrap();
+
+        // 16 kHz 24-bit PCM stereo WAV (different rate from 8 kHz golden).
+        let frames = 8000u32;
+        let orig = dir.join("pcm24_16k.wav");
+        let mut pwav = Vec::new();
+        write_wav_header(&mut pwav, 1, 2, 16000, 24, frames);
+        for i in 0..frames {
+            let s = ((i as f64 * 0.125).sin() * 8000.0 * 256.0) as i32;
+            let bytes = s.to_le_bytes();
+            pwav.extend_from_slice(&bytes[0..3]);
+            pwav.extend_from_slice(&bytes[0..3]);
+        }
+        fs::write(&orig, &pwav).unwrap();
+
+        let mut source = ImportedSource::open(&orig).unwrap();
+        let tx = cfg.unchecked_transaction().unwrap();
+        let frozen = develop_import_audio::freeze(
+            &tx,
+            &dir,
+            1,
+            None,
+            source.info(),
+            &ImportRequest {
+                start_seconds: 0.0,
+                duration_seconds: 0.5,
+                use_calibration: true,
+                frame_range: None,
+                assignments: vec![
+                    ChannelAssignment::Chart { wav_channel: 0 },
+                    ChannelAssignment::Config {
+                        wav_channel: 1,
+                        config_channel: 7,
+                    },
+                ],
+            },
+            &|| false,
+        )
+        .unwrap();
+        tx.commit().unwrap();
+        let ids = ImportIds {
+            run_id: RUN.into(),
+            audio_id: AUDIO.into(),
+            save_job_id: "00000000-0000-4000-8000-000000002014".into(),
+        };
+        develop_import_audio::prepare(&db, ids, &mut source, frozen, &|| false)
+            .unwrap()
+            .commit(&|| false, || Ok(()))
+            .unwrap();
+
+        let mut input = open(&db, RUN, AUDIO, &|| false).unwrap();
+        assert!(input.unverified_golden_channels.is_empty());
+        let refs = input.golden_references().unwrap();
+        assert_eq!(refs["state"], "frozen");
+        let ev: ImportGoldenEvidence = serde_json::from_value(refs["evidence"].clone()).unwrap();
+        let mut goldens = DevelopGoldens::reopen_for_import(
+            &goldens_dir,
+            &input.config,
+            input.mapped_channels(),
+            &ev,
+            &|| false,
+        )
+        .unwrap();
+
+        let store = crate::develop_analysis_store::AnalysisStore::new(&db);
+        let registered = store.registered_imported_audio(RUN, AUDIO).unwrap();
+        let envelope: Value = serde_json::from_str(registered.frozen_inputs().0).unwrap();
+        let attempt = crate::develop_analysis_store::InitialAttempt {
+            attempt_id: "00000000-0000-4000-8000-000000002015".into(),
+            audio: registered,
+            queued_at: std::time::SystemTime::now(),
+        };
+        let queued = store.queue(&attempt, 0).unwrap();
+        let running = store.start(&attempt, queued.causal_revision, std::time::SystemTime::now()).unwrap();
+
+        let measured = input
+            .analyze_for_attempt_with_goldens(running.causal_revision, Some(&mut goldens), false, &|| false)
+            .unwrap();
+        assert!(measured.analysis.warnings.iter().any(|w| w.code == "golden_resampled"));
+        assert!(measured.automatic_judgment().is_some());
+
+        let projected =
+            crate::develop_analysis_result::project_imported_with_ai(measured, &attempt, &envelope, None)
+                .unwrap()
+                .unwrap();
+        assert!(matches!(projected.judgment, "PASS" | "FAIL"));
+    }
+
+    #[test]
+    fn imported_float32_with_ai_executes_end_to_end_and_rejects_broken_binding() {
+        let Some(python_exe) = std::env::var_os("JINGCHEN_AI_TEST_PYTHON")
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("PATH").and_then(|paths| {
+                    std::env::split_paths(&paths)
+                        .map(|dir| dir.join("python.exe"))
+                        .find(|candidate| candidate.is_file())
+                })
+            })
+        else {
+            return;
+        };
+
+        let temporary = tempfile::tempdir().unwrap();
+        let dir = fs::canonicalize(temporary.path()).unwrap();
+        let pkg = dir.join("ai_pkg");
+        fs::create_dir_all(&pkg).unwrap();
+        fs::write(
+            pkg.join("mock.py"),
+            "import argparse, json\nfrom pathlib import Path\n\
+             p = argparse.ArgumentParser()\n\
+             p.add_argument('--request', required=True)\n\
+             p.add_argument('--response', required=True)\n\
+             p.add_argument('--artifacts-dir', required=True)\n\
+             args = p.parse_args()\n\
+             req = json.loads(Path(args.request).read_text(encoding='utf-8'))\n\
+             seg = req['segments'][0]\n\
+             assert seg['channels'] == [1] and seg['source_channels'] == [7], seg\n\
+             Path(args.response).write_text(json.dumps({\n\
+               'protocol_version': 1,\n\
+               'request_id': req['request_id'],\n\
+               'test_run_id': req['test_run_id'],\n\
+               'audio_id': seg['segment_id'],\n\
+               'toolchain_id': req['toolchain_id'],\n\
+               'ai_result': {'ai_label': 'OK', 'score': 0.88, 'extra': {'channel_index': 1}}\n\
+             }), encoding='utf-8')\n",
+        )
+        .unwrap();
+        let entry = crate::ai_runtime::command_line(&[
+            python_exe.into_os_string(),
+            "-I".into(),
+            "mock.py".into(),
+        ])
+        .unwrap();
+        let entrypoint = String::from_utf16(&entry[..entry.len() - 1]).unwrap();
+
+        let cfg_db = dir.join("settings.db");
+        let cfg = Connection::open(&cfg_db).unwrap();
+        cfg.execute_batch(
+            "CREATE TABLE managed_audio_input_table(hardware_id INTEGER PRIMARY KEY);
+             CREATE TABLE users_table(user_name TEXT, access_level TEXT, password TEXT);
+             CREATE TABLE test_config_table(config_id INTEGER PRIMARY KEY, config_name TEXT, selected_channels TEXT,
+               input_hardware_device_id INTEGER, input_device_samplerate REAL, analysis_duration REAL,
+               analysis_window_offset_ms INTEGER, record_duration REAL, fault_types_json TEXT, manual_judgment_buttons_visible INTEGER);
+             INSERT INTO test_config_table VALUES(1,'ai_import','[7]',NULL,8000.0,0.2,0,0.2,'[]',0);
+             CREATE TABLE channel_config_table(channel_config_id INTEGER PRIMARY KEY, config_id INTEGER, channel_index INTEGER);
+             INSERT INTO channel_config_table VALUES(1,1,7);
+             CREATE TABLE ai_toolchain_table(toolchain_id TEXT PRIMARY KEY, enabled INTEGER, entrypoint TEXT, package_dir TEXT,
+               execution_mode TEXT, protocol_version INTEGER, default_timeout_ms INTEGER, params_json TEXT, version TEXT, updated_time TEXT);
+             CREATE TABLE test_config_ai_binding_table(binding_id INTEGER PRIMARY KEY, config_id INTEGER, enabled INTEGER, toolchain_id TEXT, timeout_ms INTEGER);",
+        ).unwrap();
+        cfg.execute(
+            "INSERT INTO ai_toolchain_table VALUES('tool-1',1,?1,?2,'oneshot_process',1,5000,'{\"decision_threshold\":0.5}','1','now')",
+            params![entrypoint, pkg.to_str().unwrap()],
+        ).unwrap();
+        cfg.execute(
+            "INSERT INTO test_config_ai_binding_table VALUES(10,1,1,'tool-1',5000)",
+            [],
+        ).unwrap();
+
+        let db = dir.join("run_v2.db");
+        create_full_run_v2_db(&db);
+
+        let frames = 2000u32;
+        let orig = dir.join("float32_8k.wav");
+        let mut fwav = Vec::new();
+        write_wav_header(&mut fwav, 3, 2, 8000, 32, frames);
+        for i in 0..frames {
+            let v = ((i as f64 * 0.1).sin() * 0.2) as f32;
+            fwav.extend_from_slice(&v.to_le_bytes());
+            fwav.extend_from_slice(&(v * 0.5).to_le_bytes());
+        }
+        fs::write(&orig, &fwav).unwrap();
+
+        let mut source = ImportedSource::open(&orig).unwrap();
+        let req = ImportRequest {
+            start_seconds: 0.0,
+            duration_seconds: 0.2,
+            use_calibration: false,
+            frame_range: Some(ImportFrameRange {
+                start_frame: 0,
+                end_frame: 1600,
+            }),
+            assignments: vec![
+                ChannelAssignment::Chart { wav_channel: 0 },
+                ChannelAssignment::Config {
+                    wav_channel: 1,
+                    config_channel: 7,
+                },
+            ],
+        };
+        let tx = cfg.unchecked_transaction().unwrap();
+        let frozen = develop_import_audio::freeze(&tx, &dir, 1, None, source.info(), &req, &|| false).unwrap();
+        tx.commit().unwrap();
+        let ids = ImportIds {
+            run_id: RUN.into(),
+            audio_id: AUDIO.into(),
+            save_job_id: "00000000-0000-4000-8000-000000002016".into(),
+        };
+        develop_import_audio::prepare(&db, ids, &mut source, frozen, &|| false)
+            .unwrap()
+            .commit(&|| false, || Ok(()))
+            .unwrap();
+
+        let mut input = open(&db, RUN, AUDIO, &|| false).unwrap();
+        assert!(input.requires_ai);
+        let store = crate::develop_analysis_store::AnalysisStore::new(&db);
+        let registered = store.registered_imported_audio(RUN, AUDIO).unwrap();
+        let attempt = crate::develop_analysis_store::InitialAttempt {
+            attempt_id: "00000000-0000-4000-8000-000000002017".into(),
+            audio: registered,
+            queued_at: std::time::SystemTime::now(),
+        };
+        let queued = store.queue(&attempt, 0).unwrap();
+        let running = store.start(&attempt, queued.causal_revision, std::time::SystemTime::now()).unwrap();
+
+        let measured = input
+            .analyze_for_attempt_with_goldens(running.causal_revision, None, true, &|| false)
+            .unwrap();
+        let runner = crate::develop_ai_analysis::DevelopAiRunner::default();
+        let runs_root = dir.join("ai_runs");
+        let ai = runner
+            .execute_imported(&cfg_db, &runs_root, &mut input, &attempt, std::time::Duration::from_secs(15), || false)
+            .unwrap();
+        assert!(runner.shutdown());
+        assert_eq!(ai.channel_index, Some(7));
+        assert_eq!(ai.score, Some(0.88));
+        assert_eq!(ai.decision, Some(crate::develop_ai_analysis::AiDecision::Pass));
+
+        let envelope: Value = serde_json::from_str(attempt.audio.frozen_inputs().0).unwrap();
+        let projected =
+            crate::develop_analysis_result::project_imported_with_ai(measured, &attempt, &envelope, Some(&ai))
+                .unwrap()
+                .unwrap();
+        assert_eq!(projected.judgment, "PASS");
+        crate::develop_analysis_result::verify_published_ai(&projected.result, &attempt, projected.judgment).unwrap();
+
+        // Fail closed if an enabled AI binding has an unregistered toolchain.
+        cfg.execute("DELETE FROM ai_toolchain_table", []).unwrap();
+        let tx = cfg.unchecked_transaction().unwrap();
+        let broken = develop_import_audio::freeze(&tx, &dir, 1, None, source.info(), &req, &|| false);
+        assert!(matches!(broken, Err(("ANALYSIS_AI_CONFIG", _))));
     }
 }

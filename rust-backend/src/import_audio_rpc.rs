@@ -970,7 +970,7 @@ impl ImportAudioEditor {
             return Err(invalid("所选片段超出 WAV 范围"));
         }
         let gain_db = input.config["monitor_gain_db"].as_f64().unwrap_or(0.0);
-        if !(-60.0..=24.0).contains(&gain_db) {
+        if !(-60.0..=35.0).contains(&gain_db) {
             return Err(invalid("配置中的监听增益无效"));
         }
         Ok(ImportedClip {

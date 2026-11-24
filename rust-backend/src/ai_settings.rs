@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use jingchen_backend::capture_manifest::FrozenAiTool;
 use rusqlite::{
-    params, params_from_iter,
+    params_from_iter,
     types::{Value as SqlValue, ValueRef},
     Connection, Row, TransactionBehavior,
 };
@@ -40,12 +40,20 @@ struct Binding {
     enabled: i64,
     toolchain_id: Option<String>,
     timeout_ms: Option<i64>,
+    decision_threshold: Option<f64>,
+}
+
+#[derive(Clone, Copy)]
+enum DecisionThresholdEdit {
+    Keep,
+    Set(Option<f64>),
 }
 
 struct BindingEdit<'a> {
     enabled: bool,
     toolchain_id: Option<&'a str>,
     timeout_ms: Option<i64>,
+    decision_threshold: DecisionThresholdEdit,
 }
 
 #[derive(Serialize)]
@@ -151,6 +159,7 @@ impl Binding {
             "enabled":self.is_enabled(),
             "toolchain_id":self.toolchain_id,
             "timeout_ms":timeout_ms,
+            "decision_threshold":self.decision_threshold,
         });
         if self.timeout_ms.is_some() && timeout_ms.is_none() {
             wire["detail"] = json!("已保存的 AI 超时无效，请重新填写或使用工具链默认值");
@@ -166,7 +175,12 @@ fn binding_edit(params: &Value) -> Result<(&str, BindingEdit<'_>)> {
     if object.keys().any(|name| {
         !matches!(
             name.as_str(),
-            "config_id" | "revision" | "enabled" | "toolchain_id" | "timeout_ms"
+            "config_id"
+                | "revision"
+                | "enabled"
+                | "toolchain_id"
+                | "timeout_ms"
+                | "decision_threshold"
         )
     }) {
         return Err(invalid("AI 绑定包含不支持的字段"));
@@ -198,14 +212,57 @@ fn binding_edit(params: &Value) -> Result<(&str, BindingEdit<'_>)> {
         ),
         None => return Err(invalid("需要指定 AI 超时或使用默认值")),
     };
+    let decision_threshold = match params.get("decision_threshold") {
+        None => DecisionThresholdEdit::Keep,
+        Some(Value::Null) => DecisionThresholdEdit::Set(None),
+        Some(value) => {
+            let threshold = value
+                .as_f64()
+                .filter(|v| v.is_finite() && (0.0..=1.0).contains(v))
+                .ok_or_else(|| invalid("AI 判定阈值须为 0 至 1 之间的数值或留空使用默认值"))?;
+            DecisionThresholdEdit::Set(Some(threshold))
+        }
+    };
     Ok((
         revision,
         BindingEdit {
             enabled,
             toolchain_id,
             timeout_ms,
+            decision_threshold,
         },
     ))
+}
+
+fn update_params_json(
+    existing: Option<&str>,
+    desired: Option<f64>,
+) -> Result<String> {
+    let mut map = match existing {
+        None => serde_json::Map::new(),
+        Some(raw) if raw.trim().is_empty() => serde_json::Map::new(),
+        Some(raw) => {
+            let parsed: Value = serde_json::from_str(raw)
+                .map_err(|_| invalid("已保存的 AI 绑定参数不是有效的 JSON"))?;
+            let Value::Object(map) = parsed else {
+                return Err(invalid("已保存的 AI 绑定参数必须是 JSON 对象"));
+            };
+            map
+        }
+    };
+    match desired {
+        Some(threshold) => {
+            map.insert("decision_threshold".into(), json!(threshold));
+        }
+        None => {
+            map.remove("decision_threshold");
+        }
+    }
+    let encoded = serde_json::to_string(&Value::Object(map)).map_err(database_error)?;
+    if encoded.len() > MAX_PARAMS_BYTES {
+        return Err(invalid("AI 绑定参数超出长度限制"));
+    }
+    Ok(encoded)
 }
 
 fn update(
@@ -218,7 +275,8 @@ fn update(
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(database_error)?;
     let (scope, _) = editor_scope(&tx, config_id, false)?;
-    let before = read_binding(&tx, config_id)?;
+    let columns = table_columns(&tx, "test_config_ai_binding_table")?;
+    let (before, before_params) = read_binding_with_params(&tx, config_id, &columns)?;
     if before.revision(&scope)? != revision {
         return Err((
             "STALE_CONFIG",
@@ -243,6 +301,17 @@ fn update(
         tool.into_installed().map_err(tool_unavailable)?;
     }
 
+    let next_params_json = match edit.decision_threshold {
+        DecisionThresholdEdit::Keep => None,
+        DecisionThresholdEdit::Set(desired) if desired == before.decision_threshold => None,
+        DecisionThresholdEdit::Set(desired) => {
+            if !columns.contains("params_json") {
+                return Err(("INVALID_SCHEMA", "旧库 AI 绑定表缺少参数字段".into()));
+            }
+            Some(update_params_json(before_params.as_deref(), desired)?)
+        }
+    };
+
     let fields = [
         (
             "enabled",
@@ -261,6 +330,10 @@ fn update(
             (edit.timeout_ms != before.timeout_ms)
                 .then(|| edit.timeout_ms.map_or(SqlValue::Null, SqlValue::Integer)),
         ),
+        (
+            "params_json",
+            next_params_json.clone().map(SqlValue::Text),
+        ),
     ];
     let changes: Vec<_> = fields
         .into_iter()
@@ -272,7 +345,6 @@ fn update(
         tx.commit().map_err(database_error)?;
         return Ok(wire);
     }
-    let columns = table_columns(&tx, "test_config_ai_binding_table")?;
     let previous_count = tx.total_changes();
     let (affected, row_id) = if let Some(id) = before.row_id {
         let mut assignments: Vec<_> = changes
@@ -293,17 +365,28 @@ fn update(
         ).map_err(database_error)?;
         (affected, id)
     } else {
-        let affected = insert_binding(&tx, &columns, config_id, &edit)?;
+        let affected = insert_binding(
+            &tx,
+            &columns,
+            config_id,
+            &edit,
+            next_params_json.as_deref(),
+        )?;
         (affected, tx.last_insert_rowid())
     };
     if affected != 1 || tx.total_changes().checked_sub(previous_count) != Some(1) {
         return Err(side_effect());
     }
-    let saved = read_binding(&tx, config_id)?;
+    let (saved, _) = read_binding_with_params(&tx, config_id, &columns)?;
+    let threshold_matches = match edit.decision_threshold {
+        DecisionThresholdEdit::Keep => true,
+        DecisionThresholdEdit::Set(desired) => saved.decision_threshold == desired,
+    };
     if saved.row_id != Some(row_id)
         || saved.is_enabled() != edit.enabled
         || saved.toolchain_id.as_deref() != edit.toolchain_id
         || saved.timeout_ms != edit.timeout_ms
+        || !threshold_matches
     {
         return Err(side_effect());
     }
@@ -323,27 +406,40 @@ fn insert_binding(
     columns: &BTreeSet<String>,
     config_id: i64,
     edit: &BindingEdit<'_>,
+    params_override: Option<&str>,
 ) -> Result<usize> {
     let mut fields = vec!["config_id", "enabled", "toolchain_id", "timeout_ms"];
-    let mut values = vec!["?1", "?2", "?3", "?4"];
+    let mut bound: Vec<SqlValue> = vec![
+        SqlValue::Integer(config_id),
+        SqlValue::Integer(i64::from(edit.enabled)),
+        edit.toolchain_id
+            .map_or(SqlValue::Null, |id| SqlValue::Text(id.to_owned())),
+        edit.timeout_ms
+            .map_or(SqlValue::Null, SqlValue::Integer),
+    ];
+    let mut placeholders = vec!["?1".to_owned(), "?2".to_owned(), "?3".to_owned(), "?4".to_owned()];
+    if columns.contains("params_json") {
+        fields.push("params_json");
+        bound.push(SqlValue::Text(params_override.unwrap_or("{}").to_owned()));
+        placeholders.push(format!("?{}", bound.len()));
+    }
     for (column, value) in [
-        ("params_json", "'{}'"),
         ("updated_time", "datetime('now','+8 hours')"),
         // This retired column was NOT NULL without a SQL default in older databases.
         ("analysis_window_offset_ms", "0"),
     ] {
         if columns.contains(column) {
             fields.push(column);
-            values.push(value);
+            placeholders.push(value.to_owned());
         }
     }
     conn.execute(
         &format!(
             "INSERT OR ABORT INTO main.test_config_ai_binding_table ({}) VALUES ({})",
             fields.join(","),
-            values.join(",")
+            placeholders.join(",")
         ),
-        params![config_id, edit.enabled, edit.toolchain_id, edit.timeout_ms],
+        params_from_iter(bound),
     )
     .map_err(database_error)
 }
@@ -391,21 +487,40 @@ fn hash_config_identity(
 }
 
 fn read_binding(conn: &Connection, config_id: i64) -> Result<Binding> {
-    let mut statement = conn
-        .prepare(
-            "SELECT binding_id,enabled,toolchain_id,timeout_ms
-         FROM main.test_config_ai_binding_table WHERE config_id=?1 LIMIT 2",
-        )
-        .map_err(database_error)?;
+    let columns = table_columns(conn, "test_config_ai_binding_table")?;
+    read_binding_with_params(conn, config_id, &columns).map(|(binding, _)| binding)
+}
+
+fn read_binding_with_params(
+    conn: &Connection,
+    config_id: i64,
+    columns: &BTreeSet<String>,
+) -> Result<(Binding, Option<String>)> {
+    let has_params_json = columns.contains("params_json");
+    let query = if has_params_json {
+        "SELECT binding_id,enabled,toolchain_id,timeout_ms,params_json
+         FROM main.test_config_ai_binding_table WHERE config_id=?1 LIMIT 2"
+    } else {
+        "SELECT binding_id,enabled,toolchain_id,timeout_ms,NULL AS params_json
+         FROM main.test_config_ai_binding_table WHERE config_id=?1 LIMIT 2"
+    };
+    let mut statement = conn.prepare(query).map_err(database_error)?;
     let mut rows = statement.query([config_id]).map_err(database_error)?;
     let Some(row) = rows.next().map_err(database_error)? else {
-        return Ok(Binding::default());
+        return Ok((Binding::default(), None));
     };
+    let params_json = if has_params_json {
+        read_text(row, "params_json", MAX_PARAMS_BYTES).map_err(database_error)?
+    } else {
+        None
+    };
+    let decision_threshold = extract_decision_threshold(params_json.as_deref());
     let binding = Binding {
         row_id: Some(row.get(0).map_err(database_error)?),
         enabled: row.get(1).map_err(database_error)?,
         toolchain_id: read_text(row, "toolchain_id", MAX_ID_BYTES).map_err(database_error)?,
         timeout_ms: row.get(3).map_err(database_error)?,
+        decision_threshold,
     };
     if rows.next().map_err(database_error)?.is_some() || binding.row_id.is_none_or(|id| id <= 0) {
         return Err((
@@ -413,7 +528,20 @@ fn read_binding(conn: &Connection, config_id: i64) -> Result<Binding> {
             "旧库的配置 AI 绑定不唯一或行号无效".into(),
         ));
     }
-    Ok(binding)
+    Ok((binding, params_json))
+}
+
+fn extract_decision_threshold(params_json: Option<&str>) -> Option<f64> {
+    let raw = params_json?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let parsed: Value = serde_json::from_str(raw).ok()?;
+    parsed
+        .as_object()?
+        .get("decision_threshold")
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite() && (0.0..=1.0).contains(v))
 }
 
 // Table names are module constants at the call sites.
@@ -731,6 +859,7 @@ fn side_effect() -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rusqlite::params;
 
     const CONFIG_ID: i64 = 9_007_199_254_740_993;
     const ID: &str = "9-local-AI";
@@ -1001,5 +1130,83 @@ mod tests {
         assert!(frozen_tool(&conn, CONFIG_ID).unwrap().is_none());
         let cleared = edit(&path, &saved, false, None, None).unwrap();
         assert_eq!(cleared["toolchain_id"], Value::Null);
+    }
+
+    #[test]
+    fn binding_edit_sets_and_clears_decision_threshold_while_preserving_other_params() {
+        let (directory, conn) = fixture();
+        let path = directory.path().join("ai.db");
+        let before = status(&path, CONFIG_ID);
+        assert_eq!(before["decision_threshold"], Value::Null);
+
+        let updated = call(
+            "config.update_ai",
+            &path,
+            &json!({
+                "config_id": before["config_id"],
+                "revision": before["revision"],
+                "enabled": false,
+                "toolchain_id": ID,
+                "timeout_ms": 700000,
+                "decision_threshold": 0.65,
+            }),
+        )
+        .unwrap();
+        assert_eq!(updated["changed"], true);
+        assert_eq!(updated["decision_threshold"], 0.65);
+        assert_ne!(updated["revision"], before["revision"]);
+        let raw_params: String = conn
+            .query_row(
+                "SELECT params_json FROM test_config_ai_binding_table WHERE config_id=?1",
+                [CONFIG_ID],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let parsed: Value = serde_json::from_str(&raw_params).unwrap();
+        assert_eq!(parsed["portable"], "do not use");
+        assert_eq!(parsed["decision_threshold"], 0.65);
+
+        assert_eq!(
+            call(
+                "config.update_ai",
+                &path,
+                &json!({
+                    "config_id": updated["config_id"],
+                    "revision": updated["revision"],
+                    "enabled": false,
+                    "toolchain_id": ID,
+                    "timeout_ms": 700000,
+                    "decision_threshold": 1.2,
+                }),
+            )
+            .unwrap_err()
+            .0,
+            "INVALID_ARGUMENT"
+        );
+
+        let cleared = call(
+            "config.update_ai",
+            &path,
+            &json!({
+                "config_id": updated["config_id"],
+                "revision": updated["revision"],
+                "enabled": false,
+                "toolchain_id": ID,
+                "timeout_ms": 700000,
+                "decision_threshold": null,
+            }),
+        )
+        .unwrap();
+        assert_eq!(cleared["changed"], true);
+        assert_eq!(cleared["decision_threshold"], Value::Null);
+        let raw_after: String = conn
+            .query_row(
+                "SELECT params_json FROM test_config_ai_binding_table WHERE config_id=?1",
+                [CONFIG_ID],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let parsed_after: Value = serde_json::from_str(&raw_after).unwrap();
+        assert_eq!(parsed_after, json!({"portable": "do not use"}));
     }
 }

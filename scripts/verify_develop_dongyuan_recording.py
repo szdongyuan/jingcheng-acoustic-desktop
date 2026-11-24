@@ -18,15 +18,9 @@ import wave
 import zlib
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path[:0] = [str(ROOT), str(ROOT / "desktop" / "tests")]
+sys.path[:0] = [str(ROOT / "desktop" / "tests"), str(ROOT / "scripts")]
 
-from develop_fault_fixture import CONFIG_MODELS, RUN_MODELS, run_schema_markers
-from model.channel_config_table import ChannelConfigTable
-from model.managed_audio_input_table import ManagedAudioInputTable
-from model.test_config_table import TestConfigTable
-from model.users_table import UsersTable
-from peewee import SqliteDatabase
-from base.utils import get_mac_address
+from fixture_schema import CONFIG_TABLES, create_run_tables, create_settings_tables, get_mac_address, insert_row
 from verify_dongyuan_manual_recording import PASSWORD, Rpc
 
 RATE_HZ = 48_000
@@ -43,20 +37,25 @@ class CaptureConfigs:
 
 
 def create_stores(settings: Path, run_path: Path) -> None:
-    configuration = SqliteDatabase(str(settings), pragmas={"foreign_keys": 1})
-    with configuration.bind_ctx(CONFIG_MODELS), configuration.connection_context():
-        configuration.create_tables(CONFIG_MODELS)
-        mac = get_mac_address()
-        for name, role in (("fixture_admin", "Admin"), ("fixture_operator", "Operator")):
-            password = hashlib.sha1((mac + name + PASSWORD).encode()).hexdigest()
-            UsersTable.create(user_name=name, password=password, access_level=role)
+    configuration = sqlite3.connect(str(settings))
+    try:
+        configuration.execute("PRAGMA foreign_keys=ON")
+        create_settings_tables(configuration, CONFIG_TABLES)
+        with configuration:
+            mac = get_mac_address()
+            for name, role in (("fixture_admin", "Admin"), ("fixture_operator", "Operator")):
+                password = hashlib.sha1((mac + name + PASSWORD).encode()).hexdigest()
+                insert_row(configuration, "users_table", user_name=name, password=password, access_level=role)
+    finally:
+        configuration.close()
 
-    run_db = SqliteDatabase(str(run_path), pragmas={"foreign_keys": 1})
-    with run_db.bind_ctx(RUN_MODELS), run_db.connection_context():
-        run_db.create_tables(RUN_MODELS)
-        application_id, user_version = run_schema_markers()
-        run_db.execute_sql(f"PRAGMA application_id={application_id}")
-        run_db.execute_sql(f"PRAGMA user_version={user_version}")
+    run_db = sqlite3.connect(str(run_path))
+    try:
+        run_db.execute("PRAGMA foreign_keys=ON")
+        with run_db:
+            create_run_tables(run_db)
+    finally:
+        run_db.close()
 
 
 def add_capture_config(
@@ -71,34 +70,43 @@ def add_capture_config(
          "correction_db": (94.0 if verify_analysis else 0.0) if n in columns else None}
         for n in range(channels)
     ]}
-    db = SqliteDatabase(str(settings), pragmas={"foreign_keys": 1})
-    with db.bind_ctx(CONFIG_MODELS), db.connection_context(), db.atomic():
-        hardware = ManagedAudioInputTable.create(
-            alias=f"隔离董源 {host}", hardware_revision=1, calibration_revision=1,
-            descriptor_device_name=device["name"], descriptor_hostapi_name=HOST_NAMES[host],
-            descriptor_sample_rate_hz=RATE_HZ, descriptor_input_channels=channels,
-            calibration_json=json.dumps(calibration, separators=(",", ":")),
-        )
-        ids = []
-        configurations = [("完整录音", 1.0, columns), ("停止录音", 8.0, columns)]
-        if verify_overlap:
-            assert channels >= 2, "重叠验收需要两条可反序核对的物理输入通道"
-            configurations.extend([
-                ("重叠录音 A", OVERLAP_SECONDS[0], [1, 0]),
-                ("重叠录音 B", OVERLAP_SECONDS[1], [0, 1]),
-            ])
-        for name, duration, selected in configurations:
-            config = TestConfigTable.create(
-                config_name=f"隔离董源 {host} {name}", input_hardware_device_id=hardware.hardware_id,
-                input_device_name=device["name"], input_device_hostapi=HOST_NAMES[host],
-                input_device_samplerate=RATE_HZ, selected_channels=json.dumps(selected),
-                record_duration=duration, analysis_duration=0.5, analysis_window_offset_ms=100,
+    db = sqlite3.connect(str(settings))
+    try:
+        db.execute("PRAGMA foreign_keys=ON")
+        with db:
+            hardware_id = insert_row(
+                db, "managed_audio_input_table",
+                alias=f"隔离董源 {host}", hardware_revision=1, calibration_revision=1,
+                descriptor_device_name=device["name"], descriptor_hostapi_name=HOST_NAMES[host],
+                descriptor_sample_rate_hz=RATE_HZ, descriptor_input_channels=channels,
+                calibration_json=json.dumps(calibration, separators=(",", ":")),
             )
-            for column in selected:
-                ChannelConfigTable.create(config=config, channel_index=column,
-                    spl_average_upper_enabled=verify_analysis and name == "完整录音", spl_average_upper_limit=150.0)
-            ids.append(str(config.config_id))
-        return CaptureConfigs(str(hardware.hardware_id), ids[0], ids[1], (ids[2], ids[3]) if verify_overlap else None)
+            ids = []
+            configurations = [("完整录音", 1.0, columns), ("停止录音", 8.0, columns)]
+            if verify_overlap:
+                assert channels >= 2, "重叠验收需要两条可反序核对的物理输入通道"
+                configurations.extend([
+                    ("重叠录音 A", OVERLAP_SECONDS[0], [1, 0]),
+                    ("重叠录音 B", OVERLAP_SECONDS[1], [0, 1]),
+                ])
+            for name, duration, selected in configurations:
+                config_id = insert_row(
+                    db, "test_config_table",
+                    config_name=f"隔离董源 {host} {name}", input_hardware_device_id=hardware_id,
+                    input_device_name=device["name"], input_device_hostapi=HOST_NAMES[host],
+                    input_device_samplerate=RATE_HZ, selected_channels=json.dumps(selected),
+                    record_duration=duration, analysis_duration=0.5, analysis_window_offset_ms=100,
+                )
+                for column in selected:
+                    insert_row(
+                        db, "channel_config_table",
+                        config_id=config_id, channel_index=column,
+                        spl_average_upper_enabled=verify_analysis and name == "完整录音", spl_average_upper_limit=150.0,
+                    )
+                ids.append(str(config_id))
+            return CaptureConfigs(str(hardware_id), ids[0], ids[1], (ids[2], ids[3]) if verify_overlap else None)
+    finally:
+        db.close()
 
 
 def status_for_run(snapshot: dict, run_id: str) -> dict | None:

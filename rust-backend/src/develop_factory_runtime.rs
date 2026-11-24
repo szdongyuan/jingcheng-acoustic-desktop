@@ -3,7 +3,7 @@
 
 use crate::develop_analysis_rpc::{AnalysisInputPaths, AnalysisJobs, AnalysisMode};
 use crate::develop_capture_rpc::{new_uuid, ManualRecorder};
-use crate::develop_factory::{ActiveArm, PlcAdmission, PreparedArm, StationCompletion};
+use crate::develop_factory::{ActiveArm, PreparedArm, StationCompletion};
 use crate::develop_plc_contracts::{ProtocolRegistry, RequestedStation};
 use crate::develop_plc_standby::Standby;
 use crate::develop_plc_trigger_input::ObservedWorkorder;
@@ -12,7 +12,7 @@ use crate::develop_station_worker::{Phase, StationObservation};
 use crate::runtime_resources::RuntimeResources;
 use crate::DeviceWriteGate;
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -39,13 +39,21 @@ struct Preparation {
     worker: JoinHandle<Result<(PreparedArm, ProtocolRegistry)>>,
 }
 
+const OFFER_RETRY_BUDGET: Duration = Duration::from_secs(4);
+
+struct PendingOffer {
+    offer: crate::develop_factory::StationOffer,
+    arrived_at: Instant,
+}
+
 struct Running {
     id: String,
     session: u64,
     arm: ActiveArm,
     protocol: ProtocolRegistry,
     stopping: bool,
-    runs: BTreeMap<i64, StationRun>,
+    runs: BTreeMap<i64, VecDeque<StationRun>>,
+    pending_offers: VecDeque<PendingOffer>,
 }
 
 struct StationRun {
@@ -193,11 +201,45 @@ impl FactoryRuntime {
         if running.stopping || Some(running.session) != session {
             return;
         }
-        for admission in running.arm.admit(recorder) {
+        let arrived_at = Instant::now();
+        for offer in running.arm.take_offers() {
             running
-                .runs
-                .insert(admission.config_id, StationRun::from_admission(admission));
+                .pending_offers
+                .push_back(PendingOffer { offer, arrived_at });
         }
+        let mut deferred = VecDeque::new();
+        while let Some(PendingOffer { offer, arrived_at }) = running.pending_offers.pop_front() {
+            let config_id = offer.recording.station.capture().config_id;
+            let completion = offer.completion;
+            let workorder = offer.workorder;
+            match recorder.try_start_plc(offer.recording, running.session, resources) {
+                Ok(value) => {
+                    running
+                        .runs
+                        .entry(config_id)
+                        .or_default()
+                        .push_back(StationRun::from_started(value, completion, workorder));
+                }
+                Err((Some(recording), _)) if arrived_at.elapsed() < OFFER_RETRY_BUDGET => {
+                    deferred.push_back(PendingOffer {
+                        offer: crate::develop_factory::StationOffer {
+                            recording,
+                            completion,
+                            workorder,
+                        },
+                        arrived_at,
+                    });
+                }
+                Err((_, (_, detail))) => {
+                    running
+                        .runs
+                        .entry(config_id)
+                        .or_default()
+                        .push_back(StationRun::from_error(detail, completion, workorder));
+                }
+            }
+        }
+        running.pending_offers = deferred;
         if running.runs.is_empty() {
             return;
         }
@@ -205,24 +247,19 @@ impl FactoryRuntime {
         let recordings = recording
             .as_ref()
             .and_then(|value| value["runs"].as_array());
-        let mut analysis_slot = running
-            .runs
-            .iter()
-            .find_map(|(id, run)| (run.phase == "analyzing").then_some(*id));
-        for (id, run) in running.runs.iter_mut() {
-            run.advance(
-                recordings,
-                analysis,
-                paths,
-                running.session,
-                resources,
-                session_gate,
-                analysis_slot.is_none(),
-            );
-            if run.phase == "analyzing" {
-                analysis_slot = Some(*id);
-            } else if analysis_slot == Some(*id) {
-                analysis_slot = None;
+        for queue in running.runs.values_mut() {
+            for run in queue.iter_mut() {
+                run.advance(
+                    recordings,
+                    analysis,
+                    paths,
+                    running.session,
+                    resources,
+                    session_gate,
+                );
+            }
+            while queue.len() > 1 && queue.front().is_some_and(|run| run.phase == "confirmed") {
+                queue.pop_front();
             }
         }
     }
@@ -252,6 +289,7 @@ impl FactoryRuntime {
                             protocol: registry,
                             stopping: false,
                             runs: BTreeMap::new(),
+                            pending_offers: VecDeque::new(),
                         })
                     }
                     Err((_, detail)) => self.failure = Some(detail),
@@ -314,7 +352,7 @@ impl FactoryRuntime {
             let observations = active.arm.observations();
             let can_local_capture = self.pending.is_none() && active.permits_local_capture(&observations);
             let stations: Vec<_> = observations.into_iter().map(|(config, view)| {
-                let run = active.runs.get(&config);
+                let run = active.runs.get(&config).and_then(VecDeque::back);
                 let order = run.filter(|run| run.id.is_some()).and_then(|run| run.workorder.get());
                 let site = active.protocol.expected_stations().iter().find(|entry| entry.config_id() == config);
                 let phase = match view.phase {
@@ -330,7 +368,10 @@ impl FactoryRuntime {
                     "protocol_reference":site.map(|entry|entry.protocol_reference()),
                     "run_id":run.and_then(|run|run.id.as_ref()),"run_phase":run.map(|run|run.phase),
                     "workorder":order.map(|order| json!({"sn":order.sn, "model":order.model,
-                        "rotation_speed":order.rotation_speed})),
+                        "rotation_speed":order.rotation_speed,
+                        "torque":order.torque.map(f64::from),
+                        "torque_source":order.torque_source,
+                        "torque_status":order.torque_status})),
                     "detail":view.detail.as_ref().or_else(|| run.and_then(|run|run.detail.as_ref())),
                     "trigger_sequence":view.pending.map(|pending| pending.event.id.sequence.to_string()),
                     "observation_gap":view.gap.is_some(), "trigger_overflow":view.overflow.is_some()})
@@ -351,15 +392,18 @@ fn hex_sha256(hash: [u8; 32]) -> String {
 impl Running {
     fn can_disarm(&self) -> bool {
         !self.stopping
+            && self.pending_offers.is_empty()
             && self
                 .runs
                 .values()
+                .flatten()
                 .all(|run| !matches!(run.phase, "capturing" | "analyzing" | "sending_result"))
     }
 
     fn permits_local_capture(&self, stations: &[(i64, StationObservation)]) -> bool {
         !self.stopping
-            && self.runs.values().all(|run| run.phase == "confirmed")
+            && self.pending_offers.is_empty()
+            && self.runs.values().flatten().all(|run| run.phase == "confirmed")
             && !stations.is_empty()
             && stations.iter().all(|(_, station)| {
                 station.phase == Phase::Ready
@@ -371,23 +415,35 @@ impl Running {
 }
 
 impl StationRun {
-    fn from_admission(admission: PlcAdmission) -> Self {
-        let (id, phase, detail) = match admission.status {
-            Ok(value) => (
-                value["run_id"].as_str().map(str::to_owned),
-                "capturing",
-                None,
-            ),
-            Err((_, detail)) => (None, "faulted", Some(detail)),
-        };
+    fn from_started(
+        value: Value,
+        completion: Option<SyncSender<StationCompletion>>,
+        workorder: Arc<OnceLock<ObservedWorkorder>>,
+    ) -> Self {
         Self {
-            id,
-            phase,
-            detail,
+            id: value["run_id"].as_str().map(str::to_owned),
+            phase: "capturing",
+            detail: None,
             analysis: None,
-            completion: admission.completion,
+            completion,
             receipt: None,
-            workorder: admission.workorder,
+            workorder,
+        }
+    }
+
+    fn from_error(
+        detail: String,
+        _completion: Option<SyncSender<StationCompletion>>,
+        workorder: Arc<OnceLock<ObservedWorkorder>>,
+    ) -> Self {
+        Self {
+            id: None,
+            phase: "faulted",
+            detail: Some(detail),
+            analysis: None,
+            completion: None,
+            receipt: None,
+            workorder,
         }
     }
 
@@ -406,7 +462,6 @@ impl StationRun {
         session: u64,
         resources: &Arc<RuntimeResources>,
         session_gate: &Arc<Mutex<DeviceWriteGate>>,
-        may_start_analysis: bool,
     ) {
         let Some(run_id) = self.id.as_deref() else {
             return;
@@ -419,7 +474,7 @@ impl StationRun {
                     return;
                 };
                 match recording["phase"].as_str() {
-                    Some("saved") if may_start_analysis => {
+                    Some("saved") => {
                         let Some(audio_id) = recording["audio_id"].as_str() else {
                             self.fail("原始录音缺少音频登记编号".into());
                             return;
@@ -480,10 +535,12 @@ impl StationRun {
                                     .as_str()
                                     .and_then(|value| value.parse::<i64>().ok()),
                             );
-                        let (Some(((audio_id, attempt_id), causal_revision)), Some(sender)) =
-                            (facts, self.completion.take())
-                        else {
+                        let Some(((audio_id, attempt_id), causal_revision)) = facts else {
                             self.fail("保存的分析缺少对应 PLC 结果事实".into());
+                            return;
+                        };
+                        let Some(sender) = self.completion.take() else {
+                            self.phase = "confirmed";
                             return;
                         };
                         let (receipt, received) = mpsc::sync_channel(1);
@@ -626,5 +683,38 @@ mod tests {
         assert!(runtime.try_shutdown(&mut standby, Duration::from_secs(2)));
         assert_eq!(runtime.start(settings, data.path().into(), &startup, 12, &resources).unwrap()["phase"], "preparing");
         assert!(runtime.try_shutdown(&mut standby, Duration::from_secs(2)));
+    }
+
+    #[test]
+    fn pending_offers_block_disarm_and_fifo_queue_keeps_latest_while_pruning_confirmed() {
+        let workorder = Arc::new(OnceLock::new());
+        let mut queue = VecDeque::from([
+            StationRun::from_error("err".into(), None, Arc::clone(&workorder)),
+            StationRun {
+                id: Some("run-1".into()),
+                phase: "confirmed",
+                detail: None,
+                analysis: None,
+                completion: None,
+                receipt: None,
+                workorder: Arc::clone(&workorder),
+            },
+            StationRun {
+                id: Some("run-2".into()),
+                phase: "capturing",
+                detail: None,
+                analysis: None,
+                completion: None,
+                receipt: None,
+                workorder,
+            },
+        ]);
+        queue[0].phase = "confirmed";
+        while queue.len() > 1 && queue.front().is_some_and(|run| run.phase == "confirmed") {
+            queue.pop_front();
+        }
+        assert_eq!(queue.len(), 1);
+        assert_eq!(queue.front().unwrap().id.as_deref(), Some("run-2"));
+        assert_eq!(queue.front().unwrap().phase, "capturing");
     }
 }

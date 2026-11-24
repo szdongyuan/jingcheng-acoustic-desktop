@@ -114,8 +114,8 @@ pub(crate) fn update(
     edit: InputEdit,
 ) -> Result<InputUpdate> {
     let hardware_id = edit.hardware_id.as_deref().map(hardware_id).transpose()?;
-    if !(-60.0..=24.0).contains(&edit.monitor_gain_db) {
-        return Err(invalid("监听增益须为 -60 至 24 dB"));
+    if !(-60.0..=35.0).contains(&edit.monitor_gain_db) {
+        return Err(invalid("监听增益须为 -60 至 35 dB"));
     }
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)

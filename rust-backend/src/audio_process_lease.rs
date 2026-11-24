@@ -249,30 +249,47 @@ impl AudioProcessLease {
             .map_err(|_| AudioLeaseError::Unavailable("驻留输入状态不可用".into()))?;
         if let Some(id) = resident_endpoint {
             let endpoint = id.to_ascii_lowercase();
-            if owner.input_active.load(Ordering::Acquire) || owner.output_active.load(Ordering::Acquire)
-                || residents.len() >= MAX_RESIDENT_WASAPI_INPUTS || !residents.insert(endpoint.clone())
+            if owner.input_active.load(Ordering::Acquire)
+                || residents.len() >= MAX_RESIDENT_WASAPI_INPUTS
+                || !residents.insert(endpoint.clone())
             {
                 return Err(AudioLeaseError::Busy);
             }
             drop(residents);
-            Ok(Self { ownership: DriverOwnership::WasapiResident { driver: Some(owner), endpoint } })
+            Ok(Self {
+                ownership: DriverOwnership::WasapiResident {
+                    driver: Some(owner),
+                    endpoint,
+                },
+            })
         } else {
             if !residents.is_empty() {
                 return Err(AudioLeaseError::Busy);
             }
-            owner.input_active.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            owner
+                .input_active
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
                 .map_err(|_| AudioLeaseError::Busy)?;
             drop(residents);
-            Ok(Self { ownership: DriverOwnership::Capture(Some(owner)) })
+            Ok(Self {
+                ownership: DriverOwnership::Capture(Some(owner)),
+            })
         }
     }
 
     pub(crate) fn try_share_wasapi_monitor(&self) -> Result<WasapiMonitorPermit, AudioLeaseError> {
         Self::check_quarantine()?;
-        let DriverOwnership::Capture(Some(owner)) = &self.ownership else {
-            return Err(AudioLeaseError::Unavailable(
-                "当前输入未授权共享录音设备".into(),
-            ));
+        let owner = match &self.ownership {
+            DriverOwnership::Capture(Some(owner))
+            | DriverOwnership::WasapiResident {
+                driver: Some(owner),
+                ..
+            } => owner,
+            _ => {
+                return Err(AudioLeaseError::Unavailable(
+                    "当前输入未授权共享录音设备".into(),
+                ));
+            }
         };
         owner
             .output_active
@@ -466,7 +483,11 @@ mod tests {
         assert!(matches!(acquire("wasapi:endpoint-a"), Err(AudioLeaseError::Busy)));
         assert!(matches!(AudioProcessLease::try_acquire_capture_named(&name, &group), Err(AudioLeaseError::Busy)));
         assert!(matches!(AudioProcessLease::try_acquire_named(&name), Err(AudioLeaseError::Busy)));
-        assert!(a.try_share_wasapi_monitor().is_err());
+        let monitor = a.try_share_wasapi_monitor().unwrap();
+        assert!(matches!(a.try_share_wasapi_monitor(), Err(AudioLeaseError::Busy)));
+        assert!(matches!(b.try_share_wasapi_monitor(), Err(AudioLeaseError::Busy)));
+        let c = acquire("WASAPI:Endpoint-C").unwrap();
+        drop(c);
 
         drop(a);
         let a = acquire("wasapi:endpoint-a").unwrap();
@@ -477,6 +498,8 @@ mod tests {
         assert!(matches!(acquire("endpoint-over-capacity"), Err(AudioLeaseError::Busy)));
         drop(further);
         drop(a);
+        assert!(matches!(AudioProcessLease::try_acquire_named(&name), Err(AudioLeaseError::Busy)));
+        drop(monitor);
         let _legacy = AudioProcessLease::try_acquire_capture_named(&name, &group).unwrap();
         assert!(matches!(acquire("endpoint-a"), Err(AudioLeaseError::Busy)));
     }

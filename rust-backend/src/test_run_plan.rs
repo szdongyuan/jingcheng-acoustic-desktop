@@ -178,7 +178,7 @@ pub(crate) struct CaptureBufferLimits {
 
 pub(crate) const DEFAULT_CAPTURE_BUFFER_LIMITS: CaptureBufferLimits = CaptureBufferLimits {
     max_callback_frames: 4096,
-    queue_capacity: 32,
+    queue_capacity: 256,
 };
 
 /// Immutable inputs for one registry reservation and the matching source.
@@ -688,8 +688,8 @@ fn monitor_plan(
             0.0
         } else {
             channel_sensitivity(gain)
-                .filter(|gain| (-60.0..=24.0).contains(gain))
-                .ok_or("监听增益必须是 -60 至 24 dB 的有限数值")?
+                .filter(|gain| (-60.0..=35.0).contains(gain))
+                .ok_or("监听增益必须是 -60 至 35 dB 的有限数值")?
         };
         Ok(MonitorPlan {
             route,
@@ -1054,7 +1054,7 @@ pub(crate) mod tests {
                 default_input.max_callback_frames,
                 default_input.queue_capacity
             ),
-            (4096, 32)
+            (4096, 256)
         );
         let original_config = plan.normalized_config.clone();
         let original_calibration = plan.calibration.clone();
@@ -1663,7 +1663,7 @@ pub(crate) mod tests {
             ("monitor_channel_index=4, monitor_gain_db=0", "监听通道"),
             ("monitor_channel_index=1.5, monitor_gain_db=0", "监听通道"),
             ("monitor_channel_index=x'FF', monitor_gain_db=0", "监听通道"),
-            ("monitor_channel_index=0, monitor_gain_db=25", "监听增益"),
+            ("monitor_channel_index=0, monitor_gain_db=36", "监听增益"),
             ("monitor_channel_index=0, monitor_gain_db='NaN'", "监听增益"),
             ("monitor_channel_index=0, monitor_gain_db=x'FF'", "监听增益"),
         ] {

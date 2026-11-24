@@ -338,6 +338,24 @@ impl PlcEffectJournal {
         Ok(pending)
     }
 
+    pub(crate) fn has_any_unresolved(&self) -> Result<bool> {
+        let tx = self.conn.unchecked_transaction().map_err(storage)?;
+        check_schema(&tx)?;
+        let pending: bool = tx
+            .query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM main.plc_attempt a
+                    LEFT JOIN main.plc_receipt r ON r.token=a.token
+                    WHERE r.token IS NULL
+                )",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(storage)?;
+        tx.commit().map_err(storage)?;
+        Ok(pending)
+    }
+
     pub(crate) fn claim(&mut self, intent: PlcEffectIntent) -> Result<ClaimResult> {
         let witness = intent.witness()?;
         let tx = self
@@ -831,6 +849,26 @@ mod tests {
             journal.inspect(&intent(EffectKind::Reset)).unwrap_err(),
             JournalError::InvalidJournal
         );
+    }
+
+    #[test]
+    fn has_any_unresolved_reflects_pending_and_recorded_attempts() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut journal = PlcEffectJournal::initialize(dir.path()).unwrap();
+        assert!(!journal.has_any_unresolved().unwrap());
+        let claim = new_claim(journal.claim(intent(EffectKind::Reset)).unwrap());
+        assert!(journal.has_any_unresolved().unwrap());
+        let unknown = claim.handoff(|_| WriteObservation::OutcomeUnknown);
+        journal.record(&unknown).unwrap();
+        assert!(journal.has_any_unresolved().unwrap());
+
+        let dir2 = tempfile::tempdir().unwrap();
+        let mut journal2 = PlcEffectJournal::initialize(dir2.path()).unwrap();
+        let claim2 = new_claim(journal2.claim(intent(EffectKind::Reset)).unwrap());
+        let confirmed =
+            claim2.handoff(|intent| WriteObservation::ConfirmedReadback(intent.expected_readback_sha256));
+        journal2.record(&confirmed).unwrap();
+        assert!(!journal2.has_any_unresolved().unwrap());
     }
 
     #[test]

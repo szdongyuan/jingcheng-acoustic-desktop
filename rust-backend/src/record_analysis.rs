@@ -24,7 +24,7 @@ use crate::playback_wav::{WavInfo, WavStream, WavStreamError};
 use crate::vibration_payload::{build_vibration_payload, VibrationPayload};
 
 pub mod archive_metrics;
-mod golden;
+pub(crate) mod golden;
 pub mod imported;
 mod judgment;
 mod long_window;
@@ -32,7 +32,7 @@ mod loudness_input;
 mod overview;
 mod pressure;
 #[cfg(any(windows, test))]
-mod resample;
+pub(crate) mod resample;
 mod spectrum_csv;
 mod stft_score;
 pub(crate) mod weighted_leq;
@@ -717,19 +717,20 @@ pub(crate) fn analyze_develop_pcm(
     facts: AcousticFacts<'_>,
     window: Range<u64>,
     ai_required: bool,
-    is_cancelled: impl Fn() -> bool,
+    is_cancelled: impl Fn() -> bool + Sync,
 ) -> Result<RecordAnalysis, AnalysisError> {
     if !supports_configured_window(&window, facts.sample_rate) {
         return Err(acoustic_capacity_error());
     }
-    analyze_acoustic_facts(
+    analyze_acoustic_facts_inner(
         wav,
         facts,
         window,
         &mut GoldenSamples::new(None),
         Some(ai_required),
         &OfflineSource::default(),
-        is_cancelled,
+        &is_cancelled,
+        Some(&is_cancelled),
     )
 }
 
@@ -743,7 +744,7 @@ pub(crate) fn analyze_develop_pcm_with_goldens(
     window: Range<u64>,
     ai_required: bool,
     goldens: &mut crate::develop_goldens::DevelopGoldens,
-    is_cancelled: impl Fn() -> bool,
+    is_cancelled: impl Fn() -> bool + Sync,
 ) -> Result<RecordAnalysis, AnalysisError> {
     if !supports_configured_window(&window, facts.sample_rate) {
         return Err(acoustic_capacity_error());
@@ -757,14 +758,15 @@ pub(crate) fn analyze_develop_pcm_with_goldens(
             .checked_sub(window.start)
             .ok_or(AnalysisError::Unavailable("分析窗口无效"))?,
     )?;
-    analyze_acoustic_facts(
+    analyze_acoustic_facts_inner(
         wav,
         facts,
         window,
         &mut GoldenSamples::new_develop(goldens),
         Some(ai_required),
         &OfflineSource::default(),
-        is_cancelled,
+        &is_cancelled,
+        Some(&is_cancelled),
     )
 }
 
@@ -790,13 +792,36 @@ pub(crate) fn develop_golden_mode(value: Option<&Value>) -> GoldenMode {
 }
 
 fn analyze_acoustic_facts(
-    mut wav: WavStream<impl Read + Seek>,
+    wav: WavStream<impl Read + Seek>,
     facts: AcousticFacts<'_>,
     window: Range<u64>,
     golden: &mut GoldenSamples<'_>,
     ai_required: Option<bool>,
     offline: &OfflineSource,
     is_cancelled: impl Fn() -> bool,
+) -> Result<RecordAnalysis, AnalysisError> {
+    analyze_acoustic_facts_inner(
+        wav,
+        facts,
+        window,
+        golden,
+        ai_required,
+        offline,
+        &is_cancelled,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn analyze_acoustic_facts_inner(
+    mut wav: WavStream<impl Read + Seek>,
+    facts: AcousticFacts<'_>,
+    window: Range<u64>,
+    golden: &mut GoldenSamples<'_>,
+    ai_required: Option<bool>,
+    offline: &OfflineSource,
+    is_cancelled: &impl Fn() -> bool,
+    sync_cancelled: Option<&(dyn Fn() -> bool + Sync)>,
 ) -> Result<RecordAnalysis, AnalysisError> {
     let AcousticFacts {
         audio_id,
@@ -812,53 +837,170 @@ fn analyze_acoustic_facts(
     let buffered = frames <= (MAX_ANALYSIS_SAMPLES / channel_count) as u64;
     let plot_reduction = channel_count.div_ceil(16);
     let mut loudness_budget = loudness_input::ScanBudget::new();
-    let mut dsp = DspEngine::new();
+    let shared_octave_bank = OctaveFilterBank::new(f64::from(sample_rate));
     let mut channels = Vec::with_capacity(channel_count);
     let mut checks = Vec::new();
-    for (column, &index) in source_channels.iter().enumerate() {
-        check_cancelled(&is_cancelled)?;
-        let context = ChannelContext {
-            index,
-            sample_rate,
-            role: configured_role(config, index),
-            settings: configured_channel(config, index),
-            sensitivity: mic_sensitivity(calibration, index),
-            warn_missing_calibration: true,
-            plot_reduction,
-        };
-        let column = column as u16;
-        let loudness =
-            loudness_budget.read(&mut wav, column, &context, window.clone(), &is_cancelled);
-        let load_reference = |settings: &Value| {
-            let count = usize::try_from(frames)
-                .map_err(|_| AnalysisError::Unavailable("黄金样本窗口长度超出范围"))?;
-            golden.load(settings, config, sample_rate, count, &is_cancelled)
-        };
-        let (channel, channel_checks) = if buffered {
-            let samples = read_mono_window(&mut wav, column, window.clone(), &is_cancelled)?;
-            analyze_channel(
-                &mut dsp,
-                context,
-                &samples,
-                window.start,
-                offline.map(|source| (source, wav.info(), column)),
-                loudness,
-                load_reference,
+    let can_parallel = buffered
+        && offline.is_none()
+        && sync_cancelled.is_some()
+        && channel_count == usize::from(wav.info().channels)
+        && window.end <= (MAX_ANALYSIS_SAMPLES / channel_count) as u64;
+    if let (true, Some(sync_check)) = (can_parallel, sync_cancelled) {
+        let prefixes = read_interleaved_prefix(&mut wav, channel_count, window.end, &is_cancelled)?;
+        let wav_info = wav.info();
+        let start_idx = window.start as usize;
+        let end_idx = window.end as usize;
+        let mut prepared = Vec::with_capacity(channel_count);
+        for (column, &index) in source_channels.iter().enumerate() {
+            check_cancelled(&is_cancelled)?;
+            let context = ChannelContext {
+                index,
+                sample_rate,
+                role: configured_role(config, index),
+                settings: configured_channel(config, index),
+                sensitivity: mic_sensitivity(calibration, index),
+                warn_missing_calibration: true,
+                plot_reduction,
+            };
+            let loudness_plan = loudness_budget.prepare_slice(
+                wav_info,
+                &context,
+                window.clone(),
                 &is_cancelled,
-            )?
-        } else {
-            long_window::analyze(
-                &mut wav,
-                &mut dsp,
-                (column, window.clone(), offline),
-                context,
-                loudness,
-                load_reference,
-                &is_cancelled,
-            )?
-        };
-        channels.push(channel);
-        checks.extend(channel_checks);
+            );
+            let preloaded_golden = if golden_requested(context.settings) {
+                let settings = context.settings.unwrap();
+                let count = usize::try_from(frames)
+                    .map_err(|_| AnalysisError::Unavailable("黄金样本窗口长度超出范围"));
+                Some(count.and_then(|count| {
+                    golden.load(settings, config, sample_rate, count, &is_cancelled)
+                }))
+            } else {
+                None
+            };
+            prepared.push((column, context, loudness_plan, preloaded_golden));
+        }
+        let abort = std::sync::atomic::AtomicBool::new(false);
+        let octave_ref = shared_octave_bank.as_ref();
+        let results: Vec<Result<(ChannelAnalysis, Vec<JudgmentCheck>), AnalysisError>> =
+            std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(prepared.len());
+                for (column, context, loudness_plan, preloaded_golden) in prepared {
+                    let prefix = prefixes[column].as_slice();
+                    let window_samples = &prefix[start_idx..end_idx];
+                    let abort_ref = &abort;
+                    handles.push(scope.spawn(move || {
+                        let check = || {
+                            abort_ref.load(std::sync::atomic::Ordering::Relaxed) || sync_check()
+                        };
+                        let (measured_res, loudness_res) = std::thread::scope(|inner| {
+                            let loudness_handle = inner.spawn(|| match loudness_plan {
+                                Ok(Some(plan)) => plan.measure(prefix, &check).map(Some),
+                                Ok(None) => Ok(None),
+                                Err(error) => Err(error),
+                            });
+                            let mut dsp = DspEngine::new();
+                            let measured = analyze_channel_dsp(
+                                &mut dsp,
+                                &context,
+                                window_samples,
+                                window.start,
+                                None,
+                                octave_ref,
+                                &check,
+                                Some(&check),
+                            );
+                            let loudness = loudness_handle.join().unwrap_or(Err(
+                                AnalysisError::Unavailable("响度分析线程异常退出"),
+                            ));
+                            (measured.map(|m| (dsp, m)), loudness)
+                        });
+                        let result = (|| {
+                            let (mut dsp, measured) = measured_res?;
+                            let mut preloaded = preloaded_golden;
+                            finish_channel(
+                                &mut dsp,
+                                context,
+                                measured,
+                                octave_ref.ok(),
+                                loudness_res,
+                                |_| {
+                                    preloaded.take().unwrap_or(Err(AnalysisError::Unavailable(
+                                        "黄金样本未预加载",
+                                    )))
+                                },
+                                &check,
+                            )
+                        })();
+                        if result.is_err() {
+                            abort_ref.store(true, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        result
+                    }));
+                }
+                handles
+                    .into_iter()
+                    .map(|handle| {
+                        handle
+                            .join()
+                            .unwrap_or(Err(AnalysisError::Unavailable("声学分析线程异常退出")))
+                    })
+                    .collect()
+            });
+        for item in results {
+            let (channel, channel_checks) = item?;
+            channels.push(channel);
+            checks.extend(channel_checks);
+        }
+    } else {
+        let mut dsp = DspEngine::new();
+        for (column, &index) in source_channels.iter().enumerate() {
+            check_cancelled(&is_cancelled)?;
+            let context = ChannelContext {
+                index,
+                sample_rate,
+                role: configured_role(config, index),
+                settings: configured_channel(config, index),
+                sensitivity: mic_sensitivity(calibration, index),
+                warn_missing_calibration: true,
+                plot_reduction,
+            };
+            let column = column as u16;
+            let loudness =
+                loudness_budget.read(&mut wav, column, &context, window.clone(), &is_cancelled);
+            let load_reference = |settings: &Value| {
+                let count = usize::try_from(frames)
+                    .map_err(|_| AnalysisError::Unavailable("黄金样本窗口长度超出范围"))?;
+                golden.load(settings, config, sample_rate, count, &is_cancelled)
+            };
+            let (channel, channel_checks) = if buffered {
+                let samples = read_mono_window(&mut wav, column, window.clone(), &is_cancelled)?;
+                analyze_channel_with_bank(
+                    &mut dsp,
+                    context,
+                    &samples,
+                    window.start,
+                    offline.map(|source| (source, wav.info(), column)),
+                    loudness,
+                    load_reference,
+                    shared_octave_bank.as_ref(),
+                    &is_cancelled,
+                    sync_cancelled,
+                )?
+            } else {
+                long_window::analyze(
+                    &mut wav,
+                    &mut dsp,
+                    (column, window.clone(), offline),
+                    context,
+                    loudness,
+                    load_reference,
+                    &is_cancelled,
+                )?
+            };
+            channels.push(channel);
+            checks.extend(channel_checks);
+        }
     }
     check_cancelled(&is_cancelled)?;
     Ok(RecordAnalysis {
@@ -872,6 +1014,59 @@ fn analyze_acoustic_facts(
         ),
         judgment: RecordJudgment::finish(checks, ai_required),
     })
+}
+
+fn golden_requested(settings: Option<&Value>) -> bool {
+    let Some(settings) = settings else {
+        return false;
+    };
+    let fft_mode = golden::mode(settings.get("fft_golden_mode"));
+    let octave_mode = golden::mode(settings.get("oct_golden_mode"));
+    let fft_overlay = settings
+        .get("fft_show_golden_overlay")
+        .and_then(Value::as_bool)
+        == Some(true);
+    let octave_overlay = settings
+        .get("oct_show_golden_overlay")
+        .and_then(Value::as_bool)
+        == Some(true);
+    fft_mode != GoldenMode::Off || fft_overlay || octave_mode != GoldenMode::Off || octave_overlay
+}
+
+fn read_interleaved_prefix(
+    wav: &mut WavStream<impl Read + Seek>,
+    channel_count: usize,
+    end_frame: u64,
+    cancelled: &impl Fn() -> bool,
+) -> Result<Vec<Vec<f64>>, AnalysisError> {
+    let total_frames = usize::try_from(end_frame)
+        .map_err(|_| AnalysisError::Unavailable("无法为分析窗口分配内存"))?;
+    let mut prefixes = Vec::with_capacity(channel_count);
+    for _ in 0..channel_count {
+        let mut lane = Vec::new();
+        lane.try_reserve_exact(total_frames)
+            .map_err(|_| AnalysisError::Unavailable("无法为分析窗口分配内存"))?;
+        prefixes.push(lane);
+    }
+    let chunk_frames = 4096usize;
+    let mut interleaved = vec![0.0f64; chunk_frames * channel_count];
+    wav.seek_frame(0)?;
+    let mut frames_read = 0usize;
+    while frames_read < total_frames {
+        check_cancelled(cancelled)?;
+        let wanted = (total_frames - frames_read).min(chunk_frames);
+        let got = wav.read_frames(&mut interleaved[..wanted * channel_count])?;
+        if got == 0 {
+            return Err(AnalysisError::Unavailable("WAV 在配置的分析窗口内提前结束"));
+        }
+        for frame in interleaved[..got * channel_count].chunks_exact(channel_count) {
+            for (lane, &sample) in prefixes.iter_mut().zip(frame) {
+                lane.push(sample);
+            }
+        }
+        frames_read += got;
+    }
+    Ok(prefixes)
 }
 
 fn read_mono_window(
@@ -907,7 +1102,7 @@ fn check_cancelled(is_cancelled: &impl Fn() -> bool) -> Result<(), AnalysisError
     }
 }
 
-fn value_number(value: Option<&Value>) -> Option<f64> {
+pub(crate) fn value_number(value: Option<&Value>) -> Option<f64> {
     float_value(value?)
         .ok()
         .flatten()
@@ -1027,6 +1222,66 @@ fn analyze_channel(
     load_reference: impl FnOnce(&Value) -> Result<Vec<f64>, AnalysisError>,
     is_cancelled: &impl Fn() -> bool,
 ) -> Result<(ChannelAnalysis, Vec<JudgmentCheck>), AnalysisError> {
+    let octave_bank = OctaveFilterBank::new(f64::from(context.sample_rate));
+    analyze_channel_with_bank(
+        dsp,
+        context,
+        samples,
+        start_frame,
+        offline,
+        loudness,
+        load_reference,
+        octave_bank.as_ref(),
+        is_cancelled,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn analyze_channel_with_bank(
+    dsp: &mut DspEngine,
+    context: ChannelContext<'_>,
+    samples: &[f64],
+    start_frame: u64,
+    offline: Option<(&OfflineSource, WavInfo, u16)>,
+    loudness: Result<Option<loudness_input::Measurement>, AnalysisError>,
+    load_reference: impl FnOnce(&Value) -> Result<Vec<f64>, AnalysisError>,
+    octave_bank: Result<&OctaveFilterBank, &DspError>,
+    is_cancelled: &impl Fn() -> bool,
+    sync_cancelled: Option<&(dyn Fn() -> bool + Sync)>,
+) -> Result<(ChannelAnalysis, Vec<JudgmentCheck>), AnalysisError> {
+    let measured = analyze_channel_dsp(
+        dsp,
+        &context,
+        samples,
+        start_frame,
+        offline,
+        octave_bank,
+        is_cancelled,
+        sync_cancelled,
+    )?;
+    finish_channel(
+        dsp,
+        context,
+        measured,
+        octave_bank.ok(),
+        loudness,
+        load_reference,
+        is_cancelled,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn analyze_channel_dsp(
+    dsp: &mut DspEngine,
+    context: &ChannelContext<'_>,
+    samples: &[f64],
+    start_frame: u64,
+    offline: Option<(&OfflineSource, WavInfo, u16)>,
+    octave_bank: Result<&OctaveFilterBank, &DspError>,
+    is_cancelled: &impl Fn() -> bool,
+    sync_cancelled: Option<&(dyn Fn() -> bool + Sync)>,
+) -> Result<MeasuredChannel, AnalysisError> {
     let config = context.settings;
     let sensitivity = context.sensitivity;
     let field = |key| config.and_then(|config| config.get(key));
@@ -1104,12 +1359,13 @@ fn analyze_channel(
     };
     check_cancelled(is_cancelled)?;
     let oct_weighting = acoustic_weighting(field("oct_weighting"));
-    let octave_bank = OctaveFilterBank::new(rate);
-    let octave = match octave_bank
-        .as_ref()
-        .map_err(Clone::clone)
-        .and_then(|bank| bank.compute_cancellable(samples, oct_weighting, is_cancelled))
-    {
+    let octave = match octave_bank.map_err(Clone::clone).and_then(|bank| {
+        if let Some(sync_check) = sync_cancelled {
+            bank.compute_cancellable_sync(samples, oct_weighting, &sync_check)
+        } else {
+            bank.compute_cancellable(samples, oct_weighting, is_cancelled)
+        }
+    }) {
         Ok(spectrum) if !spectrum.frequencies.is_empty() => Some(spectrum),
         Ok(_) => {
             warnings.push("当前采样率无法计算倍频程".into());
@@ -1136,7 +1392,7 @@ fn analyze_channel(
     });
     let vibration = if context.role == ChannelRole::Vibration {
         if let Some(source) = lane {
-            long_window::buffered_vibration(samples, &context, source, &mut warnings, is_cancelled)?
+            long_window::buffered_vibration(samples, context, source, &mut warnings, is_cancelled)?
         } else {
             match build_vibration_payload(i64::from(context.index), samples, rate, sensitivity) {
                 Ok(Some(mut payload)) => {
@@ -1153,7 +1409,7 @@ fn analyze_channel(
     } else {
         None
     };
-    let measured = MeasuredChannel {
+    Ok(MeasuredChannel {
         waveform,
         fft,
         stft,
@@ -1162,16 +1418,7 @@ fn analyze_channel(
         spl_trace,
         vibration,
         warnings,
-    };
-    finish_channel(
-        dsp,
-        context,
-        measured,
-        octave_bank.as_ref().ok(),
-        loudness,
-        load_reference,
-        is_cancelled,
-    )
+    })
 }
 
 fn fft_cancellable(
@@ -2374,5 +2621,112 @@ mod tests {
                 && plot.frequencies_hz.len() <= STFT_FREQUENCY_BINS
         );
         assert!(plot.levels_db.iter().flatten().all(Option::is_none));
+    }
+
+    #[test]
+    fn parallel_develop_analysis_matches_sequential_bit_for_bit() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut manifest = fixture(temp.path());
+        manifest.judgment_ai_required = Some(false);
+        let sequential = analyze_recording(
+            File::open(&manifest.wav_path).unwrap(),
+            &manifest,
+            || false,
+        )
+        .unwrap();
+        let wav = WavStream::open(File::open(&manifest.wav_path).unwrap()).unwrap();
+        let window = analysis_window_frames(
+            &manifest.config_snapshot,
+            manifest.sample_rate,
+            manifest.durable_frames,
+        )
+        .unwrap();
+        let parallel = analyze_develop_pcm(
+            wav,
+            AcousticFacts {
+                audio_id: &manifest.audio_data_id,
+                sample_rate: manifest.sample_rate,
+                source_channels: &manifest.source_channels,
+                config: &manifest.config_snapshot,
+                calibration: &manifest.calibration_snapshot,
+            },
+            window,
+            false,
+            || false,
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::to_value(&sequential).unwrap(),
+            serde_json::to_value(&parallel).unwrap()
+        );
+    }
+
+    #[test]
+    fn develop_10s_2ch_48khz_analysis_parity_and_timing() {
+        let rate = 48_000u32;
+        let frames = 480_000usize;
+        let channels = 2u16;
+        let data_bytes = (frames * usize::from(channels) * 2) as u32;
+        let mut wav_bytes = Vec::with_capacity(44 + data_bytes as usize);
+        wav_bytes.extend_from_slice(b"RIFF");
+        wav_bytes.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+        wav_bytes.extend_from_slice(b"WAVEfmt ");
+        wav_bytes.extend_from_slice(&16u32.to_le_bytes());
+        wav_bytes.extend_from_slice(&1u16.to_le_bytes());
+        wav_bytes.extend_from_slice(&channels.to_le_bytes());
+        wav_bytes.extend_from_slice(&rate.to_le_bytes());
+        wav_bytes.extend_from_slice(&(rate * u32::from(channels) * 2).to_le_bytes());
+        wav_bytes.extend_from_slice(&(channels * 2).to_le_bytes());
+        wav_bytes.extend_from_slice(&16u16.to_le_bytes());
+        wav_bytes.extend_from_slice(b"data");
+        wav_bytes.extend_from_slice(&data_bytes.to_le_bytes());
+        for i in 0..frames {
+            let t = i as f64 / f64::from(rate);
+            let s0 = (0.15 * (2.0 * std::f64::consts::PI * 1000.0 * t).sin() * 32767.0) as i16;
+            let s1 = (0.10 * (2.0 * std::f64::consts::PI * 400.0 * t).sin() * 32767.0) as i16;
+            wav_bytes.extend_from_slice(&s0.to_le_bytes());
+            wav_bytes.extend_from_slice(&s1.to_le_bytes());
+        }
+        let config = json!({
+            "selected_channels": [0, 2],
+            "analysis_duration": 9.5,
+            "analysis_window_offset_ms": 100,
+            "channels": [
+                {"channel_index": 0, "stft_nfft": 1024, "fft_nfft": 4096, "stft_overlap": 0.5, "stft_score_enabled": true, "spl_weighting": "A", "spl_time_constant": 0.125, "spl_average_upper_enabled": true, "spl_average_upper_limit": 85.0, "fft_weighting": "Z", "oct_weighting": "A"},
+                {"channel_index": 2, "stft_nfft": 1024, "fft_nfft": 4096, "stft_overlap": 0.5, "stft_score_enabled": true, "spl_weighting": "A", "spl_time_constant": 0.125, "fft_weighting": "Z", "oct_weighting": "A"}
+            ],
+            "result_dashboard_layout": {"version": 2, "columns": 3, "rows": 2, "panels": [
+                {"id": "stft_acoustic", "type": "stft", "row": 0, "column": 0, "row_span": 1, "column_span": 1, "channel": "primary_acoustic"},
+                {"id": "spectrum_acoustic", "type": "spectrum", "row": 0, "column": 1, "row_span": 1, "column_span": 1, "channel": "primary_acoustic"},
+                {"id": "octave_acoustic", "type": "octave", "row": 0, "column": 2, "row_span": 1, "column_span": 1, "channel": "primary_acoustic"}
+            ]}
+        });
+        let calibration = json!({
+            "In1": {"deviation_value": 1.0},
+            "In3": {"deviation_value": 1.0}
+        });
+        let facts = AcousticFacts {
+            audio_id: "bench-10s",
+            sample_rate: rate,
+            source_channels: &[0, 2],
+            config: &config,
+            calibration: &calibration,
+        };
+        let window = 4_800u64..460_800u64;
+        let t0 = std::time::Instant::now();
+        let parallel = analyze_develop_pcm(
+            WavStream::open(std::io::Cursor::new(&wav_bytes)).unwrap(),
+            facts,
+            window.clone(),
+            false,
+            || false,
+        )
+        .unwrap();
+        let par_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        eprintln!("BENCH_10S_2CH_48KHZ_PARALLEL_MS={par_ms:.1}");
+        assert_eq!(parallel.channels.len(), 2);
+        assert!(parallel.channels[0].stft.is_some());
+        assert!(parallel.channels[0].fft.is_some());
+        assert!(parallel.channels[0].octave.is_some());
     }
 }

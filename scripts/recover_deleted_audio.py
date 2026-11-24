@@ -7,6 +7,9 @@ from __future__ import annotations
 
 import argparse
 from contextlib import closing, contextmanager
+import ctypes
+from ctypes import wintypes
+from functools import wraps
 import hashlib
 import os
 from pathlib import Path
@@ -15,6 +18,7 @@ import sqlite3
 import stat
 import struct
 import sys
+import threading
 from dataclasses import dataclass
 from typing import BinaryIO, Iterable
 
@@ -23,10 +27,65 @@ _NAME = re.compile(r"^\.audio-delete-([0-9a-f]{64})-(.+)\.wav$")
 _PCM_GUID = bytes.fromhex("0100000000001000800000aa00389b71")
 _FLOAT_GUID = bytes.fromhex("0300000000001000800000aa00389b71")
 _ROOT = Path(__file__).resolve().parents[1]
-if not __package__:
-    sys.path.insert(0, str(_ROOT))
+_RECORDING_STORAGE_EVENT = r"Global\JingChen.Acoustic.RecordingStorage.v1"
+_ERROR_ALREADY_EXISTS = 183
+_LEASE_LOCK = threading.Lock()
 
-from base.recording_storage_lease import RecordingStorageBusy, RecordingStorageUnavailable, with_maintenance_lease
+
+class RecordingStorageBusy(RuntimeError):
+    """Recording storage is in use by an incompatible operation."""
+
+
+class RecordingStorageUnavailable(RuntimeError):
+    """The recording storage protection could not be established."""
+
+
+def _kernel32():
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.CreateEventW.argtypes = (wintypes.LPVOID, wintypes.BOOL, wintypes.BOOL, wintypes.LPCWSTR)
+    kernel.CreateEventW.restype = wintypes.HANDLE
+    kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
+    kernel.CloseHandle.restype = wintypes.BOOL
+    return kernel
+
+
+@contextmanager
+def _maintenance_lease():
+    if not _LEASE_LOCK.acquire(blocking=False):
+        raise RecordingStorageBusy("另一个录音存储操作正在进行，请稍后重试。")
+    handle = None
+    try:
+        if os.name == "nt":
+            try:
+                kernel = _kernel32()
+                ctypes.set_last_error(0)
+                handle = kernel.CreateEventW(None, True, False, _RECORDING_STORAGE_EVENT)
+                last_error = ctypes.get_last_error()
+            except Exception as exc:
+                raise RecordingStorageUnavailable(f"录音存储保护不可用，请检查程序状态：{exc}") from exc
+            if not handle:
+                raise RecordingStorageUnavailable(f"录音存储保护不可用，Windows 错误 {last_error}")
+            if last_error == _ERROR_ALREADY_EXISTS:
+                closed = kernel.CloseHandle(handle)
+                handle = None
+                if not closed:
+                    raise RecordingStorageUnavailable("无法关闭录音存储保护探测句柄，请重新启动程序。")
+                raise RecordingStorageBusy("录音存储正在被其他录音、导出或程序使用，请稍后重试。")
+        yield
+    finally:
+        try:
+            if handle is not None and not _kernel32().CloseHandle(handle):
+                raise RecordingStorageUnavailable("录音存储保护句柄关闭结果未确认，请重新启动程序。")
+        finally:
+            _LEASE_LOCK.release()
+
+
+def with_maintenance_lease(function):
+    @wraps(function)
+    def guarded(*args, **kwargs):
+        with _maintenance_lease():
+            return function(*args, **kwargs)
+    return guarded
 
 
 class RecoveryError(RuntimeError):

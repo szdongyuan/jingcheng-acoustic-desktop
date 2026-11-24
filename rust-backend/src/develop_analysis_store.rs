@@ -92,10 +92,7 @@ impl RegisteredAudio {
     }
 
     fn check_initial_input(&self) -> Result<bool> {
-        match self.source {
-            AudioSource::Captured => check_initial_analysis_input(&self.initial_snapshot()?),
-            AudioSource::Imported => self.require_initial_without_ai().map(|()| false),
-        }
+        check_initial_analysis_input(&self.initial_snapshot()?)
     }
 }
 
@@ -615,9 +612,6 @@ impl<'path> AnalysisStore<'path> {
         terminal_at: SystemTime,
     ) -> Result<AnalysisReceipt> {
         self.validate_attempt(attempt, expected_revision)?;
-        if attempt.audio.source == AudioSource::Imported && matches!(terminal, AnalysisTerminal::Succeeded { .. }) {
-            attempt.audio.require_initial_without_ai()?;
-        }
         let next = next_revision(expected_revision)?;
         let mut conn = self.open(true)?;
         let queued = utc(&conn, attempt.queued_at)?;
@@ -1129,17 +1123,28 @@ mod tests {
     }
 
     #[test]
-    fn imported_initial_analysis_with_ai_remains_unclaimed() {
+    fn imported_initial_analysis_with_ai_requires_valid_toolchain_or_rejects_unavailable() {
         let (_root, path, conn) = fixture();
-        let snapshot = json!({"analysis":{"toolchain":{"toolchain_id":1},"algorithm_revision":"legacy-judgment/v1"}});
-        conn.execute("UPDATE run SET ingress_kind='IMPORTED',trigger_source='IMPORT',config_snapshot_json=?1", [snapshot.to_string()]).unwrap();
-        conn.execute_batch("UPDATE audio SET source_kind='IMPORTED_SOURCE'").unwrap();
         let store = AnalysisStore::new(&path);
+        conn.execute(
+            "UPDATE run SET ingress_kind='IMPORTED',trigger_source='IMPORT',config_snapshot_json=?1",
+            [json!({"config":{"ai_binding":{"enabled":true}},"analysis":{"toolchain":null}}).to_string()],
+        ).unwrap();
+        conn.execute_batch("UPDATE audio SET source_kind='IMPORTED_SOURCE'").unwrap();
         let attempt = InitialAttempt {
             attempt_id: ATTEMPT.into(), audio: store.registered_imported_audio(RUN, AUDIO).unwrap(), queued_at: time(1),
         };
         assert_eq!(store.queue(&attempt, 0).unwrap_err().0, "ANALYSIS_AI_UNAVAILABLE");
         assert_eq!(store.start(&attempt, 0, time(2)).unwrap_err().0, "ANALYSIS_AI_UNAVAILABLE");
+
+        conn.execute(
+            "UPDATE run SET config_snapshot_json=?1",
+            [json!({"analysis":{"toolchain":{"toolchain_id":1},"algorithm_revision":"legacy-judgment/v1"}}).to_string()],
+        ).unwrap();
+        let attempt = InitialAttempt {
+            attempt_id: ATTEMPT.into(), audio: store.registered_imported_audio(RUN, AUDIO).unwrap(), queued_at: time(1),
+        };
+        assert_eq!(store.queue(&attempt, 0).unwrap_err().0, "ANALYSIS_AI_CONFIG");
         assert_eq!(conn.query_row("SELECT count(*) FROM analysis_attempt", [], |row| row.get::<_,u32>(0)).unwrap(), 0);
     }
 

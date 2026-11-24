@@ -87,6 +87,34 @@ pub(crate) fn project(
     )
 }
 
+fn verify_ai_for_attempt(
+    ai: Option<&DevelopAiResult>,
+    attempt: &InitialAttempt,
+    frozen_envelope: &Value,
+) -> Result<Option<(VerifiedAiVerdict, Value)>, &'static str> {
+    let Some(ai) = ai else {
+        return Ok(None);
+    };
+    if !requires_ai(frozen_envelope) || !ai.matches_attempt(attempt) {
+        return Err("AI 结果与本次分析尝试不一致");
+    }
+    if ai.decision.is_none() {
+        return Ok(None);
+    }
+    let payload = ai.result_payload();
+    let saved: SavedAiReview =
+        serde_json::from_value(payload.clone()).map_err(|_| "AI 结果证据无效")?;
+    let verified = verify_saved_ai(
+        Some(&saved),
+        &attempt.audio,
+        &attempt.attempt_id,
+        frozen_envelope,
+        None,
+    )?
+    .ok_or("AI 结果证据缺失")?;
+    Ok(Some((verified, payload)))
+}
+
 pub(crate) fn project_with_ai(
     analysis: &RecordAnalysis,
     attempt: &InitialAttempt,
@@ -99,28 +127,10 @@ pub(crate) fn project_with_ai(
     if &expected != frozen_envelope {
         return Err("本次分析配置与原录音登记不一致");
     }
-    let ai = if let Some(ai) = ai {
-        if !requires_ai(frozen_envelope) || !ai.matches_attempt(attempt) {
-            return Err("AI 结果与本次分析尝试不一致");
-        }
-        if ai.decision.is_none() {
-            return Ok(None);
-        }
-        let payload = ai.result_payload();
-        let saved: SavedAiReview =
-            serde_json::from_value(payload.clone()).map_err(|_| "AI 结果证据无效")?;
-        let verified = verify_saved_ai(
-            Some(&saved),
-            &attempt.audio,
-            &attempt.attempt_id,
-            frozen_envelope,
-            None,
-        )?
-        .ok_or("AI 结果证据缺失")?;
-        Some((verified, payload))
-    } else {
-        None
-    };
+    let ai = verify_ai_for_attempt(ai, attempt, frozen_envelope)?;
+    if ai.is_none() && crate::develop_ai_analysis::requires_ai(frozen_envelope) {
+        return Ok(None);
+    }
     project_result(
         analysis,
         attempt.audio.config_id,
@@ -134,10 +144,11 @@ pub(crate) fn project_with_ai(
 /// Project an already measured, independently pinned imported WAV. The
 /// registration, its original envelope and exact frame range remain the
 /// authority; no shaped replacement is ever saved as the run's configuration.
-pub(crate) fn project_imported(
-    measured: crate::develop_import_analysis::ImportedAcousticResult<'_>,
+pub(crate) fn project_imported_with_ai(
+    measured: crate::develop_import_analysis::ImportedAcousticResult,
     attempt: &InitialAttempt,
     frozen_envelope: &Value,
+    ai: Option<&DevelopAiResult>,
 ) -> Result<Option<ProjectedResult>, &'static str> {
     let invalid = "导入分析与原音频登记或冻结配置不一致";
     if !measured.matches_registered_audio(&attempt.audio) {
@@ -145,7 +156,14 @@ pub(crate) fn project_imported(
     }
     let expected: Value = serde_json::from_str(attempt.audio.frozen_inputs().0).map_err(|_| invalid)?;
     if &expected != frozen_envelope { return Err(invalid); }
-    if measured.requires_ai || !measured.unverified_golden_channels.is_empty() {
+    if !measured.unverified_golden_channels.is_empty() {
+        return Ok(None);
+    }
+    if measured.requires_ai && ai.is_none() {
+        return Ok(None);
+    }
+    let verified_ai = verify_ai_for_attempt(ai, attempt, frozen_envelope)?;
+    if measured.requires_ai && verified_ai.is_none() {
         return Ok(None);
     }
     let imported = measured.analysis;
@@ -165,7 +183,7 @@ pub(crate) fn project_imported(
         assignments:&assignments, channel_count:attempt.audio.channel_count,
         start_frame:frame_range.0, end_frame:frame_range.1,
     };
-    project_result(&analysis, attempt.audio.config_id, frozen_envelope, duration, None, Some(&projection))
+    project_result(&analysis, attempt.audio.config_id, frozen_envelope, duration, verified_ai, Some(&projection))
 }
 
 struct ImportProjection<'a> {

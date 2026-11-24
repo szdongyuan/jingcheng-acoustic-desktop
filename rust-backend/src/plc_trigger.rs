@@ -161,6 +161,9 @@ impl PlcTriggerTracker {
         })
     }
 
+    pub fn last_level(&self) -> Option<bool> {
+        self.last_level
+    }
     pub fn pending(&self) -> Option<PendingTrigger> {
         self.pending
     }

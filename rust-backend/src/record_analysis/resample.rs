@@ -3,7 +3,7 @@
 use super::{AnalysisError, MAX_ANALYSIS_SAMPLES, check_cancelled};
 use crate::audio_resample::{PolyphaseKernel, RateRatio, ResampleError};
 
-pub(super) fn resample_reference(
+pub(crate) fn resample_reference(
     samples: &[f64],
     source_rate: u32,
     target_rate: u32,

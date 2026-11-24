@@ -223,12 +223,15 @@ impl ImportSession {
             if fingerprint(&raw)? != job.config_sha256 {
                 return Err(stale_config());
             }
+            let data_dir = run_db.parent().ok_or_else(|| invalid("缺少运行库目录"))?;
             let frozen = develop_import_audio::freeze(
                 &tx,
+                data_dir,
                 job.config_id,
                 job.config_generation.as_deref(),
                 source.info(),
                 &request.request,
+                &cancel,
             )?;
             tx.commit().map_err(db_error)?;
             frozen

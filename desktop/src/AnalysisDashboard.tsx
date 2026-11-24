@@ -10,19 +10,54 @@ import { describeJudgment, type StoredJudgment } from './recordingJudgment';
 import type { useImportedAudio } from './useImportedAudio';
 import { currentAxisLabel, parseCurrentTrace, type CurrentTrace } from './currentTrace';
 import { dashboardPanelTitles, defaultDevelopDashboardLayout, isDefaultDashboardLayout, isDefaultDevelopDashboardLayout, resolveDashboardChannel, type DashboardLayout, type DashboardPanel, type DashboardPresentation } from './dashboardLayout';
-import type { HistoricalDashboardSelection } from './developHistoricalDashboard';
+import type { DevelopHistoricalDashboard, HistoricalDashboardSelection } from './developHistoricalDashboard';
 import { useHistoricalAnalysis, type HistoricalAnalysisCache } from './historicalAnalysisCache';
+import { stftScoreMetrics, vibrationFrequencyMetrics, vibrationPulseMetrics } from './vibrationMetrics';
 import './AnalysisDashboard.css';
 
 type PanelPosition = { panel?: DashboardPanel; laneLabel?: string; emptyLabel?: string };
+
+function MetricPills({ pills }: { pills: readonly string[] }) {
+  return <span className="chart-metric-pills">
+    {pills.map(pill => <span key={pill} className="chart-metric-pill">{pill}</span>)}
+  </span>;
+}
+
+function metricPillsAction(pills?: readonly string[]) {
+  return pills && pills.length > 0 ? <MetricPills pills={pills} /> : undefined;
+}
+
+function livePanelMetricPills(type: DashboardPanel['type'], lane: ChannelAnalysis | undefined): string[] {
+  if (!lane) return [];
+  if (type === 'stft' || type === 'vibration_stft') return stftScoreMetrics(lane.stftScore?.summary);
+  if (!lane.vibration) return [];
+  if (type === 'vibration_frequency_stability') {
+    return vibrationFrequencyMetrics(lane.vibration.fundamental, lane.vibration.dominant);
+  }
+  if (type === 'vibration_pulse') {
+    return vibrationPulseMetrics(
+      lane.vibration.rms,
+      lane.vibration.peaks,
+      lane.vibration.overallRms,
+      lane.vibration.overallPeak,
+      lane.vibration.overallCrest,
+    );
+  }
+  return [];
+}
 
 function AnalysisCard({ title, children, action, panel, laneLabel, emptyLabel = '暂无数据' }: PanelPosition & {
   title: string; children?: ReactNode; action?: ReactNode;
 }) {
   const position = panel && { gridRow: `${panel.row + 1} / span ${panel.row_span}`, gridColumn: `${panel.column + 1} / span ${panel.column_span}` };
   return <section className="panel legacy-card" style={position} data-dashboard-panel={panel?.id} data-dashboard-type={panel?.type}>
-    {action ? <div className="panel-heading"><h2>{title}</h2>{action}</div> : <h2>{title}</h2>}
-    {laneLabel && <p className="dashboard-lane">{laneLabel}</p>}
+    <div className="panel-heading analysis-card-heading">
+      <div className="analysis-card-title-group">
+        <h2 title={title}>{title}</h2>
+        {laneLabel && <span className="dashboard-lane">{laneLabel}</span>}
+      </div>
+      {action}
+    </div>
     {children ?? <div className="legacy-chart-empty">{emptyLabel}</div>}
   </section>;
 }
@@ -34,26 +69,41 @@ function DashboardGrid({ layout, renderPanel, className = '' }: { layout: Dashbo
   </div>;
 }
 
-export function HistoricalAnalysisDashboard({ selection, available, cache }: {
-  selection: HistoricalDashboardSelection; available: boolean; cache?: HistoricalAnalysisCache;
+export function HistoricalAnalysisDashboard({ selection, available, cache, fallbackLayout, onStale }: {
+  selection: HistoricalDashboardSelection; available: boolean; cache?: HistoricalAnalysisCache; fallbackLayout?: DashboardLayout | null; onStale?: () => void;
 }) {
-  const { snapshot, error, retry } = useHistoricalAnalysis(selection, available, cache);
+  const { snapshot, error, retry } = useHistoricalAnalysis(selection, available, cache, onStale);
+  const [retained, setRetained] = useState<{ configId: string; snapshot: DevelopHistoricalDashboard } | null>(null);
+  useEffect(() => {
+    if (snapshot?.layout) {
+      setRetained(prev => (prev?.configId === selection.configId && prev.snapshot === snapshot
+        ? prev : { configId: selection.configId, snapshot }));
+    }
+  }, [selection.configId, snapshot]);
+  const displaySnapshot = snapshot?.layout ? snapshot : retained?.configId === selection.configId ? retained.snapshot : null;
+  const loading = !error && (!snapshot || snapshot.runId !== selection.runId);
+  const noticeText = error ? '' : loading ? (available ? '正在读取已保存的历史分析…' : '等候录音结束后读取历史分析。')
+    : snapshot?.runId === selection.runId ? (snapshot.resultMessage || snapshot.chartsMessage || '') : '';
+  const emptyLayout = fallbackLayout ?? defaultDevelopDashboardLayout;
 
-  return <>
-    {!snapshot && !error && <p role="status" className="disabled-hint">{available ? '正在读取已保存的历史分析…' : '等候录音结束后读取历史分析。'}</p>}
-    {error && <p role="alert">{error} <button type="button" className="secondary compact" disabled={!available}
-      onClick={retry}>重新读取</button></p>}
-    {snapshot && (snapshot.resultMessage || snapshot.chartsMessage) && <p role="status" className="disabled-hint">{snapshot.resultMessage || snapshot.chartsMessage}</p>}
-    {snapshot?.layout && <DashboardGrid layout={snapshot.layout} className={isDefaultDevelopDashboardLayout(snapshot.layout) ? 'develop-default-dashboard-grid' : ''} renderPanel={dashboardPanel => {
-      const saved = snapshot.panels.find(item => item.panel.id === dashboardPanel.id);
+  return <div className="historical-dashboard-stage" data-loading={loading ? 'true' : 'false'}>
+    {(error || noticeText) && <div className={`dashboard-floating-notice${error ? ' error' : ''}`} role={error ? 'alert' : 'status'}>
+      {error ? <><span>{error}</span><button type="button" className="secondary compact" disabled={!available}
+        onClick={retry}>重新读取</button></> : <span>{noticeText}</span>}
+    </div>}
+    {displaySnapshot?.layout ? <DashboardGrid layout={displaySnapshot.layout} className={isDefaultDevelopDashboardLayout(displaySnapshot.layout) ? 'develop-default-dashboard-grid' : ''} renderPanel={dashboardPanel => {
+      const saved = displaySnapshot.panels.find(item => item.panel.id === dashboardPanel.id);
       const plot = saved?.plot;
       return <AnalysisCard key={dashboardPanel.id} panel={dashboardPanel} title={saved?.title ?? dashboardPanelTitles[dashboardPanel.type]}
+        action={metricPillsAction(saved?.metricPills)}
         laneLabel={saved?.channelLabel ?? undefined} emptyLabel="历史记录未保存此图的数据">
         {plot?.kind === 'lines' ? <AnalysisLines {...plot.props} />
           : plot?.kind === 'heatmap' ? <AnalysisHeatmap {...plot.props} /> : undefined}
       </AnalysisCard>;
-    }} />}
-  </>;
+    }} /> : <DashboardGrid layout={emptyLayout} className={isDefaultDevelopDashboardLayout(emptyLayout) ? 'develop-default-dashboard-grid' : ''} renderPanel={dashboardPanel =>
+      <AnalysisCard key={dashboardPanel.id} panel={dashboardPanel} title={dashboardPanelTitles[dashboardPanel.type]}
+        emptyLabel={available && !error ? '正在读取…' : '暂无数据'} />} />}
+  </div>;
 }
 
 function isTimeFrequencyPanel(panel: DashboardPanel) {
@@ -198,13 +248,35 @@ export function LiveRecordingDashboard({ jobId, configId, dashboard, develop = f
 }) {
   const preview = useLivePreview(jobId, configId, develop);
   const [source, chooseSource] = useState<number>();
-  const { snapshot, current } = preview;
-  const sources = preview.sources.length ? preview.sources : [...preview.loudness.keys()];
+  const [retainedPreview, setRetainedPreview] = useState<{
+    jobId: string;
+    snapshot: typeof preview.snapshot;
+    sources: typeof preview.sources;
+    loudness: typeof preview.loudness;
+    current: typeof preview.current;
+  } | null>(null);
+  useEffect(() => {
+    if (!develop) {
+      setRetainedPreview(prev => (prev === null ? prev : null));
+      return;
+    }
+    if (preview.snapshot) {
+      setRetainedPreview(prev => (prev?.jobId === jobId && prev.snapshot === preview.snapshot
+        && prev.loudness === preview.loudness && prev.current === preview.current
+        ? prev : { jobId, snapshot: preview.snapshot, sources: preview.sources, loudness: preview.loudness, current: preview.current }));
+    }
+  }, [develop, jobId, preview.snapshot, preview.sources, preview.loudness, preview.current]);
+  const held = develop && preview.phase === 'ended' && retainedPreview?.jobId === jobId ? retainedPreview : null;
+  const snapshot = preview.snapshot ?? held?.snapshot ?? null;
+  const current = preview.current ?? held?.current ?? null;
+  const activeLoudness = preview.loudness.size > 0 ? preview.loudness : held?.loudness ?? preview.loudness;
+  const baseSources = preview.sources.length ? preview.sources : held?.sources ?? [];
+  const sources = baseSources.length ? baseSources : [...activeLoudness.keys()];
   const selected = source !== undefined && sources.includes(source) ? source : sources[0];
   const channel = snapshot?.channels.find(lane => lane.source === selected);
   const spl = channel?.spl;
-  const loudness = selected === undefined ? undefined : preview.loudness.get(selected);
-  const hasMeasurements = snapshot || preview.loudness.size > 0 || current;
+  const loudness = selected === undefined ? undefined : activeLoudness.get(selected);
+  const hasMeasurements = snapshot || activeLoudness.size > 0 || current;
   const audioStatus = preview.phase === 'ended' ? '等待录音状态确认'
     : preview.phase === 'unavailable' ? '实时预览暂不可用' : '等待实时预览…';
   const liveLanes = useMemo(() => new Map(snapshot?.channels.map(lane => [lane.source, lane])), [snapshot]);
@@ -228,18 +300,20 @@ export function LiveRecordingDashboard({ jobId, configId, dashboard, develop = f
             </select></label> : <span>通道 {selected + 1}</span>)}
         </div>
         <dl>
-          {snapshot && <><dt>采样率</dt><dd>{snapshot.sampleRate} Hz</dd></>}
-          {spl && <><dt>实时声压级</dt><dd className="live-spl-reading">
-            {spl.status === 'measured' ? `${spl.levelDb.toFixed(1)} dB(${spl.weighting})` : liveSplUnavailable[spl.reason]}
-          </dd></>}
-          {loudness && <><dt>实时响度</dt><dd aria-label="实时响度读数">
-            {loudness.status === 'measured' ? `${loudnessNumber.format(loudness.value)} ${loudness.unit}` : liveLoudnessUnavailable[loudness.reason]}
-          </dd></>}
+          {snapshot || activeLoudness.size > 0 ? <>
+            {snapshot && <><dt>采样率</dt><dd>{snapshot.sampleRate} Hz</dd></>}
+            {spl && <><dt>实时声压级</dt><dd className="live-spl-reading">
+              {spl.status === 'measured' ? `${spl.levelDb.toFixed(1)} dB(${spl.weighting})` : liveSplUnavailable[spl.reason]}
+            </dd></>}
+            {loudness && <><dt>实时响度</dt><dd aria-label="实时响度读数">
+              {loudness.status === 'measured' ? `${loudnessNumber.format(loudness.value)} ${loudness.unit}` : liveLoudnessUnavailable[loudness.reason]}
+            </dd></>}
+          </> : null}
           {current && <><dt>实时电流</dt><dd aria-label="实时电流读数">{liveCurrentReading(current)}</dd></>}
         </dl>
       </div> : <div className="legacy-chart-empty" role="status">{audioStatus}</div>;
 
-  if (configured) return <><DashboardGrid className={useDevelopDefault ? 'develop-default-dashboard-grid' : ''} layout={configured} renderPanel={panel => {
+  if (configured) return <div className="historical-dashboard-stage"><DashboardGrid className={useDevelopDefault ? 'develop-default-dashboard-grid' : ''} layout={configured} renderPanel={panel => {
     if (panel.type === 'result_summary') return <AnalysisCard key={panel.id} panel={panel} title="检测结果">{summary}</AnalysisCard>;
     const title = dashboardPanelTitles[panel.type];
     const lane = panelSources.get(panel.id);
@@ -247,7 +321,7 @@ export function LiveRecordingDashboard({ jobId, configId, dashboard, develop = f
       emptyLabel={useDevelopDefault && !snapshot ? '暂无数据' : missingDashboardChannel} />;
     const displayed = liveLanes.get(lane);
     const measuredSpl = displayed?.spl;
-    const measuredLoudness = preview.loudness.get(lane);
+    const measuredLoudness = activeLoudness.get(lane);
     const meter = currentPanel === panel.id ? current : null;
     const content = isTimeFrequencyPanel(panel) && (displayed?.stft || meter)
       ? <RecordingTimeFrequency label="实时时频图" stft={displayed?.stft} current={meter} viewportKey={lane} />
@@ -263,7 +337,7 @@ export function LiveRecordingDashboard({ jobId, configId, dashboard, develop = f
       {!configured.panels.some(panel => panel.type === 'result_summary') && summary}
       {channel?.waveform && <WaveformPlot label="实时录音波形" waveform={channel.waveform} viewportKey={selected} />}
     </details>}
-  </>;
+  </div>;
 
   return <div className="legacy-dashboard-grid">
     <AnalysisCard title="检测结果">{summary}</AnalysisCard>
@@ -636,13 +710,13 @@ export function AnalysisDashboard({ analysis, judgment, judgmentPending, importe
     else if (panel.type === 'loudness') content = loudnessPlot(displayed?.loudness, viewportKey);
     else if (panel.type === 'vibration_frequency_stability') content = vibrationFrequencyPlot(displayed?.vibration, viewportKey);
     else if (panel.type === 'vibration_pulse') content = vibrationPulsePlot(displayed?.vibration, viewportKey);
-    return <AnalysisCard key={panel.id} title={title} {...position}>{content}</AnalysisCard>;
+    return <AnalysisCard key={panel.id} title={title} action={metricPillsAction(livePanelMetricPills(panel.type, displayed))} {...position}>{content}</AnalysisCard>;
   }} />
   </>;
 
   return <div className="legacy-dashboard-grid">
     <AnalysisCard title="检测结果" action={recordReviewAction}>{summary}</AnalysisCard>
-    <AnalysisCard title={timeFrequencyTitle}>
+    <AnalysisCard title={timeFrequencyTitle} action={metricPillsAction(stftScoreMetrics(channel?.stftScore?.summary))}>
       {(timeFrequency || channel?.stftScore) && <>
         {timeFrequency}
         {channel?.stftScore && <StftScorePlot score={channel.stftScore} viewportKey={selectedViewport} />}
@@ -651,10 +725,10 @@ export function AnalysisDashboard({ analysis, judgment, judgmentPending, importe
     <FrequencyChart title={spectrumTitle} level={channel?.fft ?? null} viewportKey={selectedViewport} nativeSpectrum={nativeSpectrum(channel?.source, 'fft')} />
     <FrequencyChart title={octaveTitle} level={channel?.octave ?? null} viewportKey={selectedViewport} nativeSpectrum={nativeSpectrum(channel?.source, 'octave')} log />
     {channel && !isVibration ? <SoundTrend key={selectedViewport} spl={channel.splTrace} loudness={channel.loudness} />
-      : <AnalysisCard title="振动频率稳定性">
+      : <AnalysisCard title="振动频率稳定性" action={metricPillsAction(livePanelMetricPills('vibration_frequency_stability', channel ?? undefined))}>
         {vibrationFrequencyPlot(channel?.vibration, selectedViewport)}
       </AnalysisCard>}
-    <AnalysisCard title={channel && !isVibration ? waveformTitle : '振动脉冲'}>
+    <AnalysisCard title={channel && !isVibration ? waveformTitle : '振动脉冲'} action={isVibration ? metricPillsAction(livePanelMetricPills('vibration_pulse', channel)) : undefined}>
       {isVibration ? vibrationPulsePlot(channel.vibration, selectedViewport)
         : channel?.waveform && <WaveformPlot label={waveformTitle} waveform={channel.waveform} viewportKey={selectedViewport} />}
     </AnalysisCard>

@@ -27,16 +27,151 @@ use crate::develop_resident_actor::{ResidentEnd, ResidentFleet, ResidentWindow};
 const READ_POLL: Duration = Duration::from_millis(100);
 const FRAME_TIMEOUT: Duration = Duration::from_secs(2);
 const WINDOW_TIMEOUT: Duration = Duration::from_secs(8);
+const ENVELOPE_BINS: usize = 256;
+
+#[derive(Clone, Default)]
+pub(in crate::mic_calibration_rpc) struct CalibrationDisplay {
+    pub(in crate::mic_calibration_rpc) envelope: Vec<Option<[f32; 2]>>,
+    pub(in crate::mic_calibration_rpc) live_rms: Option<f64>,
+}
+
+struct DisplayTracker {
+    target_frames: u64,
+    bins: Vec<(f32, f32)>,
+    has_samples: bool,
+    live_rms: Option<f64>,
+}
+
+impl DisplayTracker {
+    fn new(target_frames: u64) -> Self {
+        Self {
+            target_frames: target_frames.max(1),
+            bins: vec![(f32::INFINITY, f32::NEG_INFINITY); ENVELOPE_BINS],
+            has_samples: false,
+            live_rms: None,
+        }
+    }
+
+    fn record(&mut self, offset: u64, samples: &[f32], full_scale: f32) {
+        let scale = if full_scale.is_finite() && full_scale > 0.0 {
+            full_scale
+        } else {
+            1.0
+        };
+        let mut count = 0_u64;
+        let mut mean = 0.0_f64;
+        let mut m2 = 0.0_f64;
+        for (idx, &raw) in samples.iter().enumerate() {
+            if !raw.is_finite() {
+                continue;
+            }
+            let normalized = (raw / scale).clamp(-1.0, 1.0);
+            let frame = offset.saturating_add(idx as u64);
+            let bin = (((u128::from(frame) * ENVELOPE_BINS as u128)
+                / u128::from(self.target_frames)) as usize)
+                .min(ENVELOPE_BINS - 1);
+            let slot = &mut self.bins[bin];
+            if normalized < slot.0 {
+                slot.0 = normalized;
+            }
+            if normalized > slot.1 {
+                slot.1 = normalized;
+            }
+            self.has_samples = true;
+            let sample = f64::from(raw);
+            count += 1;
+            let delta = sample - mean;
+            mean += delta / count as f64;
+            m2 += delta * (sample - mean);
+        }
+        if count >= 2 {
+            let rms = (m2 / count as f64).sqrt();
+            if rms.is_finite() {
+                self.live_rms = Some(rms);
+            }
+        }
+    }
+
+    fn snapshot(&self) -> CalibrationDisplay {
+        if !self.has_samples {
+            return CalibrationDisplay {
+                envelope: Vec::new(),
+                live_rms: self.live_rms,
+            };
+        }
+        CalibrationDisplay {
+            envelope: self
+                .bins
+                .iter()
+                .map(|&(min, max)| (min <= max).then_some([min, max]))
+                .collect(),
+            live_rms: self.live_rms,
+        }
+    }
+}
 
 #[derive(PartialEq, Eq)]
 pub(super) struct Revisions {
     pub(super) hardware: u64,
     pub(super) calibration: u64,
     pub(super) binding: u64,
+    pub(super) duration_s: Option<u8>,
+    pub(super) level_correction_db_bits: u64,
+    pub(super) frequency_hz_bits: Option<u64>,
+    pub(super) test_only: bool,
+}
+
+impl Revisions {
+    pub(super) fn level_correction_db(&self) -> f64 {
+        f64::from_bits(self.level_correction_db_bits)
+    }
+
+    pub(super) fn frequency_hz(&self) -> Option<f64> {
+        self.frequency_hz_bits.map(f64::from_bits)
+    }
 }
 
 pub(super) fn parse(params: &Value) -> Result<Request, RpcError> {
     let hardware = decimal(&params["hardware_id"], false, "受管输入 ID 无效")?;
+    let duration_s = match params.get("duration_s") {
+        None | Some(Value::Null) => None,
+        Some(value) => {
+            let secs = value
+                .as_u64()
+                .and_then(|v| u8::try_from(v).ok())
+                .filter(|v| (2..=30).contains(v))
+                .ok_or(("INVALID_ARGUMENT", "有效录制时长须为 2 至 30 秒整数".into()))?;
+            Some(secs)
+        }
+    };
+    let level_correction_db = match params.get("level_correction_db") {
+        None | Some(Value::Null) => 0.0,
+        Some(value) => {
+            let db = value
+                .as_f64()
+                .filter(|v| v.is_finite() && (-20.0..=20.0).contains(v))
+                .ok_or(("INVALID_ARGUMENT", "级别修正须在 -20 至 20 dB 内".into()))?;
+            db
+        }
+    };
+    let frequency_hz = match params.get("frequency_hz") {
+        None | Some(Value::Null) => None,
+        Some(value) => {
+            let hz = value
+                .as_f64()
+                .filter(|v| v.is_finite() && (100.0..=10_000.0).contains(v))
+                .ok_or(("INVALID_ARGUMENT", "校准频率须在 100 至 10000 Hz 内".into()))?;
+            Some(hz)
+        }
+    };
+    let test_only = match params.get("purpose") {
+        None | Some(Value::Null) => false,
+        Some(value) => match value.as_str() {
+            Some("calibration") => false,
+            Some("test") => true,
+            _ => return Err(("INVALID_ARGUMENT", "校准模式无效".into())),
+        },
+    };
     let revisions = Revisions {
         hardware: decimal(
             &params["expected_hardware_revision"],
@@ -51,8 +186,12 @@ pub(super) fn parse(params: &Value) -> Result<Request, RpcError> {
         binding: decimal(
             &params["expected_binding_revision"],
             false,
-            "本机 CPAL 绑定版本无效",
+            "本机设备绑定版本无效",
         )?,
+        duration_s,
+        level_correction_db_bits: level_correction_db.to_bits(),
+        frequency_hz_bits: frequency_hz.map(f64::to_bits),
+        test_only,
     };
     Request::parse_target(params, hardware as i64, RequestTarget::Managed(revisions))
 }
@@ -77,10 +216,17 @@ pub(super) struct SaveTarget {
     calibration_revision: u64,
     channel_index: u16,
     binding: NativeBinding,
+    test_only: bool,
 }
 
 impl SaveTarget {
     pub(super) fn save(&self, correction_db: f64) -> Result<(), RpcError> {
+        if self.test_only {
+            return Err((
+                "CALIBRATION_NOT_READY",
+                "测试录制结果仅供电平验证，不可保存为校准值".into(),
+            ));
+        }
         let request = SaveCalibration {
             hardware_id: self.hardware_id,
             expected_hardware_revision: self.binding.hardware_revision,
@@ -105,9 +251,13 @@ pub(super) struct Correction {
 }
 
 impl Correction {
-    fn from_rms(rms: f64, reference_db: u16) -> Result<Self, MeasureError> {
+    fn from_rms(
+        rms: f64,
+        reference_db: u16,
+        level_correction_db: f64,
+    ) -> Result<Self, MeasureError> {
         let measured_dbfs = 20.0 * rms.log10();
-        let correction_db = f64::from(reference_db) - measured_dbfs;
+        let correction_db = f64::from(reference_db) + level_correction_db - measured_dbfs;
         if !measured_dbfs.is_finite() || !(-400.0..=400.0).contains(&correction_db) {
             return Err(MeasureError::Signal(
                 "校准修正值超出范围，请检查校准声源和输入增益".into(),
@@ -124,12 +274,19 @@ pub(super) fn measure(job: &Job, path: &Path, data: &Path, fleet: &ResidentFleet
     if job.cancel.load(Ordering::Acquire) {
         return Outcome::Cancelled;
     }
+    let RequestTarget::Managed(options) = &job.request.target else {
+        return Outcome::Failed(("CALIBRATION_CHANGED", "校准目标已变化".into()));
+    };
     let target = match prepare(path, data.join("develop_cpal_bindings.db"), &job.request) {
         Ok(target) => target,
         Err(error) => return Outcome::Failed(error),
     };
-    let measured = measure_resident(job, data, fleet, &target.binding).and_then(|measurement| {
-        let value = Correction::from_rms(measurement.rms, job.request.reference_db())?;
+    let measured = measure_resident(job, data, fleet, &target.binding, options).and_then(|measurement| {
+        let value = Correction::from_rms(
+            measurement.rms,
+            job.request.reference_db(),
+            options.level_correction_db(),
+        )?;
         Ok(Reading {
             measurement,
             value: ReadingValue::Correction(value),
@@ -185,7 +342,7 @@ fn prepare(path: &Path, binding_path: PathBuf, request: &Request) -> Result<Save
         .filter(|binding| binding.binding_revision == revisions.binding)
         .ok_or((
             "NATIVE_BINDING_STALE",
-            "请刷新并确认该受管输入的本机 CPAL 绑定后再测量".into(),
+            "请先刷新并确认输入设备绑定后再开始校准".into(),
         ))?;
     Ok(SaveTarget {
         path,
@@ -195,6 +352,7 @@ fn prepare(path: &Path, binding_path: PathBuf, request: &Request) -> Result<Save
         calibration_revision: revisions.calibration,
         channel_index: request.channel_index,
         binding,
+        test_only: revisions.test_only,
     })
 }
 
@@ -203,10 +361,29 @@ fn measure_resident(
     data: &Path,
     fleet: &ResidentFleet,
     binding: &NativeBinding,
+    options: &Revisions,
 ) -> Result<Measurement, MeasureError> {
-    let mut measure = Window::mono(binding.sample_rate_hz)?;
+    if let Some(freq) = options.frequency_hz() {
+        if freq >= f64::from(binding.sample_rate_hz) * 0.4 {
+            return Err(MeasureError::Signal(
+                "校准频率须小于采样率的 0.4 倍".into(),
+            ));
+        }
+    }
+    let mut measure = match options.duration_s {
+        Some(secs) => Window::mono_with_duration(binding.sample_rate_hz, secs)?,
+        None => Window::mono(binding.sample_rate_hz)?,
+    };
+    let window_timeout = options
+        .duration_s
+        .map_or(WINDOW_TIMEOUT, |secs| Duration::from_secs(u64::from(secs) + 6));
     let opening = measure.progress(Phase::Opening);
-    job.lock().progress = Some(opening);
+    let mut tracker = DisplayTracker::new(opening.target_frames);
+    {
+        let mut state = job.lock();
+        state.progress = Some(opening);
+        state.display = CalibrationDisplay::default();
+    }
     let source_error = |(_, detail): RpcError| {
         if job.cancel.load(Ordering::Acquire) {
             MeasureError::Cancelled
@@ -249,11 +426,15 @@ fn measure_resident(
         )
         .map_err(source_error)?;
     let collected = if resident.source_start == first_frame {
-        collect(job, &resident, &mut measure, full_scale)
+        collect(job, &resident, &mut measure, &mut tracker, full_scale, window_timeout)
     } else {
         Err(MeasureError::Capture("校准采样起点与驻留源不一致".into()))
     };
-    job.lock().progress = Some(measure.progress(Phase::Closing));
+    {
+        let mut state = job.lock();
+        state.progress = Some(measure.progress(Phase::Closing));
+        state.display = tracker.snapshot();
+    }
     if collected.is_err() {
         abort.store(true, Ordering::Release);
         // The actor still owns the admitted window. Drain its unpersisted
@@ -279,7 +460,9 @@ fn collect(
     job: &Job,
     resident: &ResidentWindow,
     measure: &mut Window,
+    tracker: &mut DisplayTracker,
     full_scale: f32,
+    window_timeout: Duration,
 ) -> Result<(), MeasureError> {
     let started = Instant::now();
     let mut last_packet = started;
@@ -289,7 +472,7 @@ fn collect(
         if job.cancel.load(Ordering::Acquire) {
             return Err(MeasureError::Cancelled);
         }
-        if started.elapsed() >= WINDOW_TIMEOUT || last_packet.elapsed() >= FRAME_TIMEOUT {
+        if started.elapsed() >= window_timeout || last_packet.elapsed() >= FRAME_TIMEOUT {
             return Err(MeasureError::Capture(
                 "未及时收到已确认的完整校准采样，请检查输入设备".into(),
             ));
@@ -297,12 +480,19 @@ fn collect(
         match resident.receive(Some(READ_POLL)) {
             Ok(block) => {
                 push(measure, resident.source_start, full_scale, &block)?;
+                if let Some(offset) = block.start_frame.checked_sub(resident.source_start) {
+                    tracker.record(offset, &block.samples, full_scale);
+                }
                 last_packet = Instant::now();
                 let progress = measure.progress(Phase::Capturing);
                 if progress.received_frames == progress.target_frames {
-                    job.lock().progress = Some(measure.progress(Phase::Closing));
+                    let mut state = job.lock();
+                    state.progress = Some(measure.progress(Phase::Closing));
+                    state.display = tracker.snapshot();
                 } else if last_progress.elapsed() >= READ_POLL {
-                    job.lock().progress = Some(progress);
+                    let mut state = job.lock();
+                    state.progress = Some(progress);
+                    state.display = tracker.snapshot();
                     last_progress = Instant::now();
                 }
             }
@@ -408,11 +598,13 @@ mod tests {
             (20, 28)
         );
         assert!((measured.rms - 0.25).abs() < 1e-12);
-        let db94 = Correction::from_rms(measured.rms, 94).unwrap();
-        let db114 = Correction::from_rms(measured.rms, 114).unwrap();
+        let db94 = Correction::from_rms(measured.rms, 94, 0.0).unwrap();
+        let db114 = Correction::from_rms(measured.rms, 114, 0.0).unwrap();
         assert!((db94.measured_dbfs + 12.041199826559).abs() < 1e-12);
         assert!((db94.correction_db - 106.041199826559).abs() < 1e-12);
         assert_eq!(db114.correction_db - db94.correction_db, 20.0);
+        let corrected = Correction::from_rms(measured.rms, 94, -0.5).unwrap();
+        assert!((corrected.correction_db - (db94.correction_db - 0.5)).abs() < 1e-12);
     }
 
     #[test]
@@ -493,9 +685,11 @@ mod tests {
         let state = super::super::State {
             outcome: Some(Outcome::Saved(Reading {
                 measurement,
-                value: ReadingValue::Correction(Correction::from_rms(measurement.rms, 94).unwrap()),
+                value: ReadingValue::Correction(
+                    Correction::from_rms(measurement.rms, 94, 0.0).unwrap(),
+                ),
             })),
-            progress: None,
+            ..Default::default()
         };
         let snapshot = state.snapshot(&request, false);
         assert_eq!(snapshot["hardware_id"], params["hardware_id"]);

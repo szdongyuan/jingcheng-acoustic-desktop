@@ -1,6 +1,60 @@
 .develop-test-layout .legacy-dashboard { display: flex; flex-direction: column; }
 .develop-test-layout .develop-default-dashboard-grid { flex: 1 0 auto; min-height: max(520px, calc(100vh - 205px)); }
-.develop-analysis-details { margin: 0 2px 8px; color: #526774; font-size: 12px; }
+.develop-analysis-details { margin: 0 2px 6px; color: #526774; font-size: 12px; }
 .develop-analysis-details > summary { cursor: pointer; font-weight: 600; }
 .develop-analysis-details .legacy-chart-empty { display: block; flex: initial; margin-top: 6px; background: none; }
-.develop-live-preview { margin: 8px 2px 0; }
+.develop-live-preview { margin: 6px 2px 0; }
+.historical-dashboard-stage { position: relative; flex: 1; min-height: 0; display: flex; flex-direction: column; }
+.historical-dashboard-stage > .develop-live-preview {
+  position: absolute;
+  right: 10px;
+  bottom: 8px;
+  z-index: 5;
+  margin: 0;
+  padding: 4px 10px;
+  border-radius: 4px;
+  border: 1px solid var(--ind-border, #d4dce6);
+  background: rgba(255, 255, 255, 0.94);
+  box-shadow: 0 4px 12px rgba(15, 23, 42, 0.1);
+}
+.historical-dashboard-stage > .develop-live-preview[open] {
+  left: 10px;
+  max-height: 46%;
+  overflow: auto;
+  padding: 8px 10px;
+  box-shadow: 0 8px 20px rgba(15, 23, 42, 0.16);
+}
+.historical-dashboard-stage > .configured-dashboard-grid { transition: opacity 100ms ease; }
+.historical-dashboard-stage[data-loading="true"] > .configured-dashboard-grid { opacity: 0.72; transition: opacity 120ms ease 180ms; }
+@keyframes dashboard-notice-reveal {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+.dashboard-floating-notice {
+  position: absolute;
+  top: 6px;
+  right: 10px;
+  z-index: 6;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  max-width: min(460px, calc(100% - 20px));
+  padding: 4px 10px;
+  border-radius: 4px;
+  border: 1px solid var(--ind-border, #d4dce6);
+  background: rgba(255, 255, 255, 0.94);
+  box-shadow: 0 4px 12px rgba(15, 23, 42, 0.12);
+  color: var(--ind-muted, #526075);
+  font-size: 11px;
+  line-height: 1.4;
+}
+.historical-dashboard-stage[data-loading="true"] > .dashboard-floating-notice:not(.error) {
+  opacity: 0;
+  animation: dashboard-notice-reveal 120ms ease 180ms forwards;
+}
+.dashboard-floating-notice.error {
+  color: #991b1b;
+  border-color: var(--ind-ng-border, #fecaca);
+  background: rgba(254, 242, 242, 0.96);
+}
+.dashboard-floating-notice > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

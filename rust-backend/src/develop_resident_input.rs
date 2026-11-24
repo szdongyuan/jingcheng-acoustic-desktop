@@ -972,6 +972,10 @@ impl DevelopResidentInput {
         self.inflight.as_ref().map(|packet| (packet, self.custody))
     }
 
+    pub fn try_share_wasapi_monitor(&self) -> Result<crate::audio_process_lease::WasapiMonitorPermit, String> {
+        self.input.try_share_wasapi_monitor()
+    }
+
     fn fail<T>(&mut self, detail: String) -> Result<T, String> {
         self.identity.active.store(false, Ordering::SeqCst);
         self.fault = Some(detail.clone());

@@ -1,10 +1,10 @@
-import { app, BrowserWindow, dialog, ipcMain, net, protocol, session, type IpcMainInvokeEvent, type WebContents } from "electron";
+import { app, BrowserWindow, dialog, ipcMain, Menu, net, protocol, session, type IpcMainInvokeEvent, type WebContents } from "electron";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { BackendError, RustBackend, type BackendEvent } from "./backend";
 import { writeChartOutput } from "./chart-output";
 import { sidecarEnvironment } from "./data-directory";
-import { developRunAudioExportMethod, developRunAudioExportTicket, exportConfig, exportDevelopRunAudio, exportHistoricalReport, exportRecords } from "./export";
+import { developRunAudioExportMethod, developRunAudioExportTicket, developRunDataExportMethod, developRunDataExportTicket, exportConfig, exportDevelopRunAudio, exportDevelopRunData, exportHistoricalReport, exportRecords } from "./export";
 
 protocol.registerSchemesAsPrivileged([{
   scheme: "app",
@@ -54,6 +54,7 @@ const privateFileMethods = new Set([
   ...Array.from(sourceFilePickers.values(), picker => [picker.authorize, picker.open]).flat(),
   "capture.prefix_export_ticket", "capture.prefix_publish",
   developRunAudioExportMethod, developRunAudioExportTicket,
+  developRunDataExportMethod, developRunDataExportTicket,
 ]);
 const aiRegistryMethods = new Set(["ai.toolchain_status", "ai.save_toolchain", "ai.delete_toolchain", "ai.pick_package_dir"]);
 const aiPickerScopeMethod = "ai.package_dir_picker_scope";
@@ -170,6 +171,54 @@ function installIpc(): void {
     } catch (error) {
       const code = error instanceof BackendError ? error.code : "RUN_AUDIO_EXPORT_FAILED";
       const message = error instanceof Error ? error.message : "录音导出失败";
+      const requestMayHaveBeenSent = error instanceof BackendError ? error.requestMayHaveBeenSent : submitted;
+      return { ok: false, error: { code, message, requestMayHaveBeenSent } };
+    } finally {
+      exportingRunAudio = false;
+    }
+  });
+  ipcMain.handle("develop:export-run-data", async (event, request: unknown) => {
+    const owner = mainWindow;
+    if (!owner || !trustedSender(event)) {
+      return { ok: false, error: { code: "FORBIDDEN", message: "不允许此窗口导出数据", requestMayHaveBeenSent: false } };
+    }
+    const activeBackend = backend;
+    if (!activeBackend || exportingRunAudio || choosingSourceFile || choosingReportTarget) {
+      return { ok: false, error: { code: "BACKEND_BUSY", message: "当前无法开始数据导出，请稍后重试", requestMayHaveBeenSent: false } };
+    }
+    exportingRunAudio = true;
+    let submitted = false;
+    try {
+      const value = await exportDevelopRunData(request, async (outputKind) => {
+        if (activeBackend !== backend || !trustedSender(event)) {
+          throw new BackendError("AUTH_SESSION_CHANGED", "保存会话已变化，请重新选择路径");
+        }
+        if (choosingSourceFile || choosingReportTarget) {
+          throw new BackendError("BACKEND_BUSY", "正在选择文件");
+        }
+        choosingSourceFile = true;
+        try {
+          const isExcel = outputKind === "xlsx";
+          const selection = await dialog.showSaveDialog(owner, {
+            title: isExcel ? "导出 Excel 汇总" : "导出检测记录归档",
+            defaultPath: path.join(app.getPath("downloads"), isExcel ? "运行记录导出.xlsx" : "运行记录导出.zip"),
+            filters: [isExcel ? { name: "Excel 文件", extensions: ["xlsx"] } : { name: "ZIP 文件", extensions: ["zip"] }],
+          });
+          return selection.canceled ? null : selection.filePath ?? "";
+        } finally {
+          choosingSourceFile = false;
+        }
+      }, (method, params, timeout) => {
+        if (activeBackend !== backend || !trustedSender(event)) {
+          throw new BackendError("AUTH_SESSION_CHANGED", "保存会话已变化，请重新选择路径");
+        }
+        submitted = method === developRunDataExportMethod;
+        return activeBackend.invoke(method, params, timeout);
+      });
+      return { ok: true, value };
+    } catch (error) {
+      const code = error instanceof BackendError ? error.code : "RUN_DATA_EXPORT_FAILED";
+      const message = error instanceof Error ? error.message : "数据导出失败";
       const requestMayHaveBeenSent = error instanceof BackendError ? error.requestMayHaveBeenSent : submitted;
       return { ok: false, error: { code, message, requestMayHaveBeenSent } };
     } finally {
@@ -449,6 +498,7 @@ function createWindow(): void {
     minWidth: 1000,
     minHeight: 680,
     show: false,
+    autoHideMenuBar: true,
     title: "精诚电机声学检测系统",
     webPreferences: {
       preload: path.join(__dirname, "preload.js"),
@@ -458,6 +508,7 @@ function createWindow(): void {
       webSecurity: true,
     },
   });
+  mainWindow.removeMenu();
   mainWindow.once("ready-to-show", () => {
     if (app.isPackaged || process.env.JINGCHEN_SMOKE_TEST !== "1") mainWindow?.show();
   });
@@ -535,6 +586,7 @@ if (!hasLock) {
       app.exit(1);
       return;
     }
+    Menu.setApplicationMenu(null);
     installSecurity();
     installIpc();
     backend = new RustBackend({

@@ -1,11 +1,15 @@
+import { useEffect, useRef, useState } from 'react';
+import { dictionary } from './analysisData';
+import { errorMessage, invoke, invokePlcSettings } from './backend';
 import { DevelopFactoryStatus, type DevelopFactory } from './developFactory';
 import { orderedPlcBindings, useDevelopPlcStandby, type StandbyView } from './DevelopPlcStandby';
 import type { TestConfigChoice } from './TestConfigSelector';
 
 const maxProductionStations = 6;
 
-export function DevelopPlcProductionControls({ factory, configs, canConnect, canDisconnect, observation }: {
-  factory: DevelopFactory; configs: readonly TestConfigChoice[]; canConnect: boolean; canDisconnect: boolean; observation?: StandbyView | null;
+export function DevelopPlcProductionControls({ factory, configs, canConnect, canDisconnect, canSyncLimits = false, observation }: {
+  factory: DevelopFactory; configs: readonly TestConfigChoice[]; canConnect: boolean; canDisconnect: boolean;
+  canSyncLimits?: boolean; observation?: StandbyView | null;
 }) {
   const { view, arm, disarm, refresh } = factory;
   const connected = view.snapshot?.armId != null;
@@ -15,6 +19,68 @@ export function DevelopPlcProductionControls({ factory, configs, canConnect, can
   const verified = standby?.observation === 'current' && standby.bindingValidated;
   const { stations, sharedPlc } = orderedPlcBindings(configs, standby);
   const canStart = mayCheck && verified && stations.length > 0 && stations.length <= maxProductionStations;
+  const [syncing, setSyncing] = useState(false);
+  const [syncNotice, setSyncNotice] = useState('');
+  const mounted = useRef(false);
+  useEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
+
+  async function syncAllLimits() {
+    if (syncing || connected || !canSyncLimits || stations.length === 0) return;
+    setSyncing(true);
+    setSyncNotice('正在下发 PLC 限值…');
+    try {
+      let okCount = 0;
+      const issues: string[] = [];
+      for (const station of stations) {
+        const configId = String(station.config.config_id);
+        const binding = await invokePlcSettings('config.plc_status', { config_id: configId });
+        if (!binding.ok) {
+          issues.push(`${station.config.config_name}：${binding.error.message}`);
+          continue;
+        }
+        const revision = dictionary(binding.value)?.revision;
+        if (typeof revision !== 'string' || !revision) {
+          issues.push(`${station.config.config_name}：缺少配置版本`);
+          continue;
+        }
+        const requestId = globalThis.crypto.randomUUID().replaceAll('-', '');
+        const started = await invokePlcSettings('plc.sync_limits', { config_id: configId, revision, request_id: requestId });
+        if (!started.ok) {
+          issues.push(`${station.config.config_name}：${started.error.message}`);
+          continue;
+        }
+        let settled: string | null = null;
+        for (let attempt = 0; attempt < 25 && mounted.current; attempt += 1) {
+          const poll = attempt === 0 ? started.value : await invoke('plc.limit_status', { config_id: configId, request_id: requestId });
+          const job = dictionary(dictionary(poll)?.job);
+          const phase = typeof job?.phase === 'string' ? job.phase : '';
+          if (phase === 'published' || phase === 'no_offsets') {
+            okCount += 1;
+            settled = phase;
+            break;
+          }
+          if (phase && phase !== 'queued' && phase !== 'writing') {
+            issues.push(`${station.config.config_name}：${typeof job?.detail === 'string' ? job.detail : phase}`);
+            settled = phase;
+            break;
+          }
+          await new Promise(resolve => setTimeout(resolve, 250));
+        }
+        if (!settled && mounted.current) issues.push(`${station.config.config_name}：下发超时`);
+      }
+      if (!mounted.current) return;
+      if (issues.length === 0) setSyncNotice(`限值已下发（${okCount} 个工位）。`);
+      else if (okCount > 0) setSyncNotice(`部分工位限值下发完成（${okCount}/${stations.length}）：${issues.join('；')}`);
+      else setSyncNotice(`限值下发未完成：${issues.join('；')}`);
+    } catch (error) {
+      if (mounted.current) setSyncNotice(`限值下发失败：${errorMessage(error)}`);
+    } finally {
+      if (mounted.current) setSyncing(false);
+    }
+  }
 
   return <div className="develop-plc-production" aria-label="PLC 检测连接">
     <div className="control-buttons">
@@ -22,10 +88,14 @@ export function DevelopPlcProductionControls({ factory, configs, canConnect, can
         ? <button type="button" className="secondary compact" disabled={!canDisconnect || !view.confirmed || view.command || !view.snapshot?.canDisarm}
           onClick={disarm}>断开检测连接</button>
         : <button type="button" className="primary compact" disabled={!canStart}
+          title="本组工位同时连接和断开。检测连接收到 PLC 启动信号后，会录音、分析并回传结果。"
           onClick={() => arm(stations.map(station => station.config))}>连接所选工位</button>}
+      {!connected && canSyncLimits && stations.length > 0 && <button type="button" className="secondary compact"
+        disabled={!mayCheck || syncing} onClick={() => void syncAllLimits()}>{syncing ? '正在下发限值…' : '下发限值'}</button>}
       {!view.confirmed && !view.command && view.statusError && <button type="button" className="secondary compact"
         disabled={!canConnect && !canDisconnect} onClick={() => void refresh()}>核对 PLC 状态</button>}
     </div>
+    {syncNotice && <p role="status" className="inline-pill-hint" title={syncNotice}>{syncNotice}</p>}
     <DevelopFactoryStatus factory={factory} configs={configs} />
     {connected && view.confirmed && !view.snapshot?.canDisarm && !view.command &&
       <p className="disabled-hint">录音、分析或结果回传结束后可断开本组工位。</p>}
@@ -38,7 +108,6 @@ export function DevelopPlcProductionControls({ factory, configs, canConnect, can
     {!connected && configs.length > 16 && <p className="disabled-hint">请减少启用的检测配置，再核对 PLC 工位。</p>}
     {!connected && stations.length > maxProductionStations && <p className="disabled-hint">每组最多连接 6 个检测工位。</p>}
     {!connected && stations.length > 0 && <>
-      <p className="disabled-hint">本组工位同时连接和断开。检测连接收到 PLC 启动信号后，会录音、分析并回传结果。</p>
       <ul aria-label="本组 PLC 工位">{stations.map(({ config, name, startup, linked }) =>
         <li key={config.plc_id}>{name} · {config.config_name} · {linked ? '待机已连接' : '待机未连接'}
           {startup === true && ' · 开机待机'}</li>)}</ul>

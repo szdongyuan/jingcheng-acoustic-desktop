@@ -14,6 +14,7 @@ use std::{
     io::{Read, Seek, SeekFrom, Write},
     num::NonZeroU64,
     os::windows::{
+        ffi::OsStrExt,
         fs::{MetadataExt, OpenOptionsExt},
         io::AsRawHandle,
     },
@@ -25,8 +26,9 @@ use serde::{Deserialize, Deserializer};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use windows_sys::Win32::Storage::FileSystem::{
-    FileStandardInfo, GetFileInformationByHandleEx, FILE_ATTRIBUTE_REPARSE_POINT,
-    FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FILE_STANDARD_INFO,
+    FileRenameInfo, FileStandardInfo, GetFileInformationByHandleEx, SetFileInformationByHandle,
+    DELETE, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ,
+    FILE_GENERIC_WRITE, FILE_RENAME_INFO, FILE_SHARE_READ, FILE_STANDARD_INFO,
 };
 
 use crate::{
@@ -263,14 +265,11 @@ pub(crate) fn draft(
     Ok(document)
 }
 
-/// Install an explicitly supplied first declaration after exact comparison
-/// with local configuration. The existing declaration and effect history
-/// have no replacement path here.
-pub(crate) fn install_first(
+fn validate_declaration(
     configuration: &rusqlite::Connection,
     data: &Path,
     document: &Value,
-) -> Result<Value> {
+) -> Result<(AnchoredDirectory, std::path::PathBuf, Vec<u8>, usize)> {
     let bytes = serde_json::to_vec_pretty(document).map_err(|error| invalid(error.to_string()))?;
     let requested = requested_document(document)?;
     let (selection, expected) = parse_declarations(&bytes, &requested)?;
@@ -283,6 +282,35 @@ pub(crate) fn install_first(
     let directory =
         AnchoredDirectory::open(data).map_err(|error| unavailable(error.to_string()))?;
     let path = directory.resolved_guid_directory().join(FILE_NAME);
+    Ok((directory, path, bytes, expected.len()))
+}
+
+fn write_and_verify(file: &mut File, bytes: &[u8]) -> Result<()> {
+    file.write_all(bytes)
+        .and_then(|_| file.sync_all())
+        .map_err(|error| unavailable(error.to_string()))?;
+    if inspect_file(file)? != bytes.len() as u64 {
+        return Err(changed());
+    }
+    let mut readback = vec![0; bytes.len()];
+    file.seek(SeekFrom::Start(0))
+        .and_then(|_| file.read_exact(&mut readback))
+        .map_err(|error| unavailable(error.to_string()))?;
+    if readback != bytes {
+        return Err(changed());
+    }
+    Ok(())
+}
+
+/// Install an explicitly supplied first declaration after exact comparison
+/// with local configuration. The existing declaration and effect history
+/// have no replacement path here.
+pub(crate) fn install_first(
+    configuration: &rusqlite::Connection,
+    data: &Path,
+    document: &Value,
+) -> Result<Value> {
+    let (directory, path, bytes, stations) = validate_declaration(configuration, data, document)?;
     if path
         .try_exists()
         .map_err(|error| unavailable(error.to_string()))?
@@ -312,20 +340,7 @@ pub(crate) fn install_first(
         .suffix(".part")
         .tempfile_in(directory.resolved_guid_directory())
         .map_err(|error| unavailable(error.to_string()))?;
-    let file = staged.as_file_mut();
-    file.write_all(&bytes)
-        .and_then(|_| file.sync_all())
-        .map_err(|error| unavailable(error.to_string()))?;
-    if inspect_file(&file)? != bytes.len() as u64 {
-        return Err(changed());
-    }
-    let mut readback = vec![0; bytes.len()];
-    file.seek(SeekFrom::Start(0))
-        .and_then(|_| file.read_exact(&mut readback))
-        .map_err(|error| unavailable(error.to_string()))?;
-    if readback != bytes {
-        return Err(changed());
-    }
+    write_and_verify(staged.as_file_mut(), &bytes)?;
     let installed = staged
         .persist_noclobber(&path)
         .map_err(|error| match error.error.kind() {
@@ -338,8 +353,101 @@ pub(crate) fn install_first(
         .sync_all()
         .map_err(|error| ("PLC_PROTOCOL_INSTALL_UNCERTAIN", error.to_string()))?;
     Ok(
-        json!({"path": data.join(FILE_NAME), "sha256":hex_sha256(Sha256::digest(&bytes).into()), "stations":expected.len()}),
+        json!({"path": data.join(FILE_NAME), "sha256":hex_sha256(Sha256::digest(&bytes).into()), "stations":stations}),
     )
+}
+
+/// Replace an already installed declaration once the effect journal has no
+/// unresolved PLC write attempts.
+pub(crate) fn replace_installed(
+    configuration: &rusqlite::Connection,
+    data: &Path,
+    document: &Value,
+) -> Result<Value> {
+    let (directory, path, bytes, stations) = validate_declaration(configuration, data, document)?;
+    if !path
+        .try_exists()
+        .map_err(|error| unavailable(error.to_string()))?
+    {
+        return Err(("PLC_PROTOCOL_MISSING", "尚未登记现场 PLC 协议声明".into()));
+    }
+    let journal = PlcEffectJournal::open(data).map_err(|error| unavailable(error.to_string()))?;
+    if journal
+        .has_any_unresolved()
+        .map_err(|error| unavailable(error.to_string()))?
+    {
+        return Err((
+            "PLC_RECEIPT_PENDING",
+            "尚有未核对的 PLC 写入凭据，请先核对后再更新协议".into(),
+        ));
+    }
+    drop(journal);
+    let mut token = [0u8; 8];
+    getrandom::fill(&mut token).map_err(|error| unavailable(error.to_string()))?;
+    let hex: String = token.iter().map(|byte| format!("{byte:02x}")).collect();
+    let stage_path = directory
+        .resolved_guid_directory()
+        .join(format!(".develop-plc-{hex}.part"));
+    struct StagedReplace {
+        file: File,
+        path: std::path::PathBuf,
+        published: bool,
+    }
+    impl Drop for StagedReplace {
+        fn drop(&mut self) {
+            if !self.published {
+                let _ = std::fs::remove_file(&self.path);
+            }
+        }
+    }
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .access_mode(FILE_GENERIC_READ | FILE_GENERIC_WRITE | DELETE)
+        .share_mode(FILE_SHARE_READ)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(&stage_path)
+        .map_err(|error| unavailable(error.to_string()))?;
+    let mut staged = StagedReplace {
+        file,
+        path: stage_path,
+        published: false,
+    };
+    write_and_verify(&mut staged.file, &bytes)?;
+    let target_wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    let info_bytes = std::mem::size_of::<FILE_RENAME_INFO>() + target_wide.len() * 2;
+    let mut storage = vec![0u64; info_bytes.div_ceil(8)];
+    let info = storage.as_mut_ptr().cast::<FILE_RENAME_INFO>();
+    let renamed = unsafe {
+        (*info).Anonymous.ReplaceIfExists = true;
+        (*info).FileNameLength = (target_wide.len() * 2) as u32;
+        std::ptr::copy_nonoverlapping(
+            target_wide.as_ptr(),
+            std::ptr::addr_of_mut!((*info).FileName).cast::<u16>(),
+            target_wide.len(),
+        );
+        SetFileInformationByHandle(
+            staged.file.as_raw_handle(),
+            FileRenameInfo,
+            info.cast(),
+            info_bytes as u32,
+        )
+    };
+    if renamed == 0 {
+        return Err(unavailable(std::io::Error::last_os_error().to_string()));
+    }
+    staged.published = true;
+    staged
+        .file
+        .sync_all()
+        .map_err(|error| ("PLC_PROTOCOL_INSTALL_UNCERTAIN", error.to_string()))?;
+    Ok(json!({
+        "path": data.join(FILE_NAME),
+        "sha256": hex_sha256(Sha256::digest(&bytes).into()),
+        "stations": stations,
+        "replaced": true,
+    }))
 }
 
 fn requested_document(document: &Value) -> Result<Vec<RequestedStation>> {
@@ -782,5 +890,126 @@ mod tests {
         assert!(std::fs::remove_file(&path).is_err());
         drop(registry);
         std::fs::write(&path, b"changed").unwrap();
+    }
+
+    #[test]
+    fn replace_installed_requires_existing_protocol_and_clean_effect_journal() {
+        use crate::develop_native_binding::{BindNativeInput, NativeBindingStore};
+        use crate::develop_plc_effects::{
+            feedback_request_sha256, ClaimResult, EffectKind, PlcEffectIntent, PlcEndpoint,
+        };
+        use jingchen_backend::cpal_input::{HostKind, InputDevice, InputFormat};
+        use jingchen_backend::plc_trigger::{DetectedTrigger, TriggerId};
+        use jingchen_backend::qpc_alignment::TriggerQpc;
+        use rusqlite::{params, Connection};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path();
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE test_config_table(config_id INTEGER, config_name TEXT, plc_id INTEGER,
+                 input_hardware_device_id INTEGER, input_device_samplerate REAL, selected_channels TEXT,
+                 record_duration REAL, analysis_duration REAL, analysis_window_offset_ms INTEGER,
+                 fault_types_json TEXT, manual_judgment_buttons_visible INTEGER);
+             CREATE TABLE channel_config_table(channel_config_id INTEGER, config_id INTEGER, channel_index INTEGER);
+             CREATE TABLE test_config_ai_binding_table(binding_id INTEGER, config_id INTEGER);
+             CREATE TABLE managed_audio_input_table(hardware_id INTEGER, alias TEXT, hardware_revision INTEGER,
+                 stable_backend_uid TEXT, descriptor_device_name TEXT, descriptor_hostapi_name TEXT,
+                 descriptor_sample_rate_hz REAL, descriptor_input_channels INTEGER, calibration_revision INTEGER,
+                 calibration_json TEXT, created_time TEXT, updated_time TEXT);
+             CREATE TABLE plc_table(id INTEGER, plc_name TEXT, plc_ip TEXT, plc_rack INTEGER, plc_slot INTEGER,
+                 plc_db_number INTEGER, plc_poll_interval_ms INTEGER, plc_reconnect_interval_ms INTEGER);
+             CREATE TABLE plc_field_offset_table(plc_id INTEGER, start_signal_offset TEXT, sn_code_offset TEXT,
+                 product_model_offset TEXT, rotation_speed_offset TEXT, current_value_offset TEXT,
+                 res_testing_signal_offset TEXT, res_finish_signal_offset TEXT, res_error_code_offset TEXT,
+                 res_sn_code_offset TEXT, res_result_offset TEXT, res_score_offset TEXT, res_spl_offset TEXT,
+                 res_loudness_offset TEXT, res_vibrate_data_offset TEXT, res_ai_score_offset TEXT,
+                 res_product_model_offset TEXT, res_spl_limit_up_offset TEXT, res_spl_limit_down_offset TEXT,
+                 res_loudness_limit_up_offset TEXT, res_loudness_limit_down_offset TEXT,
+                 res_vibrate_limit_up_offset TEXT, res_vibrate_limit_down_offset TEXT, res_ai_score_limit_down_offset TEXT);
+             INSERT INTO test_config_table VALUES (1, '工位 A', 11, 31, 48000, '[0,1]', 1.0, 1.0, 0, '[]', 1);
+             INSERT INTO channel_config_table VALUES (1,1,0),(2,1,1);
+             INSERT INTO plc_table VALUES (11, 'PLC A', '127.0.0.1:1102', 0, 1, 7, 50, 3000);
+             INSERT INTO plc_field_offset_table(plc_id, start_signal_offset, sn_code_offset, product_model_offset, rotation_speed_offset,
+                 res_testing_signal_offset, res_finish_signal_offset, res_error_code_offset, res_sn_code_offset, res_result_offset, res_score_offset)
+                 VALUES (11, '0.2', '8.0', '40.0', '90.0', '0.3', '0.4', '104.0', '112.0', '0.5', '132.0');",
+        )
+        .unwrap();
+        let cal = r#"{"version":1,"channels":[{"channel_index":0,"trusted":true,"channel_calibration_revision":1,"correction_db":0.0},{"channel_index":1,"trusted":true,"channel_calibration_revision":1,"correction_db":0.0}]}"#;
+        conn.execute(
+            "INSERT INTO managed_audio_input_table VALUES (31, '输入', 2, NULL, '合成输入', 'Windows WASAPI', 48000, 2, 3, ?1, '2026', '2026')",
+            params![cal],
+        )
+        .unwrap();
+        let binding_path = data.join("develop_cpal_bindings.db");
+        let catalog = [InputDevice {
+            host: HostKind::Wasapi,
+            id: "dev-a".into(),
+            name: "合成输入".into(),
+            formats: vec![InputFormat {
+                channels: 2,
+                min_sample_rate: 44_100,
+                max_sample_rate: 48_000,
+                sample_format: "F32".into(),
+            }],
+        }];
+        NativeBindingStore::new(&binding_path)
+            .bind(
+                &conn,
+                &BindNativeInput {
+                    hardware_id: 31,
+                    expected_hardware_revision: 2,
+                    expected_binding_revision: None,
+                    host: HostKind::Wasapi,
+                    device_id: "dev-a".into(),
+                },
+                &catalog,
+            )
+            .unwrap();
+
+        let make_doc = |rev: &str, reference: &str| {
+            let mut s = declaration("1", "11");
+            s["revision"] = json!(rev);
+            s["protocol_reference"] = json!(reference);
+            s.as_object_mut().unwrap().remove("layout_sha256");
+            draft(&conn, data, json!({"schema":"develop-plc-protocols/v1","stations":[s]})).unwrap()
+        };
+        let doc1 = make_doc("1", "现场协议 v1");
+        let doc2 = make_doc("2", "现场协议 v2");
+
+        // Replace before first install must fail with PLC_PROTOCOL_MISSING.
+        assert_eq!(replace_installed(&conn, data, &doc1).unwrap_err().0, "PLC_PROTOCOL_MISSING");
+
+        install_first(&conn, data, &doc1).unwrap();
+        let replaced = replace_installed(&conn, data, &doc2).unwrap();
+        assert_eq!(replaced["replaced"], true);
+        let on_disk = std::fs::read_to_string(data.join(FILE_NAME)).unwrap();
+        assert!(on_disk.contains("现场协议 v2"));
+
+        // Claiming a reset without recording its receipt blocks replacement.
+        let mut journal = PlcEffectJournal::open(data).unwrap();
+        let request_payload = br#"["fixture",1]"#.to_vec();
+        let intent = PlcEffectIntent {
+            endpoint: PlcEndpoint { plc_id: 11, endpoint: "127.0.0.1:1102".parse().unwrap(), rack: 0, slot: 1, db: 7 },
+            kind: EffectKind::Reset,
+            run_id: "b319cbd8-29a0-485b-a184-8d1831eab308".into(),
+            trigger: DetectedTrigger {
+                id: TriggerId { generation: 1, sequence: 1 },
+                observed: TriggerQpc::new(1, 10_000_000).unwrap(),
+                audio_generation: Some(NonZeroU64::new(1).unwrap()),
+            },
+            protocol_revision: NonZeroU64::new(1).unwrap(),
+            source_evidence_sha256: [2u8; 32],
+            request_sha256: feedback_request_sha256(&request_payload),
+            request_payload,
+            expected_readback_sha256: [3u8; 32],
+        };
+        let claim = match journal.claim(intent).unwrap() {
+            ClaimResult::New(c) => c,
+            ClaimResult::Existing(_) => panic!("expected fresh claim"),
+        };
+        std::mem::forget(claim);
+        assert_eq!(replace_installed(&conn, data, &doc1).unwrap_err().0, "PLC_RECEIPT_PENDING");
+        assert!(std::fs::read_to_string(data.join(FILE_NAME)).unwrap().contains("现场协议 v2"));
     }
 }

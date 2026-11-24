@@ -174,3 +174,66 @@ test('leaves unavailable and mismatched results uncached and does not retry aban
   assert.equal(await cache.read(selection, () => active), null);
   assert.equal(attempt, 3);
 });
+
+test('supports capacity 24, promotes manual judgment in place, and prefetches quietly yielding to foreground', async () => {
+  let calls = 0;
+  const reads = [];
+  const cache24 = new HistoricalAnalysisCache(async expected => {
+    calls += 1;
+    reads.push(expected.runId);
+    return replyFor(expected);
+  }, 24);
+  const batch = Array.from({ length: 25 }, (_, index) => ({ ...selection, runId: `cap-${index + 1}` }));
+  for (const item of batch.slice(0, 24)) await cache24.read(item);
+  // Touch cap-1 so cap-2 becomes LRU before inserting cap-25.
+  await cache24.read(batch[0]);
+  await cache24.read(batch[24]);
+  assert.ok(cache24.peek(batch[0]));
+  assert.equal(cache24.peek(batch[1]), null);
+  assert.ok(cache24.peek(batch[24]));
+  assert.equal(calls, 25);
+
+  // Promoting manual judgment updates cached dashboard in place without a second read.
+  const promotedNext = { ...batch[0], manualRevision: '13' };
+  assert.equal(cache24.promoteManualJudgment(promotedNext, 'PASS', null), true);
+  assert.equal(cache24.peek(batch[0]), null);
+  const warmed = cache24.peek(promotedNext);
+  assert.equal(warmed?.currentJudgment, 'PASS');
+  assert.equal(warmed?.faultType, null);
+  assert.equal(await cache24.read(promotedNext), warmed);
+  assert.equal(calls, 25);
+  assert.equal(cache24.promoteManualJudgment({ ...batch[0], causalRevision: '999', manualRevision: '14' }, 'FAIL', '异响'), false);
+
+  // Prefetch warms uncached entries quietly and yields while foreground read is in flight.
+  const pending = [];
+  let failPrefetch = false;
+  const fgReads = [];
+  const bgCache = new HistoricalAnalysisCache(expected => {
+    if (expected.runId === 'fg-run') {
+      fgReads.push(expected.runId);
+      return new Promise(resolve => pending.push(() => resolve(replyFor(expected))));
+    }
+    if (failPrefetch && expected.runId === 'bg-2') return Promise.reject(new Error('transient'));
+    return Promise.resolve(replyFor(expected));
+  }, 24);
+  const fgPromise = bgCache.read({ ...selection, runId: 'fg-run' });
+  await Promise.resolve();
+  assert.deepEqual(fgReads, ['fg-run']);
+
+  let active = true;
+  failPrefetch = true;
+  const bgItems = ['bg-1', 'bg-2', 'bg-3'].map(id => ({ ...selection, runId: id }));
+  bgCache.prefetch(bgItems, () => active);
+  // While fg-run is pending, prefetch must defer instead of launching bg-1.
+  await new Promise(resolve => setTimeout(resolve, 140));
+  assert.equal(bgCache.peek(bgItems[0]), null);
+
+  pending.shift()();
+  await fgPromise;
+  // After fg settles, prefetch sequentially warms bg-1 and bg-3 while swallowing bg-2 error cleanly.
+  await new Promise(resolve => setTimeout(resolve, 420));
+  assert.ok(bgCache.peek(bgItems[0]));
+  assert.equal(bgCache.peek(bgItems[1]), null);
+  assert.ok(bgCache.peek(bgItems[2]));
+  active = false;
+});

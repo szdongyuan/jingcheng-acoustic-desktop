@@ -5,10 +5,13 @@ import { invokeAiBinding } from './backend';
 const maxTimeoutMs = 600_000;
 const modeLabels = { oneshot_process: '一次性进程', resident_process: '驻留进程' } as const;
 
-type AiBinding = { enabled: boolean; toolchainId: string | null; timeoutMs: number | null; revision: string };
+type AiBinding = {
+  enabled: boolean; toolchainId: string | null; timeoutMs: number | null;
+  decisionThreshold: number | null; revision: string;
+};
 type Toolchain = { id: string; name: string; version: string; mode: string; defaultTimeoutMs: number | null; enabled: boolean };
 type Snapshot = AiBinding & { toolchains: Toolchain[] };
-type Draft = { enabled: boolean; toolchainId: string | null; timeout: string };
+type Draft = { enabled: boolean; toolchainId: string | null; timeout: string; decisionThreshold: string };
 type Operation = 'read' | 'save';
 type Check = 'stale' | 'uncertain';
 
@@ -16,11 +19,23 @@ function isTimeout(value: unknown): value is number | null {
   return value === null || (typeof value === 'number' && Number.isSafeInteger(value) && value > 0);
 }
 
+function isOptionalThreshold(value: unknown): value is number | null | undefined {
+  return value === undefined || value === null
+    || (typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 1);
+}
+
 function readBinding(value: Record<string, unknown> | null, configId: string): AiBinding | null {
   if (value?.config_id !== configId || typeof value.revision !== 'string' || !value.revision
     || typeof value.enabled !== 'boolean' || !isTimeout(value.timeout_ms)
+    || !isOptionalThreshold(value.decision_threshold)
     || (value.toolchain_id !== null && (typeof value.toolchain_id !== 'string' || !value.toolchain_id))) return null;
-  return { enabled: value.enabled, toolchainId: value.toolchain_id, timeoutMs: value.timeout_ms, revision: value.revision };
+  return {
+    enabled: value.enabled,
+    toolchainId: value.toolchain_id,
+    timeoutMs: value.timeout_ms,
+    decisionThreshold: value.decision_threshold ?? null,
+    revision: value.revision,
+  };
 }
 
 function readSnapshot(raw: unknown, configId: string): Snapshot | null {
@@ -82,7 +97,8 @@ export function ConfigAiBindingDialog({ configId, canEdit, onClose, onSaved }: {
       const next = reply.ok ? readSnapshot(reply.value, configId) : null;
       if (!next) { setError(reply.ok ? '后端未返回此配置的 AI 绑定。' : reply.error.message); return; }
       setSnapshot(next);
-      setDraft({ enabled: next.enabled, toolchainId: next.toolchainId, timeout: next.timeoutMs === null ? '' : String(next.timeoutMs) });
+      setDraft({ enabled: next.enabled, toolchainId: next.toolchainId, timeout: next.timeoutMs === null ? '' : String(next.timeoutMs),
+        decisionThreshold: next.decisionThreshold === null ? '' : String(next.decisionThreshold) });
       setCheck(reason === 'uncertain' ? reason : null);
       setChecked(reason === 'uncertain');
     });
@@ -95,8 +111,11 @@ export function ConfigAiBindingDialog({ configId, canEdit, onClose, onSaved }: {
   const timeoutMs = timeoutText ? Number(timeoutText) : null;
   const validTimeout = timeoutMs === null || (/^\d+$/.test(timeoutText) && isTimeout(timeoutMs)
     && (timeoutMs <= maxTimeoutMs || timeoutMs === snapshot?.timeoutMs));
+  const thresholdText = draft?.decisionThreshold.trim() ?? '';
+  const thresholdValue = thresholdText ? Number(thresholdText) : null;
+  const validThreshold = thresholdValue === null || (Number.isFinite(thresholdValue) && thresholdValue >= 0 && thresholdValue <= 1);
   const enabledValid = !draft?.enabled || (available(selected) && (timeoutMs !== null || selected?.defaultTimeoutMs != null));
-  const canSave = editing && !!snapshot && !!draft && validTimeout && enabledValid;
+  const canSave = editing && !!snapshot && !!draft && validTimeout && validThreshold && enabledValid;
 
   function close() {
     if (inFlight.current !== 'save') onClose(check === 'uncertain' && !checked, checked);
@@ -106,8 +125,11 @@ export function ConfigAiBindingDialog({ configId, canEdit, onClose, onSaved }: {
     event.preventDefault();
     if (!canSave || !snapshot || !draft) return;
     void run('save', async active => {
-      const reply = await invokeAiBinding('config.update_ai', { config_id: configId, revision: snapshot.revision,
-        enabled: draft.enabled, toolchain_id: draft.toolchainId, timeout_ms: timeoutMs });
+      const includeThreshold = thresholdValue !== snapshot.decisionThreshold;
+      const reply = await invokeAiBinding('config.update_ai', {
+        config_id: configId, revision: snapshot.revision, enabled: draft.enabled, toolchain_id: draft.toolchainId, timeout_ms: timeoutMs,
+        ...(includeThreshold ? { decision_threshold: thresholdValue } : {}),
+      });
       if (!active()) return;
       if (!reply.ok) {
         setError(reply.error.message);
@@ -118,6 +140,7 @@ export function ConfigAiBindingDialog({ configId, canEdit, onClose, onSaved }: {
       const value = dictionary(reply.value);
       const saved = readBinding(value, configId);
       if (!saved || saved.enabled !== draft.enabled || saved.toolchainId !== draft.toolchainId || saved.timeoutMs !== timeoutMs
+        || (includeThreshold && saved.decisionThreshold !== thresholdValue)
         || typeof value?.changed !== 'boolean') {
         setError('后端未确认此配置的 AI 绑定保存结果。');
         setCheck('uncertain');
@@ -151,7 +174,11 @@ export function ConfigAiBindingDialog({ configId, canEdit, onClose, onSaved }: {
           {selected.defaultTimeoutMs !== null && ` · 默认超时 ${selected.defaultTimeoutMs} ms`}</p>}
         <label>超时覆盖（毫秒）<input name="timeout_ms" value={draft.timeout} inputMode="numeric" disabled={!editing}
           placeholder="使用工具链默认值" onChange={event => setDraft({ ...draft, timeout: event.target.value })} /></label>
+        <label>判定阈值覆盖（0 ~ 1）<input name="decision_threshold" type="number" min={0} max={1} step="any"
+          value={draft.decisionThreshold} disabled={!editing} placeholder="使用工具链默认值"
+          onChange={event => setDraft({ ...draft, decisionThreshold: event.target.value })} /></label>
         {editing && !validTimeout && <p className="disabled-hint">请输入 1 至 600000 毫秒的整数，或留空使用默认值。</p>}
+        {editing && !validThreshold && <p className="disabled-hint">判定阈值须为 0 至 1 之间的数值，或留空使用默认值。</p>}
         {editing && !enabledValid && <p className="disabled-hint">启用 AI 需要选择可用的工具链并确认有效超时。</p>}
       </>}
       <div className="modal-actions">

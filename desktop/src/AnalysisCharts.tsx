@@ -16,9 +16,9 @@ type Drawing = (ctx: CanvasRenderingContext2D, view: CanvasView) => void;
 type ChartSelection = { start: (at: number) => void; move: (at: number) => void; finish: (at: number) => void; cancel: () => void };
 type Gesture = { kind: 'pan' | 'box' | 'selection'; id: number; start: ChartPoint; plot: PlotArea; visible: ChartViewport };
 
-const labelColor = '#516973';
-const gridColor = '#e3edef';
-const palette = ['#00777b', '#5378b0'];
+const labelColor = '#475569';
+const gridColor = '#e2e8f0';
+const palette = ['#1d5fd6', '#ea580c'];
 
 type ChartAction = { label: string; run: () => void; disabled?: boolean };
 type ChartCsvOutput = { read: (visible?: Span) => string | Promise<string>; scope?: { key: string; isCurrent?: () => boolean } };
@@ -67,13 +67,14 @@ function ChartContextMenu({ point, actions, close }: { point: ChartPoint; action
   </div>, document.body);
 }
 
-function AnalysisCanvas({ label, draw, full, colorScale = false, extraRight = 0, minimumX = 0, drag, overlay, csv }: {
+function AnalysisCanvas({ label, draw, full, colorScale = false, extraRight = 0, minimumX = 0, drag, overlay, csv, resetKey }: {
   label: string; draw: Drawing; full: ChartViewport; colorScale?: boolean; extraRight?: number; minimumX?: number;
-  drag?: ChartSelection; overlay?: (visible: ChartViewport) => ReactNode; csv?: ChartCsvOutput;
+  drag?: ChartSelection; overlay?: (visible: ChartViewport) => ReactNode; csv?: ChartCsvOutput; resetKey?: string;
 }) {
   const ref = useRef<HTMLCanvasElement>(null);
-  const [manual, setManual] = useState<{ visible: ChartViewport; full: ChartViewport } | null>(null);
-  const visible = manual ? reconcileChartViewport(manual.visible, manual.full, full, minimumX) : full;
+  const [manual, setManual] = useState<{ key: string | undefined; visible: ChartViewport; full: ChartViewport } | null>(null);
+  const scopedManual = manual && manual.key === resetKey ? manual : null;
+  const visible = scopedManual ? reconcileChartViewport(scopedManual.visible, scopedManual.full, full, minimumX) : full;
   const drawing = useRef({ draw, full, visible, colorScale, extraRight, minimumX });
   const selection = useRef(drag);
   const gesture = useRef<Gesture | null>(null);
@@ -114,18 +115,39 @@ function AnalysisCanvas({ label, draw, full, colorScale = false, extraRight = 0,
     if (animation.current !== null) return;
     animation.current = window.requestAnimationFrame(() => { animation.current = null; paint(); });
   }, [paint]);
+  const resetKeyRef = useRef(resetKey);
+  resetKeyRef.current = resetKey;
   const moveView = useCallback((next: ChartViewport | null) => {
     const current = drawing.current;
     if (next && equalChartViewport(next, current.visible)) return;
     drawing.current = { ...current, visible: next ?? current.full };
-    setManual(next ? { visible: next, full: current.full } : null);
+    setManual(next ? { key: resetKeyRef.current, visible: next, full: current.full } : null);
   }, []);
 
   useLayoutEffect(() => {
+    setManual(prev => (prev && prev.key !== resetKey ? null : prev));
+    const active = gesture.current;
+    if (active) {
+      gesture.current = null;
+      if (active.kind === 'selection') selection.current?.cancel();
+      const canvas = ref.current;
+      if (canvas?.hasPointerCapture?.(active.id)) canvas.releasePointerCapture(active.id);
+    }
+    setRubberBand(null);
+    setPanning(false);
+    setMenu(null);
+  }, [resetKey]);
+  useLayoutEffect(() => {
     drawing.current = { draw, full, visible, colorScale, extraRight, minimumX };
-    if (manual && visible !== manual.visible) setManual(equalChartViewport(visible, full) ? null : { visible, full });
-    schedulePaint();
-  }, [draw, full, visible, colorScale, extraRight, minimumX, manual, schedulePaint]);
+    if (scopedManual && visible !== scopedManual.visible) {
+      setManual(equalChartViewport(visible, full) ? null : { key: resetKey, visible, full });
+    }
+    if (animation.current !== null && window.cancelAnimationFrame) {
+      window.cancelAnimationFrame(animation.current);
+      animation.current = null;
+    }
+    paint();
+  }, [draw, full, visible, colorScale, extraRight, minimumX, scopedManual, resetKey, paint]);
   useLayoutEffect(() => {
     if (!drag && gesture.current?.kind === 'selection') {
       const id = gesture.current.id;
@@ -370,7 +392,8 @@ function drawAxes(ctx: CanvasRenderingContext2D, plot: ReturnType<typeof plotAre
     const ratio = i / divisions;
     const position = plot.left + ratio * plot.width;
     if (grid) {
-      ctx.beginPath(); ctx.moveTo(position, plot.top); ctx.lineTo(position, plot.bottom); ctx.stroke();
+      const snapped = Math.round(position) + 0.5;
+      ctx.beginPath(); ctx.moveTo(snapped, plot.top); ctx.lineTo(snapped, plot.bottom); ctx.stroke();
     }
     const atEdge = i === 0 || i === divisions;
     const measured = ctx.measureText(xLabels[i]).width;
@@ -383,29 +406,37 @@ function drawAxes(ctx: CanvasRenderingContext2D, plot: ReturnType<typeof plotAre
     else ctx.fillText(xLabels[i], position, plot.bottom + 5);
     previousRight = left + width;
   }
+  let maxTickWidth = 0;
   for (let i = 0; i <= 4; i++) {
     const ratio = i / 4;
     const position = plot.bottom - ratio * plot.height;
     if (grid) {
-      ctx.beginPath(); ctx.moveTo(plot.left, position); ctx.lineTo(plot.right, position); ctx.stroke();
+      const snapped = Math.round(position) + 0.5;
+      ctx.beginPath(); ctx.moveTo(plot.left, snapped); ctx.lineTo(plot.right, snapped); ctx.stroke();
     }
     ctx.textAlign = 'right';
     ctx.textBaseline = 'middle';
-    ctx.fillText(tickLabel(y.span.min + ratio * (y.span.max - y.span.min)), plot.left - 5, position);
+    const label = tickLabel(y.span.min + ratio * (y.span.max - y.span.min));
+    maxTickWidth = Math.max(maxTickWidth, ctx.measureText(label).width);
+    ctx.fillText(label, plot.left - 5, position);
   }
-  ctx.strokeStyle = '#9eb3b9';
+  ctx.strokeStyle = '#94a3b8';
   if (grid) {
-    ctx.beginPath(); ctx.moveTo(plot.left, plot.top); ctx.lineTo(plot.left, plot.bottom); ctx.lineTo(plot.right, plot.bottom); ctx.stroke();
+    const left = Math.round(plot.left) + 0.5;
+    const bottom = Math.round(plot.bottom) + 0.5;
+    ctx.beginPath(); ctx.moveTo(left, plot.top); ctx.lineTo(left, bottom); ctx.lineTo(plot.right, bottom); ctx.stroke();
   }
   ctx.textAlign = 'center';
   ctx.textBaseline = 'top';
   ctx.fillText(x.label, plot.left + plot.width / 2, plot.bottom + 20);
-  ctx.save();
-  ctx.translate(8, plot.top + plot.height / 2);
-  ctx.rotate(-Math.PI / 2);
-  ctx.textBaseline = 'middle';
-  ctx.fillText(y.label, 0, 0);
-  ctx.restore();
+  if (plot.height >= 160 && plot.left - 8 - maxTickWidth >= 10) {
+    ctx.save();
+    ctx.translate(8, plot.top + plot.height / 2);
+    ctx.rotate(-Math.PI / 2);
+    ctx.textBaseline = 'middle';
+    ctx.fillText(y.label, 0, 0);
+    ctx.restore();
+  }
 }
 
 type Series = { label: string; values: readonly AnalysisSample[] };
@@ -448,7 +479,7 @@ export function AnalysisLines({ label, x, series, xUnit, yUnit, yBounds, logFreq
       const right = toX(end);
       ctx.save();
       clipPlot(ctx, plot);
-      ctx.fillStyle = '#147b7f26';
+      ctx.fillStyle = '#1d5fd624';
       ctx.fillRect(left, plot.top, right - left, plot.height);
       ctx.strokeStyle = palette[0];
       ctx.strokeRect(left, plot.top, right - left, plot.height);
@@ -487,7 +518,7 @@ export function AnalysisLines({ label, x, series, xUnit, yUnit, yBounds, logFreq
     read: visible => readSpectrumCsv(nativeSpectrum, visible && visibleFrequencyHz(visible, x, axis, log)),
   } : { read: visible => chartCsv(x, xUnit, series.map(trace => ({ ...trace, label: `${trace.label} (${yUnit})` })), visible, axis) };
   return <figure className="analysis-figure" aria-label={figureLabel}>
-    <AnalysisCanvas key={identity} label={`${label}，横轴${xUnit}，纵轴${yUnit}`} draw={draw} full={full} drag={drag} csv={csv} />
+    <AnalysisCanvas resetKey={identity} label={`${label}，横轴${xUnit}，纵轴${yUnit}`} draw={draw} full={full} drag={drag} csv={csv} />
     {(series.length > 1 || caption) && <figcaption className={series.length > 1 ? 'analysis-legend' : 'analysis-scale'}>
       {series.length > 1 && series.map((trace, index) => <span key={trace.label}><i style={{ backgroundColor: palette[index % palette.length] }} />{trace.label}</span>)}
       {caption}
@@ -505,6 +536,31 @@ function heatColor(ratio: number) {
 }
 
 const heatRamp = Array.from({ length: 256 }, (_, index) => heatColor(index / 255));
+const heatRampRgba = new Uint8ClampedArray(256 * 4);
+for (let index = 0; index < 256; index += 1) {
+  const position = (index / 255) * (heatColors.length - 1);
+  const segment = Math.min(Math.floor(position), heatColors.length - 2);
+  const mix = position - segment;
+  const offset = index * 4;
+  heatRampRgba[offset] = Math.round(heatColors[segment][0] + (heatColors[segment + 1][0] - heatColors[segment][0]) * mix);
+  heatRampRgba[offset + 1] = Math.round(heatColors[segment][1] + (heatColors[segment + 1][1] - heatColors[segment][1]) * mix);
+  heatRampRgba[offset + 2] = Math.round(heatColors[segment][2] + (heatColors[segment + 1][2] - heatColors[segment][2]) * mix);
+  heatRampRgba[offset + 3] = 255;
+}
+
+function isUniformAxis(edges: readonly number[]): boolean {
+  const count = edges.length - 1;
+  if (count < 1) return false;
+  const total = edges[count] - edges[0];
+  if (!Number.isFinite(total) || total <= 0) return false;
+  const expected = total / count;
+  const tolerance = expected * 1e-3;
+  for (let i = 0; i < count; i += 1) {
+    const width = edges[i + 1] - edges[i];
+    if (!Number.isFinite(width) || Math.abs(width - expected) > tolerance) return false;
+  }
+  return true;
+}
 
 function bins(values: readonly number[], span: Span) {
   const edges = [span.min];
@@ -642,29 +698,78 @@ export function AnalysisHeatmap({ times, frequencies, levels, levelUnit, colorSc
   const xBins = useMemo(() => bins(timeScale === 1 ? times : times.map(value => value * timeScale), full.x), [times, timeScale, full.x]);
   const yBins = useMemo(() => bins(frequencies, full.y), [frequencies, full.y]);
   const levelSpan = useMemo(() => colorScaleDb ? { min: colorScaleDb[0], max: colorScaleDb[1] } : extent(levels), [colorScaleDb, levels]);
-  const draw: Drawing = useCallback((ctx, { plot, visible }) => {
-    const xPixels = xBins.map(value => plot.left + chartFraction(visible.x, value) * plot.width);
-    const yPixels = yBins.map(value => plot.bottom - chartFraction(visible.y, value) * plot.height);
-    ctx.fillStyle = '#f0f6f7';
-    ctx.fillRect(plot.left, plot.top, plot.width, plot.height);
-    ctx.save();
-    clipPlot(ctx, plot);
-    for (const [y, row] of levels.entries()) {
-      const top = Math.max(plot.top, Math.floor(yPixels[y + 1]));
-      const bottom = Math.min(plot.bottom, Math.ceil(yPixels[y]));
-      if (bottom <= top) continue;
-      for (const [x, level] of row.entries()) {
+  const raster = useMemo(() => {
+    const rows = levels.length;
+    const cols = rows > 0 ? levels[0]?.length ?? 0 : 0;
+    if (rows === 0 || cols === 0 || yBins.length !== rows + 1 || xBins.length !== cols + 1) return null;
+    if (!levels.every(row => row.length === cols) || !isUniformAxis(xBins) || !isUniformAxis(yBins)) return null;
+    if (typeof document === 'undefined' || (typeof navigator !== 'undefined' && /jsdom/i.test(navigator.userAgent))) return null;
+    const offscreen = document.createElement('canvas');
+    offscreen.width = cols;
+    offscreen.height = rows;
+    const offCtx = typeof offscreen.getContext === 'function' ? offscreen.getContext('2d') : null;
+    if (!offCtx || typeof offCtx.createImageData !== 'function') return null;
+    const image = offCtx.createImageData(cols, rows);
+    const pixels = image.data;
+    const span = levelSpan.max - levelSpan.min;
+    for (let y = 0; y < rows; y += 1) {
+      const row = levels[y];
+      const imgRowOffset = (rows - 1 - y) * cols * 4;
+      for (let x = 0; x < cols; x += 1) {
+        const level = row[x];
         if (level === null) continue;
-        const left = Math.max(plot.left, Math.floor(xPixels[x]));
-        const right = Math.min(plot.right, Math.ceil(xPixels[x + 1]));
-        if (right <= left) continue;
-        const ratio = (level - levelSpan.min) / (levelSpan.max - levelSpan.min);
+        const ratio = (level - levelSpan.min) / span;
         const colorIndex = Math.round(255 * Math.max(0, Math.min(1, ratio)));
-        ctx.fillStyle = heatRamp[colorIndex];
-        ctx.fillRect(left, top, right - left, bottom - top);
+        const src = colorIndex * 4;
+        const dst = imgRowOffset + x * 4;
+        pixels[dst] = heatRampRgba[src];
+        pixels[dst + 1] = heatRampRgba[src + 1];
+        pixels[dst + 2] = heatRampRgba[src + 2];
+        pixels[dst + 3] = heatRampRgba[src + 3];
       }
     }
-    ctx.restore();
+    offCtx.putImageData(image, 0, 0);
+    return { canvas: offscreen, xMin: xBins[0], xMax: xBins[cols], yMin: yBins[0], yMax: yBins[rows] };
+  }, [levels, levelSpan.min, levelSpan.max, xBins, yBins]);
+  const draw: Drawing = useCallback((ctx, { plot, visible }) => {
+    ctx.fillStyle = '#f0f6f7';
+    ctx.fillRect(plot.left, plot.top, plot.width, plot.height);
+    if (raster) {
+      const dstLeft = plot.left + chartFraction(visible.x, raster.xMin) * plot.width;
+      const dstRight = plot.left + chartFraction(visible.x, raster.xMax) * plot.width;
+      const dstBottom = plot.bottom - chartFraction(visible.y, raster.yMin) * plot.height;
+      const dstTop = plot.bottom - chartFraction(visible.y, raster.yMax) * plot.height;
+      if (dstRight > dstLeft && dstBottom > dstTop) {
+        ctx.save();
+        clipPlot(ctx, plot);
+        const prevSmooth = ctx.imageSmoothingEnabled;
+        ctx.imageSmoothingEnabled = false;
+        ctx.drawImage(raster.canvas, dstLeft, dstTop, dstRight - dstLeft, dstBottom - dstTop);
+        ctx.imageSmoothingEnabled = prevSmooth;
+        ctx.restore();
+      }
+    } else {
+      const xPixels = xBins.map(value => plot.left + chartFraction(visible.x, value) * plot.width);
+      const yPixels = yBins.map(value => plot.bottom - chartFraction(visible.y, value) * plot.height);
+      ctx.save();
+      clipPlot(ctx, plot);
+      for (const [y, row] of levels.entries()) {
+        const top = Math.max(plot.top, Math.floor(yPixels[y + 1]));
+        const bottom = Math.min(plot.bottom, Math.ceil(yPixels[y]));
+        if (bottom <= top) continue;
+        for (const [x, level] of row.entries()) {
+          if (level === null) continue;
+          const left = Math.max(plot.left, Math.floor(xPixels[x]));
+          const right = Math.min(plot.right, Math.ceil(xPixels[x + 1]));
+          if (right <= left) continue;
+          const ratio = (level - levelSpan.min) / (levelSpan.max - levelSpan.min);
+          const colorIndex = Math.round(255 * Math.max(0, Math.min(1, ratio)));
+          ctx.fillStyle = heatRamp[colorIndex];
+          ctx.fillRect(left, top, right - left, bottom - top);
+        }
+      }
+      ctx.restore();
+    }
     drawAxes(ctx, plot, { span: visible.x, label: '时间 (s)', ticks: value => value / timeScale }, { span: visible.y, label: '频率 (Hz)' }, false);
     if (overlay) drawCurrentOverlay(ctx, plot, visible.x, overlay, timeScale);
     const colorX = plot.right + extraRight;
@@ -678,11 +783,11 @@ export function AnalysisHeatmap({ times, frequencies, levels, levelUnit, colorSc
     const levelLabel = colorScaleDb ? String : tickLabel;
     ctx.fillText(levelLabel(levelSpan.max), colorX + 17, plot.top + 3, 30);
     ctx.fillText(levelLabel(levelSpan.min), colorX + 17, plot.bottom - 3, 30);
-  }, [levels, colorScaleDb, xBins, yBins, levelSpan, timeScale, extraRight, overlay]);
+  }, [raster, levels, colorScaleDb, xBins, yBins, levelSpan, timeScale, extraRight, overlay]);
   const chartLabel = `${label}，横轴时间 (s)，纵轴频率 (Hz)，颜色表示${levelUnit}${overlay ? `，右轴${currentAxisLabel(overlay.unit)}` : ''}`;
   const identity = JSON.stringify([viewportKey, label, levelUnit, frameCount, timeScale]);
   return <figure className="analysis-figure" aria-label={overlay ? '电流趋势' : undefined}>
-    <AnalysisCanvas key={identity} label={chartLabel} draw={draw} full={full} colorScale extraRight={extraRight}
+    <AnalysisCanvas resetKey={identity} label={chartLabel} draw={draw} full={full} colorScale extraRight={extraRight}
       minimumX={frameCount === null ? 0 : 1} drag={drag} overlay={selection && selected ? visible =>
         <div className="analysis-heatmap-overlay" style={{ ...plotInset, right: colorScaleInset + extraRight }} aria-hidden="true">
           {(selection.analyzed.startFrame !== selected.startFrame || selection.analyzed.endFrame !== selected.endFrame) &&

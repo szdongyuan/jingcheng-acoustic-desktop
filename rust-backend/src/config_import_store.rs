@@ -708,9 +708,9 @@ fn validate_config(config: &Fields) -> Result<()> {
     }
     if !config["monitor_gain_db"]
         .as_f64()
-        .is_some_and(|gain| (-60.0..=24.0).contains(&gain))
+        .is_some_and(|gain| (-60.0..=35.0).contains(&gain))
     {
-        return Err(invalid("监听增益必须在 -60 到 24 dB 之间"));
+        return Err(invalid("监听增益必须在 -60 到 35 dB 之间"));
     }
     for key in [
         "input_device_name",
@@ -1065,7 +1065,6 @@ mod tests {
     use super::*;
     use jingchen_backend::config_package_import::read_config_package;
     use jingchen_backend::config_read::get_config;
-    use std::fs::File;
     use std::sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
@@ -1485,41 +1484,49 @@ mod tests {
     }
 
     #[test]
-    fn original_configuration_only_package_imports_into_peewee_schema() {
-        let directory = tempfile::tempdir().unwrap();
-        let project = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let generated = std::process::Command::new("python")
-            .current_dir(project.parent().unwrap())
-            .env("QT_QPA_PLATFORM", "offscreen")
-            .arg(
-                project
-                    .join("tests")
-                    .join("config_package_legacy_fixture.py"),
-            )
-            .arg("generate")
-            .arg(directory.path())
-            .output()
-            .unwrap();
-        assert!(
-            generated.status.success(),
-            "{}",
-            String::from_utf8_lossy(&generated.stderr)
-        );
+    fn configuration_only_package_imports_and_detaches_golden_assets() {
+        use jingchen_backend::config_package_export::{write_config_only_package, AiBinding};
+        use std::io::Cursor;
 
-        let file = File::open(directory.path().join("python-default.dy")).unwrap();
-        let imported = read_config_package(file, &|| false).unwrap();
+        let mut conn = fixture();
+        let seed_config = archive();
+        let seed_binding = binding();
+        let seed_preview = inspect(&conn, &seed_config, &seed_binding).unwrap();
+        let seed = apply(
+            &mut conn,
+            &seed_config,
+            &seed_binding,
+            &seed_preview.revision,
+            ConfigAction::Create,
+            AiAction::Reuse,
+            None,
+            no_golden,
+        )
+        .unwrap();
+        let seed_raw = get_config(&conn, seed.config_id.parse::<i64>().unwrap()).unwrap();
+        let saved = normalize_config(&seed_raw, Some(0)).unwrap();
+        let ai_binding: AiBinding = serde_json::from_value(seed_binding).unwrap();
+        let mut archive_bytes = Cursor::new(Vec::new());
+        write_config_only_package(
+            &mut archive_bytes,
+            &saved,
+            &ai_binding,
+            "2026-11-17T00:00:00Z",
+            &|| false,
+        )
+        .unwrap();
+        archive_bytes.set_position(0);
+        let imported = read_config_package(archive_bytes, &|| false).unwrap();
         assert!(imported.golden_samples.is_empty());
-        let mut conn = Connection::open(directory.path().join("source.db")).unwrap();
-        conn.execute_batch("PRAGMA foreign_keys=ON").unwrap();
         let mut expected = imported.config;
-        expected["config_name"] = json!("原版包导入");
-        let binding = serde_json::to_value(&imported.ai_binding).unwrap();
-        let preview = inspect(&conn, &expected, &binding).unwrap();
+        expected["config_name"] = json!("配置包导入");
+        let imported_binding = serde_json::to_value(&imported.ai_binding).unwrap();
+        let preview = inspect(&conn, &expected, &imported_binding).unwrap();
         assert!(preview.config_id.is_none());
         let applied = apply(
             &mut conn,
             &expected,
-            &binding,
+            &imported_binding,
             &preview.revision,
             ConfigAction::Create,
             AiAction::Clear,

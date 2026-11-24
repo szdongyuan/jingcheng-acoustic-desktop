@@ -3,9 +3,26 @@ import path from "node:path";
 
 export const developRunAudioExportMethod = "develop.export_run_audio";
 export const developRunAudioExportTicket = "develop.export_run_audio_ticket";
+export const developRunDataExportMethod = "develop.export_run_data";
+export const developRunDataExportTicket = "develop.export_run_data_ticket";
 const uuid4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const sha256 = /^[0-9a-f]{64}$/;
 const maxRunAudioExports = 100;
+const maxRunDataExports = 10_000;
+
+export type RunDataExportOptions = {
+  include_excel: boolean;
+  include_audio: boolean;
+  include_database: boolean;
+  include_current_csv: boolean;
+};
+export type DevelopRunDataExportRequest = {
+  run_ids: readonly string[];
+  options: RunDataExportOptions;
+};
+export type DevelopRunDataExportReceipt =
+  | { cancelled: true }
+  | { cancelled: false; path: string; output_kind: "xlsx" | "zip"; counts: Record<string, number> };
 
 type RunAudioSelection = { run_id: string; audio_id: string };
 export type DevelopRunAudioExportRequest = RunAudioSelection | { selections: readonly RunAudioSelection[] };
@@ -60,6 +77,105 @@ function exactBatchReceipt(value: unknown, selections: readonly RunAudioSelectio
       && new Set(source_channels).size === source_channels.length
       && typeof pcm16_sha256 === "string" && sha256.test(pcm16_sha256);
   });
+}
+
+function runDataRequest(value: unknown): DevelopRunDataExportRequest {
+  const req = record(value);
+  if (!req || Object.keys(req).length !== 2 || !Object.hasOwn(req, "run_ids") || !Object.hasOwn(req, "options")) {
+    throw new BackendError("INVALID_REQUEST", "请提供有效的运行记录和导出选项");
+  }
+  const incomingIds = req.run_ids;
+  if (!Array.isArray(incomingIds) || incomingIds.length < 1 || incomingIds.length > maxRunDataExports) {
+    throw new BackendError("INVALID_REQUEST", `请选择 1 至 ${maxRunDataExports} 条不重复的运行记录`);
+  }
+  const seen = new Set<string>();
+  const run_ids: string[] = [];
+  for (const item of incomingIds) {
+    if (typeof item !== "string" || !uuid4.test(item) || seen.has(item)) {
+      throw new BackendError("INVALID_REQUEST", `请选择 1 至 ${maxRunDataExports} 条不重复的运行记录`);
+    }
+    seen.add(item);
+    run_ids.push(item);
+  }
+  const opts = record(req.options);
+  if (!opts || Object.keys(opts).length !== 4
+    || typeof opts.include_excel !== "boolean" || typeof opts.include_audio !== "boolean"
+    || typeof opts.include_database !== "boolean" || typeof opts.include_current_csv !== "boolean") {
+    throw new BackendError("INVALID_REQUEST", "导出选项无效");
+  }
+  if (!opts.include_excel && !opts.include_audio && !opts.include_database && !opts.include_current_csv) {
+    throw new BackendError("INVALID_REQUEST", "请至少选择一项导出内容");
+  }
+  return {
+    run_ids,
+    options: {
+      include_excel: opts.include_excel,
+      include_audio: opts.include_audio,
+      include_database: opts.include_database,
+      include_current_csv: opts.include_current_csv,
+    },
+  };
+}
+
+export function expectedDataExportKind(options: RunDataExportOptions): "xlsx" | "zip" {
+  return options.include_excel && !options.include_audio && !options.include_database && !options.include_current_csv
+    ? "xlsx" : "zip";
+}
+
+/** Export selected develop runs into Excel or configurable v2 ZIP. */
+export async function exportDevelopRunData(
+  params: unknown,
+  chooseTarget: (outputKind: "xlsx" | "zip") => Promise<string | null>,
+  invoke: (method: string, params: unknown, timeoutMs: number) => Promise<unknown>,
+): Promise<DevelopRunDataExportReceipt> {
+  const scope = runDataRequest(params);
+  const outputKind = expectedDataExportKind(scope.options);
+  let authorization: { ticket?: unknown; output_kind?: unknown } | null;
+  try {
+    authorization = await invoke(developRunDataExportTicket, scope, 60_000) as { ticket?: unknown; output_kind?: unknown } | null;
+  } catch (error) {
+    if (error instanceof BackendError && error.requestMayHaveBeenSent) {
+      throw new BackendError(error.code, "无法核对数据导出会话，请重试。");
+    }
+    throw error;
+  }
+  const ticket = authorization?.ticket;
+  if (typeof ticket !== "string" || !ticket || ticket.length > 256 || ticket.includes("\0")
+    || authorization?.output_kind !== outputKind) {
+    throw new BackendError("INVALID_REPLY", "无法核对数据导出会话。");
+  }
+  const target = await chooseTarget(outputKind);
+  if (target === null) return { cancelled: true };
+  if (!path.isAbsolute(target) || path.extname(target).toLowerCase() !== `.${outputKind}` || target.includes("\0")) {
+    throw new BackendError("INVALID_TARGET", `请选择有效的 .${outputKind} 保存路径`);
+  }
+  try {
+    const reply = record(await invoke(developRunDataExportMethod, { ...scope, target_path: target, ticket }, 30 * 60_000));
+    const counts = record(reply?.counts);
+    const countFields = [
+      "selected_runs", "exported_runs", "skipped_runs",
+      "audio_runs_emitted", "audio_runs_skipped", "audio_files_emitted",
+      "current_runs_emitted", "current_runs_skipped",
+    ];
+    const validCounts = counts !== null && countFields.every(field => {
+      const value = counts[field];
+      return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+    });
+    if (reply?.path !== target || reply?.output_kind !== outputKind || !validCounts) {
+      throw new BackendError("RUN_DATA_EXPORT_UNCERTAIN", "数据导出回执与本次选择不一致", true);
+    }
+    return {
+      cancelled: false,
+      path: target,
+      output_kind: outputKind,
+      counts: counts as Record<string, number>,
+    };
+  } catch (error) {
+    if (!(error instanceof BackendError) || error.requestMayHaveBeenSent || error.code === "RUN_DATA_EXPORT_UNCERTAIN") {
+      throw new BackendError("RUN_DATA_EXPORT_UNCERTAIN", `数据导出结果未确认，请检查所选文件：${target}`, true);
+    }
+    throw error;
+  }
 }
 
 /** The caller supplies audio identities. The host alone picks the target. */

@@ -46,8 +46,8 @@ function channelEnabled(value: unknown): boolean | null {
   return null;
 }
 
-export function DevicesPage({ status, role, factoryLocked = false, onBindingDialogChange, onCalibrationSettled, processPlc, plcProduction }: {
-  status: Status | null; role?: string; factoryLocked?: boolean; onBindingDialogChange?: (open: boolean) => void;
+export function DevicesPage({ status, role, factoryLocked = false, section = 'all', onBindingDialogChange, onCalibrationSettled, processPlc, plcProduction }: {
+  status: Status | null; role?: string; factoryLocked?: boolean; section?: 'all' | 'audio' | 'plc'; onBindingDialogChange?: (open: boolean) => void;
   onCalibrationSettled?: () => void; processPlc?: ProcessPlcView; plcProduction?: ReactNode;
 }) {
   const [rows, setRows] = useState<DeviceRow[]>([]);
@@ -80,7 +80,6 @@ export function DevicesPage({ status, role, factoryLocked = false, onBindingDial
   const [bindingConfirmed, setBindingConfirmed] = useState(false);
   const [bindingContext, setBindingContext] = useState('');
   const [nativeBindingBusy, setNativeBindingBusy] = useState(false);
-  const [registeredInputId, setRegisteredInputId] = useState('');
   const [stationDialogOpen, setStationDialogOpen] = useState(false);
   const [processDialogOpen, setProcessDialogOpen] = useState(false);
   const [commissioningDialogOpen, setCommissioningDialogOpen] = useState(false);
@@ -93,8 +92,11 @@ export function DevicesPage({ status, role, factoryLocked = false, onBindingDial
   const recordingActive = !phase || !['unavailable', 'not_ready', 'idle', 'stopped'].includes(phase);
   const resourceLocked = recordingActive || status?.recording?.resources_busy === true || factoryLocked;
   const canMaintainHardware = role === '管理员' || role === '工程师';
+  const developPlcOnly = develop && section === 'plc';
+  const developAudioOnly = develop && !developPlcOnly;
   const recordedCalibrationAvailable = !develop && status?.capabilities?.recorded_calibration === true && canMaintainHardware;
-  const managedCalibrationAvailable = develop && status?.capabilities?.develop_recorded_calibration === true && canMaintainHardware;
+  const managedCalibrationAvailable = false;
+  const developCalibrationCaptureEnabled = developAudioOnly && status?.capabilities?.develop_recorded_calibration === true && canMaintainHardware;
   const reloadDevices = useCallback(() => setRevision(value => value + 1), []);
   const recordedCalibration = useRecordedCalibration(recordedCalibrationAvailable, reloadDevices);
   const managedCalibrationSettled = useCallback((reason: 'capture' | 'save') => {
@@ -165,6 +167,7 @@ export function DevicesPage({ status, role, factoryLocked = false, onBindingDial
   const commissioningAvailable = develop && status?.capabilities?.develop_factory_commissioning === true && canMaintainHardware;
   const plcSettings = <PlcSettings
     supported={status?.capabilities?.plc_settings === true} linksSupported={status?.capabilities?.plc_links === true}
+    torqueSupported={develop && status?.capabilities?.develop_torque === true}
     permitted={canMaintainHardware} blocked={plcSettingsBlocked || commissioningDialogOpen} onDialogChange={setStationDialogOpen} develop={develop}
     productionControls={develop ? plcProduction : undefined}
     extraActions={processPlcAvailable || commissioningAvailable ? <>
@@ -334,42 +337,7 @@ export function DevicesPage({ status, role, factoryLocked = false, onBindingDial
     setSampleRate(format ? String(format.min_sample_rate <= 48000 && format.max_sample_rate >= 48000 ? 48000 : format.min_sample_rate) : '');
   }
 
-  async function registerDevelopInput() {
-    if (locked || !canMaintainHardware || !selected || duplicateIds.has(selected.id)
-      || !selectedFormat || !validRate || !alias.trim() || scanAttempt?.generation !== scanScopeRef.current.generation) return;
-    setMutationBusy(true);
-    setMutationError('');
-    setNotice('');
-    setNativeBindingBusy(true);
-    let registered = false;
-    try {
-      const response = await invoke<{ managed_input: { hardware_id: string; hardware_revision: string } }>('devices.register_managed_input', {
-        host, device_id: selected.id, alias: alias.trim(), sample_rate: numericRate, channels: selectedFormat.channels,
-      });
-      const asset = response?.managed_input;
-      if (!asset || !/^[1-9]\d{0,18}$/.test(asset.hardware_id) || !/^[1-9]\d{0,18}$/.test(asset.hardware_revision)) {
-        throw new Error('登记回执不完整，请刷新受管输入列表核对');
-      }
-      registered = true;
-      setRegisteredInputId(asset.hardware_id);
-      const reply = await invoke<{ state: string; binding: { hardware_id: string; device_id: string } | null }>('devices.bind_native_input', {
-        hardware_id: asset.hardware_id, expected_hardware_revision: asset.hardware_revision,
-        expected_binding_revision: null, host, device_id: selected.id,
-      });
-      if (reply.state !== 'bound' || reply.binding?.hardware_id !== asset.hardware_id || reply.binding.device_id !== selected.id) {
-        throw new Error('本机绑定回执不完整');
-      }
-      setNotice('受管输入已登记并绑定。');
-    } catch (error) {
-      setMutationError(registered ? `受管输入已登记，请在列表中核对本机绑定。${errorMessage(error)}` : errorMessage(error));
-    } finally {
-      reloadDevices();
-      setMutationBusy(false);
-      setNativeBindingBusy(false);
-    }
-  }
-
-  const discovery = <div className={develop ? 'develop-hardware-form' : 'legacy-hardware-discovery'}>
+  const discovery = <div className="legacy-hardware-discovery">
     <label>驱动<select value={host} disabled={locked} onChange={e => { setHost(e.target.value as InputHost); setScanned(null); setScanBindings(null); setCatalogError(''); setSelectedDevice(''); setFormatIndex(''); setSampleRate(''); setScanError(''); }}><option value="Wasapi">WASAPI</option><option value="Asio">ASIO</option></select></label>
     {!develop && <button className="secondary" disabled={locked} onClick={scan}>{scanBusy ? '正在扫描…' : '刷新系统设备'}</button>}
     <label>系统输入设备<select value={selectedDevice} disabled={locked || !scanned?.length} onChange={e => { setSelectedDevice(e.target.value); setFormatIndex(''); setSampleRate(''); }}><option value="">{scanBusy ? '正在扫描…' : scanError ? '扫描失败' : recordingActive ? '当前不可扫描' : scanned === null ? '请先刷新系统设备' : scanned.length ? '请选择输入设备' : '未发现输入设备'}</option>{scanned?.map((device, index) => <option key={`${device.id}-${index}`} value={device.id} disabled={duplicateIds.has(device.id)}>{device.name}{duplicateIds.has(device.id) ? '（设备 ID 重复，无法选择）' : ''}</option>)}</select></label>
@@ -378,25 +346,41 @@ export function DevicesPage({ status, role, factoryLocked = false, onBindingDial
   </div>;
 
   if (develop) {
+    if (developPlcOnly) {
+      const dedicatedPlcSettings = <PlcSettings
+        supported={status?.capabilities?.plc_settings === true} linksSupported={status?.capabilities?.plc_links === true}
+        torqueSupported={status?.capabilities?.develop_torque === true}
+        permitted={canMaintainHardware} blocked={plcSettingsBlocked || commissioningDialogOpen} onDialogChange={setStationDialogOpen}
+        develop dedicated
+        extraActions={processPlcAvailable || commissioningAvailable ? <>
+          {processPlcAvailable && <ProcessPlcPanel status={processPlc} blocked={plcSettingsBlocked || stationDialogOpen || commissioningDialogOpen} onDialogChange={setProcessDialogOpen} />}
+          {commissioningAvailable && <DevelopPlcCommissioning blocked={plcSettingsBlocked || stationDialogOpen || processDialogOpen} onDialogChange={setCommissioningDialogOpen} />}
+        </> : undefined} />;
+      return <div className="develop-hardware-shell" inert={plcDialogOpen}>
+        <div className="develop-plc-page">
+          {dedicatedPlcSettings}
+          <section className="panel legacy-card develop-plc-production-panel" aria-labelledby="develop-plc-production-heading">
+            <div className="panel-heading"><h2 id="develop-plc-production-heading">生产检测连接</h2></div>
+            {plcProduction ?? <p className="disabled-hint">当前未启用生产 PLC 触发控制。</p>}
+          </section>
+        </div>
+      </div>;
+    }
     const nativeBindingSupported = status?.capabilities?.develop_native_input_binding === true;
     const canWriteManaged = status?.capabilities?.develop_managed_input_write === true;
-    return <div inert={plcDialogOpen}>
-        <DevelopManagedInputs supported={nativeBindingSupported} permitted={canMaintainHardware}
-          blocked={resourceLocked || plcDialogOpen || mutationBusy || scanBusy} refresh={revision}
-          selectedRegistration={registeredInputId} canWrite={canWriteManaged} canRemove={status?.capabilities?.develop_managed_input_remove === true}
-          onBusyChange={setNativeBindingBusy} measuredCalibration={managedCalibrationAvailable ? managedCalibration : undefined}
-          alias={alias} onAliasChange={setAlias} onRetry={reloadDevices} plcSettings={plcSettings}
-          refreshSystem={<button type="button" className="secondary" disabled={locked} onClick={scan}>
-            {scanBusy ? '正在扫描…' : '刷新系统设备'}</button>}
-          registerAction={<button type="button" className="primary"
-            disabled={locked || !selected || !validRate || !alias.trim() || scanAttempt?.generation !== scanScopeRef.current.generation}
-            onClick={() => void registerDevelopInput()}>添加设备</button>}
-          registration={canMaintainHardware && canWriteManaged ? <>
-            {discovery}
-            {scanError && <div role="alert" className="error-banner">{scanError}</div>}
-            {mutationError && <div role="alert" className="error-banner">{mutationError}</div>}
-            {notice && <div role="status" className="success-banner">{notice}</div>}
-          </> : undefined} />
+    return <div className="develop-hardware-shell">
+      <DevelopManagedInputs
+        supported={nativeBindingSupported}
+        permitted={canMaintainHardware}
+        blocked={resourceLocked || mutationBusy || scanBusy}
+        refresh={revision}
+        canWrite={canWriteManaged}
+        canRemove={status?.capabilities?.develop_managed_input_remove === true}
+        workbenchSupported={status?.capabilities?.develop_channel_workbench === true}
+        calibrationCaptureEnabled={developCalibrationCaptureEnabled}
+        onBusyChange={setNativeBindingBusy}
+        onRetry={reloadDevices}
+      />
     </div>;
   }
 

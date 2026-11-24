@@ -76,12 +76,70 @@ enum ScoreProjection {
     Archive(Result<Option<stft_score::ArchiveMinimum>, &'static str>),
 }
 
+pub(super) struct SlicePlan {
+    source_rate: u64,
+    sensitivity: f64,
+    window: Range<u64>,
+    projection: Projection,
+}
+
+impl SlicePlan {
+    pub(super) fn measure(
+        self,
+        raw_prefix: &[f64],
+        cancelled: &impl Fn() -> bool,
+    ) -> Result<Measurement, AnalysisError> {
+        measure_raw_slice(
+            self.source_rate,
+            raw_prefix,
+            self.sensitivity,
+            self.window,
+            self.projection,
+            cancelled,
+        )
+    }
+}
+
 impl ScanBudget {
     pub(super) fn new() -> Self {
         Self {
             frames: MAX_SCAN_FRAMES,
             bytes: MAX_SCAN_BYTES,
         }
+    }
+
+    pub(super) fn prepare_slice(
+        &mut self,
+        info: WavInfo,
+        context: &ChannelContext<'_>,
+        window: Range<u64>,
+        cancelled: &impl Fn() -> bool,
+    ) -> Result<Option<SlicePlan>, AnalysisError> {
+        check_cancelled(cancelled)?;
+        let Some(sensitivity) = context
+            .sensitivity
+            .filter(|_| context.role == ChannelRole::Sound)
+        else {
+            return Ok(None);
+        };
+        let unit =
+            configured_unit(context.settings).ok_or(AnalysisError::Unavailable("响度单位无效"))?;
+        self.reserve(info, window.end)?;
+        let projection = Projection {
+            unit,
+            plot_points: (PLOT_POINTS / context.plot_reduction).max(1),
+            score: ScoreProjection::Configured(stft_score::Plan::new(
+                context,
+                window.clone(),
+                stft_score::SummaryPolicy::Configured,
+            )),
+        };
+        Ok(Some(SlicePlan {
+            source_rate: u64::from(info.sample_rate),
+            sensitivity,
+            window,
+            projection,
+        }))
     }
 
     fn reserve(&mut self, info: WavInfo, end: u64) -> Result<(), AnalysisError> {
@@ -213,6 +271,82 @@ fn read_prefix(
             if !sample.is_finite() {
                 return Err(AnalysisError::Unavailable("响度的校准声压无效"));
             }
+        }
+        let pressure: &[f64] = if let Some(converter) = &mut converter {
+            converted.clear();
+            converter.push(samples, &mut converted);
+            &converted
+        } else {
+            samples
+        };
+        if pressure.is_empty() {
+            continue;
+        }
+        let mut score_status = Ok(());
+        let meter_status = meter.push(pressure, |frame, sone| {
+            if score_status.is_ok() && accumulator.observe(frame, sone) {
+                if let ScoreProjection::Archive(Ok(Some(score))) = &mut score {
+                    score_status = score.observe(frame as f64 / RATE as f64, sone, cancelled);
+                }
+            }
+        });
+        score_status?;
+        meter_status.map_err(|_| AnalysisError::Unavailable("标准响度模型无法计算当前声压"))?;
+    }
+    check_cancelled(cancelled)?;
+    let (score, archive_score_issue) = match (score, accumulator.score_samples.take()) {
+        (ScoreProjection::Configured(Some(plan)), Some(canonical)) => {
+            (plan.compute(&canonical, cancelled)?, None)
+        }
+        (ScoreProjection::Archive(Ok(Some(score))), _) => score.finish(cancelled)?,
+        (ScoreProjection::Archive(Err(issue)), _) => (None, Some(issue)),
+        _ => (None, None),
+    };
+    let mut measurement = accumulator.finish(projection.unit)?;
+    measurement.score = score;
+    measurement.archive_score_issue = archive_score_issue;
+    Ok(measurement)
+}
+
+fn measure_raw_slice(
+    source_rate: u64,
+    raw_prefix: &[f64],
+    sensitivity: f64,
+    window: Range<u64>,
+    projection: Projection,
+    cancelled: &impl Fn() -> bool,
+) -> Result<Measurement, AnalysisError> {
+    let output_end = usize::try_from(window.end)
+        .map_err(|_| AnalysisError::Unavailable("响度分析窗口超出范围"))?;
+    if raw_prefix.len() < output_end {
+        return Err(AnalysisError::Unavailable("WAV 在响度分析范围内提前结束"));
+    }
+    let mut score = projection.score;
+    let mut accumulator = Accumulator::new(
+        window,
+        source_rate,
+        projection.plot_points,
+        matches!(&score, ScoreProjection::Configured(Some(_))),
+    );
+    let mut meter = LoudnessMeter::new();
+    let mut converter = if source_rate != RATE {
+        Some(SincConverter::new(source_rate, cancelled)?)
+    } else {
+        None
+    };
+    let read_frames = (BLOCK_FRAMES * source_rate / RATE).clamp(1, BLOCK_FRAMES) as usize;
+    let mut samples = [0.0; BLOCK_FRAMES as usize];
+    let mut converted = Vec::with_capacity(BLOCK_FRAMES as usize + 1);
+    for chunk in raw_prefix[..output_end].chunks(read_frames) {
+        check_cancelled(cancelled)?;
+        let got = chunk.len();
+        let samples = &mut samples[..got];
+        for (dst, &src) in samples.iter_mut().zip(chunk) {
+            let scaled = src * sensitivity;
+            if !scaled.is_finite() {
+                return Err(AnalysisError::Unavailable("响度的校准声压无效"));
+            }
+            *dst = scaled;
         }
         let pressure: &[f64] = if let Some(converter) = &mut converter {
             converted.clear();

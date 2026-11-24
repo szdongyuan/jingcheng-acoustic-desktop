@@ -100,6 +100,8 @@ struct Job {
 struct State {
     progress: Option<Progress>,
     outcome: Option<Outcome>,
+    #[cfg(feature = "production-audio")]
+    display: develop::CalibrationDisplay,
 }
 
 enum Outcome {
@@ -495,6 +497,17 @@ impl State {
             snapshot["expected_binding_revision"] = json!(revisions.binding.to_string());
             snapshot["correction_db"] = json!(correction.map(|value| value.correction_db));
             snapshot["measured_dbfs"] = json!(correction.map(|value| value.measured_dbfs));
+            let envelope: Vec<Value> = self
+                .display
+                .envelope
+                .iter()
+                .map(|bin| match bin {
+                    Some([min, max]) => json!({"min": min, "max": max}),
+                    None => json!({"min": null, "max": null}),
+                })
+                .collect();
+            snapshot["envelope"] = Value::Array(envelope);
+            snapshot["live_rms"] = json!(self.display.live_rms);
             return snapshot;
         }
         snapshot

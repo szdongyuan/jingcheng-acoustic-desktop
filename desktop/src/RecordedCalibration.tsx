@@ -274,9 +274,11 @@ export function RecordedCalibration({ controller, selection, blocked, deviceName
   const matching = sameChannel(selection, job);
 
   return <div className="recorded-calibration">
-    <label>标准声压<select value={locked && identity ? identity.referenceDb : referenceDb} disabled={!canSet}
-      onChange={event => setReferenceDb(event.target.value === '114' ? 114 : 94)}><option value={94}>94 dB</option><option value={114}>114 dB</option></select></label>
-    <p role="status" aria-label="录音校准状态">{status}</p>
+    <div className="recorded-cal-header-row">
+      <label>标准声压<select value={locked && identity ? identity.referenceDb : referenceDb} disabled={!canSet}
+        onChange={event => setReferenceDb(event.target.value === '114' ? 114 : 94)}><option value={94}>94 dB</option><option value={114}>114 dB</option></select></label>
+      <span className="status-badge" role="status" aria-label="录音校准状态">{status}</span>
+    </div>
     {identity && <p>{deviceName || `设备 ID ${identity.hardwareId}`} · In{identity.channelIndex + 1} · {identity.referenceDb} dB</p>}
     {job && isRecording(job) && <div className="recorded-calibration-progress">
       <progress aria-label="录音校准进度" max={job.targetFrames || 1}

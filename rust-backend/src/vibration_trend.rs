@@ -334,8 +334,13 @@ impl FrequencyKernel {
             if index % CANCEL_CHECK_SAMPLES == 0 && cancelled() {
                 return Err(VibrationError::Cancelled);
             }
-            let magnitude = self.spectrum[index].re.hypot(self.spectrum[index].im);
-            let value = magnitude * magnitude;
+            let re = self.spectrum[index].re;
+            let im = self.spectrum[index].im;
+            let mut value = re * re + im * im;
+            if !value.is_finite() {
+                let magnitude = re.hypot(im);
+                value = magnitude * magnitude;
+            }
             total += value;
             if !value.is_finite() || !total.is_finite() {
                 return Err(VibrationError::NumericalInstability);

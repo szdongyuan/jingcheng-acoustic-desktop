@@ -27,13 +27,15 @@ use std::time::{Duration, Instant, SystemTime};
 
 type Result<T> = std::result::Result<T, (&'static str, String)>;
 const RECENT_FINISHED_ANALYSES: usize = 24;
+const MAX_CONCURRENT_ANALYSES: usize = 6;
 const MAX_ARCHIVED_DETAIL_BYTES: usize = 4096;
 
 #[derive(Default)]
 pub(crate) struct AnalysisJobs {
-    job: Option<Job>,
-    ai: Arc<Mutex<DevelopAiRunner>>,
+    jobs: Vec<Job>,
+    ai: Arc<DevelopAiRunner>,
     finished: VecDeque<FinishedJob>,
+    wake_handle: crate::WakeHandle,
 }
 
 #[derive(Clone, Copy)]
@@ -70,13 +72,20 @@ pub(crate) struct InitialAnalysisDispatch {
     retry_at: Option<Instant>,
     lookup: Option<Receiver<Result<Option<AutomaticInitialAnalysis>>>>,
     candidate: Option<AutomaticInitialAnalysis>,
+    wake_handle: crate::WakeHandle,
 }
 
 impl InitialAnalysisDispatch {
+    pub(crate) fn set_wake_handle(&mut self, wake_handle: crate::WakeHandle) {
+        self.wake_handle = wake_handle;
+    }
+
     pub(crate) fn set_session(&mut self, session: Option<u64>) {
+        let wake_handle = self.wake_handle.clone();
         *self = Self {
             session,
             pending: session.is_some(),
+            wake_handle,
             ..Self::default()
         };
     }
@@ -102,8 +111,7 @@ impl InitialAnalysisDispatch {
         let Some(session) = self.session.filter(|_| self.pending) else {
             return;
         };
-        if !jobs.finished()
-            || resources.capture_active()
+        if jobs.in_flight_count() >= MAX_CONCURRENT_ANALYSES
             || self.retry_at.is_some_and(|when| Instant::now() < when)
         {
             return;
@@ -149,6 +157,7 @@ impl InitialAnalysisDispatch {
         }
         let path = paths.runs.to_path_buf();
         let after = self.after.clone();
+        let wake = self.wake_handle.clone();
         let (send, receive) = mpsc::sync_channel(1);
         if thread::Builder::new()
             .name("develop-analysis-lookup".into())
@@ -164,6 +173,7 @@ impl InitialAnalysisDispatch {
                     )
                 });
                 let _ = send.send(reply);
+                wake.wake();
             })
             .is_ok()
         {
@@ -355,7 +365,44 @@ impl Committer<'_> {
     }
 }
 
+fn live_status(job: &Job) -> Result<Value> {
+    if job.worker.is_finished() {
+        return Ok(FinishedJob::snapshot(job)?.value());
+    }
+    let status = job.control.status.lock().map_err(worker_error)?;
+    Ok(status_value(
+        &job.run_id,
+        &job.audio_id,
+        &job.attempt_id,
+        &status,
+    ))
+}
+
 impl AnalysisJobs {
+    pub(crate) fn set_wake_handle(&mut self, wake_handle: crate::WakeHandle) {
+        self.wake_handle = wake_handle;
+    }
+
+    pub(crate) fn reap(&mut self) {
+        let _ = self.reap_finished();
+    }
+
+    fn reap_finished(&mut self) -> Result<()> {
+        let jobs = std::mem::take(&mut self.jobs);
+        let mut active = Vec::with_capacity(jobs.len());
+        for job in jobs {
+            if job.worker.is_finished() {
+                let snapshot = FinishedJob::snapshot(&job)?;
+                let _ = job.worker.join();
+                self.remember_finished(snapshot);
+            } else {
+                active.push(job);
+            }
+        }
+        self.jobs = active;
+        Ok(())
+    }
+
     pub(crate) fn start(
         &mut self,
         paths: AnalysisInputPaths<'_>,
@@ -367,28 +414,31 @@ impl AnalysisJobs {
     ) -> Result<Value> {
         let run_id = identifier(&params["run_id"])?;
         let audio_id = identifier(&params["audio_id"])?;
-        if let Some(previous) = &self.job {
-            let existing = previous.session == session
-                && previous.run_id == run_id
-                && previous.audio_id == audio_id;
-            if existing
-                && (!previous.worker.is_finished()
-                    || previous.control.attempt_registered.load(Ordering::Acquire))
+        if let Some(existing) = self
+            .jobs
+            .iter()
+            .rev()
+            .find(|job| job.run_id == run_id && job.audio_id == audio_id)
+        {
+            if existing.session == session
+                && (!existing.worker.is_finished()
+                    || existing.control.attempt_registered.load(Ordering::Acquire))
             {
-                return self.status(session);
+                return live_status(existing);
             }
-            if !previous.worker.is_finished() {
-                return Err(("ANALYSIS_BUSY", "已有一条录音分析正在运行".into()));
+            if !existing.worker.is_finished() {
+                return Err(("ANALYSIS_BUSY", "该录音已有分析正在运行".into()));
             }
         }
+        self.reap_finished()?;
+        if self.jobs.len() >= MAX_CONCURRENT_ANALYSES {
+            return Err(("ANALYSIS_BUSY", "并发录音分析已达上限，请稍后再试".into()));
+        }
         let capture_generation = resources.capture_generation();
-        if capture_generation & 1 != 0 && !matches!(mode, AnalysisMode::Factory) {
+        if capture_generation & 1 != 0 && !matches!(mode, AnalysisMode::Factory | AnalysisMode::Automatic) {
             return Err(("CAPTURE_BUSY", "录音保存后可以开始分析".into()));
         }
         let attempt_id = crate::develop_capture_rpc::new_uuid()?;
-        // Snapshot before spawning. A failed spawn leaves the original job
-        // intact; an active worker can never be replaced or detached.
-        let previous = self.job.as_ref().map(FinishedJob::snapshot).transpose()?;
         let control = Arc::new(Control {
             canceled: AtomicBool::new(false),
             attempt_registered: AtomicBool::new(false),
@@ -402,13 +452,13 @@ impl AnalysisJobs {
         let worker_control = Arc::clone(&control);
         let worker_resources = Arc::clone(resources);
         let worker_ai = Arc::clone(&self.ai);
+        let worker_wake = self.wake_handle.clone();
         let worker_ids = (run_id.clone(), audio_id.clone(), attempt_id.clone());
         let configuration = paths.configuration.to_path_buf();
         let runs = paths.runs.to_path_buf();
         let worker = thread::Builder::new()
             .name("develop-analysis".into())
             .spawn(move || {
-                let _background = BackgroundIo::enter();
                 let preempted = || {
                     matches!(mode, AnalysisMode::Manual)
                         && worker_resources.capture_generation() != capture_generation
@@ -445,9 +495,10 @@ impl AnalysisJobs {
                         status.detail = Some(detail);
                     });
                 }
+                worker_wake.wake();
             })
             .map_err(worker_error)?;
-        self.job = Some(Job {
+        self.jobs.push(Job {
             session,
             mode,
             run_id,
@@ -456,10 +507,7 @@ impl AnalysisJobs {
             control,
             worker,
         });
-        if let Some(previous) = previous {
-            self.remember_finished(previous);
-        }
-        self.status(session)
+        live_status(self.jobs.last().expect("pushed job"))
     }
 
     fn remember_finished(&mut self, previous: FinishedJob) {
@@ -470,16 +518,32 @@ impl AnalysisJobs {
     }
 
     pub(crate) fn status(&self, session: u64) -> Result<Value> {
-        let Some(job) = self.job.as_ref().filter(|job| job.session == session) else {
-            return Ok(json!({"phase":"idle"}));
+        let mut jobs: Vec<Value> = self
+            .jobs
+            .iter()
+            .filter(|job| job.session == session)
+            .filter_map(|job| live_status(job).ok())
+            .collect();
+        for finished in self.finished.iter().filter(|job| job.session == session) {
+            jobs.push(finished.value());
+        }
+        let active = self
+            .jobs
+            .iter()
+            .rev()
+            .find(|job| job.session == session && !job.worker.is_finished());
+        let mut reply = if let Some(job) = active.or_else(|| self.jobs.iter().rev().find(|job| job.session == session))
+        {
+            live_status(job)?
+        } else {
+            self.finished
+                .iter()
+                .rev()
+                .find(|job| job.session == session)
+                .map_or_else(|| json!({"phase":"idle"}), FinishedJob::value)
         };
-        let status = job.control.status.lock().map_err(worker_error)?;
-        Ok(status_value(
-            &job.run_id,
-            &job.audio_id,
-            &job.attempt_id,
-            &status,
-        ))
+        reply["jobs"] = Value::Array(jobs);
+        Ok(reply)
     }
 
     /// Exact session and run/audio identity. The current job takes precedence
@@ -492,19 +556,10 @@ impl AnalysisJobs {
     ) -> Result<Value> {
         let run_id = identifier(run_id)?;
         let audio_id = identifier(audio_id)?;
-        if let Some(job) = self.job.as_ref().filter(|job| {
+        if let Some(job) = self.jobs.iter().rev().find(|job| {
             job.session == session && job.run_id == run_id && job.audio_id == audio_id
         }) {
-            if job.worker.is_finished() {
-                return Ok(FinishedJob::snapshot(job)?.value());
-            }
-            let status = job.control.status.lock().map_err(worker_error)?;
-            return Ok(status_value(
-                &job.run_id,
-                &job.audio_id,
-                &job.attempt_id,
-                &status,
-            ));
+            return live_status(job);
         }
         Ok(self
             .finished
@@ -517,42 +572,51 @@ impl AnalysisJobs {
     pub(crate) fn stop(&self, session: u64, attempt: &Value) -> Result<Value> {
         let requested = identifier(attempt)?;
         let job = self
-            .job
-            .as_ref()
-            .filter(|job| job.session == session && job.attempt_id == requested)
+            .jobs
+            .iter()
+            .rev()
+            .find(|job| job.session == session && job.attempt_id == requested)
             .ok_or(("ANALYSIS_STALE", "这次分析已结束或已切换运行".into()))?;
         if matches!(job.mode, AnalysisMode::Factory) {
             return Err(("PLC_ANALYSIS_OWNED", "这条分析由 PLC 检测控制，请等候工位完成".into()));
         }
         job.control.canceled.store(true, Ordering::Release);
-        self.status(session)
+        live_status(job)
     }
 
     pub(crate) fn stop_session(&self) {
-        if let Some(job) = &self.job {
+        for job in &self.jobs {
             job.control.canceled.store(true, Ordering::Release);
         }
     }
 
     pub(crate) fn finished(&self) -> bool {
-        self.job.as_ref().is_none_or(|job| job.worker.is_finished())
+        self.jobs.iter().all(|job| job.worker.is_finished())
+    }
+
+    pub(crate) fn in_flight_count(&self) -> usize {
+        self.jobs.iter().filter(|job| !job.worker.is_finished()).count()
     }
 
     pub(crate) fn try_shutdown(&self) -> bool {
         self.stop_session();
-        self.finished() && self.ai.lock().is_ok_and(|mut ai| ai.shutdown())
+        self.finished() && self.ai.shutdown()
     }
 
     pub(crate) fn shutdown(&mut self) {
         self.stop_session();
-        if let Some(job) = self.job.take() {
-            let _ = job.worker.join();
-        }
-        if let Ok(mut ai) = self.ai.lock() {
-            let deadline = Instant::now() + Duration::from_secs(3);
-            while !ai.shutdown() && Instant::now() < deadline {
-                thread::sleep(Duration::from_millis(25));
+        let jobs = std::mem::take(&mut self.jobs);
+        for job in jobs {
+            if let Ok(snapshot) = FinishedJob::snapshot(&job) {
+                let _ = job.worker.join();
+                self.remember_finished(snapshot);
+            } else {
+                let _ = job.worker.join();
             }
+        }
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !self.ai.shutdown() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(25));
         }
     }
 }
@@ -566,7 +630,7 @@ fn run_analysis(
     mode: AnalysisMode,
     session: u64,
     session_gate: Arc<Mutex<DeviceWriteGate>>,
-    ai_runner: &Mutex<DevelopAiRunner>,
+    ai_runner: &DevelopAiRunner,
 ) -> Result<()> {
     let (run_id, audio_id, attempt_id) = ids;
     let path = paths.runs;
@@ -585,7 +649,7 @@ fn run_analysis(
     let committer = Committer {
         control: &control,
         resources,
-        work: if matches!(mode, AnalysisMode::Factory) {
+        work: if matches!(mode, AnalysisMode::Factory | AnalysisMode::Automatic) {
             Work::FactoryAnalysisCommit
         } else {
             Work::AnalysisCommit
@@ -600,9 +664,6 @@ fn run_analysis(
         }
         let source = develop_import_analysis::open(path, &run_id, &audio_id, &setup_canceled)?;
         source.require_initial_source(&audio)?;
-        if source.requires_ai {
-            return Err(("ANALYSIS_AI_REQUIRED", "已保存原 WAV，导入配置要求执行 AI".into()));
-        }
         let timeout = envelope["analysis"]["execution_timeout_seconds"].as_f64()
             .filter(|seconds| seconds.is_finite() && *seconds > 0.0)
             .ok_or_else(|| worker_error("导入分析时限无效"))?;
@@ -634,10 +695,6 @@ fn run_analysis(
     };
     let uses_ai = check_initial_analysis_input(&envelope)?;
     if uses_ai {
-        let mut runner = ai_runner.lock().map_err(worker_error)?;
-        if !runner.shutdown() {
-            return Err(("ANALYSIS_AI_STOP_PENDING", "上一 AI 进程正在退出".into()));
-        }
         develop_ai_analysis::preflight(paths.configuration, &envelope, &setup_canceled)?;
     }
     let execution_limit = Duration::try_from_secs_f64(timeout_seconds).map_err(worker_error)?;
@@ -715,8 +772,54 @@ fn run_analysis(
             let (source, frozen) = match &mut prepared {
                 PreparedInitialAnalysis::Captured { source, frozen } => (source, frozen),
                 PreparedInitialAnalysis::Imported(source) => {
-                    let measured = source.analyze_for_attempt(revision, &canceled)?;
-                    return develop_analysis_result::project_imported(measured, &attempt, &envelope).map_err(worker_error);
+                    let mut goldens: Option<DevelopGoldens> = match source.golden_references() {
+                        Some(reference) if reference["state"].as_str() == Some("frozen") => {
+                            let data = path.parent().ok_or_else(|| golden_error("运行目录无效"))?;
+                            let evidence: jingchen_backend::develop_goldens::ImportGoldenEvidence =
+                                serde_json::from_value(reference["evidence"].clone())
+                                    .map_err(golden_error)?;
+                            Some(
+                                DevelopGoldens::reopen_for_import(
+                                    &data.join("golden_samples"),
+                                    &envelope["config"],
+                                    source.mapped_channels(),
+                                    &evidence,
+                                    &canceled,
+                                )
+                                .map_err(golden_error)?,
+                            )
+                        }
+                        _ => None,
+                    };
+                    let measured = source.analyze_for_attempt_with_goldens(
+                        revision,
+                        goldens.as_mut(),
+                        uses_ai,
+                        &canceled,
+                    )?;
+                    let ai = if uses_ai {
+                        let runs_root = path
+                            .parent()
+                            .ok_or_else(|| worker_error("运行目录无效"))?
+                            .join("ai_runs");
+                        Some(ai_runner.execute_imported(
+                            paths.configuration,
+                            &runs_root,
+                            source,
+                            &attempt,
+                            execution_limit.saturating_sub(start.elapsed()),
+                            canceled,
+                        )?)
+                    } else {
+                        None
+                    };
+                    return develop_analysis_result::project_imported_with_ai(
+                        measured,
+                        &attempt,
+                        &envelope,
+                        ai.as_ref(),
+                    )
+                    .map_err(worker_error);
                 }
             };
             let required_goldens = frozen.has_required_goldens().map_err(golden_error)?;
@@ -756,12 +859,11 @@ fn run_analysis(
             let duration =
                 attempt.audio.frame_count as f64 / f64::from(attempt.audio.sample_rate_hz);
             let ai = if uses_ai {
-                let mut runner = ai_runner.lock().map_err(worker_error)?;
                 let runs_root = path
                     .parent()
                     .ok_or_else(|| worker_error("运行目录无效"))?
                     .join("ai_runs");
-                Some(runner.execute(
+                Some(ai_runner.execute(
                     paths.configuration,
                     &runs_root,
                     source,
@@ -989,7 +1091,7 @@ mod tests {
     #[test]
     fn completed_analysis_is_retained_when_another_run_starts() {
         let mut jobs = AnalysisJobs::default();
-        jobs.job = Some(finished_job(7, RUN, "succeeded"));
+        jobs.jobs.push(finished_job(7, RUN, "succeeded"));
         let temp = tempfile::tempdir().unwrap();
         let missing = temp.path().join("missing.db");
         let resources = Arc::new(RuntimeResources::default());
@@ -1014,16 +1116,18 @@ mod tests {
             jobs.status_for_run(8, &json!(RUN), &json!(AUDIO)).unwrap()["phase"],
             "idle"
         );
-        jobs.job.take().unwrap().worker.join().unwrap();
+        for job in jobs.jobs.drain(..) {
+            job.worker.join().unwrap();
+        }
     }
 
     #[test]
-    fn active_job_wins_over_older_pair_and_cannot_be_replaced() {
+    fn active_job_wins_over_older_pair_and_allows_other_runs_concurrently() {
         let mut jobs = AnalysisJobs::default();
         let old = finished_job(7, RUN, "failed");
         jobs.remember_finished(FinishedJob::snapshot(&old).unwrap());
         let (release, wait) = mpsc::sync_channel::<()>(0);
-        jobs.job = Some(Job {
+        jobs.jobs.push(Job {
             session: 7,
             mode: AnalysisMode::Manual,
             run_id: RUN.into(),
@@ -1042,23 +1146,40 @@ mod tests {
         let missing = temp.path().join("missing.db");
         let resources = Arc::new(RuntimeResources::default());
         let gate = Arc::new(Mutex::new(DeviceWriteGate::new().unwrap()));
+        // Another session cannot hijack the active (RUN, AUDIO) job.
         let error = jobs
             .start(
                 AnalysisInputPaths {
                     configuration: &missing,
                     runs: &missing,
                 },
-                &json!({"run_id":OTHER_RUN,"audio_id":AUDIO}),
-                7,
-                gate,
+                &json!({"run_id":RUN,"audio_id":AUDIO}),
+                8,
+                Arc::clone(&gate),
                 &resources,
-                AnalysisMode::Manual,
+                AnalysisMode::Factory,
             )
             .unwrap_err();
         assert_eq!(error.0, "ANALYSIS_BUSY");
-        assert!(!jobs.job.as_ref().unwrap().worker.is_finished());
+        // Another run starts concurrently without displacing the active one.
+        jobs.start(
+            AnalysisInputPaths {
+                configuration: &missing,
+                runs: &missing,
+            },
+            &json!({"run_id":OTHER_RUN,"audio_id":AUDIO}),
+            7,
+            gate,
+            &resources,
+            AnalysisMode::Factory,
+        )
+        .unwrap();
+        assert_eq!(jobs.jobs.len(), 2);
+        assert!(!jobs.jobs[0].worker.is_finished());
         release.send(()).unwrap();
-        jobs.job.take().unwrap().worker.join().unwrap();
+        for job in jobs.jobs.drain(..) {
+            job.worker.join().unwrap();
+        }
     }
 
     #[test]

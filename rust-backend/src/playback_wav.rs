@@ -195,6 +195,13 @@ fn parse_format(reader: &mut impl Read, length: u64) -> Result<Format> {
     })
 }
 
+pub struct WavRawLayout {
+    pub info: WavInfo,
+    pub fmt_bytes: Vec<u8>,
+    pub data_start: u64,
+    pub data_bytes: u64,
+}
+
 pub struct WavStream<R> {
     source: R,
     info: WavInfo,
@@ -205,11 +212,21 @@ pub struct WavStream<R> {
     nonzero_padding_seen: bool,
     frames_read: u64,
     failed: bool,
+    scratch: Vec<u8>,
 }
 
 impl<R: Read + Seek> WavStream<R> {
     /// Inspect bounded headers without scanning or allocating the audio body.
-    pub fn open(mut source: R) -> Result<Self> {
+    pub fn open(source: R) -> Result<Self> {
+        Self::open_with_layout(source, false).map(|(stream, _)| stream)
+    }
+
+    pub fn open_raw_layout(source: R) -> Result<(Self, WavRawLayout)> {
+        let (stream, layout) = Self::open_with_layout(source, true)?;
+        Ok((stream, layout.expect("raw layout requested")))
+    }
+
+    fn open_with_layout(mut source: R, keep_fmt: bool) -> Result<(Self, Option<WavRawLayout>)> {
         let size = source.seek(SeekFrom::End(0))?;
         if size < 44 {
             return Err(WavStreamError::Invalid("file is too short"));
@@ -235,6 +252,7 @@ impl<R: Read + Seek> WavStream<R> {
         let (mut position, mut chunks) = (12u64, 0usize);
         let mut ds64: Option<(u64, u64)> = None;
         let mut format: Option<Format> = None;
+        let mut fmt_bytes: Option<Vec<u8>> = None;
         let mut data: Option<(u64, u64)> = None;
         let mut fact: Option<u32> = None;
         while position < size {
@@ -297,7 +315,17 @@ impl<R: Read + Seek> WavStream<R> {
                     if format.is_some() {
                         return Err(WavStreamError::Invalid("multiple fmt chunks"));
                     }
-                    format = Some(parse_format(&mut source, length)?);
+                    if keep_fmt {
+                        let read_len = usize::try_from(length.min(65553))
+                            .map_err(|_| WavStreamError::Invalid("invalid fmt chunk size"))?;
+                        let mut buf = vec![0u8; read_len];
+                        source.read_exact(&mut buf)?;
+                        let mut cursor = std::io::Cursor::new(&buf);
+                        format = Some(parse_format(&mut cursor, length)?);
+                        fmt_bytes = Some(buf);
+                    } else {
+                        format = Some(parse_format(&mut source, length)?);
+                    }
                 }
                 b"data" => {
                     if data.is_some() || length == 0 {
@@ -350,27 +378,38 @@ impl<R: Read + Seek> WavStream<R> {
         } else {
             2.0_f64.powi(-((usize::from(format.bytes_per_sample) * 8 - 1) as i32))
         };
-        Ok(Self {
-            source,
-            info: WavInfo {
-                container,
-                encoding: format.encoding,
-                sample_rate: format.sample_rate,
-                channels: format.channels,
-                bits_per_sample: format.bits_per_sample,
-                valid_bits_per_sample: format.valid_bits_per_sample,
-                bytes_per_sample: format.bytes_per_sample,
-                channel_mask: format.channel_mask,
-                frames,
-            },
+        let info = WavInfo {
+            container,
+            encoding: format.encoding,
+            sample_rate: format.sample_rate,
+            channels: format.channels,
+            bits_per_sample: format.bits_per_sample,
+            valid_bits_per_sample: format.valid_bits_per_sample,
+            bytes_per_sample: format.bytes_per_sample,
+            channel_mask: format.channel_mask,
+            frames,
+        };
+        let layout = keep_fmt.then(|| WavRawLayout {
+            info,
+            fmt_bytes: fmt_bytes.expect("fmt parsed"),
             data_start,
-            block_align: usize::from(format.block_align),
-            pcm_scale,
-            restore_develop_pcm16: false,
-            nonzero_padding_seen: false,
-            frames_read: 0,
-            failed: false,
-        })
+            data_bytes,
+        });
+        Ok((
+            Self {
+                source,
+                info,
+                data_start,
+                block_align: usize::from(format.block_align),
+                pcm_scale,
+                restore_develop_pcm16: false,
+                nonzero_padding_seen: false,
+                frames_read: 0,
+                failed: false,
+                scratch: Vec::new(),
+            },
+            layout,
+        ))
     }
 
     pub fn info(&self) -> WavInfo {
@@ -455,6 +494,7 @@ impl<R: Read + Seek> WavStream<R> {
             nonzero_padding_seen: false,
             frames_read: 0,
             failed: false,
+            scratch: Vec::new(),
         });
         self.seek_frame(previous_frame)?;
         Ok(result)
@@ -499,13 +539,15 @@ impl<R: Read + Seek> WavStream<R> {
             .min(MAX_READ_BYTES / self.block_align)
             .min(usize::try_from(remaining).unwrap_or(usize::MAX));
         let count = frames * self.block_align;
-        let mut raw = [0u8; MAX_READ_BYTES];
-        if let Err(error) = self.source.read_exact(&mut raw[..count]) {
+        if self.scratch.len() < count {
+            self.scratch.resize(count, 0);
+        }
+        if let Err(error) = self.source.read_exact(&mut self.scratch[..count]) {
             self.failed = true;
             return Err(WavStreamError::Io(error));
         }
         let bytes_per_sample = usize::from(self.info.bytes_per_sample);
-        let raw_samples = raw[..count]
+        let raw_samples = self.scratch[..count]
             .chunks_exact(bytes_per_sample)
             .skip(channel.unwrap_or(0))
             .step_by(channels / output_channels);

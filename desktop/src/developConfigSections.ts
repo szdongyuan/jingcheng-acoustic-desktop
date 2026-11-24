@@ -9,29 +9,41 @@ function useConfigSection<Snapshot, Draft>(id: string | null, version: number, a
   queue: RefObject<Promise<void>>, read: (id: string, active: () => boolean) => Promise<Snapshot | undefined>,
   draftFrom: (snapshot: Snapshot) => Draft) {
   const [attempt, setAttempt] = useState(0);
-  const [loaded, setLoaded] = useState<{ key: string; result: Result<Snapshot, Draft> } | null>(null);
+  const [loaded, setLoaded] = useState<{ id: string; key: string; result: Result<Snapshot, Draft> } | null>(null);
+  const forceSyncRef = useRef(false);
   const key = `${id}:${version}:${attempt}`;
-  const result = loaded?.key === key ? loaded.result : null;
-  const reading = available && id !== null && result === null;
-  const ready = result && 'snapshot' in result ? result : null;
+  const needsFetch = available && id !== null && loaded?.key !== key;
+  const visibleResult = available && id !== null && loaded?.id === id ? loaded.result : null;
+  const reading = needsFetch && visibleResult === null;
+  const ready = visibleResult && 'snapshot' in visibleResult ? visibleResult : null;
 
   useEffect(() => {
-    if (!reading || id === null) return;
+    if (!needsFetch || id === null) return;
     let active = true;
     // The sidecar has one snapshot worker for both sections. Serialize
     // reads across selection changes and skip drafts that have been left.
     queue.current = queue.current.then(async () => {
       if (!active) return;
       const snapshot = await read(id, () => active);
-      if (active && snapshot !== undefined) setLoaded({ key, result: { snapshot, draft: draftFrom(snapshot) } });
+      if (active && snapshot !== undefined) {
+        const forceSync = forceSyncRef.current;
+        forceSyncRef.current = false;
+        setLoaded(previous => {
+          if (!forceSync && previous?.id === id && 'snapshot' in previous.result) {
+            const wasDirty = JSON.stringify(previous.result.draft) !== JSON.stringify(draftFrom(previous.result.snapshot));
+            return { id, key, result: { snapshot, draft: wasDirty ? previous.result.draft : draftFrom(snapshot) } };
+          }
+          return { id, key, result: { snapshot, draft: draftFrom(snapshot) } };
+        });
+      }
     }).catch(error => {
-      if (active) setLoaded({ key, result: { error: errorMessage(error) } });
+      if (active) setLoaded({ id, key, result: { error: errorMessage(error) } });
     });
     return () => { active = false; };
-  }, [draftFrom, id, key, queue, read, reading]);
+  }, [draftFrom, id, key, needsFetch, queue, read]);
 
   function edit(draft: Draft) {
-    setLoaded(previous => previous?.key === key && 'snapshot' in previous.result
+    setLoaded(previous => previous?.id === id && 'snapshot' in previous.result
       ? { ...previous, result: { snapshot: previous.result.snapshot, draft } }
       : previous);
   }
@@ -39,10 +51,11 @@ function useConfigSection<Snapshot, Draft>(id: string | null, version: number, a
   return {
     ready,
     reading,
-    error: result && 'error' in result ? result.error : '',
+    error: visibleResult && 'error' in visibleResult ? visibleResult.error : '',
     dirty: !!ready && JSON.stringify(ready.draft) !== JSON.stringify(draftFrom(ready.snapshot)),
     edit,
     reset: () => { if (ready) edit(draftFrom(ready.snapshot)); },
+    syncSaved: () => { forceSyncRef.current = true; },
     retry: () => setAttempt(value => value + 1),
   };
 }

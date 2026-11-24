@@ -19,6 +19,12 @@ mod fault_types;
 mod develop_run_history;
 #[cfg(windows)]
 mod develop_run_audio_export;
+#[cfg(windows)]
+mod develop_excel_export;
+#[cfg(windows)]
+mod develop_run_data_export;
+#[cfg(windows)]
+mod develop_run_delete;
 #[cfg(all(windows, feature = "production-audio"))]
 mod develop_import_audio;
 #[cfg(all(windows, feature = "production-audio"))]
@@ -46,6 +52,8 @@ mod develop_managed_inputs;
 #[cfg(windows)]
 mod develop_managed_input_write;
 #[cfg(windows)]
+mod develop_channel_workbench;
+#[cfg(windows)]
 mod develop_config_input;
 #[cfg(windows)]
 mod develop_config_global;
@@ -59,6 +67,8 @@ mod develop_capture_store;
 mod develop_capture_recovery_rpc;
 #[cfg(windows)]
 mod develop_playback_input;
+#[cfg(all(windows, feature = "production-audio"))]
+mod develop_live_monitor;
 #[cfg(all(windows, feature = "production-audio"))]
 mod develop_capture_rpc;
 #[cfg(all(windows, feature = "production-audio"))]
@@ -165,6 +175,8 @@ mod plc_limit_values;
 mod process_plc;
 #[cfg(windows)]
 mod process_plc_settings;
+#[cfg(windows)]
+mod develop_torque;
 mod runtime_resources;
 #[cfg(windows)]
 mod test_run_plan;
@@ -643,6 +655,9 @@ fn system_status(database: Value, capture_holds_resources: bool) -> Value {
         status["capabilities"]["develop_offline_import"] = json!(cfg!(all(windows, feature = "production-audio")));
         status["capabilities"]["develop_import_preview"] = json!(cfg!(all(windows, feature = "production-audio")));
         status["capabilities"]["develop_run_audio_export"] = json!(cfg!(windows));
+        status["capabilities"]["develop_run_data_export"] = json!(cfg!(windows));
+        status["capabilities"]["develop_run_delete"] = json!(cfg!(windows));
+        status["capabilities"]["develop_archive_select_ids"] = json!(cfg!(windows));
         status["capabilities"]["develop_historical_dashboard"] = json!(cfg!(windows));
         status["capabilities"]["develop_today_statistics"] = json!(cfg!(windows));
         status["capabilities"]["develop_manual_judgment"] = json!(cfg!(windows));
@@ -651,9 +666,14 @@ fn system_status(database: Value, capture_holds_resources: bool) -> Value {
         status["capabilities"]["develop_recorded_calibration"] = json!(cfg!(all(windows, feature = "production-audio")));
         status["capabilities"]["develop_managed_input_write"] = json!(cfg!(windows));
         status["capabilities"]["develop_managed_input_remove"] = json!(cfg!(windows));
+        status["capabilities"]["develop_channel_workbench"] = json!(cfg!(windows));
         status["capabilities"]["config_input_edit"] = json!(cfg!(windows));
+        status["capabilities"]["config_output_edit"] = json!(cfg!(windows));
         status["capabilities"]["develop_global_config_edit"] = json!(cfg!(windows));
         status["capabilities"]["plc_settings"] = json!(cfg!(windows));
+        status["capabilities"]["plc_limit_sync"] = json!(cfg!(windows));
+        status["capabilities"]["process_plc"] = json!(cfg!(windows));
+        status["capabilities"]["develop_torque"] = json!(cfg!(windows));
         status["capabilities"]["config_plc_edit"] = json!(cfg!(windows));
         status["capabilities"]["ai_registry_edit"] = json!(cfg!(windows));
         status["capabilities"]["config_ai_edit"] = json!(cfg!(windows));
@@ -663,6 +683,7 @@ fn system_status(database: Value, capture_holds_resources: bool) -> Value {
         status["capabilities"]["golden_config"] = json!(cfg!(windows));
         status["capabilities"]["config_dashboard_layout_edit"] = json!(cfg!(windows));
         status["capabilities"]["config_channel_metrics_edit"] = json!(cfg!(windows));
+        status["capabilities"]["config_current_meter_edit"] = json!(cfg!(windows));
         status["capabilities"]["develop_manual_recording"] = json!(cfg!(all(windows, feature = "production-audio")));
         status["capabilities"]["develop_record_analysis"] = json!(cfg!(all(windows, feature = "production-audio")));
         status["capabilities"]["develop_capture_recovery"] = json!(cfg!(windows));
@@ -676,6 +697,7 @@ fn system_status(database: Value, capture_holds_resources: bool) -> Value {
             ));
         }
         status["capabilities"]["config_dashboard_layout_read"] = json!(cfg!(windows));
+        status["capabilities"]["config_delete"] = json!(cfg!(windows));
     }
     status["capabilities"]["fault_type_config"] = json!(cfg!(windows));
     status
@@ -1043,6 +1065,117 @@ mod tests {
         call_with_session_gate(&mut backend, &gate, "auth.logout", &json!({})).unwrap();
         assert_eq!(validate_binding_revision(&gate, &token).unwrap_err().0, "STALE_BINDING_CONFIRMATION");
     }
+
+    #[cfg(windows)]
+    #[derive(Clone, Default)]
+    struct TestReplySink(Arc<Mutex<Vec<Value>>>);
+
+    #[cfg(windows)]
+    impl JsonReplySink for TestReplySink {
+        fn send_reply(&self, response: &Value) {
+            self.0.lock().unwrap().push(response.clone());
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn latest_dashboard_worker_supersedes_pending_request_without_backend_busy() {
+        let sink = TestReplySink::default();
+        let mut worker = LatestDashboardWorker::default();
+        let (started1_tx, started1_rx) = mpsc::channel();
+        let (release1_tx, release1_rx) = mpsc::channel();
+        worker
+            .submit(&sink, json!(1), "已切换到新的运行记录", move || {
+                let _ = started1_tx.send(());
+                let _ = release1_rx.recv();
+                json!({"id": 1, "result": "first"})
+            })
+            .unwrap();
+        started1_rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+
+        let ran_2 = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let ran_2_worker = Arc::clone(&ran_2);
+        let (done3_tx, done3_rx) = mpsc::channel();
+        worker
+            .submit(&sink, json!(2), "已切换到新的运行记录", move || {
+                ran_2_worker.fetch_add(1, Ordering::AcqRel);
+                json!({"id": 2, "result": "second"})
+            })
+            .unwrap();
+        worker
+            .submit(&sink, json!(3), "已切换到新的运行记录", move || {
+                let _ = done3_tx.send(());
+                json!({"id": 3, "result": "third"})
+            })
+            .unwrap();
+
+        {
+            let replies = sink.0.lock().unwrap();
+            assert_eq!(replies.len(), 1);
+            assert_eq!(replies[0]["id"], json!(2));
+            assert_eq!(replies[0]["error"]["code"], json!("RUN_HISTORY_DASHBOARD_CANCELLED"));
+            assert_eq!(replies[0]["error"]["message"], json!("已切换到新的运行记录"));
+        }
+
+        release1_tx.send(()).unwrap();
+        done3_rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+        worker.shutdown();
+        assert_eq!(ran_2.load(Ordering::Acquire), 0);
+        let replies = sink.0.lock().unwrap();
+        assert_eq!(replies.len(), 3);
+        assert_eq!(replies[1]["id"], json!(1));
+        assert_eq!(replies[1]["result"], json!("first"));
+        assert_eq!(replies[2]["id"], json!(3));
+        assert_eq!(replies[2]["result"], json!("third"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn snapshot_pool_allows_bounded_concurrent_reads() {
+        let mut pool = SnapshotPool::new(3);
+        let (started_tx, started_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+
+        for index in 0..3 {
+            pool.check_available().unwrap();
+            let worker_started = started_tx.clone();
+            let worker_done = done_tx.clone();
+            let worker_gate = Arc::clone(&gate);
+            pool.submit(move |_permit| {
+                let _ = worker_started.send(index);
+                let (lock, cvar) = &*worker_gate;
+                let mut released = lock.lock().unwrap();
+                while !*released {
+                    released = cvar.wait(released).unwrap();
+                }
+                let _ = worker_done.send(index);
+            })
+            .unwrap();
+        }
+
+        let mut started = Vec::new();
+        for _ in 0..3 {
+            started.push(started_rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap());
+        }
+        started.sort_unstable();
+        assert_eq!(started, vec![0, 1, 2]);
+        assert_eq!(pool.check_available().unwrap_err().0, "BACKEND_BUSY");
+
+        {
+            let (lock, cvar) = &*gate;
+            *lock.lock().unwrap() = true;
+            cvar.notify_all();
+        }
+        let mut finished = Vec::new();
+        for _ in 0..3 {
+            finished.push(done_rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap());
+        }
+        finished.sort_unstable();
+        assert_eq!(finished, vec![0, 1, 2]);
+        pool.shutdown();
+        pool.check_available().unwrap();
+    }
 }
 
 type SharedOutput = Arc<Mutex<io::BufWriter<io::Stdout>>>;
@@ -1189,7 +1322,9 @@ fn develop_method_available(method: &str) -> bool {
         | "users.list" | "users.add" | "users.delete"
         | "test.config_choices" | "test.restore_config_selection"
         | "config.list" | "config.get" | "config.create" | "config.rename" | "config.update_timing"
+        | "config.delete_prepare" | "config.delete" | "config.delete_status"
         | "config.input_status" | "config.update_input" | "config.update_develop_global"
+        | "config.output_status" | "config.update_output"
         | "config.plc_status" | "config.update_plc"
         | "config.ai_status" | "config.update_ai" | "ai.list_toolchains"
         | "config.scan_status" | "config.update_scan"
@@ -1197,25 +1332,34 @@ fn develop_method_available(method: &str) -> bool {
         | "config.golden_source_preview" | "config.golden_apply" | "config.golden_release_source"
         | "ai.toolchain_status" | "ai.save_toolchain" | "ai.delete_toolchain" | "ai.package_dir_picker_scope"
         | "plc.profiles" | "plc.profile_status" | "plc.save_profile" | "plc.delete_profile"
+        | "plc.limit_status" | "plc.sync_limits"
+        | "plc.process_status" | "plc.process_settings" | "plc.process_save"
+        | "plc.process_set_link" | "plc.process_read_start" | "plc.process_read_status"
+        | "plc.torque_config_get" | "plc.torque_config_save"
+        | "plc.torque_rules_list" | "plc.torque_rule_save" | "plc.torque_rule_delete"
         | "fault_types.list" | "fault_types.add" | "fault_types.delete" | "config.fault_types" | "config.update_fault_types"
-        | "runs.history" | "runs.archive" | "runs.manual_judgment_target" | "runs.judge_manual" | "runs.capture_recovery"
+        | "runs.history" | "runs.archive" | "runs.archive_select_ids" | "runs.archive_delete" | "runs.manual_judgment_target" | "runs.judge_manual" | "runs.capture_recovery"
         | "runs.archive_fault_type_options" | "runs.archive_update_fault_type"
         | "runs.capture_export_recovery" | "runs.historical_dashboard"
         | "develop.export_run_audio_ticket" | "develop.export_run_audio"
+        | "develop.export_run_data_ticket" | "develop.export_run_data"
         | "develop.import_audio_picker_ticket" | "develop.import_audio_open_source" | "develop.import_audio_save"
         | "develop.import_audio_status" | "develop.import_audio_release"
         | "runs.analyze_import_preview"
         | "test.dashboard_layout" | "test.today_statistics" | "devices.managed_inputs" | "develop.plc_standby"
         | "config.dashboard_layout_status" | "config.update_dashboard_layout"
         | "config.channel_metrics_status" | "config.update_channel_metrics"
+        | "config.current_meter_status" | "config.update_current_meter"
         | "develop.capture_start" | "develop.capture_scan" | "develop.capture_stop" | "develop.capture_status" | "develop.live_preview"
         | "develop.analysis_start" | "develop.analysis_stop" | "develop.analysis_status"
         | "develop.playback_start" | "develop.playback_stop" | "develop.playback_status"
         | "develop.factory_arm" | "develop.factory_disarm" | "develop.factory_status"
         | "develop.factory_protocol_status" | "develop.factory_protocol_draft" | "develop.factory_install_protocol"
+        | "develop.factory_update_protocol"
         | "devices.register_managed_input" | "devices.rename_managed_input" | "devices.remove_managed_input" | "devices.save_managed_calibration"
+        | "devices.channel_workbench_get" | "devices.channel_workbench_save"
         | "devices.calibration_start" | "devices.calibration_status" | "devices.calibration_cancel" | "devices.calibration_apply"
-        | "devices.enumerate" | "devices.native_binding" | "devices.bind_native_input")
+        | "devices.enumerate" | "devices.enumerate_output" | "devices.native_binding" | "devices.bind_native_input")
 }
 
 fn is_database_query(method: &str) -> bool {
@@ -1322,6 +1466,277 @@ impl SnapshotEditor {
 }
 
 #[cfg(windows)]
+enum MainEvent {
+    Rpc(IncomingRequest),
+    Wake,
+    Closed,
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct WakeHandle {
+    state: Arc<WakeState>,
+}
+
+#[derive(Default)]
+struct WakeState {
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pending: AtomicBool,
+    #[cfg(windows)]
+    sender: Mutex<Option<mpsc::Sender<MainEvent>>>,
+}
+
+impl WakeHandle {
+    #[cfg(windows)]
+    fn attach(&self, sender: mpsc::Sender<MainEvent>) {
+        if let Ok(mut guard) = self.state.sender.lock() {
+            *guard = Some(sender);
+        }
+        if self.state.pending.load(Ordering::Acquire) {
+            if let Some(tx) = self.state.sender.lock().ok().and_then(|guard| guard.clone()) {
+                let _ = tx.send(MainEvent::Wake);
+            }
+        }
+    }
+
+    #[cfg_attr(not(all(windows, feature = "production-audio")), allow(dead_code))]
+    pub(crate) fn wake(&self) {
+        if !self.state.pending.swap(true, Ordering::AcqRel) {
+            #[cfg(windows)]
+            if let Some(tx) = self.state.sender.lock().ok().and_then(|guard| guard.clone()) {
+                let _ = tx.send(MainEvent::Wake);
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    fn acknowledge(&self) {
+        self.state.pending.store(false, Ordering::Release);
+    }
+}
+
+#[cfg(windows)]
+trait JsonReplySink: Clone + Send + 'static {
+    fn send_reply(&self, response: &Value);
+}
+
+#[cfg(windows)]
+impl JsonReplySink for SharedOutput {
+    fn send_reply(&self, response: &Value) {
+        let _ = send_response(self, response);
+    }
+}
+
+#[cfg(windows)]
+struct PendingDashboardJob<O> {
+    id: Value,
+    sink: O,
+    superseded_message: &'static str,
+    run: Box<dyn FnOnce() -> Value + Send>,
+}
+
+#[cfg(windows)]
+struct LatestDashboardState<O> {
+    pending: Option<PendingDashboardJob<O>>,
+    closed: bool,
+}
+
+#[cfg(windows)]
+struct LatestDashboardWorker<O: JsonReplySink> {
+    state: Arc<(Mutex<LatestDashboardState<O>>, std::sync::Condvar)>,
+    worker: Option<thread::JoinHandle<()>>,
+}
+
+#[cfg(windows)]
+impl<O: JsonReplySink> Default for LatestDashboardWorker<O> {
+    fn default() -> Self {
+        Self {
+            state: Arc::new((
+                Mutex::new(LatestDashboardState { pending: None, closed: false }),
+                std::sync::Condvar::new(),
+            )),
+            worker: None,
+        }
+    }
+}
+
+#[cfg(windows)]
+impl<O: JsonReplySink> LatestDashboardWorker<O> {
+    fn submit(
+        &mut self,
+        sink: &O,
+        id: Value,
+        superseded_message: &'static str,
+        run: impl FnOnce() -> Value + Send + 'static,
+    ) -> io::Result<()> {
+        if self.worker.is_none() {
+            let shared = Arc::clone(&self.state);
+            self.worker = Some(thread::Builder::new().name("develop-dashboard".into()).spawn(move || {
+                let (lock, wake) = &*shared;
+                loop {
+                    let job = {
+                        let Ok(mut guard) = lock.lock() else { break; };
+                        loop {
+                            if let Some(job) = guard.pending.take() {
+                                break Some(job);
+                            }
+                            if guard.closed {
+                                break None;
+                            }
+                            guard = match wake.wait(guard) {
+                                Ok(guard) => guard,
+                                Err(_) => return,
+                            };
+                        }
+                    };
+                    let Some(job) = job else { break };
+                    let response = (job.run)();
+                    job.sink.send_reply(&response);
+                }
+            })?);
+        }
+        let next = PendingDashboardJob {
+            id,
+            sink: sink.clone(),
+            superseded_message,
+            run: Box::new(run),
+        };
+        let previous = {
+            let (lock, wake) = &*self.state;
+            let mut guard = lock.lock().map_err(|_| io::Error::other("dashboard worker lock poisoned"))?;
+            if guard.closed {
+                return Err(io::Error::from(io::ErrorKind::BrokenPipe));
+            }
+            let previous = guard.pending.replace(next);
+            wake.notify_one();
+            previous
+        };
+        if let Some(prev) = previous {
+            prev.sink.send_reply(&error_response(
+                prev.id,
+                "RUN_HISTORY_DASHBOARD_CANCELLED",
+                prev.superseded_message,
+            ));
+        }
+        Ok(())
+    }
+
+    fn shutdown(&mut self) {
+        let pending = {
+            let (lock, wake) = &*self.state;
+            let Ok(mut guard) = lock.lock() else { return; };
+            guard.closed = true;
+            wake.notify_all();
+            guard.pending.take()
+        };
+        if let Some(job) = pending {
+            job.sink.send_reply(&error_response(
+                job.id,
+                "RUN_HISTORY_DASHBOARD_CANCELLED",
+                job.superseded_message,
+            ));
+        }
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+#[cfg(windows)]
+impl<O: JsonReplySink> Drop for LatestDashboardWorker<O> {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+#[cfg(windows)]
+struct PoolPermit(Arc<std::sync::atomic::AtomicUsize>);
+
+#[cfg(windows)]
+impl Drop for PoolPermit {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+#[cfg(windows)]
+struct SnapshotPool {
+    max_workers: usize,
+    active: Arc<std::sync::atomic::AtomicUsize>,
+    sender: Option<SyncSender<SnapshotJob>>,
+    workers: Vec<thread::JoinHandle<()>>,
+}
+
+#[cfg(windows)]
+impl SnapshotPool {
+    fn new(max_workers: usize) -> Self {
+        Self {
+            max_workers: max_workers.max(1),
+            active: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            sender: None,
+            workers: Vec::new(),
+        }
+    }
+
+    fn check_available(&self) -> Result<(), (&'static str, String)> {
+        if self.active.load(Ordering::Acquire) >= self.max_workers {
+            return Err(("BACKEND_BUSY", "已有后台查询或判定正在执行".into()));
+        }
+        Ok(())
+    }
+
+    fn submit(&mut self, run: impl FnOnce(PoolPermit) + Send + 'static) -> io::Result<()> {
+        debug_assert!(self.check_available().is_ok());
+        if self.sender.is_none() {
+            let (sender, jobs) = mpsc::sync_channel::<SnapshotJob>(self.max_workers);
+            let shared_jobs = Arc::new(Mutex::new(jobs));
+            let mut workers = Vec::with_capacity(self.max_workers);
+            for index in 0..self.max_workers {
+                let worker_jobs = Arc::clone(&shared_jobs);
+                let worker = thread::Builder::new()
+                    .name(format!("snapshot-pool-{index}"))
+                    .spawn(move || loop {
+                        let job = {
+                            let Ok(guard) = worker_jobs.lock() else { break; };
+                            guard.recv()
+                        };
+                        match job {
+                            Ok(job) => job(),
+                            Err(_) => break,
+                        }
+                    })?;
+                workers.push(worker);
+            }
+            self.sender = Some(sender);
+            self.workers = workers;
+        }
+        self.active.fetch_add(1, Ordering::AcqRel);
+        let permit = PoolPermit(Arc::clone(&self.active));
+        let sender = self.sender.as_ref().expect("snapshot pool started above");
+        sender.try_send(Box::new(move || run(permit))).map_err(|error| {
+            let kind = match error {
+                mpsc::TrySendError::Full(_) => io::ErrorKind::WouldBlock,
+                mpsc::TrySendError::Disconnected(_) => io::ErrorKind::BrokenPipe,
+            };
+            io::Error::from(kind)
+        })
+    }
+
+    fn shutdown(&mut self) {
+        drop(self.sender.take());
+        for worker in self.workers.drain(..) {
+            let _ = worker.join();
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for SnapshotPool {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+#[cfg(windows)]
 #[derive(Default)]
 struct SnapshotWorkers {
     busy: Arc<AtomicBool>,
@@ -1379,11 +1794,11 @@ impl SnapshotWorkers {
 }
 
 #[cfg(windows)]
-fn publish_snapshot_result(
+fn publish_snapshot_result<P>(
     output: &SharedOutput,
     gate: &Mutex<DeviceWriteGate>,
     session: u64,
-    permit: SnapshotPermit,
+    permit: P,
     response: Value,
 ) {
     // Preserve the ordering against logout/shutdown. Release admission before
@@ -1398,19 +1813,84 @@ fn publish_snapshot_result(
 }
 
 #[cfg(windows)]
-fn request_input(closed: Arc<AtomicBool>) -> io::Result<mpsc::Receiver<IncomingRequest>> {
-    let (send, receive) = mpsc::sync_channel(4);
+struct RpcSlotGate {
+    max: usize,
+    inflight: Mutex<usize>,
+    ready: std::sync::Condvar,
+}
+
+#[cfg(windows)]
+impl RpcSlotGate {
+    fn new(max: usize) -> Self {
+        Self { max, inflight: Mutex::new(0), ready: std::sync::Condvar::new() }
+    }
+
+    fn acquire(&self) -> bool {
+        let Ok(mut guard) = self.inflight.lock() else { return false; };
+        while *guard >= self.max {
+            let Ok(next) = self.ready.wait(guard) else { return false; };
+            guard = next;
+        }
+        *guard += 1;
+        true
+    }
+
+    fn release(&self) {
+        if let Ok(mut guard) = self.inflight.lock() {
+            *guard = guard.saturating_sub(1);
+            self.ready.notify_one();
+        }
+    }
+}
+
+#[cfg(windows)]
+struct InputChannel {
+    receiver: mpsc::Receiver<MainEvent>,
+    slots: Arc<RpcSlotGate>,
+}
+
+#[cfg(windows)]
+impl InputChannel {
+    fn recv(&self) -> Result<MainEvent, mpsc::RecvError> {
+        let event = self.receiver.recv()?;
+        if matches!(event, MainEvent::Rpc(_)) {
+            self.slots.release();
+        }
+        Ok(event)
+    }
+
+    fn recv_timeout(&self, timeout: std::time::Duration) -> Result<MainEvent, mpsc::RecvTimeoutError> {
+        let event = self.receiver.recv_timeout(timeout)?;
+        if matches!(event, MainEvent::Rpc(_)) {
+            self.slots.release();
+        }
+        Ok(event)
+    }
+}
+
+#[cfg(windows)]
+fn request_input(closed: Arc<AtomicBool>) -> io::Result<(InputChannel, WakeHandle)> {
+    let (send, receive) = mpsc::channel();
+    let slots = Arc::new(RpcSlotGate::new(4));
+    let reader_slots = Arc::clone(&slots);
+    let wake = WakeHandle::default();
+    wake.attach(send.clone());
     thread::Builder::new().name("sidecar-request-input".into()).spawn(move || {
         let stdin = io::stdin();
         let mut input = stdin.lock();
         while let Ok(Some(request)) = read_request(&mut input, MAX_REQUEST_BYTES) {
-            if send.send(request).is_err() {
+            if !reader_slots.acquire() {
+                break;
+            }
+            if send.send(MainEvent::Rpc(request)).is_err() {
+                reader_slots.release();
                 break;
             }
         }
         closed.store(true, Ordering::Release);
+        let _ = send.send(MainEvent::Closed);
     })?;
-    Ok(receive)
+    Ok((InputChannel { receiver: receive, slots }, wake))
 }
 
 #[cfg(windows)]
@@ -1469,7 +1949,7 @@ fn prepare_plc_limits(
 
 #[cfg(windows)]
 fn edits_plc_limits(method: &str) -> bool {
-    matches!(method, "config.rename" | "config.update_input" | "config.update_channel_metrics" | "config.update_plc")
+    matches!(method, "config.rename" | "config.update_input" | "config.update_channel_metrics" | "config.update_plc" | "config.update_ai")
 }
 
 #[cfg(windows)]
@@ -1580,7 +2060,11 @@ fn main() {
     #[cfg(windows)]
     let mut recovery_readers = SnapshotWorkers::default();
     #[cfg(windows)]
-    let mut develop_dashboards = SnapshotWorkers::default();
+    let mut develop_dashboards = LatestDashboardWorker::<SharedOutput>::default();
+    #[cfg(windows)]
+    let mut develop_history_readers = SnapshotPool::new(3);
+    #[cfg(windows)]
+    let mut develop_judgment_workers = SnapshotWorkers::default();
     #[cfg(windows)]
     let mut develop_recovery_files = SnapshotWorkers::default();
     #[cfg(windows)]
@@ -1602,19 +2086,28 @@ fn main() {
     #[cfg(windows)]
     let input_closed = Arc::new(AtomicBool::new(false));
     #[cfg(windows)]
-    let input = match request_input(Arc::clone(&input_closed)) {
+    let (input, wake_handle) = match request_input(Arc::clone(&input_closed)) {
         Ok(input) => input,
         Err(error) => { eprintln!("无法启动请求读取线程：{error}"); return; }
     };
+    #[cfg(all(windows, feature = "production-audio"))]
+    {
+        develop_recording.set_wake_handle(wake_handle.clone());
+        develop_analysis.set_wake_handle(wake_handle.clone());
+        develop_initial_analysis.set_wake_handle(wake_handle.clone());
+    }
     let mut last_database_status: Option<Value> = None;
     loop {
         #[cfg(windows)]
         let snapshot_busy = snapshot_workers.check_available().is_err();
         #[cfg(windows)]
-        apply_plc_changes(&mut plc_links, &receive_plc_change, session_epoch);
-        #[cfg(windows)]
         if develop_plc_configuration_changed.swap(false, Ordering::AcqRel) && session_epoch.is_some() {
-            develop_standby.start_session();
+            develop_standby.invalidate_catalog();
+        }
+        #[cfg(windows)]
+        {
+            let limit_links = if develop_configuration { develop_standby.links_mut() } else { &mut plc_links };
+            apply_plc_changes(limit_links, &receive_plc_change, session_epoch);
         }
         #[cfg(windows)]
         {
@@ -1622,6 +2115,7 @@ fn main() {
                 plc_links.resume();
             }
             plc_links.reap();
+            develop_standby.links_mut().reap();
             process_plc.maintain();
         }
         #[cfg(all(windows, feature = "production-audio"))]
@@ -1629,9 +2123,15 @@ fn main() {
         #[cfg(all(windows, not(feature = "production-audio")))]
         let develop_arming = false;
         #[cfg(all(windows, feature = "production-audio"))]
-        if develop_import_committed.swap(false, Ordering::AcqRel) {
+        if develop_import_committed.swap(false, Ordering::AcqRel)
+            || develop_recording.take_saved_notification()
+        {
             if let Some(session) = session_epoch { develop_initial_analysis.schedule_lookup(session); }
         }
+        #[cfg(all(windows, feature = "production-audio"))]
+        let develop_recording_active = develop_recording.has_active_workers();
+        #[cfg(all(windows, not(feature = "production-audio")))]
+        let develop_recording_active = false;
         #[cfg(all(windows, feature = "production-audio"))]
         let develop_initial_pending = if !develop_arming && !factory.armed() && !input_closed.load(Ordering::Acquire) {
             let paths = develop_analysis_rpc::AnalysisInputPaths { configuration: &backend.db_path, runs: &develop_run_db };
@@ -1641,7 +2141,7 @@ fn main() {
         #[cfg(all(windows, not(feature = "production-audio")))]
         let develop_initial_pending = false;
         #[cfg(windows)]
-        let request = if factory.armed() || develop_arming {
+        let event = if factory.armed() || develop_arming {
             if input_closed.load(Ordering::Acquire) { break; }
             if factory.armed() && factory.advance(&mut recording, &resources) {
                 import_audio_editor.cancel_active();
@@ -1654,23 +2154,34 @@ fn main() {
                 develop_initial_analysis.advance(&mut develop_analysis, paths, &device_write_gate, &resources);
             }
             match input.recv_timeout(factory_rpc::TICK) {
-                Ok(request) => request,
+                Ok(event) => event,
                 Err(mpsc::RecvTimeoutError::Timeout) => continue,
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
             }
-        } else if snapshot_busy || develop_initial_pending || plc_links.needs_maintenance() || process_plc.needs_maintenance() {
+        } else if snapshot_busy || develop_initial_pending || develop_recording_active || plc_links.needs_maintenance() || develop_standby.links().needs_maintenance() || process_plc.needs_maintenance() {
             // Observe successful profile edits and retiring sockets even when
             // the renderer has no pending requests.
             match input.recv_timeout(std::time::Duration::from_millis(100)) {
-                Ok(request) => request,
+                Ok(event) => event,
                 Err(mpsc::RecvTimeoutError::Timeout) => continue,
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
             }
         } else {
             match input.recv() {
-                Ok(request) => request,
+                Ok(event) => event,
                 Err(_) => break,
             }
+        };
+        #[cfg(windows)]
+        let request = match event {
+            MainEvent::Rpc(request) => request,
+            MainEvent::Wake => {
+                wake_handle.acknowledge();
+                #[cfg(all(windows, feature = "production-audio"))]
+                develop_analysis.reap();
+                continue;
+            }
+            MainEvent::Closed => break,
         };
         #[cfg(not(windows))]
         let request = match read_request(&mut input, MAX_REQUEST_BYTES) {
@@ -1768,6 +2279,7 @@ fn main() {
             let worker_id = id.clone();
             let saving = method == "develop.import_audio_save";
             let committed = Arc::clone(&develop_import_committed);
+            let import_wake = wake_handle.clone();
             let worker = snapshot_workers.submit(move |permit| {
                 let _background = runtime_resources::BackgroundIo::enter();
                 let canceled = || {
@@ -1792,12 +2304,16 @@ fn main() {
                     Ok(Ok((value, Some((storage, _authorization))))) => {
                         drop(storage);
                         committed.store(true, Ordering::Release);
+                        import_wake.wake();
                         drop(permit);
                         let _ = send_response(&worker_output, &json!({"id":worker_id,"result":value}));
                         return;
                     }
                     Ok(Ok((value, None))) => {
-                        if value["phase"] == "registered" { committed.store(true, Ordering::Release); }
+                        if value["phase"] == "registered" {
+                            committed.store(true, Ordering::Release);
+                            import_wake.wake();
+                        }
                         json!({"id":worker_id,"result":value})
                     }
                     Ok(Err((code, detail))) => error_response(worker_id, code, detail),
@@ -1912,19 +2428,106 @@ fn main() {
             }
             continue;
         }
+        #[cfg(windows)]
+        if develop_configuration && matches!(method, "develop.export_run_data_ticket" | "develop.export_run_data") {
+            let grant_only = method == "develop.export_run_data_ticket";
+            let capture_generation = resources.capture_generation();
+            let admitted = (|| {
+                authorize_test_configuration(&backend)?;
+                if capture_generation & 1 == 1 || resources.capture_active() {
+                    return Err(("CAPTURE_BUSY", "请在录音保存后导出数据".into()));
+                }
+                let run_ids: Vec<String> = serde_json::from_value(params["run_ids"].clone())
+                    .map_err(|_| ("INVALID_ARGUMENT", "请选择要导出的运行记录".into()))?;
+                develop_run_data_export::validate_run_ids(&run_ids)?;
+                let options: develop_run_data_export::RunDataExportOptions =
+                    serde_json::from_value(params["options"].clone())
+                        .map_err(|_| ("INVALID_ARGUMENT", "导出选项无效".into()))?;
+                options.validate()?;
+                let (session, ticket) = config_picker_ticket(&device_write_gate)?;
+                if !grant_only {
+                    develop_recovery_files.check_available()?;
+                    if params["ticket"].as_str() != Some(ticket.as_str()) {
+                        return Err(("AUTH_SESSION_CHANGED", "保存会话已变化，请重新选择路径".into()));
+                    }
+                }
+                Ok((run_ids, options, session, ticket))
+            })();
+            let (run_ids, options, session, ticket) = match admitted {
+                Ok(value) => value,
+                Err((code, detail)) => {
+                    if send_response(&output, &error_response(id, code, detail)).is_err() { break; }
+                    continue;
+                }
+            };
+            if grant_only {
+                if send_response(&output, &json!({"id":id,"result":{"ticket":ticket,"output_kind":options.output_kind()}})).is_err() { break; }
+                continue;
+            }
+            let Some(target) = params["target_path"].as_str().map(PathBuf::from) else {
+                if send_response(&output, &error_response(id, "INVALID_ARGUMENT", "请选择导出保存路径")).is_err() { break; }
+                continue;
+            };
+            let db_path = database::configured_base_directory().join("data").join("run_v2.db");
+            let session_gate = Arc::clone(&device_write_gate);
+            let worker_output = Arc::clone(&output);
+            let worker_resources = Arc::clone(&resources);
+            let worker_input = Arc::clone(&input_closed);
+            let worker_id = id.clone();
+            let worker = develop_recovery_files.submit(move |permit| {
+                let _background = runtime_resources::BackgroundIo::enter();
+                let changed = Arc::clone(&worker_resources);
+                let current_session = Arc::clone(&session_gate);
+                let canceled = move || {
+                    worker_input.load(Ordering::Acquire)
+                        || changed.capture_generation() != capture_generation
+                        || read_session_revoked(&current_session, session)
+                };
+                let result = std::panic::catch_unwind(|| {
+                    let authorize = || {
+                        let authorization = device_write_guard(&session_gate, session)?;
+                        if worker_resources.capture_generation() != capture_generation {
+                            return Err(("CAPTURE_BUSY", "新录音已接管，数据导出已取消".into()));
+                        }
+                        let revisions = run_ids.iter().map(|run_id| worker_resources.protect_run_result(run_id))
+                            .collect::<Result<Vec<_>, _>>()?;
+                        Ok((authorization, revisions))
+                    };
+                    develop_run_data_export::export_authorized(&db_path, &run_ids, options, &target, canceled, authorize)
+                        .map(|(value, _guard)| json!(value))
+                });
+                let response = match result {
+                    Ok(Ok(value)) => {
+                        drop(permit);
+                        let _ = send_response(&worker_output, &json!({"id":worker_id,"result":value}));
+                        return;
+                    }
+                    Ok(Err((code, detail))) => error_response(worker_id, code, detail),
+                    Err(_) => error_response(worker_id, "RUN_DATA_EXPORT_UNCERTAIN", "数据导出异常结束，请核对所选路径"),
+                };
+                publish_snapshot_result(&worker_output, &session_gate, session, permit, response);
+            });
+            if let Err(error) = worker {
+                if send_response(&output, &error_response(id, "RUN_DATA_EXPORT_ERROR", error.to_string())).is_err() { break; }
+            }
+            continue;
+        }
         #[cfg(all(windows, feature = "production-audio"))]
         if develop_configuration && matches!(method,
-            "develop.factory_protocol_status" | "develop.factory_protocol_draft" | "develop.factory_install_protocol"
+            "develop.factory_protocol_status" | "develop.factory_protocol_draft"
+            | "develop.factory_install_protocol" | "develop.factory_update_protocol"
         ) {
             let install = method == "develop.factory_install_protocol";
+            let update = method == "develop.factory_update_protocol";
+            let mutates = install || update;
             let readback = method == "develop.factory_protocol_status";
             let admitted = (|| {
                 authorize_record_maintenance(&backend)?;
-                if install && develop_factory.in_use() {
-                    return Err(("FACTORY_BUSY", "请先停止自动检测，再登记 PLC 协议".into()));
+                if mutates && develop_factory.in_use() {
+                    return Err(("FACTORY_BUSY", "请先停止自动检测，再更新或登记 PLC 协议".into()));
                 }
                 let session = device_write_epoch(&device_write_gate)?;
-                let lease = resources.begin(if install { Work::Storage } else { Work::DatabaseRead })?;
+                let lease = resources.begin(if mutates { Work::Storage } else { Work::DatabaseRead })?;
                 Ok((session, lease))
             })();
             let (session, lease) = match admitted {
@@ -1950,6 +2553,9 @@ fn main() {
                     if install {
                         let _session = device_write_guard(&gate, session)?;
                         develop_plc_contracts::install_first(&connection, &data, &document)
+                    } else if update {
+                        let _session = device_write_guard(&gate, session)?;
+                        develop_plc_contracts::replace_installed(&connection, &data, &document)
                     } else {
                         develop_plc_contracts::draft(&connection, &data, document)
                     }
@@ -1979,7 +2585,11 @@ fn main() {
                         develop_factory.start(backend.db_path.clone(), develop_data_dir.clone(), &params, session, &resources)
                     }
                     "develop.factory_disarm" => develop_factory.disarm(&params, session),
-                    _ => Ok(develop_factory.status(session)),
+                    _ => {
+                        let mut status = develop_factory.status(session);
+                        status["live_monitor"] = develop_recording.live_monitor_snapshot();
+                        Ok(status)
+                    }
                 }
             })();
             let response = match result {
@@ -1990,19 +2600,22 @@ fn main() {
             continue;
         }
         #[cfg(all(windows, feature = "production-audio"))]
-        if develop_configuration && develop_factory.in_use() && matches!(method,
-            "develop.analysis_start"
-            | "develop.playback_start" | "config.create" | "config.rename" | "config.update_timing"
-            | "config.update_fault_types" | "config.update_input" | "config.update_develop_global" | "devices.bind_native_input"
-            | "runs.archive_update_fault_type"
-            | "config.update_plc" | "plc.save_profile" | "plc.delete_profile"
-            | "config.update_ai" | "ai.save_toolchain" | "ai.delete_toolchain"
-            | "config.update_scan"
-            | "config.golden_apply"
-            | "config.update_dashboard_layout"
-            | "config.update_channel_metrics"
-            | "devices.register_managed_input" | "devices.rename_managed_input" | "devices.remove_managed_input" | "devices.save_managed_calibration"
-            | "devices.calibration_start" | "devices.calibration_apply"
+        if develop_configuration && develop_factory.in_use() && (
+            (method == "develop.playback_start" && develop_recording.runtime_phase() != "idle")
+            || matches!(method,
+                "develop.analysis_start"
+                | "config.create" | "config.rename" | "config.update_timing"
+                | "config.update_fault_types" | "config.update_input" | "config.update_output" | "config.update_develop_global" | "devices.bind_native_input"
+                | "config.update_plc" | "plc.save_profile" | "plc.delete_profile" | "plc.torque_config_save"
+                | "config.update_ai" | "ai.save_toolchain" | "ai.delete_toolchain"
+                | "config.update_scan"
+                | "config.golden_apply"
+                | "config.update_dashboard_layout"
+                | "config.update_channel_metrics"
+                | "devices.register_managed_input" | "devices.rename_managed_input" | "devices.remove_managed_input" | "devices.save_managed_calibration"
+                | "devices.channel_workbench_save"
+                | "devices.calibration_start" | "devices.calibration_apply"
+            )
         ) {
             let response = error_response(id, "FACTORY_BUSY", "请先停止自动检测，再执行此操作");
             if send_response(&output, &response).is_err() { break; }
@@ -2034,18 +2647,14 @@ fn main() {
             let worker_output = Arc::clone(&output);
             let session_gate = Arc::clone(&device_write_gate);
             let lookup_session = Arc::clone(&session_gate);
-            let lookup_resources = Arc::clone(&resources);
             let worker_input = Arc::clone(&input_closed);
-            let capture_generation = resources.capture_generation();
             let db_path = database::configured_base_directory().join("data").join("run_v2.db");
             let worker_id = id.clone();
             let worker = develop_statistics.submit(move |permit| {
                 let result = std::panic::catch_unwind(|| {
                     let _background = runtime_resources::BackgroundIo::enter();
                     develop_today_statistics::read_with_cancellation(&db_path, move || {
-                        worker_input.load(Ordering::Acquire) || capture_generation & 1 == 1
-                            || lookup_resources.capture_generation() != capture_generation
-                            || read_session_revoked(&lookup_session, session)
+                        worker_input.load(Ordering::Acquire) || read_session_revoked(&lookup_session, session)
                     })
                 });
                 let response = match result {
@@ -2127,6 +2736,26 @@ fn main() {
             continue;
         }
         #[cfg(windows)]
+        if develop_configuration && matches!(method, "devices.channel_workbench_get" | "devices.channel_workbench_save") {
+            let result = (|| {
+                authorize_record_maintenance(&backend)?;
+                if method == "devices.channel_workbench_get" {
+                    let _lease = resources.begin(Work::DatabaseRead)?;
+                    develop_channel_workbench::load(&develop_data_dir)
+                } else {
+                    let _lease = resources.begin(Work::Storage)?;
+                    let _session = try_device_write_gate(&device_write_gate)?;
+                    develop_channel_workbench::save(&develop_data_dir, &params)
+                }
+            })();
+            let response = match result {
+                Ok(data) => json!({"id":id,"result":data}),
+                Err((code, detail)) => error_response(id, code, detail),
+            };
+            if send_response(&output, &response).is_err() { break; }
+            continue;
+        }
+        #[cfg(windows)]
         if develop_configuration && matches!(method, "devices.rename_managed_input" | "devices.remove_managed_input" | "devices.save_managed_calibration") {
             let result = (|| {
                 authorize_record_maintenance(&backend)?;
@@ -2150,14 +2779,22 @@ fn main() {
                     let channel_index = params["channel_index"].as_u64().and_then(|index| u16::try_from(index).ok())
                         .ok_or(("INVALID_ARGUMENT", "请选择设备的物理通道".into()))?;
                     let correction_db = params["correction_db"].as_f64()
-                        .ok_or(("INVALID_ARGUMENT", "请输入实测声学校准修正值".into()))?;
+                        .ok_or(("INVALID_ARGUMENT", "请输入声学校准修正值".into()))?;
                     let request = develop_managed_input_write::SaveCalibration {
                         hardware_id, expected_hardware_revision, expected_calibration_revision, channel_index, correction_db,
                     };
-                    develop_managed_input_write::save_calibration(&backend.db_path, &request)?
+                    let asset = develop_managed_input_write::save_calibration(&backend.db_path, &request)?;
+                    let sidecar = develop_data_dir.join("develop_cpal_bindings.db");
+                    let _ = develop_native_binding::NativeBindingStore::new(&sidecar)
+                        .preserve_after_calibration(&asset, expected_hardware_revision);
+                    asset
                 };
                 Ok(json!({"managed_input":asset}))
             })();
+            #[cfg(all(windows, feature = "production-audio"))]
+            if result.is_ok() && !resources.capture_active() {
+                resources.resident_sources().retire_unused();
+            }
             let response = match result {
                 Ok(data) => json!({"id":id,"result":data}),
                 Err((code, detail)) => error_response(id, code, detail),
@@ -2181,7 +2818,7 @@ fn main() {
                         },
                         host: device_request(&backend, &params)?,
                         device_id: params["device_id"].as_str().filter(|id| !id.is_empty())
-                            .ok_or(("INVALID_ARGUMENT", "请选择本机 CPAL 输入设备".into()))?.to_owned(),
+                            .ok_or(("INVALID_ARGUMENT", "请选择本机系统输入设备".into()))?.to_owned(),
                     })
                 } else { None };
                 let epoch = device_write_epoch(&device_write_gate)?;
@@ -2197,6 +2834,10 @@ fn main() {
             };
             let db_path = backend.db_path.clone();
             let session_gate = Arc::clone(&device_write_gate);
+            #[cfg(feature = "production-audio")]
+            let is_bind = binding_request.is_some();
+            #[cfg(feature = "production-audio")]
+            let worker_resources = Arc::clone(&resources);
             let worker_output = Arc::clone(&output);
             let worker_id = id.clone();
             let worker = thread::Builder::new().name("develop-native-binding".into()).spawn(move || {
@@ -2228,31 +2869,27 @@ fn main() {
                     }
                 });
                 drop(lease);
+                #[cfg(feature = "production-audio")]
+                if is_bind && matches!(&result, Ok(Ok(_))) && !worker_resources.capture_active() {
+                    worker_resources.resident_sources().retire_unused();
+                }
                 let response = match (device_write_guard(&session_gate, epoch), result) {
                     (Err((code, message)), _) | (Ok(_), Ok(Err((code, message)))) => error_response(worker_id, code, message),
                     (Ok(_), Ok(Ok(value))) => json!({"id":worker_id,"result":value}),
-                    (Ok(_), Err(_)) => error_response(worker_id, "DEVICE_ERROR", "CPAL 输入绑定异常终止"),
+                    (Ok(_), Err(_)) => error_response(worker_id, "DEVICE_ERROR", "输入设备绑定异常终止"),
                 };
                 let _ = send_response(&worker_output, &response);
             });
             match worker {
                 Ok(worker) => device_workers.push(worker),
                 Err(error) => {
-                    if send_response(&output, &error_response(id, "DEVICE_ERROR", format!("无法启动 CPAL 输入绑定：{error}"))).is_err() { break; }
+                    if send_response(&output, &error_response(id, "DEVICE_ERROR", format!("无法启动输入设备绑定：{error}"))).is_err() { break; }
                 }
             }
             continue;
         }
         #[cfg(windows)]
-        if develop_configuration && matches!(method, "runs.history" | "runs.archive" | "runs.manual_judgment_target" | "runs.judge_manual"
-            | "runs.archive_fault_type_options" | "runs.archive_update_fault_type"
-            | "runs.capture_recovery" | "runs.capture_export_recovery" | "runs.historical_dashboard" | "runs.analyze_import_preview") {
-            let dashboard_lookup = matches!(method, "runs.historical_dashboard" | "runs.analyze_import_preview");
-            let reader = match method {
-                "runs.historical_dashboard" | "runs.analyze_import_preview" => &mut develop_dashboards,
-                "runs.capture_recovery" | "runs.capture_export_recovery" => &mut develop_recovery_files,
-                _ => &mut recovery_readers,
-            };
+        if develop_configuration && matches!(method, "runs.historical_dashboard" | "runs.analyze_import_preview") {
             let session = match authorize_test_configuration(&backend)
                 .and_then(|_| device_write_epoch(&device_write_gate)) {
                 Ok(value) => value,
@@ -2261,18 +2898,131 @@ fn main() {
                     continue;
                 }
             };
-            // A new selection supersedes an in-flight history attachment read.
-            // Judgment and short history queries keep independent admission.
-            let expected_dashboard = if dashboard_lookup { dashboard_request.fetch_add(1, Ordering::AcqRel) + 1 } else { 0 };
-            if let Err((code, message)) = reader.check_available() {
-                if send_response(&output, &error_response(id, code, message)).is_err() { break; }
-                continue;
+            // A new selection supersedes any pending or in-flight dashboard
+            // read without failing with BACKEND_BUSY.
+            let expected_dashboard = dashboard_request.fetch_add(1, Ordering::AcqRel) + 1;
+            let session_gate = Arc::clone(&device_write_gate);
+            #[cfg(feature = "production-audio")]
+            let worker_resources = Arc::clone(&resources);
+            let worker_input = Arc::clone(&input_closed);
+            let current_dashboard = Arc::clone(&dashboard_request);
+            #[cfg(feature = "production-audio")]
+            let capture_generation = resources.capture_generation();
+            let db_path = database::configured_base_directory().join("data").join("run_v2.db");
+            let worker_id = id.clone();
+            let operation = method.to_owned();
+            let worker = develop_dashboards.submit(&output, id.clone(), "已切换到新的运行记录", move || {
+                let result = std::panic::catch_unwind(|| {
+                    let _background = runtime_resources::BackgroundIo::enter();
+                    match operation.as_str() {
+                        #[cfg(feature = "production-audio")]
+                        "runs.analyze_import_preview" => {
+                            let run_id = params["run_id"].as_str().ok_or(("INVALID_ARGUMENT", "请选择已登记的离线运行".into()))?;
+                            let audio_id = params["audio_id"].as_str().ok_or(("INVALID_ARGUMENT", "请选择已登记的音频".into()))?;
+                            let canceled = || {
+                                capture_generation & 1 == 1
+                                    || worker_resources.capture_generation() != capture_generation
+                                    || worker_input.load(Ordering::Acquire)
+                                    || read_session_revoked(&session_gate, session)
+                                    || current_dashboard.load(Ordering::Acquire) != expected_dashboard
+                            };
+                            let mut source = develop_import_analysis::open(&db_path, run_id, audio_id, &canceled)?;
+                            let preview = source.analyze(&canceled)?;
+                            Ok(json!({
+                                "run_id": run_id, "audio_id": audio_id, "analysis": preview.analysis,
+                                "requires_ai": preview.requires_ai, "unverified_golden_channels": preview.unverified_golden_channels,
+                            }))
+                        }
+                        #[cfg(not(feature = "production-audio"))]
+                        "runs.analyze_import_preview" => Err(("FEATURE_UNAVAILABLE", "当前构建未启用离线声学分析".into())),
+                        "runs.historical_dashboard" => {
+                            let lookup_session = Arc::clone(&session_gate);
+                            develop_historical_dashboard::read_with_cancellation(&db_path, &params, move || {
+                                worker_input.load(Ordering::Acquire)
+                                    || read_session_revoked(&lookup_session, session)
+                                    || current_dashboard.load(Ordering::Acquire) != expected_dashboard
+                            })
+                        }
+                        _ => unreachable!(),
+                    }
+                });
+                match (device_write_guard(&session_gate, session), result) {
+                    (Err((code, message)), _) => error_response(worker_id, code, message),
+                    (Ok(_), Ok(Ok(data))) => json!({"id": worker_id, "result": data}),
+                    (Ok(_), Ok(Err((code, message)))) => error_response(worker_id, code, message),
+                    (Ok(_), Err(_)) => error_response(worker_id, "BACKEND_ERROR", "运行历史操作异常终止"),
+                }
+            });
+            if let Err(error) = worker {
+                if send_response(&output, &error_response(id, "BACKEND_BUSY", format!("无法启动运行历史操作：{error}"))).is_err() { break; }
             }
+            continue;
+        }
+        #[cfg(windows)]
+        if develop_configuration && matches!(method, "runs.history" | "runs.archive" | "runs.archive_select_ids" | "runs.archive_fault_type_options") {
+            let session = match authorize_test_configuration(&backend)
+                .and_then(|_| develop_history_readers.check_available())
+                .and_then(|()| device_write_epoch(&device_write_gate)) {
+                Ok(value) => value,
+                Err((code, message)) => {
+                    if send_response(&output, &error_response(id, code, message)).is_err() { break; }
+                    continue;
+                }
+            };
+            let worker_output = Arc::clone(&output);
+            let session_gate = Arc::clone(&device_write_gate);
+            let worker_input = Arc::clone(&input_closed);
+            let db_path = database::configured_base_directory().join("data").join("run_v2.db");
+            let worker_id = id.clone();
+            let operation = method.to_owned();
+            let worker = develop_history_readers.submit(move |permit| {
+                let result = std::panic::catch_unwind(|| {
+                    let _background = runtime_resources::BackgroundIo::enter();
+                    let lookup_input = Arc::clone(&worker_input);
+                    let lookup_session = Arc::clone(&session_gate);
+                    let cancellation = move || {
+                        lookup_input.load(Ordering::Acquire) || read_session_revoked(&lookup_session, session)
+                    };
+                    match operation.as_str() {
+                        "runs.archive_select_ids" => develop_run_history::archive_select_ids_with_cancellation(&db_path, &params, cancellation),
+                        "runs.archive" => develop_run_history::archive_with_cancellation(&db_path, &params, cancellation),
+                        "runs.history" => develop_run_history::list_with_cancellation(&db_path, &params, cancellation),
+                        "runs.archive_fault_type_options" => develop_run_judgment::archive_faults::options(&db_path, &params, cancellation),
+                        _ => unreachable!(),
+                    }
+                });
+                let response = match result {
+                    Ok(Ok(data)) => json!({"id":worker_id,"result":data}),
+                    Ok(Err((code, message))) => error_response(worker_id, code, message),
+                    Err(_) => error_response(worker_id, "BACKEND_ERROR", "运行历史操作异常终止"),
+                };
+                publish_snapshot_result(&worker_output, &session_gate, session, permit, response);
+            });
+            if let Err(error) = worker {
+                if send_response(&output, &error_response(id, "BACKEND_BUSY", format!("无法启动运行历史操作：{error}"))).is_err() { break; }
+            }
+            continue;
+        }
+        #[cfg(windows)]
+        if develop_configuration && matches!(method, "runs.manual_judgment_target" | "runs.judge_manual"
+            | "runs.archive_update_fault_type" | "runs.capture_recovery" | "runs.capture_export_recovery" | "runs.archive_delete") {
+            let reader = match method {
+                "runs.capture_recovery" | "runs.capture_export_recovery" | "runs.archive_delete" => &mut develop_recovery_files,
+                _ => &mut develop_judgment_workers,
+            };
+            let session = match authorize_test_configuration(&backend)
+                .and_then(|_| reader.check_available())
+                .and_then(|()| device_write_epoch(&device_write_gate)) {
+                Ok(value) => value,
+                Err((code, message)) => {
+                    if send_response(&output, &error_response(id, code, message)).is_err() { break; }
+                    continue;
+                }
+            };
             let worker_output = Arc::clone(&output);
             let session_gate = Arc::clone(&device_write_gate);
             let worker_resources = Arc::clone(&resources);
             let worker_input = Arc::clone(&input_closed);
-            let current_dashboard = Arc::clone(&dashboard_request);
             let capture_generation = resources.capture_generation();
             let db_path = database::configured_base_directory().join("data").join("run_v2.db");
             let worker_id = id.clone();
@@ -2280,53 +3030,44 @@ fn main() {
             let worker = reader.submit(move |permit| {
                 let result = std::panic::catch_unwind(|| {
                     let _background = runtime_resources::BackgroundIo::enter();
-                    let cancelled = || {
+                    let capture_cancelled = || {
                         capture_generation & 1 == 1 || worker_resources.capture_generation() != capture_generation
                     };
+                    let session_cancelled = || {
+                        worker_input.load(Ordering::Acquire) || read_session_revoked(&session_gate, session)
+                    };
                     match operation.as_str() {
-                        "runs.history" | "runs.archive" => {
-                            let lookup_resources = Arc::clone(&worker_resources);
-                            let lookup_session = Arc::clone(&session_gate);
-                            let cancellation = move || {
-                                capture_generation & 1 == 1 || lookup_resources.capture_generation() != capture_generation
-                                    || worker_input.load(Ordering::Acquire) || read_session_revoked(&lookup_session, session)
-                            };
-                            if operation == "runs.archive" {
-                                develop_run_history::archive_with_cancellation(&db_path, &params, cancellation)
-                            } else {
-                                develop_run_history::list_with_cancellation(&db_path, &params, cancellation)
-                            }
-                        }
-                        "runs.manual_judgment_target" => {
-                            develop_run_judgment::target_with_cancellation(&db_path, &params, cancelled)
-                        }
-                        "runs.judge_manual" => {
-                            let prepared = develop_run_judgment::prepare_judgment(&db_path, &params, cancelled)?;
-                            let run_id = params["run_id"].as_str().ok_or(("INVALID_ARGUMENT", "请输入运行编号".into()))?;
-                            let _result = worker_resources.protect_run_result(run_id)?;
-                            let _lease = worker_resources.begin(Work::Storage)?;
-                            let _session = device_write_guard(&session_gate, session)?;
-                            develop_run_judgment::commit(prepared, cancelled)
-                        }
-                        "runs.archive_fault_type_options" => {
-                            develop_run_judgment::archive_faults::options(&db_path, &params, || {
-                                cancelled() || worker_input.load(Ordering::Acquire)
-                                    || read_session_revoked(&session_gate, session)
-                            })
-                        }
-                        "runs.archive_update_fault_type" => {
-                            let prepared = develop_run_judgment::archive_faults::prepare(&db_path, &params, || {
-                                cancelled() || worker_input.load(Ordering::Acquire)
-                                    || read_session_revoked(&session_gate, session)
-                            })?;
-                            let _runs = prepared.run_ids()
+                        "runs.archive_delete" => {
+                            let run_ids = develop_run_delete::parse_run_ids(&params)?;
+                            let _runs = run_ids.iter()
                                 .map(|run_id| worker_resources.protect_run_result(run_id))
                                 .collect::<Result<Vec<_>, _>>()?;
                             let _lease = worker_resources.begin(Work::DeviceChange)?;
                             let _session = device_write_guard(&session_gate, session)?;
-                            develop_run_judgment::archive_faults::commit(prepared, || {
-                                cancelled() || worker_input.load(Ordering::Acquire)
-                            })
+                            develop_run_delete::delete_runs(&db_path, &run_ids, || {
+                                capture_cancelled() || worker_input.load(Ordering::Acquire)
+                                    || read_session_revoked(&session_gate, session)
+                            }).and_then(|report| serde_json::to_value(report).map_err(|e| ("RUN_DELETE_ERROR", e.to_string())))
+                        }
+                        "runs.manual_judgment_target" => {
+                            develop_run_judgment::target_with_cancellation(&db_path, &params, session_cancelled)
+                        }
+                        "runs.judge_manual" => {
+                            let prepared = develop_run_judgment::prepare_judgment(&db_path, &params, session_cancelled)?;
+                            let run_id = params["run_id"].as_str().ok_or(("INVALID_ARGUMENT", "请输入运行编号".into()))?;
+                            let _result = worker_resources.protect_run_result(run_id)?;
+                            let _lease = worker_resources.begin(Work::RunJudgmentCommit)?;
+                            let _session = device_write_guard(&session_gate, session)?;
+                            develop_run_judgment::commit(prepared, || worker_input.load(Ordering::Acquire))
+                        }
+                        "runs.archive_update_fault_type" => {
+                            let prepared = develop_run_judgment::archive_faults::prepare(&db_path, &params, session_cancelled)?;
+                            let _runs = prepared.run_ids()
+                                .map(|run_id| worker_resources.protect_run_result(run_id))
+                                .collect::<Result<Vec<_>, _>>()?;
+                            let _lease = worker_resources.begin(Work::RunJudgmentCommit)?;
+                            let _session = device_write_guard(&session_gate, session)?;
+                            develop_run_judgment::archive_faults::commit(prepared, || worker_input.load(Ordering::Acquire))
                         }
                         "runs.capture_recovery" | "runs.capture_export_recovery" => {
                             let run_id = params["run_id"].as_str().ok_or(("INVALID_ARGUMENT", "请输入运行编号".into()))?;
@@ -2343,32 +3084,6 @@ fn main() {
                             } else {
                                 develop_capture_recovery_rpc::inspect_confirmed_prefix(&db_path, run_id, cancelled)
                             }
-                        }
-                        #[cfg(feature = "production-audio")]
-                        "runs.analyze_import_preview" => {
-                            let run_id = params["run_id"].as_str().ok_or(("INVALID_ARGUMENT", "请选择已登记的离线运行".into()))?;
-                            let audio_id = params["audio_id"].as_str().ok_or(("INVALID_ARGUMENT", "请选择已登记的音频".into()))?;
-                            let canceled = || cancelled() || worker_input.load(Ordering::Acquire)
-                                || read_session_revoked(&session_gate, session)
-                                || current_dashboard.load(Ordering::Acquire) != expected_dashboard;
-                            let mut source = develop_import_analysis::open(&db_path, run_id, audio_id, &canceled)?;
-                            let preview = source.analyze(&canceled)?;
-                            Ok(json!({
-                                "run_id":run_id,"audio_id":audio_id,"analysis":preview.analysis,
-                                "requires_ai":preview.requires_ai,"unverified_golden_channels":preview.unverified_golden_channels,
-                            }))
-                        }
-                        #[cfg(not(feature = "production-audio"))]
-                        "runs.analyze_import_preview" => Err(("FEATURE_UNAVAILABLE", "当前构建未启用离线声学分析".into())),
-                        "runs.historical_dashboard" => {
-                            let lookup_resources = Arc::clone(&worker_resources);
-                            let lookup_session = Arc::clone(&session_gate);
-                            develop_historical_dashboard::read_with_cancellation(&db_path, &params, move || {
-                                worker_input.load(Ordering::Acquire) || capture_generation & 1 == 1
-                                    || lookup_resources.capture_generation() != capture_generation
-                                    || read_session_revoked(&lookup_session, session)
-                                    || current_dashboard.load(Ordering::Acquire) != expected_dashboard
-                            })
                         }
                         _ => unreachable!(),
                     }
@@ -2494,28 +3209,36 @@ fn main() {
                 let request = params.get("request_id").map(|value| {
                     import_audio_rpc::identifier(value, "限值下发编号无效")
                 }).transpose()?;
+                let develop_busy = {
+                    #[cfg(all(windows, feature = "production-audio"))]
+                    { develop_configuration && develop_factory.in_use() }
+                    #[cfg(not(all(windows, feature = "production-audio")))]
+                    { false }
+                };
                 if method == "plc.limit_status" {
-                    return Ok(plc_links.limits.status(config_id, request));
+                    let limit_links = if develop_configuration { develop_standby.links() } else { &plc_links };
+                    return Ok(limit_links.limits.status(config_id, request));
                 }
-                if factory.armed() {
+                if factory.armed() || develop_busy {
                     return Err(("FACTORY_ARMED", "PLC 正在监听，请先停止监听".into()));
                 }
                 if resources.capture_active() {
                     return Err(("CAPTURE_BUSY", "请在录音保存后下发限值".into()));
                 }
                 let request = request.ok_or(("INVALID_ARGUMENT", "缺少限值下发编号".into()))?;
-                let prior = plc_links.limits.status(config_id, Some(request));
+                let limit_links = if develop_configuration { develop_standby.links_mut() } else { &mut plc_links };
+                let prior = limit_links.limits.status(config_id, Some(request));
                 if !prior["job"].is_null() {
                     return Ok(prior);
                 }
                 let revision = plc_settings::revision(&params["revision"])?;
                 let epoch = device_write_epoch(&device_write_gate)?;
                 snapshot_workers.check_available()?;
-                apply_plc_changes(&mut plc_links, &receive_plc_change, session_epoch);
-                if plc_links.limit_config_busy(config_id) {
+                apply_plc_changes(limit_links, &receive_plc_change, session_epoch);
+                if limit_links.limit_config_busy(config_id) {
                     return Err(("PLC_LIMIT_BUSY", "该配置的限值正在下发".into()));
                 }
-                let (attempt, fresh) = plc_links.limits.manual(config_id, request)?;
+                let (attempt, fresh) = limit_links.limits.manual(config_id, request)?;
                 if fresh {
                     let send_change = send_plc_change.clone();
                     let db_path = backend.db_path.clone();
@@ -2533,7 +3256,7 @@ fn main() {
                         attempt.finish("failed", format!("无法启动 PLC 限值准备：{error}"));
                     }
                 }
-                Ok(plc_links.limits.status(config_id, Some(request)))
+                Ok(limit_links.limits.status(config_id, Some(request)))
             })();
             let response = match result {
                 Ok(value) => json!({"id":id,"result":value}),
@@ -2556,7 +3279,13 @@ fn main() {
                     let request = import_audio_rpc::identifier(&params["request_id"], "工艺参数读取编号无效")?;
                     return process_plc.read_status(revision, request);
                 }
-                if factory.armed() {
+                let develop_process_busy = {
+                    #[cfg(all(windows, feature = "production-audio"))]
+                    { develop_configuration && develop_factory.in_use() && method == "plc.process_save" }
+                    #[cfg(not(all(windows, feature = "production-audio")))]
+                    { false }
+                };
+                if (!develop_configuration && factory.armed()) || develop_process_busy {
                     return Err(("FACTORY_ARMED", "PLC 正在监听，请先停止监听".into()));
                 }
                 snapshot_workers.check_available()?;
@@ -2591,6 +3320,51 @@ fn main() {
                         process_plc.read_start(revision, request)
                     }
                     _ => unreachable!("recognized process PLC method"),
+                }
+            })();
+            let response = match result {
+                Ok(value) => json!({"id":id,"result":value}),
+                Err((code, message)) => error_response(id, code, message),
+            };
+            if send_response(&output, &response).is_err() { break; }
+            continue;
+        }
+        #[cfg(windows)]
+        if matches!(
+            method,
+            "plc.torque_config_get"
+                | "plc.torque_config_save"
+                | "plc.torque_rules_list"
+                | "plc.torque_rule_save"
+                | "plc.torque_rule_delete"
+        ) {
+            let result = (|| {
+                let write_op = matches!(
+                    method,
+                    "plc.torque_config_save" | "plc.torque_rule_save" | "plc.torque_rule_delete"
+                );
+                if write_op {
+                    golden_rpc::authorize(&backend)?;
+                } else {
+                    authorize_test_configuration(&backend)?;
+                }
+                snapshot_workers.check_available()?;
+                let _lease = resources.begin(if write_op {
+                    Work::Storage
+                } else {
+                    Work::DatabaseRead
+                })?;
+                match method {
+                    "plc.torque_config_get" => develop_torque::config_get(&backend.db_path, &params),
+                    "plc.torque_config_save" => {
+                        develop_torque::config_save(&backend.db_path, &params)
+                    }
+                    "plc.torque_rules_list" => develop_torque::rules_list(&backend.db_path),
+                    "plc.torque_rule_save" => develop_torque::rule_save(&backend.db_path, &params),
+                    "plc.torque_rule_delete" => {
+                        develop_torque::rule_delete(&backend.db_path, &params)
+                    }
+                    _ => unreachable!("recognized torque RPC"),
                 }
             })();
             let response = match result {
@@ -2879,8 +3653,9 @@ fn main() {
                 if send_response(&output, &error_response(id, code, message)).is_err() { break; }
                 continue;
             }
-            apply_plc_changes(&mut plc_links, &receive_plc_change, session_epoch);
-            if let Err((code, message)) = check_plc_limit_edit(&plc_links, method, &params) {
+            let limit_links = if develop_configuration { develop_standby.links_mut() } else { &mut plc_links };
+            apply_plc_changes(limit_links, &receive_plc_change, session_epoch);
+            if let Err((code, message)) = check_plc_limit_edit(limit_links, method, &params) {
                 if send_response(&output, &error_response(id, code, message)).is_err() { break; }
                 continue;
             }
@@ -2894,12 +3669,12 @@ fn main() {
             let config_deletion = Arc::clone(&config_deletion);
             let send_plc_change = send_plc_change.clone();
             let develop_plc_changed = Arc::clone(&develop_plc_configuration_changed);
-            let edited_plc_id = if !develop_configuration && matches!(method, "plc.save_profile" | "plc.delete_profile") {
+            let edited_plc_id = if matches!(method, "plc.save_profile" | "plc.delete_profile") {
                 plc_settings::id(&params["plc_id"]).ok()
             } else {
                 None
             };
-            let edited_limit_config = (!develop_configuration && (edits_plc_limits(method) || method == "config.delete"))
+            let edited_limit_config = (edits_plc_limits(method) || method == "config.delete")
                 .then(|| plc_limit_config_id(&params)).flatten();
             let edits_develop_binding = develop_configuration
                 && (matches!(method, "plc.save_profile" | "plc.delete_profile" | "config.update_plc")
@@ -3011,6 +3786,9 @@ fn main() {
                 if edits_develop_binding
                     && (result.is_ok() || matches!(&result, Err(("COMMIT_UNCERTAIN", _)))) {
                     develop_plc_changed.store(true, Ordering::Release);
+                    if matches!(method.as_str(), "plc.save_profile" | "plc.delete_profile") {
+                        plc_change = edited_plc_id.map(plc_settings::LinkChange::Removed);
+                    }
                 }
                 let registry_write = matches!(method.as_str(), "ai.save_toolchain" | "ai.delete_toolchain");
                 let package_write = method == "config.package_apply";
@@ -3028,7 +3806,7 @@ fn main() {
                     Ok(value) if method == "config.delete" && value["deleted"] == true => {
                         plc_limit_config_id(value).map(PlcChange::LimitsRevoked)
                     }
-                    Ok(value) if !develop_configuration && edits_plc_limits(&method) && value["changed"] == true => {
+                    Ok(value) if edits_plc_limits(&method) && value["changed"] == true => {
                         plc_limit_config_id(value).map(|config_id| {
                             let prepared = prepare_plc_limits(&worker_resources, &db_path, config_id, None);
                             PlcChange::AutomaticLimits(config_id, prepared)
@@ -3042,6 +3820,21 @@ fn main() {
                 };
                 if let Some(change) = limit_change {
                     let _ = send_plc_change.send((epoch, change));
+                }
+                #[cfg(all(windows, feature = "production-audio"))]
+                if develop_configuration
+                    && result.is_ok()
+                    && matches!(
+                        method.as_str(),
+                        "config.update_input"
+                            | "config.update_develop_global"
+                            | "config.update_timing"
+                            | "config.package_apply"
+                            | "config.delete"
+                    )
+                    && !worker_resources.capture_active()
+                {
+                    worker_resources.resident_sources().retire_unused();
                 }
                 let response = match result {
                     Ok(data) => json!({"id":worker_id,"result":data}),
@@ -3289,7 +4082,7 @@ fn main() {
         if method == "test.dashboard_layout" {
             let admitted = (|| {
                 let config_id = config_check_request(&backend, &params)?;
-                if resources.capture_active() {
+                if !develop_configuration && resources.capture_active() {
                     return Err(("CAPTURE_BUSY", "请在录音保存后读取结果布局".into()));
                 }
                 layout_readers.check_available()?;
@@ -3307,13 +4100,14 @@ fn main() {
             let session_gate = Arc::clone(&device_write_gate);
             let worker_resources = Arc::clone(&resources);
             let expected_generation = params.get("config_generation").cloned();
+            let yield_to_capture = !develop_configuration;
             let worker_id = id.clone();
             // Automatic presentation reads do not enter capture admission or the editor fence.
             let worker = layout_readers.submit(move |permit| {
                 let result = std::panic::catch_unwind(|| {
                     let _background = runtime_resources::BackgroundIo::enter();
                     config_dashboard_layout::read_presentation(&db_path, config_id, expected_generation.as_ref(),
-                        move || worker_resources.capture_active())
+                        move || yield_to_capture && worker_resources.capture_active())
                 });
                 let response = match result {
                     Ok(Ok(data)) => json!({"id":worker_id,"result":data}),
@@ -3906,6 +4700,16 @@ fn main() {
             #[cfg(windows)]
             snapshot_workers.shutdown();
             #[cfg(windows)]
+            develop_history_readers.shutdown();
+            #[cfg(windows)]
+            develop_judgment_workers.shutdown();
+            #[cfg(windows)]
+            develop_dashboards.shutdown();
+            #[cfg(windows)]
+            develop_recovery_files.shutdown();
+            #[cfg(windows)]
+            develop_statistics.shutdown();
+            #[cfg(windows)]
             partial_status_workers.shutdown();
             #[cfg(windows)]
             recovery_readers.shutdown();
@@ -3963,6 +4767,7 @@ fn main() {
             }
             if develop_configuration && method == "auth.login" && result.is_ok() && authorize_test_configuration(&backend).is_ok() {
                 develop_standby.start_session();
+                process_plc.begin_session(process_plc_settings::inspect(&backend.db_path));
             }
         }
         if method == "system.status" {
@@ -4048,6 +4853,10 @@ fn main() {
     deletion.shutdown();
     #[cfg(windows)]
     snapshot_workers.shutdown();
+    #[cfg(windows)]
+    develop_history_readers.shutdown();
+    #[cfg(windows)]
+    develop_judgment_workers.shutdown();
     #[cfg(windows)]
     develop_dashboards.shutdown();
     #[cfg(windows)]

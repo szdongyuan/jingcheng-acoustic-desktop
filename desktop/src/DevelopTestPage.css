@@ -1,40 +1,77 @@
 .develop-app-shell .legacy-topbar {
-  min-height: 52px;
-  padding: 7px 15px;
-  background: #f0f3f6;
-  border-bottom: 0;
+  min-height: 44px;
+  padding: 5px 14px;
+  background: var(--ind-surface);
+  border-bottom: 1px solid var(--ind-border);
+  color: var(--ind-ink);
 }
 
-.develop-app-shell .legacy-nav button,
-.develop-app-shell .legacy-user-button { padding-block: 8px; }
+.develop-app-shell .legacy-brand {
+  color: var(--ind-ink);
+  border-right-color: var(--ind-border);
+  font-weight: 700;
+}
+
+.develop-app-shell .legacy-nav > button,
+.develop-app-shell .legacy-nav .nav-dropdown-trigger,
+.develop-app-shell .legacy-user-button {
+  padding-block: 5px;
+  color: var(--ind-ink-secondary);
+  font-weight: 600;
+}
+
+.develop-app-shell .legacy-nav > button:hover:not(:disabled),
+.develop-app-shell .legacy-nav .nav-dropdown-trigger:hover:not(:disabled),
+.develop-app-shell .legacy-user-button:hover:not(:disabled) {
+  background: var(--ind-surface-hover);
+  color: var(--ind-ink);
+}
+
+.develop-app-shell .legacy-nav > button.active,
+.develop-app-shell .legacy-nav .nav-dropdown-trigger.active {
+  background: var(--ind-accent);
+  border-color: var(--ind-accent);
+  color: #ffffff;
+}
+
+.develop-app-shell .legacy-plc { color: var(--ind-ink-secondary); }
+.develop-app-shell .topbar-led {
+  background: var(--ind-surface-subtle);
+  border-color: var(--ind-border);
+  color: var(--ind-ink);
+  font-weight: 600;
+}
+.develop-app-shell .legacy-db { color: var(--ind-muted); }
+
 .develop-app-shell .develop-app-logo { flex: none; object-fit: contain; }
-.develop-app-shell .page-content { padding: 5px 14px 14px; }
+.develop-app-shell .page-content { padding: 6px 12px 6px; }
 
-.develop-app-shell :is(.develop-config-page, .develop-hardware-layout, .develop-ai-page, .develop-archive) {
-  min-height: max(480px, calc(100dvh - 82px));
+.develop-app-shell :is(.develop-config-page, .develop-hardware-shell, .develop-hardware-layout, .develop-audio-hardware-page, .develop-plc-page, .develop-ai-page, .develop-archive) {
+  flex: 1;
+  min-height: 0;
 }
 
-.develop-test-shell {
+.develop-app-shell {
   height: 100dvh;
   overflow: hidden;
 }
 
-.develop-test-shell > .workspace {
+.develop-app-shell > .workspace {
   display: flex;
   flex-direction: column;
   height: 100%;
   min-height: 0;
 }
 
-.develop-test-shell .legacy-topbar { flex: none; }
+.develop-app-shell .legacy-topbar { flex: none; }
 
-.develop-test-shell .page-content {
+.develop-app-shell .page-content {
   display: flex;
   flex: 1;
   flex-direction: column;
   gap: 6px;
   min-height: 0;
-  padding: 5px 14px 14px;
+  padding: 6px 12px 6px;
   overflow: hidden;
 }
 
@@ -47,7 +84,12 @@
 .develop-test-shell .develop-run-history,
 .develop-test-shell .legacy-dashboard { min-height: 0; }
 
-.develop-test-shell .legacy-test-left,
+.develop-test-shell .legacy-test-left {
+  overflow-x: hidden;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
 .develop-test-shell .legacy-dashboard {
   overflow: auto;
   overscroll-behavior: contain;
@@ -55,7 +97,7 @@
 
 .develop-test-shell .test-workorder-panel {
   display: flex;
-  flex: 1 0 150px;
+  flex: 1 0 120px;
   min-height: 0;
   flex-direction: column;
 }
@@ -68,7 +110,8 @@
 }
 
 .develop-test-shell .legacy-test-left > :not(.test-workorder-panel) { flex-shrink: 0; }
-.develop-test-shell .legacy-video { flex: 0 0 clamp(150px, 25dvh, 270px); min-height: 0; }
+.develop-test-shell .legacy-video { flex: 0 0 clamp(140px, 22dvh, 240px); min-height: 0; }
+.develop-test-shell .legacy-video[data-custom-size="true"] { flex: none; min-height: 0; }
 
 .develop-test-shell .develop-run-history { overflow: hidden; }
 .develop-test-shell .develop-run-list {
@@ -78,10 +121,12 @@
   overscroll-behavior: contain;
 }
 
-.develop-test-shell .legacy-dashboard > .configured-dashboard-grid { flex: 0 0 auto; min-height: 100%; }
-.develop-test-shell .legacy-dashboard > .configured-dashboard-grid:is([data-layout-rows='1'], [data-layout-rows='2']) {
+.develop-test-shell .legacy-dashboard > .configured-dashboard-grid,
+.develop-test-shell .historical-dashboard-stage > .configured-dashboard-grid { flex: 1 0 auto; min-height: 100%; }
+.develop-test-shell .legacy-dashboard > .configured-dashboard-grid:is([data-layout-rows='1'], [data-layout-rows='2']),
+.develop-test-shell .historical-dashboard-stage > .configured-dashboard-grid:is([data-layout-rows='1'], [data-layout-rows='2']) {
   --dashboard-row-minimum: 0px;
-  flex: 1 0 100%;
+  flex: 1 1 0%;
   min-height: 0;
 }
 

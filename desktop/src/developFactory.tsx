@@ -3,18 +3,28 @@ import { dictionary } from './analysisData';
 import { errorMessage, invoke } from './backend';
 import { isConfigGeneration, type TestConfigChoice } from './TestConfigSelector';
 import { isFactoryConfigId } from './useFactory';
+import { parseLiveMonitor, type LiveMonitorTelemetry } from './DevelopManualRecorder';
 
 const labels = {
   idle: '未待命', preparing: '正在准备待命', armed: '产线待命中',
   disarming: '正在解除待命', faulted: '产线待命故障',
 } as const;
 type Phase = keyof typeof labels;
-type Workorder = { sn: string | null; model: string | null };
+type Workorder = {
+  sn: string | null;
+  model: string | null;
+  torque: number | null;
+  torqueSource: string | null;
+  torqueStatus: string | null;
+};
 export type DevelopFactoryStation = {
   configId: string; configGeneration: string | null; plcId: string; phase: string;
   runId: string | null; runPhase: string | null; detail: string | null; workorder: Workorder | null;
 };
-type Snapshot = { phase: Phase; armId: string | null; canDisarm: boolean; canLocalCapture: boolean; detail: string | null; stations: DevelopFactoryStation[] };
+type Snapshot = {
+  phase: Phase; armId: string | null; canDisarm: boolean; canLocalCapture: boolean; detail: string | null;
+  stations: DevelopFactoryStation[]; liveMonitor: LiveMonitorTelemetry | null;
+};
 type Request = { method: 'develop.factory_arm'; params: { selections: Selection[]; startup_only?: true } }
   | { method: 'develop.factory_disarm'; params: { arm_id: string } };
 type Selection = Pick<TestConfigChoice, 'config_id' | 'config_generation'> & { plc_id?: string };
@@ -52,16 +62,28 @@ function parseStatus(value: unknown): Snapshot | null {
     const order = dictionary(row.workorder);
     if (row.workorder != null && (!row.run_id || !order
       || (order.sn !== null && optionalText(order.sn) === null)
-      || (order.model !== null && optionalText(order.model) === null))) return null;
+      || (order.model !== null && optionalText(order.model) === null)
+      || (order.torque !== undefined && order.torque !== null && (typeof order.torque !== 'number' || !Number.isFinite(order.torque)))
+      || (order.torque_source !== undefined && order.torque_source !== null && optionalText(order.torque_source) === null)
+      || (order.torque_status !== undefined && order.torque_status !== null && optionalText(order.torque_status) === null))) return null;
     seen.add(row.config_id);
     stations.push({ configId: row.config_id, configGeneration: typeof row.config_generation === 'string' ? row.config_generation : null,
       plcId: row.plc_id, phase: row.phase, runId: (row.run_id as string | null | undefined) ?? null,
       runPhase: optionalText(row.run_phase), detail: optionalText(row.detail),
-      workorder: order ? { sn: optionalText(order.sn), model: optionalText(order.model) } : null });
+      workorder: order ? {
+        sn: optionalText(order.sn),
+        model: optionalText(order.model),
+        torque: typeof order.torque === 'number' && Number.isFinite(order.torque) ? order.torque : null,
+        torqueSource: optionalText(order.torque_source),
+        torqueStatus: optionalText(order.torque_status),
+      } : null });
   }
   const canLocalCapture = status.can_local_capture === true && phase === 'armed'
     && stations.length > 0 && stations.every(station => station.phase === 'ready');
-  return { phase, armId: status.arm_id, canDisarm: status.can_disarm, canLocalCapture, detail: optionalText(status.detail), stations };
+  return {
+    phase, armId: status.arm_id, canDisarm: status.can_disarm, canLocalCapture,
+    detail: optionalText(status.detail), stations, liveMonitor: parseLiveMonitor(status.live_monitor),
+  };
 }
 
 function selectionPayload(configs: readonly FactoryConfig[]): Selection[] | null {

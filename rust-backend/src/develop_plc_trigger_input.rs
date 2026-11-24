@@ -51,6 +51,7 @@ pub(crate) struct FrozenPlcInput {
     sn: Option<u32>,
     model: Option<u32>,
     speed: Option<u32>,
+    torque: crate::develop_torque::FrozenTorqueConfig,
 }
 
 impl FrozenPlcInput {
@@ -62,6 +63,10 @@ impl FrozenPlcInput {
     /// SN STRING, model STRING and signed INT16 speed offsets respectively.
     pub(crate) fn workorder_offsets(&self) -> (Option<u32>, Option<u32>, Option<u32>) {
         (self.sn, self.model, self.speed)
+    }
+
+    pub(crate) fn torque_configured(&self) -> bool {
+        self.torque.is_configured()
     }
 
     /// `expected_generation=None` accepts the current observed generation;
@@ -191,6 +196,8 @@ impl FrozenPlcInput {
             (start, sn, model, speed)
         };
 
+        let torque = crate::develop_torque::FrozenTorqueConfig::load(conn, plc_id)?;
+
         Ok(Self {
             config_id,
             config_generation,
@@ -203,6 +210,7 @@ impl FrozenPlcInput {
             sn,
             model,
             speed,
+            torque,
         })
     }
 }
@@ -287,7 +295,7 @@ pub(crate) enum PollFailure {
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub(crate) struct ObservedWorkorder {
     /// Preserve the exact observed event; a later edge may not replace it.
     pub(crate) trigger: DetectedTrigger,
@@ -297,7 +305,26 @@ pub(crate) struct ObservedWorkorder {
     pub(crate) sn: Option<String>,
     pub(crate) model: Option<String>,
     pub(crate) rotation_speed: Option<i16>,
+    pub(crate) torque: Option<f32>,
+    pub(crate) torque_source: Option<String>,
+    pub(crate) torque_status: Option<String>,
 }
+
+impl PartialEq for ObservedWorkorder {
+    fn eq(&self, other: &Self) -> bool {
+        self.trigger == other.trigger
+            && self.config_id == other.config_id
+            && self.plc_id == other.plc_id
+            && self.sn == other.sn
+            && self.model == other.model
+            && self.rotation_speed == other.rotation_speed
+            && self.torque.map(f32::to_bits) == other.torque.map(f32::to_bits)
+            && self.torque_source == other.torque_source
+            && self.torque_status == other.torque_status
+    }
+}
+
+impl Eq for ObservedWorkorder {}
 
 pub(crate) struct TriggerReader {
     plan: FrozenPlcInput,
@@ -423,6 +450,13 @@ impl TriggerReader {
                     Some(i16::from_be_bytes([data[0], data[1]]))
                 }
             };
+            let observed_torque = crate::develop_torque::resolve_torque(
+                io,
+                self.plan.db,
+                &self.plan.torque,
+                sn.as_deref(),
+                model.as_deref(),
+            )?;
             Ok(ObservedWorkorder {
                 trigger: event,
                 config_id: self.plan.config_id,
@@ -430,6 +464,9 @@ impl TriggerReader {
                 sn,
                 model,
                 rotation_speed,
+                torque: observed_torque.value,
+                torque_source: observed_torque.source,
+                torque_status: observed_torque.status,
             })
         })();
         if result.is_err() {
@@ -693,6 +730,9 @@ mod tests {
                 sn: Some("SN-A".into()),
                 model: Some("M-01".into()),
                 rotation_speed: Some(-321),
+                torque: None,
+                torque_source: None,
+                torque_status: None,
             }
         );
         assert_eq!(&io.reads[3..], &[(7, 8, 17), (7, 40, 38), (7, 90, 2)]);
@@ -813,6 +853,9 @@ mod tests {
                 sn: None,
                 model: None,
                 rotation_speed: None,
+                torque: None,
+                torque_source: None,
+                torque_status: None,
             }
         );
         assert_eq!(io.reads, vec![(8, 1, 1), (8, 1, 1)]);

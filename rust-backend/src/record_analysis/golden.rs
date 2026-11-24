@@ -95,6 +95,10 @@ impl<'a> GoldenSamples<'a> {
         target_rate: u32,
         cancelled: &impl Fn() -> bool,
     ) -> Result<(Vec<f64>, bool), AnalysisError> {
+        #[cfg(windows)]
+        if let Some(goldens) = self.develop.as_deref_mut() {
+            return goldens.load_imported_pinned(channel, config, target_rate, cancelled);
+        }
         let root = self.managed_root()?;
         #[cfg(windows)]
         {
@@ -183,7 +187,7 @@ impl<'a> GoldenSamples<'a> {
 }
 
 #[cfg(windows)]
-pub(super) fn verify_binding<'a>(
+pub(crate) fn verify_binding<'a>(
     channel: &'a Value,
     configured_rate: Option<&Value>,
     sample_rate: u32,

@@ -1,5 +1,5 @@
 import { contextBridge, ipcRenderer } from "electron";
-import type { DevelopRunAudioExportRequest } from "./export";
+import type { DevelopRunAudioExportRequest, DevelopRunDataExportRequest } from "./export";
 
 type BackendEvent = { event: string; data: unknown };
 type Reply = { ok: true; value: unknown } | { ok: false; error: { code: string; message: string; requestMayHaveBeenSent?: boolean } };
@@ -18,6 +18,7 @@ const plcSettingsMethods = new Set([
   "plc.profiles", "plc.profile_status", "plc.save_profile", "plc.delete_profile", "plc.link_status", "plc.set_link", "config.plc_status", "config.update_plc",
   "plc.process_status", "plc.process_settings", "plc.process_save", "plc.process_set_link", "plc.process_read_start", "plc.process_read_status",
   "plc.limit_status", "plc.sync_limits",
+  "plc.torque_config_get", "plc.torque_config_save", "plc.torque_rules_list", "plc.torque_rule_save", "plc.torque_rule_delete",
 ]);
 const judgmentMethods = new Set(["test.judge_manual", "test.judgment_status"]);
 const goldenMethods = new Set([
@@ -45,6 +46,9 @@ const importedAudioMethods = new Set([
 contextBridge.exposeInMainWorld("backend", {
   async exportDevelopRunAudio(request: DevelopRunAudioExportRequest): Promise<Reply> {
     return ipcRenderer.invoke("develop:export-run-audio", request);
+  },
+  async exportDevelopRunData(request: DevelopRunDataExportRequest): Promise<Reply> {
+    return ipcRenderer.invoke("develop:export-run-data", request);
   },
   async writeChartOutput(request: unknown): Promise<Reply> {
     return ipcRenderer.invoke("chart:output", request);

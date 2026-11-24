@@ -166,7 +166,7 @@ impl StationPlanSet {
                         .map_err(|_| invalid("受管音频设备编号超出范围"))?;
                     let binding = binding_lookup(&tx, id)?.ok_or((
                         "NATIVE_BINDING_REQUIRED",
-                        "请先在硬件设置确认受管输入对应的本机 CPAL 设备".into(),
+                        "请先在采集硬件中确认输入设备对应的系统设备".into(),
                     ))?;
                     validate_binding(&capture, &binding)?;
                     bindings.insert(hardware_id, binding.clone());
@@ -266,6 +266,17 @@ impl StationPlan {
         if let Some(speed) = order.rotation_speed {
             workorder.insert("rotation_speed".into(), Value::from(speed));
         }
+        if self.plc.torque_configured() {
+            if let Some(torque) = order.torque {
+                workorder.insert("torque".into(), serde_json::json!(f64::from(torque)));
+            }
+            if let Some(source) = &order.torque_source {
+                workorder.insert("torque_source".into(), serde_json::json!(source));
+            }
+            if let Some(status) = &order.torque_status {
+                workorder.insert("torque_status".into(), serde_json::json!(status));
+            }
+        }
         let mut config_snapshot = self.capture.config_snapshot.clone();
         let root = config_snapshot
             .as_object_mut()
@@ -285,6 +296,7 @@ impl StationPlan {
             spec: self.capture.spec,
             config_snapshot,
             calibration_snapshot: self.capture.calibration_snapshot.clone(),
+            frozen_output: self.capture.frozen_output.clone(),
         };
         Ok(StationRunPlan {
             plc: self.plc.clone(),
@@ -368,7 +380,7 @@ fn validate_binding(capture: &CapturePlan, binding: &NativeBinding) -> Result<()
     {
         return Err((
             "NATIVE_BINDING_STALE",
-            "CPAL 绑定与冻结的受管输入不一致".into(),
+            "输入设备绑定与已保存配置不一致".into(),
         ));
     }
     Ok(())
@@ -383,18 +395,18 @@ fn validate_source_pair(first: &NativeBinding, second: &NativeBinding) -> Result
         {
             return Err((
                 "CAPTURE_SOURCE_CONFLICT",
-                "同一 CPAL 端点的采样格式不一致".into(),
+                "同一输入设备的采样格式不一致".into(),
             ));
         }
     } else if first.host == HostKind::Asio || second.host == HostKind::Asio {
         return Err((
             "CAPTURE_SOURCE_CONFLICT",
-            "当前 ASIO 输入不能与其他端点同时驻留".into(),
+            "当前 ASIO 输入不能与其他设备同时驻留".into(),
         ));
     } else if first.host == second.host && first.device_id.eq_ignore_ascii_case(&second.device_id) {
         return Err((
             "CAPTURE_SOURCE_CONFLICT",
-            "CPAL 端点编号仅大小写不同，无法建立独立驻留源".into(),
+            "输入设备编号仅大小写不同，无法建立独立驻留源".into(),
         ));
     }
     Ok(())

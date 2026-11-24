@@ -8,8 +8,9 @@ use crate::{
     ai_runtime::{self, CommandSpec, ExecutionMode, RunError, Supervisor},
     database,
     develop_analysis_store::{requires_initial_ai, InitialAttempt, RegisteredAudio},
-    develop_capture_plan::freeze_toolchain,
+    develop_capture_plan::freeze_toolchain_for_config,
     develop_capture_recovery_rpc::AnalysisCaptureInput,
+    develop_import_analysis::VerifiedImportInput,
     develop_run_judgment::develop_uuid,
 };
 use jingchen_backend::{
@@ -162,12 +163,13 @@ pub(crate) fn preflight(
     }
     let check = || check_cancelled(cancelled);
     check()?;
+    let config_id = envelope["config"]["config_id"].as_i64();
     let (toolchain, recipe) = frozen_recipe(envelope)?;
-    check_registered_recipe(config_db, toolchain, &recipe)?;
+    check_registered_recipe(config_db, toolchain, &recipe, config_id)?;
     let package = ProgramSources::inspect(&recipe.package_dir, &|| check().is_err())
         .map_err(|cause| check().err().unwrap_or_else(|| io_error(cause)))?;
     let _pins = pin_deployment(&recipe, package, &check)?;
-    check_registered_recipe(config_db, toolchain, &recipe)?;
+    check_registered_recipe(config_db, toolchain, &recipe, config_id)?;
     check()
 }
 
@@ -343,30 +345,74 @@ fn registered_window(audio: &RegisteredAudio, envelope: &Value) -> Option<Range<
     if rate == 0.0 || start < 0.0 || end <= start || end > audio.frame_count as f64 / rate {
         return None;
     }
+    if envelope["channel_mapping"]["schema"].as_str() == Some("audio-import-map/v2") {
+        let hardware: Value = serde_json::from_str(audio.frozen_inputs().1).ok()?;
+        if let Some(proof) = hardware.get("import_artifact") {
+            let a = proof["analysis_frame_range"]["start_frame"].as_str()?.parse::<u64>().ok()?;
+            let b = proof["analysis_frame_range"]["end_frame"].as_str()?.parse::<u64>().ok()?;
+            if a >= b || b > audio.frame_count || start != a as f64 / rate || end != b as f64 / rate {
+                return None;
+            }
+            return Some(a..b);
+        }
+    }
     let start = (start * rate) as u64;
     let end = ((end * rate) as u64).min(audio.frame_count);
     (start < end).then_some(start..end)
 }
 
 #[derive(Default)]
-pub(crate) struct DevelopAiRunner {
+struct ToolchainSlot {
     supervisor: Supervisor,
     invocation: Option<InvocationPins>,
+    deployment: Option<DeploymentPins>,
+}
+
+#[derive(Default)]
+pub(crate) struct DevelopAiRunner {
+    slots: std::sync::Mutex<std::collections::BTreeMap<CommandSpec, std::sync::Arc<std::sync::Mutex<ToolchainSlot>>>>,
 }
 
 impl DevelopAiRunner {
-    /// If termination is unconfirmed, this owner retains all path and file
-    /// pins. The attempt owner must keep it alive and retry shutdown.
-    pub(crate) fn shutdown(&mut self) -> bool {
-        if !self.supervisor.shutdown() {
-            return false;
+    fn slot_for(
+        &self,
+        command: &CommandSpec,
+    ) -> std::sync::Arc<std::sync::Mutex<ToolchainSlot>> {
+        let mut slots = self
+            .slots
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        std::sync::Arc::clone(slots.entry(command.clone()).or_insert_with(|| {
+            std::sync::Arc::new(std::sync::Mutex::new(ToolchainSlot::default()))
+        }))
+    }
+
+    /// If termination is unconfirmed, that toolchain slot retains its path
+    /// and file pins. The attempt owner must keep the runner alive and retry
+    /// shutdown.
+    pub(crate) fn shutdown(&self) -> bool {
+        let slots: Vec<_> = {
+            let guard = self
+                .slots
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.values().cloned().collect()
+        };
+        let mut all_closed = true;
+        for slot in slots {
+            let mut guard = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            if guard.supervisor.shutdown() {
+                guard.invocation = None;
+                guard.deployment = None;
+            } else {
+                all_closed = false;
+            }
         }
-        self.invocation = None;
-        true
+        all_closed
     }
 
     pub(crate) fn execute(
-        &mut self,
+        &self,
         config_db: &Path,
         runs_root: &Path,
         source: &mut AnalysisCaptureInput,
@@ -375,12 +421,107 @@ impl DevelopAiRunner {
         cancelled: impl Fn() -> bool + Send + Sync,
     ) -> Result<DevelopAiResult> {
         let started = Instant::now();
-        let check = || check_budget(started, remaining, &cancelled);
-        check()?;
-        if !self.shutdown() {
-            return Err(stop_pending());
+        let frozen = FrozenDevelopAnalysis::decode(
+            source.pcm_facts(),
+            source.config_json(),
+            source.calibration_json(),
+        )
+        .map_err(|cause| error("ANALYSIS_AI_SOURCE", cause.to_string()))?;
+        let envelope = self.prepare_invocation(
+            started,
+            remaining,
+            attempt,
+            source.registered_audio(),
+            source.config_json(),
+            &cancelled,
+        )?;
+        let audio_digest = source
+            .verified_pcm_digest(&|| check_budget(started, remaining, &cancelled).is_err())
+            .map_err(|cause| {
+                check_budget(started, remaining, &cancelled)
+                    .err()
+                    .unwrap_or(cause)
+            })?;
+        let (audio_anchor, audio_pin) = pin_specimen(source)?;
+        let specimen = Specimen::new(&attempt.audio, &envelope, frozen.frame_range())?;
+        self.run_prepared(
+            started,
+            remaining,
+            config_db,
+            runs_root,
+            attempt,
+            &envelope,
+            specimen,
+            &audio_digest.sha256,
+            audio_anchor,
+            audio_pin,
+            cancelled,
+        )
+    }
+
+    pub(crate) fn execute_imported(
+        &self,
+        config_db: &Path,
+        runs_root: &Path,
+        source: &mut VerifiedImportInput,
+        attempt: &InitialAttempt,
+        remaining: Duration,
+        cancelled: impl Fn() -> bool + Send + Sync,
+    ) -> Result<DevelopAiResult> {
+        let started = Instant::now();
+        let envelope = self.prepare_invocation(
+            started,
+            remaining,
+            attempt,
+            &attempt.audio,
+            source.registration.frozen_inputs().0,
+            &cancelled,
+        )?;
+        if attempt.audio.source_identity.strip_prefix("sha256:")
+            != Some(source.registration.full_wav_sha256.as_str())
+        {
+            return Err(error(
+                "ANALYSIS_AI_SOURCE",
+                "离线导入 WAV 摘要与冻结尝试不一致",
+            ));
         }
-        if &attempt.audio != source.registered_audio()
+        let digest = decode_sha256_hex(&source.registration.full_wav_sha256)?;
+        let verified_path = source
+            .verified_wav_path()
+            .map_err(|(_, detail)| error("ANALYSIS_AI_SOURCE", detail))?;
+        let (audio_anchor, audio_pin) =
+            pin_verified_file(&attempt.audio.final_path, &verified_path)?;
+        let specimen = Specimen::new(
+            &attempt.audio,
+            &envelope,
+            source.frame_range.start_frame..source.frame_range.end_frame,
+        )?;
+        self.run_prepared(
+            started,
+            remaining,
+            config_db,
+            runs_root,
+            attempt,
+            &envelope,
+            specimen,
+            &digest,
+            audio_anchor,
+            audio_pin,
+            cancelled,
+        )
+    }
+
+    fn prepare_invocation(
+        &self,
+        started: Instant,
+        remaining: Duration,
+        attempt: &InitialAttempt,
+        registered: &RegisteredAudio,
+        config_json: &str,
+        cancelled: &(impl Fn() -> bool + Send + Sync),
+    ) -> Result<Value> {
+        check_budget(started, remaining, cancelled)?;
+        if &attempt.audio != registered
             || !develop_uuid(&attempt.attempt_id)
             || !develop_uuid(&attempt.audio.run_id)
             || !develop_uuid(&attempt.audio.audio_id)
@@ -390,23 +531,32 @@ impl DevelopAiRunner {
                 "AI 执行与原运行、录音或尝试不一致",
             ));
         }
-        let frozen = FrozenDevelopAnalysis::decode(
-            source.pcm_facts(),
-            source.config_json(),
-            source.calibration_json(),
-        )
-        .map_err(|cause| error("ANALYSIS_AI_SOURCE", cause.to_string()))?;
-        let envelope: Value = serde_json::from_str(source.config_json())
-            .map_err(|_| error("ANALYSIS_AI_CONFIG", "冻结的 AI 配置 JSON 无效"))?;
-        let (toolchain, recipe) = frozen_recipe(&envelope)?;
-        check_registered_recipe(config_db, toolchain, &recipe)?;
+        serde_json::from_str(config_json)
+            .map_err(|_| error("ANALYSIS_AI_CONFIG", "冻结的 AI 配置 JSON 无效"))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_prepared(
+        &self,
+        started: Instant,
+        remaining: Duration,
+        config_db: &Path,
+        runs_root: &Path,
+        attempt: &InitialAttempt,
+        envelope: &Value,
+        specimen: Specimen,
+        audio_digest: &[u8; 32],
+        audio_anchor: AnchoredDirectory,
+        audio_pin: File,
+        cancelled: impl Fn() -> bool + Send + Sync,
+    ) -> Result<DevelopAiResult> {
+        let check = || check_budget(started, remaining, &cancelled);
+        check()?;
+        let config_id = envelope["config"]["config_id"].as_i64();
+        let (toolchain, recipe) = frozen_recipe(envelope)?;
+        check_registered_recipe(config_db, toolchain, &recipe, config_id)?;
         let threshold = configured_threshold(&recipe.params)?;
-        let audio_digest = source
-            .verified_pcm_digest(&|| check().is_err())
-            .map_err(|cause| check().err().unwrap_or(cause))?;
-        let (audio_anchor, audio_pin) = pin_specimen(source)?;
-        let specimen = Specimen::new(&attempt.audio, &envelope, frozen.frame_range())?;
-        let request = specimen.request(attempt, &envelope, &recipe, &audio_digest.sha256)?;
+        let request = specimen.request(attempt, envelope, &recipe, audio_digest)?;
         check_size(&request, "AI 请求超出 256 KiB")?;
         check()?;
         let (work_dir, work_anchor) = create_work_dir(runs_root, &attempt.attempt_id)?;
@@ -417,26 +567,42 @@ impl DevelopAiRunner {
             .map_err(|cause| check().err().unwrap_or_else(|| io_error(cause)))?;
         let (command, mut deployment) = pin_deployment(&recipe, package, &check)?;
         let deployment_sha256 = deployment.digest(&check)?;
-        check_registered_recipe(config_db, toolchain, &recipe)?;
+        check_registered_recipe(config_db, toolchain, &recipe, config_id)?;
         check()?;
-        self.invocation = Some(InvocationPins {
-            _audio_anchor: audio_anchor,
-            _audio: audio_pin,
-            _work_anchor: work_anchor,
-            _deployment: deployment,
-        });
-        let timeout = recipe
-            .timeout()?
-            .min(remaining.saturating_sub(started.elapsed()));
-        let outcome = self
-            .supervisor
-            .run(&command, &work_dir, &request, timeout, &cancelled);
-        // Transfer the pins to this scope until the diagnostics have been
-        // saved. An unconfirmed process tree keeps all its pins.
-        if !self.supervisor.shutdown() {
-            return Err(stop_pending());
-        }
-        let _pins = self.invocation.take();
+        let slot_handle = self.slot_for(&command);
+        let (outcome, _pins) = {
+            let mut slot = slot_handle
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if (slot.invocation.is_some()
+                || (slot.deployment.is_some() && !slot.supervisor.has_resident(&command)))
+                && !slot.supervisor.shutdown()
+            {
+                return Err(stop_pending());
+            }
+            slot.invocation = Some(InvocationPins {
+                _audio_anchor: audio_anchor,
+                _audio: audio_pin,
+                _work_anchor: work_anchor,
+            });
+            slot.deployment = Some(deployment);
+            let timeout = recipe
+                .timeout()?
+                .min(remaining.saturating_sub(started.elapsed()));
+            let outcome = slot
+                .supervisor
+                .run(&command, &work_dir, &request, timeout, &cancelled);
+            let keep_resident = recipe.execution_mode == ExecutionMode::Resident
+                && outcome.response.is_ok()
+                && slot.supervisor.has_resident(&command);
+            if !keep_resident {
+                if !slot.supervisor.shutdown() {
+                    return Err(stop_pending());
+                }
+                slot.deployment = None;
+            }
+            (outcome, slot.invocation.take())
+        };
         write_diagnostic(
             &work_dir.join("transport.json"),
             &json!({
@@ -458,7 +624,8 @@ impl DevelopAiRunner {
             &response,
             attempt,
             &recipe,
-            AiExecutionEvidence::new(attempt, &specimen, &audio_digest.sha256),
+            &specimen,
+            AiExecutionEvidence::new(attempt, &specimen, audio_digest),
             threshold,
             deployment_sha256,
             &work_dir,
@@ -489,15 +656,21 @@ impl Recipe {
     }
 }
 
-fn check_registered_recipe(config_db: &Path, frozen: &Value, recipe: &Recipe) -> Result<()> {
+fn check_registered_recipe(
+    config_db: &Path,
+    frozen: &Value,
+    recipe: &Recipe,
+    config_id: Option<i64>,
+) -> Result<()> {
     let timeout_ms = recipe.timeout()?.as_millis() as i64;
     let mut db = database::open_configuration(config_db, true)
         .map_err(|cause| error("ANALYSIS_AI_CONFIG", cause))?;
     let tx = db.transaction().map_err(io_error)?;
-    // `freeze_toolchain` verifies the current registered recipe while taking
-    // the effective timeout from the accepted run, not a mutable binding.
-    let current = freeze_toolchain(&tx, &recipe.toolchain_id, Some(timeout_ms))
-        .map_err(|cause| error("ANALYSIS_AI_REVISION", cause))?;
+    // `freeze_toolchain_for_config` verifies the current registered recipe while
+    // taking the effective timeout from the accepted run, not a mutable binding.
+    let current =
+        freeze_toolchain_for_config(&tx, &recipe.toolchain_id, Some(timeout_ms), config_id)
+            .map_err(|cause| error("ANALYSIS_AI_REVISION", cause))?;
     if &current != frozen {
         return Err(error(
             "ANALYSIS_AI_REVISION",
@@ -510,6 +683,7 @@ fn check_registered_recipe(config_db: &Path, frozen: &Value, recipe: &Recipe) ->
 
 struct Specimen {
     columns: Vec<u16>,
+    wav_channels: Vec<u16>,
     frames: Range<u64>,
     offset_ms: u64,
     duration_ms: u64,
@@ -517,12 +691,46 @@ struct Specimen {
 
 impl Specimen {
     fn new(audio: &RegisteredAudio, envelope: &Value, frames: Range<u64>) -> Result<Self> {
-        let columns: Vec<u16> =
-            serde_json::from_value(envelope["channel_mapping"]["channel_order"].clone())
+        let mapping = &envelope["channel_mapping"];
+        let schema = mapping["schema"].as_str();
+        let (columns, wav_channels, imported) = if schema == Some("audio-import-map/v2") {
+            let assignments = mapping["assignments"]
+                .as_array()
+                .ok_or_else(|| error("ANALYSIS_AI_SOURCE", "无法核对离线导入 AI 通道映射"))?;
+            let mut pairs = Vec::new();
+            let mut seen_wav = HashSet::new();
+            let mut seen_cfg = HashSet::new();
+            for row in assignments {
+                let wav_ch = row["wav_channel_index"]
+                    .as_u64()
+                    .and_then(|v| u16::try_from(v).ok())
+                    .filter(|&v| v < audio.channel_count && seen_wav.insert(v))
+                    .ok_or_else(|| error("ANALYSIS_AI_SOURCE", "离线导入 AI 试样 WAV 通道无效"))?;
+                if row["mode"].as_str() == Some("config") {
+                    let cfg_ch = row["channel_index"]
+                        .as_u64()
+                        .and_then(|v| u16::try_from(v).ok())
+                        .filter(|&v| seen_cfg.insert(v))
+                        .ok_or_else(|| error("ANALYSIS_AI_SOURCE", "离线导入 AI 目标通道无效"))?;
+                    pairs.push((wav_ch, cfg_ch));
+                }
+            }
+            if pairs.is_empty() {
+                return Err(error("ANALYSIS_AI_SOURCE", "离线导入没有可送入 AI 的映射通道"));
+            }
+            pairs.sort_unstable_by_key(|&(wav_ch, _)| wav_ch);
+            let wav_channels = pairs.iter().map(|&(w, _)| w).collect();
+            let columns = pairs.into_iter().map(|(_, c)| c).collect();
+            (columns, wav_channels, true)
+        } else {
+            let columns: Vec<u16> = serde_json::from_value(mapping["channel_order"].clone())
                 .map_err(|_| error("ANALYSIS_AI_SOURCE", "无法核对 AI 试样声道映射"))?;
-        if columns.len() != usize::from(audio.channel_count) {
-            return Err(error("ANALYSIS_AI_SOURCE", "AI 试样声道与原录音不一致"));
-        }
+            if columns.len() != usize::from(audio.channel_count) {
+                return Err(error("ANALYSIS_AI_SOURCE", "AI 试样声道与原录音不一致"));
+            }
+            let wav_channels: Vec<u16> = (0..columns.len() as u16).collect();
+            (columns, wav_channels, false)
+        };
         let start = envelope["analysis"]["window_start_seconds"]
             .as_f64()
             .ok_or_else(window_error)?;
@@ -531,6 +739,19 @@ impl Specimen {
             .ok_or_else(window_error)?;
         let offset_ms = rounded_ms(start)?;
         let duration_ms = rounded_ms(end - start)?;
+        if imported {
+            if frames.start >= frames.end || frames.end > audio.frame_count || audio.sample_rate_hz == 0 {
+                return Err(window_error());
+            }
+            let duration_ms = duration_ms.max(1);
+            return Ok(Self {
+                columns,
+                wav_channels,
+                frames,
+                offset_ms,
+                duration_ms,
+            });
+        }
         let rate = f64::from(audio.sample_rate_hz);
         let wire_start = offset_ms as f64 / 1000.0;
         let wire_duration = duration_ms as f64 / 1000.0;
@@ -546,6 +767,7 @@ impl Specimen {
         }
         Ok(Self {
             columns,
+            wav_channels,
             frames,
             offset_ms,
             duration_ms,
@@ -564,11 +786,10 @@ impl Specimen {
             .final_path
             .to_str()
             .ok_or_else(|| error("ANALYSIS_AI_SOURCE", "原录音路径不是有效的 Unicode"))?;
-        let channels: Vec<_> = (0..self.columns.len()).collect();
         let channel_map: Vec<_> = self
-            .columns
+            .wav_channels
             .iter()
-            .enumerate()
+            .zip(&self.columns)
             .map(|(column, physical)| json!({"logical_channel":column,"source_channel":physical}))
             .collect();
         let mut window_info = json!({
@@ -584,7 +805,7 @@ impl Specimen {
             "protocol_version":1,"request_id":attempt.attempt_id,"test_run_id":audio.run_id,
             "toolchain_id":recipe.toolchain_id,"segments":[{
                 "segment_id":audio.audio_id,"role":"device_1","audio_path":logical_path,
-                "channels":channels,"source_channels":self.columns,"channel_map":channel_map,
+                "channels":self.wav_channels,"source_channels":self.columns,"channel_map":channel_map,
                 "duration_ms":self.duration_ms,"sample_rate":audio.sample_rate_hz,
                 "metadata":{"window_start_frame":self.frames.start,
                     "window_end_frame_exclusive":self.frames.end,"pcm16_sha256":hex_digest(digest)},
@@ -613,11 +834,13 @@ struct InvocationPins {
     _audio_anchor: AnchoredDirectory,
     _audio: File,
     _work_anchor: AnchoredDirectory,
-    _deployment: DeploymentPins,
 }
 
 fn pin_specimen(source: &AnalysisCaptureInput) -> Result<(AnchoredDirectory, File)> {
-    let logical = &source.registered_audio().final_path;
+    pin_verified_file(&source.registered_audio().final_path, source.verified_wav_path())
+}
+
+fn pin_verified_file(logical: &Path, verified: &Path) -> Result<(AnchoredDirectory, File)> {
     let parent = logical
         .parent()
         .ok_or_else(|| error("ANALYSIS_AI_SOURCE", "原录音没有所在目录"))?;
@@ -625,7 +848,7 @@ fn pin_specimen(source: &AnalysisCaptureInput) -> Result<(AnchoredDirectory, Fil
         .file_name()
         .ok_or_else(|| error("ANALYSIS_AI_SOURCE", "原录音缺少文件名"))?;
     let anchor = AnchoredDirectory::open(parent).map_err(io_error)?;
-    if anchor.resolved_guid_directory().join(leaf) != source.verified_wav_path() {
+    if anchor.resolved_guid_directory().join(leaf) != verified {
         return Err(error(
             "ANALYSIS_AI_SOURCE",
             "AI 使用的原录音路径已偏离持锁文件",
@@ -633,8 +856,21 @@ fn pin_specimen(source: &AnalysisCaptureInput) -> Result<(AnchoredDirectory, Fil
     }
     // Keep an independent read-only handle through child teardown. The
     // original recovery handle is still pinned while this handle is opened.
-    let pin = pin_file(source.verified_wav_path())?;
+    let pin = pin_file(verified)?;
     Ok((anchor, pin))
+}
+
+fn decode_sha256_hex(hex_str: &str) -> Result<[u8; 32]> {
+    if !is_sha256(hex_str) {
+        return Err(error("ANALYSIS_AI_SOURCE", "离线导入 WAV 摘要格式无效"));
+    }
+    let mut out = [0u8; 32];
+    for (idx, chunk) in hex_str.as_bytes().chunks_exact(2).enumerate() {
+        let pair = std::str::from_utf8(chunk).map_err(|_| error("ANALYSIS_AI_SOURCE", "摘要无效"))?;
+        out[idx] = u8::from_str_radix(pair, 16)
+            .map_err(|_| error("ANALYSIS_AI_SOURCE", "离线导入 WAV 摘要无效"))?;
+    }
+    Ok(out)
 }
 
 fn create_work_dir(root: &Path, attempt_id: &str) -> Result<(PathBuf, AnchoredDirectory)> {
@@ -843,6 +1079,7 @@ fn parse_response(
     response: &Value,
     attempt: &InitialAttempt,
     recipe: &Recipe,
+    specimen: &Specimen,
     evidence: AiExecutionEvidence,
     configured: Option<f64>,
     deployment_sha256: String,
@@ -901,8 +1138,14 @@ fn parse_response(
         .map(|channel| {
             channel
                 .as_u64()
-                .and_then(|index| usize::try_from(index).ok())
-                .and_then(|index| evidence.channel_order.get(index).copied())
+                .and_then(|reported| u16::try_from(reported).ok())
+                .and_then(|reported| {
+                    specimen
+                        .wav_channels
+                        .iter()
+                        .position(|&wav_ch| wav_ch == reported)
+                })
+                .and_then(|pos| evidence.channel_order.get(pos).copied())
                 .ok_or_else(|| error("ANALYSIS_AI_PROTOCOL", "AI 报告了未参与本次试样的声道"))
         })
         .transpose()?;
@@ -1147,7 +1390,9 @@ mod tests {
             params![entrypoint,package.to_str().unwrap(),mode.as_str().unwrap(),timeout_ms,tool_params])
             .unwrap();
         let tx = config.transaction().unwrap();
-        let recipe = freeze_toolchain(&tx, "local-mock", Some(timeout_ms)).unwrap();
+        let recipe =
+            crate::develop_capture_plan::freeze_toolchain(&tx, "local-mock", Some(timeout_ms))
+                .unwrap();
         tx.commit().unwrap();
         (config_db, recipe)
     }
@@ -1161,6 +1406,15 @@ mod tests {
         toolchain: Value,
         average_lower: Option<f64>,
     ) -> (AnalysisCaptureInput, InitialAttempt) {
+        native_fixture_with_config(root, toolchain, average_lower, 32)
+    }
+
+    fn native_fixture_with_config(
+        root: &Path,
+        toolchain: Value,
+        average_lower: Option<f64>,
+        config_id: i64,
+    ) -> (AnalysisCaptureInput, InitialAttempt) {
         let run_db = root.join("run_v2.db");
         let db = Connection::open(&run_db).unwrap();
         db.execute_batch("PRAGMA application_id=1245924688; PRAGMA user_version=2;
@@ -1173,7 +1427,7 @@ mod tests {
                 duration_ms INTEGER, byte_size INTEGER, closed_verified_at TEXT, created_at TEXT);
             CREATE TABLE analysis_attempt (attempt_id TEXT PRIMARY KEY);").unwrap();
         let mut config = json!({"schema":"analysis-input/v1","workorder":{"sn":"synthetic"},
-            "config":{"config_id":32,"config_name":"fixture","input_hardware_device_id":42,
+            "config":{"config_id":config_id,"config_name":"fixture","input_hardware_device_id":42,
                 "input_device_samplerate":48000,"selected_channels":[7,2],
                 "channels":[{"channel_index":7},{"channel_index":2}]},
             "channel_mapping":{"schema":"audio-channel-map/v1","channel_order":[7,2]},
@@ -1225,14 +1479,15 @@ mod tests {
         writer.seal_complete().unwrap();
         drop(writer);
         db.execute(
-            "INSERT INTO run VALUES(?1,'CAPTURED','MANUAL','ACTIVE',0,32,42,?2,?3,?4)",
+            "INSERT INTO run VALUES(?1,'CAPTURED','MANUAL','ACTIVE',0,?5,42,?2,?3,?4)",
             params![
                 RUN,
                 config.to_string(),
                 json!({"managed_input":hardware,"native_binding":binding,
                 "capture_artifacts":identity})
                 .to_string(),
-                calibration.to_string()
+                calibration.to_string(),
+                config_id
             ],
         )
         .unwrap();
@@ -1303,6 +1558,7 @@ mod tests {
                 response,
                 &attempt,
                 &recipe,
+                &specimen,
                 AiExecutionEvidence::new(&attempt, &specimen, &[1; 32]),
                 threshold,
                 "digest".into(),
@@ -1370,6 +1626,7 @@ mod tests {
                     }}),
                     &attempt,
                     &recipe,
+                    &specimen,
                     AiExecutionEvidence::new(&attempt, &specimen, &digest),
                     None,
                     "b".repeat(64),
@@ -1516,7 +1773,7 @@ for line in sys.stdin:
             preflight(&config_db, &old_recipe, &|| false).unwrap_err().0,
             "ANALYSIS_AI_REVISION"
         );
-        let mut worker = DevelopAiRunner::default();
+        let worker = DevelopAiRunner::default();
         let result = worker
             .execute(
                 &config_db,
@@ -1608,6 +1865,7 @@ for line in sys.stdin:
                 &json!({"protocol_version":1,"request_id":ATTEMPT,"ai_result":result}),
                 &attempt,
                 &recipe,
+                &specimen,
                 AiExecutionEvidence::new(&attempt, &specimen, &[1; 32]),
                 threshold,
                 "digest".into(),
@@ -1708,7 +1966,7 @@ sys.exit(5 if suffix == 'abc2' else 0)
         let runs_root = root.path().join("ai_runs");
         preflight(&config_db, &envelope, &|| false).unwrap();
         assert!(!runs_root.exists());
-        let mut worker = DevelopAiRunner::default();
+        let worker = DevelopAiRunner::default();
         let result = worker
             .execute(
                 &config_db,
@@ -1794,5 +2052,155 @@ sys.exit(5 if suffix == 'abc2' else 0)
             }
             assert!(worker.shutdown());
         }
+    }
+
+    fn resolve_test_python() -> PathBuf {
+        if let Some(explicit) = std::env::var_os("JINGCHEN_AI_TEST_PYTHON") {
+            let path = PathBuf::from(explicit);
+            if path.is_file() {
+                return path;
+            }
+        }
+        let dirs = std::env::var_os("PATH").unwrap_or_default();
+        for dir in std::env::split_paths(&dirs) {
+            for name in ["python.exe", "python3", "python"] {
+                let candidate = dir.join(name);
+                if candidate.is_file() {
+                    return candidate;
+                }
+            }
+        }
+        panic!("Python interpreter required for develop_ai_analysis resident test");
+    }
+
+    #[test]
+    fn concurrent_warm_dual_toolchains_reuse_distinct_pids_and_respect_binding_threshold() {
+        let root = tempfile::tempdir().unwrap();
+        let pkg_a = root.path().join("prog_a");
+        let pkg_b = root.path().join("prog_b");
+        fs::create_dir(&pkg_a).unwrap();
+        fs::create_dir(&pkg_b).unwrap();
+        let script = r#"
+import json, os, sys, time
+for line in sys.stdin:
+    msg = json.loads(line)
+    req = msg['request']
+    time.sleep(0.05)
+    seg = req['segments'][0]
+    resp = {
+        'protocol_version': 1,
+        'request_id': req['request_id'],
+        'test_run_id': req['test_run_id'],
+        'audio_id': seg['segment_id'],
+        'ai_result': {
+            'ai_label': 'NG',
+            'score': 0.65,
+            'extra': {'channel_index': 0, 'pid': os.getpid()},
+        },
+    }
+    sys.stdout.write(json.dumps({
+        'message_type': 'result',
+        'request_id': req['request_id'],
+        'response': resp,
+    }) + '\n')
+    sys.stdout.flush()
+"#;
+        fs::write(pkg_a.join("mock_a.py"), script).unwrap();
+        fs::write(pkg_b.join("mock_b.py"), script).unwrap();
+        let python = resolve_test_python();
+        let cmd_a =
+            ai_runtime::command_line(&[python.clone().into_os_string(), "-I".into(), "mock_a.py".into()])
+                .unwrap();
+        let cmd_b =
+            ai_runtime::command_line(&[python.into_os_string(), "-I".into(), "mock_b.py".into()])
+                .unwrap();
+        let entry_a = String::from_utf16(&cmd_a[..cmd_a.len() - 1]).unwrap();
+        let entry_b = String::from_utf16(&cmd_b[..cmd_b.len() - 1]).unwrap();
+
+        let config_db = root.path().join("config.db");
+        let mut cfg = Connection::open(&config_db).unwrap();
+        cfg.execute_batch(
+            "CREATE TABLE managed_audio_input_table(hardware_id INTEGER);
+            CREATE TABLE test_config_table(config_id INTEGER,config_name TEXT);
+            CREATE TABLE channel_config_table(channel_config_id INTEGER,config_id INTEGER,channel_index INTEGER);
+            CREATE TABLE test_config_ai_binding_table(binding_id INTEGER,config_id INTEGER,enabled INTEGER,toolchain_id TEXT,timeout_ms INTEGER,params_json TEXT);
+            CREATE TABLE users_table(user_name TEXT,access_level TEXT,password TEXT);
+            CREATE TABLE ai_toolchain_table(toolchain_id TEXT, enabled INTEGER, entrypoint TEXT, package_dir TEXT,
+                execution_mode TEXT, protocol_version INTEGER, default_timeout_ms INTEGER,
+                params_json TEXT, version TEXT, updated_time TEXT);
+            INSERT INTO test_config_ai_binding_table VALUES(1,1,1,'tool-a',5000,'{\"decision_threshold\":0.75}');
+            INSERT INTO test_config_ai_binding_table VALUES(2,2,1,'tool-b',5000,'{\"decision_threshold\":0.60}');",
+        )
+        .unwrap();
+        cfg.execute(
+            "INSERT INTO ai_toolchain_table VALUES('tool-a',1,?1,?2,'resident_process',1,5000,'{\"decision_threshold\":0.40}','1','fixture')",
+            params![entry_a, pkg_a.to_str().unwrap()],
+        )
+        .unwrap();
+        cfg.execute(
+            "INSERT INTO ai_toolchain_table VALUES('tool-b',1,?1,?2,'resident_process',1,5000,'{\"decision_threshold\":0.90}','1','fixture')",
+            params![entry_b, pkg_b.to_str().unwrap()],
+        )
+        .unwrap();
+        let tx = cfg.transaction().unwrap();
+        let recipe_a =
+            freeze_toolchain_for_config(&tx, "tool-a", Some(5000), Some(1)).unwrap();
+        let recipe_b =
+            freeze_toolchain_for_config(&tx, "tool-b", Some(5000), Some(2)).unwrap();
+        tx.commit().unwrap();
+        assert_eq!(recipe_a["params"]["decision_threshold"], json!(0.75));
+        assert_eq!(recipe_b["params"]["decision_threshold"], json!(0.6));
+
+        let build_fixture = |dir: &Path, cfg_id: i64, recipe: Value| {
+            fs::create_dir_all(dir).unwrap();
+            native_fixture_with_config(dir, recipe, None, cfg_id)
+        };
+
+        let dir_a = root.path().join("run_a");
+        let dir_b = root.path().join("run_b");
+        let (mut src_a, att_a1) = build_fixture(&dir_a, 1, recipe_a);
+        let (mut src_b, att_b1) = build_fixture(&dir_b, 2, recipe_b);
+        let runs_a = root.path().join("ai_runs_a");
+        let runs_b = root.path().join("ai_runs_b");
+        fs::create_dir_all(&runs_a).unwrap();
+        fs::create_dir_all(&runs_b).unwrap();
+
+        let runner = DevelopAiRunner::default();
+        let mut run_both = |attempt_a: InitialAttempt, attempt_b: InitialAttempt| {
+            let (ra, rb) = std::thread::scope(|scope| {
+                let h1 = scope.spawn(|| {
+                    runner.execute(&config_db, &runs_a, &mut src_a, &attempt_a, Duration::from_secs(10), || false)
+                });
+                let h2 = scope.spawn(|| {
+                    runner.execute(&config_db, &runs_b, &mut src_b, &attempt_b, Duration::from_secs(10), || false)
+                });
+                (h1.join().unwrap().unwrap(), h2.join().unwrap().unwrap())
+            });
+            let resp_a: Value = serde_json::from_slice(&fs::read(runs_a.join(&attempt_a.attempt_id).join("response.json")).unwrap()).unwrap();
+            let resp_b: Value = serde_json::from_slice(&fs::read(runs_b.join(&attempt_b.attempt_id).join("response.json")).unwrap()).unwrap();
+            let pid_a = resp_a["ai_result"]["extra"]["pid"].as_u64().unwrap();
+            let pid_b = resp_b["ai_result"]["extra"]["pid"].as_u64().unwrap();
+            (ra, rb, pid_a, pid_b)
+        };
+
+        let (res_a1, res_b1, pid_a1, pid_b1) = run_both(att_a1.clone(), att_b1.clone());
+        assert_eq!(res_a1.decision, Some(AiDecision::Fail));
+        assert_eq!(res_b1.decision, Some(AiDecision::Pass));
+        assert_ne!(pid_a1, pid_b1);
+
+        let att_a2 = InitialAttempt {
+            attempt_id: "32b1c3d4-4a1e-4050-a7b0-123456789aa2".into(),
+            ..att_a1
+        };
+        let att_b2 = InitialAttempt {
+            attempt_id: "32b1c3d4-4a1e-4050-a7b0-123456789bb2".into(),
+            ..att_b1
+        };
+        let (res_a2, res_b2, pid_a2, pid_b2) = run_both(att_a2, att_b2);
+        assert_eq!(res_a2.decision, Some(AiDecision::Fail));
+        assert_eq!(res_b2.decision, Some(AiDecision::Pass));
+        assert_eq!(pid_a2, pid_a1, "tool-a resident process should remain warm");
+        assert_eq!(pid_b2, pid_b1, "tool-b resident process should remain warm");
+        assert!(runner.shutdown());
     }
 }

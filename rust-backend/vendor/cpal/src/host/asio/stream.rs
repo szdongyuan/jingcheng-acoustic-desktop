@@ -920,8 +920,10 @@ impl Device {
 
         let state = Arc::new(AtomicU8::new(StreamState::Starting as u8));
         let ever_started = Arc::new(AtomicBool::new(false));
-        let capture_integrity = CaptureIntegrityHandle::with_external(
-            sys::dispatch_fault_generation, sys::dispatch_callbacks_active,
+        let capture_integrity = CaptureIntegrityHandle::with_external_prefix(
+            sys::dispatch_fault_generation,
+            sys::dispatch_callbacks_active,
+            sys::reset_request_generation,
         );
         let mut data_callback = crate::host::monotonic_input_callback(make_data_callback(capture_integrity.clone()));
         let driver_event_callback_id = match self.add_event_callback(
@@ -953,6 +955,8 @@ impl Device {
         let current_buffer_size = buffer_size as i32;
         let mut input_sequence = InputSequence::default();
         let mut admission_epoch = 0;
+        let mut pending_clean: Option<(u64, u64)> = None;
+        let mut delivered_frames: u64 = 0;
 
         let time_base = Arc::new(TimeBase::default());
         let time_base_cb = Arc::clone(&time_base);
@@ -966,6 +970,7 @@ impl Device {
             if data_integrity.faults() != 0
                 || layout.as_ref().is_some_and(|layout| layout.reset_requested(&data_integrity))
             {
+                pending_clean = None;
                 return;
             }
             let phase = StreamState::load(&state_cb, Ordering::Acquire);
@@ -976,6 +981,7 @@ impl Device {
                             &mut admission_epoch, &data_integrity);
                     }
                 }
+                pending_clean = None;
                 return;
             }
 
@@ -983,25 +989,28 @@ impl Device {
             // callback or silently discard this buffer.
             let mut stream_lock = match asio_streams.try_lock() {
                 Ok(streams) => streams,
-                Err(_) => { data_integrity.latch(capture_integrity::OVERRUN); return; }
+                Err(_) => { pending_clean = None; data_integrity.latch(capture_integrity::OVERRUN); return; }
             };
             let asio_stream = match stream_lock.input {
                 Some(ref asio_stream) => asio_stream,
-                None => { data_integrity.latch(capture_integrity::STREAM_ERROR); return; }
+                None => { pending_clean = None; data_integrity.latch(capture_integrity::STREAM_ERROR); return; }
             };
 
             // Resize the buffer only when the driver issues a buffer size change request.
             // In normal operation this branch is never taken.
             if asio_stream.buffer_size != current_buffer_size {
+                pending_clean = None;
                 data_integrity.latch(capture_integrity::CONFIG_CHANGED);
                 return;
             }
             if let Some(layout) = &layout {
                 if !layout.matches_clock(callback_info) || !layout.matches_input(asio_stream) {
+                    pending_clean = None;
                     data_integrity.latch(capture_integrity::CONFIG_CHANGED);
                     return;
                 }
                 if phase == StreamState::Closing {
+                    pending_clean = None;
                     if let Some(monitor) = &mut monitor {
                         layout.render_monitor(monitor, stream_lock.output.as_mut(), callback_info.buffer_index, &state_cb, &data_integrity);
                     }
@@ -1010,8 +1019,17 @@ impl Device {
             }
             match input_sequence.inspect(callback_info, asio_stream.buffer_size) {
                 Ok(true) => {},
-                Ok(false) => return,
-                Err(fault) => { data_integrity.latch(fault); return; }
+                Ok(false) => { pending_clean = None; return; }
+                Err(fault) => { pending_clean = None; data_integrity.latch(fault); return; }
+            }
+            if data_integrity.faults() != 0 {
+                pending_clean = None;
+                return;
+            }
+            if let Some((prev_start, prev_end)) = pending_clean.take() {
+                // Only publish the prior period once the driver advances cleanly
+                // into this period with no intervening fault, reset, or drop.
+                data_integrity.publish_clean_through(prev_start, prev_end);
             }
 
             let hardware_input_latency = hardware_input_latency.load(Ordering::Relaxed) as usize;
@@ -1200,6 +1218,14 @@ impl Device {
                      format {:?}",
                     unsupported_format_pair
                 ),
+            }
+            let start = delivered_frames;
+            let end = start.saturating_add(asio_stream.buffer_size as u64);
+            delivered_frames = end;
+            if data_integrity.faults() == 0 && end > start {
+                pending_clean = Some((start, end));
+            } else {
+                pending_clean = None;
             }
             // Capture has already received this verified period. The monitor
             // can only touch the separately validated native output span.

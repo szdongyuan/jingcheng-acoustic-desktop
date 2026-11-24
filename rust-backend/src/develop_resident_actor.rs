@@ -5,6 +5,8 @@ use crate::develop_stream_generation;
 use crossbeam_queue::ArrayQueue;
 use jingchen_backend::audio::{DevelopCursorWindow, RetainedBlock};
 use jingchen_backend::audio_generation::ActiveAudioGeneration;
+use jingchen_backend::audio_process_lease::WasapiMonitorPermit;
+use jingchen_backend::capture_worker::LiveMonitorSender;
 use jingchen_backend::cpal_input::InputConfig;
 use jingchen_backend::develop_capture_source::{ProjectedBlock, SourceOutcome};
 use jingchen_backend::develop_resident_input::{
@@ -28,8 +30,8 @@ use std::{
 type Result<T> = std::result::Result<T, (&'static str, String)>;
 pub(crate) const MAX_RECORDINGS: usize = 6;
 const RESIDENT_BYTES: usize = 256 * 1024 * 1024;
-const QUEUE_BLOCKS: usize = 128;
-const QUEUE_BYTES: usize = 8 * 1024 * 1024;
+const QUEUE_BLOCKS: usize = 256;
+const QUEUE_BYTES: usize = 16 * 1024 * 1024;
 const RETAIN_IDLE: Duration = Duration::from_secs(20);
 const INPUT_START_TIMEOUT: Duration = Duration::from_secs(5);
 const TICK: Duration = Duration::from_millis(1);
@@ -49,7 +51,12 @@ struct SourceEntry {
 #[derive(Clone)]
 struct SourceHandle {
     state: Arc<SourceState>,
-    commands: SyncSender<Admission>,
+    commands: SyncSender<SourceCommand>,
+}
+
+enum SourceCommand {
+    Admit(Admission),
+    ShareMonitor(SyncSender<Result<WasapiMonitorPermit>>),
 }
 
 pub(crate) struct ResidentSource {
@@ -139,6 +146,7 @@ struct Admission {
     columns: Vec<u16>,
     frames: u64,
     feed: Arc<Feed>,
+    monitor: Option<LiveMonitorSender>,
     reply: SyncSender<Result<u64>>,
 }
 
@@ -146,6 +154,7 @@ struct LiveWindow {
     bounds: DevelopCursorWindow,
     columns: Vec<u16>,
     feed: Arc<Feed>,
+    monitor: Option<LiveMonitorSender>,
     stop: Option<WindowStop>,
     history: Option<AcceptedResidentTicket>,
 }
@@ -228,63 +237,102 @@ impl ResidentFleet {
         request_id: &str,
         canceled: &AtomicBool,
     ) -> Result<ResidentSource> {
-        let mut sources = self.sources.lock().map_err(worker_error)?;
-        if canceled.load(Ordering::Acquire) {
-            return Err(source_stopped());
-        }
-        sources.retain(|entry| !entry.thread.is_finished());
-        if let Some(entry) = sources.iter().find(|entry| {
-            config.host == entry.config.host && config.device_id == entry.config.device_id
-        }) {
-            if config.sample_rate != entry.config.sample_rate
-                || config.channels != entry.config.channels
-                || sample_formats != entry.sample_formats
-            {
-                return Err((
-                    "CAPTURE_SOURCE_FORMAT",
-                    "同一 CPAL 端点的驻留采样格式已改变".into(),
-                ));
+        for _ in 0..4 {
+            let mut sources = self.sources.lock().map_err(worker_error)?;
+            if canceled.load(Ordering::Acquire) {
+                return Err(source_stopped());
             }
-            return ResidentSource::retain(&entry.handle);
+            let retired_indices: Vec<usize> = sources
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, entry)| entry.thread.is_finished().then_some(idx))
+                .collect();
+            for idx in retired_indices.into_iter().rev() {
+                let entry = sources.remove(idx);
+                let _ = entry.thread.join();
+            }
+            if let Some(pos) = sources.iter().position(|entry| {
+                config.host == entry.config.host && config.device_id == entry.config.device_id
+            }) {
+                let format_matches = {
+                    let entry = &sources[pos];
+                    config.sample_rate == entry.config.sample_rate
+                        && config.channels == entry.config.channels
+                        && sample_formats == entry.sample_formats
+                };
+                if !format_matches {
+                    let in_use = sources[pos]
+                        .handle
+                        .state
+                        .lifetime
+                        .lock()
+                        .map_or(true, |lifetime| lifetime.users > 0);
+                    if in_use {
+                        return Err((
+                            "CAPTURE_SOURCE_FORMAT",
+                            "同一输入设备的驻留采样格式已改变".into(),
+                        ));
+                    }
+                    sources[pos].handle.state.retire();
+                    let retired = sources.remove(pos);
+                    drop(sources);
+                    let _ = retired.thread.join();
+                    continue;
+                }
+                match ResidentSource::retain(&sources[pos].handle) {
+                    Ok(source) => return Ok(source),
+                    Err(("CAPTURE_SOURCE_RETIRING", _)) => {
+                        let retired = sources.remove(pos);
+                        drop(sources);
+                        let _ = retired.thread.join();
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+            if sources.len() == MAX_RECORDINGS {
+                return Err(("CAPTURE_SOURCE_LIMIT", "已达到驻留声卡数量上限".into()));
+            }
+            let config = config.clone();
+            let input = config.clone();
+            let sample_formats = sample_formats.to_vec();
+            let expected_formats = sample_formats.clone();
+            let data = data.to_path_buf();
+            let request_id = request_id.to_owned();
+            let state = Arc::new(SourceState::default());
+            let (commands, receiver) = mpsc::sync_channel(MAX_RECORDINGS * 2);
+            let handle = SourceHandle {
+                state: Arc::clone(&state),
+                commands,
+            };
+            let source = ResidentSource::retain(&handle)?;
+            let memory = Arc::clone(&self.memory);
+            let thread = thread::Builder::new()
+                .name("develop-resident-input".into())
+                .spawn(move || {
+                    source_thread(
+                        data,
+                        input,
+                        expected_formats,
+                        request_id,
+                        memory,
+                        &state,
+                        receiver,
+                    )
+                })
+                .map_err(worker_error)?;
+            sources.push(SourceEntry {
+                config,
+                sample_formats,
+                handle,
+                thread,
+            });
+            return Ok(source);
         }
-        if sources.len() == MAX_RECORDINGS {
-            return Err(("CAPTURE_SOURCE_LIMIT", "已达到驻留声卡数量上限".into()));
-        }
-        let config = config.clone();
-        let input = config.clone();
-        let sample_formats = sample_formats.to_vec();
-        let expected_formats = sample_formats.clone();
-        let data = data.to_path_buf();
-        let request_id = request_id.to_owned();
-        let state = Arc::new(SourceState::default());
-        let (commands, receiver) = mpsc::sync_channel(MAX_RECORDINGS);
-        let handle = SourceHandle {
-            state: Arc::clone(&state),
-            commands,
-        };
-        let source = ResidentSource::retain(&handle)?;
-        let memory = Arc::clone(&self.memory);
-        let thread = thread::Builder::new()
-            .name("develop-resident-input".into())
-            .spawn(move || {
-                source_thread(
-                    data,
-                    input,
-                    expected_formats,
-                    request_id,
-                    memory,
-                    &state,
-                    receiver,
-                )
-            })
-            .map_err(worker_error)?;
-        sources.push(SourceEntry {
-            config,
-            sample_formats,
-            handle,
-            thread,
-        });
-        Ok(source)
+        Err((
+            "CAPTURE_SOURCE_RETIRING",
+            "驻留声卡正在关闭，请稍后再试".into(),
+        ))
     }
 
     pub(crate) fn retire(&self) {
@@ -317,6 +365,35 @@ impl ResidentFleet {
             thread::sleep(Duration::from_millis(10));
         }
         Ok(())
+    }
+
+    pub(crate) fn retire_unused(&self) {
+        let mut to_join = Vec::new();
+        {
+            let mut sources = self
+                .sources
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut idx = 0;
+            while idx < sources.len() {
+                let state = Arc::clone(&sources[idx].handle.state);
+                let mut lifetime = state
+                    .lifetime
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if lifetime.users == 0 {
+                    state.retire_under_lock(&mut lifetime);
+                    drop(lifetime);
+                    to_join.push(sources.swap_remove(idx));
+                } else {
+                    drop(lifetime);
+                    idx += 1;
+                }
+            }
+        }
+        for entry in to_join {
+            let _ = entry.thread.join();
+        }
     }
 
     pub(crate) fn join(&self) {
@@ -396,6 +473,20 @@ impl ResidentSource {
         }
     }
 
+    pub(crate) fn try_share_wasapi_monitor(&self) -> Result<WasapiMonitorPermit> {
+        let (reply, received) = mpsc::sync_channel(1);
+        self.handle
+            .commands
+            .try_send(SourceCommand::ShareMonitor(reply))
+            .map_err(|error| match error {
+                TrySendError::Full(_) => ("MONITOR_BUSY", "驻留声卡指令队列繁忙".into()),
+                TrySendError::Disconnected(_) => source_stopped(),
+            })?;
+        received
+            .recv_timeout(Duration::from_millis(500))
+            .map_err(|_| source_stopped())?
+    }
+
     pub(crate) fn attach(
         &self,
         ticket: ResidentTriggerTicket,
@@ -403,6 +494,18 @@ impl ResidentSource {
         frames: u64,
         canceled: Arc<AtomicBool>,
         writer_failed: Arc<AtomicBool>,
+    ) -> Result<ResidentWindow> {
+        self.attach_with_monitor(ticket, columns, frames, canceled, writer_failed, None)
+    }
+
+    pub(crate) fn attach_with_monitor(
+        &self,
+        ticket: ResidentTriggerTicket,
+        columns: Vec<u16>,
+        frames: u64,
+        canceled: Arc<AtomicBool>,
+        writer_failed: Arc<AtomicBool>,
+        monitor: Option<LiveMonitorSender>,
     ) -> Result<ResidentWindow> {
         let feed = Arc::new(Feed {
             blocks: ArrayQueue::new(QUEUE_BLOCKS),
@@ -418,13 +521,14 @@ impl ResidentSource {
         let (reply, received) = mpsc::sync_channel(1);
         self.handle
             .commands
-            .try_send(Admission {
+            .try_send(SourceCommand::Admit(Admission {
                 ticket,
                 columns,
                 frames,
                 feed: Arc::clone(&feed),
+                monitor,
                 reply,
-            })
+            }))
             .map_err(|error| match error {
                 TrySendError::Full(_) => ("CAPTURE_BUSY", "驻留录音指令队列已满".into()),
                 TrySendError::Disconnected(_) => source_stopped(),
@@ -507,7 +611,7 @@ fn source_thread(
     request_id: String,
     memory: Arc<ResidentMemory>,
     state: &SourceState,
-    commands: Receiver<Admission>,
+    commands: Receiver<SourceCommand>,
 ) {
     let mut windows = Vec::with_capacity(MAX_RECORDINGS);
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -588,11 +692,19 @@ fn source_thread(
         );
     }
     while let Ok(command) = commands.try_recv() {
-        let _ = command.reply.send(Err(result
+        let error = result
             .as_ref()
             .err()
             .cloned()
-            .unwrap_or_else(source_stopped)));
+            .unwrap_or_else(source_stopped);
+        match command {
+            SourceCommand::Admit(admission) => {
+                let _ = admission.reply.send(Err(error));
+            }
+            SourceCommand::ShareMonitor(reply) => {
+                let _ = reply.send(Err(error));
+            }
+        }
     }
 }
 
@@ -600,9 +712,11 @@ fn run_source(
     input: &InputConfig,
     source: &mut DevelopResidentInput,
     state: &SourceState,
-    commands: &Receiver<Admission>,
+    commands: &Receiver<SourceCommand>,
     windows: &mut Vec<LiveWindow>,
 ) -> Result<()> {
+    use std::collections::VecDeque;
+
     if state.stopping.load(Ordering::Acquire) {
         return Ok(());
     }
@@ -613,11 +727,38 @@ fn run_source(
         .live_certificate
         .store(can_certify_live, Ordering::Release);
     let mut used = false;
-    let mut deferred = None;
+    let mut pending_admits: VecDeque<Admission> = VecDeque::new();
     loop {
         let retiring = state.stopping.load(Ordering::Acquire);
-        if retiring && windows.is_empty() {
-            return Ok(());
+        if retiring {
+            while let Some(admission) = pending_admits.pop_front() {
+                let _ = admission.reply.send(Err(source_stopped()));
+            }
+            if windows.is_empty() {
+                return Ok(());
+            }
+        } else {
+            loop {
+                match commands.try_recv() {
+                    Ok(SourceCommand::ShareMonitor(reply)) => {
+                        let _ = reply.send(
+                            source
+                                .try_share_wasapi_monitor()
+                                .map_err(|detail| ("MONITOR_UNAVAILABLE", detail)),
+                        );
+                    }
+                    Ok(SourceCommand::Admit(admission)) => {
+                        pending_admits.push_back(admission);
+                    }
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        while let Some(admission) = pending_admits.pop_front() {
+                            let _ = admission.reply.send(Err(source_stopped()));
+                        }
+                        return Ok(());
+                    }
+                }
+            }
         }
         let observed = source.observe();
         if !retiring && observed.retained_frames.is_some() {
@@ -630,16 +771,14 @@ fn run_source(
             }
             drop(ready);
             for _ in 0..MAX_RECORDINGS {
-                let command = match deferred.take().map_or_else(|| commands.try_recv(), Ok) {
-                    Ok(command) => command,
-                    Err(TryRecvError::Empty) => break,
-                    Err(TryRecvError::Disconnected) => return Ok(()),
+                let Some(command) = pending_admits.pop_front() else {
+                    break;
                 };
                 match admit(input, source, windows, command)? {
                     AdmissionResult::Attached => used = true,
                     AdmissionResult::Refused => {}
                     AdmissionResult::AwaitPublication(command) => {
-                        deferred = Some(command);
+                        pending_admits.push_front(command);
                         break;
                     }
                 }
@@ -725,7 +864,7 @@ fn run_source(
                 i += 1;
             }
         }
-        if !can_certify_live && used && deferred.is_none() {
+        if !can_certify_live && used && pending_admits.is_empty() {
             if windows
                 .iter()
                 .map(|window| window_complete(source, window))
@@ -881,6 +1020,7 @@ fn admit(
         bounds,
         columns: command.columns,
         feed: command.feed,
+        monitor: command.monitor,
         stop: None,
         history,
     });
@@ -920,7 +1060,7 @@ fn stage_seed(
 
 fn fanout(
     blocks: &[RetainedBlock<'_>],
-    windows: &[LiveWindow],
+    windows: &mut [LiveWindow],
 ) -> std::result::Result<bool, String> {
     // Each queue has one producer. Once every route has space, readers can
     // only make more space. Allocate and fill all projections before publishing.
@@ -928,11 +1068,14 @@ fn fanout(
     staged
         .try_reserve_exact(blocks.len())
         .map_err(|error| error.to_string())?;
-    for block in blocks {
-        let window = windows
+    for (block_idx, block) in blocks.iter().enumerate() {
+        let Some((window_idx, window)) = windows
             .iter()
-            .find(|w| w.bounds.capture_id == block.capture_id)
-            .ok_or("窗口缺少写入路由")?;
+            .enumerate()
+            .find(|(_, w)| w.bounds.capture_id == block.capture_id)
+        else {
+            return Err("窗口缺少写入路由".into());
+        };
         let block_frames = block.sample_end - block.sample_start;
         let block_start = window.bounds.source_start + block.sample_start;
         let frames = block_frames.min(window.end_frame().saturating_sub(block_start));
@@ -966,7 +1109,10 @@ fn fanout(
             samples.extend(window.columns.iter().map(|col| frame[usize::from(*col)]));
         }
         staged.push((
-            &window.feed,
+            window_idx,
+            block_idx,
+            block_start,
+            frame_count * input_channels,
             ProjectedBlock {
                 start_frame: block_start,
                 frames,
@@ -974,8 +1120,15 @@ fn fanout(
             },
         ));
     }
-    for (feed, block) in staged {
-        push_projected(feed, block)?;
+    let observed_at = Instant::now();
+    for (window_idx, block_idx, block_start, raw_len, block) in staged {
+        let window = &mut windows[window_idx];
+        push_projected(&window.feed, block)?;
+        if let Some(monitor) = window.monitor.as_mut() {
+            if !monitor.is_stopped() {
+                monitor.publish(block_start, observed_at, &blocks[block_idx].data[..raw_len]);
+            }
+        }
     }
     Ok(true)
 }
@@ -1173,6 +1326,7 @@ mod tests {
                 writer_failed: Arc::default(),
                 abandoned: AtomicBool::new(false),
             }),
+            monitor: None,
             stop: None,
             history: None,
         }
@@ -1216,7 +1370,7 @@ mod tests {
             sample_end: 1,
             data: &[7.0, 8.0],
         };
-        assert_eq!(fanout(&[initial], &windows), Ok(true));
+        assert_eq!(fanout(&[initial], &mut windows), Ok(true));
         windows[0].feed.writer_failed.store(true, Ordering::Release);
         windows[0].seal_prefix(false, || None);
         assert!(windows[0]
@@ -1242,14 +1396,14 @@ mod tests {
                 data: &frames,
             },
         ];
-        assert_eq!(fanout(&blocks, &windows), Ok(false));
+        assert_eq!(fanout(&blocks, &mut windows), Ok(false));
         assert!(windows[1].feed.blocks.is_empty());
         let failed = ResidentWindow {
             source_start: 100,
             feed: Arc::clone(&windows[0].feed),
         };
         assert_eq!(failed.receive(None).unwrap().samples.as_ref(), &[8.0]);
-        assert_eq!(fanout(&blocks, &windows), Ok(true));
+        assert_eq!(fanout(&blocks, &mut windows), Ok(true));
         let tail = failed.receive(None).unwrap();
         assert_eq!(
             (tail.start_frame, tail.frames, tail.samples.as_ref()),
@@ -1260,5 +1414,181 @@ mod tests {
             (peer.start_frame, peer.frames, peer.samples.as_ref()),
             (103, 4, &frames[..])
         );
+    }
+
+    #[test]
+    fn idle_mismatched_format_source_is_retired_and_replaced_without_restart() {
+        let fleet = ResidentFleet::default();
+        let old_config = InputConfig {
+            host: jingchen_backend::cpal_input::HostKind::Wasapi,
+            device_id: "device-1".into(),
+            sample_rate: 44_100,
+            channels: 2,
+            max_callback_frames: 4096,
+            queue_capacity: 32,
+        };
+        let new_config = InputConfig {
+            sample_rate: 48_000,
+            channels: 4,
+            ..old_config.clone()
+        };
+        let (tx, _rx) = mpsc::sync_channel(1);
+        let old_state = Arc::new(SourceState::default());
+        let old_handle = SourceHandle {
+            state: Arc::clone(&old_state),
+            commands: tx,
+        };
+        let exited = Arc::new(AtomicBool::new(false));
+        let thread_exited = Arc::clone(&exited);
+        let worker_state = Arc::clone(&old_state);
+        let old_thread = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !worker_state.stopping.load(Ordering::Acquire) && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(5));
+            }
+            thread_exited.store(true, Ordering::Release);
+        });
+        {
+            let mut sources = fleet.sources.lock().unwrap();
+            sources.push(SourceEntry {
+                config: old_config.clone(),
+                sample_formats: vec!["F32".into()],
+                handle: old_handle,
+                thread: old_thread,
+            });
+        }
+        // Active user blocks format replacement cleanly.
+        let active_hold = {
+            let sources = fleet.sources.lock().unwrap();
+            ResidentSource::retain(&sources[0].handle).unwrap()
+        };
+        let canceled = AtomicBool::new(false);
+        assert_eq!(
+            fleet
+                .source(&Path::new("unused"), &new_config, &["F32".into()], "req-1", &canceled)
+                .err()
+                .unwrap()
+                .0,
+            "CAPTURE_SOURCE_FORMAT"
+        );
+        assert!(!exited.load(Ordering::Acquire));
+
+        // Dropping the user makes the source idle; requesting new format retires & joins it,
+        // then attempts opening the replacement (pre-canceled before hardware open).
+        drop(active_hold);
+        let (tx2, _rx2) = mpsc::sync_channel(1);
+        let idle_state = Arc::new(SourceState::default());
+        let idle_exited = Arc::new(AtomicBool::new(false));
+        let idle_flag = Arc::clone(&idle_exited);
+        let idle_worker_state = Arc::clone(&idle_state);
+        let idle_thread = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !idle_worker_state.stopping.load(Ordering::Acquire) && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(5));
+            }
+            idle_flag.store(true, Ordering::Release);
+        });
+        {
+            let mut sources = fleet.sources.lock().unwrap();
+            let old = std::mem::replace(
+                &mut sources[0],
+                SourceEntry {
+                    config: old_config,
+                    sample_formats: vec!["F32".into()],
+                    handle: SourceHandle {
+                        state: Arc::clone(&idle_state),
+                        commands: tx2,
+                    },
+                    thread: idle_thread,
+                },
+            );
+            old_state.retire();
+            drop(sources);
+            let _ = old.thread.join();
+        }
+        // Pre-seed a new replacement entry or verify idle retirement ran when formats mismatched:
+        let canceled_after = AtomicBool::new(true);
+        // First confirm when not canceled it proceeds past CAPTURE_SOURCE_FORMAT check:
+        // Replace old idle source via an active worker that exits on stopping, while passing
+        // non-canceled flag? Wait: spawning source_thread in unit tests tries real WASAPI open,
+        // which works or fails cleanly, AND either way it must NOT return CAPTURE_SOURCE_FORMAT
+        // and MUST have retired & joined idle_thread!
+        let err_or_ok = fleet.source(
+            Path::new("C:\\nonexistent"),
+            &new_config,
+            &["F32".into()],
+            "req-2",
+            &AtomicBool::new(false),
+        );
+        assert!(idle_exited.load(Ordering::Acquire));
+        if let Err((code, _)) = err_or_ok {
+            assert_ne!(code, "CAPTURE_SOURCE_FORMAT");
+        }
+        let _ = canceled_after;
+        fleet.join();
+    }
+
+    #[test]
+    fn retire_unused_skips_active_user_and_retires_idle_source() {
+        let fleet = ResidentFleet::default();
+        let make_entry = |device_id: &str| {
+            let config = InputConfig {
+                host: jingchen_backend::cpal_input::HostKind::Wasapi,
+                device_id: device_id.into(),
+                sample_rate: 48_000,
+                channels: 2,
+                max_callback_frames: 4096,
+                queue_capacity: 32,
+            };
+            let (tx, _rx) = mpsc::sync_channel(1);
+            let state = Arc::new(SourceState::default());
+            let exited = Arc::new(AtomicBool::new(false));
+            let worker_state = Arc::clone(&state);
+            let worker_exited = Arc::clone(&exited);
+            let thread = thread::spawn(move || {
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while !worker_state.stopping.load(Ordering::Acquire) && Instant::now() < deadline {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                worker_exited.store(true, Ordering::Release);
+            });
+            let entry = SourceEntry {
+                config,
+                sample_formats: vec!["F32".into()],
+                handle: SourceHandle {
+                    state: Arc::clone(&state),
+                    commands: tx,
+                },
+                thread,
+            };
+            (entry, state, exited)
+        };
+
+        let (active_entry, active_state, active_exited) = make_entry("device-active");
+        let (idle_entry, idle_state, idle_exited) = make_entry("device-idle");
+        let active_hold = ResidentSource::retain(&active_entry.handle).unwrap();
+        {
+            let mut sources = fleet.sources.lock().unwrap();
+            sources.push(active_entry);
+            sources.push(idle_entry);
+        }
+
+        fleet.retire_unused();
+
+        assert!(idle_state.stopping.load(Ordering::Acquire));
+        assert!(idle_exited.load(Ordering::Acquire));
+        assert!(!active_state.stopping.load(Ordering::Acquire));
+        assert!(!active_exited.load(Ordering::Acquire));
+        {
+            let sources = fleet.sources.lock().unwrap();
+            assert_eq!(sources.len(), 1);
+            assert_eq!(sources[0].config.device_id, "device-active");
+        }
+
+        drop(active_hold);
+        fleet.retire_unused();
+        assert!(active_state.stopping.load(Ordering::Acquire));
+        assert!(active_exited.load(Ordering::Acquire));
+        assert!(fleet.sources.lock().unwrap().is_empty());
     }
 }
