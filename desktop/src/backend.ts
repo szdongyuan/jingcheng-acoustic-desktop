@@ -18,6 +18,10 @@ export type RecordDeletionMethod = 'records.delete_prepare' | 'records.delete_st
 export type ConfigDeletionMethod = 'config.delete_prepare' | 'config.delete' | 'config.delete_status';
 export type ManualCaptureMethod = 'test.start_manual' | 'test.start_scan' | 'test.stop_manual' | 'test.capture_status' | 'test.partial_analysis_status';
 export type CalibrationMethod = 'devices.calibration_start' | 'devices.calibration_status' | 'devices.calibration_cancel' | 'devices.calibration_apply';
+export type ManagedHardwareMethod = CalibrationMethod | 'devices.managed_inputs' | 'devices.register_managed_input'
+  | 'devices.rename_managed_input' | 'devices.remove_managed_input' | 'devices.save_managed_calibration'
+  | 'devices.native_binding' | 'devices.bind_native_input' | 'devices.enumerate' | 'devices.channel_workbench_get'
+  | 'devices.channel_workbench_save' | 'devices.dyblue_endpoints_get' | 'devices.dyblue_endpoints_save';
 export type FactoryMethod = 'factory.status' | 'factory.arm' | 'factory.disarm';
 export type PlcSettingsMethod = 'plc.profiles' | 'plc.profile_status' | 'plc.save_profile' | 'plc.delete_profile'
   | 'plc.link_status' | 'plc.set_link' | 'config.plc_status' | 'config.update_plc'
@@ -67,6 +71,7 @@ declare global {
       invokeHistoricalReport?(method: HistoricalReportMethod | 'records.report_save', params: Record<string, unknown>): Promise<unknown>;
       invokeManualCapture?(method: ManualCaptureMethod, params?: Record<string, unknown>): Promise<unknown>;
       invokeCalibration?(method: CalibrationMethod, params?: Record<string, unknown>): Promise<unknown>;
+      invokeManagedHardware?(method: ManagedHardwareMethod, params?: Record<string, unknown>): Promise<unknown>;
       invokeFactory?(method: FactoryMethod, params?: Record<string, unknown>): Promise<unknown>;
       invokePlcSettings?(method: PlcSettingsMethod, params?: Record<string, unknown>): Promise<unknown>;
       invokeJudgment?(method: JudgmentMethod, params?: Record<string, unknown>): Promise<unknown>;
@@ -154,6 +159,53 @@ export function invokeManualCapture(method: ManualCaptureMethod, params: Record<
 export function invokeCalibration(method: CalibrationMethod, params: Record<string, unknown> = {}) {
   const request = window.backend?.invokeCalibration;
   return requestOperation(request && (() => request(method, params)), '录音校准');
+}
+
+export function invokeManagedHardwareReply(method: ManagedHardwareMethod, params: Record<string, unknown> = {}) {
+  const bridge = window.backend;
+  const structured = bridge?.invokeManagedHardware;
+  if (structured) return requestOperation(() => structured(method, params), '采集硬件');
+  // Compatibility with the in-process generic bridge fixtures. Electron always
+  // uses the structured branch above, where the wire payload is unmodified.
+  return requestOperation(bridge?.invoke && (async () => {
+    try {
+      let value = await bridge.invoke(method, params);
+      if (method === 'devices.managed_inputs' && value && typeof value === 'object' && 'inputs' in value && !('source' in value)) {
+        value = { ...value, source: 'managed_audio_input_table' };
+      }
+      if (method === 'devices.channel_workbench_get' && value === null) {
+        value = { version: 1, known_hardware_ids: [], rows: [] };
+      }
+      return { ok: true, value };
+    } catch (error) {
+      const details = error as { code?: unknown; requestMayHaveBeenSent?: unknown } | null;
+      return { ok: false, error: { code: typeof details?.code === 'string' ? details.code : 'BRIDGE_UNCERTAIN',
+        message: errorMessage(error), requestMayHaveBeenSent: isAmbiguousWriteError(error) } };
+    }
+  }), '采集硬件');
+}
+
+export async function invokeManagedHardware<T>(method: ManagedHardwareMethod, params: Record<string, unknown> = {}): Promise<T> {
+  const result = await invokeManagedHardwareReply(method, params);
+  if (!result.ok) throw Object.assign(new Error(result.error.message), result.error);
+  return result.value as T;
+}
+
+// Only recognized pre-commit rejections are safe to compensate without a readback.
+const managedHardwareRejections = new Set([
+  'INVALID_ARGUMENT', 'INVALID_REQUEST', 'FORBIDDEN', 'UNAUTHENTICATED', 'AUTH_SESSION_CHANGED', 'METHOD_NOT_FOUND',
+  'BACKEND_BUSY', 'BACKEND_UNAVAILABLE', 'RESOURCE_BUSY', 'CAPTURE_BUSY', 'FACTORY_BUSY', 'FACTORY_DEVICE_BUSY', 'SHUTTING_DOWN',
+  'WORKBENCH_INVALID', 'WORKBENCH_RANGE_CONFLICT', 'DYBLUE_RANGE_MISMATCH', 'STORAGE_ERROR', 'STORAGE_UNAVAILABLE',
+  'DATABASE_ERROR', 'DEVICE_ERROR',
+  'MANAGED_INPUT_IN_USE', 'MANAGED_INPUT_STALE', 'MANAGED_INPUT_CAPACITY', 'MANAGED_INPUT_ALIAS_EXISTS',
+  'MANAGED_INPUT_SCHEMA', 'MANAGED_INPUT_REVISION_LIMIT', 'NATIVE_BINDING_STALE', 'NATIVE_BINDING_ARGUMENT',
+  'NATIVE_BINDING_SCHEMA', 'NATIVE_BINDING_DATABASE', 'NATIVE_BINDING_MACHINE',
+]);
+
+export function isAmbiguousWriteError(error: unknown): boolean {
+  const details = error as { code?: string; requestMayHaveBeenSent?: boolean } | null | undefined;
+  // TIMEOUT, BRIDGE_UNCERTAIN and both *_COMMIT_UNCERTAIN codes deliberately aren't rejections.
+  return details?.requestMayHaveBeenSent === true || !details?.code || !managedHardwareRejections.has(details.code);
 }
 
 export function invokeFactory(method: FactoryMethod, params: Record<string, unknown> = {}) {
