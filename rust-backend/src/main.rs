@@ -180,6 +180,8 @@ mod process_plc_settings;
 #[cfg(windows)]
 mod develop_torque;
 mod runtime_resources;
+#[cfg(all(windows, test))]
+mod rpc_dispatch_tests;
 #[cfg(windows)]
 mod test_run_plan;
 mod users;
@@ -1217,162 +1219,6 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn config_read_admission_ignores_commit_lock_but_publish_checks_session() {
-        use std::time::Duration;
-        for outcome in [None, Some("AUTH_SESSION_CHANGED"), Some("SHUTTING_DOWN")] {
-            let initial = DeviceWriteGate::new().unwrap();
-            let epoch = Arc::clone(&initial.read_epoch);
-            let gate = Arc::new(Mutex::new(initial));
-            let sink = TestReplySink::default();
-            let mut pool = SnapshotPool::with_busy_message(4, CONFIG_READ_BUSY);
-            let mut commit = gate.lock().unwrap();
-            assert_eq!(device_write_epoch(&gate).unwrap_err().0, "BACKEND_BUSY");
-            let session = read_session_epoch(&epoch).unwrap();
-            let (started, ready) = mpsc::channel();
-            let worker_gate = Arc::clone(&gate);
-            let worker_sink = sink.clone();
-            pool.submit(move |permit| {
-                started.send(()).unwrap();
-                publish_snapshot_result(&worker_sink, &worker_gate, session, permit, json!({"id":1,"result":true}));
-            }).unwrap();
-            ready.recv_timeout(Duration::from_secs(2)).unwrap();
-            assert!(sink.0.lock().unwrap().is_empty());
-            match outcome {
-                Some("AUTH_SESSION_CHANGED") => {
-                    commit.revoke_session().unwrap();
-                    assert_eq!(read_session_epoch(&epoch).unwrap(), session + 1);
-                }
-                Some("SHUTTING_DOWN") => {
-                    commit.close();
-                    assert_eq!(read_session_epoch(&epoch).unwrap_err().0, "SHUTTING_DOWN");
-                }
-                _ => {}
-            }
-            drop(commit);
-            pool.shutdown();
-            let replies = sink.0.lock().unwrap();
-            assert_eq!(replies.len(), 1);
-            if let Some(code) = outcome {
-                assert_eq!(replies[0]["error"]["code"], code);
-            } else {
-                assert_eq!(replies[0]["result"], true);
-            }
-        }
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn plc_read_lane_serves_committed_snapshots_during_a_save() {
-        use rusqlite::{Connection, TransactionBehavior};
-        use std::time::Duration;
-
-        let root = tempfile::tempdir().unwrap();
-        let path = root.path().join("settings.db");
-        let writer = Connection::open(&path).unwrap();
-        writer.execute_batch("PRAGMA journal_mode=WAL;
-            CREATE TABLE managed_audio_input_table(hardware_id INTEGER PRIMARY KEY);
-            CREATE TABLE test_config_table(config_id INTEGER PRIMARY KEY, config_name TEXT, plc_id INTEGER);
-            CREATE TABLE channel_config_table(channel_config_id INTEGER PRIMARY KEY, config_id INTEGER, channel_index INTEGER);
-            CREATE TABLE test_config_ai_binding_table(config_id INTEGER);
-            CREATE TABLE users_table(user_name TEXT, access_level TEXT, password TEXT);
-            CREATE TABLE plc_table(id INTEGER PRIMARY KEY, plc_name TEXT, plc_ip TEXT,
-                plc_rack INTEGER, plc_slot INTEGER, plc_db_number INTEGER, plc_poll_interval_ms INTEGER,
-                plc_reconnect_interval_ms INTEGER, plc_open_state INTEGER);
-            CREATE TABLE plc_field_offset_table(plc_id INTEGER PRIMARY KEY);
-            INSERT INTO plc_table VALUES(8,'原工位','127.0.0.1',0,1,1,200,3000,0);
-            INSERT INTO test_config_table VALUES(7,'配置',8);").unwrap();
-        let backend = Backend { db_path: path.clone(), user: Some(("fixture".into(), "工程师".into())) };
-        let resources = Arc::new(RuntimeResources::default());
-        let writer_resources = Arc::clone(&resources);
-        let mut snapshots = SnapshotWorkers::default();
-        let mut reads = SnapshotPool::with_busy_message(4, CONFIG_READ_BUSY);
-        let (started, ready) = mpsc::channel();
-        let (release, resume) = mpsc::channel();
-        snapshots.submit_with_kind(BusyKind::WriteOrExport, move |_| {
-            let _lease = writer_resources.begin(Work::Storage).unwrap();
-            let mut writer = writer;
-            let tx = writer.transaction_with_behavior(TransactionBehavior::Immediate).unwrap();
-            tx.execute("UPDATE plc_table SET plc_name='新工位' WHERE id=8", []).unwrap();
-            started.send(()).unwrap();
-            if resume.recv().is_ok() { tx.commit().unwrap(); }
-        }).unwrap();
-        ready.recv_timeout(Duration::from_secs(3)).unwrap();
-        assert_eq!(snapshots.check_available().unwrap_err().0, "BACKEND_BUSY");
-        let golden = Arc::new(golden_rpc::GoldenEditor::default());
-        for (method, pointer, expected) in [
-            ("plc.profiles", "/profiles/0/name", json!("原工位")),
-            ("plc.profile_status", "/profile/name", json!("原工位")),
-            ("plc.torque_config_get", "/enabled", json!(false)),
-            ("plc.torque_rules_list", "/rules", json!([])),
-            ("plc.process_settings", "/settings/process_ip", json!("")),
-            ("config.plc_status", "/plc_id", json!("8")),
-        ] {
-            let params = json!({"config_id":"7","plc_id":"8"});
-            let request = ConfigRead::admit(method, &backend, &params, true, false).unwrap().unwrap();
-            let (reply, receive) = mpsc::channel();
-            let db = path.clone();
-            let resources = Arc::clone(&resources);
-            let golden = Arc::clone(&golden);
-            reads.check_available().unwrap();
-            reads.submit(move |permit| {
-                let result = request.run(method, params, &db, true, db.parent().unwrap(), &resources, &golden, 0);
-                drop(permit);
-                reply.send(result).unwrap();
-            }).unwrap();
-            let reply = receive.recv_timeout(Duration::from_secs(3)).unwrap().unwrap();
-            assert_eq!(reply.pointer(pointer), Some(&expected), "{method}: {reply}");
-        }
-        release.send(()).unwrap();
-        snapshots.shutdown();
-        reads.shutdown();
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn saturated_snapshot_and_recovery_lanes_report_the_active_kind_independently() {
-        let mut snapshots = SnapshotWorkers::default();
-        let mut recovery = SnapshotWorkers::default();
-        let mut readers = SnapshotPool::with_busy_message(4, CONFIG_READ_BUSY);
-        let (release, wait) = mpsc::channel::<()>();
-        snapshots.submit_with_kind(BusyKind::WriteOrExport, move |_| { let _ = wait.recv(); }).unwrap();
-        assert_eq!(snapshots.check_available().unwrap_err(), ("BACKEND_BUSY", "已有后台保存或导出任务正在执行，请稍后再试".into()));
-        recovery.check_available().unwrap();
-        let (release_reads, wait_read) = mpsc::channel::<()>();
-        let wait_read = Arc::new(Mutex::new(wait_read));
-        for _ in 0..4 {
-            let wait_read = Arc::clone(&wait_read);
-            readers.submit(move |_| { let _ = wait_read.lock().unwrap().recv(); }).unwrap();
-        }
-        assert_eq!(readers.check_available().unwrap_err(), ("BACKEND_BUSY", "同时进行的后台查询过多，请稍后再试".into()));
-        drop(release_reads);
-        readers.shutdown();
-        drop(release);
-        snapshots.shutdown();
-        snapshots.check_available().unwrap();
-
-        let (release_read, wait) = mpsc::channel::<()>();
-        snapshots.submit(move |_| { let _ = wait.recv(); }).unwrap();
-        assert_eq!(snapshots.check_available().unwrap_err(), ("BACKEND_BUSY", "已有后台查询或判定正在执行".into()));
-        readers.check_available().unwrap();
-        drop(release_read);
-        snapshots.shutdown();
-
-        let (release_export, wait) = mpsc::channel::<()>();
-        recovery.submit_with_kind(BusyKind::WriteOrExport, move |_| { let _ = wait.recv(); }).unwrap();
-        assert_eq!(recovery.check_available().unwrap_err(), ("BACKEND_BUSY", "已有后台保存或导出任务正在执行，请稍后再试".into()));
-        snapshots.check_available().unwrap();
-        readers.check_available().unwrap();
-        drop(release_export);
-        recovery.shutdown();
-        let (release_recovery, wait) = mpsc::channel::<()>();
-        recovery.submit(move |_| { let _ = wait.recv(); }).unwrap();
-        assert_eq!(recovery.check_available().unwrap_err(), ("BACKEND_BUSY", "已有后台查询或判定正在执行".into()));
-        drop(release_recovery);
-        recovery.shutdown();
-    }
-
-    #[cfg(windows)]
-    #[test]
     fn latest_dashboard_worker_supersedes_pending_request_without_backend_busy() {
         let sink = TestReplySink::default();
         let mut worker = LatestDashboardWorker::default();
@@ -1472,7 +1318,11 @@ mod tests {
     }
 }
 
-type SharedOutput = Arc<Mutex<io::BufWriter<io::Stdout>>>;
+type SharedOutput = Arc<Mutex<io::BufWriter<Box<dyn Write + Send>>>>;
+
+fn shared_output(writer: impl Write + Send + 'static) -> SharedOutput {
+    Arc::new(Mutex::new(io::BufWriter::new(Box::new(writer))))
+}
 const MAX_RESPONSE_BYTES: usize = 15 * 1024 * 1024;
 
 fn encode_response(response: &Value, max_bytes: usize) -> serde_json::Result<Vec<u8>> {
@@ -2119,6 +1969,8 @@ impl SnapshotPool {
         }
         self.active.fetch_add(1, Ordering::AcqRel);
         let permit = PoolPermit(Arc::clone(&self.active));
+        #[cfg(test)]
+        let run = rpc_dispatch_tests::hold_scheduled_work(run);
         let sender = self.sender.as_ref().expect("snapshot pool started above");
         sender.try_send(Box::new(move || run(permit))).map_err(|error| {
             let kind = match error {
@@ -2197,6 +2049,8 @@ impl SnapshotWorkers {
         }
         self.busy.store(kind as u8, Ordering::Release);
         let permit = SnapshotPermit(Arc::clone(&self.busy));
+        #[cfg(test)]
+        let run = rpc_dispatch_tests::hold_scheduled_work(run);
         let (sender, _) = self.worker.as_ref().expect("snapshot worker started above");
         sender.try_send(Box::new(move || run(permit))).map_err(|error| {
             let kind = match error {
@@ -2607,16 +2461,37 @@ fn plc_protocol_first_blocks_preparation_and_stale_deliveries_never_enqueue() {
     }
 }
 
+#[cfg(windows)]
+struct WindowsRpcContext {
+    input: InputChannel,
+    wake_handle: WakeHandle,
+    input_closed: Arc<AtomicBool>,
+    develop_data_dir: PathBuf,
+    device_write_gate: Arc<Mutex<DeviceWriteGate>>,
+    read_epoch: Arc<ReadSessionEpoch>,
+    limit_layout: Arc<LimitLayoutCoordination>,
+}
+
+#[cfg(windows)]
+impl WindowsRpcContext {
+    fn new(input: InputChannel, wake_handle: WakeHandle, input_closed: Arc<AtomicBool>, develop_data_dir: PathBuf)
+        -> Result<Self, String>
+    {
+        let gate = DeviceWriteGate::new()?;
+        Ok(Self {
+            input, wake_handle, input_closed, develop_data_dir,
+            read_epoch: Arc::clone(&gate.read_epoch),
+            device_write_gate: Arc::new(Mutex::new(gate)),
+            limit_layout: Arc::default(),
+        })
+    }
+}
+
 fn main() {
     #[cfg(windows)]
     jingchen_backend::offline_dsp::enter_child_mode_if_requested();
-    let mut backend = Backend { db_path: database::configured_path(), user: None };
-    let develop_configuration = database::open_test_config_choices(&backend.db_path)
-        .and_then(|db| database::uses_managed_audio_input(&db))
-        .unwrap_or(false);
-    #[cfg(not(windows))]
-    let stdin = io::stdin();
-    let output = Arc::new(Mutex::new(io::BufWriter::new(io::stdout())));
+    let backend = Backend { db_path: database::configured_path(), user: None };
+    let output = shared_output(io::stdout());
     let resources = Arc::new(RuntimeResources::default());
     #[cfg(windows)]
     if let Err(error) = jingchen_backend::offline_dsp::connect_capture_activity(resources.capture_activity()) {
@@ -2624,13 +2499,33 @@ fn main() {
         return;
     }
     #[cfg(windows)]
-    let (device_write_gate, read_epoch) = match DeviceWriteGate::new() {
-        Ok(gate) => {
-            let mirror = Arc::clone(&gate.read_epoch);
-            (Arc::new(Mutex::new(gate)), mirror)
+    let windows = {
+        let closed = Arc::new(AtomicBool::new(false));
+        let (input, wake) = match request_input(Arc::clone(&closed)) {
+            Ok(input) => input,
+            Err(error) => { eprintln!("无法启动请求读取线程：{error}"); return; }
+        };
+        match WindowsRpcContext::new(input, wake, closed, database::configured_base_directory().join("data")) {
+            Ok(context) => context,
+            Err(error) => { eprintln!("{error}"); return; }
         }
-        Err(error) => { eprintln!("{error}"); return; }
     };
+    serve(backend, output, resources, #[cfg(windows)] windows);
+}
+
+fn serve(
+    mut backend: Backend,
+    output: SharedOutput,
+    resources: Arc<RuntimeResources>,
+    #[cfg(windows)] windows: WindowsRpcContext,
+) {
+    let develop_configuration = database::open_test_config_choices(&backend.db_path)
+        .and_then(|db| database::uses_managed_audio_input(&db))
+        .unwrap_or(false);
+    #[cfg(windows)]
+    let WindowsRpcContext { input, wake_handle, input_closed, develop_data_dir, device_write_gate, read_epoch, limit_layout } = windows;
+    #[cfg(windows)]
+    let develop_run_db = develop_data_dir.join("run_v2.db");
     let mut workers: Vec<(thread::JoinHandle<()>, Arc<ExportControl>)> = Vec::new();
     #[cfg(windows)]
     let mut device_workers: Vec<thread::JoinHandle<()>> = Vec::new();
@@ -2669,15 +2564,9 @@ fn main() {
     #[cfg(all(windows, feature = "production-audio"))]
     let develop_import_committed = Arc::new(AtomicBool::new(false));
     #[cfg(windows)]
-    let develop_data_dir = database::configured_base_directory().join("data");
-    #[cfg(all(windows, feature = "production-audio"))]
-    let develop_run_db = develop_data_dir.join("run_v2.db");
-    #[cfg(windows)]
     let mut process_plc = process_plc::ProcessStation::default();
     #[cfg(windows)]
     let (send_plc_change, receive_plc_change) = mpsc::channel();
-    #[cfg(windows)]
-    let limit_layout = Arc::new(LimitLayoutCoordination::default());
     #[cfg(windows)]
     let mut snapshot_workers = SnapshotWorkers::default();
     #[cfg(windows)]
@@ -2709,14 +2598,9 @@ fn main() {
     #[cfg(windows)]
     let config_deletion = Arc::new(config_deletion::ConfigDeletion::default());
     #[cfg(not(windows))]
+    let stdin = io::stdin();
+    #[cfg(not(windows))]
     let mut input = stdin.lock();
-    #[cfg(windows)]
-    let input_closed = Arc::new(AtomicBool::new(false));
-    #[cfg(windows)]
-    let (input, wake_handle) = match request_input(Arc::clone(&input_closed)) {
-        Ok(input) => input,
-        Err(error) => { eprintln!("无法启动请求读取线程：{error}"); return; }
-    };
     #[cfg(all(windows, feature = "production-audio"))]
     {
         develop_recording.set_wake_handle(wake_handle.clone());
@@ -2908,7 +2792,7 @@ fn main() {
             let saving = method == "develop.import_audio_save";
             let committed = Arc::clone(&develop_import_committed);
             let import_wake = wake_handle.clone();
-            let worker = snapshot_workers.submit(move |permit| {
+            let work = move |permit| {
                 let _background = runtime_resources::BackgroundIo::enter();
                 let canceled = || {
                     worker_input.load(Ordering::Acquire) || worker_resources.capture_generation() != capture_generation
@@ -2949,7 +2833,9 @@ fn main() {
                     Err(_) => error_response(worker_id, "IMPORT_ERROR", "无法核对离线音频"),
                 };
                 publish_snapshot_result(&worker_output, &session_gate, session, permit, response);
-            });
+            };
+            let worker = if saving { snapshot_workers.submit_with_kind(BusyKind::WriteOrExport, work) }
+                else { snapshot_workers.submit(work) };
             if let Err(error) = worker {
                 if send_response(&output, &error_response(id, "IMPORT_ERROR", error.to_string())).is_err() { break; }
             }
@@ -3006,7 +2892,7 @@ fn main() {
                 if send_response(&output, &error_response(id, "INVALID_ARGUMENT", "请选择 ZIP 保存路径")).is_err() { break; }
                 continue;
             };
-            let db_path = database::configured_base_directory().join("data").join("run_v2.db");
+            let db_path = develop_run_db.clone();
             let session_gate = Arc::clone(&device_write_gate);
             let worker_output = Arc::clone(&output);
             let worker_resources = Arc::clone(&resources);
@@ -3096,7 +2982,7 @@ fn main() {
                 if send_response(&output, &error_response(id, "INVALID_ARGUMENT", "请选择导出保存路径")).is_err() { break; }
                 continue;
             };
-            let db_path = database::configured_base_directory().join("data").join("run_v2.db");
+            let db_path = develop_run_db.clone();
             let session_gate = Arc::clone(&device_write_gate);
             let worker_output = Arc::clone(&output);
             let worker_resources = Arc::clone(&resources);
@@ -3283,7 +3169,7 @@ fn main() {
             let session_gate = Arc::clone(&device_write_gate);
             let lookup_session = Arc::clone(&session_gate);
             let worker_input = Arc::clone(&input_closed);
-            let db_path = database::configured_base_directory().join("data").join("run_v2.db");
+            let db_path = develop_run_db.clone();
             let worker_id = id.clone();
             let worker = develop_statistics.submit(move |permit| {
                 let result = std::panic::catch_unwind(|| {
@@ -3543,7 +3429,7 @@ fn main() {
             let current_dashboard = Arc::clone(&dashboard_request);
             #[cfg(feature = "production-audio")]
             let capture_generation = resources.capture_generation();
-            let db_path = database::configured_base_directory().join("data").join("run_v2.db");
+            let db_path = develop_run_db.clone();
             let worker_id = id.clone();
             let operation = method.to_owned();
             let worker = develop_dashboards.submit(&output, id.clone(), "已切换到新的运行记录", move || {
@@ -3607,7 +3493,7 @@ fn main() {
             let worker_output = Arc::clone(&output);
             let session_gate = Arc::clone(&device_write_gate);
             let worker_input = Arc::clone(&input_closed);
-            let db_path = database::configured_base_directory().join("data").join("run_v2.db");
+            let db_path = develop_run_db.clone();
             let worker_id = id.clone();
             let operation = method.to_owned();
             let worker = develop_history_readers.submit(move |permit| {
@@ -3663,7 +3549,8 @@ fn main() {
             let worker_resources = Arc::clone(&resources);
             let worker_input = Arc::clone(&input_closed);
             let capture_generation = resources.capture_generation();
-            let db_path = database::configured_base_directory().join("data").join("run_v2.db");
+            let db_path = develop_run_db.clone();
+            let source_dir = develop_data_dir.join("run_audio");
             let worker_id = id.clone();
             let operation = method.to_owned();
             let work = move |permit| {
@@ -3718,7 +3605,6 @@ fn main() {
                                     || read_session_revoked(&lookup_session, session)
                             };
                             if operation == "runs.capture_export_recovery" {
-                                let source_dir = database::configured_base_directory().join("data").join("run_audio");
                                 develop_capture_recovery_rpc::copy_confirmed_prefix(&db_path, &source_dir, run_id, cancelled)
                             } else {
                                 develop_capture_recovery_rpc::inspect_confirmed_prefix(&db_path, run_id, cancelled)
@@ -4227,7 +4113,7 @@ fn main() {
             let result = (|| {
                 authorize_test_configuration(&backend)?;
                 let session = session_epoch.ok_or(("UNAUTHENTICATED", "请先登录".into()))?;
-                let run_db_path = database::configured_base_directory().join("data").join("run_v2.db");
+                let run_db_path = develop_run_db.clone();
                 playback.call_develop(method, session, &params, &run_db_path, &resources, &output)
             })();
             let response = match result {

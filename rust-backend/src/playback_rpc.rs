@@ -792,7 +792,7 @@ mod tests {
 
     #[test]
     fn clip_timing_keeps_exact_device_frame_counts_after_completion() {
-        let output = Arc::new(Mutex::new(std::io::BufWriter::new(std::io::stdout())));
+        let output = crate::shared_output(std::io::stdout());
         let job = Job {
             id: "1".repeat(32),
             source: Source::Clip {
@@ -853,7 +853,7 @@ mod tests {
     #[test]
     fn revoked_clip_releases_its_worker_lease_before_capture_can_start() {
         let resources = Arc::new(RuntimeResources::default());
-        let output = Arc::new(Mutex::new(std::io::BufWriter::new(std::io::stdout())));
+        let output = crate::shared_output(std::io::stdout());
         let mut controller = PlaybackJobs::default();
         controller.record = Some(Arc::new(Job {
             id: "prior-playback".into(),

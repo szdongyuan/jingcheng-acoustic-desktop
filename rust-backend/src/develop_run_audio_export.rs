@@ -1029,7 +1029,7 @@ fn failure(error: impl std::fmt::Display) -> (&'static str, String) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use jingchen_backend::develop_capture_audio::{
         DevelopArtifactIdentity, DevelopAudioSpec, DevelopAudioWriter, ProjectedChunk,
@@ -1133,6 +1133,19 @@ mod tests {
         connection.execute("INSERT INTO audio VALUES (?1,?2,?3,'CAPTURED_AUDIO',?4,1,?5,'WAV_PCM',48000,2,3,1,56,?6,?6)",
             params![audio_id,save_id,run_id,identity.source_identity,identity.logical_wav_path.to_str().unwrap(),FINISHED]).unwrap();
         identity
+    }
+
+    pub(crate) fn registered_audio_fixture(root: &Path) -> RunAudioExportSelection {
+        let connection = create_store(&root.join("run_v2.db"));
+        let selection = RunAudioExportSelection {
+            run_id: RUN.into(),
+            audio_id: AUDIO.into(),
+        };
+        record_audio_fixture(
+            root, &connection, &selection, SAVE, "EXPORT01.WAV", "fixture",
+            [3, 0], [0.5, -0.5, 0.25, -0.25, 1.0, 0.0],
+        );
+        selection
     }
 
     #[test]

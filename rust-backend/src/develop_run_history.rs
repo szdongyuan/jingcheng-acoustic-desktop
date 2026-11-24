@@ -1359,13 +1359,13 @@ fn db_error(error: impl std::fmt::Display) -> RpcError {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use flate2::{write::ZlibEncoder, Compression};
     use sha2::{Digest, Sha256};
     use std::io::Write;
 
-    fn run_fixture(path: &Path) -> Connection {
+    pub(crate) fn run_fixture(path: &Path) -> Connection {
         let conn = Connection::open(path).unwrap();
         conn.execute_batch(
             "PRAGMA application_id=1245924688;
