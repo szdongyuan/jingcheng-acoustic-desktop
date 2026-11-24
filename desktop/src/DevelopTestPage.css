@@ -1,5 +1,6 @@
 .develop-app-shell .legacy-topbar {
   min-height: 44px;
+  flex-wrap: nowrap;
   padding: 5px 14px;
   background: var(--ind-surface);
   border-bottom: 1px solid var(--ind-border);
@@ -34,7 +35,13 @@
   color: #ffffff;
 }
 
-.develop-app-shell .legacy-plc { color: var(--ind-ink-secondary); }
+.develop-app-shell .legacy-plc { min-width: 0; flex-wrap: nowrap; color: var(--ind-ink-secondary); }
+.develop-app-shell .legacy-plc > .topbar-led,
+.develop-app-shell .legacy-plc > button { flex: none; }
+.topbar-plc-note {
+  min-width: 0; max-width: 170px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  color: var(--ind-warn);
+}
 .develop-app-shell .topbar-led {
   background: var(--ind-surface-subtle);
   border-color: var(--ind-border);

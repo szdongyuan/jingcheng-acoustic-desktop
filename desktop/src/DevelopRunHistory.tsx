@@ -218,6 +218,18 @@ function readPage(value: unknown, configIds: readonly string[], previous: Cursor
   return { available: page.available, reason, entries, next };
 }
 
+export function readExactHistorySelection(value: unknown, configIds: readonly string[], runId: string): HistoricalDashboardSelection | null {
+  const page = readPage(value, configIds, null);
+  if (!page.available) throw new Error(unavailableReason(page.reason));
+  const entry = page.entries.find(item => item.runId === runId);
+  if (!entry) return null;
+  const selection = dashboardSelection(entry);
+  if (!selection || (entry.state === 'ACTIVE' && selection.successfulAttemptId === null)) {
+    throw new Error('所选运行的结果尚未确认，请稍后重新读取。');
+  }
+  return selection;
+}
+
 function readTarget(value: unknown, entry: HistoryEntry): ManualTarget {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('人工判定目标响应无效。');
   const data = value as Record<string, unknown>;
@@ -355,6 +367,7 @@ export function DevelopRunHistory({ configIds, supported, available, manualJudgm
   const onDashboardSelectionRef = useRef(onDashboardSelection);
   onDashboardSelectionRef.current = onDashboardSelection;
   const historyScopeEpoch = useRef(0);
+  const historyEnabledRef = useRef(false);
   const historyActiveToken = useRef<symbol | null>(null);
   const historyQueued = useRef(false);
   const historyRetryTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -395,16 +408,14 @@ export function DevelopRunHistory({ configIds, supported, available, manualJudgm
       clearTimeout(historyRetryTimer.current);
       historyRetryTimer.current = null;
     }
-    historyQueued.current = false;
     historyRetryCount.current = 0;
 
-    if (!supported || !available || !validSelection || requestedConfigs.length === 0) {
+    historyEnabledRef.current = supported && available && validSelection && requestedConfigs.length > 0;
+    if (!historyEnabledRef.current) {
+      historyQueued.current = false;
       setBusy(false);
       runHistoryFetchRef.current = () => {};
-      return () => {
-        historyScopeEpoch.current += 1;
-        historyQueued.current = false;
-      };
+      return;
     }
 
     const fetchHistory = () => {
@@ -413,13 +424,13 @@ export function DevelopRunHistory({ configIds, supported, available, manualJudgm
         clearTimeout(historyRetryTimer.current);
         historyRetryTimer.current = null;
       }
+      setBusy(true);
       if (historyActiveToken.current !== null) {
         historyQueued.current = true;
         return;
       }
       const token = Symbol('runs.history');
       historyActiveToken.current = token;
-      setBusy(true);
       setError('');
       const params: Record<string, unknown> = { config_ids: requestedConfigs, limit: pageSize, include_summaries: true };
       if (cursor) params.cursor = cursor;
@@ -487,13 +498,16 @@ export function DevelopRunHistory({ configIds, supported, available, manualJudgm
         if (!message.includes('已取消')) setError(message);
       }).finally(() => {
         if (historyActiveToken.current === token) historyActiveToken.current = null;
-        if (scopeEpoch === historyScopeEpoch.current) {
-          if (historyQueued.current) {
-            historyQueued.current = false;
-            runHistoryFetchRef.current();
-          } else if (historyRetryTimer.current === null) {
-            setBusy(false);
-          }
+        // The result belongs to its original scope, but the request slot is shared across scopes.
+        if (!mounted.current) return;
+        if (!historyEnabledRef.current) {
+          historyQueued.current = false;
+          setBusy(false);
+        } else if (historyQueued.current) {
+          historyQueued.current = false;
+          runHistoryFetchRef.current();
+        } else if (historyRetryTimer.current === null) {
+          setBusy(false);
         }
       });
     };
@@ -501,7 +515,6 @@ export function DevelopRunHistory({ configIds, supported, available, manualJudgm
     runHistoryFetchRef.current = fetchHistory;
     return () => {
       historyScopeEpoch.current += 1;
-      historyQueued.current = false;
       if (historyRetryTimer.current !== null) {
         clearTimeout(historyRetryTimer.current);
         historyRetryTimer.current = null;

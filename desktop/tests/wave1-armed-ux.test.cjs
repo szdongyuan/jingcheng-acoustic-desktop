@@ -106,7 +106,7 @@ function appBackend(handle, capabilities) {
   };
 }
 
-test('测试 scopes disarm and status recheck to the operator without hardware or config access', async () => {
+test('测试 topbar exposes disarm and recheck to the operator without hardware or config access', async () => {
   let snapshot = blockedFactory(finish);
   let reads = 0;
   const disarms = [];
@@ -120,23 +120,30 @@ test('测试 scopes disarm and status recheck to the operator without hardware o
     return unexpected(method);
   }) }, async (doc, _render, tick) => {
     await login(doc, '操作员');
-    const disarm = () => byId(doc, 'test-factory-disarm');
-    const recheck = () => byId(doc, 'test-factory-recheck');
+    const topbar = doc.querySelector('.legacy-topbar');
+    const disarm = () => byId(topbar, 'topbar-factory-disarm');
+    const recheck = () => byId(topbar, 'topbar-factory-recheck');
+    const note = () => topbar.querySelector('.topbar-plc-note');
+    const plcStatus = () => topbar.querySelector('[aria-label="PLC 监听状态"]').textContent;
     assert.equal(control(doc.querySelector('nav'), '配置').disabled, true);
     assert.equal(control(doc.querySelector('nav'), '硬件').disabled, true);
-    assert.ok(disarm(), 'missing test-page disarm');
+    assert.ok(disarm(), 'missing topbar disarm');
     assert.ok(disarm().disabled);
-    assert.match(doc.body.textContent, /等待 PLC 复位完成位，完成后可断开检测连接。/);
+    assert.equal(disarm().title, '等待 PLC 复位完成位，完成后可断开检测连接。');
+    assert.equal(note().textContent, finish);
+    assert.equal(note().title, finish);
+    assert.equal(plcStatus(), 'PLC：产线待命中');
     await click(disarm());
     assert.deepEqual(disarms, []);
     snapshot = blockedFactory();
     await tick();
     assert.ok(disarm().disabled);
-    assert.match(doc.body.textContent, /录音、分析或结果回传结束后可断开检测连接。/);
+    assert.equal(disarm().title, '录音、分析或结果回传结束后可断开检测连接。');
     snapshot = null;
     await tick();
     assert.ok(disarm().disabled);
-    assert.match(doc.body.textContent, /连接状态读取失败/);
+    assert.equal(note().textContent, '连接状态读取失败');
+    assert.equal(plcStatus(), 'PLC：工厂状态待核对');
     assert.equal(recheck().textContent, '核对 PLC 状态');
     assert.equal(recheck().disabled, false);
     const beforeRecheck = reads;
@@ -146,7 +153,8 @@ test('测试 scopes disarm and status recheck to the operator without hardware o
     assert.equal(recheck(), null);
     assert.equal(disarm().disabled, false);
     assert.equal(disarm().textContent, '断开检测连接');
-    assert.equal(doc.querySelector('[aria-label="PLC 工厂状态"]').textContent, '产线待命中');
+    assert.equal(plcStatus(), 'PLC：产线待命中');
+    assert.equal(note(), null);
     await click(disarm());
     assert.deepEqual(disarms, [{ arm_id: 'arm-7' }]);
     assert.equal(disarm(), null);
@@ -158,10 +166,11 @@ function factory(view = {}, actions = {}) {
     command: false, statusError: '', commandError: '', ...view }, label: '产线待命中', locked: true, ...actions };
 }
 
-test('PLC hardware retains one disarm button and no test-page actions', async () => {
+test('PLC hardware retains one canonical disarm button', async () => {
   await mount(h(DevelopPlcProductionControls, { factory: factory(), configs: [], canDisconnect: true }), {}, async doc => {
     assert.equal([...doc.querySelectorAll('button')].filter(button => button.textContent === '断开检测连接').length, 1);
-    assert.equal(byId(doc, 'test-factory-disarm'), null);
+    assert.equal(byId(doc, 'topbar-factory-disarm'), null);
+    assert.equal(byId(doc, 'topbar-factory-recheck'), null);
   });
 });
 
@@ -354,7 +363,7 @@ test('config lock banner maps transition before idle, plus busy, Finish, unconfi
     }
     assert.deepEqual([disarms, checks, visits], [1, 1, 1]);
     await render(page(factory({}, actions), { controlsEnabled: false }));
-    assert.ok(byId(doc, 'config-factory-disarm').disabled);
+    assert.ok(byId(byId(doc, 'config-factory-lock-banner'), 'config-factory-disarm').disabled);
     await render(page(undefined, { factoryLocked: false }));
     assert.equal(byId(doc, 'config-factory-lock-banner'), null);
   });
@@ -370,7 +379,7 @@ test('config goto PLC hardware uses the real leave guard and prompts just once f
     assert.equal(control(doc, '保存配置').disabled, false);
     snapshot = armed;
     await tick();
-    await click(byId(doc, 'config-goto-plc'));
+    await click(byId(byId(doc, 'config-factory-lock-banner'), 'config-goto-plc'));
     assert.equal(doc.querySelectorAll('#config-unsaved-title').length, 1);
     assert.ok(control(dialog(doc), '保存后继续').disabled);
     await click(control(dialog(doc), '放弃更改'));

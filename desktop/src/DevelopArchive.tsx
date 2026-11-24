@@ -333,7 +333,9 @@ export function DevelopArchive({ supported, available, factoryLocked = false, ex
       const report = await invoke<DeleteBatchReport>('runs.archive_delete', { run_ids: runIds });
       const committed = [...report.deleted_run_ids, ...report.partial_run_ids];
       if (committed.length > 0) {
-        historyCache?.invalidate(committed);
+        // The App owns invalidation when it also holds a pinned test dashboard.
+        if (onRunsDeleted) onRunsDeleted(committed);
+        else historyCache?.invalidate(committed);
         setSelected(previous => {
           const next = new Map(previous);
           for (const id of committed) next.delete(id);
@@ -343,7 +345,6 @@ export function DevelopArchive({ supported, available, factoryLocked = false, ex
           || ('target' in dialog && committed.includes(dialog.target.runId)))) {
           setDialog(null);
         }
-        onRunsDeleted?.(committed);
         const remainingOnPage = pageRows.filter(row => !committed.includes(row.run_id));
         if (remainingOnPage.length === 0 && query.cursors.length > 1) {
           setQuery(previous => ({ ...previous, cursors: [null] }));

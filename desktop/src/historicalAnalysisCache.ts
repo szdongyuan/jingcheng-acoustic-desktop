@@ -4,6 +4,8 @@ import {
   parseDevelopHistoricalDashboard, type DevelopHistoricalDashboard, type HistoricalDashboardSelection,
 } from './developHistoricalDashboard';
 
+export type StaleSelectionHandler = (selection: HistoricalDashboardSelection, reason: 'missing' | 'revision') => void | Promise<void>;
+
 type Loader = (selection: HistoricalDashboardSelection) => Promise<unknown>;
 type Entry = { key: string; contentKey: string; snapshot: DevelopHistoricalDashboard; lastUsed: number };
 type Pending = {
@@ -21,8 +23,10 @@ const prefetchSpacingMs = 80;
 const prefetchDeferMs = 120;
 const maxPrefetchDeferRetries = 20;
 
-function selectionKey(selection: HistoricalDashboardSelection) {
-  return JSON.stringify([
+export function selectionKey(selection: HistoricalDashboardSelection): string;
+export function selectionKey(selection: HistoricalDashboardSelection | null): string | null;
+export function selectionKey(selection: HistoricalDashboardSelection | null) {
+  return selection && JSON.stringify([
     selection.runId, selection.configId, selection.causalRevision, selection.manualRevision, selection.successfulAttemptId,
   ]);
 }
@@ -294,37 +298,51 @@ export class HistoricalAnalysisCache {
   }
 }
 
-function isStaleDashboardError(error: unknown) {
-  const code = typeof error === 'object' && error !== null && 'code' in error ? (error as { code?: unknown }).code : undefined;
-  return code === 'RUN_HISTORY_DASHBOARD_STALE' || errorMessage(error).includes('已选中的运行或分析结果已变化');
+function dashboardErrorCode(error: unknown) {
+  return typeof error === 'object' && error !== null && 'code' in error ? error.code : undefined;
 }
 
-export function useHistoricalAnalysis(selection: HistoricalDashboardSelection, available: boolean, shared?: HistoricalAnalysisCache, onStale?: () => void) {
+function isMissingDashboardError(error: unknown) {
+  return dashboardErrorCode(error) === 'RUN_HISTORY_DASHBOARD_NOT_FOUND' || errorMessage(error).includes('所选运行记录不存在或已删除');
+}
+
+function isStaleDashboardError(error: unknown) {
+  return dashboardErrorCode(error) === 'RUN_HISTORY_DASHBOARD_STALE' || errorMessage(error).includes('已选中的运行或分析结果已变化');
+}
+
+export function useHistoricalAnalysis(selection: HistoricalDashboardSelection, available: boolean, shared?: HistoricalAnalysisCache, onStaleSelection?: StaleSelectionHandler) {
   const cache = useMemo(() => shared ?? new HistoricalAnalysisCache(), [shared]);
   const version = useSyncExternalStore(cache.subscribe, cache.version, cache.version);
   const key = selectionKey(selection);
   const [result, setResult] = useState<{
     cache: HistoricalAnalysisCache; version: number; key: string; snapshot: DevelopHistoricalDashboard | null; error: string;
   } | null>(null);
-  const onStaleRef = useRef(onStale);
-  onStaleRef.current = onStale;
-  const staleRequestedForKey = useRef<string | null>(null);
+  const onStaleSelectionRef = useRef(onStaleSelection);
+  onStaleSelectionRef.current = onStaleSelection;
+  const staleRequest = useRef<symbol | null>(null);
+  const [recoveryError, setRecoveryError] = useState<{ key: string; cache: HistoricalAnalysisCache; token: symbol; message: string } | null>(null);
   const { runId, configId, causalRevision, manualRevision, successfulAttemptId } = selection;
 
+  // Recovery survives cache invalidation, but not a change of selection or read scope.
+  useEffect(() => () => { staleRequest.current = null; }, [available, cache, key]);
   useEffect(() => {
-    if (!available) return;
+    if (!available || staleRequest.current) return;
     let active = true;
     const expected = { runId, configId, causalRevision, manualRevision, successfulAttemptId };
     void cache.read(expected, () => active && cache.version() === version).then(snapshot => {
       if (active && snapshot && cache.version() === version) {
-        staleRequestedForKey.current = null;
         setResult({ cache, version, key, snapshot, error: '' });
       }
     }).catch(error => {
       if (!active || cache.version() !== version) return;
-      if (isStaleDashboardError(error) && onStaleRef.current && staleRequestedForKey.current !== key) {
-        staleRequestedForKey.current = key;
-        onStaleRef.current();
+      const reason = isMissingDashboardError(error) ? 'missing' : isStaleDashboardError(error) ? 'revision' : null;
+      const recover = onStaleSelectionRef.current;
+      if (reason && recover && !staleRequest.current) {
+        const token = Symbol('historical selection recovery');
+        staleRequest.current = token;
+        void Promise.resolve().then(() => recover(expected, reason)).catch(failure => {
+          if (staleRequest.current === token) setRecoveryError({ key, cache, token, message: errorMessage(failure) });
+        });
         return;
       }
       setResult(previous => ({
@@ -339,11 +357,14 @@ export function useHistoricalAnalysis(selection: HistoricalDashboardSelection, a
   const peeked = available ? cache.peek(selection) : null;
   const exact = available && result?.cache === cache && result.key === key && result.version === version ? result : null;
   const fallback = result?.cache === cache ? result.snapshot : null;
+  const recoveryFailure = recoveryError?.key === key && recoveryError.cache === cache && recoveryError.token === staleRequest.current
+    ? recoveryError.message : undefined;
   return {
     snapshot: peeked ?? exact?.snapshot ?? fallback ?? null,
-    error: peeked ? '' : exact?.error ?? '',
+    error: recoveryFailure ?? (peeked ? '' : exact?.error ?? ''),
     retry: () => {
-      staleRequestedForKey.current = null;
+      staleRequest.current = null;
+      setRecoveryError(null);
       cache.invalidate(runId);
     },
   };

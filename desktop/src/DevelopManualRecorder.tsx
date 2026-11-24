@@ -1,7 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { errorMessage, invoke } from './backend';
 import { DevelopCaptureRecovery } from './DevelopCaptureRecovery';
-import type { HistoricalDashboardSelection } from './developHistoricalDashboard';
 import type { TestConfigChoice } from './TestConfigSelector';
 
 const phases = {
@@ -136,7 +135,6 @@ export function useDevelopCaptureSession({
   const [sending, setSending] = useState(false);
   const [error, setError] = useState('');
   const [analysis, setAnalysis] = useState<AnalysisStatus | null>(null);
-  const [analysisSending, setAnalysisSending] = useState(false);
   const version = useRef(0);
   const captureRequest = useRef(false);
   const seenRunIds = useRef<Set<string> | null>(null);
@@ -168,7 +166,6 @@ export function useDevelopCaptureSession({
   const currentAnalysis = savedRun
     ? analysisJobs.find(item => item.run_id === savedRun.run_id && item.audio_id === savedRun.audio_id) ?? null
     : null;
-  const analysisActive = currentAnalysis?.phase === 'verifying' || currentAnalysis?.phase === 'queued' || currentAnalysis?.phase === 'running';
   const effectivePhase = !enabled || !available
     ? 'idle'
     : savedRun && currentAnalysis
@@ -192,7 +189,6 @@ export function useDevelopCaptureSession({
       setSending(false);
       setError('');
       setAnalysis(null);
-      setAnalysisSending(false);
     }
   }, [enabled]);
 
@@ -367,19 +363,6 @@ export function useDevelopCaptureSession({
     };
   }, [enabled, analysisSupported]);
 
-  async function requestAnalysis(method: 'develop.analysis_start' | 'develop.analysis_stop', params: Record<string, unknown>) {
-    setAnalysisSending(true);
-    setError('');
-    try {
-      const result = await invoke<AnalysisStatus>(method, params);
-      if (result && Object.prototype.hasOwnProperty.call(analysisPhases, result.phase)) setAnalysis(result);
-    } catch (failure) {
-      setError(errorMessage(failure));
-    } finally {
-      setAnalysisSending(false);
-    }
-  }
-
   async function issue(method: 'develop.capture_start' | 'develop.capture_stop', params: Record<string, unknown>) {
     if (captureRequest.current) return;
     captureRequest.current = true;
@@ -417,29 +400,24 @@ export function useDevelopCaptureSession({
     anyActive,
     recoveryBlocks,
     canStart,
-    localJob,
     canStop,
-    savedRun,
     currentAnalysis,
-    analysisActive,
     sending,
-    analysisSending,
     error,
     setFocusedRun,
     issue,
-    requestAnalysis,
   };
 }
 
 export type DevelopCaptureSession = ReturnType<typeof useDevelopCaptureSession>;
 
-export function DevelopManualRecorder({ configs, workorder, available, controlsEnabled = true, analysisStartAvailable = true,
+export function DevelopManualRecorder({ configs, workorder, available, controlsEnabled = true, captureRecoveryAvailable = true,
   analysisSupported, focusRun, onLiveRun, onTerminalObservation, onPhaseChange, session: externalSession }: {
   configs: readonly TestConfigChoice[];
   workorder: { barcode: string; product_model: string };
   available: boolean;
   controlsEnabled?: boolean;
-  analysisStartAvailable?: boolean;
+  captureRecoveryAvailable?: boolean;
   analysisSupported?: boolean;
   focusRun?: string | null;
   onLiveRun?: (recording: { runId: string; configId: string } | null) => void;
@@ -460,9 +438,8 @@ export function DevelopManualRecorder({ configs, workorder, available, controlsE
   });
   const activeSession = externalSession ?? internalSession;
   const {
-    configId, snapshot, runs, status, active, anyActive, recoveryBlocks,
-    canStart, localJob, canStop, savedRun, currentAnalysis, analysisActive,
-    sending, analysisSending, error, setFocusedRun, issue, requestAnalysis,
+    configId, snapshot, runs, status, active, recoveryBlocks,
+    canStart, canStop, currentAnalysis, sending, error, setFocusedRun, issue,
   } = activeSession;
 
   const liveMonitor = snapshot?.liveMonitor ?? null;
@@ -480,14 +457,19 @@ export function DevelopManualRecorder({ configs, workorder, available, controlsE
   const statusBadgeTitle = active && status?.target_frames
     ? `已同步 ${status.durable_frames ?? 0} / ${status.target_frames} 帧`
     : undefined;
-  const showAnalysisStart = Boolean(savedRun && !currentAnalysis && localJob && analysisStartAvailable);
-  const showAnalysisCancel = Boolean(savedRun && analysisActive && localJob);
+  const multipleTasks = (runs?.length ?? 0) > 1;
+  const taskId = (multipleTasks ? status?.run_id : runs?.[0]?.run_id) ?? '';
   const inlineIssue = error
     || (recoveryBlocks > 0 ? `仍有 ${recoveryBlocks} 个采样块留在内存，尚待恢复。` : '')
     || status?.detail
     || currentAnalysis?.detail
     || status?.volatile_recovery_error
     || '';
+  const recoveryPath = status?.volatile_recovery_path;
+  const feedback = [inlineIssue, recoveryPath && '已写入诊断恢复副本'].filter(Boolean).join(' · ');
+  const feedbackTitle = [inlineIssue, recoveryPath && `未同步样本的诊断副本已保存至 ${recoveryPath}`].filter(Boolean).join(' · ');
+  const feedbackIsError = Boolean(error || recoveryBlocks > 0 || status?.phase === 'failed'
+    || currentAnalysis?.phase === 'failed' || status?.volatile_recovery_error);
 
   return <>
     <div className="panel-heading"><h2>控制面板</h2>
@@ -508,27 +490,16 @@ export function DevelopManualRecorder({ configs, workorder, available, controlsE
         □ 停止测试
       </button>
     </div>
-    {runs && runs.length > 1 && <label className="develop-task-selector">当前录音任务<select value={status?.run_id ?? ''} disabled={sending || !controlsEnabled}
-      onChange={event => setFocusedRun(event.target.value)}>
-      {!status?.run_id && <option value="">请选择录音任务</option>}
-      {runs.map(run => <option key={run.run_id} value={run.run_id}>
+    <label className="develop-task-selector">当前录音任务<select aria-label="当前录音任务" value={taskId}
+      disabled={!multipleTasks || sending || !controlsEnabled} onChange={event => setFocusedRun(event.target.value)}>
+      {!taskId && <option value="">{multipleTasks ? '请选择录音任务' : '仅单工位运行'}</option>}
+      {runs?.map(run => <option key={run.run_id} value={run.run_id}>
         {configs.find(config => config.config_id === run.config_id)?.config_name ?? `配置 ${run.config_id}`} · {phases[run.phase]}
       </option>)}
-    </select></label>}
-    {!active && !!status?.run_id && !!status.durable_frames && status.phase !== 'saved' &&
-      <DevelopCaptureRecovery key={status.run_id} runId={status.run_id} available={!sending && controlsEnabled && analysisStartAvailable} />}
-    {(showAnalysisStart || showAnalysisCancel) && <div className="control-buttons">
-      {showAnalysisStart && savedRun && <button type="button" className="secondary" disabled={!available || !controlsEnabled || anyActive || analysisSending}
-        onClick={() => void requestAnalysis('develop.analysis_start', { run_id: savedRun.run_id, audio_id: savedRun.audio_id })}>
-        分析录音
-      </button>}
-      {showAnalysisCancel && <button type="button" className="secondary" disabled={analysisSending || !controlsEnabled}
-        onClick={() => void requestAnalysis('develop.analysis_stop', { attempt_id: currentAnalysis?.attempt_id })}>
-        取消分析
-      </button>}
-    </div>}
-    {inlineIssue && <p className={`inline-pill-hint${error || recoveryBlocks > 0 ? ' error' : ''}`}
-      role={error || recoveryBlocks > 0 ? 'alert' : 'status'} title={inlineIssue}>{inlineIssue}</p>}
-    {status?.volatile_recovery_path && <p className="inline-pill-hint" role="status" title={`未同步样本的诊断副本已保存至 ${status.volatile_recovery_path}`}>已写入诊断恢复副本</p>}
+    </select></label>
+    <div className={`develop-control-feedback${feedbackIsError ? ' error' : ''}`}
+      role={feedback ? (feedbackIsError ? 'alert' : 'status') : undefined} title={feedbackTitle || undefined}>{feedback}</div>
+    {!active && !!status?.run_id && !!status.durable_frames && status.phase !== 'saved' && !status.audio_id &&
+      <DevelopCaptureRecovery key={status.run_id} runId={status.run_id} available={!sending && controlsEnabled && captureRecoveryAvailable} />}
   </>;
 }

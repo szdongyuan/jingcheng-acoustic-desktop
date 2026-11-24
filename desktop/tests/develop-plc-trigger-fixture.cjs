@@ -491,7 +491,7 @@ async function runElectron(executable, root, scratch, settings, configs, station
     });
     assert.match(ready.arm_id, /^[a-zA-Z0-9_-]{1,128}$/);
     await navigation.getByRole('button', { name: '测试', exact: true }).click();
-    await expect(page.getByRole('button', { name: '断开检测连接', exact: true })).toHaveCount(0);
+    await expect(page.locator('.control-panel').getByRole('button', { name: '断开检测连接', exact: true })).toHaveCount(0);
     if (alternating) {
       const observed = await runAlternating({ page, root, scratch, configs, geometry, stations, ready, status });
       await navigation.getByRole('button', { name: '硬件', exact: true }).click();

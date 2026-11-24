@@ -19,7 +19,7 @@ before(async () => {
   ({ TestPage: testPage } = await server.ssrLoadModule('/src/App.tsx'));
 });
 
-test('develop home takes its first configured station without showing a selector or capability banner', async () => {
+test('develop home uses its first configured station and reserves a disabled task selector without a capability banner', async () => {
   const dom = new JSDOM('<div id="root"></div>', { url: 'http://localhost/' });
   const globals = { window: dom.window, document: dom.window.document, navigator: dom.window.navigator, IS_REACT_ACT_ENVIRONMENT: true };
   const previous = Object.keys(globals).map(name => [name, Object.getOwnPropertyDescriptor(globalThis, name)]);
@@ -44,7 +44,11 @@ test('develop home takes its first configured station without showing a selector
     const doc = dom.window.document;
     assert.equal(doc.querySelector('.legacy-dashboard .notice'), null);
     assert.equal(doc.querySelector('.test-config-selector'), null);
-    assert.equal(doc.querySelector('.control-panel select'), null);
+    const [taskSelector, ...extraSelectors] = doc.querySelectorAll('.control-panel select');
+    assert.deepEqual(extraSelectors, []);
+    assert.equal(taskSelector.getAttribute('aria-label'), '当前录音任务');
+    assert.equal(taskSelector.disabled, true);
+    assert.deepEqual([...taskSelector.options].map(option => option.textContent), ['仅单工位运行']);
     const manual = doc.querySelector('.develop-workorder-disclosure');
     assert.equal(manual.open, false);
     await React.act(async () => manual.querySelector('summary').click());
