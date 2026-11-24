@@ -117,8 +117,7 @@
 }
 
 .develop-test-shell .legacy-test-left > :not(.test-workorder-panel) { flex-shrink: 0; }
-.develop-test-shell .legacy-video { flex: 0 0 clamp(140px, 22dvh, 240px); min-height: 0; }
-.develop-test-shell .legacy-video[data-custom-size="true"] { flex: none; min-height: 0; }
+.develop-test-shell .video-preview-slot { flex: 0 0 clamp(140px, 22dvh, 240px); min-height: 0; }
 
 .develop-test-shell .develop-run-history { overflow: hidden; }
 .develop-test-shell .develop-run-list {
