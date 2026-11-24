@@ -10,7 +10,7 @@ use crate::develop_capture_store::{
     NonAnalysisTerminalState, PlcObservedCursor, VerifiedCaptureAudio,
 };
 use crate::develop_live_monitor::DevelopLiveMonitor;
-use crate::develop_native_binding::{NativeBinding, NativeBindingStore};
+use crate::develop_native_binding::NativeBinding;
 use crate::develop_resident_actor::{
     ResidentEnd, ResidentFleet, ResidentSource, ResidentWindow, MAX_RECORDINGS,
 };
@@ -107,6 +107,7 @@ impl PlcCaptureCheckpoint {
 
 #[derive(Default)]
 pub(crate) struct ManualRecorder {
+    data: PathBuf,
     jobs: Vec<Job>,
     fleet: Arc<ResidentFleet>,
     live_monitor: Arc<DevelopLiveMonitor>,
@@ -473,8 +474,9 @@ impl Control {
 }
 
 impl ManualRecorder {
-    pub(crate) fn new(fleet: Arc<ResidentFleet>) -> Self {
+    pub(crate) fn new(fleet: Arc<ResidentFleet>, data: PathBuf) -> Self {
         Self {
+            data,
             jobs: Vec::new(),
             fleet,
             live_monitor: Arc::new(DevelopLiveMonitor::default()),
@@ -532,6 +534,7 @@ impl ManualRecorder {
         resources: &Arc<RuntimeResources>,
     ) -> Result<Value> {
         let live_monitor = Arc::clone(&self.live_monitor);
+        let data = self.data.clone();
         self.enqueue(
             config_id,
             session,
@@ -539,6 +542,7 @@ impl ManualRecorder {
             resources,
             move |run_id, control, fleet| {
                 capture(
+                    data,
                     config_path,
                     config_id,
                     workorder,
@@ -570,8 +574,10 @@ impl ManualRecorder {
             workorder["product_model"] = json!(model);
         }
         let live_monitor = Arc::clone(&self.live_monitor);
+        let data = self.data.clone();
         let outcome = self.enqueue(config_id, session, CaptureTrigger::Scanner, resources, move |run_id, control, fleet| {
             capture(
+                data,
                 config_path,
                 config_id,
                 workorder,
@@ -615,12 +621,13 @@ impl ManualRecorder {
             Err(error) => return Err((None, error)),
         };
         let live_monitor = Arc::clone(&self.live_monitor);
+        let data = self.data.clone();
         self.spawn_with_lease(
             config_id,
             session,
             CaptureTrigger::Plc,
             lease,
-            move |run_id, control, _| capture_plc(request, run_id, control, &live_monitor),
+            move |run_id, control, _| capture_plc(&data, request, run_id, control, &live_monitor),
         )
         .map_err(|error| (None, error))
     }
@@ -970,6 +977,7 @@ fn attach_live_monitor(
 }
 
 fn capture(
+    data: PathBuf,
     config_path: PathBuf,
     config_id: i64,
     workorder: Value,
@@ -979,13 +987,11 @@ fn capture(
     fleet: &ResidentFleet,
     live_monitor: &Arc<DevelopLiveMonitor>,
 ) -> Result<()> {
-    let data = database::configured_base_directory().join("data");
-    let binding_path = data.join("develop_cpal_bindings.db");
     let run_path = data.join("run_v2.db");
     let store = CaptureStore::new(&run_path);
     store.check_encoding(WavEncoding::Pcm)?;
-    let (plan, binding) = read_plan(&config_path, &binding_path, config_id, &workorder, scanner.as_ref())?;
-    let input = input_config(&binding)?;
+    let (plan, binding, channel_ranges) = read_plan(&config_path, &data, config_id, &workorder, scanner.as_ref())?;
+    let input = input_config(&data, &binding, channel_ranges)?;
     if control.canceled.load(Ordering::Acquire) {
         control.update(|status| status.phase = "canceled");
         return Ok(());
@@ -1057,6 +1063,7 @@ fn capture(
 }
 
 fn capture_plc(
+    data: &Path,
     request: PlcRecordingRequest,
     run_id: String,
     control: &Control,
@@ -1076,7 +1083,6 @@ fn capture_plc(
             "PLC 触发与录音游标的源代数不一致".into(),
         ));
     }
-    let data = database::configured_base_directory().join("data");
     let (_monitor_guard, monitor_sender) =
         attach_live_monitor(live_monitor, &run_id, base_plan, binding, &request.source);
     let window = request.source.attach_with_monitor(
@@ -1089,7 +1095,7 @@ fn capture_plc(
     )?;
     control.preview.configure(base_plan, generation, window.source_start);
     let base = CaptureWrite {
-        data: &data,
+        data,
         plan: base_plan,
         binding,
         run_id,
@@ -1957,11 +1963,12 @@ impl DevelopRunWriter {
 
 fn read_plan(
     config_path: &Path,
-    binding_path: &Path,
+    data: &Path,
     config_id: i64,
     workorder: &Value,
     scanner: Option<&ScannerRequest>,
-) -> Result<(CapturePlan, NativeBinding)> {
+) -> Result<(CapturePlan, NativeBinding, Option<Vec<f64>>)> {
+    let files = crate::develop_channel_workbench::lock(data)?;
     let mut config = database::open_configuration(config_path, true)
         .map_err(|detail| ("DATABASE_ERROR", detail))?;
     let tx = config.transaction().map_err(internal)?;
@@ -1988,23 +1995,26 @@ fn read_plan(
             "schema":crate::develop_analysis_store::MANUAL_INGRESS_SCHEMA,
         });
     }
-    let binding = NativeBindingStore::new(binding_path)
-        .current(
-            &tx,
-            i64::try_from(plan.hardware.hardware_id).map_err(internal)?,
-        )?
-        .ok_or((
-            "NATIVE_BINDING_REQUIRED",
-            "请先在采集硬件中确认此输入设备对应的系统设备".into(),
-        ))?;
+    let (binding, ranges) = files.binding_and_ranges(&tx, i64::try_from(plan.hardware.hardware_id).map_err(internal)?)?;
+    let binding = binding.ok_or((
+        "NATIVE_BINDING_REQUIRED",
+        "请先在采集硬件中确认此输入设备对应的系统设备".into(),
+    ))?;
     tx.commit().map_err(internal)?;
-    Ok((plan, binding))
+    Ok((plan, binding, ranges))
 }
 
-pub(crate) fn input_config(binding: &NativeBinding) -> Result<InputConfig> {
+pub(crate) fn input_config(data: &Path, binding: &NativeBinding, channel_ranges_v: Option<Vec<f64>>) -> Result<InputConfig> {
+    use jingchen_backend::{cpal_input::{DyblueOpenConfig, HostKind}, dyblue_protocol::load_endpoints};
+    let dyblue = if binding.host == HostKind::Dyblue {
+        let channel_ranges_v = channel_ranges_v.filter(|ranges| ranges.len() == usize::from(binding.channel_count))
+            .ok_or(("DYBLUE_RANGE_MISMATCH", "缺少已核对的网口设备硬件量程".into()))?;
+        let endpoints = load_endpoints(data).map_err(|e| ("STORAGE_ERROR", format!("无法读取网口设备配置：{e}")))?.endpoints;
+        Some(DyblueOpenConfig { channels: binding.channel_count, sample_rate: binding.sample_rate_hz, channel_ranges_v, endpoints })
+    } else { None };
     let limits = test_run_plan::DEFAULT_CAPTURE_BUFFER_LIMITS;
     let config = InputConfig {
-        dyblue: None,
+        dyblue,
         host: binding.host,
         device_id: binding.device_id.clone(),
         sample_rate: binding.sample_rate_hz,
@@ -2229,7 +2239,7 @@ mod tests {
     fn resident_writer_starts_without_waiting_for_an_existing_analysis_commit() {
         let resources = Arc::new(RuntimeResources::default());
         let commit = resources.begin(Work::AnalysisCommit).unwrap();
-        let mut recorder = ManualRecorder::new(resources.resident_sources());
+        let mut recorder = ManualRecorder::new(resources.resident_sources(), PathBuf::new());
         let (entered, observed) = sync_channel(1);
         let (release, resume) = sync_channel(1);
         recorder
@@ -2262,6 +2272,7 @@ mod tests {
             thread::yield_now();
         }
         let mut recorder = ManualRecorder {
+            data: PathBuf::new(),
             jobs: vec![Job { session:1, config_id:7, trigger:CaptureTrigger::Manual, run_id:"uncertain-run".into(),
                 control:old, worker }],
             fleet: resources.resident_sources(),
@@ -2290,7 +2301,7 @@ mod tests {
     #[test]
     fn allows_overlapping_captures_on_same_config_up_to_max_recordings() {
         let resources = Arc::new(RuntimeResources::default());
-        let mut recorder = ManualRecorder::new(resources.resident_sources());
+        let mut recorder = ManualRecorder::new(resources.resident_sources(), PathBuf::new());
         let (entered_tx, entered_rx) = sync_channel(MAX_RECORDINGS);
         let mut releases = Vec::new();
         for _ in 0..MAX_RECORDINGS {

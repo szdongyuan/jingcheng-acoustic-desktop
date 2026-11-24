@@ -7,18 +7,23 @@ use std::{fmt, path::Path};
 
 use jingchen_backend::cpal_input::{HostKind, InputDevice};
 use rusqlite::{ffi, params, Transaction, TransactionBehavior};
+use serde_json::Value;
 use windows_sys::Win32::Globalization::{NormalizationC, NormalizeString};
 
+#[cfg(feature = "production-audio")]
+use crate::develop_native_binding::NativeBinding;
 use crate::{
     database,
+    develop_channel_workbench::{self, BindingSync},
     develop_managed_inputs::{
-        encode_calibration_json, python_whitespace, read_by_hardware_id, read_inventory,
-        CalibrationChannel, ManagedInputAsset, MAX_CHANNELS, MAX_MANAGED_INPUTS,
+        encode_calibration_json, enrich_managed_asset, managed_input_in_use, python_whitespace,
+        read_by_hardware_id, read_inventory, CalibrationChannel, ManagedInputAsset, MAX_CHANNELS,
+        MAX_MANAGED_INPUTS,
     },
-    develop_native_binding::{exact_device, matching_formats},
+    develop_native_binding::{
+        exact_device, matching_formats, NativeBindingStore, PreserveBindingOutcome,
+    },
 };
-#[cfg(feature = "production-audio")]
-use crate::develop_native_binding::{NativeBinding, NativeBindingStore};
 
 type RpcError = (&'static str, String);
 type Result<T> = std::result::Result<T, RpcError>;
@@ -36,27 +41,56 @@ pub(crate) struct SaveCalibration {
     pub(crate) expected_hardware_revision: u64,
     pub(crate) expected_calibration_revision: u64,
     pub(crate) channel_index: u16,
-    pub(crate) correction_db: f64,
+    pub(crate) trusted: bool,
+    pub(crate) correction_db: Option<f64>,
+    pub(crate) dyblue_full_scale_v_peak: Option<f64>,
 }
 
-pub(crate) fn register(
+pub(crate) fn register_enriched(
+    path: &Path,
+    data: &Path,
+    request: &RegisterInput,
+    catalog: &[InputDevice],
+) -> Result<Value> {
+    #[cfg(test)]
+    develop_channel_workbench::run_fault(data, "range_register")
+        .expect("registration scheduling hook");
+    let files = develop_channel_workbench::lock(data)?;
+    register_inner(path, request, catalog, |tx, inventory, asset| {
+        let in_use = managed_input_in_use(tx, asset.hardware_id)?;
+        let mut ranges = files.reconcile(inventory)?;
+        ranges.initialize(&files, &asset)?;
+        enrich_managed_asset(&ranges, &asset, in_use)
+    })
+}
+
+#[cfg(test)]
+fn register(
     path: &Path,
     request: &RegisterInput,
     catalog: &[InputDevice],
 ) -> Result<ManagedInputAsset> {
+    register_inner(path, request, catalog, |_, _, asset| Ok(asset))
+}
+
+fn register_inner<T>(
+    path: &Path,
+    request: &RegisterInput,
+    catalog: &[InputDevice],
+    finish: impl FnOnce(&Transaction<'_>, &[ManagedInputAsset], ManagedInputAsset) -> Result<T>,
+) -> Result<T> {
     let alias = normalize_alias(&request.alias)?;
     if request.sample_rate_hz == 0 || !(1..=MAX_CHANNELS).contains(&request.input_channels) {
         return Err(invalid("请选择有效的输入采样率与完整物理通道数"));
     }
     let device = exact_device(catalog, request.host, &request.device_id)?;
     matching_formats(device, request.sample_rate_hz, request.input_channels)?;
-    let device_name = normalized(&device.name, 256)
-        .ok_or_else(|| invalid("输入设备名称不符合规范"))?;
+    let device_name =
+        normalized(&device.name, 256).ok_or_else(|| invalid("输入设备名称不符合规范"))?;
     let host_name = match request.host {
         HostKind::Wasapi => "Windows WASAPI",
         HostKind::Asio => "ASIO",
-        // The managed range store is required before registering a TCP input.
-        HostKind::Dyblue => return Err(invalid("当前版本尚未启用 dyblue 受管输入")),
+        HostKind::Dyblue => "dyblue",
     };
     let channels: Vec<_> = (0..request.input_channels)
         .map(|channel_index| CalibrationChannel {
@@ -96,17 +130,63 @@ pub(crate) fn register(
             ],
         )
         .map_err(db_error)?;
-        load(tx, tx.last_insert_rowid())
+        let asset = load(tx, tx.last_insert_rowid())?;
+        finish(tx, &inventory, asset)
     })
 }
 
-pub(crate) fn rename(
+pub(crate) fn rename_enriched(
+    path: &Path,
+    data: &Path,
+    hardware_id: i64,
+    expected_hardware_revision: u64,
+    expected_alias: &str,
+    alias: &str,
+) -> Result<Value> {
+    let files = develop_channel_workbench::lock(data)?;
+    rename_inner(
+        path,
+        hardware_id,
+        expected_hardware_revision,
+        expected_alias,
+        alias,
+        |tx, asset| {
+            let ranges = files.reconcile(&read_inventory(tx)?)?;
+            enrich_managed_asset(
+                &ranges,
+                &asset,
+                managed_input_in_use(tx, asset.hardware_id)?,
+            )
+        },
+    )
+}
+
+#[cfg(test)]
+fn rename(
     path: &Path,
     hardware_id: i64,
     expected_hardware_revision: u64,
     expected_alias: &str,
     alias: &str,
 ) -> Result<ManagedInputAsset> {
+    rename_inner(
+        path,
+        hardware_id,
+        expected_hardware_revision,
+        expected_alias,
+        alias,
+        |_, asset| Ok(asset),
+    )
+}
+
+fn rename_inner<T>(
+    path: &Path,
+    hardware_id: i64,
+    expected_hardware_revision: u64,
+    expected_alias: &str,
+    alias: &str,
+    finish: impl FnOnce(&Transaction<'_>, ManagedInputAsset) -> Result<T>,
+) -> Result<T> {
     let alias = normalize_alias(alias)?;
     let revision = checked_revision(expected_hardware_revision, false)?;
     write(path, |tx| {
@@ -117,7 +197,7 @@ pub(crate) fn rename(
             return Err(stale());
         }
         if previous.alias == alias {
-            return Ok(previous);
+            return finish(tx, previous);
         }
         let occupied: bool = tx
             .query_row(
@@ -143,11 +223,27 @@ pub(crate) fn rename(
         if changed != 1 {
             return Err(stale());
         }
-        load(tx, hardware_id)
+        finish(tx, load(tx, hardware_id)?)
     })
 }
 
-pub(crate) fn remove(path: &Path, hardware_id: i64, expected_hardware_revision: u64) -> Result<()> {
+/// Returns whether the committed removal still needs sidecar cleanup.
+pub(crate) fn remove_and_prune(
+    path: &Path,
+    data: &Path,
+    hardware_id: i64,
+    expected_hardware_revision: u64,
+) -> Result<bool> {
+    let files = develop_channel_workbench::lock(data)?;
+    let asset = remove(path, hardware_id, expected_hardware_revision)?;
+    Ok(asset.is_dyblue() && files.prune(asset.hardware_id).is_err())
+}
+
+fn remove(
+    path: &Path,
+    hardware_id: i64,
+    expected_hardware_revision: u64,
+) -> Result<ManagedInputAsset> {
     if hardware_id <= 0 {
         return Err(invalid("请选择有效的受管输入设备"));
     }
@@ -176,7 +272,10 @@ pub(crate) fn remove(path: &Path, hardware_id: i64, expected_hardware_revision: 
             )
             .map_err(db_error)?;
         if referenced {
-            return Err(("MANAGED_INPUT_IN_USE", "仍有检测配置引用此设备，请先解除绑定".into()));
+            return Err((
+                "MANAGED_INPUT_IN_USE",
+                "仍有检测配置引用此设备，请先解除绑定".into(),
+            ));
         }
         require_retained_identity(tx, hardware_id)?;
         let changes_before = tx.total_changes();
@@ -190,14 +289,22 @@ pub(crate) fn remove(path: &Path, hardware_id: i64, expected_hardware_revision: 
             return Err(stale());
         }
         if tx.total_changes().checked_sub(changes_before) != Some(1) {
-            return Err(("MANAGED_INPUT_SCHEMA", "检测到连带删除，已取消此次删除".into()));
+            return Err((
+                "MANAGED_INPUT_SCHEMA",
+                "检测到连带删除，已取消此次删除".into(),
+            ));
         }
-        Ok(())
+        Ok(asset)
     })
 }
 
 fn require_retained_identity(tx: &Transaction<'_>, hardware_id: i64) -> Result<()> {
-    let unsafe_schema = || ("MANAGED_INPUT_SCHEMA", "无法确认已删除设备的编号不会被重新使用".into());
+    let unsafe_schema = || {
+        (
+            "MANAGED_INPUT_SCHEMA",
+            "无法确认已删除设备的编号不会被重新使用".into(),
+        )
+    };
     let mut primary_key = 0;
     let mut autoincrement = 0;
     // Read the actual SQLite column flags. A substring in CREATE TABLE can
@@ -206,8 +313,15 @@ fn require_retained_identity(tx: &Transaction<'_>, hardware_id: i64) -> Result<(
     // the C strings are static and the supplied output pointers are live.
     let code = unsafe {
         ffi::sqlite3_table_column_metadata(
-            tx.handle(), c"main".as_ptr(), c"managed_audio_input_table".as_ptr(), c"hardware_id".as_ptr(),
-            std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), &mut primary_key, &mut autoincrement,
+            tx.handle(),
+            c"main".as_ptr(),
+            c"managed_audio_input_table".as_ptr(),
+            c"hardware_id".as_ptr(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut primary_key,
+            &mut autoincrement,
         )
     };
     if code != ffi::SQLITE_OK || primary_key != 1 || autoincrement != 1 {
@@ -232,35 +346,150 @@ fn require_retained_identity(tx: &Transaction<'_>, hardware_id: i64) -> Result<(
     Ok(())
 }
 
-pub(crate) fn save_calibration(
+pub(crate) fn save_manual_calibration(
     path: &Path,
+    data: &Path,
     request: &SaveCalibration,
-) -> Result<ManagedInputAsset> {
-    save_calibration_inner(path, request, |_| Ok(())).map(|(asset, ())| asset)
+) -> Result<Value> {
+    let binding_path = data.join("develop_cpal_bindings.db");
+    let store = NativeBindingStore::new(&binding_path);
+    save_calibration_with_binding(
+        path,
+        data,
+        request,
+        &store,
+        |_| Ok(()),
+        |(), asset| store.preserve_after_calibration(asset, request.expected_hardware_revision),
+    )
 }
 
 #[cfg(feature = "production-audio")]
 pub(crate) fn save_measured_calibration(
     path: &Path,
+    data: &Path,
+    request: &SaveCalibration,
+    expected: &NativeBinding,
+) -> Result<Value> {
+    let binding_path = data.join("develop_cpal_bindings.db");
+    let store = NativeBindingStore::new(&binding_path);
+    save_calibration_with_binding(
+        path,
+        data,
+        request,
+        &store,
+        |tx| store.hold_current(tx, request.hardware_id, expected),
+        |held, asset| {
+            store
+                .commit_held_for_calibration(held, asset, expected)
+                .map(PreserveBindingOutcome::Synced)
+        },
+    )
+}
+
+fn save_calibration_with_binding<Hold>(
+    path: &Path,
+    data: &Path,
     request: &SaveCalibration,
     store: &NativeBindingStore<'_>,
-    expected: &NativeBinding,
-) -> Result<ManagedInputAsset> {
-    let (asset, held) = save_calibration_inner(path, request, |tx| {
-        store.hold_current(tx, request.hardware_id, expected)
-    })?;
-    store.commit_held_for_calibration(held, &asset, expected)?;
-    Ok(asset)
+    hold: impl FnOnce(&Transaction<'_>) -> Result<Hold>,
+    sync: impl FnOnce(Hold, &ManagedInputAsset) -> Result<PreserveBindingOutcome>,
+) -> Result<Value> {
+    let files = develop_channel_workbench::lock(data)?;
+    let mut ranges = None;
+    let mut expected_binding = None;
+    let mut staged = false;
+    let result = save_calibration_inner(path, request, |tx, previous, target| {
+        let in_use = managed_input_in_use(tx, previous.hardware_id)?;
+        let mut state = files.reconcile(&read_inventory(tx)?)?;
+        let prior = match store.current(tx, request.hardware_id) {
+            Ok(binding) => binding,
+            Err(("NATIVE_BINDING_STALE", _)) => None, // stays stale; never adopt implicitly
+            Err(error) => return Err(error),
+        };
+        expected_binding = prior.map(|binding| BindingSync {
+            expected_prior_hardware_revision: previous.hardware_revision,
+            target_hardware_revision: previous.hardware_revision + 1,
+            hardware_signature: binding.hardware_signature,
+        });
+        if previous.is_dyblue() {
+            state.stage(
+                &files,
+                previous.hardware_id,
+                target,
+                request.dyblue_full_scale_v_peak,
+                expected_binding.clone(),
+            )?;
+            staged = true;
+        }
+        ranges = Some(state);
+        Ok((in_use, hold(tx)?))
+    });
+    let (asset, (in_use, held)) = match result {
+        Ok(value) => value,
+        Err(error) => {
+            // Any uncertainty from COMMIT is classified by replay against the
+            // durable intent. Before COMMIT the old pair is still authoritative.
+            if staged && error.0 != "MANAGED_INPUT_COMMIT_UNCERTAIN" {
+                if let Err((_, detail)) = ranges.as_mut().unwrap().discard_stage(
+                    &files,
+                    request.hardware_id as u64,
+                    request.channel_index,
+                ) {
+                    eprintln!("{detail}");
+                }
+            }
+            return Err(error);
+        }
+    };
+    let uncertain = |detail: String| {
+        (
+            "MANAGED_INPUT_COMMIT_UNCERTAIN",
+            format!("校准已写入，配套配置待核对，请刷新设备列表：{detail}"),
+        )
+    };
+    // The held path consumes and closes its transaction here. It never opens
+    // a second writer to the binding DB while holding that transaction.
+    let outcome = sync(held, &asset).map_err(|(_, detail)| uncertain(detail))?;
+    if let Some(expected) = expected_binding {
+        match outcome {
+            PreserveBindingOutcome::Synced(binding)
+                if binding.hardware_revision == expected.target_hardware_revision
+                    && binding.hardware_signature == expected.hardware_signature => {}
+            PreserveBindingOutcome::Diverged(detail) => return Err(uncertain(detail)),
+            _ => return Err(uncertain("未能核对原设备绑定".into())),
+        }
+    }
+    let mut ranges = ranges.expect("staging initialized the range state before COMMIT");
+    if staged {
+        ranges
+            .promote(&files, asset.hardware_id, request.channel_index)
+            .map_err(|(_, detail)| uncertain(detail))?;
+    }
+    enrich_managed_asset(&ranges, &asset, in_use).map_err(|(_, detail)| uncertain(detail))
+}
+
+#[cfg(test)]
+fn save_calibration(path: &Path, request: &SaveCalibration) -> Result<ManagedInputAsset> {
+    save_calibration_inner(path, request, |_, _, _| Ok(())).map(|(asset, ())| asset)
 }
 
 fn save_calibration_inner<Guard>(
     path: &Path,
     request: &SaveCalibration,
-    lock_binding: impl FnOnce(&Transaction<'_>) -> Result<Guard>,
+    lock_binding: impl FnOnce(
+        &Transaction<'_>,
+        &ManagedInputAsset,
+        &CalibrationChannel,
+    ) -> Result<Guard>,
 ) -> Result<(ManagedInputAsset, Guard)> {
-    let correction = request.correction_db;
-    if !correction.is_finite() || !(-400.0..=400.0).contains(&correction) {
-        return Err(invalid("请输入有限且在 -400 至 400 dB 内的校准修正值"));
+    match (request.trusted, request.correction_db) {
+        (true, Some(db)) if db.is_finite() && (-400.0..=400.0).contains(&db) => {}
+        (false, None) => {}
+        _ => {
+            return Err(invalid(
+                "可信校准须提供 -400 至 400 dB 内的修正值，未校准状态须使用 null",
+            ))
+        }
     }
     let hardware_revision = checked_revision(request.expected_hardware_revision, false)?;
     let calibration_revision = checked_revision(request.expected_calibration_revision, true)?;
@@ -271,18 +500,25 @@ fn save_calibration_inner<Guard>(
         {
             return Err(stale());
         }
-        let binding_lock = lock_binding(tx)?;
-        let mut channels = previous.calibration.channels;
+        if let Some(range) = request.dyblue_full_scale_v_peak {
+            if !previous.is_dyblue()
+                || jingchen_backend::dyblue_protocol::canonical_range(range).is_none()
+            {
+                return Err(invalid("请选择有效的网口设备硬件量程"));
+            }
+        }
+        let mut channels = previous.calibration.channels.clone();
         let channel = channels
             .get_mut(usize::from(request.channel_index))
             .ok_or_else(|| invalid("校准物理通道超出输入设备范围"))?;
         channel.channel_calibration_revision =
             next_revision(channel.channel_calibration_revision)? as u64;
-        channel.trusted = true;
-        channel.correction_db = Some(correction);
-        let calibration_json = encode_calibration_json(&channels);
+        channel.trusted = request.trusted;
+        channel.correction_db = request.correction_db;
         let next_hardware = next_revision(previous.hardware_revision)?;
         let next_calibration = next_revision(previous.calibration_revision)?;
+        let binding_lock = lock_binding(tx, &previous, channel)?;
+        let calibration_json = encode_calibration_json(&channels);
         let changed = tx
             .execute(
                 "UPDATE main.managed_audio_input_table
@@ -306,10 +542,7 @@ fn save_calibration_inner<Guard>(
     })
 }
 
-fn write<T>(
-    path: &Path,
-    change: impl FnOnce(&Transaction<'_>) -> Result<T>,
-) -> Result<T> {
+fn write<T>(path: &Path, change: impl FnOnce(&Transaction<'_>) -> Result<T>) -> Result<T> {
     let mut connection = database::open_device_settings(path, false).map_err(db_error)?;
     let tx = connection
         .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -570,7 +803,9 @@ mod tests {
             expected_hardware_revision: 1,
             expected_calibration_revision: 0,
             channel_index: 1,
-            correction_db: 0.00001,
+            trusted: true,
+            correction_db: Some(0.00001),
+            dyblue_full_scale_v_peak: None,
         };
         let changed = save_calibration(&path, &calibration).unwrap();
         assert_eq!(
@@ -666,7 +901,10 @@ mod tests {
         let asset = register(&path, &request("配置引用"), &[synthetic()]).unwrap();
         assert_eq!(remove(&path, 1, 2).unwrap_err().0, "MANAGED_INPUT_STALE");
         assert_eq!(remove(&path, 1, 1).unwrap_err().0, "MANAGED_INPUT_IN_USE");
-        assert_eq!(crate::develop_managed_inputs::get(&path, 1).unwrap(), Some(asset));
+        assert_eq!(
+            crate::develop_managed_inputs::get(&path, 1).unwrap(),
+            Some(asset)
+        );
     }
 
     #[test]
@@ -675,10 +913,19 @@ mod tests {
         register(&path, &request("同库其余设备"), &[synthetic()]).unwrap();
         let removed = register(&path, &request("最高编号设备"), &[synthetic()]).unwrap();
         let hardware_id = removed.hardware_id as i64;
-        let calibrated = save_calibration(&path, &SaveCalibration {
-            hardware_id, expected_hardware_revision: 1, expected_calibration_revision: 0,
-            channel_index: 0, correction_db: 0.5,
-        }).unwrap();
+        let calibrated = save_calibration(
+            &path,
+            &SaveCalibration {
+                hardware_id,
+                expected_hardware_revision: 1,
+                expected_calibration_revision: 0,
+                channel_index: 0,
+                trusted: true,
+                correction_db: Some(0.5),
+                dyblue_full_scale_v_peak: None,
+            },
+        )
+        .unwrap();
         let bindings = temporary.path().join("develop_cpal_bindings.db");
         let recordings = temporary.path().join("run_v2.db");
         let wav = temporary.path().join("historical-recording.WAV");
@@ -687,39 +934,78 @@ mod tests {
         }
 
         remove(&path, hardware_id, calibrated.hardware_revision).unwrap();
-        assert!(crate::develop_managed_inputs::get(&path, hardware_id).unwrap().is_none());
-        assert_eq!(remove(&path, hardware_id, calibrated.hardware_revision).unwrap_err().0, "MANAGED_INPUT_STALE");
+        assert!(crate::develop_managed_inputs::get(&path, hardware_id)
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            remove(&path, hardware_id, calibrated.hardware_revision)
+                .unwrap_err()
+                .0,
+            "MANAGED_INPUT_STALE"
+        );
         let conn = Connection::open(&path).unwrap();
-        assert_eq!(crate::develop_native_binding::NativeBindingStore::new(&bindings)
-            .current(&conn, hardware_id).unwrap_err().0, "NATIVE_BINDING_STALE");
+        assert_eq!(
+            crate::develop_native_binding::NativeBindingStore::new(&bindings)
+                .current(&conn, hardware_id)
+                .unwrap_err()
+                .0,
+            "NATIVE_BINDING_STALE"
+        );
         let new = register(&path, &request("最高编号设备"), &[synthetic()]).unwrap();
         assert!(new.hardware_id > removed.hardware_id);
         assert_eq!(new.calibration_revision, 0);
         for file in [&bindings, &recordings, &wav] {
             assert_eq!(std::fs::read(file).unwrap(), b"other store is untouched");
         }
-        assert_eq!(crate::develop_managed_inputs::get(&path, 1).unwrap().unwrap().alias, "同库其余设备");
+        assert_eq!(
+            crate::develop_managed_inputs::get(&path, 1)
+                .unwrap()
+                .unwrap()
+                .alias,
+            "同库其余设备"
+        );
     }
 
     #[test]
     fn removal_refuses_an_unproven_id_sequence_or_non_autoincrement_table() {
         let (_temporary, path) = fixture();
         let conn = Connection::open(&path).unwrap();
-        conn.execute_batch("UPDATE test_config_table SET input_hardware_device_id=NULL").unwrap();
+        conn.execute_batch("UPDATE test_config_table SET input_hardware_device_id=NULL")
+            .unwrap();
         register(&path, &request("受保护输入"), &[synthetic()]).unwrap();
-        conn.execute_batch("UPDATE sqlite_sequence SET seq=0 WHERE name='managed_audio_input_table'").unwrap();
+        conn.execute_batch(
+            "UPDATE sqlite_sequence SET seq=0 WHERE name='managed_audio_input_table'",
+        )
+        .unwrap();
         assert_eq!(remove(&path, 1, 1).unwrap_err().0, "MANAGED_INPUT_SCHEMA");
-        assert!(crate::develop_managed_inputs::get(&path, 1).unwrap().is_some());
+        assert!(crate::develop_managed_inputs::get(&path, 1)
+            .unwrap()
+            .is_some());
 
-        let ddl: String = conn.query_row("SELECT sql FROM sqlite_schema WHERE type='table'
-            AND name='managed_audio_input_table'", [], |row| row.get(0)).unwrap();
-        let non_auto = ddl.replace("PRIMARY KEY AUTOINCREMENT", "PRIMARY KEY /* AUTOINCREMENT */");
-        conn.execute_batch("DROP TABLE managed_audio_input_table").unwrap();
+        let ddl: String = conn
+            .query_row(
+                "SELECT sql FROM sqlite_schema WHERE type='table'
+            AND name='managed_audio_input_table'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let non_auto = ddl.replace(
+            "PRIMARY KEY AUTOINCREMENT",
+            "PRIMARY KEY /* AUTOINCREMENT */",
+        );
+        conn.execute_batch("DROP TABLE managed_audio_input_table")
+            .unwrap();
         conn.execute_batch(&non_auto).unwrap();
         register(&path, &request("没有自动递增"), &[synthetic()]).unwrap();
-        conn.execute_batch("INSERT INTO sqlite_sequence(name,seq) VALUES('managed_audio_input_table',100)").unwrap();
+        conn.execute_batch(
+            "INSERT INTO sqlite_sequence(name,seq) VALUES('managed_audio_input_table',100)",
+        )
+        .unwrap();
         assert_eq!(remove(&path, 1, 1).unwrap_err().0, "MANAGED_INPUT_SCHEMA");
-        assert!(crate::develop_managed_inputs::get(&path, 1).unwrap().is_some());
+        assert!(crate::develop_managed_inputs::get(&path, 1)
+            .unwrap()
+            .is_some());
     }
 
     #[test]
@@ -731,7 +1017,14 @@ mod tests {
             CREATE TABLE unrelated(hardware_id INTEGER REFERENCES managed_audio_input_table(hardware_id) ON DELETE CASCADE);
             INSERT INTO unrelated VALUES(1)").unwrap();
         assert_eq!(remove(&path, 1, 1).unwrap_err().0, "MANAGED_INPUT_SCHEMA");
-        assert!(crate::develop_managed_inputs::get(&path, 1).unwrap().is_some());
-        assert_eq!(conn.query_row("SELECT hardware_id FROM unrelated", [], |row| row.get::<_, i64>(0)).unwrap(), 1);
+        assert!(crate::develop_managed_inputs::get(&path, 1)
+            .unwrap()
+            .is_some());
+        assert_eq!(
+            conn.query_row("SELECT hardware_id FROM unrelated", [], |row| row
+                .get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
     }
 }

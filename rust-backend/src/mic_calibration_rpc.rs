@@ -106,7 +106,7 @@ struct State {
 
 enum Outcome {
     Measured(Reading, Box<SaveTarget>),
-    Saved(Reading),
+    Saved(Reading, Option<Value>),
     SaveUncertain(Reading, RpcError),
     Failed(RpcError),
     Cancelled,
@@ -272,7 +272,7 @@ impl CalibrationJobs {
         let mut state = job.lock();
         let (reading, target) = match &state.outcome {
             Some(Outcome::Measured(reading, target)) => (reading, target),
-            Some(Outcome::Saved(_) | Outcome::SaveUncertain(..)) => {
+            Some(Outcome::Saved(..) | Outcome::SaveUncertain(..)) => {
                 return Ok(state.snapshot(&job.request, false));
             }
             _ => return Err(("CALIBRATION_NOT_READY", "没有可保存的录音校准结果".into())),
@@ -295,18 +295,18 @@ impl CalibrationJobs {
                     &fingerprint,
                     deviation,
                 )
-                .map(|_| ())
+                .map(|_| None)
             }
             #[cfg(feature = "production-audio")]
             (SaveTarget::Managed(target), ReadingValue::Correction(correction)) => {
-                target.save(correction.correction_db)
+                target.save(correction.correction_db).map(Some)
             }
             #[cfg(feature = "production-audio")]
             _ => return Err(("CALIBRATION_CHANGED", "校准结果与保存目标不匹配".into())),
         };
-        let uncertainty = match result {
-            Ok(_) => None,
-            Err(error @ ("COMMIT_UNCERTAIN" | "MANAGED_INPUT_COMMIT_UNCERTAIN", _)) => Some(error),
+        let saved = match result {
+            Ok(asset) => Ok(asset),
+            Err(error @ ("COMMIT_UNCERTAIN" | "MANAGED_INPUT_COMMIT_UNCERTAIN", _)) => Err(error),
             Err(
                 error @ (
                     "STALE_CALIBRATION_TARGET"
@@ -325,9 +325,9 @@ impl CalibrationJobs {
         let Some(Outcome::Measured(reading, _)) = state.outcome.take() else {
             unreachable!("the measured reading is locked until save returns");
         };
-        state.outcome = Some(match uncertainty {
-            None => Outcome::Saved(reading),
-            Some(error) => Outcome::SaveUncertain(reading, error),
+        state.outcome = Some(match saved {
+            Ok(asset) => Outcome::Saved(reading, asset),
+            Err(error) => Outcome::SaveUncertain(reading, error),
         });
         Ok(state.snapshot(&job.request, false))
     }
@@ -436,7 +436,7 @@ impl State {
     fn snapshot(&self, request: &Request, stopping: bool) -> Value {
         let (phase, reading, error) = match &self.outcome {
             Some(Outcome::Measured(reading, _)) => ("measured", Some(reading), None),
-            Some(Outcome::Saved(reading)) => ("saved", Some(reading), None),
+            Some(Outcome::Saved(reading, _)) => ("saved", Some(reading), None),
             Some(Outcome::SaveUncertain(reading, error)) => {
                 ("save_uncertain", Some(reading), Some(error))
             }
@@ -474,7 +474,7 @@ impl State {
             #[cfg(feature = "production-audio")]
             ReadingValue::Correction(_) => None,
         });
-        let snapshot = json!({
+        let mut snapshot = json!({
             "phase":phase, "job_id":request.id, "hardware_id":request.hardware_id,
             "channel_index":request.channel_index, "reference_db":request.reference_db(),
             "captured_frames":frames, "target_frames":target,
@@ -484,9 +484,11 @@ impl State {
             "window_end_frame":reading.map(|reading| reading.measurement.window_end_frame),
             "error":error.map(|(code, message)| json!({"code":code,"message":message})),
         });
+        if let Some(Outcome::Saved(_, Some(asset))) = &self.outcome {
+            snapshot["managed_input"] = asset.clone();
+        }
         #[cfg(feature = "production-audio")]
         if let RequestTarget::Managed(revisions) = &request.target {
-            let mut snapshot = snapshot;
             let correction = reading.and_then(|reading| match &reading.value {
                 ReadingValue::Correction(correction) => Some(correction),
                 ReadingValue::Deviation(_) => None,

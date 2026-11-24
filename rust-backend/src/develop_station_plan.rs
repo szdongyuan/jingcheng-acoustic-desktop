@@ -18,7 +18,7 @@ use rusqlite::{Connection, Transaction};
 use serde_json::{Map, Value};
 
 use crate::develop_capture_plan::CapturePlan;
-use crate::develop_native_binding::{NativeBinding, NativeBindingStore};
+use crate::develop_native_binding::NativeBinding;
 use crate::develop_plc_output_plan::{DeclaredOutputContract, FrozenPlcOutput};
 use crate::develop_plc_trigger_input::{
     FrozenPlcInput, ObservedWorkorder, StartObservation, TriggerReader,
@@ -57,6 +57,7 @@ pub(crate) struct StationPlan {
     plc: FrozenPlcInput,
     capture: CapturePlan,
     binding: NativeBinding,
+    channel_ranges_v: Option<Vec<f64>>,
     output: Option<StationOutput>,
 }
 
@@ -101,10 +102,26 @@ impl StationPlanSet {
         binding_path: &Path,
         selection: &[StationSelection],
     ) -> Result<Self> {
-        let store = NativeBindingStore::new(binding_path);
-        Self::load_with(config, selection, |tx, hardware_id| {
-            store.current(tx, hardware_id)
-        })
+        let data = binding_path.parent().ok_or_else(|| invalid("缺少采集硬件配置目录"))?;
+        let files = crate::develop_channel_workbench::lock(data)?;
+        let mut by_hardware = BTreeMap::new();
+        let mut plans = Self::load_with(config, selection, |tx, hardware_id| {
+            let (binding, ranges) = files.binding_and_ranges(tx, hardware_id)?;
+            by_hardware.insert(hardware_id as u64, ranges);
+            Ok(binding)
+        })?;
+        let mut source_ranges = BTreeMap::new();
+        for station in &mut plans.stations {
+            station.channel_ranges_v = by_hardware[&station.binding.hardware_id].clone();
+            if let Some(ranges) = &station.channel_ranges_v {
+                if let Some(prior) = source_ranges.insert(station.binding.device_id.clone(), ranges.clone()) {
+                    if prior != *ranges {
+                        return Err(("WORKBENCH_RANGE_CONFLICT", "同一网口设备的工位量程不一致".into()));
+                    }
+                }
+            }
+        }
+        Ok(plans)
     }
 
     fn load_with(
@@ -181,6 +198,7 @@ impl StationPlanSet {
                 plc,
                 capture,
                 binding,
+                channel_ranges_v: None,
                 output,
             });
         }
@@ -211,6 +229,9 @@ impl StationPlan {
     }
     pub(crate) fn binding(&self) -> &NativeBinding {
         &self.binding
+    }
+    pub(crate) fn channel_ranges_v(&self) -> Option<Vec<f64>> {
+        self.channel_ranges_v.clone()
     }
     pub(crate) fn output(&self) -> Option<&StationOutput> {
         self.output.as_ref()
@@ -403,7 +424,9 @@ fn validate_source_pair(first: &NativeBinding, second: &NativeBinding) -> Result
             "CAPTURE_SOURCE_CONFLICT",
             "当前 ASIO 输入不能与其他设备同时驻留".into(),
         ));
-    } else if first.host == second.host && first.device_id.eq_ignore_ascii_case(&second.device_id) {
+    } else if first.host == HostKind::Wasapi && second.host == HostKind::Wasapi
+        && first.device_id.eq_ignore_ascii_case(&second.device_id)
+    {
         return Err((
             "CAPTURE_SOURCE_CONFLICT",
             "输入设备编号仅大小写不同，无法建立独立驻留源".into(),
@@ -760,6 +783,16 @@ mod tests {
             .0,
             "CONFIG_SELECTION_CHANGED"
         );
+    }
+
+    #[test]
+    fn dyblue_distinct_machine_ids_coexist_with_dyblue_or_wasapi_but_not_asio() {
+        let network = binding(31, HostKind::Dyblue, "dyblue:Card");
+        let other = binding(32, HostKind::Dyblue, "dyblue:card");
+        assert!(validate_source_pair(&network, &other).is_ok());
+        assert!(validate_source_pair(&network, &binding(32, HostKind::Wasapi, "wasapi-endpoint")).is_ok());
+        assert_eq!(validate_source_pair(&network, &binding(32, HostKind::Asio, "asio")).unwrap_err().0,
+            "CAPTURE_SOURCE_CONFLICT");
     }
 
     #[test]

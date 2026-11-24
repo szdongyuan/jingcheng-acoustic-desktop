@@ -499,7 +499,7 @@ impl Backend {
                     Some("管理员" | "工程师") => {},
                     _ => return Err(("FORBIDDEN", "当前用户没有访问硬件管理的权限".into())),
                 }
-                develop_managed_inputs::list(&self.db_path)
+                develop_managed_inputs::list_enriched(&self.db_path, &default_develop_data_dir())
             }
             "devices.binding_status" => {
                 match self.user.as_ref().map(|(_, role)| role.as_str()) {
@@ -1503,6 +1503,7 @@ fn develop_method_available(method: &str) -> bool {
         | "develop.factory_update_protocol"
         | "devices.register_managed_input" | "devices.rename_managed_input" | "devices.remove_managed_input" | "devices.save_managed_calibration"
         | "devices.channel_workbench_get" | "devices.channel_workbench_save"
+        | "devices.dyblue_endpoints_get" | "devices.dyblue_endpoints_save"
         | "devices.calibration_start" | "devices.calibration_status" | "devices.calibration_cancel" | "devices.calibration_apply"
         | "devices.enumerate" | "devices.enumerate_output" | "devices.native_binding" | "devices.bind_native_input")
 }
@@ -1523,6 +1524,7 @@ fn device_request(backend: &Backend, params: &Value) -> Result<jingchen_backend:
     match params.get("host").and_then(Value::as_str) {
         Some("Wasapi" | "WASAPI") => Ok(HostKind::Wasapi),
         Some("Asio" | "ASIO") => Ok(HostKind::Asio),
+        Some(host) if host.eq_ignore_ascii_case("dyblue") => Ok(HostKind::Dyblue),
         _ => Err(("INVALID_ARGUMENT", "请选择 WASAPI 或 ASIO".into())),
     }
 }
@@ -2473,6 +2475,11 @@ fn plc_protocol_first_blocks_preparation_and_stale_deliveries_never_enqueue() {
 }
 
 #[cfg(windows)]
+fn default_develop_data_dir() -> PathBuf {
+    database::configured_base_directory().join("data")
+}
+
+#[cfg(windows)]
 struct WindowsRpcContext {
     input: InputChannel,
     wake_handle: WakeHandle,
@@ -2516,7 +2523,7 @@ fn main() {
             Ok(input) => input,
             Err(error) => { eprintln!("无法启动请求读取线程：{error}"); return; }
         };
-        match WindowsRpcContext::new(input, wake, closed, database::configured_base_directory().join("data")) {
+        match WindowsRpcContext::new(input, wake, closed, default_develop_data_dir()) {
             Ok(context) => context,
             Err(error) => { eprintln!("{error}"); return; }
         }
@@ -2535,6 +2542,17 @@ fn serve(
         .unwrap_or(false);
     #[cfg(windows)]
     let WindowsRpcContext { input, wake_handle, input_closed, develop_data_dir, device_write_gate, read_epoch, limit_layout } = windows;
+    #[cfg(windows)]
+    if develop_configuration {
+        let replay = resources.begin(Work::DatabaseRead).and_then(|_lease| {
+            develop_channel_workbench::replay_on_startup(&backend.db_path, &develop_data_dir)
+        });
+        if let Err((code, message)) = replay {
+            // Preserve the recovery journal. Inventory and acquisition retry
+            // and surface the error if the underlying fault persists.
+            eprintln!("{code}: {message}");
+        }
+    }
     #[cfg(windows)]
     let develop_run_db = develop_data_dir.join("run_v2.db");
     let mut workers: Vec<(thread::JoinHandle<()>, Arc<ExportControl>)> = Vec::new();
@@ -2563,7 +2581,7 @@ fn serve(
     #[cfg(windows)]
     let develop_plc_configuration_changed = Arc::new(AtomicBool::new(false));
     #[cfg(all(windows, feature = "production-audio"))]
-    let mut develop_recording = develop_capture_rpc::ManualRecorder::new(resources.resident_sources());
+    let mut develop_recording = develop_capture_rpc::ManualRecorder::new(resources.resident_sources(), develop_data_dir.clone());
     #[cfg(all(windows, feature = "production-audio"))]
     let mut develop_analysis = develop_analysis_rpc::AnalysisJobs::default();
     #[cfg(all(windows, feature = "production-audio"))]
@@ -2728,6 +2746,22 @@ fn serve(
         let id = request.get("id").cloned().unwrap_or(Value::Null);
         let method = request.get("method").and_then(Value::as_str).unwrap_or("");
         let params = request.get("params").cloned().unwrap_or_else(|| json!({}));
+        #[cfg(windows)]
+        if params["host"].as_str().is_some_and(|s| s.eq_ignore_ascii_case("dyblue")) {
+            let reason = match method {
+                "devices.enumerate_output" => Some("输出设备仅支持 WASAPI 或 ASIO"),
+                "devices.add" | "devices.bind" => Some("dyblue 仅支持采集硬件管理模式"),
+                "devices.list" if params["binding_catalog"].as_bool() == Some(true) => Some("dyblue 仅支持采集硬件管理模式"),
+                "devices.enumerate" if !develop_configuration => Some("dyblue 仅支持采集硬件管理模式"),
+                _ => None,
+            };
+            if let Some(reason) = reason {
+                let error = device_request(&backend, &params).err()
+                    .unwrap_or(("INVALID_ARGUMENT", reason.into()));
+                if send_response(&output, &error_response(id, error.0, error.1)).is_err() { break; }
+                continue;
+            }
+        }
         if develop_configuration && !develop_method_available(method) {
             if send_response(&output, &error_response(id, "FEATURE_UNAVAILABLE",
                 "此操作尚未适配 develop 的运行或配置协议。")).is_err() { break; }
@@ -3268,16 +3302,52 @@ fn serve(
             continue;
         }
         #[cfg(windows)]
-        if develop_configuration && matches!(method, "devices.channel_workbench_get" | "devices.channel_workbench_save") {
+        if develop_configuration && matches!(method, "devices.dyblue_endpoints_get" | "devices.dyblue_endpoints_save") {
+            use jingchen_backend::dyblue_protocol::{load_endpoints, save_endpoints, validate_endpoints, DyblueEndpoint};
             let result = (|| {
                 authorize_record_maintenance(&backend)?;
-                if method == "devices.channel_workbench_get" {
+                let storage_error = |error: io::Error| ("STORAGE_ERROR", format!("无法访问网口设备配置：{error}"));
+                if method == "devices.dyblue_endpoints_get" {
                     let _lease = resources.begin(Work::DatabaseRead)?;
-                    develop_channel_workbench::load(&develop_data_dir)
-                } else {
-                    let _lease = resources.begin(Work::Storage)?;
-                    let _session = try_device_write_gate(&device_write_gate)?;
-                    develop_channel_workbench::save(&develop_data_dir, &params)
+                    return load_endpoints(&develop_data_dir).map(|doc| json!(doc)).map_err(storage_error);
+                }
+                let endpoints: Vec<DyblueEndpoint> = serde_json::from_value(params["endpoints"].clone())
+                    .map_err(|error| ("INVALID_ARGUMENT", format!("网口设备地址无效：{error}")))?;
+                let endpoints = validate_endpoints(&endpoints).map_err(|error| ("INVALID_ARGUMENT", error.to_string()))?;
+                let _lease = resources.begin(Work::DyblueEndpointsWrite)?;
+                let _session = try_device_write_gate(&device_write_gate)?;
+                let doc = save_endpoints(&develop_data_dir, &endpoints).map_err(storage_error)?;
+                #[cfg(feature = "production-audio")]
+                resources.resident_sources().retire_unused();
+                Ok(json!(doc))
+            })();
+            let response = match result {
+                Ok(data) => json!({"id":id,"result":data}),
+                Err((code, detail)) => error_response(id, code, detail),
+            };
+            if send_response(&output, &response).is_err() { break; }
+            continue;
+        }
+        #[cfg(windows)]
+        if develop_configuration && matches!(method, "devices.managed_inputs" | "devices.channel_workbench_get" | "devices.channel_workbench_save") {
+            let result = (|| {
+                authorize_record_maintenance(&backend)?;
+                match method {
+                    "devices.managed_inputs" => {
+                        let _lease = resources.begin(Work::DatabaseRead)?;
+                        develop_managed_inputs::list_enriched(&backend.db_path, &develop_data_dir)
+                    }
+                    "devices.channel_workbench_get" => {
+                        let _lease = resources.begin(Work::DatabaseRead)?;
+                        develop_channel_workbench::lock(&develop_data_dir)?.load_workbench()
+                    }
+                    _ => {
+                        let _lease = resources.begin(Work::Storage)?;
+                        let _session = try_device_write_gate(&device_write_gate)?;
+                        let files = develop_channel_workbench::lock(&develop_data_dir)?;
+                        let conn = database::open_device_settings(&backend.db_path, true).map_err(|e| ("DATABASE_ERROR", e))?;
+                        files.save_workbench(&conn, &params)
+                    }
                 }
             })();
             let response = match result {
@@ -3301,29 +3371,38 @@ fn serve(
                 let _lease = resources.begin(work)?;
                 let _session = try_device_write_gate(&device_write_gate)?;
                 if work == Work::DeviceChange {
-                    develop_managed_input_write::remove(&backend.db_path, hardware_id, expected_hardware_revision)?;
-                    return Ok(json!({"hardware_id":hardware_id.to_string(),
-                        "hardware_revision":expected_hardware_revision.to_string(),"removed":true}));
+                    let pending = develop_managed_input_write::remove_and_prune(&backend.db_path, &develop_data_dir, hardware_id, expected_hardware_revision)?;
+                    let mut reply = json!({"hardware_id":hardware_id.to_string(),
+                        "hardware_revision":expected_hardware_revision.to_string(),"removed":true});
+                    if pending { reply["sidecar_cleanup_pending"] = json!(true); }
+                    return Ok(reply);
                 }
                 let asset = if method == "devices.rename_managed_input" {
                     let expected_alias = params["expected_alias"].as_str().ok_or(("INVALID_ARGUMENT", "请重新读取设备别名".into()))?;
                     let alias = params["alias"].as_str().ok_or(("INVALID_ARGUMENT", "请输入设备别名".into()))?;
-                    develop_managed_input_write::rename(&backend.db_path, hardware_id, expected_hardware_revision, expected_alias, alias)?
+                    develop_managed_input_write::rename_enriched(&backend.db_path, &develop_data_dir, hardware_id, expected_hardware_revision, expected_alias, alias)?
                 } else {
                     let revision = &params["expected_calibration_revision"];
                     let expected_calibration_revision = if revision.as_str() == Some("0") { 0 } else { positive_config_id(revision)? as u64 };
                     let channel_index = params["channel_index"].as_u64().and_then(|index| u16::try_from(index).ok())
                         .ok_or(("INVALID_ARGUMENT", "请选择设备的物理通道".into()))?;
-                    let correction_db = params["correction_db"].as_f64()
-                        .ok_or(("INVALID_ARGUMENT", "请输入声学校准修正值".into()))?;
-                    let request = develop_managed_input_write::SaveCalibration {
-                        hardware_id, expected_hardware_revision, expected_calibration_revision, channel_index, correction_db,
+                    let trusted = match params.get("trusted") {
+                        None => true,
+                        Some(value) => value.as_bool().ok_or(("INVALID_ARGUMENT", "trusted 必须为布尔值".into()))?,
                     };
-                    let asset = develop_managed_input_write::save_calibration(&backend.db_path, &request)?;
-                    let sidecar = develop_data_dir.join("develop_cpal_bindings.db");
-                    let _ = develop_native_binding::NativeBindingStore::new(&sidecar)
-                        .preserve_after_calibration(&asset, expected_hardware_revision);
-                    asset
+                    let correction_db = match params.get("correction_db") {
+                        Some(Value::Null) if !trusted => None,
+                        Some(value) if trusted => Some(value.as_f64().ok_or(("INVALID_ARGUMENT", "请输入声学校准修正值".into()))?),
+                        _ => return Err(("INVALID_ARGUMENT", "未校准状态须明确提供 correction_db: null".into())),
+                    };
+                    let dyblue_full_scale_v_peak = params.get("dyblue_full_scale_v_peak")
+                        .map(|value| value.as_f64().ok_or(("INVALID_ARGUMENT", "请输入网口设备硬件量程".into())))
+                        .transpose()?;
+                    let request = develop_managed_input_write::SaveCalibration {
+                        hardware_id, expected_hardware_revision, expected_calibration_revision, channel_index,
+                        trusted, correction_db, dyblue_full_scale_v_peak,
+                    };
+                    develop_managed_input_write::save_manual_calibration(&backend.db_path, &develop_data_dir, &request)?
                 };
                 Ok(json!({"managed_input":asset}))
             })();
@@ -3370,6 +3449,7 @@ fn serve(
             };
             let db_path = backend.db_path.clone();
             let session_gate = Arc::clone(&device_write_gate);
+            let data = develop_data_dir.clone();
             #[cfg(feature = "production-audio")]
             let is_bind = binding_request.is_some();
             #[cfg(feature = "production-audio")]
@@ -3378,19 +3458,21 @@ fn serve(
             let worker_id = id.clone();
             let worker = thread::Builder::new().name("develop-native-binding".into()).spawn(move || {
                 let result = std::panic::catch_unwind(|| -> Result<Value, (&'static str, String)> {
-                    if binding_request.is_some() {
-                        lease.prepare_driver()?;
-                    }
-                    let sidecar = database::configured_base_directory().join("data").join("develop_cpal_bindings.db");
+                    let sidecar = data.join("develop_cpal_bindings.db");
                     let store = develop_native_binding::NativeBindingStore::new(&sidecar);
                     let mut db = database::open_configuration(&db_path, true).map_err(|detail| ("DATABASE_ERROR", detail))?;
                     let tx = db.transaction().map_err(|error| ("DATABASE_ERROR", error.to_string()))?;
                     if let Some(request) = binding_request {
-                        let devices = jingchen_backend::cpal_input::enumerate(request.host).map_err(|detail| ("DEVICE_ERROR", detail))?;
+                        if request.host != jingchen_backend::cpal_input::HostKind::Dyblue {
+                            lease.prepare_driver()?;
+                        }
+                        let devices = develop_native_binding::enumerate_inputs(&data, request.host, Some(&request.device_id))?;
                         let _session = device_write_guard(&session_gate, epoch)?;
+                        let _files = develop_channel_workbench::lock(&data)?;
                         let binding = store.bind(&tx, &request, &devices)?;
                         Ok(json!({"binding": binding, "binding_revision": binding.binding_revision.to_string(), "state": "bound"}))
                     } else {
+                        let _files = develop_channel_workbench::lock(&data)?;
                         let revision = store.binding_revision(hardware_id)?.map(|value| value.to_string());
                         match store.current(&tx, hardware_id) {
                             Ok(binding) => {
@@ -4825,16 +4907,19 @@ fn serve(
             let worker_output = Arc::clone(&output);
             let write_gate = Arc::clone(&device_write_gate);
             let worker_id = id.clone();
+            let data = develop_data_dir.clone();
             match thread::Builder::new().name("device-add".into()).spawn(move || {
                 let result = std::panic::catch_unwind(|| -> Result<Value, (&'static str, String)> {
-                    lease.prepare_driver()?;
-                    let devices = jingchen_backend::cpal_input::enumerate(host).map_err(|e| ("DEVICE_ERROR", e))?;
+                    if host != jingchen_backend::cpal_input::HostKind::Dyblue {
+                        lease.prepare_driver()?;
+                    }
+                    let devices = develop_native_binding::enumerate_inputs(&data, host, Some(&device_id))?;
                     if register_managed {
                         let _session = device_write_guard(&write_gate, expected_session)?;
                         let request = develop_managed_input_write::RegisterInput {
                             alias, host, device_id, sample_rate_hz: rate, input_channels: channels,
                         };
-                        let asset = develop_managed_input_write::register(&db_path, &request, &devices)?;
+                        let asset = develop_managed_input_write::register_enriched(&db_path, &data, &request, &devices)?;
                         return Ok(json!({"managed_input":asset}));
                     }
                     let mut matching = devices.into_iter().filter(|device| device.id == device_id);
@@ -4940,7 +5025,9 @@ fn serve(
                 Ok(epoch) => epoch,
                 Err((code, message)) => { if send_response(&output, &error_response(id, code, message)).is_err() { break; } continue; }
             };
-            let lease = match resources.begin(Work::DeviceScan) {
+            let network = host == jingchen_backend::cpal_input::HostKind::Dyblue;
+            let work = if network { Work::NetworkDeviceScan } else { Work::DeviceScan };
+            let lease = match resources.begin(work) {
                 Ok(lease) => lease,
                 Err((code, message)) => { if send_response(&output, &error_response(id, code, message)).is_err() { break; } continue; }
             };
@@ -4948,10 +5035,11 @@ fn serve(
             let session_gate = Arc::clone(&device_write_gate);
             let worker_id = id.clone();
             let output_devices = method == "devices.enumerate_output";
+            let data = develop_data_dir.clone();
             match thread::Builder::new().name("device-scan".into()).spawn(move || {
                 use jingchen_backend::{audio_output::OutputHost, cpal_input::HostKind, playback_output};
                 let result = std::panic::catch_unwind(|| -> Result<Value, (&'static str, String)> {
-                    lease.prepare_driver()?;
+                    if !network { lease.prepare_driver()?; }
                     if output_devices {
                         let host = match host {
                             HostKind::Wasapi => OutputHost::Wasapi,
@@ -4960,7 +5048,7 @@ fn serve(
                         };
                         playback_output::enumerate_outputs(host).map(|devices| json!(devices)).map_err(|message| ("DEVICE_ERROR", message))
                     } else {
-                        jingchen_backend::cpal_input::enumerate(host).map(|devices| json!(devices)).map_err(|message| ("DEVICE_ERROR", message))
+                        develop_native_binding::enumerate_inputs(&data, host, None).map(|devices| json!(devices))
                     }
                 });
                 drop(lease);

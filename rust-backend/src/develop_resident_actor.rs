@@ -258,6 +258,12 @@ impl ResidentFleet {
                     let entry = &sources[pos];
                     config.sample_rate == entry.config.sample_rate
                         && config.channels == entry.config.channels
+                        && match (&config.dyblue, &entry.config.dyblue) {
+                            (Some(new), Some(old)) => new.channel_ranges_v == old.channel_ranges_v
+                                && new.endpoints == old.endpoints,
+                            (None, None) => true,
+                            _ => false,
+                        }
                         && sample_formats == entry.sample_formats
                 };
                 if !format_matches {
@@ -270,7 +276,11 @@ impl ResidentFleet {
                     if in_use {
                         return Err((
                             "CAPTURE_SOURCE_FORMAT",
-                            "同一输入设备的驻留采样格式已改变".into(),
+                            if config.dyblue.is_some() {
+                                "同一网口设备的驻留采样格式、量程或地址已改变".into()
+                            } else {
+                                "同一输入设备的驻留采样格式已改变".into()
+                            },
                         ));
                     }
                     sources[pos].handle.state.retire();
