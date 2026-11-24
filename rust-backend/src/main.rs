@@ -748,6 +748,106 @@ mod tests {
         assert!(!resources.capture_active());
     }
 
+    #[cfg(all(windows, feature = "production-audio"))]
+    #[test]
+    fn plc_profiles_reads_saved_inventory_while_develop_factory_is_in_use() {
+        use std::io::BufRead;
+        use std::process::{Child, Command, Stdio};
+        use std::time::{Duration, Instant};
+
+        // Run the real dispatcher in an isolated subprocess of the test binary.
+        const CHILD: &str = "JINGCHEN_TEST_ARMED_PROFILE_DISPATCHER";
+        if std::env::var_os(CHILD).is_some() {
+            main();
+            return;
+        }
+        struct Dispatcher(Child);
+        impl Drop for Dispatcher {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("data");
+        std::fs::create_dir(&data).unwrap();
+        let path = data.join("jingchen.db");
+        let config = rusqlite::Connection::open(&path).unwrap();
+        config.execute_batch("CREATE TABLE managed_audio_input_table(hardware_id INTEGER);
+            CREATE TABLE test_config_table(config_id INTEGER PRIMARY KEY, config_name TEXT);
+            CREATE TABLE channel_config_table(channel_config_id INTEGER, config_id INTEGER, channel_index INTEGER);
+            CREATE TABLE test_config_ai_binding_table(config_id INTEGER);
+            CREATE TABLE users_table(user_name TEXT, access_level TEXT, password TEXT);
+            CREATE TABLE plc_table(id INTEGER PRIMARY KEY, plc_name TEXT, plc_ip TEXT, plc_open_state INTEGER);
+            INSERT INTO plc_table VALUES(7,'工位 A','127.0.0.1:11021',0),(9,'工位 B','127.0.0.1:11022',0);").unwrap();
+        let hash = auth::legacy_hash(&auth::mac_address().unwrap(), "fixture", "fixture");
+        config.execute("INSERT INTO users_table VALUES('fixture','Engineer',?1)", [hash]).unwrap();
+        std::fs::write(data.join("develop_plc_protocols.json"), json!({
+            "schema":"develop-plc-protocols/v1", "stations":[{
+                "config_id":"1", "config_generation":null, "plc_id":"7", "revision":"1",
+                "layout_sha256":"0".repeat(64), "protocol_reference":"Dispatcher test",
+                "handshake":"held_request_until_reset_and_finish", "timing_authority":"host_observed_cursor",
+                "error_encoding":{"kind":"int16"},
+                "capacities":{"input_sn":null,"input_model":null,"output_sn":null,"output_model":null}
+            }]
+        }).to_string()).unwrap();
+        // Hold arming at the real capture-store preflight, before it could open
+        // a PLC or audio device. The profiles query reads a separate database.
+        let runs = rusqlite::Connection::open(data.join("run_v2.db")).unwrap();
+        runs.execute_batch("CREATE TABLE fixture(id INTEGER); BEGIN EXCLUSIVE;").unwrap();
+
+        let mut child = Dispatcher(Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "tests::plc_profiles_reads_saved_inventory_while_develop_factory_is_in_use", "--nocapture"])
+            .env(CHILD, "1").env("JINGCHEN_BASE_DIR", root.path()).env("APP_DB_PATH", &path)
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap());
+        let mut input = child.0.stdin.take().unwrap();
+        let output = child.0.stdout.take().unwrap();
+        let (send, receive) = mpsc::channel();
+        let reader = thread::spawn(move || {
+            for line in BufReader::new(output).lines().map_while(Result::ok) {
+                if let Ok(reply) = serde_json::from_str::<Value>(&line) {
+                    if send.send(reply).is_err() { break; }
+                }
+            }
+        });
+        let reply = || receive.recv_timeout(Duration::from_secs(5)).unwrap();
+        writeln!(input, "{}", json!({"id":1,"method":"auth.login","params":{
+            "username":"fixture","password":"fixture","role":"Engineer"
+        }})).unwrap();
+        let login = reply();
+        assert_eq!(login["result"]["role"], "工程师", "{login}");
+
+        let arm = json!({"id":2,"method":"develop.factory_arm","params":{"selections":[{"config_id":"1"}]}});
+        let profiles = json!({"id":3,"method":"plc.profiles"});
+        let edit = json!({"id":4,"method":"plc.save_profile"});
+        // Queue all requests together so admission runs within the preflight's
+        // busy window. The following mutation proves the develop in-use gate
+        // was still active after the read, rather than having already failed.
+        write!(input, "{arm}\n{profiles}\n{edit}\n").unwrap();
+        let replies: std::collections::BTreeMap<_, _> = (0..3).map(|_| {
+            let response = reply();
+            (response["id"].as_u64().unwrap(), response)
+        }).collect();
+        assert_eq!(replies[&2]["result"]["phase"], "preparing", "{replies:?}");
+        assert_eq!(replies[&4]["error"]["code"], "FACTORY_BUSY", "{replies:?}");
+        assert_eq!(replies[&3], json!({"id":3,"result":{"startup_supported":true,"profiles":[
+            {"plc_id":"7","name":"工位 A","ip":"127.0.0.1:11021"},
+            {"plc_id":"9","name":"工位 B","ip":"127.0.0.1:11022"}
+        ]}}));
+        drop(input);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let status = loop {
+            if let Some(status) = child.0.try_wait().unwrap() {
+                break status;
+            }
+            assert!(Instant::now() < deadline, "dispatcher did not exit after EOF");
+            thread::sleep(Duration::from_millis(10));
+        };
+        assert!(status.success());
+        reader.join().unwrap();
+    }
+
     #[cfg(windows)]
     #[test]
     fn pending_snapshot_does_not_hold_a_lease_during_previous_reply() {

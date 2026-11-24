@@ -4,7 +4,7 @@
 use crate::develop_analysis_rpc::{AnalysisInputPaths, AnalysisJobs, AnalysisMode};
 use crate::develop_capture_rpc::{new_uuid, ManualRecorder};
 use crate::develop_factory::{ActiveArm, PreparedArm, StationCompletion};
-use crate::develop_plc_contracts::{ProtocolRegistry, RequestedStation};
+use crate::develop_plc_contracts::{ExpectedStation, ProtocolRegistry, RequestedStation};
 use crate::develop_plc_standby::Standby;
 use crate::develop_plc_trigger_input::ObservedWorkorder;
 use crate::develop_station_plan::MAX_STATIONS;
@@ -353,28 +353,8 @@ impl FactoryRuntime {
             let can_local_capture = self.pending.is_none() && active.permits_local_capture(&observations);
             let stations: Vec<_> = observations.into_iter().map(|(config, view)| {
                 let run = active.runs.get(&config).and_then(VecDeque::back);
-                let order = run.filter(|run| run.id.is_some()).and_then(|run| run.workorder.get());
                 let site = active.protocol.expected_stations().iter().find(|entry| entry.config_id() == config);
-                let phase = match view.phase {
-                    Phase::Handoff => "handoff", Phase::Connecting => "connecting",
-                    Phase::WaitingForLow => "waiting_low", Phase::Ready => "ready",
-                    Phase::Pending => "pending", Phase::Faulted => "faulted", Phase::Stopped => "stopped",
-                };
-                json!({"config_id":config.to_string(),"phase":phase,
-                    "config_generation":site.and_then(|entry| entry.config_generation()),
-                    "plc_id":site.map(|entry|entry.plc_id().to_string()),
-                    "protocol_revision":site.map(|entry|entry.revision().to_string()),
-                    "layout_sha256":site.map(|entry|hex_sha256(entry.layout_sha256())),
-                    "protocol_reference":site.map(|entry|entry.protocol_reference()),
-                    "run_id":run.and_then(|run|run.id.as_ref()),"run_phase":run.map(|run|run.phase),
-                    "workorder":order.map(|order| json!({"sn":order.sn, "model":order.model,
-                        "rotation_speed":order.rotation_speed,
-                        "torque":order.torque.map(f64::from),
-                        "torque_source":order.torque_source,
-                        "torque_status":order.torque_status})),
-                    "detail":view.detail.as_ref().or_else(|| run.and_then(|run|run.detail.as_ref())),
-                    "trigger_sequence":view.pending.map(|pending| pending.event.id.sequence.to_string()),
-                    "observation_gap":view.gap.is_some(), "trigger_overflow":view.overflow.is_some()})
+                station_status(config, view, run, site, active.arm.waiting_finish_clear(config))
             }).collect();
             return json!({"phase":if active.stopping { "disarming" } else { "armed" },
                 "arm_id":active.id,"can_disarm":active.can_disarm(),"can_local_capture":can_local_capture,"detail":null,"stations":stations,
@@ -383,6 +363,45 @@ impl FactoryRuntime {
         json!({"phase":if self.failure.is_some() { "faulted" } else { "idle" },
             "arm_id":null,"can_disarm":false,"can_local_capture":false,"detail":self.failure,"stations":[]})
     }
+}
+
+fn station_status(
+    config: i64,
+    view: StationObservation,
+    run: Option<&StationRun>,
+    site: Option<&ExpectedStation>,
+    waiting_finish_clear: bool,
+) -> Value {
+    let order = run.filter(|run| run.id.is_some()).and_then(|run| run.workorder.get());
+    let phase = match view.phase {
+        Phase::Handoff => "handoff",
+        Phase::Connecting => "connecting",
+        Phase::WaitingForLow => "waiting_low",
+        Phase::Ready => "ready",
+        Phase::Pending => "pending",
+        Phase::Faulted => "faulted",
+        Phase::Stopped => "stopped",
+    };
+    let detail = view
+        .detail
+        .as_deref()
+        .or_else(|| run.and_then(|run| run.detail.as_deref()))
+        .or_else(|| waiting_finish_clear.then_some("等待 PLC 复位完成位"));
+    json!({"config_id":config.to_string(),"phase":phase,
+        "config_generation":site.and_then(|entry| entry.config_generation()),
+        "plc_id":site.map(|entry|entry.plc_id().to_string()),
+        "protocol_revision":site.map(|entry|entry.revision().to_string()),
+        "layout_sha256":site.map(|entry|hex_sha256(entry.layout_sha256())),
+        "protocol_reference":site.map(|entry|entry.protocol_reference()),
+        "run_id":run.and_then(|run|run.id.as_ref()),"run_phase":run.map(|run|run.phase),
+        "workorder":order.map(|order| json!({"sn":order.sn, "model":order.model,
+            "rotation_speed":order.rotation_speed,
+            "torque":order.torque.map(f64::from),
+            "torque_source":order.torque_source,
+            "torque_status":order.torque_status})),
+        "detail":detail,
+        "trigger_sequence":view.pending.map(|pending| pending.event.id.sequence.to_string()),
+        "observation_gap":view.gap.is_some(), "trigger_overflow":view.overflow.is_some()})
 }
 
 fn hex_sha256(hash: [u8; 32]) -> String {
@@ -683,6 +702,26 @@ mod tests {
         assert!(runtime.try_shutdown(&mut standby, Duration::from_secs(2)));
         assert_eq!(runtime.start(settings, data.path().into(), &startup, 12, &resources).unwrap()["phase"], "preparing");
         assert!(runtime.try_shutdown(&mut standby, Duration::from_secs(2)));
+    }
+
+    #[test]
+    fn station_status_reports_finish_wait_without_replacing_station_or_run_details() {
+        let mut view = StationObservation {
+            phase: Phase::Pending, pending: None, gap: None, overflow: None, detail: None,
+        };
+        let mut run = StationRun::from_started(json!({"run_id":"run-1"}), None, Arc::new(OnceLock::new()));
+        for run in [None, Some(&run)] {
+            let status = station_status(1, view.clone(), run, None, true);
+            assert_eq!(status["detail"], "等待 PLC 复位完成位");
+            assert_eq!(status["run_phase"], json!(run.map(|r| r.phase)));
+        }
+        run.phase = "sending_result";
+        assert_eq!(station_status(1, view.clone(), Some(&run), None, true)["detail"], "等待 PLC 复位完成位");
+        assert!(station_status(1, view.clone(), Some(&run), None, false)["detail"].is_null());
+        run.detail = Some("run detail".into());
+        assert_eq!(station_status(1, view.clone(), Some(&run), None, true)["detail"], "run detail");
+        view.detail = Some("station detail".into());
+        assert_eq!(station_status(1, view, Some(&run), None, true)["detail"], "station detail");
     }
 
     #[test]

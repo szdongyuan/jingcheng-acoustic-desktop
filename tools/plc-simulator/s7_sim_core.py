@@ -16,7 +16,7 @@ import struct
 import sys
 import threading
 import time
-from typing import Any
+from typing import Any, TypedDict
 
 DB_MEMORY_BYTES = 512
 MAX_LOGS = 100
@@ -193,6 +193,14 @@ class _NodeRuntime:
     client_threads: set[threading.Thread] = field(default_factory=set)
 
 
+class _StationCycle(TypedDict):
+    loop_id: int
+    cycle_id: int
+    db_number: int
+    saw_testing_high: bool
+    timer: threading.Timer | None
+
+
 class PlcSimulatorManager:
     """Thread-safe standalone S7 TCP simulator for two stations and one process PLC."""
 
@@ -243,9 +251,9 @@ class PlcSimulatorManager:
         self._loop_last_torque: float | None = None
         self._loop_started_at: float | None = None
 
-        self._awaiting_finish = False
-        self._saw_testing_high = False
-        self._debounce_timer: threading.Timer | None = None
+        self._loop_id = 0
+        self._next_cycle_id = 0
+        self._station_cycles: dict[str, _StationCycle] = {}
         self._delay_timer: threading.Timer | None = None
         self._interval_stop = threading.Event()
         self._interval_thread: threading.Thread | None = None
@@ -666,6 +674,7 @@ class PlcSimulatorManager:
                 "torque_max": t_hi,
                 "rotation_speed": max(0, min(32767, int(rotation_speed))),
             }
+            self._loop_id += 1
             self._loop_active = True
             self._loop_dispatched = 0
             self._loop_completed = 0
@@ -690,7 +699,7 @@ class PlcSimulatorManager:
                 iv_sec = self._loop_config["interval_ms"] / 1000.0
                 t = threading.Thread(
                     target=self._interval_worker,
-                    args=(stop_ev, iv_sec),
+                    args=(stop_ev, iv_sec, self._loop_id),
                     name="plc-sim-interval-loop",
                     daemon=True,
                 )
@@ -705,15 +714,14 @@ class PlcSimulatorManager:
             return self.get_state()
 
     def _clear_loop_timers_locked(self) -> None:
-        if self._debounce_timer is not None:
-            self._debounce_timer.cancel()
-            self._debounce_timer = None
+        for cycle in self._station_cycles.values():
+            if cycle["timer"] is not None:
+                cycle["timer"].cancel()
+        self._station_cycles.clear()
         if self._delay_timer is not None:
             self._delay_timer.cancel()
             self._delay_timer = None
         self._interval_stop.set()
-        self._awaiting_finish = False
-        self._saw_testing_high = False
 
     def _stop_random_loop_locked(self, reason: str) -> None:
         self._clear_loop_timers_locked()
@@ -723,15 +731,18 @@ class PlcSimulatorManager:
             self._loop_current_station = None
             self._append_log(target, "loop", reason)
 
-    def _interval_worker(self, stop_ev: threading.Event, iv_sec: float) -> None:
+    def _owns_loop_locked(self, loop_id: int) -> bool:
+        return not self._closed and self._loop_active and loop_id == self._loop_id
+
+    def _interval_worker(self, stop_ev: threading.Event, iv_sec: float, loop_id: int) -> None:
         while not stop_ev.wait(iv_sec):
             with self._lock:
-                if not self._loop_active or self._closed:
-                    break
+                if stop_ev.is_set() or not self._owns_loop_locked(loop_id):
+                    return
                 total = self._loop_config["total_cycles"]
                 if total > 0 and self._loop_dispatched >= total:
-                    self._stop_random_loop_locked(f"已完成预设 {total} 次触发")
-                    break
+                    # The last writeback, not the dispatch worker, ends the loop.
+                    return
                 self._dispatch_next_cycle_locked()
 
     def _dispatch_next_cycle_locked(self) -> None:
@@ -742,7 +753,10 @@ class PlcSimulatorManager:
             self._stop_random_loop_locked("无运行中的目标工位，随机触发已停止")
             return
 
-        station_id = random.choice(running)
+        idle = [sid for sid in running if sid not in self._station_cycles]
+        if not idle:
+            return
+        station_id = random.choice(idle)
         seq = self._loop_dispatched + 1
         sn = f"{self._loop_config['sn_prefix']}{seq:04d}"
         model = random.choice(self._loop_config["models"])
@@ -755,8 +769,14 @@ class PlcSimulatorManager:
         self._loop_last_sn = sn
         self._loop_last_model = model
         self._loop_last_torque = torque
-        self._awaiting_finish = self._loop_config["mode"] == "finish_edge"
-        self._saw_testing_high = False
+        self._next_cycle_id += 1
+        self._station_cycles[station_id] = {
+            "loop_id": self._loop_id,
+            "cycle_id": self._next_cycle_id,
+            "db_number": self._nodes[station_id].db_number,
+            "saw_testing_high": False,
+            "timer": None,
+        }
 
         self.trigger_once(
             station_id,
@@ -767,43 +787,45 @@ class PlcSimulatorManager:
         )
 
     def _check_finish_edge_locked(self, node: _NodeRuntime, db_number: int) -> None:
-        if not self._loop_active or not self._awaiting_finish:
-            return
-        if node.node_id != self._loop_current_station or db_number != node.db_number:
+        cycle = self._station_cycles.get(node.node_id)
+        if not self._loop_active or cycle is None or db_number != cycle["db_number"]:
             return
 
         buf = self._memory_for(node, db_number)
         testing = _get_bit(buf, BIT_TESTING)
         finish = _get_bit(buf, BIT_FINISH)
         if testing:
-            self._saw_testing_high = True
+            cycle["saw_testing_high"] = True
         finish_done = finish and not testing
         testing_fallback = (
             not finish
-            and self._saw_testing_high
+            and cycle["saw_testing_high"]
             and not testing
             and not _get_bit(buf, BIT_START)
         )
-        if not finish_done and not testing_fallback:
-            return
-        if self._debounce_timer is not None:
+        if cycle["timer"] is not None or not (finish_done or testing_fallback):
             return
 
-        t = threading.Timer(0.04, self._on_finish_debounced, args=(node.node_id, db_number))
+        t = threading.Timer(
+            0.04, self._on_finish_debounced,
+            args=(node.node_id, db_number, cycle["loop_id"], cycle["cycle_id"]),
+        )
         t.daemon = True
-        self._debounce_timer = t
+        cycle["timer"] = t
         t.start()
 
-    def _on_finish_debounced(self, node_id: str, db_number: int) -> None:
+    def _on_finish_debounced(self, node_id: str, db_number: int, loop_id: int, cycle_id: int) -> None:
         with self._lock:
-            self._debounce_timer = None
-            if not self._loop_active or not self._awaiting_finish or self._closed:
+            cycle = self._station_cycles.get(node_id)
+            if (
+                not self._owns_loop_locked(loop_id)
+                or cycle is None
+                or (cycle["loop_id"], cycle["cycle_id"], cycle["db_number"]) != (loop_id, cycle_id, db_number)
+            ):
                 return
-            self._awaiting_finish = False
-            node = self._nodes[node_id]
-            buf = self._memory_for(node, db_number)
-            if _get_bit(buf, BIT_FINISH):
-                _set_bit(buf, BIT_FINISH, False)
+            self._station_cycles.pop(node_id)
+            buf = self._memory_for(self._nodes[node_id], db_number)
+            _set_bit(buf, BIT_FINISH, False)
             self._loop_completed += 1
             result_ok = _get_bit(buf, BIT_RESULT)
             err_code = struct.unpack_from(">h", buf, OFF_RES_ERROR_CODE)[0]
@@ -820,20 +842,23 @@ class PlcSimulatorManager:
                 self._stop_random_loop_locked(f"已完成全部 {total} 轮随机交替测试")
                 return
 
+            if self._loop_config["mode"] == "interval":
+                return
             delay_ms = self._loop_config["delay_ms"]
             if delay_ms == 0:
                 self._dispatch_next_cycle_locked()
             else:
-                dt = threading.Timer(delay_ms / 1000.0, self._on_delay_elapsed)
+                dt = threading.Timer(delay_ms / 1000.0, self._on_delay_elapsed, args=(loop_id,))
                 dt.daemon = True
                 self._delay_timer = dt
                 dt.start()
 
-    def _on_delay_elapsed(self) -> None:
+    def _on_delay_elapsed(self, loop_id: int) -> None:
         with self._lock:
+            if not self._owns_loop_locked(loop_id):
+                return
             self._delay_timer = None
-            if self._loop_active and not self._closed:
-                self._dispatch_next_cycle_locked()
+            self._dispatch_next_cycle_locked()
 
     def _accept_loop(
         self,

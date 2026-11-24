@@ -45,8 +45,17 @@ pub(crate) enum StationError {
     Fault(String),
 }
 
+pub(crate) struct ClearFinishWaitOnExit<'a>(pub(crate) &'a AtomicBool);
+
+impl Drop for ClearFinishWaitOnExit<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
 pub(crate) struct StationWorker {
     stop: Arc<AtomicBool>,
+    waiting_finish_clear: Arc<AtomicBool>,
     view: Arc<Mutex<StationObservation>>,
     worker: Option<JoinHandle<()>>,
 }
@@ -59,6 +68,7 @@ impl StationWorker {
         previous_socket: Option<Arc<AtomicBool>>,
         activate: Arc<AtomicBool>,
         initial_limits: Vec<S7Write>,
+        waiting_finish_clear: Arc<AtomicBool>,
         mut on_trigger: impl FnMut(
                 &mut S7Transport,
                 &mut TriggerReader,
@@ -85,6 +95,7 @@ impl StationWorker {
         let worker = {
             let view = Arc::clone(&view);
             let stop = Arc::clone(&stop);
+            let waiting_finish_clear = Arc::clone(&waiting_finish_clear);
             thread::Builder::new()
                 .name("develop-plc-station".into())
                 .spawn(move || {
@@ -120,6 +131,7 @@ impl StationWorker {
                                                 &view,
                                                 &mut on_trigger,
                                                 &mut on_poll,
+                                                &waiting_finish_clear,
                                             )
                                         },
                                     )
@@ -152,6 +164,7 @@ impl StationWorker {
         };
         Ok(Self {
             stop,
+            waiting_finish_clear,
             view,
             worker: Some(worker),
         })
@@ -162,6 +175,10 @@ impl StationWorker {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
+    }
+
+    pub(crate) fn waiting_finish_clear(&self) -> bool {
+        self.waiting_finish_clear.load(Ordering::Acquire)
     }
 
     pub(crate) fn stop(&self) {
@@ -222,7 +239,10 @@ fn poll_connection<T: PlcTransport>(
         &Arc<AtomicBool>,
     ) -> Result<(), StationError>,
     on_poll: &mut impl FnMut(&mut T, &mut TriggerReader, &Arc<AtomicBool>) -> Result<(), StationError>,
+    waiting_finish_clear: &AtomicBool,
 ) -> Result<(), StationError> {
+    // Reconnects, faults and stops must not retain the previous socket's wait.
+    let _clear_wait = ClearFinishWaitOnExit(waiting_finish_clear);
     let poll = reader.plan().settings.poll_interval();
     while !stop.load(Ordering::Acquire) {
         let read = reader
@@ -404,6 +424,7 @@ mod tests {
                 Ok(())
             },
             &mut |_, _, _| Ok(()),
+            &AtomicBool::new(false),
         );
         assert!(matches!(error, Err(StationError::Disconnected(_))));
         assert_eq!(events.len(), 1);
@@ -411,6 +432,44 @@ mod tests {
         assert_eq!(reader.tracker().pending().unwrap().event, events[0]);
         assert!(reader.tracker().observation_gap().is_some());
         assert_eq!(view.lock().unwrap().phase, Phase::Pending);
+    }
+
+    #[test]
+    fn finish_wait_is_cleared_on_every_poll_exit() {
+        for (poll_result, expected) in [
+            (Ok(()), None),
+            (Err(StationError::Fault("fault".into())), Some("fault")),
+            (Err(StationError::Disconnected("disconnect".into())), Some("disconnect")),
+        ] {
+            let mut reader = TriggerReader::new(fixture_plan("0.0", None, None, None), 3).unwrap();
+            let audio = ActiveAudioGeneration::new(0);
+            let clock = QpcClock::new().unwrap();
+            let stop = Arc::new(AtomicBool::new(false));
+            let waiting = AtomicBool::new(false);
+            let view = Mutex::new(StationObservation {
+                phase: Phase::Connecting, pending: None, gap: None, overflow: None, detail: None,
+            });
+            let mut io = ScriptedInput { levels: [0].into(), reads: Vec::new() };
+            let mut poll_result = Some(poll_result);
+            let result = poll_connection(
+                &mut io, &mut reader, &audio, &clock, &stop, &view,
+                &mut |_, _, _, _| panic!("baseline is not a trigger"),
+                &mut |_, _, stop| {
+                    waiting.store(true, Ordering::Release);
+                    let result = poll_result.take().unwrap();
+                    if result.is_ok() {
+                        stop.store(true, Ordering::Release);
+                    }
+                    result
+                },
+                &waiting,
+            );
+            let detail = result.err().map(|err| match err {
+                StationError::Fault(detail) | StationError::Disconnected(detail) => detail,
+            });
+            assert_eq!(detail.as_deref(), expected);
+            assert!(!waiting.load(Ordering::Acquire), "stale Finish wait after {expected:?}");
+        }
     }
 
     struct ScriptedLimitIo {
@@ -586,6 +645,7 @@ mod tests {
                 Ok(())
             },
             &mut |_, _, _| Ok(()),
+            &AtomicBool::new(false),
         );
         assert!(outcome.is_ok());
         assert_eq!(read_orders.len(), 1);
@@ -633,6 +693,7 @@ mod tests {
                 Ok(())
             },
             &mut |_, _, _| Ok(()),
+            &AtomicBool::new(false),
         )
         .unwrap();
 
@@ -651,6 +712,7 @@ mod tests {
                 stop_flag.store(true, Ordering::Release);
                 Ok(())
             },
+            &AtomicBool::new(false),
         )
         .unwrap();
 

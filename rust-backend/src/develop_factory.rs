@@ -25,7 +25,9 @@ use crate::develop_resident_actor::{ResidentSource, MAX_RECORDINGS};
 use crate::develop_station_plan::{
     StationOutput, StationPlan, StationPlanSet, StationRunPlan, StationSelection,
 };
-use crate::develop_station_worker::{StationError, StationObservation, StationWorker};
+use crate::develop_station_worker::{
+    ClearFinishWaitOnExit, StationError, StationObservation, StationWorker,
+};
 use crate::develop_stream_generation;
 use crate::plc_transport::PlcTransport;
 use crate::runtime_resources::{Lease, RuntimeResources, Work};
@@ -39,7 +41,7 @@ use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    mpsc::{self, Receiver, SyncSender, TrySendError},
+    mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError},
     Arc, OnceLock,
 };
 use std::thread;
@@ -287,6 +289,9 @@ impl PreparedArm {
             let trigger_plan = Arc::clone(&plan);
             let trigger_source = Arc::clone(&source);
             let trigger_goldens = golden_references.clone();
+            let waiting_finish_clear = Arc::new(AtomicBool::new(false));
+            let trigger_waiting = Arc::clone(&waiting_finish_clear);
+            let poll_waiting = Arc::clone(&waiting_finish_clear);
             let worker = StationWorker::spawn(
                 plc,
                 generation,
@@ -294,6 +299,7 @@ impl PreparedArm {
                 closing,
                 Arc::clone(&start),
                 initial_limits,
+                waiting_finish_clear,
                 move |io, reader, start, stop| {
                     let _devices = &devices;
                     let _goldens = &goldens;
@@ -389,6 +395,7 @@ impl PreparedArm {
                         io,
                         stop,
                         Duration::from_secs(5),
+                        &trigger_waiting,
                     )? {
                         return Ok(());
                     }
@@ -426,15 +433,15 @@ impl PreparedArm {
                                 StationError::Fault(format!("无法登记 PLC 启动位复位 ({error:?})"))
                             })?;
                         if let Some(final_plan) = final_plan {
-                            state.pending.push_back(PendingResult {
-                                meta: PendingMeta {
+                            state.pending.push_back(PendingResult::new(
+                                PendingMeta {
                                     plan: Arc::clone(&trigger_plan),
                                     station: final_plan,
                                     checkpoint: Arc::clone(&checkpoint_cell),
                                 },
-                                receiver: final_result,
+                                final_result,
                                 overlapped,
-                            });
+                            ));
                         }
                     } else {
                         reader
@@ -450,7 +457,7 @@ impl PreparedArm {
                     let mut state = poll_feedback
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    drain_pending_results(&mut state, io, stop, &poll_resources)
+                    drain_pending_results(&mut state, io, stop, &poll_resources, &poll_waiting)
                 },
             )
             .map_err(|detail| ("FACTORY_WORKER", detail))?;
@@ -504,13 +511,14 @@ fn drain_pending_results<T: PlcTransport>(
     io: &mut T,
     stop: &Arc<AtomicBool>,
     resources: &RuntimeResources,
+    waiting_finish_clear: &AtomicBool,
 ) -> std::result::Result<(), StationError> {
     let StationFeedbackState {
         journal,
         pending,
         awaiting_finish_clear,
     } = state;
-    drain_pending_results_with(pending, awaiting_finish_clear, io, stop, |item, completion, io| {
+    drain_pending_results_with(pending, awaiting_finish_clear, io, stop, waiting_finish_clear, |item, completion, io| {
         let Some(journal) = journal.as_mut() else {
             return Err(StationError::Fault("PLC 写入回执通道缺失".into()));
         };
@@ -540,6 +548,7 @@ fn drain_pending_results_with<T: PlcTransport, M>(
     awaiting_finish_clear: &mut Option<ExpectedBit>,
     io: &mut T,
     stop: &Arc<AtomicBool>,
+    waiting_finish_clear: &AtomicBool,
     mut commit: impl FnMut(
         &PendingResult<M>,
         &StationCompletion,
@@ -550,37 +559,29 @@ fn drain_pending_results_with<T: PlcTransport, M>(
         if stop.load(Ordering::Acquire) {
             return Ok(());
         }
-        if let Some(finish) = *awaiting_finish_clear {
-            let bytes = io
-                .read_bytes(finish.db, finish.byte, 1)
-                .map_err(StationError::Disconnected)?;
-            match bytes.as_slice() {
-                [value] if *value & (1 << finish.bit) == 0 => {
-                    *awaiting_finish_clear = None;
-                }
-                [_] => return Ok(()),
-                _ => {
-                    return Err(StationError::Disconnected(
-                        "PLC 完成位读回长度不一致".into(),
-                    ))
-                }
+        let blocked = finish_still_high(awaiting_finish_clear, io)?;
+        let readiness = pending
+            .front_mut()
+            .map(PendingResult::stage_completion)
+            .transpose();
+        waiting_finish_clear.store(
+            blocked && matches!(readiness, Ok(Some(()))),
+            Ordering::Release,
+        );
+        if blocked {
+            return Ok(());
+        }
+        match readiness {
+            Ok(Some(())) => {}
+            Ok(None) | Err(TryRecvError::Empty) => return Ok(()),
+            Err(TryRecvError::Disconnected) => {
+                return Err(StationError::Fault(
+                    "等待 PLC 结果时分析调度通道已关闭".into(),
+                ));
             }
         }
-        let completion = {
-            let Some(front) = pending.front() else {
-                return Ok(());
-            };
-            match front.receiver.try_recv() {
-                Ok(completion) => completion,
-                Err(std::sync::mpsc::TryRecvError::Empty) => return Ok(()),
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    return Err(StationError::Fault(
-                        "等待 PLC 结果时分析调度通道已关闭".into(),
-                    ))
-                }
-            }
-        };
-        let item = pending.pop_front().expect("front pending item");
+        let mut item = pending.pop_front().expect("front pending item");
+        let completion = item.ready.take().expect("staged front completion");
         let (result, finish_bit) = commit(&item, &completion, io)?;
         let receipt = result.as_ref().map(|_| ()).map_err(|error| match error {
             StationError::Disconnected(detail) | StationError::Fault(detail) => detail.clone(),
@@ -596,36 +597,43 @@ fn wait_for_finish_clear_before_reset<T: PlcTransport>(
     io: &mut T,
     stop: &AtomicBool,
     timeout: Duration,
+    waiting_finish_clear: &AtomicBool,
 ) -> std::result::Result<bool, StationError> {
-    let Some(finish) = *awaiting_finish_clear else {
+    let _clear_wait = ClearFinishWaitOnExit(waiting_finish_clear);
+    if awaiting_finish_clear.is_none() {
         return Ok(true);
-    };
+    }
     let deadline = Instant::now() + timeout;
     loop {
         if stop.load(Ordering::Acquire) {
             return Ok(false);
         }
-        let bytes = io
-            .read_bytes(finish.db, finish.byte, 1)
-            .map_err(StationError::Disconnected)?;
-        match bytes.as_slice() {
-            [value] if *value & (1 << finish.bit) == 0 => {
-                *awaiting_finish_clear = None;
-                return Ok(true);
-            }
-            [_] => {
-                if Instant::now() >= deadline {
-                    return Ok(true);
-                }
-                thread::park_timeout(Duration::from_millis(5));
-            }
-            _ => {
-                return Err(StationError::Disconnected(
-                    "PLC 完成位读回长度不一致".into(),
-                ))
-            }
+        if !finish_still_high(awaiting_finish_clear, io)? || Instant::now() >= deadline {
+            return Ok(true);
         }
+        waiting_finish_clear.store(true, Ordering::Release);
+        thread::park_timeout(Duration::from_millis(5));
     }
+}
+
+fn finish_still_high(
+    awaiting_finish_clear: &mut Option<ExpectedBit>,
+    io: &mut impl PlcTransport,
+) -> std::result::Result<bool, StationError> {
+    let Some(finish) = *awaiting_finish_clear else {
+        return Ok(false);
+    };
+    let bytes = io
+        .read_bytes(finish.db, finish.byte, 1)
+        .map_err(StationError::Disconnected)?;
+    let [value] = bytes.as_slice() else {
+        return Err(StationError::Disconnected("PLC 完成位读回长度不一致".into()));
+    };
+    let high = *value & (1 << finish.bit) != 0;
+    if !high {
+        *awaiting_finish_clear = None;
+    }
+    Ok(high)
 }
 
 fn before_writes_bits(
@@ -873,7 +881,28 @@ struct PendingMeta {
 struct PendingResult<M = PendingMeta> {
     meta: M,
     receiver: Receiver<StationCompletion>,
+    ready: Option<StationCompletion>,
     overlapped: bool,
+}
+
+impl<M> PendingResult<M> {
+    fn new(meta: M, receiver: Receiver<StationCompletion>, overlapped: bool) -> Self {
+        Self {
+            meta,
+            receiver,
+            ready: None,
+            overlapped,
+        }
+    }
+
+    // try_recv consumes a completion, so retain it at the FIFO head until
+    // the PLC acknowledges the previous result.
+    fn stage_completion(&mut self) -> std::result::Result<(), TryRecvError> {
+        if self.ready.is_none() {
+            self.ready = Some(self.receiver.try_recv()?);
+        }
+        Ok(())
+    }
 }
 
 struct StationFeedbackState<M = PendingMeta> {
@@ -907,6 +936,12 @@ impl ActiveArm {
             .iter()
             .map(|(id, worker)| (*id, worker.snapshot()))
             .collect()
+    }
+
+    pub(crate) fn waiting_finish_clear(&self, config_id: i64) -> bool {
+        self.stations
+            .iter()
+            .any(|(id, worker)| *id == config_id && worker.waiting_finish_clear())
     }
 
     pub(crate) fn request_stop(&self) {
@@ -1395,8 +1430,8 @@ mod tests {
         };
         let (tx1, rx1) = mpsc::sync_channel(1);
         let (tx2, rx2) = mpsc::sync_channel(1);
-        state.pending.push_back(PendingResult { meta: "run-1", receiver: rx1, overlapped: false });
-        state.pending.push_back(PendingResult { meta: "run-2", receiver: rx2, overlapped: true });
+        state.pending.push_back(PendingResult::new("run-1", rx1, false));
+        state.pending.push_back(PendingResult::new("run-2", rx2, true));
 
         let (r2_tx, r2_rx) = mpsc::sync_channel(1);
         // Send run-2 BEFORE run-1 to verify strict FIFO queue ordering!
@@ -1412,9 +1447,11 @@ mod tests {
         let mut io = MockOverlapIo { db_bytes: [(0, 0b0000_0010)].into() };
         let stop = Arc::new(AtomicBool::new(false));
         let mut committed = Vec::new();
+        let waiting = AtomicBool::new(false);
         let run_poll = |state: &mut StationFeedbackState<&'static str>, io: &mut MockOverlapIo, committed: &mut Vec<String>| {
             let StationFeedbackState { pending, awaiting_finish_clear, .. } = state;
-            drain_pending_results_with(pending, awaiting_finish_clear, io, &stop, |item, completion, io| {
+            drain_pending_results_with(pending, awaiting_finish_clear, io, &stop, &waiting, |item, completion, io| {
+                assert!(!waiting.load(Ordering::Acquire), "Finish wait must clear before writing");
                 let bits = before_writes_bits(&output_plan, item.overlapped);
                 verify_bits(io, &bits).map_err(StationError::Fault)?;
                 committed.push(format!("{}:{}", item.meta, completion.run_id));
@@ -1439,6 +1476,7 @@ mod tests {
 
         // Poll commits run-1, sets Finish=1 and Testing=0, then pauses non-blockingly for Finish==0.
         run_poll(&mut state, &mut io, &mut committed).unwrap();
+        assert!(waiting.load(Ordering::Acquire));
         assert_eq!(committed, vec!["run-1:run-1"]);
         assert!(r1_rx.try_recv().unwrap().is_ok());
         assert!(state.awaiting_finish_clear.is_some());
@@ -1446,6 +1484,7 @@ mod tests {
 
         // While Finish is still 1 on PLC, polling remains non-blocking and does NOT start run-2.
         run_poll(&mut state, &mut io, &mut committed).unwrap();
+        assert!(waiting.load(Ordering::Acquire));
         assert_eq!(committed, vec!["run-1:run-1"]);
 
         // PLC clears Finish=0 while Testing stays 0; run-2 (overlapped=true) relaxes Testing=1 and commits!
@@ -1456,6 +1495,7 @@ mod tests {
         io.write_bit(0, 0, 0, true).unwrap();
         assert!(verify_bits(&mut io, &before_writes_bits(&output_plan, true)).is_ok());
         run_poll(&mut state, &mut io, &mut committed).unwrap();
+        assert!(!waiting.load(Ordering::Acquire));
         assert_eq!(committed, vec!["run-1:run-1", "run-2:run-2"]);
         assert!(r2_rx.try_recv().unwrap().is_ok());
         assert!(state.pending.is_empty());
@@ -1468,15 +1508,47 @@ mod tests {
         assert!(verify_bits(&mut io, &before_writes_bits(&output_plan, false)).is_ok());
     }
 
-    struct SequenceReadIo {
-        finish_reads: usize,
-        inner: MockOverlapIo,
+    #[test]
+    fn finish_high_does_not_report_waiting_until_analysis_head_is_ready() {
+        let finish = fixture_output_plan().expected_after_completion()[0];
+        let mut awaiting_finish_clear = Some(finish);
+        let mut io = MockOverlapIo { db_bytes: [(0, 0b0000_0100)].into() };
+        let stop = Arc::new(AtomicBool::new(false));
+        let waiting = AtomicBool::new(false);
+        let (analysis, receiver) = mpsc::sync_channel(1);
+        let mut pending = VecDeque::from([PendingResult::new((), receiver, false)]);
+        let mut poll = |pending: &mut VecDeque<_>| {
+            drain_pending_results_with(pending, &mut awaiting_finish_clear, &mut io, &stop,
+                &waiting, |_, _, _| panic!("cannot commit with Finish high")).unwrap();
+        };
+        poll(&mut pending);
+        assert!(!waiting.load(Ordering::Acquire));
+
+        let (receipt, received) = mpsc::sync_channel(1);
+        analysis.send(StationCompletion {
+            run_id: "run".into(), audio_id: "a".into(), attempt_id: "t".into(),
+            causal_revision: 1, receipt,
+        }).unwrap();
+        poll(&mut pending);
+        assert!(waiting.load(Ordering::Acquire));
+        assert_eq!(pending.len(), 1);
+        assert!(matches!(received.try_recv(), Err(mpsc::TryRecvError::Empty)));
     }
 
-    impl PlcTransport for SequenceReadIo {
+    struct SequenceReadIo<'a> {
+        finish_reads: usize,
+        inner: MockOverlapIo,
+        waiting_finish_clear: &'a AtomicBool,
+    }
+
+    impl PlcTransport for SequenceReadIo<'_> {
         fn read_bytes(&mut self, db: u16, start: u32, len: usize) -> std::result::Result<Vec<u8>, String> {
             let mut bytes = self.inner.read_bytes(db, start, len)?;
             if db == 7 && start == 0 && len == 1 {
+                assert_eq!(
+                    self.waiting_finish_clear.load(Ordering::Acquire),
+                    matches!(self.finish_reads, 1 | 2),
+                );
                 self.finish_reads += 1;
                 if self.finish_reads >= 3 {
                     let _ = self.inner.write_bit(db, 0, 2, false);
@@ -1498,8 +1570,10 @@ mod tests {
         let output_plan = fixture_output_plan();
         let mut awaiting_finish_clear = Some(output_plan.expected_after_completion()[0].clone());
         // Start=1 (bit 0) and Finish=1 (bit 2) at first; Finish clears on 3rd read while Start stays 1.
+        let waiting_finish_clear = AtomicBool::new(false);
         let mut io = SequenceReadIo {
             finish_reads: 0,
+            waiting_finish_clear: &waiting_finish_clear,
             inner: MockOverlapIo { db_bytes: [(0, 0b0000_0101)].into() },
         };
         let stop = AtomicBool::new(false);
@@ -1508,9 +1582,11 @@ mod tests {
             &mut io,
             &stop,
             Duration::from_secs(1),
+            &waiting_finish_clear,
         )
         .unwrap();
         assert!(ready);
+        assert!(!waiting_finish_clear.load(Ordering::Acquire));
         assert!(awaiting_finish_clear.is_none());
         assert_eq!(io.finish_reads, 3);
         assert!(verify_bits(&mut io, &output_plan.expected_before_reset()).is_ok());

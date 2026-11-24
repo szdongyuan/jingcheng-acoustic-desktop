@@ -1,9 +1,11 @@
 import socket
 import struct
+import threading
 import time
 import unittest
+from unittest.mock import Mock, patch
 
-from s7_sim_core import PlcSimulatorManager
+from s7_sim_core import BIT_FINISH, BIT_START, BIT_TESTING, DEFAULT_STATION_DB, PlcSimulatorManager
 
 
 def _tpkt(body: bytes) -> bytes:
@@ -203,21 +205,6 @@ class TestPlcSimulatorCore(unittest.TestCase):
             self.assertFalse(done["random_loop"]["active"])
             self.assertEqual(done["random_loop"]["completed_cycles"], 2)
 
-            # Interval random loop (2 cycles)
-            iv_started = mgr.start_random_loop(
-                stations=["stationA", "stationB"],
-                mode="interval",
-                total_cycles=2,
-                interval_ms=100,
-                sn_prefix="IV-",
-                models=["MOD-Y"],
-            )
-            self.assertTrue(iv_started["random_loop"]["active"])
-            time.sleep(0.28)
-            iv_done = mgr.get_state()
-            self.assertFalse(iv_done["random_loop"]["active"])
-            self.assertEqual(iv_done["random_loop"]["dispatched_cycles"], 2)
-
             client_a.close()
             client_b.close()
         finally:
@@ -228,6 +215,142 @@ class TestPlcSimulatorCore(unittest.TestCase):
             final_state = mgr.get_state()
             for k in ("stationA", "stationB", "processPlc"):
                 self.assertFalse(final_state["servers"][k]["running"])
+
+
+class TestRandomLoopFinishAck(unittest.TestCase):
+    def setUp(self) -> None:
+        self.mgr = PlcSimulatorManager()
+        self.addCleanup(self.mgr.shutdown_all)
+        self.a = self.connect("stationA")
+
+    def connect(self, station: str) -> S7TestClient:
+        state = self.mgr.start_server(station, port=0)
+        client = S7TestClient(state["servers"][station]["bound_port"])
+        self.addCleanup(client.close)
+        return client
+
+    def wait_for_cycles(self, field: str, count: int) -> dict:
+        deadline = time.monotonic() + 2
+        while True:
+            state = self.mgr.get_state()
+            if state["random_loop"][field] == count:
+                return state
+            self.assertLess(time.monotonic(), deadline, state["random_loop"])
+            time.sleep(0.01)
+
+    def start_testing(self, client: S7TestClient) -> None:
+        client.write_bit(DEFAULT_STATION_DB, BIT_TESTING, True)
+        client.write_bit(DEFAULT_STATION_DB, BIT_START, False)
+
+    def finish(self, client: S7TestClient) -> None:
+        # Finish only qualifies once Testing falls.
+        client.write_bit(DEFAULT_STATION_DB, BIT_FINISH, True)
+        client.write_bit(DEFAULT_STATION_DB, BIT_TESTING, False)
+
+    def test_interval_skips_busy_ticks_and_acks_both_cycles(self) -> None:
+        self.mgr.start_random_loop(mode="interval", total_cycles=2, interval_ms=100)
+        self.start_testing(self.a)
+        # Even a high Finish is not an acknowledgement while Testing stays high.
+        self.a.write_bit(DEFAULT_STATION_DB, BIT_FINISH, True)
+        time.sleep(0.25)
+        state = self.mgr.get_state()
+        self.assertEqual(state["random_loop"]["dispatched_cycles"], 1)
+        self.assertEqual(state["random_loop"]["completed_cycles"], 0)
+        self.assertTrue(state["servers"]["stationA"]["readback"]["res_testing"])
+        self.assertTrue(state["servers"]["stationA"]["readback"]["res_finish"])
+        self.finish(self.a)
+        state = self.wait_for_cycles("completed_cycles", 1)
+        self.assertFalse(state["servers"]["stationA"]["readback"]["res_finish"])
+
+        self.wait_for_cycles("dispatched_cycles", 2)
+        self.start_testing(self.a)
+        time.sleep(0.25)  # Dispatch budget is exhausted, but cycle 2 is still running.
+        self.assertTrue(self.mgr.get_state()["random_loop"]["active"])
+        self.finish(self.a)
+        state = self.wait_for_cycles("completed_cycles", 2)
+        self.assertFalse(state["servers"]["stationA"]["readback"]["res_finish"])
+        self.assertFalse(state["random_loop"]["active"])
+        self.assertEqual(sum(log["kind"] == "writeback" for log in state["logs"]), 2)
+
+    def test_interval_stations_ack_staggered_writebacks_independently(self) -> None:
+        b = self.connect("stationB")
+        with patch("s7_sim_core.random.choice", side_effect=lambda values: values[0]):
+            self.mgr.start_random_loop(mode="interval", total_cycles=2, interval_ms=100)
+            self.start_testing(self.a)
+            state = self.wait_for_cycles("dispatched_cycles", 2)
+        self.assertEqual(state["random_loop"]["last_triggered_station"], "stationB")
+        self.start_testing(b)
+        self.finish(b)
+        state = self.wait_for_cycles("completed_cycles", 1)
+        self.assertFalse(state["servers"]["stationB"]["readback"]["res_finish"])
+        self.assertTrue(state["servers"]["stationA"]["readback"]["res_testing"])
+        self.assertTrue(state["random_loop"]["active"])
+        # Exercise the Testing-only fallback on the still-owned first station.
+        self.a.write_bit(DEFAULT_STATION_DB, BIT_TESTING, False)
+        state = self.wait_for_cycles("completed_cycles", 2)
+        self.assertFalse(state["random_loop"]["active"])
+        self.assertEqual(
+            [log["node_id"] for log in state["logs"] if log["kind"] == "writeback"],
+            ["stationA", "stationB"],
+        )
+
+    def test_restarted_loop_ignores_stale_ack_and_dispatch_callbacks(self) -> None:
+        # Capture real scheduled callbacks but invoke them explicitly after cancel.
+        with patch("s7_sim_core.threading.Timer") as timer:
+            self.mgr.start_random_loop(delay_ms=500, total_cycles=2)
+            self.start_testing(self.a)
+            self.finish(self.a)
+            old_ack = timer.call_args
+            old_ack.args[1](*old_ack.kwargs["args"])
+            old_delay = timer.call_args
+            old_loop_id = old_delay.kwargs["args"][0]
+            self.mgr.stop_random_loop()
+            timer.return_value.cancel.assert_called_once()
+            timer.reset_mock()
+
+            self.mgr.start_random_loop(delay_ms=500, total_cycles=2)
+            self.start_testing(self.a)
+            self.finish(self.a)
+            new_ack = timer.call_args
+            before = self.mgr.get_state()
+            old_ack.args[1](*old_ack.kwargs["args"])
+            self.assertEqual(self.mgr.get_state(), before)
+            new_ack.args[1](*new_ack.kwargs["args"])
+            new_delay = timer.call_args
+            before = self.mgr.get_state()
+            delay_timer = self.mgr._delay_timer
+            old_delay.args[1](*old_delay.kwargs["args"])
+            self.assertEqual(self.mgr.get_state(), before)
+            self.assertIs(self.mgr._delay_timer, delay_timer)
+
+            # An already-woken worker must still check ownership under the lock.
+            stop_event = Mock(spec=threading.Event)
+            stop_event.wait.side_effect = [False, True]
+            stop_event.is_set.return_value = False
+            self.mgr._interval_worker(stop_event, 0, old_loop_id)
+            self.assertEqual(self.mgr.get_state(), before)
+            new_delay.args[1](*new_delay.kwargs["args"])
+            self.assertEqual(self.mgr.get_state()["random_loop"]["dispatched_cycles"], 2)
+
+            self.start_testing(self.a)
+            self.finish(self.a)
+            before = self.mgr.get_state()
+            # Even within one loop, only the current cycle owns the Finish bit.
+            new_ack.args[1](*new_ack.kwargs["args"])
+            self.assertEqual(self.mgr.get_state(), before)
+            self.mgr.stop_random_loop()
+            timer.return_value.cancel.assert_called_once()
+
+    def test_manual_finish_is_not_auto_acknowledged(self) -> None:
+        self.mgr.trigger_once("stationA")
+        self.start_testing(self.a)
+        self.finish(self.a)
+        time.sleep(0.16)
+        state = self.mgr.get_state()
+        self.assertTrue(state["servers"]["stationA"]["readback"]["res_finish"])
+        self.assertFalse(any(log["kind"] == "writeback" for log in state["logs"]))
+        self.mgr.reset_station("stationA")
+        self.assertFalse(self.mgr.get_state()["servers"]["stationA"]["readback"]["res_finish"])
 
 
 if __name__ == "__main__":
