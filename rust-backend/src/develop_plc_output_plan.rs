@@ -16,30 +16,13 @@ use sha2::{Digest, Sha256};
 use crate::develop_plc_trigger_input::FrozenPlcInput;
 use crate::plc_transport::PlcTransport;
 
-const MAX_DB_BYTE: u32 = 0x1f_ffff;
+use crate::develop_plc_layout::{
+    check_torque_overlap, fits_db, overlaps, start_bit_range, INPUT_MODEL_READ_BYTES,
+    INPUT_SN_READ_BYTES, MAX_DB_BYTE, OUTPUT_SN_NEEDS_INPUT,
+};
+pub(crate) use crate::develop_plc_layout::{DeclaredOutputContract, ErrorEncoding};
+
 const MAX_OFFSET_BYTES: usize = 64;
-const MAX_STRING_CAPACITY: u8 = 254;
-const INPUT_SN_READ_BYTES: u8 = 15;
-const INPUT_MODEL_READ_BYTES: u8 = 36;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ErrorEncoding {
-    /// The declared develop schema's signed, big-endian 16-bit INT.
-    Int16,
-    /// Only for a PLC program explicitly documented as S7 STRING.
-    S7String { capacity: u8 },
-}
-
-/// The configuration table records only offsets, not STRING capacities or
-/// error encoding. None of these declarations may be inferred from PLC bytes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct DeclaredOutputContract {
-    pub(crate) error_encoding: ErrorEncoding,
-    pub(crate) input_sn_capacity: Option<u8>,
-    pub(crate) input_model_capacity: Option<u8>,
-    pub(crate) output_sn_capacity: Option<u8>,
-    pub(crate) output_model_capacity: Option<u8>,
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -116,8 +99,7 @@ impl Address {
             Self::Real32 { byte } => (byte, 0, 32),
             Self::String { byte, capacity } => (byte, 0, (u64::from(capacity) + 2) * 8),
         };
-        let first = u64::from(byte) * 8 + u64::from(bit);
-        first..first + width
+        start_bit_range(byte, bit, width)
     }
 }
 
@@ -231,7 +213,24 @@ impl FrozenPlcOutput {
                 bit: start_bit,
             },
         });
+        let mut query = tx.prepare(
+            "SELECT current_value_offset,res_testing_signal_offset,res_finish_signal_offset,\
+             res_error_code_offset,res_sn_code_offset,res_result_offset,res_score_offset,res_spl_offset,\
+             res_loudness_offset,res_vibrate_data_offset,res_ai_score_offset,res_product_model_offset,\
+             res_spl_limit_up_offset,res_spl_limit_down_offset,res_loudness_limit_up_offset,\
+             res_loudness_limit_down_offset,res_vibrate_limit_up_offset,res_vibrate_limit_down_offset,\
+             res_ai_score_limit_down_offset FROM main.plc_field_offset_table WHERE plc_id=?1 LIMIT 2",
+        ).map_err(db_error)?;
+        let mut rows = query.query([station.plc_id]).map_err(db_error)?;
+        let row = rows
+            .next()
+            .map_err(db_error)?
+            .ok_or("PLC 缺少输出地址映射")?;
         let (sn, model, speed) = station.workorder_offsets();
+        let output_sn = offset(row, "res_sn_code_offset")?;
+        if (output_sn.is_some() || contract.output_sn_capacity.is_some()) && sn.is_none() {
+            return Err(OUTPUT_SN_NEEDS_INPUT.into());
+        }
         add_declared_string(
             &mut mappings,
             Field::InputSn,
@@ -252,20 +251,6 @@ impl FrozenPlcOutput {
                 address: Address::Int16 { byte },
             });
         }
-
-        let mut query = tx.prepare(
-            "SELECT current_value_offset,res_testing_signal_offset,res_finish_signal_offset,\
-             res_error_code_offset,res_sn_code_offset,res_result_offset,res_score_offset,res_spl_offset,\
-             res_loudness_offset,res_vibrate_data_offset,res_ai_score_offset,res_product_model_offset,\
-             res_spl_limit_up_offset,res_spl_limit_down_offset,res_loudness_limit_up_offset,\
-             res_loudness_limit_down_offset,res_vibrate_limit_up_offset,res_vibrate_limit_down_offset,\
-             res_ai_score_limit_down_offset FROM main.plc_field_offset_table WHERE plc_id=?1 LIMIT 2",
-        ).map_err(db_error)?;
-        let mut rows = query.query([station.plc_id]).map_err(db_error)?;
-        let row = rows
-            .next()
-            .map_err(db_error)?
-            .ok_or("PLC 缺少输出地址映射")?;
 
         add_optional_real(&mut mappings, row, "current_value_offset", Field::Current)?;
         for (column, field) in [
@@ -298,8 +283,9 @@ impl FrozenPlcOutput {
             address: error_address,
         });
 
-        let output_sn = offset(row, "res_sn_code_offset")?
-            .map(|text| parse_byte(&text).ok_or("PLC 返回 SN 字节地址无效"))
+        let output_sn = output_sn
+            .as_deref()
+            .map(|text| parse_byte(text).ok_or("PLC 返回 SN 字节地址无效"))
             .transpose()?;
         let output_model = offset(row, "res_product_model_offset")?
             .map(|text| parse_byte(&text).ok_or("PLC 返回型号字节地址无效"))
@@ -309,7 +295,7 @@ impl FrozenPlcOutput {
             Field::OutputSn,
             output_sn,
             contract.output_sn_capacity,
-            1,
+            INPUT_SN_READ_BYTES,
         )?;
         add_declared_string(
             &mut mappings,
@@ -339,6 +325,15 @@ impl FrozenPlcOutput {
             return Err("PLC 输出地址映射重复".into());
         }
         validate_ranges(&mappings)?;
+        // Torque does not participate in the commissioned layout digest.
+        if let Some(byte) = station.torque_offset() {
+            check_torque_overlap(
+                byte,
+                mappings
+                    .iter()
+                    .map(|mapping| (format!("{:?}", mapping.field), mapping.address.bits())),
+            )?;
+        }
         let headers = mappings
             .iter()
             .filter_map(|mapping| match mapping.address {
@@ -702,7 +697,7 @@ fn parse_byte(value: &str) -> Option<u32> {
 }
 
 fn valid_capacity(capacity: u8, min: u8, name: &str) -> Result<(), String> {
-    if !(min..=MAX_STRING_CAPACITY).contains(&capacity) {
+    if !crate::develop_plc_layout::valid_capacity(Some(capacity), min) {
         return Err(format!("PLC {name} STRING 声明容量无效"));
     }
     Ok(())
@@ -746,15 +741,13 @@ fn add_optional_real(
 }
 
 fn validate_ranges(mappings: &[Mapping]) -> Result<(), String> {
-    let limit = (u64::from(MAX_DB_BYTE) + 1) * 8;
     for (index, mapping) in mappings.iter().enumerate() {
         let range = mapping.address.bits();
-        if range.end > limit {
+        if !fits_db(&range) {
             return Err(format!("PLC {:?} 超出 DB 范围", mapping.field));
         }
         for other in &mappings[..index] {
-            let other_range = other.address.bits();
-            if range.start < other_range.end && other_range.start < range.end {
+            if overlaps(&range, &other.address.bits()) {
                 return Err(format!(
                     "PLC {:?} 与 {:?} 的地址重叠",
                     mapping.field, other.field
@@ -859,6 +852,57 @@ mod tests {
             vibration: Some(-0.0),
             ai_score: Some(99.25),
         }
+    }
+
+    #[test]
+    fn result_sn_requires_an_input_and_capacity_for_all_read_bytes() {
+        let db = fixture();
+        let mut declared = contract();
+        declared.output_sn_capacity = Some(8);
+        assert_eq!(
+            load(&db, declared).unwrap_err(),
+            "PLC OutputSn STRING 声明容量无效"
+        );
+        db.execute("UPDATE plc_field_offset_table SET sn_code_offset=NULL", [])
+            .unwrap();
+        declared.output_sn_capacity = Some(16);
+        assert_eq!(
+            load(&db, declared).unwrap_err(),
+            "已配置 PLC 返回 SN，必须同时配置输入 SN 地址"
+        );
+        db.execute(
+            "UPDATE plc_field_offset_table SET res_sn_code_offset=NULL",
+            [],
+        )
+        .unwrap();
+        declared.input_sn_capacity = None;
+        assert_eq!(
+            load(&db, declared).unwrap_err(),
+            "已配置 PLC 返回 SN，必须同时配置输入 SN 地址"
+        );
+        db.execute(
+            "UPDATE plc_field_offset_table SET sn_code_offset='4', res_sn_code_offset='84'",
+            [],
+        )
+        .unwrap();
+        declared.input_sn_capacity = Some(15);
+        assert!(load(&db, declared).is_ok());
+    }
+
+    #[test]
+    fn torque_is_checked_against_string_bodies_but_not_included_in_digest() {
+        let db = fixture();
+        let before = load(&db, contract()).unwrap().layout_fingerprint();
+        db.execute_batch("CREATE TABLE plc_torque_config_table(plc_id INTEGER, torque_offset TEXT, enabled INTEGER);
+            INSERT INTO plc_torque_config_table VALUES(11,'128',1);").unwrap();
+        assert_eq!(load(&db, contract()).unwrap().layout_fingerprint(), before);
+        db.execute("UPDATE plc_torque_config_table SET torque_offset='90'", [])
+            .unwrap();
+        let error = load(&db, contract()).unwrap_err();
+        assert!(
+            error.contains("OutputSn") && error.contains("重叠"),
+            "{error}"
+        );
     }
 
     #[test]
@@ -1284,8 +1328,24 @@ mod tests {
         ];
         let writes = plan.limit_writes("M-100", &reals).unwrap();
         assert_eq!(writes.len(), 3);
-        assert!(matches!(writes[0], S7Write::Real32 { field: Field::SplLimitUp, db: 7, byte: 128, .. }));
-        assert!(matches!(writes[1], S7Write::Real32 { field: Field::AiScoreLimitDown, db: 7, byte: 132, .. }));
+        assert!(matches!(
+            writes[0],
+            S7Write::Real32 {
+                field: Field::SplLimitUp,
+                db: 7,
+                byte: 128,
+                ..
+            }
+        ));
+        assert!(matches!(
+            writes[1],
+            S7Write::Real32 {
+                field: Field::AiScoreLimitDown,
+                db: 7,
+                byte: 132,
+                ..
+            }
+        ));
         assert_eq!(
             writes[2],
             S7Write::String {

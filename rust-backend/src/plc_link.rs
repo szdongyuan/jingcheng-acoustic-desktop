@@ -90,7 +90,10 @@ impl Handoff {
         self.0.get(&factory_key(profile)).cloned()
     }
 
-    pub(crate) fn closing_endpoint(&self, settings: &ConnectionSettings) -> Option<Arc<AtomicBool>> {
+    pub(crate) fn closing_endpoint(
+        &self,
+        settings: &ConnectionSettings,
+    ) -> Option<Arc<AtomicBool>> {
         self.0.get(&link_key(settings)).cloned()
     }
 }
@@ -112,21 +115,38 @@ impl IdleLinks {
     }
 
     pub(crate) fn new_standby_only(resources: Arc<RuntimeResources>) -> Self {
-        Self { resources, standby_only: true, ..Self::default() }
+        Self {
+            resources,
+            standby_only: true,
+            ..Self::default()
+        }
     }
 
     pub(crate) fn new_develop_controlled(resources: Arc<RuntimeResources>) -> Self {
-        Self { resources, develop_controlled: true, ..Self::default() }
+        Self {
+            resources,
+            develop_controlled: true,
+            ..Self::default()
+        }
     }
 
     /// Replace the selected standby catalog without restarting unchanged sockets.
-    pub(crate) fn sync_standby_catalog(&mut self, catalog: Vec<LinkProfile>) -> Result<(), &'static str> {
+    pub(crate) fn sync_standby_catalog(
+        &mut self,
+        catalog: Vec<LinkProfile>,
+    ) -> Result<(), &'static str> {
         if (!self.standby_only && !self.develop_controlled) || self.session.is_none() {
             return Err("PLC 待机会话不可用");
         }
         let mut targets = BTreeMap::new();
         for profile in catalog {
-            if targets.insert(profile.plc_id, Target::new(profile.settings, profile.connect_on_startup)).is_some() {
+            if targets
+                .insert(
+                    profile.plc_id,
+                    Target::new(profile.settings, profile.connect_on_startup),
+                )
+                .is_some()
+            {
                 return Err("PLC 待机身份重复");
             }
         }
@@ -263,10 +283,11 @@ impl IdleLinks {
 
     pub(crate) fn limit_config_busy(&self, config_id: i64) -> bool {
         self.has_limit_work(|task| task.attempt.config_id() == config_id)
+            || self.limits.has_pending(|id, _| id == config_id)
     }
 
     pub(crate) fn any_limit_busy(&self) -> bool {
-        self.has_limit_work(|_| true)
+        self.has_limit_work(|_| true) || self.limits.has_pending(|_, _| true)
     }
 
     pub(crate) fn limit_profile_busy(
@@ -274,14 +295,28 @@ impl IdleLinks {
         plc_id: Option<i64>,
         proposed: Option<&ConnectionSettings>,
     ) -> bool {
-        let current = plc_id
-            .and_then(|id| self.targets.get(&id))
-            .and_then(|target| target.settings.as_ref().ok());
+        let target = plc_id.and_then(|id| self.targets.get(&id));
+        // Develop standby only knows selected PLCs. Without a saved or
+        // proposed route, an edit may be targeting an unselected DB peer.
+        if plc_id.is_some() && target.is_none() && proposed.is_none() {
+            return self.any_limit_busy();
+        }
+        let current = target.and_then(|target| target.settings.as_ref().ok());
+        let shares = |connection: &ConnectionSettings| {
+            [current, proposed]
+                .into_iter()
+                .flatten()
+                .any(|route| connection.shares_database(route))
+        };
         self.has_limit_work(|task| {
-            let connection = &task.plan.connection;
-            plc_id == Some(task.plan.plc_id)
-                || current.is_some_and(|settings| connection.shares_database(settings))
-                || proposed.is_some_and(|settings| connection.shares_database(settings))
+            plc_id.is_some_and(|id| task.plan.protects_plc(id)) || shares(&task.plan.connection)
+        }) || self.limits.has_pending(|_, id| {
+            id.is_none()
+                || plc_id == id
+                || id
+                    .and_then(|id| self.targets.get(&id))
+                    .and_then(|target| target.settings.as_ref().ok())
+                    .is_some_and(shares)
         })
     }
 
@@ -405,17 +440,33 @@ impl IdleLinks {
     /// Observe the already-owned socket view without starting a connection or
     /// waiting for the network worker. A saved settings change invalidates it.
     pub(crate) fn operator_phase(&self, id: i64, settings: &ConnectionSettings) -> &'static str {
-        let Some(target) = self.targets.get(&id) else { return "unchecked"; };
-        if target.settings.as_ref() != Ok(settings) { return "unchecked"; }
+        let Some(target) = self.targets.get(&id) else {
+            return "unchecked";
+        };
+        if target.settings.as_ref() != Ok(settings) {
+            return "unchecked";
+        }
         let key = link_key(settings);
-        if self.paused.contains(&key) { return "factory"; }
-        if target.failure.is_some() { return "disconnected"; }
+        if self.paused.contains(&key) {
+            return "factory";
+        }
+        if target.failure.is_some() {
+            return "disconnected";
+        }
         let worker = self.workers.get(&key);
         if worker.is_some_and(|worker| worker.stopping.load(Ordering::Acquire)) {
-            return if target.requested { "connecting" } else { "disconnecting" };
+            return if target.requested {
+                "connecting"
+            } else {
+                "disconnecting"
+            };
         }
-        if !target.requested { return "disconnected"; }
-        worker.and_then(|worker| worker.view.try_lock().ok()).map_or("unchecked", |view| view.phase)
+        if !target.requested {
+            return "disconnected";
+        }
+        worker
+            .and_then(|worker| worker.view.try_lock().ok())
+            .map_or("unchecked", |view| view.phase)
     }
 
     fn reconcile(&mut self) {
@@ -439,7 +490,13 @@ impl IdleLinks {
         }
         for (key, reconnect) in wanted {
             let park_on_capture = self.standby_only || self.develop_controlled;
-            match Worker::spawn(key, reconnect, Arc::clone(&self.resources), park_on_capture, self.standby_only) {
+            match Worker::spawn(
+                key,
+                reconnect,
+                Arc::clone(&self.resources),
+                park_on_capture,
+                self.standby_only,
+            ) {
                 Ok(worker) => {
                     self.workers.insert(key, worker);
                 }
@@ -515,7 +572,9 @@ impl Worker {
                         }
                         let result = S7Transport::connect(&host, endpoint.port(), rack, slot)
                             .and_then(S7Transport::into_idle_peer)
-                            .and_then(|peer| serve_idle(peer, &stopping, &view, &resources, standby_only));
+                            .and_then(|peer| {
+                                serve_idle(peer, &stopping, &view, &resources, standby_only)
+                            });
                         if let Err(detail) = result {
                             finish_queued(&view, "connecting", Some(detail), |attempt| {
                                 attempt.finish("offline", "PLC 连接已中断，请核对后重新下发")
@@ -586,7 +645,9 @@ fn serve_idle(
         if let Some(task) = task {
             if standby_only {
                 task.attempt.cancel("PLC 待机连接不允许下发限值");
-                view.lock().unwrap_or_else(|error| error.into_inner()).active_limit = None;
+                view.lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .active_limit = None;
                 continue;
             }
             let result = publish_limits(&mut peer, &task, stopping, resources);
@@ -664,7 +725,7 @@ mod tests {
              CREATE TABLE plc_field_offset_table (plc_id INTEGER PRIMARY KEY, res_spl_limit_up_offset TEXT);
              CREATE TABLE test_config_table (config_id INTEGER PRIMARY KEY, plc_id INTEGER, config_name TEXT);
              CREATE TABLE channel_config_table (config_id INTEGER, channel_index INTEGER);
-             INSERT INTO plc_table VALUES (1,'127.0.0.1',7);
+             INSERT INTO plc_table VALUES (1,'127.0.0.1',7),(3,'127.0.0.1:102',7);
              INSERT INTO test_config_table VALUES (10,1,'Model');",
         )
         .unwrap();
@@ -682,6 +743,7 @@ mod tests {
         let mut links = IdleLinks::default();
         let plan = limit_plan(Some("40"));
         let (attempt, _) = links.limits.manual(10, "old").unwrap();
+        attempt.set_profile(1);
         let key = link_key(&plan.connection);
         let view = Arc::new(Mutex::new(LinkView {
             phase: "connected",
@@ -711,17 +773,44 @@ mod tests {
         assert!(!links.limit_config_busy(11));
         assert!(links.limit_profile_busy(Some(1), None));
         assert!(links.limit_profile_busy(Some(2), Some(&other_db)));
+        assert!(
+            links.limit_profile_busy(Some(3), Some(&other_db)),
+            "frozen peer, absent from targets"
+        );
         assert!(links.limit_profile_busy(None, Some(&same_db)));
         assert!(!links.limit_profile_busy(None, Some(&other_db)));
 
+        let check_edits = || {
+            for method in ["plc.torque_config_save", "develop.factory_update_protocol"] {
+                let error = crate::check_plc_limit_edit(
+                    &crate::LimitLayoutCoordination::default(),
+                    &links,
+                    method,
+                    &json!({"plc_id":"3"}),
+                )
+                .unwrap_err();
+                assert_eq!(error, crate::plc_limit_busy());
+            }
+        };
+        check_edits(); // queued
         let active = view.lock().unwrap().take_limit().unwrap();
         assert!(active.attempt.begin());
+        check_edits(); // publishing
         let (_, _) = links.limits.manual(10, "new").unwrap();
         assert!(active.attempt.cancelled());
         assert!(links.any_limit_busy());
         active.attempt.finish("uncertain", "写入回执未确认");
         assert!(links.limit_config_busy(10));
         view.lock().unwrap().active_limit = None;
+        assert!(
+            links.any_limit_busy(),
+            "the newer request is still preparing"
+        );
+        assert!(
+            links.limit_profile_busy(Some(99), None),
+            "an unselected peer may share this DB"
+        );
+        links.limits.unbound(10);
         assert!(!links.any_limit_busy());
         links.reap();
     }
@@ -751,8 +840,141 @@ mod tests {
         let mut links = IdleLinks::new_standby_only(Arc::default());
         let (attempt, _) = links.limits.manual(10, "standby").unwrap();
         links.offer_limits(attempt, Ok(Some(limit_plan(Some("40")))));
-        assert_eq!(links.limits.status(10, Some("standby"))["job"]["phase"], "cancelled");
+        assert_eq!(
+            links.limits.status(10, Some("standby"))["job"]["phase"],
+            "cancelled"
+        );
         assert!(!links.any_limit_busy());
+    }
+
+    #[test]
+    fn plc_binding_commit_can_prepare_and_publish_automatic_limits_then_publish_manual_limits() {
+        use crate::plc_transport::{PlcTransport, PlcWriteError};
+        use crate::{
+            apply_plc_changes, check_plc_limit_edit, config_plc, prepare_plc_limits, LimitDelivery,
+            LimitLayoutCoordination, PlcChange,
+        };
+        use std::sync::mpsc;
+
+        struct RecordingPlc(Vec<(u16, u32, Vec<u8>)>);
+        impl PlcTransport for RecordingPlc {
+            fn read_bytes(&mut self, _: u16, _: u32, _: usize) -> Result<Vec<u8>, String> {
+                unreachable!("INT16 has no STRING header")
+            }
+            fn write_bytes(&mut self, _: u16, _: u32, _: &[u8]) -> Result<(), String> {
+                unreachable!()
+            }
+            fn write_bit(&mut self, _: u16, _: u32, _: u8, _: bool) -> Result<(), String> {
+                unreachable!()
+            }
+            fn write_bytes_confirmed(
+                &mut self,
+                db: u16,
+                byte: u32,
+                data: &[u8],
+            ) -> Result<(), PlcWriteError> {
+                self.0.push((db, byte, data.to_vec()));
+                Ok(())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("config.db");
+        Connection::open(&db_path).unwrap().execute_batch(
+            "CREATE TABLE managed_audio_input_table(hardware_id INTEGER PRIMARY KEY);
+             CREATE TABLE users_table(user_name TEXT,access_level TEXT,password TEXT);
+             CREATE TABLE test_config_table(config_id INTEGER PRIMARY KEY,plc_id INTEGER,config_name TEXT);
+             CREATE TABLE channel_config_table(channel_config_id INTEGER PRIMARY KEY,config_id INTEGER,channel_index INTEGER);
+             CREATE TABLE test_config_ai_binding_table(config_id INTEGER);
+             CREATE TABLE plc_table(id INTEGER PRIMARY KEY,plc_name TEXT,plc_ip TEXT,
+                plc_rack INTEGER,plc_slot INTEGER,plc_db_number INTEGER,plc_poll_interval_ms INTEGER,plc_reconnect_interval_ms INTEGER);
+             CREATE TABLE plc_field_offset_table(plc_id INTEGER PRIMARY KEY,res_error_code_offset TEXT,res_spl_limit_up_offset TEXT);
+             INSERT INTO test_config_table VALUES(10,NULL,'Model');
+             INSERT INTO plc_table VALUES(1,'PLC','127.0.0.1',0,1,7,200,3000);
+             INSERT INTO plc_field_offset_table VALUES(1,'10.0','34.0');"
+        ).unwrap();
+        let resources = Arc::default();
+        let mut links = IdleLinks::new_develop_controlled(Arc::clone(&resources));
+        let settings = ConnectionSettings::parse("127.0.0.1", 0, 1, 7, 200, 3000).unwrap();
+        let key = link_key(&settings);
+        let view = Arc::new(Mutex::new(LinkView {
+            phase: "connected",
+            detail: None,
+            limits: VecDeque::new(),
+            active_limit: None,
+        }));
+        links.workers.insert(
+            key,
+            Worker {
+                thread: thread::spawn(|| {}),
+                stopping: Arc::default(),
+                alive: Arc::default(),
+                reconnect_ms: Arc::default(),
+                view: Arc::clone(&view),
+            },
+        );
+        links.targets.insert(1, Target::new(Ok(settings), true));
+        let coord = Arc::new(LimitLayoutCoordination::default());
+        let (tx, rx) = mpsc::channel();
+        let before =
+            config_plc::call_develop("config.plc_status", &db_path, &json!({"config_id":"10"}))
+                .unwrap();
+        let params = json!({"config_id":"10", "plc_id":"1", "revision":before["revision"]});
+        assert!(check_plc_limit_edit(&coord, &links, "config.update_plc", &params).is_ok());
+        let mutation = coord.reserve_mutation();
+        let reservation = coord.reserve_prep();
+        let saved = config_plc::call_develop("config.update_plc", &db_path, &params).unwrap();
+        assert_eq!(saved["changed"], true);
+        mutation.settle(true, || {
+            tx.send((1, PlcChange::LimitLayoutChanged(None))).unwrap()
+        });
+        let delivery = LimitDelivery::prepare(reservation, || {
+            prepare_plc_limits(&resources, &db_path, 10, None, dir.path())
+        });
+        tx.send((1, PlcChange::AutomaticLimits(10, delivery)))
+            .unwrap();
+        assert!(check_plc_limit_edit(
+            &coord,
+            &links,
+            "develop.factory_update_protocol",
+            &json!({})
+        )
+        .is_err());
+        apply_plc_changes(&mut links, &rx, Some(1));
+        assert_eq!(coord.in_flight_limit_preps.load(Ordering::Acquire), 0);
+
+        let settle = || {
+            let task = view
+                .lock()
+                .unwrap()
+                .take_limit()
+                .expect("limit write reached worker");
+            assert!(task.attempt.begin());
+            let mut plc = RecordingPlc(Vec::new());
+            task.attempt.settle(task.plan.publish(&mut plc, || false));
+            assert_eq!(plc.0, [(7, 34, (-1.0f32).to_be_bytes().to_vec())]);
+            view.lock().unwrap().active_limit = None;
+        };
+        settle();
+        assert_eq!(links.limits.status(10, None)["job"]["phase"], "published");
+        let (attempt, _) = links.limits.manual(10, "manual").unwrap();
+        let delivery = LimitDelivery::prepare(coord.reserve_prep(), || {
+            prepare_plc_limits(
+                &resources,
+                &db_path,
+                10,
+                saved["revision"].as_str(),
+                dir.path(),
+            )
+        });
+        tx.send((1, PlcChange::RequestedLimits(attempt, delivery)))
+            .unwrap();
+        apply_plc_changes(&mut links, &rx, Some(1));
+        settle();
+        assert_eq!(
+            links.limits.status(10, Some("manual"))["job"]["phase"],
+            "published"
+        );
     }
 
     #[test]
@@ -764,7 +986,10 @@ mod tests {
         links.offer_limits(attempt, Ok(Some(limit_plan(Some("40")))));
         // Target is not connected in this unit test, so offer_limits settles as offline
         // rather than being refused as standby_only.
-        assert_eq!(links.limits.status(10, Some("develop-idle"))["job"]["phase"], "offline");
+        assert_eq!(
+            links.limits.status(10, Some("develop-idle"))["job"]["phase"],
+            "offline"
+        );
         assert!(!links.any_limit_busy());
     }
 }

@@ -78,6 +78,8 @@ mod develop_volatile_recovery;
 #[cfg(all(windows, feature = "production-audio"))]
 mod develop_stream_generation;
 #[cfg(windows)]
+mod develop_plc_layout;
+#[cfg(windows)]
 mod develop_plc_standby;
 #[cfg(all(windows, any(feature = "production-audio", test)))]
 mod develop_plc_trigger_input;
@@ -188,7 +190,7 @@ use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 #[cfg(windows)]
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 #[cfg(windows)]
 use std::sync::mpsc::{self, SyncSender};
 use std::thread;
@@ -1912,11 +1914,105 @@ fn conflicts_with_factory(method: &str) -> bool {
 const CAPTURE_RELEASE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(150);
 
 #[cfg(windows)]
+#[derive(Default)]
+struct LimitLayoutCoordination {
+    plc_layout_epoch: AtomicU64,
+    in_flight_layout_mutations: AtomicUsize,
+    in_flight_limit_preps: AtomicUsize,
+}
+
+#[cfg(windows)]
+struct LayoutMutation(Arc<LimitLayoutCoordination>);
+
+#[cfg(windows)]
+impl LayoutMutation {
+    fn settle(self, outcome_may_have_changed_layout: bool, notify: impl FnOnce()) {
+        if outcome_may_have_changed_layout {
+            notify();
+        }
+        // Notify before releasing admission so the dispatcher drains the
+        // invalidation before it can admit another limit job.
+    }
+}
+
+#[cfg(windows)]
+impl Drop for LayoutMutation {
+    fn drop(&mut self) {
+        self.0.plc_layout_epoch.fetch_add(1, Ordering::AcqRel);
+        self.0.in_flight_layout_mutations.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+#[cfg(windows)]
+struct LimitPrep(Arc<LimitLayoutCoordination>);
+
+#[cfg(windows)]
+impl Drop for LimitPrep {
+    fn drop(&mut self) {
+        self.0.in_flight_limit_preps.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+#[cfg(windows)]
+impl LimitLayoutCoordination {
+    fn reserve_mutation(self: &Arc<Self>) -> LayoutMutation {
+        self.in_flight_layout_mutations.fetch_add(1, Ordering::AcqRel);
+        self.plc_layout_epoch.fetch_add(1, Ordering::AcqRel);
+        LayoutMutation(Arc::clone(self))
+    }
+
+    fn reserve_prep(self: &Arc<Self>) -> LimitPrep {
+        self.in_flight_limit_preps.fetch_add(1, Ordering::AcqRel);
+        LimitPrep(Arc::clone(self))
+    }
+
+    fn layout_mutating(&self) -> bool {
+        self.in_flight_layout_mutations.load(Ordering::Acquire) != 0
+    }
+
+    fn prep_epoch(&self) -> Result<u64, (&'static str, String)> {
+        if self.layout_mutating() {
+            return Err(plc_limit_busy());
+        }
+        Ok(self.plc_layout_epoch.load(Ordering::Acquire))
+    }
+}
+
+#[cfg(windows)]
+struct LimitDelivery {
+    reservation: LimitPrep,
+    prep_epoch: Option<u64>,
+    prepared: plc_limit_sync::Prepared,
+}
+
+#[cfg(windows)]
+impl LimitDelivery {
+    fn prepare(reservation: LimitPrep, prepare: impl FnOnce() -> plc_limit_sync::Prepared) -> Self {
+        let (prep_epoch, prepared) = match reservation.0.prep_epoch() {
+            Ok(epoch) => (Some(epoch), prepare()),
+            Err(error) => (None, Err(error)),
+        };
+        Self { reservation, prep_epoch, prepared }
+    }
+
+    fn validate(self) -> (LimitPrep, plc_limit_sync::Prepared) {
+        let stale = self.prep_epoch.is_some_and(|epoch| self.reservation.0.prep_epoch() != Ok(epoch));
+        let prepared = if stale {
+            Err(("PLC_LIMIT_CONFIG", "PLC 设置、扭矩或协议声明已变化，请重试限值下发".into()))
+        } else {
+            self.prepared
+        };
+        (self.reservation, prepared)
+    }
+}
+
+#[cfg(windows)]
 enum PlcChange {
     Profile(plc_settings::LinkChange),
-    AutomaticLimits(i64, plc_limit_sync::Prepared),
-    RequestedLimits(Arc<plc_limit_sync::Attempt>, plc_limit_sync::Prepared),
+    AutomaticLimits(i64, LimitDelivery),
+    RequestedLimits(Arc<plc_limit_sync::Attempt>, LimitDelivery),
     LimitsRevoked(i64),
+    LimitLayoutChanged(Option<i64>),
 }
 
 #[cfg(windows)]
@@ -1930,9 +2026,17 @@ fn apply_plc_changes(
             match change {
                 PlcChange::Profile(plc_settings::LinkChange::Saved(profile)) => links.profile_saved(profile),
                 PlcChange::Profile(plc_settings::LinkChange::Removed(id)) => links.profile_removed(id),
-                PlcChange::AutomaticLimits(config_id, prepared) => links.apply_automatic_limits(config_id, prepared),
-                PlcChange::RequestedLimits(attempt, prepared) => links.offer_limits(attempt, prepared),
+                PlcChange::AutomaticLimits(config_id, delivery) => {
+                    let (_reservation, prepared) = delivery.validate();
+                    links.apply_automatic_limits(config_id, prepared);
+                }
+                PlcChange::RequestedLimits(attempt, delivery) => {
+                    let (_reservation, prepared) = delivery.validate();
+                    links.offer_limits(attempt, prepared);
+                }
                 PlcChange::LimitsRevoked(config_id) => links.limits.unbound(config_id),
+                PlcChange::LimitLayoutChanged(Some(plc_id)) => links.limits.cancel_profile(plc_id),
+                PlcChange::LimitLayoutChanged(None) => links.limits.cancel_all(),
             }
         }
     }
@@ -1941,9 +2045,9 @@ fn apply_plc_changes(
 #[cfg(windows)]
 fn prepare_plc_limits(
     resources: &Arc<RuntimeResources>, db_path: &std::path::Path, config_id: i64,
-    revision: Option<&str>,
+    revision: Option<&str>, protocol_dir: &std::path::Path,
 ) -> plc_limit_sync::Prepared {
-    std::panic::catch_unwind(|| plc_limit_sync::prepare(resources, db_path, config_id, revision))
+    std::panic::catch_unwind(|| plc_limit_sync::prepare(resources, db_path, config_id, revision, Some(protocol_dir)))
         .unwrap_or_else(|_| Err(("PLC_LIMIT_CONFIG", "无法准备 PLC 限值下发".into())))
 }
 
@@ -1966,24 +2070,100 @@ fn proposed_plc_connection(profile: &Value) -> Option<plc_profile::ConnectionSet
 }
 
 #[cfg(windows)]
-fn check_plc_limit_edit(links: &plc_link::IdleLinks, method: &str, params: &Value)
+fn mutates_plc_layout(method: &str) -> bool {
+    matches!(method, "plc.save_profile" | "plc.delete_profile" | "plc.torque_config_save"
+        | "config.update_plc" | "config.update_develop_global" | "config.package_apply" | "config.delete"
+        | "develop.factory_install_protocol" | "develop.factory_update_protocol")
+}
+
+#[cfg(windows)]
+fn plc_limit_busy() -> (&'static str, String) {
+    ("PLC_LIMIT_BUSY", "相关工位正在下发限值，请等本次下发结束后再修改".into())
+}
+
+#[cfg(windows)]
+fn check_plc_limit_edit(coordination: &LimitLayoutCoordination, links: &plc_link::IdleLinks, method: &str, params: &Value)
     -> Result<(), (&'static str, String)>
 {
-    let busy = match method {
-        "plc.save_profile" | "plc.delete_profile" => {
-            let id = plc_settings::id(&params["plc_id"]).ok();
-            let proposed = proposed_plc_connection(&params["profile"]);
-            links.limit_profile_busy(id, proposed.as_ref())
+    if mutates_plc_layout(method) {
+        let busy = match method {
+            "plc.save_profile" | "plc.delete_profile" | "plc.torque_config_save" => {
+                let id = plc_settings::id(&params["plc_id"]).ok();
+                let proposed = proposed_plc_connection(&params["profile"]);
+                links.limit_profile_busy(id, proposed.as_ref())
+            }
+            _ => links.any_limit_busy(),
+        };
+        if busy || coordination.layout_mutating()
+            || coordination.in_flight_limit_preps.load(Ordering::Acquire) != 0
+        {
+            return Err(plc_limit_busy());
         }
-        "config.package_apply" => links.any_limit_busy(),
-        method if edits_plc_limits(method) || method == "config.delete" =>
-            plc_limit_config_id(params).is_some_and(|id| links.limit_config_busy(id)),
-        _ => false,
-    };
-    if busy {
-        Err(("PLC_LIMIT_BUSY", "相关工位正在下发限值，请等本次下发结束后再修改".into()))
-    } else {
-        Ok(())
+    } else if edits_plc_limits(method) && (coordination.layout_mutating()
+        || plc_limit_config_id(params).is_some_and(|id| links.limit_config_busy(id)))
+    {
+        return Err(plc_limit_busy());
+    }
+    Ok(())
+}
+
+#[cfg(all(windows, test))]
+#[test]
+fn plc_pending_limit_blocks_protocol_replacement_and_unselected_torque_edit() {
+    let mut links = plc_link::IdleLinks::new_develop_controlled(Arc::default());
+    let coordination = Arc::new(LimitLayoutCoordination::default());
+    let prep = coordination.reserve_prep();
+    let (attempt, _) = links.limits.manual(1, "pending").unwrap();
+    let params = json!({"plc_id":"2"});
+    for method in ["plc.torque_config_save", "develop.factory_update_protocol"] {
+        assert_eq!(check_plc_limit_edit(&coordination, &links, method, &params).unwrap_err().0, "PLC_LIMIT_BUSY");
+    }
+    attempt.finish("published", "");
+    assert!(check_plc_limit_edit(&coordination, &links, "plc.torque_config_save", &params).is_err());
+    drop(prep);
+    assert!(check_plc_limit_edit(&coordination, &links, "plc.torque_config_save", &params).is_ok());
+}
+
+#[cfg(all(windows, test))]
+#[test]
+fn plc_protocol_first_blocks_preparation_and_stale_deliveries_never_enqueue() {
+    let coordination = Arc::new(LimitLayoutCoordination::default());
+    let mut links = plc_link::IdleLinks::new_develop_controlled(Arc::default());
+    let (send, receive) = mpsc::channel();
+    let params = json!({"config_id":"1"});
+    let protocol_write = coordination.reserve_mutation();
+    assert_eq!(coordination.prep_epoch().unwrap_err(), plc_limit_busy());
+    assert_eq!(check_plc_limit_edit(&coordination, &links, "config.update_plc", &params).unwrap_err(), plc_limit_busy());
+    assert_eq!(check_plc_limit_edit(&coordination, &links, "config.rename", &params).unwrap_err(), plc_limit_busy());
+    let blocked = LimitDelivery::prepare(coordination.reserve_prep(), || panic!("opened SQLite during protocol mutation"));
+    let (_, prepared) = blocked.validate();
+    assert!(matches!(prepared, Err(("PLC_LIMIT_BUSY", _))));
+    protocol_write.settle(true, || {});
+
+    // Epoch validation also defends delivery if a mutation crossed a
+    // preparation window, including a write with an uncertain outcome.
+    for automatic in [false, true] {
+        let delivery = LimitDelivery::prepare(coordination.reserve_prep(), || Ok(None));
+        let change = if automatic {
+            PlcChange::AutomaticLimits(1, delivery)
+        } else {
+            let (attempt, _) = links.limits.manual(1, "stale").unwrap();
+            PlcChange::RequestedLimits(attempt, delivery)
+        };
+        let write = coordination.reserve_mutation();
+        if automatic {
+            write.settle(true, || {});
+            send.send((4, change)).unwrap();
+            apply_plc_changes(&mut links, &receive, Some(4));
+        } else {
+            send.send((4, change)).unwrap();
+            apply_plc_changes(&mut links, &receive, Some(4));
+            write.settle(true, || {});
+        }
+        let status = links.limits.status(1, None);
+        assert_eq!(status["job"]["phase"], "failed");
+        assert_eq!(status["job"]["detail"], "PLC 设置、扭矩或协议声明已变化，请重试限值下发");
+        assert!(!links.any_limit_busy());
     }
 }
 
@@ -2045,7 +2225,7 @@ fn main() {
     let develop_import = develop_import_rpc::ImportSession::default();
     #[cfg(all(windows, feature = "production-audio"))]
     let develop_import_committed = Arc::new(AtomicBool::new(false));
-    #[cfg(all(windows, feature = "production-audio"))]
+    #[cfg(windows)]
     let develop_data_dir = database::configured_base_directory().join("data");
     #[cfg(all(windows, feature = "production-audio"))]
     let develop_run_db = develop_data_dir.join("run_v2.db");
@@ -2053,6 +2233,8 @@ fn main() {
     let mut process_plc = process_plc::ProcessStation::default();
     #[cfg(windows)]
     let (send_plc_change, receive_plc_change) = mpsc::channel();
+    #[cfg(windows)]
+    let limit_layout = Arc::new(LimitLayoutCoordination::default());
     #[cfg(windows)]
     let mut snapshot_workers = SnapshotWorkers::default();
     #[cfg(windows)]
@@ -2526,11 +2708,17 @@ fn main() {
                 if mutates && develop_factory.in_use() {
                     return Err(("FACTORY_BUSY", "请先停止自动检测，再更新或登记 PLC 协议".into()));
                 }
+                if mutates {
+                    let links = develop_standby.links_mut();
+                    apply_plc_changes(links, &receive_plc_change, session_epoch);
+                    check_plc_limit_edit(&limit_layout, links, method, &params)?;
+                }
                 let session = device_write_epoch(&device_write_gate)?;
                 let lease = resources.begin(if mutates { Work::Storage } else { Work::DatabaseRead })?;
-                Ok((session, lease))
+                let mutation = mutates.then(|| limit_layout.reserve_mutation());
+                Ok((session, lease, mutation))
             })();
-            let (session, lease) = match admitted {
+            let (session, lease, mutation) = match admitted {
                 Ok(value) => value,
                 Err((code,message)) => {
                     if send_response(&output, &error_response(id, code, message)).is_err() { break; }
@@ -2543,6 +2731,7 @@ fn main() {
             let worker_output = Arc::clone(&output);
             let worker_id = id.clone();
             let document = params["document"].clone();
+            let send_change = send_plc_change.clone();
             match thread::Builder::new().name("develop-plc-commissioning".into()).spawn(move || {
                 let result = std::panic::catch_unwind(|| {
                     if readback {
@@ -2560,6 +2749,11 @@ fn main() {
                         develop_plc_contracts::draft(&connection, &data, document)
                     }
                 });
+                if let Some(mutation) = mutation {
+                    mutation.settle(matches!(&result, Ok(Ok(_)) | Ok(Err(("PLC_PROTOCOL_INSTALL_UNCERTAIN", _))) | Err(_)), || {
+                        let _ = send_change.send((session, PlcChange::LimitLayoutChanged(None)));
+                    });
+                }
                 drop(lease);
                 let response = match (device_write_guard(&gate, session), result) {
                     (Err((code, detail)), _) => error_response(worker_id, code, detail),
@@ -3231,13 +3425,16 @@ fn main() {
                 if !prior["job"].is_null() {
                     return Ok(prior);
                 }
+                let prep_epoch = limit_layout.prep_epoch()?;
+                // A settling mutation sends its invalidation before releasing
+                // admission. Drain it before installing a new receipt.
+                apply_plc_changes(limit_links, &receive_plc_change, session_epoch);
+                if limit_links.limit_config_busy(config_id) {
+                    return Err(plc_limit_busy());
+                }
                 let revision = plc_settings::revision(&params["revision"])?;
                 let epoch = device_write_epoch(&device_write_gate)?;
                 snapshot_workers.check_available()?;
-                apply_plc_changes(limit_links, &receive_plc_change, session_epoch);
-                if limit_links.limit_config_busy(config_id) {
-                    return Err(("PLC_LIMIT_BUSY", "该配置的限值正在下发".into()));
-                }
                 let (attempt, fresh) = limit_links.limits.manual(config_id, request)?;
                 if fresh {
                     let send_change = send_plc_change.clone();
@@ -3246,12 +3443,15 @@ fn main() {
                     let worker_resources = Arc::clone(&resources);
                     let device_gate = Arc::clone(&device_write_gate);
                     let worker_attempt = Arc::clone(&attempt);
+                    let protocol_dir = develop_data_dir.clone();
+                    let reservation = limit_layout.reserve_prep();
                     if let Err(error) = snapshot_workers.submit(move |_permit| {
                         let prepared = match device_write_guard(&device_gate, epoch) {
-                            Ok(_guard) => prepare_plc_limits(&worker_resources, &db_path, config_id, Some(&revision)),
+                            Ok(_guard) => prepare_plc_limits(&worker_resources, &db_path, config_id, Some(&revision), &protocol_dir),
                             Err(error) => Err(error),
                         };
-                        let _ = send_change.send((epoch, PlcChange::RequestedLimits(worker_attempt, prepared)));
+                        let delivery = LimitDelivery { reservation, prep_epoch: Some(prep_epoch), prepared };
+                        let _ = send_change.send((epoch, PlcChange::RequestedLimits(worker_attempt, delivery)));
                     }) {
                         attempt.finish("failed", format!("无法启动 PLC 限值准备：{error}"));
                     }
@@ -3348,6 +3548,11 @@ fn main() {
                 } else {
                     authorize_test_configuration(&backend)?;
                 }
+                let links = if develop_configuration { develop_standby.links_mut() } else { &mut plc_links };
+                if method == "plc.torque_config_save" {
+                    apply_plc_changes(links, &receive_plc_change, session_epoch);
+                    check_plc_limit_edit(&limit_layout, links, method, &params)?;
+                }
                 snapshot_workers.check_available()?;
                 let _lease = resources.begin(if write_op {
                     Work::Storage
@@ -3357,7 +3562,14 @@ fn main() {
                 match method {
                     "plc.torque_config_get" => develop_torque::config_get(&backend.db_path, &params),
                     "plc.torque_config_save" => {
-                        develop_torque::config_save(&backend.db_path, &params)
+                        let mutation = limit_layout.reserve_mutation();
+                        let result = develop_torque::config_save(&backend.db_path, &params, Some(&develop_data_dir));
+                        mutation.settle(matches!(&result, Ok(_) | Err(("COMMIT_UNCERTAIN", _))), || {
+                            if let Ok(id) = plc_settings::id(&params["plc_id"]) {
+                                links.limits.cancel_profile(id);
+                            }
+                        });
+                        result
                     }
                     "plc.torque_rules_list" => develop_torque::rules_list(&backend.db_path),
                     "plc.torque_rule_save" => develop_torque::rule_save(&backend.db_path, &params),
@@ -3569,8 +3781,7 @@ fn main() {
             reports.revoke();
         }
         #[cfg(windows)]
-        if let Some(editor) = SnapshotEditor::for_method(method)
-            .filter(|_| !(develop_configuration && method == "config.rename")) {
+        if let Some(editor) = SnapshotEditor::for_method(method) {
             let admitted = (|| {
                 if matches!(editor, SnapshotEditor::DevelopGlobal) && !develop_configuration {
                     return Err(("INVALID_SCHEMA", "此操作需要 develop 配置库".into()));
@@ -3579,6 +3790,11 @@ fn main() {
                     authorize_test_configuration(&backend)?;
                 } else {
                     golden_rpc::authorize(&backend)?;
+                }
+                if mutates_plc_layout(method) || edits_plc_limits(method) {
+                    let links = if develop_configuration { develop_standby.links_mut() } else { &mut plc_links };
+                    apply_plc_changes(links, &receive_plc_change, session_epoch);
+                    check_plc_limit_edit(&limit_layout, links, method, &params)?;
                 }
                 if matches!(editor, SnapshotEditor::PlcSettings | SnapshotEditor::CurrentMeter | SnapshotEditor::Metrics | SnapshotEditor::Scan | SnapshotEditor::DashboardLayout | SnapshotEditor::DeleteConfig) {
                     snapshot_workers.check_available()?;
@@ -3653,12 +3869,6 @@ fn main() {
                 if send_response(&output, &error_response(id, code, message)).is_err() { break; }
                 continue;
             }
-            let limit_links = if develop_configuration { develop_standby.links_mut() } else { &mut plc_links };
-            apply_plc_changes(limit_links, &receive_plc_change, session_epoch);
-            if let Err((code, message)) = check_plc_limit_edit(limit_links, method, &params) {
-                if send_response(&output, &error_response(id, code, message)).is_err() { break; }
-                continue;
-            }
             let db_path = backend.db_path.clone();
             let worker_output = Arc::clone(&output);
             let session_gate = Arc::clone(&device_write_gate);
@@ -3669,6 +3879,7 @@ fn main() {
             let config_deletion = Arc::clone(&config_deletion);
             let send_plc_change = send_plc_change.clone();
             let develop_plc_changed = Arc::clone(&develop_plc_configuration_changed);
+            let protocol_dir = develop_data_dir.clone();
             let edited_plc_id = if matches!(method, "plc.save_profile" | "plc.delete_profile") {
                 plc_settings::id(&params["plc_id"]).ok()
             } else {
@@ -3679,6 +3890,8 @@ fn main() {
             let edits_develop_binding = develop_configuration
                 && (matches!(method, "plc.save_profile" | "plc.delete_profile" | "config.update_plc")
                     || (method == "config.update_develop_global" && params["plc"].is_object()));
+            let mutation = mutates_plc_layout(method).then(|| limit_layout.reserve_mutation());
+            let limit_prep = edits_plc_limits(method).then(|| limit_layout.reserve_prep());
             let worker_id = id.clone();
             let method = method.to_owned();
             let worker = snapshot_workers.submit(move |permit| {
@@ -3756,7 +3969,7 @@ fn main() {
                                     } else if matches!(editor, SnapshotEditor::AiRegistry) {
                                         ai_registry::call(&method, &db_path, &params)
                                     } else if develop_configuration && method.starts_with("plc.") {
-                                        plc_settings::call_develop(&method, &db_path, &params)
+                                        plc_settings::call_develop(&method, &db_path, &params, Some(&protocol_dir))
                                     } else if method.starts_with("plc.") {
                                         plc_settings::call(&method, &db_path, &params).map(|reply| {
                                             plc_change = reply.link_change;
@@ -3780,6 +3993,13 @@ fn main() {
                     (Ok(_), Ok(Err(error))) => Err(error),
                     (Ok(_), Err(_)) => Err(("BACKEND_ERROR", "配置编辑读取异常终止".into())),
                 };
+                // config.update_plc settles its layout guard before freezing
+                // the committed layout, while limit_prep stays reserved.
+                if let Some(mutation) = mutation {
+                    mutation.settle(matches!(&result, Ok(_) | Err(("COMMIT_UNCERTAIN", _))), || {
+                        let _ = send_plc_change.send((epoch, PlcChange::LimitLayoutChanged(edited_plc_id)));
+                    });
+                }
                 if matches!(&result, Err(("COMMIT_UNCERTAIN", _))) {
                     plc_change = edited_plc_id.map(plc_settings::LinkChange::Removed);
                 }
@@ -3806,10 +4026,12 @@ fn main() {
                     Ok(value) if method == "config.delete" && value["deleted"] == true => {
                         plc_limit_config_id(value).map(PlcChange::LimitsRevoked)
                     }
-                    Ok(value) if edits_plc_limits(&method) && value["changed"] == true => {
-                        plc_limit_config_id(value).map(|config_id| {
-                            let prepared = prepare_plc_limits(&worker_resources, &db_path, config_id, None);
-                            PlcChange::AutomaticLimits(config_id, prepared)
+                    Ok(value) if limit_prep.is_some() && value["changed"] == true => {
+                        limit_prep.zip(plc_limit_config_id(value)).map(|(reservation, config_id)| {
+                            let delivery = LimitDelivery::prepare(reservation, || {
+                                prepare_plc_limits(&worker_resources, &db_path, config_id, None, &protocol_dir)
+                            });
+                            PlcChange::AutomaticLimits(config_id, delivery)
                         })
                     }
                     Ok(value) if method == "config.package_apply" && value["status"] == "overwritten" => {

@@ -1,15 +1,19 @@
 //! S7 data-block writes for the explicitly selected saved configuration.
 
 use super::{
-    offset_names, optional_column, overlaps, parse_address_fields, read_string_capacity, Address,
-    ConnectionSettings, Field, Mapping, DEFAULT_DB, DEFAULT_POLL_MS, DEFAULT_RACK,
-    DEFAULT_RECONNECT_MS, DEFAULT_SLOT, MAX_STRING_CAPACITY,
+    develop_mappings, optional_column, overlaps, parse_address_fields, read_string_capacity,
+    saved_offsets, Address, ConnectionSettings, Field, Mapping, DEFAULT_DB, DEFAULT_POLL_MS,
+    DEFAULT_RACK, DEFAULT_RECONNECT_MS, DEFAULT_SLOT, MAX_STRING_CAPACITY,
+};
+use crate::develop_plc_layout::{
+    contract_for_plc, installed_declarations, Declarations, TORQUE_FIELD,
 };
 use crate::plc_limit_values::LimitValues;
 use crate::plc_transport::{PlcTransport, PlcWriteError};
 use rusqlite::{Connection, Row};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
+use std::path::Path;
 
 const MODEL_FIELD: &str = "res_product_model_offset";
 
@@ -39,10 +43,18 @@ pub(crate) struct LimitWritePlan {
     pub(crate) connection: ConnectionSettings,
     fields: Vec<LimitField>,
     protected: Vec<ProtectedField>,
+    protected_plc_ids: BTreeSet<i64>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StringSize {
+    Live,
+    Declared,
 }
 
 struct LimitField {
     mapping: Mapping,
+    string_size: StringSize,
     encoded: Vec<u8>,
 }
 
@@ -52,7 +64,7 @@ impl LimitField {
             Address::Real { byte } => byte,
             // Keep the S7 STRING capacity byte and the unused tail intact.
             Address::Text { byte, .. } => byte + 1,
-            Address::Bit { .. } => unreachable!("limits never own handshake bits"),
+            _ => unreachable!("limits only write REAL or STRING"),
         }
     }
 
@@ -68,6 +80,7 @@ impl LimitField {
 struct ProtectedField {
     plc_id: i64,
     mapping: Mapping,
+    string_size: StringSize,
 }
 
 impl LimitWritePlan {
@@ -75,12 +88,31 @@ impl LimitWritePlan {
         !self.fields.is_empty()
     }
 
-    /// Call within the same read snapshot that produced `values`. This
-    /// freezes addresses and connection settings without contacting the PLC.
+    pub(crate) fn protects_plc(&self, id: i64) -> bool {
+        self.protected_plc_ids.contains(&id)
+    }
+
     pub(crate) fn load(conn: &Connection, values: LimitValues) -> Result<Self, String> {
+        Self::load_layout(conn, values, None)
+    }
+
+    /// Freeze all shared-DB addresses against the same SQLite snapshot as the limits.
+    pub(crate) fn load_develop(
+        conn: &Connection,
+        values: LimitValues,
+        protocol_dir: Option<&Path>,
+    ) -> Result<Self, String> {
+        Self::load_layout(conn, values, Some(&installed_declarations(protocol_dir)?))
+    }
+
+    fn load_layout(
+        conn: &Connection,
+        values: LimitValues,
+        declarations: Option<&Declarations>,
+    ) -> Result<Self, String> {
         let plc_id = values.plc_id;
         let connection = load_connection(conn, plc_id)?;
-        let own = load_mappings(conn, plc_id)?;
+        let (own, string_size) = load_mappings(conn, plc_id, declarations)?;
         let mut fields = Vec::new();
         for (name, value) in values.reals {
             let Some(&mapping) = own
@@ -94,6 +126,7 @@ impl LimitWritePlan {
             }
             fields.push(LimitField {
                 mapping,
+                string_size,
                 encoded: value.to_be_bytes().to_vec(),
             });
         }
@@ -108,7 +141,11 @@ impl LimitWritePlan {
             let mut encoded = Vec::with_capacity(1 + model.len());
             encoded.push(model.len() as u8);
             encoded.extend_from_slice(model);
-            fields.push(LimitField { mapping, encoded });
+            fields.push(LimitField {
+                mapping,
+                string_size,
+                encoded,
+            });
         }
 
         let mut plan = Self {
@@ -116,10 +153,11 @@ impl LimitWritePlan {
             connection,
             fields,
             protected: Vec::new(),
+            protected_plc_ids: BTreeSet::from([plc_id]),
         };
-        if !plan.fields.is_empty() {
-            plan.protect(plc_id, own)?;
-            plan.protect_peers(conn)?;
+        if declarations.is_some() || !plan.fields.is_empty() {
+            plan.protect(plc_id, own, string_size)?;
+            plan.protect_peers(conn, declarations)?;
         }
         Ok(plan)
     }
@@ -195,7 +233,15 @@ impl LimitWritePlan {
         cancelled: &impl Fn() -> bool,
         capacities: &mut BTreeMap<u32, u8>,
     ) -> Result<Range<u64>, LimitWriteStatus> {
-        let range = self.live_range(field, field.mapping, io, cancelled, capacities)?;
+        let range = self.live_range(
+            field,
+            field.mapping,
+            field.string_size,
+            true,
+            io,
+            cancelled,
+            capacities,
+        )?;
         if let Address::Text { .. } = field.mapping.address {
             let capacity = (range.end - range.start) as usize / 8 - 2;
             if field.encoded.len() - 1 > capacity {
@@ -204,11 +250,22 @@ impl LimitWritePlan {
         }
         for protected in &self.protected {
             if protected.is_same_field(self.plc_id, field.mapping)
-                || !overlaps(&range, &possible_bits(protected.mapping.address))
+                || !overlaps(
+                    &range,
+                    &possible_bits(protected.mapping.address, protected.string_size),
+                )
             {
                 continue;
             }
-            let other = self.live_range(field, protected.mapping, io, cancelled, capacities)?;
+            let other = self.live_range(
+                field,
+                protected.mapping,
+                protected.string_size,
+                false,
+                io,
+                cancelled,
+                capacities,
+            )?;
             if overlaps(&range, &other) {
                 return Err(field.refuse(overlap_error(self.plc_id, field.mapping, *protected)));
             }
@@ -220,13 +277,22 @@ impl LimitWritePlan {
         &self,
         field: &LimitField,
         mapping: Mapping,
+        size: StringSize,
+        write_target: bool,
         io: &mut impl PlcTransport,
         cancelled: &impl Fn() -> bool,
         capacities: &mut BTreeMap<u32, u8>,
     ) -> Result<Range<u64>, LimitWriteStatus> {
-        let Address::Text { byte, .. } = mapping.address else {
+        let Address::Text {
+            byte,
+            capacity: bound,
+        } = mapping.address
+        else {
             return Ok(mapping.address.bits());
         };
+        if size == StringSize::Declared && !write_target {
+            return Ok(mapping.address.bits());
+        }
         let capacity = if let Some(&capacity) = capacities.get(&byte) {
             capacity
         } else {
@@ -238,12 +304,30 @@ impl LimitWritePlan {
             capacities.insert(byte, capacity);
             capacity
         };
-        Ok(Address::Text { byte, capacity }.bits())
+        if size == StringSize::Declared && capacity != bound {
+            return Err(
+                field.refuse("PLC res_product_model_offset STRING 容量与现场协议声明不符".into())
+            );
+        }
+        Ok(Address::Text {
+            byte,
+            capacity: capacity.max(bound),
+        }
+        .bits())
     }
 
-    fn protect(&mut self, plc_id: i64, mappings: Vec<Mapping>) -> Result<(), String> {
+    fn protect(
+        &mut self,
+        plc_id: i64,
+        mappings: Vec<Mapping>,
+        string_size: StringSize,
+    ) -> Result<(), String> {
         for mapping in mappings {
-            let protected = ProtectedField { plc_id, mapping };
+            let protected = ProtectedField {
+                plc_id,
+                mapping,
+                string_size,
+            };
             let mut relevant = false;
             for write in &self.fields {
                 if protected.is_same_field(self.plc_id, write.mapping) {
@@ -253,8 +337,8 @@ impl LimitWritePlan {
                     return Err(overlap_error(self.plc_id, write.mapping, protected));
                 }
                 relevant |= overlaps(
-                    &possible_bits(write.mapping.address),
-                    &possible_bits(mapping.address),
+                    &possible_bits(write.mapping.address, write.string_size),
+                    &possible_bits(mapping.address, string_size),
                 );
             }
             if relevant {
@@ -264,7 +348,11 @@ impl LimitWritePlan {
         Ok(())
     }
 
-    fn protect_peers(&mut self, conn: &Connection) -> Result<(), String> {
+    fn protect_peers(
+        &mut self,
+        conn: &Connection,
+        declarations: Option<&Declarations>,
+    ) -> Result<(), String> {
         let mut statement = conn
             .prepare("SELECT * FROM main.plc_table WHERE id <> ?1 ORDER BY id")
             .map_err(db_error)?;
@@ -281,17 +369,13 @@ impl LimitWritePlan {
                 continue;
             }
             let peer = read_settings(row, false)?;
-            if (peer.rack, peer.slot, peer.db)
-                != (
-                    self.connection.rack,
-                    self.connection.slot,
-                    self.connection.db,
-                )
-            {
+            if !peer.shares_database(&self.connection) {
                 continue;
             }
             let id = row.get("id").map_err(db_error)?;
-            self.protect(id, load_mappings(conn, id)?)?;
+            self.protected_plc_ids.insert(id);
+            let (mappings, string_size) = load_mappings(conn, id, declarations)?;
+            self.protect(id, mappings, string_size)?;
         }
         Ok(())
     }
@@ -303,9 +387,9 @@ impl ProtectedField {
     }
 }
 
-fn possible_bits(address: Address) -> Range<u64> {
+fn possible_bits(address: Address, size: StringSize) -> Range<u64> {
     match address {
-        Address::Text { byte, .. } => Address::Text {
+        Address::Text { byte, .. } if size == StringSize::Live => Address::Text {
             byte,
             capacity: MAX_STRING_CAPACITY,
         }
@@ -371,24 +455,31 @@ fn read_settings(row: &Row<'_>, include_timers: bool) -> Result<ConnectionSettin
     )
 }
 
-fn load_mappings(conn: &Connection, plc_id: i64) -> Result<Vec<Mapping>, String> {
-    let mut statement = conn
-        .prepare_cached("SELECT * FROM main.plc_field_offset_table WHERE plc_id = ?1 LIMIT 2")
-        .map_err(db_error)?;
-    let mut rows = statement.query([plc_id]).map_err(db_error)?;
-    let Some(row) = rows.next().map_err(db_error)? else {
-        return Ok(Vec::new());
+fn load_mappings(
+    conn: &Connection,
+    plc_id: i64,
+    declarations: Option<&Declarations>,
+) -> Result<(Vec<Mapping>, StringSize), String> {
+    let offsets = saved_offsets(conn, plc_id, declarations.is_some())?;
+    let value_at = |name| offsets.get(name).map(String::as_str);
+    let Some(declarations) = declarations else {
+        return Ok((parse_address_fields(value_at)?, StringSize::Live));
     };
-    let mut offsets = BTreeMap::new();
-    for name in offset_names() {
-        if let Some(value) = optional_column::<String>(row, name).map_err(db_error)? {
-            offsets.insert(name, value);
-        }
+    let contract = contract_for_plc(conn, plc_id, declarations)?;
+    let mut mappings = develop_mappings(value_at, contract, true)?;
+    if let Some(byte) = crate::develop_torque::enabled_offset(conn, plc_id)? {
+        mappings.push(Mapping {
+            field: Field::Torque,
+            name: TORQUE_FIELD,
+            address: Address::Real { byte },
+        });
     }
-    if rows.next().map_err(db_error)?.is_some() {
-        return Err(format!("PLC {plc_id} 地址映射不唯一"));
-    }
-    parse_address_fields(|name| offsets.get(name).map(String::as_str))
+    let size = if contract.is_some() {
+        StringSize::Declared
+    } else {
+        StringSize::Live
+    };
+    Ok((mappings, size))
 }
 
 #[cfg(test)]

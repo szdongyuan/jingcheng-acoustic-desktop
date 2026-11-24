@@ -6,6 +6,8 @@ use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBe
 use serde_json::{json, Value};
 
 use crate::database;
+use crate::develop_plc_layout::{contract_for_plc, installed_declarations, torque_range};
+use crate::plc_profile;
 use crate::plc_transport::PlcTransport;
 
 type RpcError = (&'static str, String);
@@ -13,8 +15,6 @@ type Result<T> = std::result::Result<T, RpcError>;
 
 const CONFIG_TABLE: &str = "plc_torque_config_table";
 const RULES_TABLE: &str = "torque_rule_table";
-// S7 uses 24-bit bit addresses; a 4-byte REAL must fit within 2 MiB DB space.
-const MAX_REAL_OFFSET: u32 = 0x1f_ffff - 3;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct TorqueRuleEntry {
@@ -53,28 +53,10 @@ impl FrozenTorqueConfig {
     }
 
     pub(crate) fn load(conn: &Connection, plc_id: i64) -> std::result::Result<Self, String> {
-        if !table_exists(conn, CONFIG_TABLE).map_err(read_error)? {
-            return Ok(Self::disabled());
-        }
-        let row = conn
-            .query_row(
-                "SELECT torque_offset, enabled FROM main.plc_torque_config_table WHERE plc_id = ?1 LIMIT 2",
-                [plc_id],
-                |row| Ok((row.get::<_, Option<String>>(0)?, row.get::<_, i64>(1)?)),
-            )
-            .optional()
-            .map_err(read_error)?;
-        let Some((raw_offset, enabled_flag)) = row else {
+        let Some(text) = enabled_raw_offset(conn, plc_id)? else {
             return Ok(Self::disabled());
         };
-        let enabled = enabled_flag == 1;
-        if !enabled {
-            return Ok(Self::disabled());
-        }
-        let offset = match raw_offset.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            Some(text) => Some(parse_real_offset(text)?),
-            None => return Err("PLC 扭矩已启用但未配置有效偏移地址".into()),
-        };
+        let offset = parse_enabled_offset(&text)?;
         let mut rules = Vec::new();
         if table_exists(conn, RULES_TABLE).map_err(read_error)? {
             let mut stmt = conn
@@ -101,10 +83,41 @@ impl FrozenTorqueConfig {
         }
         Ok(Self {
             enabled: true,
-            offset,
+            offset: Some(offset),
             rules,
         })
     }
+}
+
+fn enabled_raw_offset(
+    conn: &Connection,
+    plc_id: i64,
+) -> std::result::Result<Option<String>, String> {
+    if !table_exists(conn, CONFIG_TABLE).map_err(read_error)? {
+        return Ok(None);
+    }
+    conn.query_row(
+        "SELECT coalesce(torque_offset, '') FROM main.plc_torque_config_table WHERE plc_id=?1 AND enabled=1",
+        [plc_id], |row| row.get(0),
+    ).optional().map_err(read_error)
+}
+
+fn parse_enabled_offset(text: &str) -> std::result::Result<u32, String> {
+    if text.trim().is_empty() {
+        return Err("PLC 扭矩已启用但未配置有效偏移地址".into());
+    }
+    parse_real_offset(text)
+}
+
+pub(crate) fn enabled_offset(
+    conn: &Connection,
+    plc_id: i64,
+) -> std::result::Result<Option<u32>, String> {
+    enabled_raw_offset(conn, plc_id)?
+        .filter(|text| !text.trim().is_empty())
+        .as_deref()
+        .map(parse_real_offset)
+        .transpose()
 }
 
 pub(crate) fn resolve_torque(
@@ -139,8 +152,8 @@ pub(crate) fn resolve_torque(
             status: Some("ok".into()),
         });
     }
-    let matched = lookup_rule(&cfg.rules, "sn", sn)
-        .or_else(|| lookup_rule(&cfg.rules, "model", model));
+    let matched =
+        lookup_rule(&cfg.rules, "sn", sn).or_else(|| lookup_rule(&cfg.rules, "model", model));
     if let Some(target) = matched {
         let encoded = target.to_be_bytes();
         io.write_bytes(db, offset, &encoded)
@@ -220,7 +233,11 @@ pub(crate) fn config_get(path: &Path, params: &Value) -> Result<Value> {
     }))
 }
 
-pub(crate) fn config_save(path: &Path, params: &Value) -> Result<Value> {
+pub(crate) fn config_save(
+    path: &Path,
+    params: &Value,
+    protocol_dir: Option<&Path>,
+) -> Result<Value> {
     let obj = params
         .as_object()
         .ok_or(("INVALID_ARGUMENT", "扭矩配置参数无效".into()))?;
@@ -256,8 +273,8 @@ pub(crate) fn config_save(path: &Path, params: &Value) -> Result<Value> {
         .map_err(db_error)?;
     ensure_schema(&tx)?;
     require_plc_exists(&tx, plc_id)?;
-    if let Some(byte) = normalized_offset {
-        check_no_plc_field_overlap(&tx, plc_id, byte)?;
+    if let Some(byte) = normalized_offset.filter(|_| enabled) {
+        check_no_plc_field_overlap(&tx, plc_id, byte, protocol_dir)?;
     }
     let saved_offset = normalized_offset.map(|byte| byte.to_string());
     tx.execute(
@@ -277,7 +294,8 @@ pub(crate) fn config_save(path: &Path, params: &Value) -> Result<Value> {
             |row| row.get(0),
         )
         .map_err(db_error)?;
-    tx.commit().map_err(db_error)?;
+    tx.commit()
+        .map_err(|error| ("COMMIT_UNCERTAIN", error.to_string()))?;
     Ok(json!({
         "plc_id": plc_id.to_string(),
         "enabled": enabled,
@@ -355,7 +373,10 @@ pub(crate) fn rule_save(path: &Path, params: &Value) -> Result<Value> {
         .optional()
         .map_err(db_error)?;
     if conflict.is_some_and(|existing| Some(existing) != id) {
-        return Err(("TORQUE_RULE_CONFLICT", "相同类型和匹配值的扭矩规则已存在".into()));
+        return Err((
+            "TORQUE_RULE_CONFLICT",
+            "相同类型和匹配值的扭矩规则已存在".into(),
+        ));
     }
     let row_id = if let Some(existing_id) = id {
         let updated = tx
@@ -462,7 +483,12 @@ fn parse_plc_id(value: &Value) -> Result<i64> {
         return Ok(id);
     }
     if let Some(text) = value.as_str() {
-        if let Some(id) = text.trim().parse::<i64>().ok().filter(|id| *id > 0 && id.to_string() == text.trim()) {
+        if let Some(id) = text
+            .trim()
+            .parse::<i64>()
+            .ok()
+            .filter(|id| *id > 0 && id.to_string() == text.trim())
+        {
             return Ok(id);
         }
     }
@@ -485,28 +511,31 @@ fn parse_real_offset(raw: &str) -> std::result::Result<u32, String> {
     let byte = byte_part
         .parse::<u32>()
         .map_err(|_| "扭矩偏移地址必须是有效非负整数".to_string())?;
-    if byte > MAX_REAL_OFFSET {
+    if torque_range(byte).is_none() {
         return Err("扭矩 REAL 地址超出 S7 DB 范围".into());
     }
     Ok(byte)
 }
 
-fn check_no_plc_field_overlap(tx: &Transaction<'_>, plc_id: i64, torque_byte: u32) -> Result<()> {
+fn check_no_plc_field_overlap(
+    tx: &Transaction<'_>,
+    plc_id: i64,
+    torque_byte: u32,
+    protocol_dir: Option<&Path>,
+) -> Result<()> {
     if !table_exists(tx, "plc_field_offset_table").map_err(db_error)? {
         return Ok(());
     }
-    let torque_start = u64::from(torque_byte) * 8;
-    let torque_end = torque_start + 32;
-    let cols = crate::plc_settings::table_offset_bit_ranges(tx, plc_id)?;
-    for (field, start, end) in cols {
-        if torque_start < end && start < torque_end {
-            return Err((
-                "INVALID_ARGUMENT",
-                format!("扭矩偏移地址与 PLC 字段 {field} 重叠"),
-            ));
-        }
-    }
-    Ok(())
+    let invalid = |detail| ("INVALID_ARGUMENT", detail);
+    let declarations = installed_declarations(protocol_dir).map_err(invalid)?;
+    let contract = contract_for_plc(tx, plc_id, &declarations).map_err(invalid)?;
+    let offsets = plc_profile::saved_offsets(tx, plc_id, true).map_err(db_error)?;
+    plc_profile::check_develop_torque(
+        |name| offsets.get(name).map(String::as_str),
+        contract,
+        torque_byte,
+    )
+    .map_err(invalid)
 }
 
 fn db_error(error: impl std::fmt::Display) -> RpcError {
@@ -542,19 +571,35 @@ mod tests {
     }
 
     impl PlcTransport for MemoryTorqueIo {
-        fn read_bytes(&mut self, _db: u16, start: u32, len: usize) -> std::result::Result<Vec<u8>, String> {
+        fn read_bytes(
+            &mut self,
+            _db: u16,
+            start: u32,
+            len: usize,
+        ) -> std::result::Result<Vec<u8>, String> {
             Ok((start..start + len as u32)
                 .map(|b| *self.bytes.get(&b).unwrap_or(&0))
                 .collect())
         }
-        fn write_bytes(&mut self, db: u16, start: u32, data: &[u8]) -> std::result::Result<(), String> {
+        fn write_bytes(
+            &mut self,
+            db: u16,
+            start: u32,
+            data: &[u8],
+        ) -> std::result::Result<(), String> {
             self.writes.push((db, start, data.to_vec()));
             for (i, b) in data.iter().enumerate() {
                 self.bytes.insert(start + i as u32, *b);
             }
             Ok(())
         }
-        fn write_bit(&mut self, _db: u16, _start: u32, _bit: u8, _value: bool) -> std::result::Result<(), String> {
+        fn write_bit(
+            &mut self,
+            _db: u16,
+            _start: u32,
+            _bit: u8,
+            _value: bool,
+        ) -> std::result::Result<(), String> {
             Ok(())
         }
     }
@@ -578,9 +623,57 @@ mod tests {
             )
             .unwrap();
         }
-        config_save(&db_path, &json!({"plc_id":"5","enabled":true,"torque_offset":"120"})).unwrap();
-        rule_save(&db_path, &json!({"rule_type":"model","match_value":"M-100","torque_value":18.5})).unwrap();
-        rule_save(&db_path, &json!({"rule_type":"sn","match_value":"SN-999","torque_value":24.25})).unwrap();
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "ALTER TABLE plc_field_offset_table ADD COLUMN sn_code_offset TEXT;
+            ALTER TABLE plc_field_offset_table ADD COLUMN product_model_offset TEXT;
+            ALTER TABLE plc_field_offset_table ADD COLUMN rotation_speed_offset TEXT;
+            ALTER TABLE plc_field_offset_table ADD COLUMN res_score_offset TEXT;
+            UPDATE plc_field_offset_table SET sn_code_offset='62.0', product_model_offset='80.0',
+                rotation_speed_offset='20.0', res_score_offset='28.0';",
+        )
+        .unwrap();
+        for (offset, field) in [
+            ("0", "start_signal_offset"),
+            ("21", "rotation_speed_offset"),
+            ("29", "res_score_offset"),
+            ("70", "sn_code_offset"),
+            ("90", "product_model_offset"),
+        ] {
+            let error = config_save(
+                &db_path,
+                &json!({"plc_id":"5","enabled":true,"torque_offset":offset}),
+                None,
+            )
+            .unwrap_err();
+            assert_eq!(error.0, "INVALID_ARGUMENT");
+            assert!(
+                error.1.contains(field) && error.1.contains("重叠"),
+                "{error:?}"
+            );
+            config_save(
+                &db_path,
+                &json!({"plc_id":"5","enabled":false,"torque_offset":offset}),
+                None,
+            )
+            .unwrap();
+        }
+        config_save(
+            &db_path,
+            &json!({"plc_id":"5","enabled":true,"torque_offset":"120"}),
+            None,
+        )
+        .unwrap();
+        rule_save(
+            &db_path,
+            &json!({"rule_type":"model","match_value":"M-100","torque_value":18.5}),
+        )
+        .unwrap();
+        rule_save(
+            &db_path,
+            &json!({"rule_type":"sn","match_value":"SN-999","torque_value":24.25}),
+        )
+        .unwrap();
 
         let conn = Connection::open(&db_path).unwrap();
         let frozen = FrozenTorqueConfig::load(&conn, 5).unwrap();
@@ -598,7 +691,8 @@ mod tests {
 
         // 2. Zero PLC torque prefers SN rule over model rule and writes REAL back to S7 DB.
         io.set_real(120, 0.0);
-        let sn_matched = resolve_torque(&mut io, 1, &frozen, Some("SN-999"), Some("M-100")).unwrap();
+        let sn_matched =
+            resolve_torque(&mut io, 1, &frozen, Some("SN-999"), Some("M-100")).unwrap();
         assert_eq!(sn_matched.value, Some(24.25));
         assert_eq!(sn_matched.source.as_deref(), Some("rule_writeback"));
         assert_eq!(sn_matched.status.as_deref(), Some("ok"));
@@ -607,7 +701,8 @@ mod tests {
         // 3. Zero PLC torque falls back to model rule when SN has no rule.
         io.writes.clear();
         io.set_real(120, 0.0);
-        let model_matched = resolve_torque(&mut io, 1, &frozen, Some("SN-OTHER"), Some("M-100")).unwrap();
+        let model_matched =
+            resolve_torque(&mut io, 1, &frozen, Some("SN-OTHER"), Some("M-100")).unwrap();
         assert_eq!(model_matched.value, Some(18.5));
         assert_eq!(model_matched.source.as_deref(), Some("rule_writeback"));
 
