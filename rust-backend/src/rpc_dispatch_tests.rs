@@ -312,6 +312,56 @@ impl Fixture {
     }
 }
 
+#[cfg(feature = "production-audio")]
+#[test]
+fn dyblue_system_status_uses_commissioned_protocol_from_rpc_context() {
+    const CHILD: &str = "JINGCHEN_TEST_DYBLUE_ISOLATED_STATUS";
+    if std::env::var_os(CHILD).is_none() {
+        let default_root = tempfile::tempdir().unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "rpc_dispatch_tests::dyblue_system_status_uses_commissioned_protocol_from_rpc_context", "--nocapture"])
+            .env(CHILD, "1")
+            .env("JINGCHEN_BASE_DIR", default_root.path())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+
+    let fixture = Fixture::new(true);
+    let mut rpc = fixture.rpc();
+    let status = |rpc: &mut RpcHarness| {
+        rpc.ok("system.status", json!({}))["capabilities"]["develop_factory_startup"].clone()
+    };
+    assert_eq!(status(&mut rpc), false);
+    let protocol = json!({"schema":"develop-plc-protocols/v1","stations":[{
+        "config_id":CONFIG,"config_generation":null,"plc_id":"8","revision":"1",
+        "layout_sha256":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        "protocol_reference":"loopback fixture","handshake":"held_request_until_reset_and_finish",
+        "timing_authority":"host_observed_cursor","error_encoding":{"kind":"int16"},
+        "capacities":{"input_sn":null,"input_model":null,"output_sn":null,"output_model":null}
+    }]});
+    std::fs::write(
+        fixture.data_dir.join(develop_plc_layout::FILE_NAME),
+        serde_json::to_vec(&protocol).unwrap(),
+    )
+    .unwrap();
+    develop_plc_effects::PlcEffectJournal::initialize(&fixture.data_dir).unwrap();
+    assert_eq!(
+        develop_plc_contracts::installed_status(&fixture.data_dir).unwrap()["installed"],
+        true
+    );
+    assert!(!develop_plc_contracts::site_protocol_present(
+        &default_develop_data_dir()
+    ));
+    assert_eq!(status(&mut rpc), true);
+}
+
 #[test]
 fn dyblue_rpc_endpoint_contract_and_admission() {
     let fixture = Fixture::new(true);
@@ -395,6 +445,8 @@ fn dyblue_rpc_classic_and_output_reject_before_driver_admission() {
 
 const RANGE_FILE: &str = "develop_dyblue_channel_ranges.json";
 const BINDING_FILE: &str = "develop_cpal_bindings.db";
+const LOOPBACK_ADC_PEAK: f64 = 50_000.0;
+const LOOPBACK_SCALE_DIVISOR: f64 = 1_000_000.0;
 
 struct LoopbackCard {
     endpoint: Value,
@@ -475,7 +527,7 @@ fn serve_card(
                     }
                     "SamplingFrequency" => rate.load(Relaxed).to_string(),
                     "ScaleMultiplier" => "1".into(),
-                    "ScaleDivisor" => "1000000".into(),
+                    "ScaleDivisor" => LOOPBACK_SCALE_DIVISOR.to_string(),
                     _ => {
                         writeln!(stream.get_mut(), "-22")?;
                         line.clear();
@@ -512,7 +564,9 @@ fn serve_card(
                     let radians =
                         f64::from(frame % rate.load(Relaxed)) * std::f64::consts::TAU * 1000.0
                             / f64::from(rate.load(Relaxed));
-                    payload.extend_from_slice(&((radians.sin() * 50_000.0) as i32).to_le_bytes());
+                    payload.extend_from_slice(
+                        &((radians.sin() * LOOPBACK_ADC_PEAK) as i32).to_le_bytes(),
+                    );
                     payload.extend_from_slice(&0_u32.to_le_bytes());
                     frame += 1;
                 }
@@ -990,7 +1044,11 @@ fn init_capture_fixture(fixture: &Fixture, hardware_id: &Value, record_seconds: 
         "DELETE FROM channel_config_table WHERE channel_index<>0;
         ALTER TABLE channel_config_table ADD COLUMN spl_upper_enabled INTEGER;
         ALTER TABLE channel_config_table ADD COLUMN spl_upper_limit REAL;
-        UPDATE channel_config_table SET spl_upper_enabled=1,spl_upper_limit=150.0;
+        ALTER TABLE channel_config_table ADD COLUMN spl_average_upper_enabled INTEGER;
+        ALTER TABLE channel_config_table ADD COLUMN spl_average_upper_limit REAL;
+        ALTER TABLE channel_config_table ADD COLUMN spl_weighting TEXT;
+        UPDATE channel_config_table SET spl_upper_enabled=1,spl_upper_limit=150.0,
+            spl_average_upper_enabled=1,spl_average_upper_limit=150.0,spl_weighting='Z';
         ALTER TABLE test_config_ai_binding_table ADD COLUMN enabled INTEGER;
         ALTER TABLE test_config_ai_binding_table ADD COLUMN toolchain_id TEXT;
         ALTER TABLE test_config_ai_binding_table ADD COLUMN timeout_ms INTEGER;",
@@ -1039,6 +1097,50 @@ fn manual_capture(rpc: &mut RpcHarness) -> Value {
 }
 
 #[cfg(feature = "production-audio")]
+fn assert_calibrated_loopback_spl(
+    rpc: &mut RpcHarness,
+    run: &Value,
+    range_v: f64,
+    correction_db: f64,
+) {
+    let params = json!({"run_id":run["run_id"],"audio_id":run["audio_id"]});
+    let analyzed = poll(
+        || rpc.ok("develop.analysis_status", params.clone()),
+        |a| {
+            matches!(
+                a["phase"].as_str(),
+                Some("succeeded" | "failed" | "no_result" | "commit_pending")
+            )
+        },
+    );
+    assert_eq!(analyzed["phase"], "succeeded", "{analyzed}");
+    // Analysis status only publishes identity/phase. Read the exact published
+    // attempt through the historical dashboard, not a recomputed metric.
+    let dashboard = rpc.ok(
+        "runs.historical_dashboard",
+        json!({"run_id":run["run_id"],"config_id":CONFIG,
+        "expected":{"causal_revision":analyzed["causal_revision"],"manual_judgment_revision":null,
+        "latest_successful_attempt_id":analyzed["attempt_id"]}}),
+    );
+    let rows = dashboard["review"]["summary_payload"]["rows"]
+        .as_array()
+        .unwrap_or_else(|| panic!("missing published analysis: {dashboard}"));
+    let average = rows
+        .iter()
+        .find(|row| row["item_key"] == "spl_average" && row["channel_index"] == 0)
+        .and_then(|row| row["actual_value"].as_f64())
+        .expect("missing channel 1 average SPL");
+    // Unit scale multiplier, a Z-weighted sine, and correction in dB SPL per
+    // normalized full-scale sample. A normalization range of 10 V is ~12 dB low.
+    let rms = LOOPBACK_ADC_PEAK / LOOPBACK_SCALE_DIVISOR / range_v / std::f64::consts::SQRT_2;
+    let expected = correction_db + 20.0 * rms.log10();
+    assert!(
+        (average - expected).abs() <= 0.5,
+        "published SPL {average:.3} dB, expected {expected:.3} dB"
+    );
+}
+
+#[cfg(feature = "production-audio")]
 #[test]
 fn dyblue_rpc_capture_conflict_zero_rows_dsp_and_ambiguous_open() {
     let fixture = Fixture::new(true);
@@ -1065,63 +1167,53 @@ fn dyblue_rpc_capture_conflict_zero_rows_dsp_and_ambiguous_open() {
         rpc.ok("devices.channel_workbench_get", json!({})),
         workbench(&asset, &[2.5])
     );
-    let analysis_params = json!({"run_id":first["run_id"],"audio_id":first["audio_id"]});
-    let analyzed = poll(
-        || rpc.ok("develop.analysis_status", analysis_params.clone()),
-        |a| {
-            matches!(
-                a["phase"].as_str(),
-                Some("succeeded" | "failed" | "no_result" | "commit_pending")
-            )
-        },
-    );
-    assert_eq!(analyzed["phase"], "succeeded", "{analyzed}");
+    assert_calibrated_loopback_spl(&mut rpc, &first, 2.5, 130.0);
     let bad = workbench(&asset, &[2.5, 5.0]);
     rpc.error(
         "devices.channel_workbench_save",
         bad.clone(),
         "WORKBENCH_RANGE_CONFLICT",
     );
-    std::fs::write(
-        fixture.data_dir.join("develop_channel_workbench.json"),
-        serde_json::to_vec(&bad).unwrap(),
-    )
-    .unwrap();
-    let current = rpc.ok("devices.managed_inputs", json!({}))["inputs"][0].clone();
-    assert_eq!(
-        current["dyblue_channel_ranges"][0]["workbench_conflict"],
-        true
-    );
-    assert_eq!(manual_capture(&mut rpc)["code"], "WORKBENCH_RANGE_CONFLICT");
-    let binding = rpc.ok(
-        "devices.native_binding",
-        json!({"hardware_id":asset["hardware_id"]}),
-    );
-    let refused = calibration_run(
-        &mut rpc,
-        &current,
-        &binding,
-        "10000000000000000000000000000001",
-    );
-    assert_eq!(refused["error"]["code"], "WORKBENCH_RANGE_CONFLICT");
+    // Persist out-of-band versions to exercise start admission, rather than
+    // the stricter workbench save validation exercised above.
+    let mut missing = workbench(&asset, &[2.5]);
+    missing["rows"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("full_scale_v_peak");
+    for (index, (doc, expected)) in [
+        (workbench(&asset, &[5.0]), "DYBLUE_RANGE_MISMATCH"),
+        (bad, "WORKBENCH_RANGE_CONFLICT"),
+        (workbench(&asset, &[0.0]), "WORKBENCH_RANGE_CONFLICT"),
+        (missing, "WORKBENCH_RANGE_CONFLICT"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        std::fs::write(
+            fixture.data_dir.join("develop_channel_workbench.json"),
+            serde_json::to_vec(&doc).unwrap(),
+        )
+        .unwrap();
+        let current = rpc.ok("devices.managed_inputs", json!({}))["inputs"][0].clone();
+        assert_eq!(
+            current["dyblue_channel_ranges"][0]["workbench_conflict"],
+            true
+        );
+        let refused = manual_capture(&mut rpc);
+        assert_eq!(refused["code"], expected, "{refused}");
+        let binding = rpc.ok(
+            "devices.native_binding",
+            json!({"hardware_id":asset["hardware_id"]}),
+        );
+        let job_id = format!("{:032x}", index + 1);
+        let refused = calibration_run(&mut rpc, &current, &binding, &job_id);
+        assert_eq!(refused["error"]["code"], expected, "{refused}");
+    }
     rpc.ok("devices.channel_workbench_save", workbench(&asset, &[]));
     let second = manual_capture(&mut rpc);
     assert_eq!(second["phase"], "saved", "{second}");
-    let analyzed = poll(
-        || {
-            rpc.ok(
-                "develop.analysis_status",
-                json!({"run_id":second["run_id"],"audio_id":second["audio_id"]}),
-            )
-        },
-        |a| {
-            matches!(
-                a["phase"].as_str(),
-                Some("succeeded" | "failed" | "no_result" | "commit_pending")
-            )
-        },
-    );
-    assert_eq!(analyzed["phase"], "succeeded", "{analyzed}");
+    assert_calibrated_loopback_spl(&mut rpc, &second, 2.5, 130.0);
     assert_eq!(
         card.configured_ranges.lock().unwrap().last().unwrap(),
         jingchen_backend::dyblue_protocol::canonical_range(2.5).unwrap()

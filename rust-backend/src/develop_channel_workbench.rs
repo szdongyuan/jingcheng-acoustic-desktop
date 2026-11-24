@@ -2,7 +2,8 @@
 
 use std::{
     collections::BTreeMap,
-    fs, io,
+    fs,
+    io::{self, Write},
     path::Path,
     sync::{Mutex, MutexGuard},
 };
@@ -73,10 +74,50 @@ fn replace_json(data: &Path, name: &str, doc: &impl Serialize) -> Result<(), Rpc
     serde_json::to_writer(tmp.as_file_mut(), doc)
         .map_err(io::Error::from)
         .map_err(storage)?;
+    tmp.as_file_mut().flush().map_err(storage)?;
     tmp.as_file().sync_all().map_err(storage)?;
-    tmp.persist(data.join(name))
-        .map_err(|err| storage(err.error))?;
+    publish_json(tmp, &data.join(name)).map_err(storage)
+}
+
+#[cfg(windows)]
+fn publish_json(tmp: tempfile::NamedTempFile, target: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        MoveFileExW, SetFileAttributesW, FILE_ATTRIBUTE_NORMAL, MOVEFILE_REPLACE_EXISTING,
+        MOVEFILE_WRITE_THROUGH,
+    };
+
+    let (file, staging_path) = tmp.keep().map_err(|error| error.error)?;
+    drop(file);
+    let wide_path = |path: &Path| {
+        path.as_os_str()
+            .encode_wide()
+            .chain(Some(0))
+            .collect::<Vec<_>>()
+    };
+    let source = wide_path(&staging_path);
+    let destination = wide_path(target);
+    // SAFETY: both paths are NUL-terminated and the source is a unique,
+    // synced staging file in the destination directory. Write through the
+    // replacement itself before allowing a dependent SQLite commit.
+    if unsafe {
+        SetFileAttributesW(source.as_ptr(), FILE_ATTRIBUTE_NORMAL) == 0
+            || MoveFileExW(
+                source.as_ptr(),
+                destination.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            ) == 0
+    } {
+        let error = io::Error::last_os_error();
+        let _ = fs::remove_file(staging_path);
+        return Err(error);
+    }
     Ok(())
+}
+
+#[cfg(not(windows))]
+fn publish_json(tmp: tempfile::NamedTempFile, target: &Path) -> io::Result<()> {
+    tmp.persist(target).map(|_| ()).map_err(|error| error.error)
 }
 
 // Keep the guard across the fresh SQLite snapshot and both atomic file
@@ -390,14 +431,33 @@ impl RangeState {
         &self,
         asset: &ManagedInputAsset,
     ) -> Result<Vec<f64>, RpcError> {
+        // Tolerate serialization noise, not a different supported hardware range.
+        const RANGE_TOLERANCE_V: f64 = 1e-9;
         self.channels(asset.hardware_id)?
             .iter()
             .map(|channel| {
-                if workbench_conflict(&self.workbench, asset.hardware_id, channel) {
-                    return Err(workbench_conflict_error(
-                        asset.hardware_id,
-                        channel.channel_index,
-                    ));
+                let conflict =
+                    || workbench_conflict_error(asset.hardware_id, channel.channel_index);
+                let mut common = None;
+                for row in channel_rows(&self.workbench, asset.hardware_id, channel.channel_index) {
+                    let range = row["full_scale_v_peak"]
+                        .as_f64()
+                        .filter(|value| value.is_finite() && *value > 0.0)
+                        .ok_or_else(conflict)?;
+                    if common.is_some_and(|previous| previous != range) {
+                        return Err(conflict());
+                    }
+                    common = Some(range);
+                }
+                if let Some(range) = common {
+                    if (range - channel.full_scale_v_peak).abs() > RANGE_TOLERANCE_V {
+                        return Err(range_mismatch(format!(
+                            "设备 {} 的物理通道 {}：通道工作台为 ±{range} V，硬件量程为 ±{} V",
+                            asset.hardware_id,
+                            u32::from(channel.channel_index) + 1,
+                            channel.full_scale_v_peak,
+                        )));
+                    }
                 }
                 Ok(channel.full_scale_v_peak)
             })
@@ -685,5 +745,26 @@ mod tests {
         assert_eq!(saved, doc);
         assert_eq!(load(dir.path()).unwrap(), doc);
         assert!(!dir.path().join(format!("{FILE_NAME}.tmp")).exists());
+
+        let mut replacement = doc;
+        replacement["rows"][0]["full_scale_v_peak"] = json!(2.5);
+        assert_eq!(save(dir.path(), &replacement).unwrap(), replacement);
+        assert_eq!(load(dir.path()).unwrap(), replacement);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn failed_publication_preserves_destination_and_removes_staging_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let destination = dir.path().join(RANGE_FILE);
+        fs::create_dir(&destination).unwrap();
+        let sentinel = destination.join("existing");
+        fs::write(&sentinel, "keep").unwrap();
+
+        let error =
+            replace_json(dir.path(), RANGE_FILE, &json!({"version":1,"assets":{}})).unwrap_err();
+        assert_eq!(error.0, "STORAGE_ERROR");
+        assert_eq!(fs::read_to_string(sentinel).unwrap(), "keep");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 }

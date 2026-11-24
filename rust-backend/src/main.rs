@@ -427,17 +427,17 @@ struct Backend {
 }
 
 impl Backend {
+    fn database_status(&self) -> Value {
+        match database::open_configuration(&self.db_path, true)
+            .and_then(|db| database::uses_managed_audio_input(&db)) {
+            Ok(true) => json!({"path":self.db_path.to_string_lossy(),"ready":true,"schema":"develop"}),
+            Ok(false) => json!({"path":self.db_path.to_string_lossy(),"ready":true}),
+            Err(error) => json!({"path":self.db_path.to_string_lossy(),"ready":false,"error":error}),
+        }
+    }
+
     fn call(&mut self, method: &str, params: &Value) -> Result<Value, (&'static str, String)> {
         match method {
-            "system.status" => {
-                let status = match database::open_configuration(&self.db_path, true)
-                    .and_then(|db| database::uses_managed_audio_input(&db)) {
-                    Ok(true) => json!({"path":self.db_path.to_string_lossy(),"ready":true,"schema":"develop"}),
-                    Ok(false) => json!({"path":self.db_path.to_string_lossy(),"ready":true}),
-                    Err(error) => json!({"path":self.db_path.to_string_lossy(),"ready":false,"error":error}),
-                };
-                Ok(system_status(status, false))
-            }
             "system.shutdown" => Ok(json!({"ok":true})),
             "auth.logout" => { self.user = None; Ok(json!({"ok":true})) }
             "auth.login" => self.login(params),
@@ -659,7 +659,11 @@ fn save_config_name(db_path: &std::path::Path, method: &str, params: &Value)
     }
 }
 
-fn system_status(database: Value, capture_holds_resources: bool) -> Value {
+fn system_status(
+    database: Value,
+    capture_holds_resources: bool,
+    #[cfg(all(windows, feature = "production-audio"))] develop_data_dir: &Path,
+) -> Value {
     let develop = database["schema"] == "develop";
     #[cfg(windows)]
     let (capture_diagnostics_available, manual_capture) = (capture_rpc::enabled(), capture_rpc::MANUAL_CAPTURE_AVAILABLE);
@@ -727,9 +731,8 @@ fn system_status(database: Value, capture_holds_resources: bool) -> Value {
         status["capabilities"]["develop_factory_commissioning"] = json!(cfg!(all(windows, feature = "production-audio")));
         #[cfg(all(windows, feature = "production-audio"))]
         if !capture_holds_resources {
-            status["capabilities"]["develop_factory_startup"] = json!(develop_plc_contracts::site_protocol_present(
-                &database::configured_base_directory().join("data"),
-            ));
+            status["capabilities"]["develop_factory_startup"] =
+                json!(develop_plc_contracts::site_protocol_present(develop_data_dir));
         }
         status["capabilities"]["config_dashboard_layout_read"] = json!(cfg!(windows));
         status["capabilities"]["config_delete"] = json!(cfg!(windows));
@@ -5383,7 +5386,12 @@ fn serve(
                         Err(("CAPTURE_BUSY", _)) if method == "system.status" => {
                             let mut database = last_database_status.clone().unwrap_or_else(|| json!({"ready":false}));
                             database["cached"] = json!(true);
-                            return Ok(system_status(database, true));
+                            return Ok(system_status(
+                                database,
+                                true,
+                                #[cfg(all(windows, feature = "production-audio"))]
+                                &develop_data_dir,
+                            ));
                         }
                         Err(error) => {
                             if method == "auth.login" {
@@ -5400,6 +5408,14 @@ fn serve(
                 }
                 _ => None,
             };
+            if method == "system.status" {
+                return Ok(system_status(
+                    backend.database_status(),
+                    false,
+                    #[cfg(all(windows, feature = "production-audio"))]
+                    &develop_data_dir,
+                ));
+            }
             #[cfg(windows)]
             return call_with_session_gate(&mut backend, &device_write_gate, method, &params);
             #[cfg(not(windows))]
