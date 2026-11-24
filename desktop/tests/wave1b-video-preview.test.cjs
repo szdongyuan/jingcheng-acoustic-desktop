@@ -54,8 +54,9 @@ async function mount(storedSize, run) {
   Object.defineProperty(window.navigator, 'mediaDevices', { value: { getUserMedia: async () => { calls++; return stream; } } });
   window.HTMLMediaElement.prototype.play = async () => {};
   let slotBox = dock;
+  let topbarBottom = 44;
   window.HTMLElement.prototype.getBoundingClientRect = function () {
-    if (this.matches('.legacy-topbar')) return { bottom: 44 };
+    if (this.matches('.legacy-topbar')) return { bottom: topbarBottom };
     if (this.matches('.video-preview-slot')) return slotBox;
     return new window.DOMRect();
   };
@@ -76,7 +77,12 @@ async function mount(storedSize, run) {
       assert.equal(calls, 1);
     };
     checkStream();
-    await run({ window, left, card, restore, checkStream, scrollTo: box => { slotBox = box; left.dispatchEvent(new window.Event('scroll')); } });
+    const scrollTo = (box, target = left, bottom = 44) => {
+      slotBox = box;
+      topbarBottom = bottom;
+      target.dispatchEvent(new window.Event('scroll', { bubbles: target === document }));
+    };
+    await run({ window, left, card, restore, checkStream, scrollTo });
   } finally {
     await act(async () => root.unmount());
     window.close();
@@ -137,3 +143,36 @@ test('mounted single-axis restore re-clamps on scroll and shrink without restart
     checkStream();
   });
 });
+
+test('mounted preview clamps to the client viewport and falls back independently for zero dimensions', async () => {
+  await mount({ width: 9999, height: 9999 }, async ({ window, card }) => {
+    const viewport = window.document.documentElement;
+    for (const [width, height, expectedWidth, expectedHeight] of [
+      [983, 663, '967px', '603px'],
+      [0, 663, '984px', '603px'],
+      [983, 0, '967px', '620px'],
+    ]) {
+      await act(async () => {
+        Object.defineProperties(viewport, {
+          clientWidth: { value: width, configurable: true },
+          clientHeight: { value: height, configurable: true },
+        });
+        window.dispatchEvent(new window.Event('resize'));
+      });
+      assert.deepEqual(rectOf(card), ['8px', '52px', expectedWidth, expectedHeight]);
+    }
+  });
+});
+
+for (const target of ['window', 'document']) {
+  test(`mounted preview re-clamps when ${target} scroll returns the topbar`, async () => {
+    await mount({ width: 9999, height: 9999 }, async ({ window, card, scrollTo, checkStream }) => {
+      const scroller = target === 'window' ? window : window.document;
+      await act(async () => scrollTo({ ...dock, top: 400, bottom: 550 }, scroller, -36));
+      assert.deepEqual(rectOf(card), ['8px', '8px', '984px', '664px']);
+      await act(async () => scrollTo(dock, scroller));
+      assert.deepEqual(rectOf(card), ['8px', '52px', '984px', '620px']);
+      checkStream();
+    });
+  });
+}

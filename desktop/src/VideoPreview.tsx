@@ -99,19 +99,31 @@ export function VideoPreview() {
     if (!size) return;
     const slotRect = readSlotRect(slotRef.current, cardRef.current);
     if (!slotRect) return;
-    const topbarBottom = slotRef.current?.ownerDocument.querySelector('.legacy-topbar')?.getBoundingClientRect().bottom ?? 0;
+    const doc = slotRef.current?.ownerDocument ?? document;
+    const topbarBottom = doc.querySelector('.legacy-topbar')?.getBoundingClientRect().bottom ?? 0;
     setFloatingRect(computeClampedFloatingRect({ slotRect, desiredWidth: size.width, desiredHeight: size.height,
-      viewportWidth: window.innerWidth, viewportHeight: window.innerHeight, topbarBottom }));
+      viewportWidth: doc.documentElement.clientWidth || window.innerWidth,
+      viewportHeight: doc.documentElement.clientHeight || window.innerHeight, topbarBottom }));
   }, []);
 
   useLayoutEffect(() => {
     customSizeRef.current = readStoredVideoSize();
     syncFloatingRect();
-    const scroller = slotRef.current?.closest('.legacy-test-left');
+    const slot = slotRef.current;
+    const doc = slot?.ownerDocument ?? document;
+    const scroller = slot?.closest('.legacy-test-left');
+    const onPageScroll = (event: Event) => {
+      // Document scroll bubbles to window; don't measure it twice.
+      if (event.target === event.currentTarget) syncFloatingRect();
+    };
     window.addEventListener('resize', syncFloatingRect);
+    window.addEventListener('scroll', onPageScroll, { passive: true });
+    doc.addEventListener('scroll', onPageScroll, { passive: true });
     scroller?.addEventListener('scroll', syncFloatingRect, { passive: true });
     return () => {
       window.removeEventListener('resize', syncFloatingRect);
+      window.removeEventListener('scroll', onPageScroll);
+      doc.removeEventListener('scroll', onPageScroll);
       scroller?.removeEventListener('scroll', syncFloatingRect);
       dragCleanupRef.current?.();
     };

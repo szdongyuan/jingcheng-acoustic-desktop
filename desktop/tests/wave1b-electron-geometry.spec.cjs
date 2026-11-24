@@ -32,14 +32,14 @@ async function sizeWindow(app, page, width, height) {
   await expect.poll(() => page.evaluate(() => [innerWidth, innerHeight])).toEqual([width, height]);
 }
 
-async function login(page) {
+async function login(page, classic) {
   await page.getByLabel('账号').fill('fixture_admin');
   await page.getByLabel('密码').fill('fixture-password');
   await page.getByRole('button', { name: '登 录' }).click();
-  await expect(page.locator('.develop-test-shell .control-panel')).toBeVisible();
+  await expect(page.locator(`${classic ? '.legacy-test-layout:not(.develop-test-layout)' : '.develop-test-shell'} .control-panel`)).toBeVisible();
 }
 
-async function withElectron(width, run) {
+async function withElectron(width, run, { classic = false, storedSize } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'jingchen-geometry-'));
   const installation = path.join(root, 'installation');
   const application = path.join(installation, 'desktop');
@@ -53,7 +53,8 @@ async function withElectron(width, run) {
     }
     app = await electron.launch({
       executablePath: require('electron'),
-      args: [application, '--force-device-scale-factor=1', '--use-fake-device-for-media-stream', `--user-data-dir=${profile}`],
+      args: [application, '--force-device-scale-factor=1', '--use-fake-device-for-media-stream', `--user-data-dir=${profile}`,
+        ...(classic ? ['--disable-features=OverlayScrollbar'] : [])],
       env: { ...process.env, ELECTRON_RENDERER_URL: '', JINGCHEN_BACKEND_PATH: backend,
         JINGCHEN_BASE_DIR: installation, APP_DB_PATH: db, JINGCHEN_CAPTURE_DIAGNOSTICS: '', JINGCHEN_SMOKE_TEST: '1' },
     });
@@ -73,10 +74,12 @@ async function withElectron(width, run) {
       });
     });
     await setReplies(app,
-      reply('system.status', { database: { path: db, ready: true, schema: 'develop' }, recording: { phase: 'idle' },
-        capabilities: { develop_manual_recording: true, develop_record_analysis: true, develop_factory: true } }),
+      reply('system.status', { database: { path: db, ready: true, ...(classic ? {} : { schema: 'develop' }) }, recording: { phase: 'idle' },
+        capabilities: classic ? {} : { develop_manual_recording: true, develop_record_analysis: true, develop_factory: true } }),
       reply('auth.login', { username: 'fixture_admin', role: '管理员' }),
       reply('test.restore_config_selection', { choices: [config, otherConfig], missing: [] }),
+      reply('test.config_choices', { choices: [config, otherConfig], next_cursor: null, scanned: 2 }),
+      reply('test.today_statistics', { total: 0, ok: 0, ng: 0 }),
       reply('config.list', { configs: [config, otherConfig], total: 2, page: 1, page_size: 50 }),
       reply('config.get', { config, channels: [], ai_binding: null }),
       capture(idleCapture), analysis({ phase: 'idle' }), factory(idleFactory));
@@ -89,7 +92,8 @@ async function withElectron(width, run) {
       devices.getUserMedia = (...args) => { window.geometryCameraCalls++; return getUserMedia(...args); };
     });
     await page.reload();
-    await login(page);
+    if (storedSize) await page.evaluate(({ storageKey, storedSize }) => localStorage.setItem(storageKey, JSON.stringify(storedSize)), { storageKey, storedSize });
+    await login(page, classic);
     await run(app, page);
   } finally {
     if (app) await app.close();
@@ -141,6 +145,13 @@ for (const width of [1000, 1200]) {
       await expect(badge).toHaveText('分析已保存');
       await noJump('saved');
 
+      const failureDetail = '无法读取用于分析的录音文件。'.repeat(12);
+      await setReplies(app, analysis({ ...analyzing, attempt_id: '00000000-0000-4000-8000-000000000212',
+        phase: 'failed', detail: failureDetail }));
+      await expect(badge).toHaveText('分析未完成');
+      await expect(panel.getByRole('alert')).toHaveText(failureDetail);
+      await noJump('failed analysis');
+
       const waiting = '等待 PLC 复位完成位';
       await setReplies(app, factory({ ...armed, stations: [{ ...armed.stations[0], detail: waiting }] }));
       await expect(disarm).toBeDisabled();
@@ -188,12 +199,13 @@ async function assertFloating(page, card) {
     const rect = el.getBoundingClientRect();
     const topbarBottom = document.querySelector('.legacy-topbar').getBoundingClientRect().bottom;
     const style = getComputedStyle(el);
-    const viewport = { width: innerWidth, height: innerHeight };
+    const viewport = { width: document.documentElement.clientWidth, height: document.documentElement.clientHeight };
     const handles = ['[aria-label="恢复视频预览大小"]', '[data-testid="video-resize-corner"]'].map(selector => {
       const handle = el.querySelector(selector);
       const box = handle.getBoundingClientRect();
       return {
-        contained: box.width > 0 && box.height > 0 && box.left >= 0 && box.top >= 0 && box.right <= innerWidth && box.bottom <= innerHeight,
+        contained: box.width > 0 && box.height > 0 && box.left >= 0 && box.top >= 0
+          && box.right <= viewport.width && box.bottom <= viewport.height,
         topmost: handle.contains(document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2)),
       };
     });
@@ -203,7 +215,7 @@ async function assertFloating(page, card) {
   expect(geometry.zIndex).toBe('35');
   expect(geometry.bottomInset).toBe('');
   expect(geometry.rect.left).toBeGreaterThanOrEqual(8);
-  expect(geometry.rect.top).toBeGreaterThanOrEqual(geometry.topbarBottom + 8);
+  expect(geometry.rect.top).toBeGreaterThanOrEqual(Math.max(8, geometry.topbarBottom + 8));
   expect(geometry.rect.right).toBeLessThanOrEqual(geometry.viewport.width - 8);
   expect(geometry.rect.bottom).toBeLessThanOrEqual(geometry.viewport.height - 8);
   expect(geometry.handles).toEqual(Array(2).fill({ contained: true, topmost: true }));
@@ -290,4 +302,31 @@ test('Electron floats live video above the page, clamps it at the viewport, and 
     await expect(card).toHaveCount(0);
     await expect.poll(() => page.evaluate(() => window.geometryTrack.readyState)).toBe('ended');
   });
+});
+
+test('Classic keeps an oversized restored preview reachable beside the scrollbar and below the returning topbar', async () => {
+  await withElectron(1200, async (_app, page) => {
+    const card = page.locator('.legacy-video');
+    const topbar = page.locator('.legacy-topbar');
+    await expect.poll(() => page.evaluate(() => innerWidth - document.documentElement.clientWidth)).toBeGreaterThan(0);
+    await assertFloating(page, card);
+
+    await page.evaluate(() => window.scrollTo(0, document.scrollingElement.scrollHeight));
+    await expect.poll(() => topbar.evaluate(el => el.getBoundingClientRect().bottom)).toBeLessThan(0);
+    await assertFloating(page, card);
+
+    const handle = await card.getByTestId('video-resize-top').boundingBox();
+    const x = handle.x + handle.width / 2;
+    await page.mouse.move(x, handle.y + handle.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(x, 1, { steps: 5 });
+    await page.mouse.up();
+    await expect.poll(() => card.evaluate(el => el.getBoundingClientRect().top)).toBe(8);
+
+    await page.evaluate(() => window.scrollTo(0, 0));
+    await expect.poll(() => page.evaluate(() => scrollY)).toBe(0);
+    await expect.poll(() => card.evaluate(el => el.getBoundingClientRect().top
+      - document.querySelector('.legacy-topbar').getBoundingClientRect().bottom)).toBeGreaterThanOrEqual(8);
+    await assertFloating(page, card);
+  }, { classic: true, storedSize: { width: 9999, height: null } });
 });
