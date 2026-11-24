@@ -38,12 +38,20 @@ async function mount(component, backend, check) {
   let timerId = 0;
   window.setInterval = callback => { timers.set(++timerId, callback); return timerId; };
   window.clearInterval = id => { timers.delete(id); };
+  const timeouts = new Map();
+  window.setTimeout = callback => { timeouts.set(++timerId, callback); return timerId; };
+  window.clearTimeout = id => { timeouts.delete(id); };
   window.backend = { invoke: unexpected, onEvent: () => () => {}, ...backend };
   const render = element => act(async () => root.render(element));
   const tick = () => act(async () => { for (const callback of timers.values()) callback(); });
+  const flushTimeouts = () => act(async () => {
+    for (const [id, callback] of [...timeouts]) {
+      if (timeouts.delete(id)) callback();
+    }
+  });
   try {
     await render(component);
-    await check(document, render, tick);
+    await check(document, render, tick, flushTimeouts);
   } finally {
     await act(async () => root.unmount());
     window.close();
@@ -88,9 +96,9 @@ async function login(doc, role) {
   await submit(doc.querySelector('.login-card'));
 }
 
-function appBackend(handle) {
+function appBackend(handle, capabilities) {
   return async (method, params) => {
-    if (method === 'system.status') return { ...status, capabilities: { develop_factory: true } };
+    if (method === 'system.status') return { ...status, capabilities: { develop_factory: true, ...capabilities } };
     if (method === 'auth.login') return { username: params.username, role: params.role };
     if (method === 'config.list') return configs;
     if (method === 'config.get') return detail;
@@ -206,6 +214,54 @@ test('capture blocks PLC inventory reads; an initial load failure can be refresh
     await render(hardware(true, false, '操作员'));
     assert.equal(doc.querySelector('.plc-settings select'), null);
     assert.equal(reads, 2);
+  });
+});
+
+test('App pauses PLC inventory for live develop capture even while system.status stays idle', async () => {
+  const capturing = { ...armed, can_disarm: false, stations: [{ ...armed.stations[0], phase: 'pending',
+    run_id: 'run-7', run_phase: 'capturing' }] };
+  let snapshot = armed;
+  const reads = [];
+  await mount(h(App), {
+    invoke: appBackend(method => method === 'develop.factory_status' ? snapshot : unexpected(method), { plc_settings: true }),
+    invokePlcSettings: async method => {
+      assert.equal(method, 'plc.profiles');
+      reads.push(snapshot);
+      if (snapshot === capturing) return { ok: false, error: { code: 'CAPTURE_BUSY', message: '请在录音保存后重试' } };
+      return ok({ profiles });
+    },
+  }, async (doc, _render, tick) => {
+    await login(doc, '工程师');
+    const nav = doc.querySelector('nav');
+    const openPlcHardware = async () => {
+      await click(control(nav, '硬件'));
+      await click(control(nav, 'PLC硬件'));
+    };
+    const refresh = () => control(doc, '刷新 PLC 列表');
+    const count = () => doc.querySelector('.plc-settings .audio-hardware-count').textContent;
+    await openPlcHardware();
+    assert.equal(count(), '工位 2');
+    assert.equal(refresh().disabled, false);
+    await click(refresh());
+    assert.deepEqual(reads, [armed, armed]);
+
+    snapshot = capturing;
+    await tick();
+    assert.equal(count(), '当前不可读取');
+    assert.ok(refresh().disabled);
+    await click(refresh());
+    await click(control(nav, '测试'));
+    await openPlcHardware();
+    assert.equal(count(), '当前不可读取');
+    assert.deepEqual(reads, [armed, armed]);
+
+    snapshot = armed;
+    await tick();
+    assert.deepEqual(reads, [armed, armed, armed]);
+    assert.equal(count(), '工位 2');
+    assert.equal(doc.querySelector('.plc-settings [role="alert"]'), null);
+    assert.equal(refresh().disabled, false);
+    assert.ok(control(doc, '编辑 PLC').disabled, 'armed standby still blocks writes');
   });
 });
 
@@ -437,46 +493,119 @@ const picked = { config_id: '7', config_generation: null, config_name: '样品�
   file_name: '样品.wav', sample_rate: 48000, wav_channels: 1, frames: '48000', default_start_seconds: 0, default_duration_seconds: 1,
   default_start_frame: '0', default_end_frame: '48000', selected_channels: [0], container_format: 'WAV_PCM', bits_per_sample: 16, valid_bits_per_sample: 16 };
 
-test('offline import blocks open-modal mutations and cannot reopen a submitted recovery while armed', async () => {
-  const calls = [];
-  const view = (blocked, lockBlocked = false) => h(DevelopOfflineImport, { blocked, lockBlocked, disabledTitle: lockBlocked ? importTitle : undefined });
-  await mount(view(false), { invoke: async method => {
-    calls.push(method);
-    switch (method) {
-      case 'test.config_choices': return { choices: [config], next_cursor: null };
-      case 'develop.import_audio_pick_source': return { canceled: false, source: picked };
-      case 'develop.import_audio_save':
-      case 'develop.import_audio_status': return { ...picked, phase: 'selected' };
-      default: return unexpected(method);
-    }
-  } }, async (doc, render) => {
+const importView = (blocked, lockBlocked = false) => h(DevelopOfflineImport, { blocked, lockBlocked, disabledTitle: lockBlocked ? importTitle : undefined });
+const readbackButton = doc => control(dialog(doc), '核对导入状态');
+const importBackend = (save, read) => async (method, params) => {
+  switch (method) {
+    case 'test.config_choices': return { choices: [config], next_cursor: null };
+    case 'develop.import_audio_pick_source': return { canceled: false, source: picked };
+    case 'develop.import_audio_save': return save(params);
+    case 'develop.import_audio_status': return read(params);
+    default: return unexpected(method);
+  }
+};
+async function chooseImport(doc) {
+  await click(control(doc, '导入音频分析'));
+  await field(dialog(doc).querySelector('select'), '7');
+  await click(control(dialog(doc), '选择 WAV 文件'));
+}
+
+test('offline import disables open-modal mutations and manual readback during the PLC lock', async () => {
+  const selected = { ...picked, phase: 'selected' };
+  let saves = 0;
+  const reads = [];
+  await mount(importView(false), { invoke: importBackend(() => { saves++; return selected; }, params => {
+    reads.push(params); return selected;
+  }) }, async (doc, render) => {
     const opener = control(doc, '导入音频分析');
-    await click(opener);
-    await field(dialog(doc).querySelector('select'), '7');
-    await click(control(dialog(doc), '选择 WAV 文件'));
+    await chooseImport(doc);
     assert.equal(control(dialog(doc), '导入 WAV').disabled, false);
     // The explicit lock must guard the modal even independently of the ordinary block.
-    await render(view(false, true));
+    await render(importView(false, true));
     assert.ok(control(dialog(doc), '更换 WAV 文件').disabled);
     assert.ok(control(dialog(doc), '导入 WAV').disabled);
     await submit(dialog(doc).querySelectorAll('form')[1]);
-    assert.equal(calls.includes('develop.import_audio_save'), false);
-    await render(view(false));
+    assert.equal(saves, 0);
+    await render(importView(false));
     await click(control(dialog(doc), '导入 WAV'));
-    assert.ok(calls.includes('develop.import_audio_save'));
-    await render(view(true, true));
+    assert.equal(saves, 1);
+    const target = { source_token: picked.source_token };
+    assert.deepEqual(reads, [target]);
+    await render(importView(true, true));
     assert.ok(control(dialog(doc), '放弃本次选择').disabled);
-    assert.equal(control(dialog(doc), '核对导入状态').disabled, false);
+    assert.ok(readbackButton(doc).disabled);
+    assert.match(readbackButton(doc).title, /PLC.*暂停.*核对导入状态.*断开检测连接后/);
+    await click(readbackButton(doc));
+    assert.deepEqual(reads, [target]);
+    await render(importView(true));
+    assert.equal(readbackButton(doc).disabled, false);
+    await click(readbackButton(doc));
+    assert.deepEqual(reads, [target, target]);
+    assert.match(dialog(doc).textContent, /尚未读到保存回执/);
+    await render(importView(true, true));
     await click(control(dialog(doc), '关闭'));
     assert.equal(dialog(doc), null);
     assert.ok(opener.disabled);
     assert.equal(opener.title, importTitle);
     await click(opener);
     assert.equal(dialog(doc), null);
-    await render(view(true));
+    assert.deepEqual(reads, [target, target]);
+    await render(importView(true));
     assert.equal(opener.disabled, false);
     await click(opener);
     assert.match(dialog(doc).textContent, /尚未读到保存回执/);
+    assert.deepEqual(reads, [target, target, target]);
+    assert.equal(saves, 1);
+  });
+});
+
+test('offline import defers post-save readback until disarm if the PLC locks during save', async () => {
+  let finishSave;
+  const saving = new Promise(resolve => { finishSave = resolve; });
+  const reads = [];
+  await mount(importView(false), { invoke: importBackend(() => saving, params => {
+    reads.push(params); return { ...picked, phase: 'selected' };
+  }) }, async (doc, render, _tick, flushTimeouts) => {
+    await chooseImport(doc);
+    await click(control(dialog(doc), '导入 WAV'));
+    assert.match(dialog(doc).textContent, /正在保存原 WAV/);
+    await render(importView(true, true));
+    await act(async () => finishSave({ ...picked, phase: 'saving' }));
+    await flushTimeouts();
+    assert.deepEqual(reads, []);
+    assert.ok(readbackButton(doc).disabled);
+    assert.ok(dialog(doc).textContent.includes(picked.run_id));
+
+    await render(importView(true));
+    assert.deepEqual(reads, [{ source_token: picked.source_token }]);
+    assert.match(dialog(doc).textContent, /尚未读到保存回执/);
+    assert.equal(dialog(doc).querySelector('[role="alert"]'), null);
+  });
+});
+
+test('offline import pauses an already scheduled saving poll and resumes it on disarm', async () => {
+  let phase = 'saving';
+  const reads = [];
+  await mount(importView(false), { invoke: importBackend(() => ({ ...picked, phase }), params => {
+    reads.push(params); return { ...picked, phase };
+  }) }, async (doc, render, _tick, flushTimeouts) => {
+    await chooseImport(doc);
+    await click(control(dialog(doc), '导入 WAV'));
+    const target = { source_token: picked.source_token };
+    assert.deepEqual(reads, [target]);
+    assert.match(dialog(doc).textContent, /正在保存原 WAV/);
+    await flushTimeouts();
+    assert.deepEqual(reads, [target, target], 'unlocked saving state polls for a receipt');
+    await render(importView(true, true));
+    await flushTimeouts();
+    assert.deepEqual(reads, [target, target]);
+    assert.ok(readbackButton(doc).disabled);
+
+    phase = 'selected';
+    await render(importView(true));
+    assert.deepEqual(reads, [target, target, target]);
+    assert.match(dialog(doc).textContent, /尚未读到保存回执/);
+    assert.equal(dialog(doc).querySelector('[role="alert"]'), null);
   });
 });
 

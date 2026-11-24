@@ -57,6 +57,7 @@ const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{1
 const knownPhases = new Set<unknown>(['selected', 'saving', 'registered', 'uncertain', 'published_unregistered', 'staged_only', 'failed']);
 const formatDuration = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 6 });
 const mappingPageSize = 24;
+const readbackLockHint = 'PLC 检测连接待命中，已暂停核对导入状态；断开检测连接后可继续核对。';
 const pendingLabels: Record<Exclude<Phase, 'registered'>, string> = {
   selected: '尚未读到保存回执，请核对本次导入状态。',
   saving: '正在保存原 WAV…',
@@ -163,6 +164,9 @@ export function DevelopOfflineImport({ blocked, lockBlocked = false, disabledTit
   const mutationsBlocked = blocked || lockBlocked;
   const currentlyBlocked = useRef(mutationsBlocked);
   currentlyBlocked.current = mutationsBlocked;
+  const readbackLocked = useRef(lockBlocked);
+  readbackLocked.current = lockBlocked;
+  const deferredReadback = useRef(false);
 
   useEffect(() => {
     alive.current = true;
@@ -195,6 +199,7 @@ export function DevelopOfflineImport({ blocked, lockBlocked = false, disabledTit
   function forget() {
     if (held.current?.mayRelease) release(held.current);
     held.current = null;
+    deferredReadback.current = false;
     setSelection(null);
     setMappingPage(0);
     setSubmitted(false);
@@ -241,6 +246,12 @@ export function DevelopOfflineImport({ blocked, lockBlocked = false, disabledTit
   }
 
   const checkStatus = useCallback(async (current: Selection) => {
+    // The factory lock may change while a save is in flight.
+    if (readbackLocked.current) {
+      deferredReadback.current = true;
+      return null;
+    }
+    deferredReadback.current = false;
     const result = readStatus(await invoke('develop.import_audio_status', { source_token: current.token }), current);
     if (!alive.current || held.current?.token !== current.token) return null;
     setStatus(result);
@@ -253,10 +264,20 @@ export function DevelopOfflineImport({ blocked, lockBlocked = false, disabledTit
   }, [onSaved]);
 
   useEffect(() => {
-    if (!open || !selection || status?.phase !== 'saving' || operation || problem) return;
+    if (!open || !selection || operation) return;
+    const polling = status?.phase === 'saving' && !problem;
+    if (lockBlocked) {
+      if (polling) deferredReadback.current = true;
+      return;
+    }
+    if (deferredReadback.current) {
+      void perform('read', () => checkStatus(selection));
+      return;
+    }
+    if (!polling) return;
     const poll = window.setTimeout(() => void perform('read', () => checkStatus(selection)), 750);
     return () => window.clearTimeout(poll);
-  }, [checkStatus, open, operation, perform, problem, selection, status]);
+  }, [checkStatus, lockBlocked, open, operation, perform, problem, selection, status]);
 
   useEffect(() => {
     if (!open || !submitted || !selection || status?.phase !== 'registered') return;
@@ -441,12 +462,14 @@ export function DevelopOfflineImport({ blocked, lockBlocked = false, disabledTit
         {status?.receipt?.warnings.length ? <ul className="hardware-warning">{status.receipt.warnings.map((warning, i) => <li key={i}>{warning}</li>)}</ul> : null}
         {submitted && status?.phase !== 'registered' && (!operation || status) && <p className="hardware-warning" role="status">
           {status ? pendingLabels[status.phase] : '本次导入结果待核对。'} {status?.detail}
+          {lockBlocked && <> {readbackLockHint}</>}
         </p>}
         <div className="modal-actions">
           <button type="button" className="secondary" disabled={!!operation} onClick={close}>{submitted ? '关闭' : '取消'}</button>
           {submitted && status?.phase === 'selected' && <button type="button" className="secondary" disabled={lockBlocked || !!operation}
             title={disabledTitle} onClick={discardSelection}>放弃本次选择</button>}
-          {submitted && selection && status?.phase !== 'registered' && <button type="button" className="secondary" disabled={!!operation}
+          {submitted && selection && status?.phase !== 'registered' && <button type="button" className="secondary" disabled={lockBlocked || !!operation}
+            title={lockBlocked ? readbackLockHint : undefined}
             onClick={() => void perform('read', () => checkStatus(selection))}>核对导入状态</button>}
           {!submitted && <button type="submit" className="primary" disabled={!canEdit || !draft || !!validation}>导入 WAV</button>}
         </div>

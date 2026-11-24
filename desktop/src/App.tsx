@@ -166,6 +166,8 @@ function App() {
   const factory = useFactory(user, plcAvailable);
   const developFactorySupported = develop && status?.capabilities?.develop_factory === true;
   const developFactory = useDevelopFactory(user, developFactorySupported);
+  // The factory poll can observe capture before system.status does. Keep the last observation across a failed poll.
+  const developPlcCaptureActive = developFactory.view.snapshot?.stations.some(station => station.runPhase === 'capturing') === true;
   const factoryLocked = factory.locked || developFactory.locked;
   const manualCapture = useManualCapture(user, manualAvailable || scanAvailable || plcAvailable, factory.job,
     status?.capabilities?.config_dashboard_layout_edit === true);
@@ -529,6 +531,7 @@ function App() {
         {page === 'devices' && <DevicesPage section={develop ? 'audio' : 'all'} status={operationalStatus} role={user.role} factoryLocked={factoryLocked}
           onBindingDialogChange={onBindingDialogChange} onCalibrationSettled={refreshStatus} processPlc={processPlc} />}
         {page === 'plc' && <DevicesPage section="plc" status={operationalStatus} role={user.role} factoryLocked={factoryLocked}
+          developPlcCaptureActive={developPlcCaptureActive}
           plcProduction={developFactorySupported && <DevelopPlcProductionControls factory={developFactory} configs={selectedConfigs}
             canConnect={canReadSelection && !selectionPersistence.restoring && !exportActive && !bindingActive && !configDialogActive}
             canDisconnect={!loggingOut} canSyncLimits={maintenanceRole && status?.capabilities?.plc_limit_sync === true} observation={standbyView} />}
