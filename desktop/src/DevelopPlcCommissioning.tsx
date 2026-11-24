@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { dictionary } from './analysisData';
-import { errorMessage, invoke, invokePlcSettings } from './backend';
+import { errorMessage, invoke, invokePlcSettings, retryReadOnBackendBusy } from './backend';
 import { isPlcId, parsePlcProfileStatus, plcOffsetGroups, type PlcProfileStatus } from './plcSettingsData';
 
 const schema = 'develop-plc-protocols/v1';
@@ -166,8 +166,9 @@ export function DevelopPlcCommissioning({ blocked, onDialogChange }: {
 
   async function checkRegistration() {
     setRegistration(null);
-    const result = readRegistration(await invoke('develop.factory_protocol_status'));
-    if (mounted.current) setRegistration(result);
+    const result = await retryReadOnBackendBusy(async () => readRegistration(await invoke('develop.factory_protocol_status')),
+      { isActive: () => mounted.current });
+    if (mounted.current && result) setRegistration(result);
   }
 
   const editable = !blocked && !operation && !submission && (registration?.installed === false || updating);
@@ -217,12 +218,15 @@ export function DevelopPlcCommissioning({ blocked, onDialogChange }: {
       for (const station of result.stations) {
         if (!valid()) return;
         try {
-          const binding = await invokePlcSettings('config.plc_status', { config_id: station.config_id });
+          const binding = await retryReadOnBackendBusy(
+            () => invokePlcSettings('config.plc_status', { config_id: station.config_id }), { isActive: valid });
+          if (!binding || !valid()) return;
           if (!binding.ok) throw new Error(binding.error.message);
           const saved = dictionary(binding.value);
           if (saved?.config_id !== station.config_id || saved.plc_id !== station.plc_id) throw new Error('当前 PLC 绑定已变化');
-          if (!valid()) return;
-          const reply = await invokePlcSettings('plc.profile_status', { plc_id: station.plc_id });
+          const reply = await retryReadOnBackendBusy(
+            () => invokePlcSettings('plc.profile_status', { plc_id: station.plc_id }), { isActive: valid });
+          if (!reply || !valid()) return;
           if (!reply.ok) throw new Error(reply.error.message);
           const profile = parsePlcProfileStatus(reply.value, station.plc_id);
           if (!profile) throw new Error('无法读取保存的 PLC 地址');

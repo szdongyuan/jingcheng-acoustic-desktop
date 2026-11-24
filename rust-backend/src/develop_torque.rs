@@ -200,12 +200,15 @@ pub(crate) fn delete_for_plc(tx: &Transaction<'_>, plc_id: i64) -> rusqlite::Res
 
 pub(crate) fn config_get(path: &Path, params: &Value) -> Result<Value> {
     let plc_id = parse_plc_id(&params["plc_id"])?;
-    let mut conn = database::open_configuration(path, false).map_err(db_error)?;
+    let mut conn = database::open_configuration(path, true).map_err(db_error)?;
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Deferred)
         .map_err(db_error)?;
-    ensure_schema(&tx)?;
     require_plc_exists(&tx, plc_id)?;
+    if !table_exists(&tx, CONFIG_TABLE).map_err(db_error)? {
+        tx.commit().map_err(db_error)?;
+        return Ok(json!({"plc_id": plc_id.to_string(), "enabled": false, "torque_offset": null, "updated_time": null}));
+    }
     let row = tx
         .query_row(
             "SELECT torque_offset, enabled, updated_time FROM main.plc_torque_config_table WHERE plc_id = ?1",
@@ -310,11 +313,14 @@ pub(crate) fn config_save(
 }
 
 pub(crate) fn rules_list(path: &Path) -> Result<Value> {
-    let mut conn = database::open_configuration(path, false).map_err(db_error)?;
+    let mut conn = database::open_configuration(path, true).map_err(db_error)?;
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Deferred)
         .map_err(db_error)?;
-    ensure_schema(&tx)?;
+    if !table_exists(&tx, RULES_TABLE).map_err(db_error)? {
+        tx.commit().map_err(db_error)?;
+        return Ok(json!({"rules": []}));
+    }
     let mut stmt = tx
         .prepare(
             "SELECT id, rule_type, match_value, torque_value, updated_time
@@ -604,6 +610,38 @@ mod tests {
         ) -> std::result::Result<(), String> {
             Ok(())
         }
+    }
+
+    #[test]
+    fn torque_reads_leave_uninitialized_schema_untouched_even_during_a_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cfg.db");
+        let mut writer = Connection::open(&path).unwrap();
+        writer.execute_batch(
+            "PRAGMA journal_mode=WAL;
+             CREATE TABLE managed_audio_input_table(hardware_id INTEGER PRIMARY KEY);
+             CREATE TABLE test_config_table(config_id INTEGER PRIMARY KEY, config_name TEXT);
+             CREATE TABLE channel_config_table(channel_config_id INTEGER PRIMARY KEY, config_id INTEGER, channel_index INTEGER);
+             CREATE TABLE test_config_ai_binding_table(config_id INTEGER);
+             CREATE TABLE users_table(user_name TEXT, access_level TEXT, password TEXT);
+             CREATE TABLE plc_table(id INTEGER PRIMARY KEY);
+             INSERT INTO plc_table VALUES(5);",
+        ).unwrap();
+        let tx = writer.transaction_with_behavior(TransactionBehavior::Immediate).unwrap();
+        assert_eq!(config_get(&path, &json!({"plc_id":"5"})).unwrap(), json!({
+            "plc_id":"5", "enabled":false, "torque_offset":null, "updated_time":null
+        }));
+        assert_eq!(config_get(&path, &json!({"plc_id":"6"})).unwrap_err().0, "PLC_PROFILE_NOT_FOUND");
+        assert_eq!(rules_list(&path).unwrap(), json!({"rules":[]}));
+        tx.commit().unwrap();
+        assert!(!table_exists(&writer, CONFIG_TABLE).unwrap());
+        assert!(!table_exists(&writer, RULES_TABLE).unwrap());
+        let read = database::open_configuration(&path, true).unwrap();
+        assert_eq!(read.pragma_query_value(None, "busy_timeout", |row| row.get::<_, i64>(0)).unwrap(), 75);
+        config_save(&path, 5, &json!({"enabled":true,"torque_offset":"120"}), None).unwrap();
+        rule_save(&path, &json!({"rule_type":"sn","match_value":"SN-999","torque_value":24.25})).unwrap();
+        assert_eq!(config_get(&path, &json!({"plc_id":"5"})).unwrap()["torque_offset"], "120");
+        assert_eq!(rules_list(&path).unwrap()["rules"][0]["match_value"], "SN-999");
     }
 
     #[test]

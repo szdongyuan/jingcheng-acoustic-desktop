@@ -91,7 +91,12 @@ pub(crate) fn uses_managed_audio_input(conn: &Connection) -> Result<bool, String
 
 /// Open the configuration store independently of the recording/archive store.
 pub(crate) fn open_configuration(path: &Path, read_only: bool) -> Result<Connection, String> {
-    let conn = open_with_access(path, read_only, true, |_| Ok(()))?;
+    let conn = open_with_access(path, read_only, true, |conn| {
+        if read_only {
+            conn.busy_timeout(std::time::Duration::from_millis(75)).map_err(|error| error.to_string())?;
+        }
+        Ok(())
+    })?;
     if uses_managed_audio_input(&conn)? {
         for (table, fields) in [
             ("test_config_table", &["config_id", "config_name"][..]),

@@ -1,6 +1,6 @@
-import { useCallback, useEffect, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import { dictionary } from './analysisData';
-import { invokePlcSettings } from './backend';
+import { invokePlcSettings, retryReadOnBackendBusy } from './backend';
 
 type TorqueRule = {
   id: number;
@@ -27,8 +27,9 @@ export function TorqueConfigDialog({ plcId, plcName, disabled, onClose, onSaved 
     let active = true;
     setLoading(true);
     setError('');
-    void invokePlcSettings('plc.torque_config_get', { plc_id: plcId }).then(reply => {
-      if (!active) return;
+    void retryReadOnBackendBusy(() => invokePlcSettings('plc.torque_config_get', { plc_id: plcId }),
+      { isActive: () => active }).then(reply => {
+      if (!reply || !active) return;
       setLoading(false);
       if (!reply.ok) {
         setError(reply.error.message);
@@ -105,10 +106,16 @@ export function TorqueRulesDialog({ disabled, onClose }: {
   const [matchValue, setMatchValue] = useState('');
   const [torqueValue, setTorqueValue] = useState('');
 
+  const mounted = useRef(false);
+  const readSequence = useRef(0);
   const reload = useCallback(async () => {
+    if (!mounted.current) return;
+    const sequence = ++readSequence.current;
+    const isActive = () => mounted.current && readSequence.current === sequence;
     setLoading(true);
     setError('');
-    const reply = await invokePlcSettings('plc.torque_rules_list', {});
+    const reply = await retryReadOnBackendBusy(() => invokePlcSettings('plc.torque_rules_list'), { isActive });
+    if (!reply || !isActive()) return;
     setLoading(false);
     if (!reply.ok) {
       setError(reply.error.message);
@@ -136,7 +143,11 @@ export function TorqueRulesDialog({ disabled, onClose }: {
     setRules(parsed);
   }, []);
 
-  useEffect(() => { void reload(); }, [reload]);
+  useEffect(() => {
+    mounted.current = true;
+    void reload();
+    return () => { mounted.current = false; };
+  }, [reload]);
 
   function resetForm() {
     setEditingId(null);

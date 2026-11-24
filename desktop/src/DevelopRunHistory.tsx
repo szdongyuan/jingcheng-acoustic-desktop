@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type MutableRefObject } from 'react';
 import { dictionary } from './analysisData';
-import { errorMessage, invoke } from './backend';
+import { errorMessage, invoke, isBackendBusyError } from './backend';
 import { DevelopCaptureRecovery } from './DevelopCaptureRecovery';
 import type { HistoricalDashboardSelection } from './developHistoricalDashboard';
 import { DevelopPlaybackControls, verifiedChannelIds, type DevelopPlayback, type DevelopPlaybackTarget } from './developPlayback';
@@ -476,7 +476,7 @@ export function DevelopRunHistory({ configIds, supported, available, manualJudgm
       }).catch(failure => {
         if (scopeEpoch !== historyScopeEpoch.current) return;
         const message = errorMessage(failure);
-        if ((message.includes('已取消') || message.includes('已有后台查询或判定正在执行')) && historyRetryCount.current < 8) {
+        if ((message.includes('已取消') || isBackendBusyError(failure)) && historyRetryCount.current < 8) {
           historyRetryCount.current += 1;
           historyRetryTimer.current = setTimeout(() => {
             historyRetryTimer.current = null;
@@ -535,7 +535,7 @@ export function DevelopRunHistory({ configIds, supported, available, manualJudgm
       }).catch(failure => {
         if (!active || epoch !== targetEpoch.current || !latestTargetReadable.current) return;
         const message = errorMessage(failure);
-        if ((message.includes('已有后台查询或判定正在执行') || message.includes('已取消') || message.includes('已让位')) && retries < 8) {
+        if ((isBackendBusyError(failure) || message.includes('已取消') || message.includes('已让位')) && retries < 8) {
           retries += 1;
           timer = setTimeout(() => {
             timer = null;

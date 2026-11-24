@@ -259,7 +259,10 @@ fn select(
             "历史图表索引读取超时".into(),
         ));
     }
-    let snapshot = result?.ok_or_else(stale)?;
+    let snapshot = result?.ok_or_else(|| (
+        "RUN_HISTORY_DASHBOARD_NOT_FOUND",
+        "所选运行记录不存在或已删除".into(),
+    ))?;
     selection.check(&snapshot)?;
     Ok(snapshot)
 }
@@ -513,8 +516,25 @@ mod tests {
     }
 
     #[test]
+    fn deleted_run_reports_not_found_instead_of_stale_revision() {
+        let (_root, path, conn) = fixture();
+        let selected = request(None);
+        conn.execute("UPDATE run SET causal_revision=causal_revision+1 WHERE run_id=?1", [RUN]).unwrap();
+        assert_eq!(read_with_cancellation(&path, &selected, || false).unwrap_err().0, "RUN_HISTORY_DASHBOARD_STALE");
+        conn.execute("DELETE FROM run WHERE run_id=?1", [RUN]).unwrap();
+        assert_eq!(read_with_cancellation(&path, &selected, || false).unwrap_err(),
+            ("RUN_HISTORY_DASHBOARD_NOT_FOUND", "所选运行记录不存在或已删除".into()));
+    }
+
+    #[test]
     fn rejects_a_run_from_another_selection_and_never_opens_another_attempts_payload() {
         let (_root, path, conn) = fixture();
+        conn.execute(
+            "INSERT INTO run SELECT ?1,12,ingress_kind,trigger_source,state,judgment,judgment_source,
+                fault_type,causal_revision,manual_judgment_revision,accepted_at,terminal_at,terminal_code,
+                terminal_summary,config_snapshot_json FROM run WHERE run_id=?2",
+            params![OTHER_RUN, RUN],
+        ).unwrap();
         conn.execute(
             "INSERT INTO audio VALUES (?1,?2,'CAPTURED_AUDIO','WAV_PCM',48000,1,72000,1500,
                 '2026-10-01T00:00:02.000000Z')",
@@ -538,6 +558,7 @@ mod tests {
                 .0,
             "RUN_HISTORY_DASHBOARD_STALE"
         );
+        wrong = selected.clone();
         wrong["run_id"] = json!(OTHER_RUN);
         assert_eq!(
             read_with_cancellation(&path, &wrong, || false)

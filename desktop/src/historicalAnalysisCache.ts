@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
-import { errorMessage, invoke } from './backend';
+import { errorMessage, invoke, isBackendBusyError } from './backend';
 import {
   parseDevelopHistoricalDashboard, type DevelopHistoricalDashboard, type HistoricalDashboardSelection,
 } from './developHistoricalDashboard';
@@ -276,7 +276,7 @@ export class HistoricalAnalysisCache {
           const pending = current();
           if (!canRequest()) return null;
           const message = errorMessage(failure);
-          const busyOrCancelled = message.includes('已有后台查询或判定正在执行') || message.includes('历史图表读取已取消');
+          const busyOrCancelled = isBackendBusyError(failure) || message.includes('历史图表读取已取消');
           if (!pending?.foreground || retry >= 2 || !busyOrCancelled) {
             throw failure;
           }
