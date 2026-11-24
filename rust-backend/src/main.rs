@@ -2010,9 +2010,21 @@ impl LimitDelivery {
 enum PlcChange {
     Profile(plc_settings::LinkChange),
     AutomaticLimits(i64, LimitDelivery),
+    BindingLimits(i64, LimitDelivery),
     RequestedLimits(Arc<plc_limit_sync::Attempt>, LimitDelivery),
     LimitsRevoked(i64),
     LimitLayoutChanged(Option<i64>),
+}
+
+#[cfg(windows)]
+impl PlcChange {
+    fn automatic_limits(method: &str, develop: bool, config_id: i64, delivery: LimitDelivery) -> Self {
+        if develop && method == "config.update_plc" {
+            Self::BindingLimits(config_id, delivery)
+        } else {
+            Self::AutomaticLimits(config_id, delivery)
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -2029,6 +2041,10 @@ fn apply_plc_changes(
                 PlcChange::AutomaticLimits(config_id, delivery) => {
                     let (_reservation, prepared) = delivery.validate();
                     links.apply_automatic_limits(config_id, prepared);
+                }
+                PlcChange::BindingLimits(config_id, delivery) => {
+                    let (_reservation, prepared) = delivery.validate();
+                    links.apply_binding_limits(config_id, prepared);
                 }
                 PlcChange::RequestedLimits(attempt, delivery) => {
                     let (_reservation, prepared) = delivery.validate();
@@ -2081,13 +2097,17 @@ fn plc_limit_busy() -> (&'static str, String) {
     ("PLC_LIMIT_BUSY", "相关工位正在下发限值，请等本次下发结束后再修改".into())
 }
 
+// Torque saves carry the canonical ID from admission through commit and invalidation.
 #[cfg(windows)]
 fn check_plc_limit_edit(coordination: &LimitLayoutCoordination, links: &plc_link::IdleLinks, method: &str, params: &Value)
-    -> Result<(), (&'static str, String)>
+    -> Result<Option<i64>, (&'static str, String)>
 {
+    let torque_plc_id = (method == "plc.torque_config_save")
+        .then(|| develop_torque::config_save_plc_id(params)).transpose()?;
     if mutates_plc_layout(method) {
         let busy = match method {
-            "plc.save_profile" | "plc.delete_profile" | "plc.torque_config_save" => {
+            "plc.torque_config_save" => links.limit_profile_busy(torque_plc_id, None),
+            "plc.save_profile" | "plc.delete_profile" => {
                 let id = plc_settings::id(&params["plc_id"]).ok();
                 let proposed = proposed_plc_connection(&params["profile"]);
                 links.limit_profile_busy(id, proposed.as_ref())
@@ -2104,7 +2124,7 @@ fn check_plc_limit_edit(coordination: &LimitLayoutCoordination, links: &plc_link
     {
         return Err(plc_limit_busy());
     }
-    Ok(())
+    Ok(torque_plc_id)
 }
 
 #[cfg(all(windows, test))]
@@ -2283,21 +2303,22 @@ fn main() {
         #[cfg(windows)]
         let snapshot_busy = snapshot_workers.check_available().is_err();
         #[cfg(windows)]
-        if develop_plc_configuration_changed.swap(false, Ordering::AcqRel) && session_epoch.is_some() {
-            develop_standby.invalidate_catalog();
-        }
-        #[cfg(windows)]
         {
             let limit_links = if develop_configuration { develop_standby.links_mut() } else { &mut plc_links };
             apply_plc_changes(limit_links, &receive_plc_change, session_epoch);
         }
         #[cfg(windows)]
         {
+            // The worker signals catalog invalidation before sending binding
+            // limits. Consume it after draining changes and before advancing them.
+            if develop_plc_configuration_changed.swap(false, Ordering::AcqRel) && session_epoch.is_some() {
+                develop_standby.invalidate_catalog();
+            }
             if !factory.armed() {
                 plc_links.resume();
             }
             plc_links.reap();
-            develop_standby.links_mut().reap();
+            develop_standby.maintain();
             process_plc.maintain();
         }
         #[cfg(all(windows, feature = "production-audio"))]
@@ -3303,7 +3324,9 @@ fn main() {
                 authorize_test_configuration(&backend)?;
                 if method == "factory.arm" && !factory.armed() {
                     snapshot_workers.check_available()?;
-                    apply_plc_changes(&mut plc_links, &receive_plc_change, session_epoch);
+                    if !develop_configuration {
+                        apply_plc_changes(&mut plc_links, &receive_plc_change, session_epoch);
+                    }
                 }
                 factory.call(method, &backend, &params, &resources, &input_closed, &mut plc_links, || {
                     reports.yield_for_capture(CAPTURE_RELEASE_TIMEOUT)?;
@@ -3371,15 +3394,18 @@ fn main() {
         if matches!(method, "plc.link_status" | "plc.set_link") {
             let result = (|| {
                 golden_rpc::authorize(&backend)?;
-                if method == "plc.link_status" {
+                if method != "plc.link_status" {
+                    if factory.armed() {
+                        return Err(("FACTORY_ARMED", "PLC 正在监听，请先停止监听".into()));
+                    }
+                    snapshot_workers.check_available()?;
+                }
+                if !develop_configuration {
                     apply_plc_changes(&mut plc_links, &receive_plc_change, session_epoch);
+                }
+                if method == "plc.link_status" {
                     return Ok(plc_links.snapshot());
                 }
-                if factory.armed() {
-                    return Err(("FACTORY_ARMED", "PLC 正在监听，请先停止监听".into()));
-                }
-                snapshot_workers.check_available()?;
-                apply_plc_changes(&mut plc_links, &receive_plc_change, session_epoch);
                 let _lease = resources.begin(Work::DatabaseRead)?;
                 let id = plc_settings::id(&params["plc_id"])?;
                 let revision = plc_settings::revision(&params["revision"])?;
@@ -3549,31 +3575,31 @@ fn main() {
                     authorize_test_configuration(&backend)?;
                 }
                 let links = if develop_configuration { develop_standby.links_mut() } else { &mut plc_links };
-                if method == "plc.torque_config_save" {
+                let torque_plc_id = if method == "plc.torque_config_save" {
                     apply_plc_changes(links, &receive_plc_change, session_epoch);
-                    check_plc_limit_edit(&limit_layout, links, method, &params)?;
-                }
+                    check_plc_limit_edit(&limit_layout, links, method, &params)?
+                } else {
+                    None
+                };
                 snapshot_workers.check_available()?;
                 let _lease = resources.begin(if write_op {
                     Work::Storage
                 } else {
                     Work::DatabaseRead
                 })?;
-                match method {
-                    "plc.torque_config_get" => develop_torque::config_get(&backend.db_path, &params),
-                    "plc.torque_config_save" => {
+                match (method, torque_plc_id) {
+                    ("plc.torque_config_get", _) => develop_torque::config_get(&backend.db_path, &params),
+                    ("plc.torque_config_save", Some(plc_id)) => {
                         let mutation = limit_layout.reserve_mutation();
-                        let result = develop_torque::config_save(&backend.db_path, &params, Some(&develop_data_dir));
+                        let result = develop_torque::config_save(&backend.db_path, plc_id, &params, Some(&develop_data_dir));
                         mutation.settle(matches!(&result, Ok(_) | Err(("COMMIT_UNCERTAIN", _))), || {
-                            if let Ok(id) = plc_settings::id(&params["plc_id"]) {
-                                links.limits.cancel_profile(id);
-                            }
+                            links.limits.cancel_profile(plc_id);
                         });
                         result
                     }
-                    "plc.torque_rules_list" => develop_torque::rules_list(&backend.db_path),
-                    "plc.torque_rule_save" => develop_torque::rule_save(&backend.db_path, &params),
-                    "plc.torque_rule_delete" => {
+                    ("plc.torque_rules_list", _) => develop_torque::rules_list(&backend.db_path),
+                    ("plc.torque_rule_save", _) => develop_torque::rule_save(&backend.db_path, &params),
+                    ("plc.torque_rule_delete", _) => {
                         develop_torque::rule_delete(&backend.db_path, &params)
                     }
                     _ => unreachable!("recognized torque RPC"),
@@ -4031,7 +4057,7 @@ fn main() {
                             let delivery = LimitDelivery::prepare(reservation, || {
                                 prepare_plc_limits(&worker_resources, &db_path, config_id, None, &protocol_dir)
                             });
-                            PlcChange::AutomaticLimits(config_id, delivery)
+                            PlcChange::automatic_limits(&method, develop_configuration, config_id, delivery)
                         })
                     }
                     Ok(value) if method == "config.package_apply" && value["status"] == "overwritten" => {

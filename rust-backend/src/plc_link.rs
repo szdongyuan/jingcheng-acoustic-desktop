@@ -7,7 +7,7 @@ use std::net::SocketAddrV4;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
@@ -20,6 +20,8 @@ use crate::runtime_resources::RuntimeResources;
 type Key = (SocketAddrV4, u8, u8);
 type RpcError = (&'static str, String);
 const PEER_CHECK: Duration = Duration::from_secs(1);
+// Allow one bounded S7 connection attempt plus background catalog refresh.
+const BINDING_READY_TIMEOUT: Duration = Duration::from_secs(4);
 const CAPTURE_YIELD: &str = "录音正在进行，已取消限值下发";
 const LINK_CLOSING: &str = "工位连接正在关闭或交接";
 
@@ -35,6 +37,7 @@ pub(crate) struct IdleLinks {
     workers: BTreeMap<Key, Worker>,
     paused: BTreeSet<Key>,
     detail: Option<String>,
+    deferred_bindings: Vec<(Arc<LimitTask>, Instant)>,
     pub(crate) limits: Requests,
 }
 
@@ -179,6 +182,7 @@ impl IdleLinks {
             session.store(false, Ordering::Release);
         }
         self.limits.end_session();
+        self.deferred_bindings.clear();
         self.targets.clear();
         self.paused.clear();
         self.detail = None;
@@ -230,54 +234,124 @@ impl IdleLinks {
     }
 
     pub(crate) fn apply_automatic_limits(&mut self, config_id: i64, prepared: Prepared) {
+        self.automatic_limits(config_id, prepared, false);
+    }
+
+    pub(crate) fn apply_binding_limits(&mut self, config_id: i64, prepared: Prepared) {
+        self.automatic_limits(config_id, prepared, true);
+    }
+
+    fn automatic_limits(&mut self, config_id: i64, prepared: Prepared, wait_for_catalog: bool) {
         if matches!(&prepared, Ok(None)) {
             self.limits.unbound(config_id);
+            return;
+        }
+        let attempt = match self.limits.automatic(config_id) {
+            Ok(attempt) => attempt,
+            Err(detail) => return eprintln!("{detail}"),
+        };
+        if wait_for_catalog {
+            if let Some(task) = self.limit_task(attempt, prepared) {
+                // Install the frozen task before releasing the prep reservation:
+                // busy checks now see its target and every protected DB peer.
+                self.deferred_bindings
+                    .retain(|(task, _)| task.attempt.queued());
+                self.deferred_bindings
+                    .push((task, Instant::now() + BINDING_READY_TIMEOUT));
+            }
         } else {
-            match self.limits.automatic(config_id) {
-                Ok(attempt) => self.offer_limits(attempt, prepared),
-                Err(detail) => eprintln!("{detail}"),
+            self.offer_limits(attempt, prepared);
+        }
+    }
+
+    pub(crate) fn has_deferred_binding_limits(&self) -> bool {
+        !self.deferred_bindings.is_empty()
+    }
+
+    pub(crate) fn advance_binding_limits(&mut self, catalog_ready: bool) {
+        for (task, deadline) in std::mem::take(&mut self.deferred_bindings) {
+            if Instant::now() >= deadline {
+                task.attempt.finish("offline", "PLC 尚未建立空闲连接");
+            } else if self.dispatch_limit(&task, catalog_ready).is_err() {
+                self.deferred_bindings.push((task, deadline));
             }
         }
     }
 
     pub(crate) fn offer_limits(&self, attempt: Arc<Attempt>, prepared: Prepared) {
+        if let Some(task) = self.limit_task(attempt, prepared) {
+            if let Err(detail) = self.dispatch_limit(&task, true) {
+                task.attempt.finish("offline", detail);
+            }
+        }
+    }
+
+    fn limit_task(&self, attempt: Arc<Attempt>, prepared: Prepared) -> Option<Arc<LimitTask>> {
         if self.standby_only {
             attempt.cancel("PLC 待机连接不允许下发限值");
-            return;
+            return None;
         }
         let plan = match prepared {
             Ok(Some(plan)) => plan,
-            Ok(None) => return attempt.finish("failed", "配置尚未绑定 PLC"),
-            Err((code, detail)) => return attempt.finish_error(code, detail),
+            Ok(None) => {
+                attempt.finish("failed", "配置尚未绑定 PLC");
+                return None;
+            }
+            Err((code, detail)) => {
+                attempt.finish_error(code, detail);
+                return None;
+            }
         };
         attempt.set_profile(plan.plc_id);
         if !attempt.queued() {
-            return;
+            return None;
         }
         if !plan.has_writable_fields() {
-            return attempt.finish("no_offsets", "工位尚未配置可下发的地址");
+            attempt.finish("no_offsets", "工位尚未配置可下发的地址");
+            return None;
         }
         if self.resources.capture_active() {
-            return attempt.cancel(CAPTURE_YIELD);
+            attempt.cancel(CAPTURE_YIELD);
+            return None;
+        }
+        Some(Arc::new(LimitTask { plan, attempt }))
+    }
+
+    // An error means the task has not been submitted, so a binding change can
+    // wait for readiness. Once submitted, the worker owns the final receipt.
+    fn dispatch_limit(
+        &self,
+        task: &Arc<LimitTask>,
+        catalog_ready: bool,
+    ) -> Result<(), &'static str> {
+        let LimitTask { plan, attempt } = task.as_ref();
+        if !attempt.queued() {
+            return Ok(());
+        }
+        if self.resources.capture_active() {
+            attempt.cancel(CAPTURE_YIELD);
+            return Ok(());
         }
         let key = link_key(&plan.connection);
-        let target = self.targets.get(&plan.plc_id);
         if self.paused.contains(&key) {
-            return attempt.cancel("工位已交给产线监听");
+            attempt.cancel("工位已交给产线监听");
+            return Ok(());
         }
-        if target.is_none_or(|target| {
-            !target.requested || target.settings.as_ref() != Ok(&plan.connection)
-        }) {
-            return attempt.finish("offline", "当前绑定的 PLC 未连接或连接设置已变化");
-        }
-        let submitted = self.workers.get(&key).is_some_and(|worker| {
-            worker.offer_limits(LimitTask {
-                plan,
-                attempt: Arc::clone(&attempt),
+        if !catalog_ready
+            || self.targets.get(&plan.plc_id).is_none_or(|target| {
+                !target.requested || target.settings.as_ref() != Ok(&plan.connection)
             })
-        });
-        if !submitted {
-            attempt.finish("offline", "PLC 尚未建立空闲连接");
+        {
+            return Err("当前绑定的 PLC 未连接或连接设置已变化");
+        }
+        if self
+            .workers
+            .get(&key)
+            .is_some_and(|worker| worker.offer_limits(Arc::clone(task)))
+        {
+            Ok(())
+        } else {
+            Err("PLC 尚未建立空闲连接")
         }
     }
 
@@ -321,17 +395,20 @@ impl IdleLinks {
     }
 
     fn has_limit_work(&self, predicate: impl Fn(&LimitTask) -> bool) -> bool {
-        self.workers.values().any(|worker| {
-            let view = worker
-                .view
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
-            view.active_limit.as_deref().is_some_and(&predicate)
-                || view
-                    .limits
-                    .iter()
-                    .any(|task| task.attempt.queued() && predicate(task))
-        })
+        self.deferred_bindings
+            .iter()
+            .any(|(task, _)| task.attempt.queued() && predicate(task))
+            || self.workers.values().any(|worker| {
+                let view = worker
+                    .view
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                view.active_limit.as_deref().is_some_and(&predicate)
+                    || view
+                        .limits
+                        .iter()
+                        .any(|task| task.attempt.queued() && predicate(task))
+            })
     }
 
     pub(crate) fn park_for_factory(&mut self, profiles: &[Profile]) -> Handoff {
@@ -347,6 +424,11 @@ impl IdleLinks {
 
     fn park(&mut self, keys: impl IntoIterator<Item = Key>) -> Handoff {
         self.paused = keys.into_iter().collect();
+        for (task, _) in &self.deferred_bindings {
+            if self.paused.contains(&link_key(&task.plan.connection)) {
+                task.attempt.cancel("工位已交给产线监听");
+            }
+        }
         let mut retiring = BTreeMap::new();
         for key in &self.paused {
             if let Some(worker) = self.workers.get(key) {
@@ -365,9 +447,11 @@ impl IdleLinks {
     }
 
     pub(crate) fn needs_maintenance(&self) -> bool {
-        self.workers
-            .values()
-            .any(|worker| worker.stopping.load(Ordering::Acquire))
+        self.has_deferred_binding_limits()
+            || self
+                .workers
+                .values()
+                .any(|worker| worker.stopping.load(Ordering::Acquire))
     }
 
     pub(crate) fn reap(&mut self) {
@@ -605,13 +689,13 @@ impl Worker {
         self.thread.thread().unpark();
     }
 
-    fn offer_limits(&self, task: LimitTask) -> bool {
+    fn offer_limits(&self, task: Arc<LimitTask>) -> bool {
         let mut view = self.view.lock().unwrap_or_else(|error| error.into_inner());
         if view.phase != "connected" || self.stopping.load(Ordering::Acquire) {
             return false;
         }
         view.limits.retain(|task| task.attempt.queued());
-        view.limits.push_back(Arc::new(task));
+        view.limits.push_back(task);
         drop(view);
         self.thread.thread().unpark();
         true
@@ -768,6 +852,9 @@ mod tests {
         let other_db = ConnectionSettings::parse("127.0.0.1:102", 0, 1, 8, 250, 2500).unwrap();
         links
             .targets
+            .insert(1, Target::new(Ok(same_db.clone()), true));
+        links
+            .targets
             .insert(2, Target::new(Ok(same_db.clone()), false));
         assert!(links.limit_config_busy(10));
         assert!(!links.limit_config_busy(11));
@@ -781,15 +868,34 @@ mod tests {
         assert!(!links.limit_profile_busy(None, Some(&other_db)));
 
         let check_edits = || {
-            for method in ["plc.torque_config_save", "develop.factory_update_protocol"] {
-                let error = crate::check_plc_limit_edit(
-                    &crate::LimitLayoutCoordination::default(),
+            let coordination = crate::LimitLayoutCoordination::default();
+            assert_eq!(
+                crate::check_plc_limit_edit(
+                    &coordination,
                     &links,
-                    method,
-                    &json!({"plc_id":"3"}),
-                )
-                .unwrap_err();
-                assert_eq!(error, crate::plc_limit_busy());
+                    "develop.factory_update_protocol",
+                    &json!({}),
+                ),
+                Err(crate::plc_limit_busy())
+            );
+            for id in [
+                json!("1"),
+                json!(" 1 \t"),
+                json!(1),
+                json!("3"),
+                json!(" 3 \t"),
+                json!(3),
+            ] {
+                assert_eq!(
+                    crate::check_plc_limit_edit(
+                        &coordination,
+                        &links,
+                        "plc.torque_config_save",
+                        &json!({"plc_id":id}),
+                    ),
+                    Err(crate::plc_limit_busy()),
+                    "torque save ID: {id}"
+                );
             }
         };
         check_edits(); // queued
@@ -975,6 +1081,198 @@ mod tests {
             links.limits.status(10, Some("manual"))["job"]["phase"],
             "published"
         );
+    }
+
+    fn assert_new_binding_delivery(healthy_peer: bool) {
+        use crate::{
+            apply_plc_changes, check_plc_limit_edit, config_plc, prepare_plc_limits, LimitDelivery,
+            LimitLayoutCoordination, PlcChange,
+        };
+        use std::{net::TcpListener, sync::mpsc};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.db");
+        let host = listener.local_addr().unwrap().to_string();
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch(
+            "CREATE TABLE managed_audio_input_table(hardware_id INTEGER PRIMARY KEY);
+             CREATE TABLE users_table(user_name TEXT,access_level TEXT,password TEXT);
+             CREATE TABLE test_config_table(config_id INTEGER PRIMARY KEY,plc_id INTEGER,config_name TEXT);
+             CREATE TABLE channel_config_table(channel_config_id INTEGER PRIMARY KEY,config_id INTEGER,channel_index INTEGER);
+             CREATE TABLE test_config_ai_binding_table(config_id INTEGER);
+             CREATE TABLE plc_table(id INTEGER PRIMARY KEY,plc_name TEXT,plc_ip TEXT,
+                plc_rack INTEGER,plc_slot INTEGER,plc_db_number INTEGER,plc_poll_interval_ms INTEGER,
+                plc_reconnect_interval_ms INTEGER,plc_open_state INTEGER);
+             CREATE TABLE plc_field_offset_table(plc_id INTEGER PRIMARY KEY,res_error_code_offset TEXT,res_spl_limit_up_offset TEXT);
+             INSERT INTO test_config_table VALUES(10,NULL,'Model');
+             INSERT INTO plc_field_offset_table VALUES(1,'10.0','34.0');",
+        ).unwrap();
+        db.execute(
+            "INSERT INTO plc_table VALUES(1,'PLC',?1,0,1,7,200,3000,1)",
+            [&host],
+        )
+        .unwrap();
+        let resources = Arc::default();
+        let mut standby = crate::develop_plc_standby::Standby::new(Arc::clone(&resources));
+        standby.start_session();
+        let selection = json!({"selections":[{"config_id":"10"}]});
+        let initial_deadline = Instant::now() + Duration::from_secs(3);
+        while standby.snapshot(&path, &selection).unwrap()["rows"][0]["phase"] != "unbound" {
+            assert!(
+                Instant::now() < initial_deadline,
+                "initial catalog did not load"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        let settings = ConnectionSettings::parse(&host, 0, 1, 7, 200, 3000).unwrap();
+        assert_eq!(standby.links().operator_phase(1, &settings), "unchecked");
+
+        let (allow_handshake, handshake_gate) = mpsc::channel();
+        let peer = thread::spawn(move || {
+            use std::io::{Read, Write};
+            let accept_deadline = Instant::now() + Duration::from_secs(6);
+            listener.set_nonblocking(true).unwrap();
+            let (mut stream, _) = loop {
+                match listener.accept() {
+                    Ok(peer) => break peer,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        assert!(Instant::now() < accept_deadline, "standby never connected");
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(error) => panic!("accept: {error}"),
+                }
+            };
+            handshake_gate.recv_timeout(Duration::from_secs(5)).unwrap();
+            if !healthy_peer {
+                return; // TCP was reachable, but the peer disconnected before negotiation.
+            }
+            stream.set_nonblocking(false).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            stream
+                .set_write_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut exchange = |reply: &[u8]| {
+                let mut header = [0; 4];
+                stream.read_exact(&mut header).unwrap();
+                let mut body = vec![0; usize::from(u16::from_be_bytes([header[2], header[3]])) - 4];
+                stream.read_exact(&mut body).unwrap();
+                stream
+                    .write_all(&[3, 0, 0, (reply.len() + 4) as u8])
+                    .unwrap();
+                stream.write_all(reply).unwrap();
+                body
+            };
+            assert_eq!(exchange(&[9, 0xd0, 0, 1, 0, 7, 0, 0xc0, 1, 10])[1], 0xe0);
+            assert_eq!(
+                exchange(&[
+                    2, 0xf0, 0x80, 0x32, 3, 0, 0, 0, 1, 0, 8, 0, 0, 0, 0, 0xf0, 0, 0, 1, 0, 1, 1,
+                    224
+                ])[13],
+                0xf0
+            );
+            let write = exchange(&[
+                2, 0xf0, 0x80, 0x32, 3, 0, 0, 0, 2, 0, 2, 0, 1, 0, 0, 5, 1, 0xff,
+            ]);
+            assert_eq!(
+                &write[13..],
+                &[
+                    5, 1, 0x12, 0x0a, 0x10, 2, 0, 4, 0, 7, 0x84, 0, 1, 16, 0, 4, 0, 32, 0xbf, 0x80,
+                    0, 0
+                ]
+            );
+        });
+        let coord = Arc::new(LimitLayoutCoordination::default());
+        let (tx, rx) = mpsc::channel();
+        let before =
+            config_plc::call_develop("config.plc_status", &path, &json!({"config_id":"10"}))
+                .unwrap();
+        let params = json!({"config_id":"10","plc_id":"1","revision":before["revision"]});
+        check_plc_limit_edit(&coord, standby.links(), "config.update_plc", &params).unwrap();
+        let mutation = coord.reserve_mutation();
+        let reservation = coord.reserve_prep();
+        let saved = config_plc::call_develop("config.update_plc", &path, &params).unwrap();
+        assert_eq!(saved["changed"], true);
+        mutation.settle(true, || {
+            tx.send((1, PlcChange::LimitLayoutChanged(None))).unwrap()
+        });
+        let delivery = LimitDelivery::prepare(reservation, || {
+            prepare_plc_limits(&resources, &path, 10, None, dir.path())
+        });
+        tx.send((
+            1,
+            PlcChange::automatic_limits("config.update_plc", true, 10, delivery),
+        ))
+        .unwrap();
+        apply_plc_changes(standby.links_mut(), &rx, Some(1));
+        standby.invalidate_catalog();
+        let receipt = |standby: &crate::develop_plc_standby::Standby| {
+            standby.links().limits.status(10, None)["job"].clone()
+        };
+        assert_eq!(
+            receipt(&standby)["phase"],
+            "queued",
+            "binding delivery arrived before standby refresh"
+        );
+        assert_eq!(coord.in_flight_limit_preps.load(Ordering::Acquire), 0);
+        assert_eq!(
+            check_plc_limit_edit(
+                &coord,
+                standby.links(),
+                "develop.factory_update_protocol",
+                &json!({})
+            ),
+            Err(crate::plc_limit_busy())
+        );
+        let deadline = Instant::now() + Duration::from_secs(6);
+        while standby.links().operator_phase(1, &settings) != "connecting" {
+            standby.maintain();
+            assert!(
+                Instant::now() < deadline,
+                "committed target never reached the catalog"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(receipt(&standby)["phase"], "queued");
+        allow_handshake.send(()).unwrap();
+        let job = loop {
+            // The backend drives the handoff; the UI need not poll standby again.
+            standby.maintain();
+            let job = receipt(&standby);
+            if job["phase"] != "queued" && job["phase"] != "writing" {
+                break job;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "binding delivery never settled: {job}"
+            );
+            thread::sleep(Duration::from_millis(10));
+        };
+        let expected_phase = if healthy_peer { "published" } else { "offline" };
+        assert_eq!(job["phase"], expected_phase, "{job}");
+        assert_eq!(job["acknowledged"], usize::from(healthy_peer));
+        // Publishing marks the receipt just before the worker clears its active slot.
+        while standby.links().any_limit_busy() {
+            assert!(
+                Instant::now() < deadline,
+                "binding delivery left busy work behind"
+            );
+            thread::yield_now();
+        }
+        standby.shutdown();
+        peer.join().unwrap();
+    }
+
+    #[test]
+    fn plc_binding_delivery_waits_for_new_standby_target_and_socket() {
+        assert_new_binding_delivery(true);
+    }
+
+    #[test]
+    fn plc_binding_delivery_settles_offline_when_new_peer_disconnects() {
+        assert_new_binding_delivery(false);
     }
 
     #[test]

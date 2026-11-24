@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use serde_json::{json, Value};
 
+use crate::develop_plc_layout::{installed_declarations, validate_config_binding};
 use crate::plc_profile::{LimitWriteOutcome, LimitWritePlan, LimitWriteStatus};
 
 type Error = (&'static str, String);
@@ -32,21 +33,30 @@ pub(crate) fn prepare(
     if let Some(revision) = revision {
         crate::config_plc::check_revision(&tx, config_id, revision)?;
     }
-    let develop = crate::database::uses_managed_audio_input(&tx)
-        .map_err(|detail| ("PLC_LIMIT_CONFIG", detail))?;
-    let plan = crate::plc_limit_values::load(&tx, config_id)
-        .and_then(|values| {
-            values
-                .map(|values| {
-                    if develop {
-                        LimitWritePlan::load_develop(&tx, values, protocol_dir)
-                    } else {
-                        LimitWritePlan::load(&tx, values)
-                    }
-                })
-                .transpose()
+    let invalid = |detail| ("PLC_LIMIT_CONFIG", detail);
+    let develop = crate::database::uses_managed_audio_input(&tx).map_err(invalid)?;
+    let values = crate::plc_limit_values::load(&tx, config_id).map_err(invalid)?;
+    let declarations = if develop {
+        let declarations = installed_declarations(protocol_dir).map_err(invalid)?;
+        // A declaration naming this config is stale even when the new binding is NULL.
+        validate_config_binding(
+            &tx,
+            &declarations,
+            config_id,
+            values.as_ref().map(|v| v.plc_id),
+        )
+        .map_err(invalid)?;
+        Some(declarations)
+    } else {
+        None
+    };
+    let plan = values
+        .map(|values| match &declarations {
+            Some(declarations) => LimitWritePlan::load_develop(&tx, values, declarations),
+            None => LimitWritePlan::load(&tx, values),
         })
-        .map_err(|detail| ("PLC_LIMIT_CONFIG", detail))?;
+        .transpose()
+        .map_err(invalid)?;
     tx.commit().map_err(db_error)?;
     Ok(plan)
 }
@@ -509,6 +519,38 @@ mod tests {
         let job = &links.limits.status(10, Some("corrupt"))["job"];
         assert_eq!(job["phase"], "failed");
         assert_eq!(job["error_code"], "PLC_LIMIT_CONFIG");
+    }
+
+    #[test]
+    fn plc_unbinding_with_an_installed_declaration_settles_manual_and_automatic_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, db) = plc_fixture(dir.path());
+        install(dir.path(), &[declaration("10", "1")]);
+        let prepare = || prepare(&Arc::default(), &path, 10, None, Some(dir.path()));
+        assert!(matches!(prepare(), Ok(Some(_))));
+        db.execute(
+            "UPDATE test_config_table SET plc_id=NULL WHERE config_id=10",
+            [],
+        )
+        .unwrap();
+
+        let mut links = crate::plc_link::IdleLinks::new_develop_controlled(Arc::default());
+        let (attempt, _) = links.limits.manual(10, "unbound").unwrap();
+        links.offer_limits(attempt, prepare());
+        links.apply_automatic_limits(10, prepare());
+        for request in [Some("unbound"), None] {
+            let job = &links.limits.status(10, request)["job"];
+            assert_eq!(job["phase"], "failed", "receipt for {request:?}: {job}");
+            assert_eq!(
+                job["error_code"], "PLC_LIMIT_CONFIG",
+                "receipt for {request:?}: {job}"
+            );
+            assert!(job["detail"].as_str().unwrap().contains("不一致"));
+            assert_eq!(job["acknowledged"], 0);
+        }
+        install(dir.path(), &[declaration("20", "2")]);
+        links.apply_automatic_limits(10, prepare());
+        assert!(links.limits.status(10, None)["job"].is_null());
     }
 
     #[test]

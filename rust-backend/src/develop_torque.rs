@@ -6,7 +6,7 @@ use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBe
 use serde_json::{json, Value};
 
 use crate::database;
-use crate::develop_plc_layout::{contract_for_plc, installed_declarations, torque_range};
+use crate::develop_plc_layout::torque_range;
 use crate::plc_profile;
 use crate::plc_transport::PlcTransport;
 
@@ -233,20 +233,24 @@ pub(crate) fn config_get(path: &Path, params: &Value) -> Result<Value> {
     }))
 }
 
-pub(crate) fn config_save(
-    path: &Path,
-    params: &Value,
-    protocol_dir: Option<&Path>,
-) -> Result<Value> {
+pub(crate) fn config_save_plc_id(params: &Value) -> Result<i64> {
     let obj = params
         .as_object()
         .ok_or(("INVALID_ARGUMENT", "扭矩配置参数无效".into()))?;
-    let plc_id = parse_plc_id(obj.get("plc_id").unwrap_or(&Value::Null))?;
-    let enabled = obj
+    parse_plc_id(obj.get("plc_id").unwrap_or(&Value::Null))
+}
+
+pub(crate) fn config_save(
+    path: &Path,
+    plc_id: i64,
+    params: &Value,
+    protocol_dir: Option<&Path>,
+) -> Result<Value> {
+    let enabled = params
         .get("enabled")
         .and_then(Value::as_bool)
         .ok_or(("INVALID_ARGUMENT", "enabled 必须为布尔值".into()))?;
-    let raw_offset = match obj.get("torque_offset") {
+    let raw_offset = match params.get("torque_offset") {
         None | Some(Value::Null) => None,
         Some(Value::String(text)) => {
             let trimmed = text.trim();
@@ -527,15 +531,13 @@ fn check_no_plc_field_overlap(
         return Ok(());
     }
     let invalid = |detail| ("INVALID_ARGUMENT", detail);
-    let declarations = installed_declarations(protocol_dir).map_err(invalid)?;
-    let contract = contract_for_plc(tx, plc_id, &declarations).map_err(invalid)?;
+    let develop = database::uses_managed_audio_input(tx).map_err(db_error)?;
+    let layout = plc_profile::EditorLayout::load(tx, develop, Some(plc_id), protocol_dir)
+        .map_err(invalid)?;
     let offsets = plc_profile::saved_offsets(tx, plc_id, true).map_err(db_error)?;
-    plc_profile::check_develop_torque(
-        |name| offsets.get(name).map(String::as_str),
-        contract,
-        torque_byte,
-    )
-    .map_err(invalid)
+    layout
+        .check_torque(|name| offsets.get(name).map(String::as_str), torque_byte)
+        .map_err(invalid)
 }
 
 fn db_error(error: impl std::fmt::Display) -> RpcError {
@@ -642,6 +644,7 @@ mod tests {
         ] {
             let error = config_save(
                 &db_path,
+                5,
                 &json!({"plc_id":"5","enabled":true,"torque_offset":offset}),
                 None,
             )
@@ -653,17 +656,18 @@ mod tests {
             );
             config_save(
                 &db_path,
+                5,
                 &json!({"plc_id":"5","enabled":false,"torque_offset":offset}),
                 None,
             )
             .unwrap();
         }
-        config_save(
-            &db_path,
-            &json!({"plc_id":"5","enabled":true,"torque_offset":"120"}),
-            None,
-        )
-        .unwrap();
+        for id in [json!("5"), json!(" 5 \t"), json!(5)] {
+            let params = json!({"plc_id":id,"enabled":true,"torque_offset":"120"});
+            let plc_id = config_save_plc_id(&params).unwrap();
+            let saved = config_save(&db_path, plc_id, &params, None).unwrap();
+            assert_eq!(saved["plc_id"], "5");
+        }
         rule_save(
             &db_path,
             &json!({"rule_type":"model","match_value":"M-100","torque_value":18.5}),

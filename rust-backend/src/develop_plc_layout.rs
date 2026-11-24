@@ -158,6 +158,22 @@ pub(crate) fn installed_declarations(
     result.map_err(|(_, detail)| detail)
 }
 
+pub(crate) fn validate_config_binding(
+    conn: &Connection,
+    declarations: &Declarations,
+    config_id: i64,
+    plc_id: Option<i64>,
+) -> std::result::Result<(), String> {
+    if let Some(station) = declarations.get(&config_id) {
+        if plc_id != Some(station.plc_id)
+            || ConfigIdHistory::read(conn)?.generation(config_id)? != station.generation
+        {
+            return Err(CHANGED.into());
+        }
+    }
+    Ok(())
+}
+
 /// Resolve by physical PLC and also check declarations for configs now bound
 /// to it, so rebinding cannot silently turn a stale declaration into a default.
 pub(crate) fn contract_for_plc(

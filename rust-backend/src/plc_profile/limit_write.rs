@@ -5,15 +5,12 @@ use super::{
     saved_offsets, Address, ConnectionSettings, Field, Mapping, DEFAULT_DB, DEFAULT_POLL_MS,
     DEFAULT_RACK, DEFAULT_RECONNECT_MS, DEFAULT_SLOT, MAX_STRING_CAPACITY,
 };
-use crate::develop_plc_layout::{
-    contract_for_plc, installed_declarations, Declarations, TORQUE_FIELD,
-};
+use crate::develop_plc_layout::{contract_for_plc, Declarations, TORQUE_FIELD};
 use crate::plc_limit_values::LimitValues;
 use crate::plc_transport::{PlcTransport, PlcWriteError};
 use rusqlite::{Connection, Row};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
-use std::path::Path;
 
 const MODEL_FIELD: &str = "res_product_model_offset";
 
@@ -100,9 +97,9 @@ impl LimitWritePlan {
     pub(crate) fn load_develop(
         conn: &Connection,
         values: LimitValues,
-        protocol_dir: Option<&Path>,
+        declarations: &Declarations,
     ) -> Result<Self, String> {
-        Self::load_layout(conn, values, Some(&installed_declarations(protocol_dir)?))
+        Self::load_layout(conn, values, Some(declarations))
     }
 
     fn load_layout(

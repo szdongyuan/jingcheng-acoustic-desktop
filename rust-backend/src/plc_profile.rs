@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::ops::Range;
+use std::path::Path;
 use std::time::Duration;
 
 use rusqlite::{Connection, OptionalExtension, Row};
@@ -15,8 +16,9 @@ pub(crate) use limit_write::{LimitWriteOutcome, LimitWritePlan, LimitWriteStatus
 
 pub(crate) use crate::develop_plc_layout::overlaps;
 use crate::develop_plc_layout::{
-    fits_db, minimum_string_capacity, start_bit_range, DeclaredOutputContract, ErrorEncoding,
-    MAX_DB_BYTE as MAX_BYTE_OFFSET, MAX_STRING_CAPACITY, OUTPUT_SN_NEEDS_INPUT,
+    contract_for_plc, fits_db, installed_declarations, minimum_string_capacity, start_bit_range,
+    DeclaredOutputContract, ErrorEncoding, MAX_DB_BYTE as MAX_BYTE_OFFSET, MAX_STRING_CAPACITY,
+    OUTPUT_SN_NEEDS_INPUT,
 };
 const DEFAULT_PORT: u16 = 102;
 pub(crate) const DEFAULT_RACK: i64 = 0;
@@ -584,12 +586,76 @@ fn read_string_capacity(
     }
 }
 
-pub(crate) fn validate_offsets<'a>(
-    value_at: impl Fn(&'static str) -> Option<&'a str>,
-    torque: Option<u32>,
-) -> Result<(), String> {
-    let mappings = parse_mappings(value_at)?;
-    torque.map_or(Ok(()), |byte| check_torque_mappings(byte, &mappings))
+pub(crate) enum EditorLayout {
+    Legacy,
+    Develop(Option<DeclaredOutputContract>),
+}
+
+impl EditorLayout {
+    pub(crate) fn load(
+        conn: &Connection,
+        develop: bool,
+        plc_id_for_torque_check: Option<i64>,
+        protocol_dir: Option<&Path>,
+    ) -> Result<Self, String> {
+        if !develop {
+            return Ok(Self::Legacy);
+        }
+        // Profile editing without enabled torque can repair a layout; strict
+        // declaration parity is checked at publication and commissioning.
+        let contract = match plc_id_for_torque_check {
+            Some(id) => contract_for_plc(conn, id, &installed_declarations(protocol_dir)?)?,
+            None => None,
+        };
+        Ok(Self::Develop(contract))
+    }
+
+    fn torque_mappings<'a>(
+        &self,
+        value_at: impl Fn(&'static str) -> Option<&'a str>,
+    ) -> Result<Vec<Mapping>, String> {
+        match self {
+            Self::Develop(contract) => develop_mappings(value_at, *contract, false),
+            // Include the persisted speed/testing fields even on legacy DBs.
+            // Use known STRING minimums for torque protection, but keep the
+            // legacy error field a STRING and never consult develop declarations.
+            Self::Legacy => parse_layout(layout_fields(true), value_at, |_, name, kind, _| {
+                Ok((kind, minimum_string_capacity(name)))
+            }),
+        }
+    }
+
+    pub(crate) fn check_torque<'a>(
+        &self,
+        value_at: impl Fn(&'static str) -> Option<&'a str>,
+        byte: u32,
+    ) -> Result<(), String> {
+        check_torque_mappings(byte, &self.torque_mappings(value_at)?)
+    }
+
+    pub(crate) fn validate_profile<'a>(
+        &self,
+        value_at: impl Fn(&'static str) -> Option<&'a str>,
+        torque: Option<u32>,
+    ) -> Result<(), String> {
+        if matches!(self, Self::Legacy) {
+            parse_mappings(&value_at)?;
+            return torque.map_or(Ok(()), |byte| self.check_torque(value_at, byte));
+        }
+        if value_at("res_sn_code_offset").is_some() && value_at("sn_code_offset").is_none() {
+            return Err(OUTPUT_SN_NEEDS_INPUT.into());
+        }
+        let mappings = self.torque_mappings(&value_at)?;
+        if let Some(byte) = torque {
+            check_torque_mappings(byte, &mappings)?;
+        }
+        if value_at("res_testing_signal_offset").is_some()
+            && value_at("res_finish_signal_offset").is_none()
+        {
+            return Err("已配置 PLC 测试中位，需要配置完成位".into());
+        }
+        validate_mappings(&mappings)
+    }
 }
 
 fn parse_mappings<'a>(
@@ -598,26 +664,6 @@ fn parse_mappings<'a>(
     let mappings = parse_address_fields(value_at)?;
     validate_mappings(&mappings)?;
     Ok(mappings)
-}
-
-pub(crate) fn validate_develop_offsets<'a>(
-    value_at: impl Fn(&'static str) -> Option<&'a str>,
-    contract: Option<DeclaredOutputContract>,
-    torque: Option<u32>,
-) -> Result<(), String> {
-    if value_at("res_sn_code_offset").is_some() && value_at("sn_code_offset").is_none() {
-        return Err(OUTPUT_SN_NEEDS_INPUT.into());
-    }
-    let mappings = develop_mappings(&value_at, contract, false)?;
-    if let Some(byte) = torque {
-        check_torque_mappings(byte, &mappings)?;
-    }
-    if value_at("res_testing_signal_offset").is_some()
-        && value_at("res_finish_signal_offset").is_none()
-    {
-        return Err("已配置 PLC 测试中位，需要配置完成位".into());
-    }
-    validate_mappings(&mappings)
 }
 
 fn validate_mappings(mappings: &[Mapping]) -> Result<(), String> {
@@ -632,14 +678,6 @@ fn validate_mappings(mappings: &[Mapping]) -> Result<(), String> {
         return Err("已配置 PLC 结果字段，需要配置完成位".into());
     }
     Ok(())
-}
-
-pub(crate) fn check_develop_torque<'a>(
-    value_at: impl Fn(&'static str) -> Option<&'a str>,
-    contract: Option<DeclaredOutputContract>,
-    byte: u32,
-) -> Result<(), String> {
-    check_torque_mappings(byte, &develop_mappings(value_at, contract, false)?)
 }
 
 fn check_torque_mappings(byte: u32, mappings: &[Mapping]) -> Result<(), String> {
