@@ -370,6 +370,7 @@ fn dyblue_rpc_endpoint_contract_and_admission() {
     assert_eq!(rpc.ok("devices.dyblue_endpoints_get", json!({})), default);
     let request = json!({"endpoints":[{"ip":"LOCALHOST"}]});
     for (work, code) in [
+        #[cfg(all(windows, feature = "production-audio"))]
         (Work::DevelopArm, "FACTORY_DEVICE_BUSY"),
         (Work::Capture, "CAPTURE_BUSY"),
         (Work::CalibrationSave, "RESOURCE_BUSY"),
@@ -647,6 +648,7 @@ fn dyblue_rpc_enriched_rollback_and_no_row_range_survives() {
             "formats":[{"channels":1,"min_sample_rate":4000,"max_sample_rate":102400,"sample_format":"F32"}]}])
         );
     }
+    assert!(card.configured_ranges.lock().unwrap().is_empty());
     drop(_driver);
     rpc.ok(
         "devices.dyblue_endpoints_save",

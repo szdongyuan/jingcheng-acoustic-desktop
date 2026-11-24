@@ -210,7 +210,7 @@ impl Sidecars<'_> {
 
     /// Acquisition must reconcile before checking the native binding: a
     /// journaled managed commit may have advanced the asset's revision first.
-    #[cfg(feature = "production-audio")]
+    #[cfg(any(feature = "production-audio", test))]
     pub(crate) fn binding_and_ranges(
         &self,
         config: &Connection,
@@ -426,7 +426,7 @@ impl RangeState {
         }).collect()))
     }
 
-    #[cfg(feature = "production-audio")]
+    #[cfg(any(feature = "production-audio", test))]
     pub(crate) fn resolve_dyblue_channel_ranges(
         &self,
         asset: &ManagedInputAsset,
