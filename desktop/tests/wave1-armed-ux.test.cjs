@@ -217,22 +217,49 @@ test('capture blocks PLC inventory reads; an initial load failure can be refresh
   });
 });
 
-test('App pauses PLC inventory for live develop capture even while system.status stays idle', async () => {
+test('App pauses PLC inventory for factory and local develop capture while system.status stays idle', async () => {
+  const standby = { ...armed, can_local_capture: true };
   const capturing = { ...armed, can_disarm: false, stations: [{ ...armed.stations[0], phase: 'pending',
     run_id: 'run-7', run_phase: 'capturing' }] };
-  let snapshot = armed;
+  let snapshot = stopped;
+  let localRun = null;
   const reads = [];
+  const savedPoll = Promise.withResolvers();
+  const captureStatus = () => ({ ...(localRun ?? { phase: 'idle' }), runs: localRun ? [localRun] : [] });
   await mount(h(App), {
-    invoke: appBackend(method => method === 'develop.factory_status' ? snapshot : unexpected(method), { plc_settings: true }),
+    invoke: appBackend((method, params) => {
+      switch (method) {
+        case 'develop.factory_status': return snapshot;
+        case 'test.config_choices': return { choices: [config], next_cursor: null, scanned: 1 };
+        case 'test.restore_config_selection': return { choices: [config], missing: [] };
+        case 'develop.capture_status':
+          if (localRun?.phase === 'saved') savedPoll.resolve();
+          return captureStatus();
+        case 'develop.capture_start':
+          assert.equal(snapshot, standby);
+          assert.equal(params.config_id, config.config_id);
+          localRun = { phase: 'capturing', config_id: config.config_id, run_id: 'local-run-7', trigger_source: 'MANUAL' };
+          return captureStatus();
+        default: return unexpected(method);
+      }
+    }, { plc_settings: true, develop_manual_recording: true }),
     invokePlcSettings: async method => {
       assert.equal(method, 'plc.profiles');
-      reads.push(snapshot);
-      if (snapshot === capturing) return { ok: false, error: { code: 'CAPTURE_BUSY', message: '请在录音保存后重试' } };
+      const captureBusy = snapshot === capturing || localRun?.phase === 'capturing';
+      reads.push(captureBusy ? 'capture' : 'standby');
+      if (captureBusy) return { ok: false, error: { code: 'CAPTURE_BUSY', message: '请在录音保存后重试' } };
       return ok({ profiles });
     },
   }, async (doc, _render, tick) => {
     await login(doc, '工程师');
     const nav = doc.querySelector('nav');
+    await click(control(nav, '配置'));
+    await click(control(doc, '选择使用配置'));
+    await click(dialog(doc).querySelector('[data-config-id="7"] input'));
+    await click(control(dialog(doc), '确定'));
+    assert.equal(dialog(doc), null);
+    snapshot = standby;
+    await tick();
     const openPlcHardware = async () => {
       await click(control(nav, '硬件'));
       await click(control(nav, 'PLC硬件'));
@@ -243,7 +270,7 @@ test('App pauses PLC inventory for live develop capture even while system.status
     assert.equal(count(), '工位 2');
     assert.equal(refresh().disabled, false);
     await click(refresh());
-    assert.deepEqual(reads, [armed, armed]);
+    assert.deepEqual(reads, ['standby', 'standby']);
 
     snapshot = capturing;
     await tick();
@@ -253,15 +280,36 @@ test('App pauses PLC inventory for live develop capture even while system.status
     await click(control(nav, '测试'));
     await openPlcHardware();
     assert.equal(count(), '当前不可读取');
-    assert.deepEqual(reads, [armed, armed]);
+    assert.deepEqual(reads, ['standby', 'standby']);
 
-    snapshot = armed;
+    snapshot = standby;
     await tick();
-    assert.deepEqual(reads, [armed, armed, armed]);
+    assert.deepEqual(reads, ['standby', 'standby', 'standby']);
     assert.equal(count(), '工位 2');
     assert.equal(doc.querySelector('.plc-settings [role="alert"]'), null);
     assert.equal(refresh().disabled, false);
     assert.ok(control(doc, '编辑 PLC').disabled, 'armed standby still blocks writes');
+
+    // Starting a local recording leaves the factory snapshot in armed standby.
+    await click(control(nav, '测试'));
+    await click(control(doc, '▷ 开始测试'));
+    assert.equal(localRun?.phase, 'capturing');
+    await openPlcHardware();
+    assert.deepEqual(reads, ['standby', 'standby', 'standby'], 'do not send plc.profiles during local capture');
+    assert.equal(count(), '当前不可读取');
+    assert.ok(refresh().disabled);
+    await click(refresh());
+    assert.deepEqual(reads, ['standby', 'standby', 'standby']);
+
+    await act(async () => {
+      localRun = { ...localRun, phase: 'saved', audio_id: 'local-audio-7' };
+      const timeout = setTimeout(() => savedPoll.reject(new Error('No saved capture status poll')), 3000);
+      try { await savedPoll.promise; } finally { clearTimeout(timeout); }
+    });
+    assert.deepEqual(reads, ['standby', 'standby', 'standby', 'standby'], 'reload automatically after local capture');
+    assert.equal(count(), '工位 2');
+    assert.equal(doc.querySelector('.plc-settings [role="alert"]'), null);
+    assert.equal(refresh().disabled, false);
   });
 });
 

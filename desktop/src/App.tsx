@@ -531,7 +531,7 @@ function App() {
         {page === 'devices' && <DevicesPage section={develop ? 'audio' : 'all'} status={operationalStatus} role={user.role} factoryLocked={factoryLocked}
           onBindingDialogChange={onBindingDialogChange} onCalibrationSettled={refreshStatus} processPlc={processPlc} />}
         {page === 'plc' && <DevicesPage section="plc" status={operationalStatus} role={user.role} factoryLocked={factoryLocked}
-          developPlcCaptureActive={developPlcCaptureActive}
+          developCaptureActive={developPlcCaptureActive || developCaptureSession.anyActive}
           plcProduction={developFactorySupported && <DevelopPlcProductionControls factory={developFactory} configs={selectedConfigs}
             canConnect={canReadSelection && !selectionPersistence.restoring && !exportActive && !bindingActive && !configDialogActive}
             canDisconnect={!loggingOut} canSyncLimits={maintenanceRole && status?.capabilities?.plc_limit_sync === true} observation={standbyView} />}
