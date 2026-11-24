@@ -155,9 +155,10 @@ class SimulatorTests(unittest.TestCase):
             self.assertLess(int(data.command(f"READBUF2 {DEVICE} 12")), 0)
             for invalid_mask in ["203", "00000003", "00000205", "00000207"]:
                 self.assertLess(int(data.open(invalid_mask)), 0)
+            # The server starts its pacing clock during OPEN2, before the reply.
+            start = time.monotonic()
             self.assertEqual(data.open("00000203"), b"0\n")
             self.assertLess(int(data.command(f"READBUF2 {DEVICE} 13")), 0)
-            start = time.monotonic()
             # Split a sine period across replies to catch an accidental phase reset.
             frames = data.block(255 * 12, b"00000203", 2) + data.block(257 * 12, b"00000203", 2)
             self.assertGreaterEqual(time.monotonic() - start, 0.105)  # 512/4000 s
@@ -239,6 +240,25 @@ class SimulatorTests(unittest.TestCase):
             self.assertGreaterEqual(max(samples), 1.0)
             self.assertLessEqual(min(samples), -1.0)
             self.assertLess(max(map(abs, samples)), 1.000001)
+
+    def test_clip_rejects_unrepresentable_range_until_reconfigured(self):
+        ready = self.start("--fault-mode", "clip", "--channel-scales", "1:1000000")
+        with self.connect(ready) as control, self.connect(ready) as data:
+            self.assertEqual(control.read("INPUT voltage0 InputRange"), "10")
+            self.assertLess(int(data.open("00000201")), 0)  # ADC tops out at 8.388607 V
+            self.assertEqual(control.write("INPUT voltage0 InputRange", b"5"), 1)
+            self.assertEqual(data.open("00000201"), b"0\n")
+            frames = data.block(8 * 16, b"00000201", 1)
+            samples = [adc_voltage(word, 1e-6) / 5 for word, _ in frames]
+            self.assertGreaterEqual(max(samples), 1.0)
+            self.assertLessEqual(min(samples), -1.0)
+
+    def test_clip_validates_each_enabled_channel_but_not_inactive_channels(self):
+        ready = self.start("--fault-mode", "clip", "--channels", "2", "--channel-ranges", "5,10",
+                           "--channel-scales", "1:1000000")
+        with self.connect(ready) as data:
+            self.assertLess(int(data.open("00000203")), 0)  # only the second channel is invalid
+            self.assertEqual(data.open("00000201"), b"0\n")
 
     def test_invalid_cli_options_exit_before_publishing_ready(self):
         for args in [("--channels", "9"), ("--channels", "2", "--channel-rms-v", "0.1,0.2,0.3"),

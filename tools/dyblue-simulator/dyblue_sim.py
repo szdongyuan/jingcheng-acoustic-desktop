@@ -164,9 +164,14 @@ class Card:
             for channels in range(1, self.options.channels + 1):
                 if mask == f"{DIN1 | ((1 << channels) - 1):08x}".encode("ascii"):
                     ranges = [float(self.attributes[self.channel_key(k, b"InputRange")]) for k in range(channels)]
+                    if self.options.fault_mode == "clip" and any(
+                        MAX_WORD * (mult / div) < range_v
+                        for range_v, (mult, div) in zip(ranges, self.options.channel_scales)
+                    ):
+                        return -errno.ERANGE, None
                     rate = int(self.attributes[(b"SamplingFrequency",)])
-                    return Capture(self.options, mask, rate, ranges)
-            return None
+                    return 0, Capture(self.options, mask, rate, ranges)
+            return -errno.EINVAL, None
 
 
 class Capture:
@@ -268,8 +273,8 @@ class Session(socketserver.StreamRequestHandler):
                     if capture is not None:
                         self.reply_int(-errno.EBUSY)
                     else:
-                        capture = card.open(args[1].lower())
-                        self.reply_int(0 if capture else -errno.EINVAL)
+                        status, capture = card.open(args[1].lower())
+                        self.reply_int(status)
                 elif command == b"READBUF2" and capture is not None and len(args) == 1 and args[0].isdigit():
                     packet, dropped = capture.read(decimal(args[0]))
                     if packet:

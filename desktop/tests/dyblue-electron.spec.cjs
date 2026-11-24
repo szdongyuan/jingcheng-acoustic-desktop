@@ -59,6 +59,16 @@ with closing(sqlite3.connect(Path(sys.argv[1]).as_uri() + '?mode=ro', uri=True))
   return { ...JSON.parse(published), files: fs.readdirSync(path.join(data, 'run_results')).sort() };
 }
 
+function runTerminal(env, data, runId) {
+  return JSON.parse(python(env, `
+import json, sqlite3, sys
+from contextlib import closing
+from pathlib import Path
+with closing(sqlite3.connect(Path(sys.argv[1]).as_uri() + '?mode=ro', uri=True)) as db:
+    print(json.dumps(db.execute('SELECT state, terminal_code FROM run WHERE run_id = ?', (sys.argv[2],)).fetchone()))
+`, path.join(data, 'run_v2.db'), runId));
+}
+
 async function runSimulator(root, env, sims, fault = 'none') {
   const readyFile = path.join(root, `ready-${fault.replace(':', '-')}.json`);
   const child = spawn('python', [simulator, '--host', '127.0.0.1', '--port', '0', '--ready-file', readyFile,
@@ -313,6 +323,18 @@ test('real Dyblue calibration, saved SPL, in-flight TCP drop and offline rescan'
       await button(nav(page), '测试').click();
     }
 
+    async function waitForIncompleteCapture() {
+      let active;
+      await expect.poll(async () => {
+        active = await captureStatus();
+        return {
+          phase: active.phase,
+          incompletePrefix: active.received_frames > 0 && active.received_frames < active.target_frames,
+        };
+      }, { intervals: [20, 40, 50], timeout: 4000 }).toEqual({ phase: 'capturing', incompletePrefix: true });
+      return active;
+    }
+
     async function expectFault(started, previousRunId) {
       await expect(panel.getByText('录音未完成', { exact: true })).toBeVisible();
       const error = panel.getByRole('alert');
@@ -328,38 +350,43 @@ test('real Dyblue calibration, saved SPL, in-flight TCP drop and offline rescan'
       await expect(completed).toHaveCount(observed.completedBeforeDrop);
       await expect(completed).toContainText('SN：DYBLUE-GOOD');
       expect(publishedResults(env, data)).toEqual(saved);
-      return { runId: failed.run_id, elapsedMs, detail, completedCount: await completed.count() };
+      return {
+        runId: failed.run_id, elapsedMs, detail, completedCount: await completed.count(),
+        receivedFrames: failed.received_frames,
+      };
     }
 
-    await test.step('Drop the data socket after exactly 256 wire frames without saving a result', async () => {
-      const dropping = await runSimulator(root, env, sims, 'drop_after_frames:256');
+    await test.step('Drop the data socket during recording without saving a result', async () => {
+      // 500 ms at 51,200 Hz allows the recording window to attach before dropping.
+      const dropFrames = 25_600;
+      const dropping = await runSimulator(root, env, sims, `drop_after_frames:${dropFrames}`);
       expect(dropping.port).not.toBe(normal.port);
       await pointTo(dropping);
-      await workorder(page, 'DYBLUE-DROP-256');
+      await workorder(page, 'DYBLUE-DROP-SIMULATED');
       expect(dropping.output).not.toContain('dropped data connection');
       const started = Date.now();
       await start.click();
-      await expect.poll(() => dropping.output).toContain('dropped data connection after 256 frames');
-      observed.drop256 = await expectFault(started, goodRun.run_id);
+      const active = await waitForIncompleteCapture();
+      await expect.poll(() => dropping.output).toContain(`dropped data connection after ${dropFrames} frames`);
+      const failed = await expectFault(started, goodRun.run_id);
+      expect(failed.runId).toBe(active.run_id);
+      expect(failed.receivedFrames).toBeGreaterThanOrEqual(active.received_frames);
+      expect(failed.receivedFrames).toBeLessThan(active.target_frames);
+      expect(failed.receivedFrames).toBeLessThanOrEqual(dropFrames);
+      expect(runTerminal(env, data, failed.runId)).toEqual(['FAILED', 'CAPTURE_FAILED']);
+      observed.simulatorDrop = { wireFrames: dropFrames, activeReceivedFrames: active.received_frames, ...failed };
       await dropping.stop();
     });
 
-    await test.step('Disconnect a recording with a proven in-flight prefix, then rescan offline', async () => {
-      // 256 frames (5 ms) can expire before the app attaches its recording
-      // window to the resident stream. Also test a definite mid-window drop.
+    await test.step('Disconnect an active recording manually, then rescan offline', async () => {
       await pointTo(normal);
       await workorder(page, 'DYBLUE-DROP-ACTIVE');
       await start.click();
-      let active;
-      await expect.poll(async () => {
-        active = await captureStatus();
-        return active.phase === 'capturing' && active.received_frames > 0;
-      }, { intervals: [25, 50, 100], timeout: 4000 }).toBe(true);
-      expect(active.received_frames).toBeLessThan(active.target_frames);
+      const active = await waitForIncompleteCapture();
       observed.framesBeforeDisconnect = active.received_frames;
       const started = Date.now();
       await normal.stop();
-      observed.activeDrop = await expectFault(started, observed.drop256.runId);
+      observed.activeDrop = await expectFault(started, observed.simulatorDrop.runId);
       expect(observed.activeDrop.runId).toBe(active.run_id);
 
       const offlineHardware = await openHardware(page);
