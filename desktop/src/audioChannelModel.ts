@@ -77,7 +77,7 @@ export const STANDARD_SAMPLE_RATES = [
 export const DYBLUE_RANGE_OPTIONS_V = [10, 5, 2.5, 1, 0.5, 0.1, 0.02] as const;
 export const DYBLUE_DEFAULT_RANGE_V = 10;
 export const DYBLUE_DEFAULT_SAMPLE_RATE = 51200;
-export const DYBLUE_SAMPLE_RATES = [4000, 8000, 12000, 16000, 20000, 22050, 24000, 32000, 40000, 44100, 48000, 51200, 64000, 80000, 96000, 102400] as const;
+export const DYBLUE_SAMPLE_RATES = [8000, 12800, 16000, 20480, 25600, 32000, 44100, 48000, 51200, 96000, 102400] as const;
 export const WORKBENCH_STORAGE_KEY = 'jc-develop-channel-workbench:v1';
 
 export function emptyWorkbench(): WorkbenchDocument {

@@ -24,7 +24,7 @@ after(() => server?.close());
 const rpc = Object.fromEntries(['managed_inputs', 'channel_workbench_get', 'channel_workbench_save', 'native_binding',
   'bind_native_input', 'enumerate', 'register_managed_input', 'rename_managed_input', 'save_managed_calibration',
   'remove_managed_input', 'calibration_start', 'dyblue_endpoints_get', 'dyblue_endpoints_save'].map(key => [key, `devices.${key}`]));
-const rates = [4000, 8000, 12000, 16000, 20000, 22050, 24000, 32000, 40000, 44100, 48000, 51200, 64000, 80000, 96000, 102400];
+const rates = [8000, 12800, 16000, 20480, 25600, 32000, 44100, 48000, 51200, 96000, 102400];
 const ranges = [10, 5, 2.5, 1, 0.5, 0.1, 0.02];
 const repairOnly = '量程变更已同步至磁盘，其余修改未确认，已加载最新状态';
 const ok = value => ({ ok: true, value });
@@ -221,6 +221,21 @@ test('managed hardware replies preserve deterministic and lost-ack errors throug
   }
 });
 
+test('managed hardware fails closed without the structured bridge even when generic invoke is available', async () => {
+  const legacy = store();
+  await withDom({ invoke: async (method, params) => (await legacy.dispatch(method, params)).value }, async (doc, render) => {
+    const reply = await backend.invokeManagedHardwareReply(rpc.managed_inputs);
+    assert.equal(reply.ok, false);
+    assert.equal(reply.error.code, 'BACKEND_UNAVAILABLE');
+    assert.equal(reply.error.requestMayHaveBeenSent, false);
+    await assert.rejects(hardware.loadStoredWorkbenchStrict(), { code: 'BACKEND_UNAVAILABLE' });
+    await render(h(hardware.DevelopManagedInputs, base));
+    assert.match(doc.body.textContent, /读取采集硬件失败.*桥接不可用/);
+    assert.equal(button(doc, '新增输入').disabled, true);
+    assert.deepEqual(legacy.calls, []);
+  });
+});
+
 test('strict workbench helpers reject bad reads and writes without adopting the display cache', async () => {
   const adopted = [];
   let reply = reject('STORAGE_ERROR');
@@ -230,7 +245,7 @@ test('strict workbench helpers reject bad reads and writes without adopting the 
     localStorage.setItem(model.WORKBENCH_STORAGE_KEY, JSON.stringify(stale));
     await assert.rejects(hardware.loadStoredWorkbenchStrict(), { code: 'STORAGE_ERROR' });
     reply = ok(null);
-    await assert.rejects(hardware.loadStoredWorkbenchStrict(), /工作台/);
+    await assert.rejects(hardware.loadStoredWorkbenchStrict(), { code: 'INVALID_REPLY', message: /工作台/ });
     reply = ok({ version: 1, rows: [null], known_hardware_ids: [] });
     await assert.rejects(hardware.loadStoredWorkbenchStrict(), /工作台/);
     reply = reject('INVALID_ARGUMENT');
@@ -301,9 +316,16 @@ test('endpoint dialog limits drafts to 16 and duplicate DNS names ignore case an
   });
 });
 
-test('Dyblue uses the requested rate options, registers at 51200, and switches physical channel range and sensitivity', async () => {
+test('Dyblue uses the exact specified rates within the device format bounds', () => {
+  assert.deepEqual(model.DYBLUE_SAMPLE_RATES, rates);
   assert.deepEqual(model.supportedRatesForDevice(device(), 2), rates);
   assert.deepEqual(model.supportedRatesForDevice(device(), 3), []);
+  const bounded = device();
+  Object.assign(bounded.formats[0], { min_sample_rate: 12800, max_sample_rate: 51200 });
+  assert.deepEqual(model.supportedRatesForDevice(bounded, 1), [12800, 16000, 20480, 25600, 32000, 44100, 48000, 51200]);
+});
+
+test('Dyblue registers at 51200 and switches physical channel range and sensitivity', async () => {
   const s = store({ inputs: [], disk: workbench([row('网络', null)], []) });
   s.overrides[rpc.register_managed_input] = (_p, normal) => {
     const res = normal(); const a = res.value.managed_input;
@@ -372,9 +394,9 @@ test('structured inventory requires the exact managed input envelope before read
   });
 });
 
-test('refresh rejects a strict GET failure without saving or making cached rows editable', async () => {
+for (const reply of [reject('STORAGE_ERROR'), ok(null)]) test(`refresh rejects ${reply.ok ? 'a null strict GET' : 'a strict GET failure'} without saving or making cached rows editable`, async () => {
   const s = store();
-  s.overrides[rpc.channel_workbench_get] = () => reject('STORAGE_ERROR');
+  s.overrides[rpc.channel_workbench_get] = () => reply;
   await withDom({ invokeManagedHardware: s.dispatch }, async (doc, render) => {
     const stale = workbench([row('旧缓存', null)]);
     localStorage.setItem(model.WORKBENCH_STORAGE_KEY, JSON.stringify(stale));
@@ -538,6 +560,67 @@ for (const mutation of ['rename', 'calibrate']) test(`enriched ${mutation} reply
     assert.ok(Math.abs(s.disk.rows[0].sensitivity_mv_pa - sens) < 1e-8);
   });
 });
+
+for (const recovery of ['restored', 'still switched', 'different known IDs', 'unreadable', 'rejected']) {
+  test(`rate rollback verifies workbench restoration before cleaning up aliases (${recovery})`, async () => {
+    const prev = workbench([row('主麦', '5', { full_scale_v_peak: 2.5, sensitivity_mv_pa: 50 }),
+      row('副麦', '5', { physical_channel: 2, full_scale_v_peak: 0.5 })]);
+    const s = store({ inputs: [asset({ channels: [channel(0, 2.5, 50), channel(1, 0.5)] })], disk: prev });
+    s.overrides[rpc.remove_managed_input] = (p, normal) => p.hardware_id === '5' ? reject('MANAGED_INPUT_IN_USE') : normal();
+    let switchedDoc;
+    let stagedAssets;
+    let stagedBindings;
+    s.overrides[rpc.channel_workbench_save] = (p, normal) => {
+      if (p.rows.every(row => row.hardware_id === '6')) {
+        switchedDoc = structuredClone(normal().value);
+        return ok(switchedDoc);
+      }
+      assert.deepEqual(p, prev, 'the rollback must attempt to restore the exact original document');
+      stagedAssets = structuredClone(s.assets);
+      stagedBindings = structuredClone(s.bindings);
+      if (recovery === 'rejected') return reject('STORAGE_ERROR');
+      if (recovery !== 'still switched') normal();
+      if (recovery === 'different known IDs') s.disk.known_hardware_ids.push('6');
+      if (recovery === 'unreadable') s.overrides[rpc.channel_workbench_get] = () => reject('STORAGE_ERROR');
+      return timeout();
+    };
+
+    await mount(s, async (doc, show) => {
+      const start = s.calls.length;
+      await edit(field(doc, '主麦采样率'), 48000);
+      assert.equal(s.count(rpc.channel_workbench_save), 2, 'never retry the restore write');
+      assert.ok(switchedDoc && stagedAssets && stagedBindings);
+      const rollbackCalls = s.calls.slice(start);
+      const restoreAt = rollbackCalls.findLastIndex(c => c.method === rpc.channel_workbench_save);
+      assert.deepEqual(rollbackCalls[restoreAt - 1], { method: rpc.remove_managed_input, params: {
+        hardware_id: '5', expected_hardware_revision: '1',
+      } });
+      const afterRestore = rollbackCalls.slice(restoreAt + 1);
+      if (recovery === 'restored') {
+        assert.deepEqual(afterRestore.map(c => c.method), [rpc.channel_workbench_get, rpc.remove_managed_input,
+          rpc.rename_managed_input, rpc.native_binding, rpc.bind_native_input, rpc.managed_inputs,
+          rpc.channel_workbench_get, rpc.native_binding]);
+        assert.deepEqual([...s.assets.keys()], ['5']);
+        assert.equal(s.assets.get('5').alias, '主麦');
+        assert.equal(s.bindings.get('5').binding_revision, '8');
+        assert.match(doc.body.textContent, /已恢复原设备/);
+        await show({ refresh: 1 });
+        assert.deepEqual(s.disk, prev);
+        assert.deepEqual(cache(), prev);
+        assert.equal(s.count(rpc.channel_workbench_save), 2, 'reload does not materialize staging rows');
+        assert.equal(doc.querySelectorAll('tbody tr:not(.audio-blank-row)').length, prev.rows.length);
+        assert.equal(field(doc, '主麦采样率').value, '51200');
+      } else {
+        assert.deepEqual(afterRestore.map(c => c.method), recovery === 'rejected' ? [] : [rpc.channel_workbench_get]);
+        assert.deepEqual(s.assets, stagedAssets);
+        assert.deepEqual(s.bindings, stagedBindings);
+        assert.match(doc.body.textContent, /切换采样率结果未确认/);
+        assert.deepEqual(cache(), recovery === 'unreadable' ? switchedDoc : s.disk);
+        assert.equal(field(doc, '主麦采样率').value, recovery === 'different known IDs' ? '51200' : '48000');
+      }
+    });
+  });
+}
 
 for (const mode of ['in-use', 'rename-reject', 'save-reject', 'save-lost-old', 'save-lost-new', 'save-unreadable',
   'remove-reject', 'remove-ok-cleanup-pending', 'remove-lost-present', 'remove-lost-deleted', 'remove-uncertain', 'remove-unreadable']) {

@@ -112,8 +112,8 @@ function validAsset(asset: ManagedInput | undefined): asset is ManagedInput {
 }
 
 async function loadInventory(): Promise<ManagedInput[]> {
-  const reply = await invokeManagedHardware<{ source: string; inputs: ManagedInput[] }>('devices.managed_inputs');
-  if (reply?.source !== 'managed_audio_input_table' || !Array.isArray(reply.inputs) || !reply.inputs.every(validAsset)
+  const reply = await invokeManagedHardware<unknown>('devices.managed_inputs');
+  if (!isObject(reply) || reply.source !== 'managed_audio_input_table' || !Array.isArray(reply.inputs) || !reply.inputs.every(validAsset)
     || new Set(reply.inputs.map(input => input.hardware_id)).size !== reply.inputs.length) throw new Error('输入硬件列表无效');
   return reply.inputs;
 }
@@ -819,8 +819,18 @@ export function DevelopManagedInputs({
       return state.binding_revision;
     };
     const restoreOriginal = async () => {
+      uncertain = true; // The outer catch must not retry a partial rollback.
       // Never delete the replacement while a verified workbench still points to it.
-      if (switched) await saveWorkbench(prevDoc);
+      if (switched) {
+        try {
+          await saveWorkbench(prevDoc);
+        } catch (error) {
+          if (!isAmbiguousWriteError(error)) throw error;
+          const diskDoc = await loadStoredWorkbenchStrict();
+          adoptVerifiedWorkbench(diskDoc);
+          if (!sameWorkbench(diskDoc, prevDoc)) throw new Error('磁盘通道配置未恢复为切换前的状态');
+        }
+      }
       if (replacement) await removeAsset(replacement);
       if (backup) {
         const original = await renameAsset(backup, oldAsset.alias);
@@ -828,6 +838,7 @@ export function DevelopManagedInputs({
         await bindHardwareToEndpoint(original, binding.host, endpoint, revision);
       }
       await refreshInventoryAndBindings();
+      uncertain = false;
     };
     try {
       // Prefixes keep the staging aliases distinct even for 80-character aliases.
@@ -892,7 +903,6 @@ export function DevelopManagedInputs({
           uncertain = false;
         }
         if (retainedOriginal) {
-          uncertain = true; // Do not retry a partially completed rollback.
           await restoreOriginal();
           setFeedback({ text: `切换采样率失败，已恢复原设备：${sanitizeDeviceText(errorMessage(error))}`, error: true });
           return;

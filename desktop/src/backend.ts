@@ -162,27 +162,8 @@ export function invokeCalibration(method: CalibrationMethod, params: Record<stri
 }
 
 export function invokeManagedHardwareReply(method: ManagedHardwareMethod, params: Record<string, unknown> = {}) {
-  const bridge = window.backend;
-  const structured = bridge?.invokeManagedHardware;
-  if (structured) return requestOperation(() => structured(method, params), '采集硬件');
-  // Compatibility with the in-process generic bridge fixtures. Electron always
-  // uses the structured branch above, where the wire payload is unmodified.
-  return requestOperation(bridge?.invoke && (async () => {
-    try {
-      let value = await bridge.invoke(method, params);
-      if (method === 'devices.managed_inputs' && value && typeof value === 'object' && 'inputs' in value && !('source' in value)) {
-        value = { ...value, source: 'managed_audio_input_table' };
-      }
-      if (method === 'devices.channel_workbench_get' && value === null) {
-        value = { version: 1, known_hardware_ids: [], rows: [] };
-      }
-      return { ok: true, value };
-    } catch (error) {
-      const details = error as { code?: unknown; requestMayHaveBeenSent?: unknown } | null;
-      return { ok: false, error: { code: typeof details?.code === 'string' ? details.code : 'BRIDGE_UNCERTAIN',
-        message: errorMessage(error), requestMayHaveBeenSent: isAmbiguousWriteError(error) } };
-    }
-  }), '采集硬件');
+  const request = window.backend?.invokeManagedHardware;
+  return requestOperation(request && (() => request(method, params)), '采集硬件');
 }
 
 export async function invokeManagedHardware<T>(method: ManagedHardwareMethod, params: Record<string, unknown> = {}): Promise<T> {

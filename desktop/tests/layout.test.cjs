@@ -271,6 +271,7 @@ async function withMountedPage(component, backend, run) {
   dom.window.backend = { invoke: backend, invokePlayback: backend.invokePlayback, invokeRecordDeletion: backend.invokeRecordDeletion,
     invokeConfigDeletion: backend.invokeConfigDeletion,
     invokeManualCapture: backend.invokeManualCapture, invokeCalibration: backend.invokeCalibration,
+    invokeManagedHardware: backend.invokeManagedHardware,
     invokeFactory: backend.invokeFactory, invokePlcSettings: backend.invokePlcSettings, invokeJudgment: backend.invokeJudgment, invokeGolden: backend.invokeGolden,
     invokeConfigPackage: backend.invokeConfigPackage, invokeConfigInput: backend.invokeConfigInput, invokeConfigOutput: backend.invokeConfigOutput,
     invokeConfigScan: backend.invokeConfigScan, invokeDashboardLayout: backend.invokeDashboardLayout,
@@ -1444,21 +1445,27 @@ test('develop topbar splits Hardware into Acquisition Hardware and PLC Hardware 
   });
 });
 
+function managedHardwareBackend(handle) {
+  return Object.assign(async method => { throw new Error(`unexpected generic RPC ${method}`); }, {
+    invokeManagedHardware: async (method, params) => ({ ok: true, value: structuredClone(await handle(method, params)) }),
+  });
+}
+
 test('develop hardware splits Acquisition Hardware table from dedicated PLC Hardware page and respects locks and roles', async () => {
   const asset = { hardware_id: '5', hardware_revision: '1', calibration_revision: '0', alias: '参考输入',
     descriptor: { device_name: '参考输入设备', hostapi_name: 'Windows WASAPI', sample_rate_hz: 48000, input_channels: 2 },
     calibration: { channels: [{ channel_index: 0, trusted: false, correction_db: null },
       { channel_index: 1, trusted: true, correction_db: 93.97940008672037 }] } };
   const calls = [];
-  const backend = async (method, params) => {
+  const backend = managedHardwareBackend(async (method, params) => {
     calls.push([method, params]);
-    if (method === 'devices.managed_inputs') return { inputs: [asset] };
-    if (method === 'devices.channel_workbench_get') return null;
+    if (method === 'devices.managed_inputs') return { source: 'managed_audio_input_table', inputs: [asset] };
+    if (method === 'devices.channel_workbench_get') return { version: 1, known_hardware_ids: [], rows: [] };
     if (method === 'devices.channel_workbench_save') return params;
     assert.equal(method, 'devices.native_binding');
     assert.deepEqual(params, { hardware_id: '5' });
     return { state: 'unbound', binding: null, binding_revision: null };
-  };
+  });
   const view = (role, section = 'audio') => React.createElement(pages.DevicesPage, { role, section, factoryLocked: true,
     status: { database: { schema: 'develop' }, recording: { phase: 'idle' },
       capabilities: {
@@ -1502,7 +1509,7 @@ test('acquisition hardware table supports one-click rebind, inline range/sensiti
       ],
     },
   };
-  let workbenchDoc = null;
+  let workbenchDoc = { version: 1, known_hardware_ids: [], rows: [] };
   let bindingState = {
     state: 'stale', binding: null, binding_revision: '4',
     detail: '受管输入描述或硬件版本已改变，需要重新确认设备绑定',
@@ -1513,8 +1520,8 @@ test('acquisition hardware table supports one-click rebind, inline range/sensiti
     host: 'Wasapi', id: 'wasapi:dongyuan-1', name: '麦克风 (Dongyuan)',
     formats: [{ channels: 2, min_sample_rate: 48000, max_sample_rate: 48000, sample_format: 'F32' }],
   }];
-  const backend = async (method, params) => {
-    if (method === 'devices.managed_inputs') return { inputs: [asset] };
+  const backend = managedHardwareBackend(async (method, params) => {
+    if (method === 'devices.managed_inputs') return { source: 'managed_audio_input_table', inputs: [asset] };
     if (method === 'devices.channel_workbench_get') return workbenchDoc;
     if (method === 'devices.channel_workbench_save') {
       workbenchDoc = params;
@@ -1560,7 +1567,7 @@ test('acquisition hardware table supports one-click rebind, inline range/sensiti
       return { managed_input: asset };
     }
     throw new Error(`unexpected ${method}`);
-  };
+  });
   const page = React.createElement(pages.DevicesPage, {
     role: '管理员', section: 'audio', factoryLocked: false,
     status: {
