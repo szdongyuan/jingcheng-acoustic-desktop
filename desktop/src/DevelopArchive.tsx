@@ -48,6 +48,10 @@ const revision = /^(?:0|[1-9]\d{0,18})$/;
 const displayTime = new Intl.DateTimeFormat('sv-SE', { dateStyle: 'short', timeStyle: 'medium', timeZone: 'Asia/Shanghai' });
 const maxSelectedRuns = 100;
 const maxDataSelectedRuns = 10_000;
+const importLockTitle = 'PLC 检测连接待命中，请先断开检测连接后再导入音频';
+const playbackLockTitle = 'PLC 检测连接待命中，请先断开检测连接后再回放录音';
+const deleteLockTitle = 'PLC 检测连接待命中，请先断开检测连接后再删除记录';
+const deleteLockHint = `${deleteLockTitle}。`;
 const defaultDataExportOptions: RunDataExportOptions = {
   include_excel: true,
   include_audio: true,
@@ -110,8 +114,8 @@ function archiveFaultVersion(row: Row): ArchiveFaultVersion | null {
     judgment_source: row.judgment_source, fault_type: row.fault_type ?? null };
 }
 
-export function DevelopArchive({ supported, available, exportSupported, dataExportSupported = false, deleteSupported = false, selectIdsSupported = false, importSupported, importPreviewSupported, faultTypesSupported = false, playback, historyCache, onExportingChange, onImportDialogChange, onRunsDeleted }: {
-  supported: boolean; available: boolean; exportSupported: boolean; playback?: DevelopPlayback;
+export function DevelopArchive({ supported, available, factoryLocked = false, exportSupported, dataExportSupported = false, deleteSupported = false, selectIdsSupported = false, importSupported, importPreviewSupported, faultTypesSupported = false, playback, historyCache, onExportingChange, onImportDialogChange, onRunsDeleted }: {
+  supported: boolean; available: boolean; factoryLocked?: boolean; exportSupported: boolean; playback?: DevelopPlayback;
   dataExportSupported?: boolean;
   deleteSupported?: boolean;
   selectIdsSupported?: boolean;
@@ -168,6 +172,8 @@ export function DevelopArchive({ supported, available, exportSupported, dataExpo
   const dialogOpen = dialog !== null || faultScope?.kind === 'batch' || exportDialogOpen || deleteConfirmIds !== null;
   const unavailable = !supported || !available || busy || exporting || deleting || selectingAll;
   const blocked = unavailable || importOpen || dialogOpen;
+  const hardwareBlocked = blocked || factoryLocked;
+  const playbackDisabledTitle = factoryLocked ? playbackLockTitle : undefined;
   const selectionLimit = dataExportSupported || selectIdsSupported ? maxDataSelectedRuns : maxSelectedRuns;
   useEffect(() => {
     if (!dialogOpen) return;
@@ -317,6 +323,7 @@ export function DevelopArchive({ supported, available, exportSupported, dataExpo
   }
 
   async function confirmDelete(runIds: string[]) {
+    if (factoryLocked) { setError(deleteLockHint); return; }
     if (deleting || exporting || runIds.length === 0) return;
     setDeleting(true);
     onExportingChange(true);
@@ -508,7 +515,7 @@ export function DevelopArchive({ supported, available, exportSupported, dataExpo
 
   const next = result?.next_cursor;
   const tableNotice = busy && pageRows.length === 0 ? '正在读取运行记录…' : !error && (!result?.available || !result.entries.length)
-    ? !supported ? '当前后端未提供运行归档。' : !available ? '当前录音或 PLC 检测正在进行。'
+    ? !supported ? '当前后端未提供运行归档。' : !available ? '当前录音正在进行或后端暂不可用。'
       : result?.available ? '没有符合条件的运行。' : '运行数据库尚未就绪。'
     : null;
   const archiveError = error || faultNotice || selectionError;
@@ -522,7 +529,8 @@ export function DevelopArchive({ supported, available, exportSupported, dataExpo
     </div>
     <div className="develop-management-actions develop-archive-actions">
       <button className="secondary" type="button" disabled={blocked} onClick={() => setVersion(value => value + 1)}>刷新</button>
-      {importSupported && <DevelopOfflineImport blocked={!available || exporting || dialogOpen || selectingAll}
+      {importSupported && <DevelopOfflineImport blocked={!available || factoryLocked || exporting || dialogOpen || selectingAll}
+        lockBlocked={factoryLocked} disabledTitle={factoryLocked ? importLockTitle : undefined}
         onDialogChange={changeImportDialog} onSaved={() => { setVersion(value => value + 1); }} />}
       <button className="secondary" type="button" disabled={blocked || !result?.available} onClick={() => void selectAll()}>
         {selectingAll ? '正在读取全部记录…' : '全选'}
@@ -548,10 +556,11 @@ export function DevelopArchive({ supported, available, exportSupported, dataExpo
       {faultTypesSupported && <button className="secondary" type="button" disabled={blocked || !canEditBatch}
         title={selected.size > maxSelectedRuns ? `单次批量修改最多支持 ${maxSelectedRuns} 条，当前已选 ${selected.size} 条` : undefined}
         onClick={() => openFaults({ kind: 'batch', runIds: selectedRunIds, selected: faultVersions })}>批量修改故障类型</button>}
-      {deleteSupported && <button className="secondary develop-danger" type="button" disabled={blocked || selected.size === 0}
-        onClick={() => setDeleteConfirmIds([...selected.keys()])}>批量删除</button>}
+      {deleteSupported && <button className="secondary develop-danger" type="button" disabled={hardwareBlocked || selected.size === 0}
+        title={factoryLocked ? deleteLockTitle : undefined} onClick={() => setDeleteConfirmIds([...selected.keys()])}>批量删除</button>}
       <span className="develop-archive-selected" role="status">已选 {selected.size} 条</span>
     </div>
+    {available && factoryLocked && <p className="develop-lock-banner" data-testid="archive-factory-lock-banner" role="status">当前 PLC 产线待命中：查询、历史分析复核、导出和修改故障类型可正常使用；导入音频分析、录音回放和删除记录需先断开检测连接。</p>}
     <form className="develop-archive-filters" aria-label="数据管理查询" onSubmit={apply}>
       <input aria-label="产品型号" placeholder="产品型号" value={search.model} disabled={blocked} maxLength={128}
         onChange={event => setSearch({ ...search, model: event.target.value })} />
@@ -619,10 +628,11 @@ export function DevelopArchive({ supported, available, exportSupported, dataExpo
           </button> : row.fault_label || '—'}</td>
         <td><button className="secondary compact" type="button" disabled={blocked || !review}
           onClick={() => { if (review) setDialog(review); }}>{imported ? '声学预览' : '查看分析结果'}</button></td>
-        <td><button className="secondary compact" type="button" disabled={blocked || !playback || !audio}
-          aria-label={`回放运行 ${row.run_id}`} onClick={() => { if (audio) setDialog({ kind: 'playback', target: audio }); }}>回放</button></td>
+        <td><button className="secondary compact" type="button" disabled={hardwareBlocked || !playback || !audio}
+          title={playbackDisabledTitle} aria-label={`回放运行 ${row.run_id}`}
+          onClick={() => { if (audio) setDialog({ kind: 'playback', target: audio }); }}>回放</button></td>
         {deleteSupported && <td><button className="secondary compact develop-danger" type="button"
-          disabled={blocked || row.state === 'ACTIVE'} aria-label={`删除运行 ${row.run_id}`}
+          disabled={hardwareBlocked || row.state === 'ACTIVE'} title={factoryLocked ? deleteLockTitle : undefined} aria-label={`删除运行 ${row.run_id}`}
           onClick={() => setDeleteConfirmIds([row.run_id])}>删除</button></td>}
       </tr>;
       })}
@@ -660,7 +670,9 @@ export function DevelopArchive({ supported, available, exportSupported, dataExpo
             }}>修改故障类型</button>}
         </div>
         <div className="develop-archive-review-actions">
-          {playback && activeHistoryAudio && <DevelopPlaybackControls compact target={activeHistoryAudio} controller={playback} available={!unavailable} />}
+          {playback && activeHistoryAudio && <div title={playbackDisabledTitle}>
+            <DevelopPlaybackControls compact target={activeHistoryAudio} controller={playback} available={!unavailable && !factoryLocked} />
+          </div>}
           <button type="button" className="secondary compact" disabled={!previousHistoryRow}
             onClick={() => navigateHistoryRow(previousHistoryRow)}>上一条</button>
           <button type="button" className="secondary compact" disabled={!nextHistoryRow}
@@ -670,13 +682,15 @@ export function DevelopArchive({ supported, available, exportSupported, dataExpo
       <HistoricalAnalysisDashboard selection={activeHistoryTarget} available={!unavailable} cache={historyCache} />
     </ArchiveDetail>}
     {dialog?.kind === 'playback' && playback && <ArchiveDetail title="录音回放" onClose={closeDialog}>
-      <DevelopPlaybackControls target={dialog.target} controller={playback} available={!unavailable} />
+      <div title={playbackDisabledTitle}>
+        <DevelopPlaybackControls target={dialog.target} controller={playback} available={!unavailable && !factoryLocked} />
+      </div>
     </ArchiveDetail>}
     {faultScope && editFault(faultScope)}
     {exportDialogOpen && <DataExportOptionsDialog count={selected.size} options={exportOptions} exporting={exporting}
       onChange={setExportOptions} onCancel={() => { if (!exporting) setExportDialogOpen(false); }}
       onConfirm={() => void saveData(exportOptions)} />}
-    {deleteConfirmIds !== null && <DeleteConfirmDialog count={deleteConfirmIds.length} deleting={deleting}
+    {deleteConfirmIds !== null && <DeleteConfirmDialog count={deleteConfirmIds.length} deleting={deleting} factoryLocked={factoryLocked}
       onCancel={() => { if (!deleting) setDeleteConfirmIds(null); }}
       onConfirm={() => void confirmDelete(deleteConfirmIds)} />}
   </section>;
@@ -719,9 +733,10 @@ function DataExportOptionsDialog({ count, options, exporting, onChange, onCancel
   </section></div>, document.body);
 }
 
-function DeleteConfirmDialog({ count, deleting, onCancel, onConfirm }: {
+function DeleteConfirmDialog({ count, deleting, factoryLocked, onCancel, onConfirm }: {
   count: number;
   deleting: boolean;
+  factoryLocked: boolean;
   onCancel: () => void;
   onConfirm: () => void;
 }) {
@@ -730,16 +745,18 @@ function DeleteConfirmDialog({ count, deleting, onCancel, onConfirm }: {
     onKeyDown={event => { if (event.key === 'Escape' && !deleting) { event.stopPropagation(); onCancel(); } }}>
     <header className="modal-heading"><h2 id="develop-delete-confirm-title">确认删除运行记录</h2>
       <button type="button" aria-label="关闭" disabled={deleting} onClick={onCancel}>×</button></header>
-    <div className="user-form">
+    <form className="user-form" onSubmit={event => { event.preventDefault(); onConfirm(); }}>
       <div className="confirm-copy">确定永久删除所选的 {count} 条运行记录吗？</div>
       <p className="muted">数据库记录、关联录音 WAV 及分析结果文件将被永久删除且不可恢复；正在录音或分析中的记录将被自动跳过。</p>
+      {factoryLocked && <p className="disabled-hint" role="status">{deleteLockHint}</p>}
       <div className="modal-actions">
         <button type="button" className="secondary" disabled={deleting} onClick={onCancel}>取消</button>
-        <button type="button" className="primary record-delete-confirm" disabled={deleting} onClick={onConfirm}>
+        <button type="submit" className="primary record-delete-confirm" disabled={deleting || factoryLocked}
+          title={factoryLocked ? deleteLockTitle : undefined}>
           {deleting ? '正在删除…' : '确认永久删除'}
         </button>
       </div>
-    </div>
+    </form>
   </section></div>, document.body);
 }
 

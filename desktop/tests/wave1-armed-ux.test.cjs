@@ -1,0 +1,533 @@
+const assert = require('node:assert/strict');
+const path = require('node:path');
+const { after, before, test } = require('node:test');
+const { realpathSync } = require('node:fs');
+// Match Vite's canonical drive-letter casing on Windows so React stays a singleton.
+const react = realpathSync.native(require.resolve('react'));
+const reactClient = realpathSync.native(require.resolve('react-dom/client'));
+const React = require(react);
+const { JSDOM } = require('jsdom');
+
+const { act, createElement: h } = React;
+let server, App, ConfigsPage, DevicesPage, DevelopPlcProductionControls, DevelopArchive, DevelopOfflineImport, DevelopPlcCommissioning;
+
+before(async () => {
+  const { createServer } = await import('vite');
+  server = await createServer({ root: path.resolve(__dirname, '..'), server: { middlewareMode: true }, appType: 'custom', logLevel: 'silent' });
+  ({ default: App, ConfigsPage, DevicesPage } = await server.ssrLoadModule('/src/App.tsx'));
+  ({ DevelopPlcProductionControls } = await server.ssrLoadModule('/src/DevelopPlcProductionControls.tsx'));
+  ({ DevelopArchive } = await server.ssrLoadModule('/src/DevelopArchive.tsx'));
+  ({ DevelopOfflineImport } = await server.ssrLoadModule('/src/DevelopOfflineImport.tsx'));
+  ({ DevelopPlcCommissioning } = await server.ssrLoadModule('/src/DevelopPlcCommissioning.tsx'));
+});
+after(async () => { await server?.close(); });
+
+async function mount(component, backend, check) {
+  const { window } = new JSDOM('<div id="root"></div>', { url: 'http://localhost/', pretendToBeVisual: true });
+  const { document } = window;
+  const globals = { window, document, navigator: window.navigator, HTMLElement: window.HTMLElement,
+    requestAnimationFrame: window.requestAnimationFrame.bind(window), IS_REACT_ACT_ENVIRONMENT: true };
+  const previous = Object.getOwnPropertyDescriptors(globalThis);
+  for (const [name, value] of Object.entries(globals)) {
+    Object.defineProperty(globalThis, name, { value, configurable: true, writable: true });
+  }
+  const { createRoot } = require(reactClient);
+  const root = createRoot(document.querySelector('#root'));
+  // Drive polling explicitly so transitions do not depend on wall-clock time.
+  const timers = new Map();
+  let timerId = 0;
+  window.setInterval = callback => { timers.set(++timerId, callback); return timerId; };
+  window.clearInterval = id => { timers.delete(id); };
+  window.backend = { invoke: unexpected, onEvent: () => () => {}, ...backend };
+  const render = element => act(async () => root.render(element));
+  const tick = () => act(async () => { for (const callback of timers.values()) callback(); });
+  try {
+    await render(component);
+    await check(document, render, tick);
+  } finally {
+    await act(async () => root.unmount());
+    window.close();
+    for (const name of Object.keys(globals)) {
+      if (previous[name]) Object.defineProperty(globalThis, name, previous[name]);
+      else delete globalThis[name];
+    }
+  }
+}
+
+function unexpected(method) { assert.fail(`unexpected RPC: ${method}`); }
+const ok = value => ({ ok: true, value });
+const control = (scope, text) => {
+  const button = [...scope.querySelectorAll('button')].find(node => node.textContent.trim() === text);
+  assert.ok(button, `missing button: ${text}`);
+  return button;
+};
+const byId = (scope, id) => scope.querySelector(`[data-testid="${id}"]`);
+const click = element => act(async () => { assert.ok(element, 'missing click target'); element.click(); });
+const submit = form => act(async () => form.dispatchEvent(new window.Event('submit', { bubbles: true, cancelable: true })));
+const field = (element, value) => act(async () => {
+  Object.getOwnPropertyDescriptor(Object.getPrototypeOf(element), 'value').set.call(element, value);
+  element.dispatchEvent(new window.Event(element.tagName === 'SELECT' ? 'change' : 'input', { bubbles: true }));
+});
+const dialog = doc => doc.querySelector('[role="dialog"]');
+const status = { database: { schema: 'develop', ready: true }, recording: { phase: 'idle' } };
+const config = { config_id: '7', config_name: '样品配置', record_duration: 5, analysis_duration: 2,
+  analysis_window_offset_ms: 0, allow_incomplete_recording_analysis: 0, updated_time: null };
+const configs = { configs: [config], total: 1, page: 1, page_size: 50 };
+const detail = { config, channels: [], ai_binding: null };
+const stopped = { phase: 'idle', arm_id: null, can_disarm: false, stations: [] };
+const armed = { phase: 'armed', arm_id: 'arm-7', can_disarm: true,
+  stations: [{ config_id: '7', plc_id: '8', phase: 'ready' }] };
+const finish = '等待 PLC 复位完成位';
+const blockedFactory = (detail = null) => ({ ...armed, can_disarm: false,
+  stations: [{ ...armed.stations[0], run_phase: 'sending_result', detail }] });
+
+async function login(doc, role) {
+  await field(doc.querySelector('.login-card select'), role);
+  await field(doc.querySelector('[autocomplete="username"]'), '测试用户');
+  await field(doc.querySelector('[autocomplete="current-password"]'), '密码');
+  await submit(doc.querySelector('.login-card'));
+}
+
+function appBackend(handle) {
+  return async (method, params) => {
+    if (method === 'system.status') return { ...status, capabilities: { develop_factory: true } };
+    if (method === 'auth.login') return { username: params.username, role: params.role };
+    if (method === 'config.list') return configs;
+    if (method === 'config.get') return detail;
+    return handle(method, params);
+  };
+}
+
+test('测试 scopes disarm and status recheck to the operator without hardware or config access', async () => {
+  let snapshot = blockedFactory(finish);
+  let reads = 0;
+  const disarms = [];
+  await mount(h(App), { invoke: appBackend((method, params) => {
+    if (method === 'develop.factory_status') {
+      reads++;
+      if (!snapshot) throw new Error('连接状态读取失败');
+      return snapshot;
+    }
+    if (method === 'develop.factory_disarm') { disarms.push(params); return stopped; }
+    return unexpected(method);
+  }) }, async (doc, _render, tick) => {
+    await login(doc, '操作员');
+    const disarm = () => byId(doc, 'test-factory-disarm');
+    const recheck = () => byId(doc, 'test-factory-recheck');
+    assert.equal(control(doc.querySelector('nav'), '配置').disabled, true);
+    assert.equal(control(doc.querySelector('nav'), '硬件').disabled, true);
+    assert.ok(disarm(), 'missing test-page disarm');
+    assert.ok(disarm().disabled);
+    assert.match(doc.body.textContent, /等待 PLC 复位完成位，完成后可断开检测连接。/);
+    await click(disarm());
+    assert.deepEqual(disarms, []);
+    snapshot = blockedFactory();
+    await tick();
+    assert.ok(disarm().disabled);
+    assert.match(doc.body.textContent, /录音、分析或结果回传结束后可断开检测连接。/);
+    snapshot = null;
+    await tick();
+    assert.ok(disarm().disabled);
+    assert.match(doc.body.textContent, /连接状态读取失败/);
+    assert.equal(recheck().textContent, '核对 PLC 状态');
+    assert.equal(recheck().disabled, false);
+    const beforeRecheck = reads;
+    snapshot = armed;
+    await click(recheck());
+    assert.equal(reads, beforeRecheck + 1);
+    assert.equal(recheck(), null);
+    assert.equal(disarm().disabled, false);
+    assert.equal(disarm().textContent, '断开检测连接');
+    assert.equal(doc.querySelector('[aria-label="PLC 工厂状态"]').textContent, '产线待命中');
+    await click(disarm());
+    assert.deepEqual(disarms, [{ arm_id: 'arm-7' }]);
+    assert.equal(disarm(), null);
+  });
+});
+
+function factory(view = {}, actions = {}) {
+  return { view: { snapshot: { phase: 'armed', armId: 'arm-7', canDisarm: true, stations: [] }, confirmed: true,
+    command: false, statusError: '', commandError: '', ...view }, label: '产线待命中', locked: true, ...actions };
+}
+
+test('PLC hardware retains one disarm button and no test-page actions', async () => {
+  await mount(h(DevelopPlcProductionControls, { factory: factory(), configs: [], canDisconnect: true }), {}, async doc => {
+    assert.equal([...doc.querySelectorAll('button')].filter(button => button.textContent === '断开检测连接').length, 1);
+    assert.equal(byId(doc, 'test-factory-disarm'), null);
+  });
+});
+
+const profiles = [{ plc_id: '8', name: '工位甲', ip: '127.0.0.1' }, { plc_id: '9', name: '工位乙', ip: '127.0.0.2' }];
+function hardware(factoryLocked = true, resources_busy = false, role = '工程师') {
+  return h(DevicesPage, { section: 'plc', role, factoryLocked, status: { ...status, recording: { phase: 'idle', resources_busy },
+    capabilities: { plc_settings: true, plc_links: true, develop_torque: true, develop_factory_commissioning: true } } });
+}
+
+test('armed PLC inventory loads, selects and refreshes while writes stay disabled', async () => {
+  const calls = [];
+  await mount(hardware(), { invokePlcSettings: async method => { calls.push(method); return ok({ profiles }); } }, async doc => {
+    assert.deepEqual(calls, ['plc.profiles']);
+    assert.equal(doc.querySelector('.audio-hardware-count').textContent, '工位 2');
+    const select = doc.querySelector('.plc-settings select');
+    assert.equal(select.disabled, false);
+    const rows = [...doc.querySelectorAll('.plc-station-table tbody tr')];
+    assert.deepEqual(rows.map(row => row.cells[1].textContent), ['工位甲', '工位乙']);
+    await click(rows[1]);
+    assert.equal(select.value, '9');
+    await field(select, '8');
+    assert.equal(rows[0].getAttribute('aria-selected'), 'true');
+    assert.ok([...doc.querySelectorAll('.plc-settings [role="status"]')].some(node => node.textContent ===
+      '当前生产检测已连接，PLC 工位列表为只读；断开检测连接且录音结束后可新增、编辑或删除 PLC 设置。'));
+    for (const name of ['新增 PLC', '编辑 PLC', '删除 PLC', '扭矩设置', '扭矩规则', '建立待机连接', '断开待机连接', '现场 PLC 协议']) {
+      assert.ok(control(doc, name).disabled, name);
+    }
+    await click(control(doc, '刷新 PLC 列表'));
+    assert.deepEqual(calls, ['plc.profiles', 'plc.profiles']);
+  });
+});
+
+test('capture blocks PLC inventory reads; an initial load failure can be refreshed', async () => {
+  let reads = 0;
+  await mount(hardware(false, true), { invokePlcSettings: async method => {
+    assert.equal(method, 'plc.profiles');
+    if (++reads === 1) return { ok: false, error: { code: 'READ_FAILED', message: '无法读取工位', requestMayHaveBeenSent: false } };
+    return ok({ profiles: [] });
+  } }, async (doc, render) => {
+    assert.equal(reads, 0);
+    assert.ok(control(doc, '刷新 PLC 列表').disabled);
+    assert.ok(control(doc, '新增 PLC').disabled);
+    assert.equal(doc.querySelector('.audio-hardware-count').textContent, '当前不可读取');
+    await render(hardware());
+    assert.equal(doc.querySelector('.audio-hardware-count').textContent, '读取失败');
+    assert.equal(doc.querySelector('.plc-settings [role="alert"]').textContent, '无法读取工位');
+    await click(control(doc, '刷新 PLC 列表'));
+    assert.equal(doc.querySelector('.audio-hardware-count').textContent, '工位 0');
+    assert.equal(reads, 2);
+    await render(hardware(true, false, '操作员'));
+    assert.equal(doc.querySelector('.plc-settings select'), null);
+    assert.equal(reads, 2);
+  });
+});
+
+test('config lock banner maps transition before idle, plus busy, Finish, unconfirmed and fallback states', async () => {
+  let disarms = 0, checks = 0, visits = 0;
+  const actions = { disarm: () => disarms++, refresh: async () => checks++ };
+  const openHardware = () => visits++;
+  const page = (developFactory, props) => h(ConfigsPage, { status, role: '工程师', factoryLocked: true,
+    developFactory, controlsEnabled: true, onOpenPlcHardware: openHardware, ...props });
+  const cases = [
+    [factory({ command: true }, actions), '当前 PLC 连接状态正在切换，测试配置已暂时锁定。', true],
+    ...['preparing', 'disarming'].map(phase => [factory({ confirmed: phase === 'preparing', snapshot: { phase, armId: 'arm-7', canDisarm: true, stations: [] } }, actions),
+      '当前 PLC 连接状态正在切换，测试配置已暂时锁定。', true]),
+    [factory({ confirmed: false, snapshot: null }, actions), '当前 PLC 检测状态待核对，测试配置已暂时锁定。', null],
+    [factory({ commandError: '断开未确认' }, actions), '当前 PLC 正在产线待命，测试配置已锁定为只读；断开检测连接后可编辑配置。', false],
+    [factory({ snapshot: { phase: 'armed', armId: 'arm-7', canDisarm: false, stations: [{ detail: `工位甲：${finish}` }] } }, actions),
+      '当前工位正在等待 PLC 复位完成位，测试配置已锁定；完成回传后可断开检测连接。', true],
+    [factory({ snapshot: { phase: 'armed', armId: 'arm-7', canDisarm: false, stations: [] } }, actions),
+      '当前工位正在执行录音、分析或结果回传，测试配置已锁定；结束后可断开检测连接。', true],
+    [undefined, '当前 PLC 检测已连接，测试配置已锁定为只读；请在 PLC硬件 中断开检测连接后编辑。', null],
+  ];
+  await mount(page(), { invoke: appBackend(unexpected) }, async (doc, render) => {
+    for (const [controller, copy, disarmDisabled] of cases) {
+      await render(page(controller));
+      const banner = byId(doc, 'config-factory-lock-banner');
+      assert.ok(banner, 'missing config lock banner');
+      assert.equal(banner.parentElement.classList.contains('develop-config-page'), true);
+      assert.equal(banner.getAttribute('role'), 'status');
+      assert.ok(banner.textContent.includes(copy), banner.textContent);
+      const go = byId(banner, 'config-goto-plc');
+      assert.equal(go.disabled, false);
+      assert.equal(go.textContent, '前往 PLC硬件');
+      const disarm = [...banner.querySelectorAll('button')].find(button => button.textContent === '断开检测连接');
+      if (disarmDisabled !== null) assert.equal(disarm.disabled, disarmDisabled);
+      else assert.equal(disarm, undefined);
+      if (disarmDisabled === false) {
+        assert.equal(banner.querySelector('[role="alert"]').textContent, '断开未确认');
+        await click(byId(banner, 'config-factory-disarm'));
+        await click(go);
+      }
+      if (controller?.view.snapshot === null) await click(control(banner, '核对 PLC 状态'));
+    }
+    assert.deepEqual([disarms, checks, visits], [1, 1, 1]);
+    await render(page(factory({}, actions), { controlsEnabled: false }));
+    assert.ok(byId(doc, 'config-factory-disarm').disabled);
+    await render(page(undefined, { factoryLocked: false }));
+    assert.equal(byId(doc, 'config-factory-lock-banner'), null);
+  });
+});
+
+test('config goto PLC hardware uses the real leave guard and prompts just once for a dirty edit', async () => {
+  let snapshot = stopped;
+  await mount(h(App), { invoke: appBackend(method => method === 'develop.factory_status' ? snapshot : unexpected(method)) }, async (doc, _render, tick) => {
+    await login(doc, '工程师');
+    await click(control(doc.querySelector('nav'), '配置'));
+    const name = doc.querySelector('.develop-config-fields input');
+    await field(name, '未保存名称');
+    assert.equal(control(doc, '保存配置').disabled, false);
+    snapshot = armed;
+    await tick();
+    await click(byId(doc, 'config-goto-plc'));
+    assert.equal(doc.querySelectorAll('#config-unsaved-title').length, 1);
+    assert.ok(control(dialog(doc), '保存后继续').disabled);
+    await click(control(dialog(doc), '放弃更改'));
+    assert.equal(doc.querySelector('#config-unsaved-title'), null);
+    assert.ok(doc.querySelector('.develop-plc-page'));
+  });
+});
+
+const uuid = n => `00000000-0000-4000-8000-${String(n).padStart(12, '0')}`;
+const row = index => ({ run_id: uuid(index), config_id: '7', sn: `样品-${index}`, model: 'DX-2', accepted_at: '2026-11-01T01:00:00.123Z',
+  state: 'SUCCEEDED', judgment: 'PASS', judgment_source: 'AUTOMATIC', fault_label: null, fault_type: null, ingress_kind: 'CAPTURED',
+  causal_revision: '2', manual_judgment_revision: null, latest_successful_attempt: null,
+  audio: { audio_id: uuid(100 + index), source_kind: 'CAPTURED_AUDIO', container_format: 'WAV_PCM', sample_rate_hz: 48000, channel_count: 2 } });
+const lockBanner = '当前 PLC 产线待命中：查询、历史分析复核、导出和修改故障类型可正常使用；导入音频分析、录音回放和删除记录需先断开检测连接。';
+const deleteTitle = 'PLC 检测连接待命中，请先断开检测连接后再删除记录';
+const playbackTitle = 'PLC 检测连接待命中，请先断开检测连接后再回放录音';
+const importTitle = 'PLC 检测连接待命中，请先断开检测连接后再导入音频';
+const noop = () => {};
+const playback = { state: { target: null, phase: 'idle' }, play: () => assert.fail('unexpected playback start'), release: noop };
+const archive = (factoryLocked, overrides) => h(DevelopArchive, { supported: true, available: true, exportSupported: true,
+  importSupported: true, importPreviewSupported: true, deleteSupported: true, faultTypesSupported: true, playback,
+  onExportingChange: noop, onImportDialogChange: noop, factoryLocked, ...overrides });
+
+test('armed archive keeps queries, paging, selection and export usable; disarm preserves query and page', async () => {
+  const first = row(1), second = row(2);
+  const imported = { ...row(3), ingress_kind: 'IMPORTED', audio: { ...row(3).audio, source_kind: 'IMPORTED_SOURCE' } };
+  const cursor = { accepted_at: first.accepted_at, run_id: first.run_id };
+  const queries = [], exports = [];
+  await mount(archive(true), { invoke: async (method, request) => {
+    assert.equal(method, 'runs.archive');
+    queries.push(request);
+    if (request.limit === 101) return { available: true, entries: [first, second, imported], next_cursor: null };
+    return request.cursor ? { available: true, entries: [second, imported], next_cursor: null }
+      : { available: true, entries: [first], next_cursor: cursor };
+  }, exportDevelopRunAudio: async request => { exports.push(request); return ok({ cancelled: false }); } }, async (doc, render) => {
+    const banner = () => byId(doc, 'archive-factory-lock-banner');
+    assert.ok(banner(), 'missing archive lock banner');
+    assert.equal(banner().getAttribute('role'), 'status');
+    assert.equal(banner().textContent, lockBanner);
+    const model = doc.querySelector('[aria-label="产品型号"]');
+    const size = doc.querySelector('[aria-label="每页"]');
+    assert.equal(model.disabled, false);
+    assert.equal(size.disabled, false);
+    await field(size, '20');
+    await field(model, 'DX-2');
+    await click(control(doc, '查询'));
+    await click(control(doc, '刷新'));
+    await click(control(doc, '全选'));
+    assert.equal(queries.at(-1).limit, 101);
+    await click(control(doc, '清空选择'));
+    await click(control(doc, '选当前页'));
+    const check = doc.querySelector('input[name="archive-run"]');
+    assert.equal(check.disabled, false);
+    assert.equal(check.checked, true);
+    assert.equal(control(doc, '批量修改故障类型').disabled, false);
+    assert.equal(doc.querySelector(`[aria-label="修改故障类型 ${first.run_id}"]`).disabled, false);
+    for (const [label, title] of [['导入音频分析', importTitle], ['回放', playbackTitle], ['删除', deleteTitle], ['批量删除', deleteTitle]]) {
+      const button = control(doc, label);
+      assert.equal(button.disabled, true, label);
+      assert.equal(button.title, title);
+    }
+    await click(control(doc, '导出'));
+    assert.deepEqual(exports, [{ run_id: first.run_id, audio_id: first.audio.audio_id }]);
+    await click(control(doc, '下一页'));
+    assert.equal(control(doc, '上一页').disabled, false);
+    assert.equal(control(doc, '声学预览').disabled, false);
+    assert.equal(control(doc, '查看分析结果').disabled, false);
+    assert.equal(queries.at(-1).filters.model_exact, 'DX-2');
+    assert.deepEqual(queries.at(-1).cursor, cursor);
+    const reads = queries.length;
+    await render(archive(false));
+    assert.equal(banner(), null);
+    assert.equal(model.value, 'DX-2');
+    assert.equal(size.value, '20');
+    assert.match(doc.querySelector('.develop-management-pagination').textContent, /第 2 页/);
+    assert.equal(queries.length, reads);
+    for (const label of ['导入音频分析', '回放', '删除', '批量删除']) assert.equal(control(doc, label).disabled, false, label);
+  });
+});
+
+test('armed history review still navigates and saves fault types, but cannot initiate playback', async () => {
+  const fixture = require('./fixtures/develop-historical-dashboard.json');
+  let rows = [1, 2].map(index => ({ ...row(index), config_id: fixture.config_id, causal_revision: fixture.causal_revision,
+    manual_judgment_revision: fixture.manual_judgment_revision,
+    latest_successful_attempt: { attempt_id: fixture.latest_successful_attempt_id, audio_matches_run: true } }));
+  const reads = [], writes = [];
+  const types = ['良品', '轴承异响'];
+  const target = ({ run_id, state, causal_revision, manual_judgment_revision, judgment, judgment_source, fault_type }) => ({
+    run_id, state, causal_revision, manual_judgment_revision, judgment, judgment_source, fault_type, revision: 'a'.repeat(64), fault_types: types,
+  });
+  await mount(archive(true), { invoke: async (method, params) => {
+    if (method === 'runs.archive') return { available: true, entries: rows, next_cursor: null };
+    assert.equal(method, 'runs.historical_dashboard');
+    reads.push(params.run_id);
+    return { ...fixture, run_id: params.run_id, manual_judgment_revision: params.expected.manual_judgment_revision };
+  }, invokeArchiveFaultTypes: async (method, params) => {
+    if (method === 'runs.archive_fault_type_options') return ok({ targets: rows.filter(row => params.run_ids.includes(row.run_id)).map(target), fault_types: types });
+    assert.equal(method, 'runs.archive_update_fault_type');
+    writes.push(params);
+    rows = [{ ...rows[0], fault_type: '轴承异响', fault_label: '轴承异响', judgment: 'FAIL', judgment_source: 'MANUAL', manual_judgment_revision: '9' }, rows[1]];
+    return ok({ outcome: 'committed', updated: 1, targets: [target(rows[0])] });
+  } }, async doc => {
+    await click(control(doc, '查看分析结果'));
+    const play = control(dialog(doc), '播放录音');
+    assert.ok(play.disabled);
+    assert.equal(play.closest('[title]')?.title, playbackTitle);
+    assert.ok(dialog(doc).querySelector('[aria-label="回放声道"]').disabled);
+    await click(control(dialog(doc), '下一条'));
+    assert.match(dialog(doc).textContent, /样品-2/);
+    assert.deepEqual(reads.slice(0, 2), [rows[0].run_id, rows[1].run_id]);
+    await click(control(dialog(doc), '上一条'));
+    assert.match(dialog(doc).textContent, /样品-1/);
+    await click(control(dialog(doc), '修改故障类型'));
+    await click(control(doc.querySelector('[aria-label="选择本条故障类型"]'), '轴承异响'));
+    assert.deepEqual(writes, [{ targets: [{ run_id: rows[0].run_id, revision: 'a'.repeat(64) }], fault_type: '轴承异响' }]);
+    assert.match(dialog(doc).textContent, /故障类型：轴承异响/);
+  });
+});
+
+test('arming while the dedicated playback dialog is open blocks playback without closing it', async () => {
+  await mount(archive(false), { invoke: async method => {
+    assert.equal(method, 'runs.archive');
+    return { available: true, entries: [row(1)], next_cursor: null };
+  } }, async (doc, render) => {
+    await click(control(doc, '回放'));
+    assert.equal(control(dialog(doc), '播放录音').disabled, false);
+    await render(archive(true));
+    const play = control(dialog(doc), '播放录音');
+    assert.ok(play.disabled);
+    assert.equal(play.closest('[title]')?.title, playbackTitle);
+    await click(control(dialog(doc), '关闭'));
+  });
+});
+
+test('arming while delete confirmation is open prevents submitting deletion', async () => {
+  const mutations = [];
+  await mount(archive(false), { invoke: async (method, params) => {
+    if (method === 'runs.archive') return { available: true, entries: [row(1)], next_cursor: null };
+    mutations.push([method, params]);
+    return unexpected(method);
+  } }, async (doc, render) => {
+    await click(control(doc, '删除'));
+    assert.equal(control(dialog(doc), '确认永久删除').disabled, false);
+    await render(archive(true));
+    const confirm = control(dialog(doc), '确认永久删除');
+    assert.ok(confirm.disabled);
+    assert.ok(dialog(doc).textContent.includes(`${deleteTitle}。`));
+    assert.equal(confirm.title, deleteTitle);
+    await click(confirm);
+    assert.deepEqual(mutations, []);
+    assert.ok(confirm.form, 'delete confirmation must guard form submission as well as button clicks');
+    await submit(confirm.form);
+    assert.equal(doc.querySelector('.develop-archive [role="alert"]').textContent, `!${deleteTitle}。`);
+    assert.deepEqual(mutations, []);
+    await click(control(dialog(doc), '取消'));
+    assert.equal(dialog(doc), null);
+  });
+});
+
+test('an unavailable archive reports capture or backend unavailability rather than standby', async () => {
+  await mount(archive(true, { available: false }), {}, async doc => {
+    assert.equal(doc.querySelector('.develop-archive-empty').textContent, '当前录音正在进行或后端暂不可用。');
+    assert.equal(byId(doc, 'archive-factory-lock-banner'), null);
+  });
+});
+
+const picked = { config_id: '7', config_generation: null, config_name: '样品配置', source_token: uuid(5), run_id: uuid(6), audio_id: uuid(7), save_job_id: uuid(8),
+  file_name: '样品.wav', sample_rate: 48000, wav_channels: 1, frames: '48000', default_start_seconds: 0, default_duration_seconds: 1,
+  default_start_frame: '0', default_end_frame: '48000', selected_channels: [0], container_format: 'WAV_PCM', bits_per_sample: 16, valid_bits_per_sample: 16 };
+
+test('offline import blocks open-modal mutations and cannot reopen a submitted recovery while armed', async () => {
+  const calls = [];
+  const view = (blocked, lockBlocked = false) => h(DevelopOfflineImport, { blocked, lockBlocked, disabledTitle: lockBlocked ? importTitle : undefined });
+  await mount(view(false), { invoke: async method => {
+    calls.push(method);
+    switch (method) {
+      case 'test.config_choices': return { choices: [config], next_cursor: null };
+      case 'develop.import_audio_pick_source': return { canceled: false, source: picked };
+      case 'develop.import_audio_save':
+      case 'develop.import_audio_status': return { ...picked, phase: 'selected' };
+      default: return unexpected(method);
+    }
+  } }, async (doc, render) => {
+    const opener = control(doc, '导入音频分析');
+    await click(opener);
+    await field(dialog(doc).querySelector('select'), '7');
+    await click(control(dialog(doc), '选择 WAV 文件'));
+    assert.equal(control(dialog(doc), '导入 WAV').disabled, false);
+    // The explicit lock must guard the modal even independently of the ordinary block.
+    await render(view(false, true));
+    assert.ok(control(dialog(doc), '更换 WAV 文件').disabled);
+    assert.ok(control(dialog(doc), '导入 WAV').disabled);
+    await submit(dialog(doc).querySelectorAll('form')[1]);
+    assert.equal(calls.includes('develop.import_audio_save'), false);
+    await render(view(false));
+    await click(control(dialog(doc), '导入 WAV'));
+    assert.ok(calls.includes('develop.import_audio_save'));
+    await render(view(true, true));
+    assert.ok(control(dialog(doc), '放弃本次选择').disabled);
+    assert.equal(control(dialog(doc), '核对导入状态').disabled, false);
+    await click(control(dialog(doc), '关闭'));
+    assert.equal(dialog(doc), null);
+    assert.ok(opener.disabled);
+    assert.equal(opener.title, importTitle);
+    await click(opener);
+    assert.equal(dialog(doc), null);
+    await render(view(true));
+    assert.equal(opener.disabled, false);
+    await click(opener);
+    assert.match(dialog(doc).textContent, /尚未读到保存回执/);
+  });
+});
+
+const protocol = (input_sn, output_sn, sealed = false) => ({ schema: 'develop-plc-protocols/v1', stations: [{
+  config_id: '7', plc_id: '8', config_generation: null, revision: '1', protocol_reference: '现场程序',
+  handshake: 'held_request_until_reset_and_finish', timing_authority: 'host_observed_cursor', error_encoding: { kind: 'int16' },
+  capacities: { input_sn, output_sn, input_model: null, output_model: null }, ...(sealed ? { layout_sha256: 'b'.repeat(64) } : {}),
+}] });
+const commissioning = () => h(DevelopPlcCommissioning, { blocked: false, onDialogChange: noop });
+
+test('editable PLC protocol requires result SN capacity of at least 15 and an input SN', async () => {
+  const drafts = [];
+  await mount(commissioning(), { invoke: async (method, params) => {
+    if (method === 'develop.factory_protocol_status') return { installed: false };
+    assert.equal(method, 'develop.factory_protocol_draft');
+    drafts.push(params.document);
+    return protocol(15, 15, true);
+  }, invokePlcSettings: async () => ({ ok: false, error: { message: '工位地址不可用' } }) }, async doc => {
+    await click(control(doc, '现场 PLC 协议'));
+    const modal = dialog(doc);
+    const preview = async (input, output) => {
+      await field(modal.querySelector('textarea'), JSON.stringify(protocol(input, output)));
+      await click(control(modal, '生成只读预览'));
+    };
+    await preview(15, 14);
+    assert.deepEqual(drafts, []);
+    assert.equal(modal.querySelector('[role="alert"]').textContent, '第 1 个工位的结果 SN 容量无效。');
+    const capacityHelp = [...modal.querySelectorAll('details li')].find(item => item.querySelector('code')?.textContent === 'output_sn');
+    assert.equal(capacityHelp.textContent, 'output_sn 对应结果 SN地址 res_sn_code_offset（15–254）');
+    await preview(null, 15);
+    assert.deepEqual(drafts, []);
+    assert.equal(modal.querySelector('[role="alert"]').textContent, '配置结果 SN 容量时必须同时配置输入 SN 容量');
+    await preview(15, 15);
+    assert.deepEqual(drafts, [protocol(15, 15)]);
+    assert.match(modal.querySelector('[aria-label="工位预览"]').textContent, /结果 SN 15/);
+  });
+});
+
+for (const [input, output] of [[15, 10], [null, 16]]) {
+  test(`installed protocol remains readable and repairable with input SN ${input} and result SN ${output}`, async () => {
+    const document = protocol(input, output, true);
+    await mount(commissioning(), { invoke: async method => {
+      assert.equal(method, 'develop.factory_protocol_status');
+      return { installed: true, path: 'develop_plc_protocols.json', sha256: 'a'.repeat(64), sn_warning: true, document };
+    } }, async doc => {
+      await click(control(doc, '现场 PLC 协议'));
+      const modal = dialog(doc);
+      assert.match(modal.querySelector('[aria-label="已登记的工位"]').textContent, new RegExp(`结果 SN ${output}`));
+      assert.ok([...modal.querySelectorAll('[role="status"], [role="alert"]')].some(node => node.textContent.includes('更新现场协议')));
+      await click(control(modal, '更新现场协议'));
+      assert.deepEqual(JSON.parse(modal.querySelector('textarea').value), protocol(input, output));
+    });
+  });
+}

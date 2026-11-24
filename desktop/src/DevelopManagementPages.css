@@ -14,6 +14,22 @@
 
 .develop-management-actions .develop-danger { color: #b42318; }
 
+.develop-lock-banner {
+  flex: none;
+  margin: 0;
+  padding: 7px 10px;
+  border: 1px solid #e9cd91;
+  border-radius: var(--ind-radius);
+  background: #fff7e6;
+  color: #69470e;
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.develop-config-lock-banner { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 10px; }
+.develop-config-lock-banner p { margin: 0; }
+.develop-config-lock-banner > [role="alert"] { flex-basis: 100%; }
+
 .panel.develop-ai-page { display: flex; flex: 1; flex-direction: column; min-height: 0; overflow: hidden; gap: 8px; padding: 10px 12px; }
 .develop-ai-layout { display: grid; flex: 1; min-height: 0; overflow: hidden; grid-template-columns: 240px minmax(0, 1fr); gap: 14px; }
 .develop-ai-sidebar { display: flex; min-width: 0; min-height: 0; overflow: hidden; flex-direction: column; gap: 8px; }

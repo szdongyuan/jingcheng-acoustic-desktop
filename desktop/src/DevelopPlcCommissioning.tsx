@@ -8,10 +8,11 @@ const schema = 'develop-plc-protocols/v1';
 const handshake = 'held_request_until_reset_and_finish';
 const timingAuthority = 'host_observed_cursor';
 const sha256Pattern = /^[0-9a-f]{64}$/;
+const inputSnReadBytes = 15;
 const capacityFields = [
-  ['input_sn', 'sn_code_offset', 'SN', 15],
+  ['input_sn', 'sn_code_offset', 'SN', inputSnReadBytes],
   ['input_model', 'product_model_offset', '型号', 36],
-  ['output_sn', 'res_sn_code_offset', '结果 SN', 1],
+  ['output_sn', 'res_sn_code_offset', '结果 SN', inputSnReadBytes],
   ['output_model', 'res_product_model_offset', '结果型号', 1],
 ] as const;
 const maxDocumentBytes = 128 * 1024;
@@ -31,7 +32,7 @@ type Declaration = {
     layout_sha256?: string;
   }[];
 };
-type Registration = { installed: false } | { installed: true; sha256: string; path: string; document: Declaration };
+type Registration = { installed: false } | { installed: true; sha256: string; path: string; document: Declaration; snWarning: boolean };
 type Submission = { document: Declaration; sha256?: string };
 type Work = 'status' | 'draft' | 'install';
 
@@ -76,9 +77,16 @@ function readDeclaration(raw: unknown, sealed: boolean): Declaration {
     if (!capacities || Object.keys(capacities).length !== capacityFields.length) return fail('capacities');
     const values = Object.fromEntries(capacityFields.map(([key, , , minimum]) => {
       const value = capacities[key];
-      if (value !== null && !isCapacity(value, minimum)) return fail(`capacities.${key}`);
+      const legacyResultSn = sealed && key === 'output_sn';
+      if (value !== null && !isCapacity(value, legacyResultSn ? 1 : minimum)) {
+        if (key === 'output_sn') throw new Error(`第 ${index + 1} 个工位的结果 SN 容量无效。`);
+        return fail(`capacities.${key}`);
+      }
       return [key, value];
     })) as Declaration['stations'][number]['capacities'];
+    if (!sealed && values.output_sn !== null && values.input_sn === null) {
+      throw new Error('配置结果 SN 容量时必须同时配置输入 SN 容量');
+    }
     seenConfigs.add(config_id);
     seenPlcs.add(plc_id);
     return { config_id, config_generation, plc_id, revision, protocol_reference, handshake, timing_authority: timingAuthority,
@@ -92,7 +100,10 @@ function readRegistration(raw: unknown): Registration {
   if (value?.installed === false) return { installed: false };
   if (value?.installed === true && typeof value.path === 'string' && value.path.length > 0
     && typeof value.sha256 === 'string' && sha256Pattern.test(value.sha256)) {
-    return { installed: true, path: value.path, sha256: value.sha256, document: readDeclaration(value.document, true) };
+    const document = readDeclaration(value.document, true);
+    const snWarning = value.sn_warning === true || document.stations.some(({ capacities: { input_sn, output_sn } }) =>
+      output_sn !== null && (input_sn === null || output_sn < inputSnReadBytes));
+    return { installed: true, path: value.path, sha256: value.sha256, document, snWarning };
   }
   throw new Error('后端未返回可核对的登记状态。');
 }
@@ -277,6 +288,7 @@ export function DevelopPlcCommissioning({ blocked, onDialogChange }: {
       {blocked && <p role="status">录音或工厂资源占用，登记已暂停。</p>}
       {operation && <p role="status">{operation === 'status' ? '正在读取登记状态…' : operation === 'draft' ? '正在生成只读预览…' : '正在登记并读回核对…'}</p>}
       {notice && <p role="status">{notice}</p>}
+      {stored?.snWarning && <p className="hardware-warning" role="status">已登记的结果 SN 容量不足或未配置输入 SN 容量，请点击「更新现场协议」修正。</p>}
       {issue && <p role="alert">{issue}</p>}
       {profileIssue && (!stored || updating) && <p role="alert">{profileIssue}。请重新生成预览并核对地址。</p>}
       {stored && <p style={{ overflowWrap: 'anywhere' }}>登记文件 {stored.path}<br />文件 SHA-256 <code>{stored.sha256}</code></p>}

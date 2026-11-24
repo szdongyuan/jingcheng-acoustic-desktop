@@ -351,7 +351,7 @@ export function DevicesPage({ status, role, factoryLocked = false, section = 'al
         supported={status?.capabilities?.plc_settings === true} linksSupported={status?.capabilities?.plc_links === true}
         torqueSupported={status?.capabilities?.develop_torque === true}
         permitted={canMaintainHardware} blocked={plcSettingsBlocked || commissioningDialogOpen} onDialogChange={setStationDialogOpen}
-        develop dedicated
+        readBlocked={recordingActive || status?.recording?.resources_busy === true} develop dedicated
         extraActions={processPlcAvailable || commissioningAvailable ? <>
           {processPlcAvailable && <ProcessPlcPanel status={processPlc} blocked={plcSettingsBlocked || stationDialogOpen || commissioningDialogOpen} onDialogChange={setProcessDialogOpen} />}
           {commissioningAvailable && <DevelopPlcCommissioning blocked={plcSettingsBlocked || stationDialogOpen || processDialogOpen} onDialogChange={setCommissioningDialogOpen} />}

@@ -502,7 +502,7 @@ function App() {
           onReturnRecovered={() => setPage('records')} />}
         {page === 'records' && (status?.database?.schema === 'develop'
           ? <DevelopArchive supported={status.capabilities?.develop_run_archive === true}
-            historyCache={historyCache}
+            historyCache={historyCache} factoryLocked={factoryLocked}
             available={!loggingOut && !captureBusy && status.database.ready === true}
             exportSupported={status.capabilities?.develop_run_audio_export === true}
             dataExportSupported={status.capabilities?.develop_run_data_export === true}
@@ -521,6 +521,8 @@ function App() {
           recoveredAvailable={recoveredAvailable} onOpenRecovered={recoveredSupported ? openRecoveredReview : undefined}
           pendingRecoverySupported={pendingRecoverySupported} pendingRecoveryAvailable={pendingRecoveryAvailable} />)}
         {page === 'configs' && <ConfigsPage status={operationalStatus} role={user.role} factoryLocked={factoryLocked}
+          developFactory={developFactorySupported ? developFactory : undefined} controlsEnabled={!loggingOut}
+          onOpenPlcHardware={develop && maintenanceRole ? () => leaveCurrentPage(() => setPage('plc')) : undefined}
           productionSelection={develop ? { selected: selectedConfigs, apply: setSelectedConfigs, available: canReadSelection && !selectionPersistence.restoring, persistence: selectionPersistence } : undefined}
           leaveGuard={configLeaveGuard} onConfigRenamed={revalidateConfigSelection}
           plcLimitReceipts={plcLimitReceipts} onDialogChange={onConfigDialogChange} onImportUncertain={warnAboutImport} onInputUncertain={warnAboutInput} onOutputUncertain={warnAboutOutput} onScanUncertain={warnAboutScan} onMetricsUncertain={warnAboutMetrics} onCurrentMeterUncertain={warnAboutCurrentMeter} onAiUncertain={warnAboutAi} onDashboardLayoutUncertain={warnAboutDashboardLayout} onConfigDeleted={onConfigDeleted} onConfigDeletionUncertain={warnAboutConfigDeletion} />}
@@ -1138,7 +1140,7 @@ function TestPageContent({ status, selectedConfigs: configs, setSelectedConfigs,
         扫码录音 · {configs.find(config => config.config_id === capture.state.configId)?.config_name ?? `配置 ID ${capture.state.configId}`}
       </p>}
       {capture && !awaitingPlcJob && <ManualCaptureNotice capture={capture} controlsEnabled={controlsEnabled} />}
-      {developFactory ? <DevelopFactoryStatus factory={developFactory} configs={configs} /> : factory && (factory.available || factory.snapshot?.arm_id) &&
+      {developFactory ? <DevelopFactoryStatus factory={developFactory} configs={configs} canDisconnect={controlsEnabled} /> : factory && (factory.available || factory.snapshot?.arm_id) &&
         <FactoryControls factory={factory} configs={configs} canArm={canArm} controlsEnabled={controlsEnabled} onArm={configIds => {
           if (imported.review?.recordingKind) imported.discard();
           const selection = configIds.length === 1 ? configIds[0] : configIds;
