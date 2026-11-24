@@ -786,6 +786,89 @@ mod tests {
     }
 
     #[test]
+    fn dyblue_load_resolves_persisted_station_range_and_rejects_mismatch() {
+        use crate::develop_native_binding::{BindNativeInput, NativeBindingStore};
+        use jingchen_backend::cpal_input::{InputDevice, InputFormat};
+        use std::fs;
+
+        let data = tempfile::tempdir().unwrap();
+        let conn = Connection::open(data.path().join("settings.db")).unwrap();
+        install_fixture(&conn);
+        conn.execute(
+            "UPDATE managed_audio_input_table SET descriptor_hostapi_name='dyblue',
+                descriptor_input_channels=1, calibration_json=?1 WHERE hardware_id=31",
+            [r#"{"version":1,"channels":[{"channel_index":0,"trusted":true,"channel_calibration_revision":1,"correction_db":0.0}]}"#],
+        )
+        .unwrap();
+        conn.execute_batch(
+            "UPDATE test_config_table SET selected_channels='[0]' WHERE config_id=1;
+             DELETE FROM channel_config_table WHERE config_id=1 AND channel_index=1;",
+        )
+        .unwrap();
+
+        let binding_path = data.path().join("develop_cpal_bindings.db");
+        let endpoint = InputDevice {
+            host: HostKind::Dyblue,
+            id: "dyblue:station-fixture".into(),
+            name: "Dyblue station fixture".into(),
+            formats: vec![InputFormat {
+                channels: 1,
+                min_sample_rate: 4_000,
+                max_sample_rate: 102_400,
+                sample_format: "F32".into(),
+            }],
+        };
+        let request = BindNativeInput {
+            hardware_id: 31,
+            expected_hardware_revision: 2,
+            expected_binding_revision: None,
+            host: endpoint.host,
+            device_id: endpoint.id.clone(),
+        };
+        let saved_binding = NativeBindingStore::new(&binding_path)
+            .bind(&conn, &request, &[endpoint])
+            .unwrap();
+        let schema_version = Connection::open(&binding_path)
+            .unwrap()
+            .pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))
+            .unwrap();
+        assert_eq!(schema_version, 2);
+        fs::write(
+            data.path().join("develop_dyblue_channel_ranges.json"),
+            json!({"version":1,"assets":{"31":{"channels":[{
+                "channel_index":0,"full_scale_v_peak":2.5,"trusted":true,
+                "correction_db":0.0,"channel_calibration_revision":1,"pending_update":null
+            }]}}}).to_string(),
+        )
+        .unwrap();
+        let write_workbench = |range| {
+            fs::write(
+                data.path().join("develop_channel_workbench.json"),
+                json!({"version":1,"known_hardware_ids":["31"],"rows":[{
+                    "hardware_id":"31","physical_channel":1,"full_scale_v_peak":range
+                }]}).to_string(),
+            )
+            .unwrap();
+        };
+        write_workbench(2.5);
+        let selection = selections(&[1]);
+        let stations = StationPlanSet::load(&conn, &binding_path, &selection)
+            .unwrap()
+            .into_stations();
+        let [station] = stations.as_slice() else {
+            panic!("expected exactly one station");
+        };
+        assert_eq!(station.binding(), &saved_binding);
+        assert_eq!(station.channel_ranges_v(), Some(vec![2.5]));
+
+        write_workbench(5.0);
+        let Err((code, _)) = StationPlanSet::load(&conn, &binding_path, &selection) else {
+            panic!("station preflight admitted a stale workbench range");
+        };
+        assert_eq!(code, "DYBLUE_RANGE_MISMATCH");
+    }
+
+    #[test]
     fn dyblue_distinct_machine_ids_coexist_with_dyblue_or_wasapi_but_not_asio() {
         let network = binding(31, HostKind::Dyblue, "dyblue:Card");
         let other = binding(32, HostKind::Dyblue, "dyblue:card");
@@ -876,6 +959,8 @@ mod tests {
             .with_workorder(&reader, &observation, &order, generation)
             .unwrap();
         assert_eq!(conn.total_changes(), before);
+        assert_eq!(&run.plc, station.plc());
+        assert_eq!(&run.binding, station.binding());
         assert_eq!(
             run.capture.config_snapshot["config"]["config_name"],
             "工位 A"
