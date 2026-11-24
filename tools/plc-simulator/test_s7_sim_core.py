@@ -294,6 +294,37 @@ class TestRandomLoopFinishAck(unittest.TestCase):
             ["stationA", "stationB"],
         )
 
+    def test_stopping_in_flight_station_aborts_interval_loop(self) -> None:
+        b = self.connect("stationB")
+        with patch("s7_sim_core.random.choice", side_effect=lambda values: values[0]):
+            self.mgr.start_random_loop(mode="interval", total_cycles=2, interval_ms=100)
+            self.start_testing(self.a)
+            self.wait_for_cycles("dispatched_cycles", 2)
+        self.start_testing(b)
+
+        with patch("s7_sim_core.threading.Timer") as timer:
+            # Queue B's testing-fallback debounce without letting it run yet.
+            b.write_bit(DEFAULT_STATION_DB, BIT_TESTING, False)
+            ack = timer.call_args
+            stopped = self.mgr.stop_server("stationA")
+            self.mgr.start_server("stationA", port=0, db_number=DEFAULT_STATION_DB + 1)
+            self.finish(b)
+            # Simulate the canceled callback already being scheduled to run.
+            ack.args[1](*ack.kwargs["args"])
+
+            state = self.mgr.get_state()
+            self.assertFalse(state["random_loop"]["active"], state["random_loop"])
+            self.assertFalse(stopped["random_loop"]["active"])
+            self.assertEqual(state["random_loop"]["dispatched_cycles"], 2)
+            self.assertEqual(state["random_loop"]["completed_cycles"], 0)
+            self.assertEqual(self.mgr._station_cycles, {})
+            timer.return_value.cancel.assert_called_once()
+            self.assertTrue(state["servers"]["stationB"]["readback"]["res_finish"])
+            self.assertIn(
+                "工位 stationA 在循环中停止，已中止随机交替测试",
+                [log["message"] for log in state["logs"] if log["kind"] == "loop"],
+            )
+
     def test_restarted_loop_ignores_stale_ack_and_dispatch_callbacks(self) -> None:
         # Capture real scheduled callbacks but invoke them explicitly after cancel.
         with patch("s7_sim_core.threading.Timer") as timer:

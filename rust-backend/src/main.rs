@@ -757,7 +757,15 @@ mod tests {
 
         // Run the real dispatcher in an isolated subprocess of the test binary.
         const CHILD: &str = "JINGCHEN_TEST_ARMED_PROFILE_DISPATCHER";
+        const HELD: &str = "factory-preparation-held";
         if std::env::var_os(CHILD).is_some() {
+            develop_factory::PREPARATION_BARRIER.set(|canceled| {
+                println!("{}", json!({"fixture":HELD}));
+                while !canceled.load(Ordering::Acquire) {
+                    thread::park_timeout(Duration::from_millis(10));
+                }
+                Err(("FACTORY_CANCELED", "工位准备已取消".into()))
+            }).expect("only this child test sets the preparation barrier");
             main();
             return;
         }
@@ -792,11 +800,6 @@ mod tests {
                 "capacities":{"input_sn":null,"input_model":null,"output_sn":null,"output_model":null}
             }]
         }).to_string()).unwrap();
-        // Hold arming at the real capture-store preflight, before it could open
-        // a PLC or audio device. The profiles query reads a separate database.
-        let runs = rusqlite::Connection::open(data.join("run_v2.db")).unwrap();
-        runs.execute_batch("CREATE TABLE fixture(id INTEGER); BEGIN EXCLUSIVE;").unwrap();
-
         let mut child = Dispatcher(Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "tests::plc_profiles_reads_saved_inventory_while_develop_factory_is_in_use", "--nocapture"])
             .env(CHILD, "1").env("JINGCHEN_BASE_DIR", root.path()).env("APP_DB_PATH", &path)
@@ -818,23 +821,25 @@ mod tests {
         let login = reply();
         assert_eq!(login["result"]["role"], "工程师", "{login}");
 
-        let arm = json!({"id":2,"method":"develop.factory_arm","params":{"selections":[{"config_id":"1"}]}});
-        let profiles = json!({"id":3,"method":"plc.profiles"});
-        let edit = json!({"id":4,"method":"plc.save_profile"});
-        // Queue all requests together so admission runs within the preflight's
-        // busy window. The following mutation proves the develop in-use gate
-        // was still active after the read, rather than having already failed.
-        write!(input, "{arm}\n{profiles}\n{edit}\n").unwrap();
-        let replies: std::collections::BTreeMap<_, _> = (0..3).map(|_| {
-            let response = reply();
-            (response["id"].as_u64().unwrap(), response)
-        }).collect();
-        assert_eq!(replies[&2]["result"]["phase"], "preparing", "{replies:?}");
-        assert_eq!(replies[&4]["error"]["code"], "FACTORY_BUSY", "{replies:?}");
-        assert_eq!(replies[&3], json!({"id":3,"result":{"startup_supported":true,"profiles":[
+        writeln!(input, "{}", json!({"id":2,"method":"develop.factory_arm","params":{"selections":[{"config_id":"1"}]}})).unwrap();
+        // Wait for both admission and the worker holding its DevelopArm lease.
+        // The preparation barrier stays closed until EOF cancels the worker.
+        let first = reply();
+        let second = receive.recv_timeout(Duration::from_secs(5))
+            .expect("expected the arm reply and the preparation barrier signal");
+        let (arm, held) = if first["id"] == 2 { (first, second) } else { (second, first) };
+        assert_eq!(arm["result"]["phase"], "preparing", "{arm}");
+        assert_eq!(held["fixture"], HELD, "{held}");
+
+        writeln!(input, "{}", json!({"id":3,"method":"plc.profiles"})).unwrap();
+        assert_eq!(reply(), json!({"id":3,"result":{"startup_supported":true,"profiles":[
             {"plc_id":"7","name":"工位 A","ip":"127.0.0.1:11021"},
             {"plc_id":"9","name":"工位 B","ip":"127.0.0.1:11022"}
         ]}}));
+        writeln!(input, "{}", json!({"id":4,"method":"plc.save_profile"})).unwrap();
+        let edit = reply();
+        assert_eq!(edit["id"], 4);
+        assert_eq!(edit["error"]["code"], "FACTORY_BUSY", "{edit}");
         drop(input);
         let deadline = Instant::now() + Duration::from_secs(5);
         let status = loop {

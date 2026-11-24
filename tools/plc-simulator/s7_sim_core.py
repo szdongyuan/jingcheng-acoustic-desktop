@@ -457,12 +457,13 @@ class PlcSimulatorManager:
             if node is None:
                 raise ValueError(f"未知节点: {node_id}")
 
-            if self._loop_active and node_id in ("stationA", "stationB"):
-                others = [
-                    sid for sid in self._loop_config["stations"]
-                    if sid != node_id and self._nodes[sid].running
-                ]
-                if not others:
+            if self._loop_active and node.kind == "station":
+                if node_id in self._station_cycles:
+                    self._stop_random_loop_locked(f"工位 {node_id} 在循环中停止，已中止随机交替测试")
+                elif not any(
+                    sid != node_id and self._nodes[sid].running
+                    for sid in self._loop_config["stations"]
+                ):
                     self._stop_random_loop_locked("已停止选中工位服务，自动轮询终止")
 
             was_running = node.running or node.server_sock is not None

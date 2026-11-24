@@ -49,6 +49,10 @@ use std::time::{Duration, Instant};
 
 type Result<T> = std::result::Result<T, (&'static str, String)>;
 
+// Lets the dispatcher integration fixture hold the real arm lease before hardware preflight.
+#[cfg(test)]
+pub(crate) static PREPARATION_BARRIER: OnceLock<fn(&AtomicBool) -> Result<()>> = OnceLock::new();
+
 pub(crate) struct PreparedArm {
     session: u64,
     stations: Vec<PreparedStation>,
@@ -129,6 +133,10 @@ impl PreparedArm {
         validate: impl FnOnce(&StationPlanSet) -> Result<()>,
     ) -> Result<Self> {
         let devices = Arc::new(resources.begin(Work::DevelopArm)?);
+        #[cfg(test)]
+        if let Some(hold) = PREPARATION_BARRIER.get() {
+            hold(canceled)?;
+        }
         CaptureStore::new(&data.join("run_v2.db")).check_encoding(WavEncoding::Pcm)?;
         let connection = database::open_configuration(configuration, true)
             .map_err(|detail| ("CONFIG_SNAPSHOT_ERROR", detail))?;
