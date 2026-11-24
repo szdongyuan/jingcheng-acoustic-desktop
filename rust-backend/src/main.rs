@@ -1445,8 +1445,9 @@ fn is_historical_report_method(method: &str) -> bool {
 
 fn synchronous_work(method: &str) -> Option<Work> {
     match method {
+        "devices.set_calibration" => Some(Work::CalibrationSave),
         "config.update_timing" | "config.create" | "config.rename" | "devices.rename"
-        | "devices.delete" | "devices.set_channel_enabled" | "devices.set_calibration"
+        | "devices.delete" | "devices.set_channel_enabled"
         | "devices.binding_status" | "users.add" | "users.delete" | "auth.change_password"
         | "fault_types.add" | "fault_types.delete" | "config.update_fault_types" => {
             Some(Work::Storage)
@@ -3292,10 +3293,14 @@ fn serve(
                 authorize_record_maintenance(&backend)?;
                 let hardware_id = positive_config_id(&params["hardware_id"])?;
                 let expected_hardware_revision = positive_config_id(&params["expected_hardware_revision"])? as u64;
-                let removing = method == "devices.remove_managed_input";
-                let _lease = resources.begin(if removing { Work::DeviceChange } else { Work::Storage })?;
+                let work = match method {
+                    "devices.remove_managed_input" => Work::DeviceChange,
+                    "devices.save_managed_calibration" => Work::CalibrationSave,
+                    _ => Work::Storage,
+                };
+                let _lease = resources.begin(work)?;
                 let _session = try_device_write_gate(&device_write_gate)?;
-                if removing {
+                if work == Work::DeviceChange {
                     develop_managed_input_write::remove(&backend.db_path, hardware_id, expected_hardware_revision)?;
                     return Ok(json!({"hardware_id":hardware_id.to_string(),
                         "hardware_revision":expected_hardware_revision.to_string(),"removed":true}));

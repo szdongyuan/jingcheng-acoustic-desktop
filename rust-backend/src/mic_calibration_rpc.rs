@@ -278,7 +278,7 @@ impl CalibrationJobs {
             _ => return Err(("CALIBRATION_NOT_READY", "没有可保存的录音校准结果".into())),
         };
         let _lease = resources.begin(match target.as_ref() {
-            SaveTarget::Legacy(_) => Work::Storage,
+            SaveTarget::Legacy(_) => Work::CalibrationSave,
             #[cfg(feature = "production-audio")]
             SaveTarget::Managed(_) => Work::DeviceChange,
         })?;

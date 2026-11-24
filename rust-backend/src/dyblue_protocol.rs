@@ -200,17 +200,24 @@ pub fn resolve_socket_addrs_with_deadline(
     }
     let host = normalized_host(&endpoint.ip)?;
     let port = endpoint.port;
+    resolve_hostname_with_deadline(deadline, move || {
+        (host.as_str(), port)
+            .to_socket_addrs()
+            .map(|addrs| addrs.collect())
+    })
+}
+
+fn resolve_hostname_with_deadline(
+    deadline: Instant,
+    lookup: impl FnOnce() -> io::Result<Vec<SocketAddr>> + Send + 'static,
+) -> io::Result<Vec<SocketAddr>> {
     let (send, receive) = mpsc::sync_channel(1);
     // The platform resolver is blocking and not cancellable. A late result
     // is discarded; the caller never waits beyond its own phase deadline.
     thread::Builder::new()
         .name("dyblue-dns".into())
         .spawn(move || {
-            let _ = send.send(
-                (host.as_str(), port)
-                    .to_socket_addrs()
-                    .map(|addrs| addrs.collect()),
-            );
+            let _ = send.send(lookup());
         })?;
     let result =
         receive
@@ -323,6 +330,12 @@ pub fn resolve_dyblue_endpoint<'a>(
     catalog.unique.get(id).ok_or(DyblueResolveError::NotFound)
 }
 
+#[derive(Default)]
+struct ProbeIdentities {
+    observed: BTreeMap<String, Vec<DyblueEndpoint>>,
+    awaiting_status: BTreeMap<DyblueEndpoint, String>,
+}
+
 pub fn probe_endpoints_detailed(
     endpoints: &[DyblueEndpoint],
     deadline: Instant,
@@ -331,7 +344,7 @@ pub fn probe_endpoints_detailed(
     let Ok(endpoints) = validate_endpoints(endpoints) else {
         return catalog;
     };
-    let shared_identities = Arc::new(Mutex::new(BTreeMap::new()));
+    let shared_identities = Arc::new(Mutex::new(ProbeIdentities::default()));
     let (send, receive) = mpsc::channel();
     for endpoint in endpoints {
         let send = send.clone();
@@ -357,23 +370,35 @@ pub fn probe_endpoints_detailed(
     for (id, card) in receive.try_iter() {
         catalog.unique.insert(id, card);
     }
-    let observations = shared_identities.lock().expect("identity lock");
-    for (id, endpoints) in observations
-        .iter()
-        .filter(|(_, endpoints)| endpoints.len() >= 2)
-    {
-        let mut endpoints = endpoints.clone();
+    let mut identities = {
+        let observations = shared_identities.lock().expect("identity lock");
+        let mut identities = observations.observed.clone();
+        // The collector's deadline can fire before a status read finishes
+        // unwinding. Pending identities still rule out an unambiguous open.
+        for (endpoint, id) in &observations.awaiting_status {
+            identities
+                .entry(id.clone())
+                .or_default()
+                .push(endpoint.clone());
+        }
+        identities
+    };
+    identities.retain(|id, endpoints| {
+        if endpoints.len() < 2 {
+            return false;
+        }
         endpoints.sort();
         catalog.unique.remove(id);
-        catalog.duplicates.insert(id.clone(), endpoints);
-    }
+        true
+    });
+    catalog.duplicates = identities;
     catalog
 }
 
 fn probe_single_endpoint(
     endpoint: DyblueEndpoint,
     deadline: Instant,
-    shared_identities: &Mutex<BTreeMap<String, Vec<DyblueEndpoint>>>,
+    shared_identities: &Mutex<ProbeIdentities>,
 ) -> io::Result<(String, DyblueCard)> {
     let mut last_error = io::Error::new(io::ErrorKind::NotFound, "未解析到网口设备地址");
     let mut connected = None;
@@ -400,22 +425,31 @@ fn probe_single_endpoint(
                     .any(|prefix| s.starts_with(prefix))
         })
         .ok_or_else(|| invalid_data("网口设备 Model 无效"))?;
-    if socket
-        .read_attribute("DeviceStatus", deadline)?
-        .is_some_and(|s| s.eq_ignore_ascii_case("Unavailable"))
-    {
-        return Err(invalid_data("网口设备不可用"));
-    }
+    shared_identities
+        .lock()
+        .expect("identity lock")
+        .awaiting_status
+        .insert(endpoint.clone(), id.clone());
+    let status = socket.read_attribute("DeviceStatus", deadline);
+    let unavailable =
+        matches!(&status, Ok(Some(value)) if value.eq_ignore_ascii_case("Unavailable"));
     {
         let mut identities = shared_identities.lock().expect("identity lock");
-        remaining_budget(deadline)?;
-        identities
-            .entry(id.clone())
-            .or_default()
-            .push(endpoint.clone());
+        identities.awaiting_status.remove(&endpoint);
+        if !unavailable {
+            identities
+                .observed
+                .entry(id.clone())
+                .or_default()
+                .push(endpoint.clone());
+        }
     }
-    // Keep the identity even if the next read times out. Never advertise a
-    // partially probed geometry just because the phase deadline expired.
+    if unavailable {
+        return Err(invalid_data("网口设备不可用"));
+    }
+    // Retain the identity, but do not advertise a card with a failed probe.
+    status?;
+    remaining_budget(deadline)?;
     let mut channels = 0;
     for index in 0..DYBLUE_MAX_CHANNELS {
         match socket.read_attribute(&format!("INPUT voltage{index} InputRange"), deadline)? {
@@ -726,11 +760,7 @@ pub(crate) mod tests {
         line.trim_end_matches(['\r', '\n']).to_owned()
     }
 
-    pub(crate) fn serve_probe(
-        listener: &TcpListener,
-        status: Option<&str>,
-        geometry_delay: Duration,
-    ) {
+    fn serve_identity(listener: &TcpListener) -> BufReader<TcpStream> {
         let (socket, _) = listener.accept().unwrap();
         socket
             .set_read_timeout(Some(Duration::from_secs(3)))
@@ -744,6 +774,22 @@ pub(crate) mod tests {
             reply_attribute(reader.get_mut(), value);
         }
         assert_eq!(read_command(&mut reader), "READ iio:device0 DeviceStatus");
+        reader
+    }
+
+    pub(crate) fn serve_probe_with_silent_status(listener: &TcpListener) {
+        let mut reader = serve_identity(listener);
+        // Hold the optional reply until the probe gives up. No geometry query
+        // may follow an incomplete status reply.
+        assert_eq!(read_command(&mut reader), "");
+    }
+
+    pub(crate) fn serve_probe(
+        listener: &TcpListener,
+        status: Option<&str>,
+        geometry_delay: Duration,
+    ) {
+        let mut reader = serve_identity(listener);
         match status {
             Some(value) => reply_attribute(reader.get_mut(), value),
             None => reader.get_mut().write_all(b"-2\n").unwrap(),
@@ -948,6 +994,29 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn dyblue_dns_deadline_does_not_wait_for_a_blocked_lookup() {
+        let (started, observed) = mpsc::sync_channel(1);
+        let (release, gate) = mpsc::sync_channel::<()>(1);
+        let start = Instant::now();
+        let result =
+            resolve_hostname_with_deadline(start + Duration::from_millis(100), move || {
+                started.send(()).unwrap();
+                // Bound the test even if a regression runs the lookup synchronously.
+                let _ = gate.recv_timeout(Duration::from_secs(2));
+                Ok(vec!["127.0.0.1:30431".parse().unwrap()])
+            });
+        let elapsed = start.elapsed();
+        observed.recv_timeout(Duration::from_secs(1)).unwrap();
+        let released = release.send(());
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert!(elapsed < Duration::from_millis(750), "{elapsed:?}");
+        assert!(
+            released.is_ok(),
+            "lookup was no longer blocked when the caller returned"
+        );
+    }
+
+    #[test]
     fn dyblue_discovery_excludes_duplicate_even_if_geometry_does_not_finish() {
         let (fast, fast_endpoint) = local_listener();
         let (slow, slow_endpoint) = local_listener();
@@ -965,6 +1034,22 @@ pub(crate) mod tests {
         assert_eq!(catalog.duplicates["TEST-42"], expected);
         server.join().unwrap();
         delayed.join().unwrap();
+    }
+
+    #[test]
+    fn dyblue_discovery_retains_duplicate_when_optional_status_times_out() {
+        let (fast, fast_endpoint) = local_listener();
+        let (slow, slow_endpoint) = local_listener();
+        let fast = thread::spawn(move || serve_probe(&fast, None, Duration::ZERO));
+        let slow = thread::spawn(move || serve_probe_with_silent_status(&slow));
+        let mut endpoints = [fast_endpoint, slow_endpoint];
+        let catalog =
+            probe_endpoints_detailed(&endpoints, Instant::now() + DYBLUE_OPEN_RESOLVE_BUDGET);
+        fast.join().unwrap();
+        slow.join().unwrap();
+        endpoints.sort();
+        assert!(catalog.unique.is_empty(), "{catalog:?}");
+        assert_eq!(catalog.duplicates["TEST-42"], endpoints);
     }
 
     #[test]

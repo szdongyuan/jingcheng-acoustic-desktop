@@ -32,6 +32,7 @@ pub(crate) enum Work {
     DyblueEndpointsWrite,
     DeviceChange,
     Playback,
+    CalibrationSave,
     Storage,
     #[cfg(windows)]
     AnalysisCommit,
@@ -58,6 +59,7 @@ struct State {
     driver: Option<Work>,
     network: Option<Work>,
     storage: bool,
+    calibration_save: bool,
     #[cfg(windows)]
     analysis_commit: bool,
     #[cfg(windows)]
@@ -251,13 +253,18 @@ impl RuntimeResources {
         #[cfg(windows)]
         let resident_during_commit =
             work == Work::ResidentCapture && (state.analysis_commit || state.judgment_commit);
-        // Calibration capture already uses the capture slot; applying a
-        // managed calibration uses DeviceChange. Native scans themselves do
-        // not contend with TCP discovery.
+        // Calibration capture uses the capture slot and applying a managed
+        // measurement uses DeviceChange. Other calibration saves reserve
+        // storage without a driver slot. Neither native scans nor unrelated
+        // storage work contend with TCP discovery.
         let network_work = matches!(work, Work::NetworkDeviceScan | Work::DyblueEndpointsWrite);
-        if (network_work && (state.network.is_some() || state.driver == Some(Work::DeviceChange)))
+        if (network_work
+            && (state.network.is_some()
+                || state.driver == Some(Work::DeviceChange)
+                || state.calibration_save))
             || (work == Work::DyblueEndpointsWrite && state.driver == Some(Work::DeviceScan))
-            || (state.network.is_some() && (capture_start || work == Work::DeviceChange))
+            || (state.network.is_some()
+                && (capture_start || matches!(work, Work::DeviceChange | Work::CalibrationSave)))
             || (state.network == Some(Work::DyblueEndpointsWrite) && work == Work::DeviceScan)
         {
             return Err(("RESOURCE_BUSY", "网口设备正在扫描或更新，请稍后重试".into()));
@@ -282,7 +289,9 @@ impl RuntimeResources {
             Work::DeviceScan | Work::DeviceChange | Work::Playback if state.driver.is_some() => {
                 return Err(("BACKEND_BUSY", "设备正在使用，请稍后重试".into()));
             }
-            Work::DeviceChange | Work::Playback | Work::Storage if state.storage => {
+            Work::DeviceChange | Work::Playback | Work::Storage | Work::CalibrationSave
+                if state.storage =>
+            {
                 return Err(("BACKEND_BUSY", "已有存储任务正在执行".into()));
             }
             #[cfg(windows)]
@@ -326,6 +335,7 @@ impl RuntimeResources {
                 work,
                 Work::DeviceChange
                     | Work::Storage
+                    | Work::CalibrationSave
                     | Work::AnalysisCommit
                     | Work::FactoryAnalysisCommit
                     | Work::RunJudgmentCommit
@@ -357,6 +367,10 @@ impl RuntimeResources {
             Work::NetworkDeviceScan | Work::DyblueEndpointsWrite => state.network = Some(work),
             Work::DeviceChange | Work::Playback => {
                 state.driver = Some(work);
+                state.storage = true;
+            }
+            Work::CalibrationSave => {
+                state.calibration_save = true;
                 state.storage = true;
             }
             Work::Storage => state.storage = true,
@@ -489,6 +503,10 @@ impl Drop for Lease {
                 state.driver = None;
                 state.storage = false;
             }
+            Work::CalibrationSave => {
+                state.calibration_save = false;
+                state.storage = false;
+            }
             Work::Storage => state.storage = false,
             #[cfg(windows)]
             Work::AnalysisCommit | Work::FactoryAnalysisCommit => {
@@ -547,6 +565,42 @@ mod tests {
                 drop(network);
             }
         }
+    }
+
+    #[test]
+    fn dyblue_network_work_and_calibration_save_exclude_each_other() {
+        for work in [Work::NetworkDeviceScan, Work::DyblueEndpointsWrite] {
+            let resources = Arc::new(RuntimeResources::default());
+            let calibration = resources.begin(Work::CalibrationSave).unwrap();
+            assert!(resources.storage_busy());
+            #[cfg(windows)]
+            assert!(calibration.recording_storage.is_some());
+            assert!(matches!(resources.begin(Work::Storage), Err(("BACKEND_BUSY", _))));
+            assert!(
+                matches!(resources.begin(work), Err(("RESOURCE_BUSY", _))),
+                "{work:?} during calibration save"
+            );
+            drop(calibration);
+            assert!(!resources.storage_busy());
+            let network = resources.begin(work).unwrap();
+            assert!(
+                matches!(resources.begin(Work::CalibrationSave), Err(("RESOURCE_BUSY", _))),
+                "calibration save during {work:?}"
+            );
+            drop(network);
+            assert!(resources.begin(Work::CalibrationSave).is_ok());
+        }
+    }
+
+    #[test]
+    fn dyblue_scan_allows_unrelated_storage_work_in_both_directions() {
+        let resources = Arc::new(RuntimeResources::default());
+        let storage = resources.begin(Work::Storage).unwrap();
+        assert!(resources.begin(Work::NetworkDeviceScan).is_ok());
+        drop(storage);
+        let network = resources.begin(Work::NetworkDeviceScan).unwrap();
+        assert!(resources.begin(Work::Storage).is_ok());
+        drop(network);
     }
 
     #[cfg(all(windows, feature = "production-audio"))]

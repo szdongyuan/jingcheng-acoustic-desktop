@@ -220,9 +220,9 @@ impl CaptureSockets {
                 .data
                 .close_capture(Instant::now() + DYBLUE_START_TIMEOUT),
             Err(error) => {
-                if error.kind() != io::ErrorKind::TimedOut || !shared.stop_requested() {
-                    shared.fail(fault_from_io(&error));
-                }
+                // A normal stop exits read_packets successfully. An in-flight
+                // wire error remains a capture fault, even during teardown.
+                shared.fail(fault_from_io(&error));
                 // The byte stream might now contain an unfinished READBUF2
                 // reply. Send CLOSE, but don't mistake that reply for its ack.
                 self.data.try_send_close();
@@ -491,6 +491,27 @@ mod tests {
     }
 
     #[test]
+    fn dyblue_open_rejects_duplicate_with_silent_optional_status() {
+        use crate::dyblue_protocol::tests::{serve_probe, serve_probe_with_silent_status};
+        let _serial = serialize();
+        let (fast, fast_endpoint) = local_listener();
+        let (slow, slow_endpoint) = local_listener();
+        // Keep the fast listener bound so an ambiguous open cannot pass
+        // unnoticed as a connection refusal. Its control socket would time out.
+        let fast = thread::spawn(move || {
+            serve_probe(&fast, None, Duration::ZERO);
+            fast
+        });
+        let slow = thread::spawn(move || serve_probe_with_silent_status(&slow));
+        let error = InputStream::open(&config(vec![fast_endpoint, slow_endpoint]))
+            .err()
+            .expect("opening an ambiguous card must fail");
+        fast.join().unwrap();
+        slow.join().unwrap();
+        assert!(error.contains("发现重复的 MachineId=TEST-42"), "{error}");
+    }
+
+    #[test]
     fn dyblue_open_reserves_setup_time_alongside_a_silent_peer() {
         let _serial = serialize();
         let (fast, fast_endpoint) = local_listener();
@@ -588,6 +609,42 @@ mod tests {
         assert_eq!(input.accepted_through(), 0);
         assert!(input.stop(Duration::from_secs(2)).native_closed);
         server.join().unwrap();
+    }
+
+    #[test]
+    fn dyblue_stop_does_not_suppress_an_in_flight_stall() {
+        let _serial = serialize();
+        let (listener, endpoint) = local_listener();
+        let (requested, read_requested) = mpsc::sync_channel(1);
+        let server = thread::spawn(move || {
+            let (mut control, mut data) = serve_setup(listener);
+            serve_start(&mut control, &mut data, "51200");
+            readbuf(&mut data);
+            valid_packet(data.get_mut());
+            readbuf(&mut data);
+            requested.send(()).unwrap();
+            // The second block never arrives; the reader must close both sockets.
+            assert_eq!(read_command(&mut data), "CLOSE iio:device0");
+            assert_eq!(read_command(&mut data), "");
+            assert_eq!(read_command(&mut control), "");
+        });
+        let mut input = InputStream::open(&config(vec![endpoint])).unwrap();
+        input.start().unwrap();
+        read_requested.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert_eq!(input.clean_through_frames(), Some(1));
+        let pending = input.stop(Duration::ZERO);
+        assert!(!pending.native_closed);
+        assert_eq!(pending.fault, None);
+        let report = input.stop(Duration::from_secs(3));
+        server.join().unwrap();
+        assert!(report.native_closed && report.quiescent, "{report:?}");
+        assert_eq!(report.fault, Some(InputFault::InputTimeout));
+        assert_eq!(input.fault(), report.fault);
+        assert_eq!(input.clean_through_frames(), None); // Faulted prefixes aren't certified.
+        assert_eq!(input.accepted_through(), 1);
+        assert_eq!(input.try_recv().unwrap().as_audio_block().sample_start, 0);
+        assert!(input.try_recv().is_none());
+        assert!(AudioProcessLease::try_acquire().is_ok());
     }
 
     #[test]
