@@ -29,7 +29,7 @@ static DRIVER_ADMISSION: Mutex<DriverAdmission> = Mutex::new(DriverAdmission {
 });
 type CaptureRegistry = Mutex<Weak<CaptureDriver>>;
 static CAPTURE_DRIVER: OnceLock<Arc<CaptureRegistry>> = OnceLock::new();
-const MAX_RESIDENT_WASAPI_INPUTS: usize = 6;
+const MAX_RESIDENT_INPUTS: usize = 6;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AudioLeaseError {
@@ -104,15 +104,23 @@ pub struct AudioProcessLease {
 enum DriverOwnership {
     Exclusive { _event: OwnedHandle, _activity: DriverActivity },
     Capture(Option<Arc<CaptureDriver>>),
-    WasapiResident { driver: Option<Arc<CaptureDriver>>, endpoint: String },
+    Resident { driver: Option<Arc<CaptureDriver>>, endpoint: ResidentKey },
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum ResidentHost {
+    Wasapi,
+    Dyblue,
+}
+
+type ResidentKey = (ResidentHost, String);
 
 #[derive(Debug)]
 struct CaptureDriver {
     _event: OwnedHandle,
     registry: Arc<CaptureRegistry>,
     input_active: AtomicBool,
-    resident_inputs: Mutex<BTreeSet<String>>,
+    resident_inputs: Mutex<BTreeSet<ResidentKey>>,
     output_active: AtomicBool,
     _activity: DriverActivity,
 }
@@ -149,7 +157,7 @@ impl Drop for AudioProcessLease {
             DriverOwnership::Capture(driver) => release_capture_driver(driver, |driver| {
                 driver.input_active.store(false, Ordering::Release);
             }),
-            DriverOwnership::WasapiResident { driver, endpoint } => release_capture_driver(driver, |driver| {
+            DriverOwnership::Resident { driver, endpoint } => release_capture_driver(driver, |driver| {
                 driver.resident_inputs.lock().unwrap_or_else(|error| error.into_inner()).remove(endpoint);
             }),
             DriverOwnership::Exclusive { .. } => {},
@@ -210,21 +218,29 @@ impl AudioProcessLease {
         Self::try_acquire_input_group(name, registry, None)
     }
 
-    /// One stream per fixed WASAPI endpoint under the same cross-process
-    /// driver token. Legacy single-source and ASIO owners stay exclusive.
+    /// One stream per fixed endpoint in the shared resident pool. Legacy
+    /// single-source and ASIO owners stay exclusive.
     pub(crate) fn try_acquire_wasapi_resident(endpoint_id: &str) -> Result<Self, AudioLeaseError> {
+        Self::try_acquire_resident(ResidentHost::Wasapi, endpoint_id)
+    }
+
+    pub(crate) fn try_acquire_dyblue_resident(device_id: &str) -> Result<Self, AudioLeaseError> {
+        Self::try_acquire_resident(ResidentHost::Dyblue, device_id)
+    }
+
+    fn try_acquire_resident(host: ResidentHost, endpoint_id: &str) -> Result<Self, AudioLeaseError> {
         Self::check_quarantine()?;
         let registry = CAPTURE_DRIVER.get_or_init(Arc::default);
-        Self::try_acquire_input_group(AUDIO_DRIVER_EVENT_NAME, registry, Some(endpoint_id))
+        Self::try_acquire_input_group(AUDIO_DRIVER_EVENT_NAME, registry, Some((host, endpoint_id)))
     }
 
     fn try_acquire_input_group(
         name: &str,
         registry: &Arc<CaptureRegistry>,
-        resident_endpoint: Option<&str>,
+        resident_endpoint: Option<(ResidentHost, &str)>,
     ) -> Result<Self, AudioLeaseError> {
-        if resident_endpoint.is_some_and(|id| id.is_empty() || id.contains('\0')) {
-            return Err(AudioLeaseError::Unavailable("固定 WASAPI 端点标识无效".into()));
+        if resident_endpoint.is_some_and(|(_, id)| id.is_empty() || id.contains('\0')) {
+            return Err(AudioLeaseError::Unavailable("驻留输入设备标识无效".into()));
         }
         let mut current = registry
             .lock()
@@ -247,17 +263,20 @@ impl AudioProcessLease {
         };
         let mut residents = owner.resident_inputs.lock()
             .map_err(|_| AudioLeaseError::Unavailable("驻留输入状态不可用".into()))?;
-        if let Some(id) = resident_endpoint {
-            let endpoint = id.to_ascii_lowercase();
+        if let Some((host, id)) = resident_endpoint {
+            let endpoint = (host, match host {
+                ResidentHost::Wasapi => id.to_ascii_lowercase(),
+                ResidentHost::Dyblue => id.to_owned(),
+            });
             if owner.input_active.load(Ordering::Acquire)
-                || residents.len() >= MAX_RESIDENT_WASAPI_INPUTS
+                || residents.len() >= MAX_RESIDENT_INPUTS
                 || !residents.insert(endpoint.clone())
             {
                 return Err(AudioLeaseError::Busy);
             }
             drop(residents);
             Ok(Self {
-                ownership: DriverOwnership::WasapiResident {
+                ownership: DriverOwnership::Resident {
                     driver: Some(owner),
                     endpoint,
                 },
@@ -281,7 +300,7 @@ impl AudioProcessLease {
         Self::check_quarantine()?;
         let owner = match &self.ownership {
             DriverOwnership::Capture(Some(owner))
-            | DriverOwnership::WasapiResident {
+            | DriverOwnership::Resident {
                 driver: Some(owner),
                 ..
             } => owner,
@@ -477,7 +496,7 @@ mod tests {
     fn distinct_resident_endpoints_share_one_driver_token_and_release_independently() {
         let name = unique_name();
         let group = Arc::default();
-        let acquire = |id: &str| AudioProcessLease::try_acquire_input_group(&name, &group, Some(id));
+        let acquire = |id: &str| AudioProcessLease::try_acquire_input_group(&name, &group, Some((ResidentHost::Wasapi, id)));
         let a = acquire("WASAPI:Endpoint-A").unwrap();
         let b = acquire("WASAPI:Endpoint-B").unwrap();
         assert!(matches!(acquire("wasapi:endpoint-a"), Err(AudioLeaseError::Busy)));
@@ -492,7 +511,7 @@ mod tests {
         drop(a);
         let a = acquire("wasapi:endpoint-a").unwrap();
         drop(b);
-        let further = (0..MAX_RESIDENT_WASAPI_INPUTS - 1).map(|index| {
+        let further = (0..MAX_RESIDENT_INPUTS - 1).map(|index| {
             acquire(&format!("endpoint-{index}")).unwrap()
         }).collect::<Vec<_>>();
         assert!(matches!(acquire("endpoint-over-capacity"), Err(AudioLeaseError::Busy)));
@@ -502,6 +521,31 @@ mod tests {
         drop(monitor);
         let _legacy = AudioProcessLease::try_acquire_capture_named(&name, &group).unwrap();
         assert!(matches!(acquire("endpoint-a"), Err(AudioLeaseError::Busy)));
+    }
+
+    #[test]
+    fn dyblue_and_wasapi_share_the_six_resident_slots_and_exclude_asio() {
+        let name = unique_name();
+        let registry = Arc::default();
+        let acquire = |id: &str| {
+            let host = if id.starts_with("dyblue:") { ResidentHost::Dyblue } else { ResidentHost::Wasapi };
+            AudioProcessLease::try_acquire_input_group(&name, &registry, Some((host, id)))
+        };
+        let wasapi = acquire("WASAPI:Endpoint-A").unwrap();
+        let dyblue = acquire("dyblue:Card-A").unwrap();
+        let different_card = acquire("dyblue:Card-a").unwrap();
+        assert!(matches!(acquire("dyblue:Card-A"), Err(AudioLeaseError::Busy)));
+        assert!(matches!(acquire("wasapi:endpoint-a"), Err(AudioLeaseError::Busy)));
+        let other = ["dyblue:Card-2", "dyblue:Card-3", "WASAPI:Endpoint-B"].map(|id| acquire(id).unwrap());
+        assert!(matches!(acquire("dyblue:Card-4"), Err(AudioLeaseError::Busy)));
+        assert!(matches!(AudioProcessLease::try_acquire_named(&name), Err(AudioLeaseError::Busy)));
+        let monitor = dyblue.try_share_wasapi_monitor().unwrap();
+        assert!(matches!(wasapi.try_share_wasapi_monitor(), Err(AudioLeaseError::Busy)));
+        drop(dyblue);
+        let replacement = acquire("dyblue:Card-4").unwrap();
+        drop((wasapi, different_card, other, replacement, monitor));
+        let _asio = AudioProcessLease::try_acquire_named(&name).unwrap();
+        assert!(matches!(acquire("dyblue:Card-A"), Err(AudioLeaseError::Busy)));
     }
 
     #[test]

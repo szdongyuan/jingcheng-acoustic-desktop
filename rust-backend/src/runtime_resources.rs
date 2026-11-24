@@ -28,6 +28,8 @@ pub(crate) enum Work {
     #[cfg(all(windows, feature = "production-audio"))]
     DevelopArm,
     DeviceScan,
+    NetworkDeviceScan,
+    DyblueEndpointsWrite,
     DeviceChange,
     Playback,
     Storage,
@@ -53,7 +55,8 @@ struct State {
     develop_armed: bool,
     #[cfg(windows)]
     resident_storage: Option<Arc<StorageGuard>>,
-    driver: bool,
+    driver: Option<Work>,
+    network: Option<Work>,
     storage: bool,
     #[cfg(windows)]
     analysis_commit: bool,
@@ -199,10 +202,12 @@ impl RuntimeResources {
                 Work::DevelopArm
                     | Work::Capture
                     | Work::DeviceScan
+                    | Work::NetworkDeviceScan
+                    | Work::DyblueEndpointsWrite
                     | Work::DeviceChange
                     | Work::Playback
             ))
-            || (work == Work::DevelopArm && (state.driver || state.storage))
+            || (work == Work::DevelopArm && (state.driver.is_some() || state.storage || state.network.is_some()))
         {
             return Err((
                 "FACTORY_DEVICE_BUSY",
@@ -246,6 +251,17 @@ impl RuntimeResources {
         #[cfg(windows)]
         let resident_during_commit =
             work == Work::ResidentCapture && (state.analysis_commit || state.judgment_commit);
+        // Calibration capture already uses the capture slot; applying a
+        // managed calibration uses DeviceChange. Native scans themselves do
+        // not contend with TCP discovery.
+        let network_work = matches!(work, Work::NetworkDeviceScan | Work::DyblueEndpointsWrite);
+        if (network_work && (state.network.is_some() || state.driver == Some(Work::DeviceChange)))
+            || (work == Work::DyblueEndpointsWrite && state.driver == Some(Work::DeviceScan))
+            || (state.network.is_some() && (capture_start || work == Work::DeviceChange))
+            || (state.network == Some(Work::DyblueEndpointsWrite) && work == Work::DeviceScan)
+        {
+            return Err(("RESOURCE_BUSY", "网口设备正在扫描或更新，请稍后重试".into()));
+        }
         if capture_start {
             #[cfg(windows)]
             if (state.analysis_commit || state.judgment_commit) && !resident_during_commit {
@@ -258,12 +274,12 @@ impl RuntimeResources {
             let blocked_storage = state.storage && !resident_during_commit;
             #[cfg(not(windows))]
             let blocked_storage = state.storage;
-            if state.driver || blocked_storage || state.readers != 0 {
+            if state.driver.is_some() || blocked_storage || state.readers != 0 {
                 return Err(("BACKEND_BUSY", "设备或存储正在使用，请稍后开始录音".into()));
             }
         }
         match work {
-            Work::DeviceScan | Work::DeviceChange | Work::Playback if state.driver => {
+            Work::DeviceScan | Work::DeviceChange | Work::Playback if state.driver.is_some() => {
                 return Err(("BACKEND_BUSY", "设备正在使用，请稍后重试".into()));
             }
             Work::DeviceChange | Work::Playback | Work::Storage if state.storage => {
@@ -337,9 +353,10 @@ impl RuntimeResources {
             }
             #[cfg(all(windows, feature = "production-audio"))]
             Work::DevelopArm => state.develop_armed = true,
-            Work::DeviceScan => state.driver = true,
+            Work::DeviceScan => state.driver = Some(work),
+            Work::NetworkDeviceScan | Work::DyblueEndpointsWrite => state.network = Some(work),
             Work::DeviceChange | Work::Playback => {
-                state.driver = true;
+                state.driver = Some(work);
                 state.storage = true;
             }
             Work::Storage => state.storage = true,
@@ -466,9 +483,10 @@ impl Drop for Lease {
             }
             #[cfg(all(windows, feature = "production-audio"))]
             Work::DevelopArm => state.develop_armed = false,
-            Work::DeviceScan => state.driver = false,
+            Work::DeviceScan => state.driver = None,
+            Work::NetworkDeviceScan | Work::DyblueEndpointsWrite => state.network = None,
             Work::DeviceChange | Work::Playback => {
-                state.driver = false;
+                state.driver = None;
                 state.storage = false;
             }
             Work::Storage => state.storage = false,
@@ -494,6 +512,56 @@ impl Drop for Lease {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dyblue_scan_is_independent_of_native_driver_scans_but_excludes_endpoint_edits() {
+        let resources = Arc::new(RuntimeResources::default());
+        let native = resources.begin(Work::DeviceScan).unwrap();
+        let network = resources.begin(Work::NetworkDeviceScan).unwrap();
+        assert!(matches!(resources.begin(Work::DyblueEndpointsWrite), Err(("RESOURCE_BUSY", _))));
+        drop(native);
+        assert!(resources.state.lock().unwrap().driver.is_none());
+        assert!(resources.begin(Work::DeviceScan).is_ok());
+        drop(network);
+        let write = resources.begin(Work::DyblueEndpointsWrite).unwrap();
+        for work in [Work::DeviceScan, Work::NetworkDeviceScan, Work::DyblueEndpointsWrite] {
+            assert!(matches!(resources.begin(work), Err(("RESOURCE_BUSY", _))));
+        }
+        drop(write);
+        assert!(resources.begin(Work::NetworkDeviceScan).is_ok());
+    }
+
+    #[test]
+    fn dyblue_network_work_excludes_capture_and_calibration_in_both_directions() {
+        let resources = Arc::new(RuntimeResources::default());
+        let conflicts = [Work::Capture, Work::DeviceChange];
+        #[cfg(windows)]
+        let conflicts = [conflicts.as_slice(), &[Work::ResidentCapture]].concat();
+        for work in [Work::NetworkDeviceScan, Work::DyblueEndpointsWrite] {
+            for &other in conflicts.as_slice() {
+                let busy = resources.begin(other).unwrap();
+                assert!(resources.begin(work).is_err(), "{work:?} while {other:?}");
+                drop(busy);
+                let network = resources.begin(work).unwrap();
+                assert!(resources.begin(other).is_err(), "{other:?} while {work:?}");
+                drop(network);
+            }
+        }
+    }
+
+    #[cfg(all(windows, feature = "production-audio"))]
+    #[test]
+    fn dyblue_network_work_and_plc_arming_exclude_each_other() {
+        let resources = Arc::new(RuntimeResources::default());
+        for work in [Work::NetworkDeviceScan, Work::DyblueEndpointsWrite] {
+            let arm = resources.begin(Work::DevelopArm).unwrap();
+            assert!(matches!(resources.begin(work), Err(("FACTORY_DEVICE_BUSY", _))));
+            drop(arm);
+            let network = resources.begin(work).unwrap();
+            assert!(matches!(resources.begin(Work::DevelopArm), Err(("FACTORY_DEVICE_BUSY", _))));
+            drop(network);
+        }
+    }
 
     #[cfg(windows)]
     #[test]

@@ -562,6 +562,7 @@ fn prepare(path: &Path, request: &Request) -> Result<(LegacyTarget, InputConfig)
         }
     };
     let input = InputConfig {
+        dyblue: None,
         host,
         device_id: target.device_id.clone(),
         sample_rate: target.sample_rate,

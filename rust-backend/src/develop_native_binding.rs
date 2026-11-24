@@ -634,6 +634,7 @@ fn host_text(host: HostKind) -> &'static str {
     match host {
         HostKind::Wasapi => "WASAPI",
         HostKind::Asio => "ASIO",
+        HostKind::Dyblue => "DYBLUE",
     }
 }
 

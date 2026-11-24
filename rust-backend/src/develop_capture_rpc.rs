@@ -2004,6 +2004,7 @@ fn read_plan(
 pub(crate) fn input_config(binding: &NativeBinding) -> Result<InputConfig> {
     let limits = test_run_plan::DEFAULT_CAPTURE_BUFFER_LIMITS;
     let config = InputConfig {
+        dyblue: None,
         host: binding.host,
         device_id: binding.device_id.clone(),
         sample_rate: binding.sample_rate_hz,

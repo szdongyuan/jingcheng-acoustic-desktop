@@ -227,6 +227,7 @@ mod tests {
     #[test]
     fn asio_monitor_is_prepared_only_for_a_recording_with_asio_input() {
         let mut input = InputConfig {
+            dyblue: None,
             host: HostKind::Wasapi,
             device_id: "fixture-input".into(),
             sample_rate: 48_000,

@@ -46,6 +46,9 @@ pub mod develop_goldens;
 #[cfg(windows)]
 pub mod develop_resident_input;
 pub mod dsp;
+#[cfg(windows)]
+mod dyblue_input;
+pub mod dyblue_protocol;
 pub mod export;
 pub mod fault_type_codec;
 #[cfg(windows)]

@@ -623,6 +623,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             device.name, RATE, CHANNELS
         );
         let config = InputConfig {
+            dyblue: None,
             host: HostKind::Wasapi,
             device_id: device.id,
             sample_rate: RATE,

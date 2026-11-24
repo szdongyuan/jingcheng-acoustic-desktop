@@ -55,6 +55,8 @@ pub(crate) fn register(
     let host_name = match request.host {
         HostKind::Wasapi => "Windows WASAPI",
         HostKind::Asio => "ASIO",
+        // The managed range store is required before registering a TCP input.
+        HostKind::Dyblue => return Err(invalid("当前版本尚未启用 dyblue 受管输入")),
     };
     let channels: Vec<_> = (0..request.input_channels)
         .map(|channel_index| CalibrationChannel {

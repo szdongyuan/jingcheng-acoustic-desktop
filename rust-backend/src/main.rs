@@ -1527,6 +1527,16 @@ fn device_request(backend: &Backend, params: &Value) -> Result<jingchen_backend:
 }
 
 #[cfg(windows)]
+fn classic_hostapi(host: jingchen_backend::cpal_input::HostKind) -> Result<&'static str, (&'static str, String)> {
+    use jingchen_backend::cpal_input::HostKind;
+    match host {
+        HostKind::Wasapi => Ok("Windows WASAPI"),
+        HostKind::Asio => Ok("ASIO"),
+        HostKind::Dyblue => Err(("INVALID_ARGUMENT", "dyblue 仅支持采集硬件管理模式".into())),
+    }
+}
+
+#[cfg(windows)]
 fn device_add_request(backend: &Backend, params: &Value) -> Result<(jingchen_backend::cpal_input::HostKind, String, String, u32, u16), (&'static str, String)> {
     let host = device_request(backend, params)?;
     let id = params.get("device_id").and_then(Value::as_str).filter(|s| !s.trim().is_empty())
@@ -4768,7 +4778,7 @@ fn serve(
                         && format.min_sample_rate <= saved.sample_rate && saved.sample_rate <= format.max_sample_rate
                         && matches!(format.sample_format.as_str(), "F32" | "F64" | "I8" | "I16" | "I24" | "I32" | "U8" | "U16" | "U24" | "U32"));
                     if !supported { return Err(("HARDWARE_MISMATCH", "所选设备不支持已保存的采样率和通道数".into())); }
-                    let hostapi = match host { jingchen_backend::cpal_input::HostKind::Wasapi => "Windows WASAPI", jingchen_backend::cpal_input::HostKind::Asio => "ASIO" };
+                    let hostapi = classic_hostapi(host)?;
                     let machine_fingerprint = auth::device_binding_fingerprint().map_err(|e| ("AUTH_DEVICE_ERROR", e))?;
                     let identity = hardware_assets::InputIdentity { name:device.name, hostapi:hostapi.into(), sample_rate:saved.sample_rate, channels:saved.channels,
                         device_id:device.id, machine_fingerprint };
@@ -4829,7 +4839,7 @@ fn serve(
                         && format.min_sample_rate <= rate && rate <= format.max_sample_rate
                         && matches!(format.sample_format.as_str(), "F32" | "F64" | "I8" | "I16" | "I24" | "I32" | "U8" | "U16" | "U24" | "U32"));
                     if !supported { return Err(("INVALID_ARGUMENT", "所选设备不支持该采样率和通道数".into())); }
-                    let hostapi = match host { jingchen_backend::cpal_input::HostKind::Wasapi => "Windows WASAPI", jingchen_backend::cpal_input::HostKind::Asio => "ASIO" };
+                    let hostapi = classic_hostapi(host)?;
                     let machine_fingerprint = auth::device_binding_fingerprint().map_err(|e| ("AUTH_DEVICE_ERROR", e))?;
                     let identity = hardware_assets::InputIdentity { name:device.name, hostapi:hostapi.into(), sample_rate:rate, channels,
                         device_id:device.id, machine_fingerprint };
@@ -4865,18 +4875,14 @@ fn serve(
                     return Err(("CAPTURE_BUSY", "录音期间不能核对设备扫描结果".into()));
                 }
                 recovery_readers.check_available()?;
-                Ok((host, device_write_epoch(&device_write_gate)?))
+                Ok((classic_hostapi(host)?, device_write_epoch(&device_write_gate)?))
             })();
-            let (host, session) = match admitted {
+            let (hostapi, session) = match admitted {
                 Ok(value) => value,
                 Err((code, message)) => {
                     if send_response(&output, &error_response(id, code, message)).is_err() { break; }
                     continue;
                 }
-            };
-            let hostapi = match host {
-                jingchen_backend::cpal_input::HostKind::Wasapi => "Windows WASAPI",
-                jingchen_backend::cpal_input::HostKind::Asio => "ASIO",
             };
             let db_path = backend.db_path.clone();
             let worker_output = Arc::clone(&output);
@@ -4945,6 +4951,7 @@ fn serve(
                         let host = match host {
                             HostKind::Wasapi => OutputHost::Wasapi,
                             HostKind::Asio => OutputHost::Asio,
+                            HostKind::Dyblue => return Err(("INVALID_ARGUMENT", "输出设备仅支持 WASAPI 或 ASIO".into())),
                         };
                         playback_output::enumerate_outputs(host).map(|devices| json!(devices)).map_err(|message| ("DEVICE_ERROR", message))
                     } else {

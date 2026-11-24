@@ -151,6 +151,7 @@ impl TestRunPlan {
             return Err(invalid("采集设备标识无效"));
         }
         let input = InputConfig {
+            dyblue: None,
             host: match self.device.host {
                 InputHost::Wasapi => HostKind::Wasapi,
                 InputHost::Asio => HostKind::Asio,

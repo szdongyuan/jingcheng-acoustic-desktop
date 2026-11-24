@@ -1,0 +1,745 @@
+//! VE3668N control and acquisition sockets.
+
+use std::io;
+use std::sync::Arc;
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use crate::audio_process_lease::AudioProcessLease;
+use crate::cpal_input::{InputConfig, InputFault, Shared};
+use crate::dyblue_protocol::{
+    canonical_range, decode_24bit_frames, invalid_data, probe_endpoints_detailed, remaining_budget,
+    resolve_dyblue_endpoint, valid_sample_rate, validate_endpoints, BufferedDeadlineSocket,
+    ChannelScale, IoBudget, DYBLUE_MAX_CHANNELS, DYBLUE_OPEN_RESOLVE_BUDGET, DYBLUE_OPEN_TIMEOUT,
+    DYBLUE_START_TIMEOUT, DYBLUE_STREAM_STALL_TIMEOUT,
+};
+
+pub(crate) struct DyblueStream {
+    pending: Option<CaptureSockets>,
+    reader: Option<JoinHandle<io::Result<()>>>,
+    shared: Arc<Shared>,
+}
+
+pub(crate) struct DyblueTeardownReport {
+    pub(crate) sockets_closed: bool,
+    pub(crate) reader_joined: bool,
+    pub(crate) callback_quiescent: bool,
+    pub(crate) error: Option<String>,
+}
+
+struct CaptureSockets {
+    control: BufferedDeadlineSocket,
+    data: BufferedDeadlineSocket,
+    rate: u32,
+    scales: Vec<ChannelScale>,
+    requested_frames: usize,
+    // In particular, dropping a pending StopWait must not release the token
+    // before the sockets have closed and the last callback has returned.
+    _lease: Arc<AudioProcessLease>,
+}
+
+impl DyblueStream {
+    pub(crate) fn open(
+        config: &InputConfig,
+        shared: Arc<Shared>,
+        lease: Arc<AudioProcessLease>,
+    ) -> Result<Self, String> {
+        let now = Instant::now();
+        let open_deadline = now + DYBLUE_OPEN_TIMEOUT;
+        let resolve_deadline = open_deadline.min(now + DYBLUE_OPEN_RESOLVE_BUDGET);
+        let options = config.dyblue.as_ref().ok_or("缺少 dyblue 网口设备配置")?;
+        if config.channels != options.channels
+            || config.sample_rate != options.sample_rate
+            || !(1..=DYBLUE_MAX_CHANNELS).contains(&options.channels)
+            || !valid_sample_rate(options.sample_rate)
+            || options.channel_ranges_v.len() != usize::from(options.channels)
+            || options
+                .channel_ranges_v
+                .iter()
+                .any(|&range| canonical_range(range).is_none())
+        {
+            return Err("dyblue 采样率、通道数或量程配置无效".into());
+        }
+        let endpoints =
+            validate_endpoints(&options.endpoints).map_err(|error| error.to_string())?;
+        let catalog = probe_endpoints_detailed(&endpoints, resolve_deadline);
+        let card = resolve_dyblue_endpoint(&catalog, &config.device_id)
+            .map_err(|error| error.to_string())?;
+        if options.channels > card.channels {
+            return Err("dyblue 网口设备通道数不足，请检查设备绑定".into());
+        }
+        let setup = || -> io::Result<CaptureSockets> {
+            let mut control = BufferedDeadlineSocket::connect(card.address, open_deadline)?;
+            for (attribute, value) in [
+                ("DeviceMode", "Master"),
+                ("TransferMode", "Online"),
+                ("TriggerMode", "Default"),
+                ("SamplingSize", "4294967295"),
+                ("SamplingFrequency", &options.sample_rate.to_string()),
+            ] {
+                control.write_attribute(attribute, value, open_deadline)?;
+            }
+            let mut scales = Vec::with_capacity(usize::from(options.channels));
+            for (index, &range_v) in options.channel_ranges_v.iter().enumerate() {
+                let channel = format!("INPUT voltage{index}");
+                control.write_attribute(&format!("{channel} InputType"), "IEPE", open_deadline)?;
+                control.write_attribute(
+                    &format!("{channel} InputRange"),
+                    canonical_range(range_v).unwrap(),
+                    open_deadline,
+                )?;
+                scales.push(ChannelScale {
+                    multiplier: read_scale(
+                        &mut control,
+                        &format!("{channel} ScaleMultiplier"),
+                        open_deadline,
+                    )?,
+                    divisor: read_scale(
+                        &mut control,
+                        &format!("{channel} ScaleDivisor"),
+                        open_deadline,
+                    )?,
+                    range_v,
+                });
+            }
+            let data = BufferedDeadlineSocket::connect(card.address, open_deadline)?;
+            Ok(CaptureSockets {
+                control,
+                data,
+                rate: options.sample_rate,
+                scales,
+                requested_frames: config.max_callback_frames.clamp(1, 2048),
+                _lease: lease,
+            })
+        };
+        let pending = setup().map_err(|error| {
+            shared.fail(fault_from_io(&error));
+            phase_error("打开", &error)
+        })?;
+        Ok(Self {
+            pending: Some(pending),
+            reader: None,
+            shared,
+        })
+    }
+
+    pub(crate) fn start(&mut self) -> Result<(), String> {
+        let deadline = Instant::now() + DYBLUE_START_TIMEOUT;
+        let mut sockets = self.pending.take().ok_or("dyblue 输入已启动或关闭")?;
+        if let Err(error) = sockets.start(deadline) {
+            self.shared.fail(fault_from_io(&error));
+            sockets.data.try_send_close();
+            return Err(phase_error("启动", &error));
+        }
+        let shared = Arc::clone(&self.shared);
+        // Keep the live sockets on the caller until the reader was actually
+        // spawned, so even a thread creation failure can attempt CLOSE.
+        let held = Arc::new(std::sync::Mutex::new(Some(sockets)));
+        let reader_held = Arc::clone(&held);
+        match thread::Builder::new()
+            .name("dyblue-capture".into())
+            .spawn(move || {
+                let sockets = reader_held
+                    .lock()
+                    .expect("start socket handoff")
+                    .take()
+                    .expect("capture sockets");
+                sockets.capture(&shared)
+            }) {
+            Ok(reader) => {
+                self.reader = Some(reader);
+                Ok(())
+            }
+            Err(error) => {
+                if let Some(mut sockets) = held.lock().expect("start socket handoff").take() {
+                    sockets.data.try_send_close();
+                }
+                Err(phase_error("启动采集线程", &error))
+            }
+        }
+    }
+
+    pub(crate) fn finish(mut self) -> DyblueTeardownReport {
+        drop(self.pending.take());
+        let error = match self.reader.take().map(JoinHandle::join) {
+            Some(Ok(Err(error))) => Some(phase_error("停止", &error)),
+            Some(Err(_)) => {
+                self.shared.fail(InputFault::DeviceError);
+                Some("dyblue 采集线程异常终止，请检查设备连接".into())
+            }
+            _ => None,
+        };
+        // The only callback producer was the joined reader (none if this
+        // stream never started). Do not certify a contradictory queue state.
+        DyblueTeardownReport {
+            sockets_closed: true,
+            reader_joined: true,
+            callback_quiescent: self.shared.check_callback_quiescence(true),
+            error,
+        }
+    }
+}
+
+impl Drop for DyblueStream {
+    fn drop(&mut self) {
+        // Also signal retirement if an InputStream is abandoned without stop.
+        self.shared.request_stop();
+    }
+}
+
+impl CaptureSockets {
+    fn start(&mut self, deadline: Instant) -> io::Result<()> {
+        let budget = IoBudget::phase(deadline);
+        let mask = channel_mask(self.scales.len());
+        self.data.write_all(
+            format!("OPEN2 iio:device0 1 {mask:08x} CYCLIC\r\n").as_bytes(),
+            budget,
+        )?;
+        if self.data.read_rc(budget)? < 0 {
+            return Err(invalid_data("网口设备拒绝开始采集"));
+        }
+        let rate = self.control.read_attribute("SamplingFrequency", deadline)?;
+        if rate
+            .as_deref()
+            .filter(|rate| rate.bytes().all(|c| c.is_ascii_digit()))
+            .and_then(|rate| rate.parse::<u32>().ok())
+            != Some(self.rate)
+        {
+            return Err(invalid_data(format!(
+                "网口设备采样率与设置值 {} Hz 不一致（{rate:?}）",
+                self.rate
+            )));
+        }
+        remaining_budget(deadline)?;
+        Ok(())
+    }
+
+    fn capture(mut self, shared: &Shared) -> io::Result<()> {
+        let close = match self.read_packets(shared) {
+            Ok(()) => self
+                .data
+                .close_capture(Instant::now() + DYBLUE_START_TIMEOUT),
+            Err(error) => {
+                if error.kind() != io::ErrorKind::TimedOut || !shared.stop_requested() {
+                    shared.fail(fault_from_io(&error));
+                }
+                // The byte stream might now contain an unfinished READBUF2
+                // reply. Send CLOSE, but don't mistake that reply for its ack.
+                self.data.try_send_close();
+                Err(error)
+            }
+        };
+        self.data.shutdown();
+        self.control.shutdown();
+        // The last callback has returned; both sockets are gone before
+        // CaptureSockets' lease reference is released on this thread.
+        close
+    }
+
+    fn read_packets(&mut self, shared: &Shared) -> io::Result<()> {
+        let channels = self.scales.len();
+        let mask = channel_mask(channels);
+        let frame_bytes = (channels + 1) * 4;
+        let requested_bytes = self.requested_frames * frame_bytes;
+        let request = format!("READBUF2 iio:device0 {requested_bytes}\r\n");
+        let mut payload = vec![0; requested_bytes];
+        let mut samples = vec![0.0; self.requested_frames * channels];
+        let mut last_valid_frame_at = Instant::now();
+        while !shared.stop_requested() {
+            let deadline = last_valid_frame_at + DYBLUE_STREAM_STALL_TIMEOUT;
+            let budget = IoBudget::streaming(deadline);
+            self.data.write_all(request.as_bytes(), budget)?;
+            let length = self.data.read_rc(budget)?;
+            if length == 0 {
+                if !shared.stop_requested() {
+                    // A zero reply is not progress and cannot renew the budget.
+                    thread::sleep(Duration::from_millis(2).min(remaining_budget(deadline)?));
+                }
+                continue;
+            }
+            let length = usize::try_from(length)
+                .map_err(|_| invalid_data(format!("网口设备采集失败：{length}")))?;
+            if length > requested_bytes || length % frame_bytes != 0 {
+                return Err(invalid_data("网口设备数据包长度与请求或帧宽不符"));
+            }
+            let mut line = [0; 9];
+            let reply_mask = self.data.read_line(&mut line, budget)?;
+            if reply_mask.len() != 8
+                || !reply_mask.bytes().all(|b| b.is_ascii_hexdigit())
+                || u32::from_str_radix(reply_mask, 16).ok() != Some(mask)
+            {
+                return Err(invalid_data("网口设备数据包通道掩码不匹配"));
+            }
+            self.data.read_exact(&mut payload[..length], budget)?;
+            let sample_count = length / frame_bytes * channels;
+            // Keep unclamped finite samples. The existing input pipeline
+            // detects clipping against its normalized 1.0 full scale.
+            decode_24bit_frames(
+                &payload[..length],
+                &self.scales,
+                &mut samples[..sample_count],
+            )?;
+            remaining_budget(deadline)?;
+            if !shared.accept_dyblue_callback(&samples[..sample_count]) {
+                break;
+            }
+            last_valid_frame_at = Instant::now();
+        }
+        Ok(())
+    }
+}
+
+fn channel_mask(channels: usize) -> u32 {
+    ((1 << channels) - 1) | 0x0200
+}
+
+fn read_scale(
+    socket: &mut BufferedDeadlineSocket,
+    attribute: &str,
+    deadline: Instant,
+) -> io::Result<f64> {
+    socket
+        .read_attribute(attribute, deadline)?
+        .and_then(|value| value.parse::<f64>().ok())
+        .filter(|value| value.is_finite() && *value > 0.0)
+        .ok_or_else(|| invalid_data(format!("网口设备的 {attribute} 比例系数无效")))
+}
+
+fn fault_from_io(error: &io::Error) -> InputFault {
+    if error.kind() == io::ErrorKind::TimedOut {
+        InputFault::InputTimeout
+    } else {
+        InputFault::DeviceError
+    }
+}
+
+fn phase_error(phase: &str, error: &io::Error) -> String {
+    if error.kind() == io::ErrorKind::TimedOut {
+        format!("dyblue {phase}超时，请检查网口设备和网络连接")
+    } else {
+        format!("dyblue {phase}失败，请检查网口设备和网络连接：{error}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::audio_process_lease::AudioProcessLease;
+    use crate::cpal_input::{DyblueOpenConfig, HostKind, InputConfig, InputFault, InputStream};
+    use crate::dyblue_protocol::{
+        tests::{local_listener, read_command, reply_attribute},
+        DyblueEndpoint,
+    };
+    use std::io::{BufReader, Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::mpsc;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    fn config(endpoints: Vec<DyblueEndpoint>) -> InputConfig {
+        InputConfig {
+            host: HostKind::Dyblue,
+            device_id: "dyblue:TEST-42".into(),
+            channels: 1,
+            sample_rate: 51_200,
+            dyblue: Some(DyblueOpenConfig {
+                channels: 1,
+                sample_rate: 51_200,
+                channel_ranges_v: vec![2.5],
+                endpoints,
+            }),
+            max_callback_frames: 8,
+            queue_capacity: 2,
+        }
+    }
+
+    fn socket(listener: &TcpListener) -> BufReader<TcpStream> {
+        let (socket, _) = listener.accept().unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(4)))
+            .unwrap();
+        BufReader::new(socket)
+    }
+
+    fn serve_setup(listener: TcpListener) -> (BufReader<TcpStream>, BufReader<TcpStream>) {
+        crate::dyblue_protocol::tests::serve_probe(&listener, Some("Available"), Duration::ZERO);
+        let mut control = socket(&listener);
+        for (attribute, value) in [
+            ("DeviceMode", "Master"),
+            ("TransferMode", "Online"),
+            ("TriggerMode", "Default"),
+            ("SamplingSize", "4294967295"),
+            ("SamplingFrequency", "51200"),
+            ("INPUT voltage0 InputType", "IEPE"),
+            ("INPUT voltage0 InputRange", "2.5"),
+        ] {
+            assert_eq!(
+                read_command(&mut control),
+                format!("WRITE iio:device0 {attribute} {}", value.len())
+            );
+            let mut payload = vec![0; value.len()];
+            control.read_exact(&mut payload).unwrap();
+            assert_eq!(payload, value.as_bytes());
+            writeln!(control.get_mut(), "{}", payload.len()).unwrap();
+        }
+        for (attribute, value) in [
+            ("ScaleMultiplier", "1.42045455"),
+            ("ScaleDivisor", "1000000"),
+        ] {
+            assert_eq!(
+                read_command(&mut control),
+                format!("READ iio:device0 INPUT voltage0 {attribute}")
+            );
+            reply_attribute(control.get_mut(), value);
+        }
+        (control, socket(&listener))
+    }
+
+    fn serve_start(
+        control: &mut BufReader<TcpStream>,
+        data: &mut BufReader<TcpStream>,
+        rate: &str,
+    ) {
+        assert_eq!(read_command(data), "OPEN2 iio:device0 1 00000201 CYCLIC");
+        data.get_mut().write_all(b"0\n").unwrap();
+        assert_eq!(read_command(control), "READ iio:device0 SamplingFrequency");
+        reply_attribute(control.get_mut(), rate);
+    }
+
+    fn readbuf(data: &mut BufReader<TcpStream>) {
+        assert_eq!(read_command(data), "READBUF2 iio:device0 64");
+    }
+
+    fn valid_packet(data: &mut TcpStream) {
+        data.write_all(b"8\n00000201\n").unwrap();
+        data.write_all(&0xec006357u32.to_le_bytes()).unwrap();
+        data.write_all(&0xffff_ffffu32.to_le_bytes()).unwrap();
+    }
+
+    fn wait_for_fault(input: &InputStream, fault: InputFault) {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while input.fault().is_none() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(input.fault(), Some(fault));
+    }
+
+    // All tests exercise the real InputStream entry point (the global driver
+    // token prevents multiple tests from opening streams concurrently).
+    static STREAM_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    fn serialize() -> std::sync::MutexGuard<'static, ()> {
+        STREAM_TEST
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+    }
+
+    #[test]
+    fn dyblue_enumeration_exposes_unique_format_without_a_driver_lease() {
+        use crate::cpal_input::enumerate_dyblue;
+        use crate::dyblue_protocol::tests::serve_probe;
+        let _serial = serialize();
+        let _driver = AudioProcessLease::try_acquire().unwrap();
+        let (listener, endpoint) = local_listener();
+        let server = thread::spawn(move || serve_probe(&listener, None, Duration::ZERO));
+        let devices = enumerate_dyblue(std::slice::from_ref(&endpoint));
+        assert_eq!(devices.len(), 1);
+        let device = &devices[0];
+        assert_eq!(device.host, HostKind::Dyblue);
+        assert_eq!(device.name, format!("VE3668N ({endpoint})"));
+        assert_eq!(device.id, "dyblue:TEST-42");
+        assert_eq!(device.formats.len(), 1);
+        let format = &device.formats[0];
+        assert_eq!(
+            (
+                format.channels,
+                format.min_sample_rate,
+                format.max_sample_rate,
+                format.sample_format.as_str()
+            ),
+            (1, 4000, 102400, "F32")
+        );
+        server.join().unwrap();
+        assert!(enumerate_dyblue(std::slice::from_ref(&endpoint)).is_empty());
+
+        let (fast, fast_endpoint) = local_listener();
+        let (slow, slow_endpoint) = local_listener();
+        let fast = thread::spawn(move || serve_probe(&fast, None, Duration::ZERO));
+        let slow = thread::spawn(move || serve_probe(&slow, None, Duration::from_millis(750)));
+        assert!(enumerate_dyblue(&[fast_endpoint, slow_endpoint]).is_empty());
+        fast.join().unwrap();
+        slow.join().unwrap();
+    }
+
+    #[test]
+    fn dyblue_open_rejects_early_duplicate_with_750ms_geometry() {
+        let _serial = serialize();
+        let (fast, fast_endpoint) = local_listener();
+        let (slow, slow_endpoint) = local_listener();
+        let fast = thread::spawn(move || {
+            crate::dyblue_protocol::tests::serve_probe(&fast, None, Duration::ZERO)
+        });
+        let slow = thread::spawn(move || {
+            crate::dyblue_protocol::tests::serve_probe(&slow, None, Duration::from_millis(750))
+        });
+        let start = Instant::now();
+        let error = InputStream::open(&config(vec![fast_endpoint, slow_endpoint]))
+            .err()
+            .unwrap();
+        assert!(error.contains("发现重复的 MachineId=TEST-42"), "{error}");
+        assert!(start.elapsed() < Duration::from_millis(1200));
+        fast.join().unwrap();
+        slow.join().unwrap();
+    }
+
+    #[test]
+    fn dyblue_open_reserves_setup_time_alongside_a_silent_peer() {
+        let _serial = serialize();
+        let (fast, fast_endpoint) = local_listener();
+        let (silent, silent_endpoint) = local_listener();
+        let server = thread::spawn(move || {
+            let (mut control, mut data) = serve_setup(fast);
+            assert_eq!(read_command(&mut control), "");
+            assert_eq!(read_command(&mut data), "");
+        });
+        let silent = thread::spawn(move || {
+            let mut connection = socket(&silent);
+            assert_eq!(read_command(&mut connection), "READ iio:device0 MachineId");
+            assert_eq!(read_command(&mut connection), "");
+        });
+        let start = Instant::now();
+        let mut input = InputStream::open(&config(vec![fast_endpoint, silent_endpoint])).unwrap();
+        assert!(
+            (Duration::from_millis(540)..Duration::from_millis(1200)).contains(&start.elapsed())
+        );
+        assert!(input.stop(Duration::from_secs(1)).clean());
+        server.join().unwrap();
+        silent.join().unwrap();
+    }
+
+    #[test]
+    fn dyblue_start_shares_one_deadline_across_both_sockets() {
+        let _serial = serialize();
+        let (listener, endpoint) = local_listener();
+        let server = thread::spawn(move || {
+            let (mut control, mut data) = serve_setup(listener);
+            assert_eq!(
+                read_command(&mut data),
+                "OPEN2 iio:device0 1 00000201 CYCLIC"
+            );
+            thread::sleep(Duration::from_millis(700));
+            data.get_mut().write_all(b"0\n").unwrap();
+            assert_eq!(
+                read_command(&mut control),
+                "READ iio:device0 SamplingFrequency"
+            );
+            thread::sleep(Duration::from_millis(700));
+            let _ = control.get_mut().write_all(b"5\n51200\n");
+            assert_eq!(read_command(&mut data), "CLOSE iio:device0");
+        });
+        let mut input = InputStream::open(&config(vec![endpoint])).unwrap();
+        let start = Instant::now();
+        assert!(input.start().is_err());
+        assert!(
+            (Duration::from_millis(1100)..Duration::from_millis(1375)).contains(&start.elapsed())
+        );
+        assert_eq!(input.fault(), Some(InputFault::InputTimeout));
+        assert_eq!(input.accepted_through(), 0);
+        assert!(input.stop(Duration::from_secs(1)).native_closed);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn dyblue_start_rejects_rate_mismatch_and_sends_close() {
+        let _serial = serialize();
+        let (listener, endpoint) = local_listener();
+        let server = thread::spawn(move || {
+            let (mut control, mut data) = serve_setup(listener);
+            serve_start(&mut control, &mut data, "48000");
+            assert_eq!(read_command(&mut data), "CLOSE iio:device0");
+        });
+        let mut input = InputStream::open(&config(vec![endpoint])).unwrap();
+        assert!(input.start().unwrap_err().contains("采样率"));
+        assert_eq!(input.fault(), Some(InputFault::DeviceError));
+        assert!(input.stop(Duration::from_secs(1)).native_closed);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn dyblue_zero_blocks_then_silence_expires_at_stall_deadline() {
+        let _serial = serialize();
+        let (listener, endpoint) = local_listener();
+        let server = thread::spawn(move || {
+            let (mut control, mut data) = serve_setup(listener);
+            serve_start(&mut control, &mut data, "51200");
+            for _ in 0..2 {
+                readbuf(&mut data);
+                thread::sleep(Duration::from_millis(200));
+                data.get_mut().write_all(b"0\n").unwrap();
+            }
+            readbuf(&mut data);
+            assert_eq!(read_command(&mut data), "CLOSE iio:device0");
+        });
+        let mut input = InputStream::open(&config(vec![endpoint])).unwrap();
+        input.start().unwrap();
+        let start = Instant::now();
+        wait_for_fault(&input, InputFault::InputTimeout);
+        assert!(
+            (Duration::from_millis(1900)..Duration::from_millis(2250)).contains(&start.elapsed())
+        );
+        assert_eq!(input.accepted_through(), 0);
+        assert!(input.stop(Duration::from_secs(2)).native_closed);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn dyblue_bad_packets_are_never_published() {
+        let _serial = serialize();
+        for packet in [
+            b"-5\n".as_slice(),
+            b"bogus\n",
+            b"9\n00000201\n",
+            b"72\n00000201\n",
+            b"8\n00000203\n",
+            b"8\n00000201\nshort",
+        ] {
+            let (listener, endpoint) = local_listener();
+            let server = thread::spawn(move || {
+                let (mut control, mut data) = serve_setup(listener);
+                serve_start(&mut control, &mut data, "51200");
+                readbuf(&mut data);
+                data.get_mut().write_all(packet).unwrap();
+                data.get_mut().shutdown(std::net::Shutdown::Write).unwrap();
+            });
+            let mut input = InputStream::open(&config(vec![endpoint])).unwrap();
+            input.start().unwrap();
+            wait_for_fault(&input, InputFault::DeviceError);
+            assert_eq!(input.accepted_through(), 0);
+            assert!(input.try_recv().is_none());
+            assert!(!input.stop(Duration::from_secs(2)).clean());
+            server.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn dyblue_queue_full_halts_before_publishing_third_block() {
+        let _serial = serialize();
+        let (listener, endpoint) = local_listener();
+        let server = thread::spawn(move || {
+            let (mut control, mut data) = serve_setup(listener);
+            serve_start(&mut control, &mut data, "51200");
+            for _ in 0..3 {
+                readbuf(&mut data);
+                valid_packet(data.get_mut());
+            }
+            assert_eq!(read_command(&mut data), "CLOSE iio:device0");
+            data.get_mut().write_all(b"0\n").unwrap();
+        });
+        let mut input = InputStream::open(&config(vec![endpoint])).unwrap();
+        input.start().unwrap();
+        wait_for_fault(&input, InputFault::QueueFull);
+        assert_eq!(input.accepted_through(), 2);
+        for index in 0..2 {
+            let chunk = input.try_recv().unwrap();
+            assert_eq!(chunk.as_audio_block().sample_start, index);
+            assert!((chunk.as_audio_block().data[0] - 0.0361235797 / 2.5).abs() < 2e-9);
+        }
+        assert!(input.try_recv().is_none());
+        let report = input.stop(Duration::from_secs(1));
+        assert_eq!(report.fault, Some(InputFault::QueueFull));
+        assert!(
+            report.native_closed && report.pause_error.is_none(),
+            "{report:?}"
+        );
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn dyblue_close_distinguishes_reset_from_rejection_truncation_and_timeout() {
+        use std::os::windows::io::AsRawSocket;
+        use windows_sys::Win32::Networking::WinSock::{setsockopt, LINGER, SOL_SOCKET, SO_LINGER};
+
+        let _serial = serialize();
+        for (reply, clean) in [
+            ("reset", true),
+            ("-9\n", false),
+            ("abc\n", false),
+            ("0", false),
+            ("timeout", false),
+        ] {
+            let (listener, endpoint) = local_listener();
+            let (requested, read_requested) = mpsc::sync_channel(1);
+            let (send_packet, gate) = mpsc::sync_channel(1);
+            let server = thread::spawn(move || {
+                let (mut control, mut data) = serve_setup(listener);
+                serve_start(&mut control, &mut data, "51200");
+                readbuf(&mut data);
+                requested.send(()).unwrap();
+                gate.recv_timeout(Duration::from_secs(2)).unwrap();
+                valid_packet(data.get_mut());
+                assert_eq!(read_command(&mut data), "CLOSE iio:device0");
+                match reply {
+                    "reset" => {
+                        let linger = LINGER {
+                            l_onoff: 1,
+                            l_linger: 0,
+                        };
+                        // The server exclusively owns this live loopback socket.
+                        let rc = unsafe {
+                            setsockopt(
+                                data.get_ref().as_raw_socket() as _,
+                                SOL_SOCKET,
+                                SO_LINGER,
+                                std::ptr::from_ref(&linger).cast(),
+                                std::mem::size_of_val(&linger) as i32,
+                            )
+                        };
+                        assert_eq!(rc, 0);
+                    }
+                    "timeout" => thread::sleep(Duration::from_millis(1400)),
+                    text => data.get_mut().write_all(text.as_bytes()).unwrap(),
+                }
+            });
+            let mut input = InputStream::open(&config(vec![endpoint])).unwrap();
+            input.start().unwrap();
+            read_requested.recv_timeout(Duration::from_secs(1)).unwrap();
+            assert!(!input.stop(Duration::ZERO).native_closed);
+            send_packet.send(()).unwrap();
+            let report = input.stop(Duration::from_secs(2));
+            assert!(report.native_closed, "{reply:?}: {report:?}");
+            assert_eq!(report.clean(), clean, "{reply:?}: {report:?}");
+            server.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn dyblue_stop_racing_with_valid_packet_is_clean_and_retryable() {
+        let _serial = serialize();
+        let (listener, endpoint) = local_listener();
+        let (requested, read_requested) = mpsc::sync_channel(1);
+        let (send_packet, gate) = mpsc::sync_channel(1);
+        let server = thread::spawn(move || {
+            let (mut control, mut data) = serve_setup(listener);
+            serve_start(&mut control, &mut data, "51200");
+            readbuf(&mut data);
+            requested.send(()).unwrap();
+            gate.recv_timeout(Duration::from_secs(2)).unwrap();
+            valid_packet(data.get_mut());
+            assert_eq!(read_command(&mut data), "CLOSE iio:device0");
+            // The card may immediately hang up instead of returning rc.
+        });
+        let mut input = InputStream::open(&config(vec![endpoint])).unwrap();
+        input.start().unwrap();
+        read_requested.recv_timeout(Duration::from_secs(1)).unwrap();
+        let pending = input.stop(Duration::from_millis(5));
+        assert!(!pending.native_closed);
+        assert!(input.stop_waiting());
+        assert!(AudioProcessLease::try_acquire().is_err());
+        send_packet.send(()).unwrap();
+        let report = input.stop(Duration::from_secs(1));
+        assert!(report.clean(), "{report:?}");
+        assert!(AudioProcessLease::try_acquire().is_ok());
+        assert_eq!(report.fault, None);
+        assert_eq!(input.clean_through_frames(), Some(0));
+        assert_eq!(input.accepted_through(), 0);
+        server.join().unwrap();
+    }
+}

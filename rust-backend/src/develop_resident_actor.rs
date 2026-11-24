@@ -1252,6 +1252,7 @@ mod tests {
             .source(
                 &data,
                 &InputConfig {
+                    dyblue: None,
                     host: HostKind::Wasapi,
                     device_id: device.id,
                     sample_rate: 48_000,
@@ -1420,6 +1421,7 @@ mod tests {
     fn idle_mismatched_format_source_is_retired_and_replaced_without_restart() {
         let fleet = ResidentFleet::default();
         let old_config = InputConfig {
+            dyblue: None,
             host: jingchen_backend::cpal_input::HostKind::Wasapi,
             device_id: "device-1".into(),
             sample_rate: 44_100,
@@ -1428,6 +1430,7 @@ mod tests {
             queue_capacity: 32,
         };
         let new_config = InputConfig {
+            dyblue: None,
             sample_rate: 48_000,
             channels: 4,
             ..old_config.clone()
@@ -1533,6 +1536,7 @@ mod tests {
         let fleet = ResidentFleet::default();
         let make_entry = |device_id: &str| {
             let config = InputConfig {
+                dyblue: None,
                 host: jingchen_backend::cpal_input::HostKind::Wasapi,
                 device_id: device_id.into(),
                 sample_rate: 48_000,
