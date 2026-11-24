@@ -17,7 +17,9 @@ import { FaultTypesDialog } from './FaultTypesDialog';
 import { DevelopConfigEditor, type GlobalFields } from './DevelopConfigEditor';
 import { ProductionConfigDialog, type ProductionConfigSelection } from './ProductionConfigDialog';
 import { useDevelopConfigSections } from './developConfigSections';
+import { isWaitingForPlcFinish, type DevelopFactory } from './developFactory';
 import './DevelopConfigPage.css';
+import './DevelopManagementPages.css';
 
 type ConfigRow = { config_id: number | string; config_name: string; [key: string]: unknown };
 type ConfigResult = { configs: ConfigRow[]; total: number; page: number; page_size: number };
@@ -83,10 +85,48 @@ function prepareTiming(draft: GlobalDraft) {
       allow_incomplete_recording_analysis: allowIncomplete } };
 }
 
-export function ConfigsPage({ status = null, role, factoryLocked = false, productionSelection, leaveGuard, onConfigRenamed, plcLimitReceipts, onDialogChange, onImportUncertain, onInputUncertain, onOutputUncertain, onScanUncertain, onMetricsUncertain, onCurrentMeterUncertain, onAiUncertain, onDashboardLayoutUncertain, onConfigDeleted, onConfigDeletionUncertain }: {
+function ConfigFactoryLockBanner({ factory, controlsEnabled, onOpenPlcHardware }: {
+  factory?: DevelopFactory; controlsEnabled: boolean; onOpenPlcHardware?: () => void;
+}) {
+  const view = factory?.view;
+  const snapshot = view?.snapshot;
+  let message = '当前 PLC 检测已连接，测试配置已锁定为只读；请在 PLC硬件 中断开检测连接后编辑。';
+  let action: 'disarm' | 'recheck' | undefined;
+  let canDisarm = false;
+  if (view?.command || snapshot?.phase === 'preparing' || snapshot?.phase === 'disarming') {
+    message = '当前 PLC 连接状态正在切换，测试配置已暂时锁定。';
+    if (snapshot?.armId != null) action = 'disarm';
+  } else if (view && !view.confirmed) {
+    message = '当前 PLC 检测状态待核对，测试配置已暂时锁定。';
+    action = 'recheck';
+  } else if (snapshot?.armId != null) {
+    action = 'disarm';
+    canDisarm = snapshot.canDisarm;
+    message = canDisarm ? '当前 PLC 正在产线待命，测试配置已锁定为只读；断开检测连接后可编辑配置。'
+      : isWaitingForPlcFinish(snapshot.stations) ? '当前工位正在等待 PLC 复位完成位，测试配置已锁定；完成回传后可断开检测连接。'
+        : '当前工位正在执行录音、分析或结果回传，测试配置已锁定；结束后可断开检测连接。';
+  }
+  return <div className="develop-config-lock-banner develop-lock-banner" data-testid="config-factory-lock-banner" role="status">
+    <p>{message}</p>
+    {(action || onOpenPlcHardware) && <div className="develop-management-actions">
+      {action === 'disarm' && <button type="button" className="secondary compact" data-testid="config-factory-disarm"
+        disabled={!controlsEnabled || !canDisarm} onClick={factory?.disarm}>断开检测连接</button>}
+      {action === 'recheck' && <button type="button" className="secondary compact" disabled={!controlsEnabled}
+        onClick={() => void factory?.refresh()}>核对 PLC 状态</button>}
+      {onOpenPlcHardware && <button type="button" className="secondary compact" data-testid="config-goto-plc"
+        disabled={!controlsEnabled} onClick={onOpenPlcHardware}>前往 PLC硬件</button>}
+    </div>}
+    {view?.commandError && <p className="statistics-error" role="alert">{view.commandError}</p>}
+  </div>;
+}
+
+export function ConfigsPage({ status = null, role, factoryLocked = false, developFactory, controlsEnabled = true, onOpenPlcHardware, productionSelection, leaveGuard, onConfigRenamed, plcLimitReceipts, onDialogChange, onImportUncertain, onInputUncertain, onOutputUncertain, onScanUncertain, onMetricsUncertain, onCurrentMeterUncertain, onAiUncertain, onDashboardLayoutUncertain, onConfigDeleted, onConfigDeletionUncertain }: {
   status?: Status | null;
   role?: string;
   factoryLocked?: boolean;
+  developFactory?: DevelopFactory;
+  controlsEnabled?: boolean;
+  onOpenPlcHardware?: () => void;
   productionSelection?: ProductionConfigSelection;
   leaveGuard?: ConfigLeaveGuard;
   onConfigRenamed?: () => void;
@@ -751,6 +791,8 @@ export function ConfigsPage({ status = null, role, factoryLocked = false, produc
           </span>}
         </div>
       </div>
+      {factoryLocked && <ConfigFactoryLockBanner factory={developFactory} controlsEnabled={controlsEnabled}
+        onOpenPlcHardware={onOpenPlcHardware} />}
       <div className="develop-config-columns" inert={!!dialog || !!pendingNavigation}>
         <aside className="develop-config-sidebar" aria-label="配置列表">
           <div className="develop-config-toolbar">

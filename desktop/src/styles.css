@@ -339,6 +339,7 @@ td input[type=checkbox], th input[type=checkbox] { accent-color: var(--ind-accen
 .video-resize-handle:hover, .legacy-video[data-resizing="true"] .video-resize-handle { background: rgba(29, 95, 214, 0.22); }
 .factory-controls { display: grid; gap: 6px; margin-top: 8px; font-size: 12px; overflow-wrap: anywhere; }
 .factory-controls > [aria-label="PLC 工厂状态"] { color: var(--ind-accent); font-weight: 600; }
+.factory-status-actions { display: flex; flex-wrap: wrap; gap: 6px; }
 .factory-stations { list-style: none; display: grid; gap: 4px; max-height: 140px; overflow: auto; margin: 0; padding: 0; }
 .factory-stations > li { display: grid; gap: 3px; padding: 5px 8px; background: var(--ind-surface-subtle); border: 1px solid var(--ind-border); border-radius: 3px; }
 .factory-stations > li[aria-current="true"] { background: var(--ind-accent-soft); border-color: #93c5fd; }

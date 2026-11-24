@@ -71,7 +71,7 @@ const MAX_CATALOG_JSON_BYTES: usize = 8 * 1024 * 1024;
 /// The legacy protocol does not consume them, but they must participate in
 /// the editor snapshot and CAS even when an older UI omits them on save.
 fn profile_offset_names() -> impl Iterator<Item = &'static str> {
-    plc_profile::offset_names().chain(["rotation_speed_offset", "res_testing_signal_offset"])
+    plc_profile::develop_offset_names()
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -365,7 +365,12 @@ pub(crate) fn call(method: &str, db_path: &Path, params: &Value) -> Result<PlcRe
 /// Develop configuration is a separate store from its run archive. This
 /// variant intentionally returns only editor data: callers must not route a
 /// resulting legacy `LinkChange` to the old PLC connection manager.
-pub(crate) fn call_develop(method: &str, db_path: &Path, params: &Value) -> Result<Value> {
+pub(crate) fn call_develop(
+    method: &str,
+    db_path: &Path,
+    params: &Value,
+    protocol_dir: Option<&Path>,
+) -> Result<Value> {
     let read_only = match method {
         "plc.profiles" | "plc.profile_status" => true,
         "plc.save_profile" | "plc.delete_profile" => false,
@@ -389,7 +394,7 @@ pub(crate) fn call_develop(method: &str, db_path: &Path, params: &Value) -> Resu
             };
             let profile: Profile = serde_json::from_value(params["profile"].clone())
                 .map_err(|error| invalid(format!("PLC 配置格式无效：{error}")))?;
-            save(&mut conn, current, profile.normalized()?)?
+            save_with_protocol(&mut conn, current, profile.normalized()?, protocol_dir)?
         }
         "plc.delete_profile" => delete(
             &mut conn,
@@ -581,10 +586,15 @@ fn status(conn: &Connection, id: i64) -> Result<Value> {
     }))
 }
 
-fn save(
+fn save(conn: &mut Connection, current: Option<(i64, &str)>, desired: Profile) -> Result<PlcReply> {
+    save_with_protocol(conn, current, desired, None)
+}
+
+fn save_with_protocol(
     conn: &mut Connection,
     current: Option<(i64, &str)>,
     mut desired: Profile,
+    protocol_dir: Option<&Path>,
 ) -> Result<PlcReply> {
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -631,10 +641,22 @@ fn save(
             return Err(("INVALID_SCHEMA", format!("旧数据库缺少 PLC 字段 {name}")));
         }
     }
-    plc_profile::validate_offsets(|name| desired.offsets[name].as_deref()).map_err(invalid)?;
-    if database::uses_managed_audio_input(&tx).map_err(db_error)? {
-        validate_develop_offsets(&desired.offsets).map_err(invalid)?;
-    }
+    let value_at = |name: &'static str| desired.offsets[name].as_deref();
+    let plc_id = previous.as_ref().map(|profile| profile.id);
+    let torque = plc_id
+        .map(|id| crate::develop_torque::enabled_offset(&tx, id))
+        .transpose()
+        .map_err(invalid)?
+        .flatten();
+    let develop = database::uses_managed_audio_input(&tx).map_err(db_error)?;
+    plc_profile::EditorLayout::load(
+        &tx,
+        develop,
+        plc_id.filter(|_| torque.is_some()),
+        protocol_dir,
+    )
+    .and_then(|layout| layout.validate_profile(value_at, torque))
+    .map_err(invalid)?;
 
     let original_values = existing_view.as_ref().map(Profile::connection_values);
     let mut station_patch: Vec<_> = CONNECTION_COLUMNS
@@ -699,123 +721,6 @@ fn save(
         value: json!({"plc_id":id.to_string(),"revision":revision,"changed":changed}),
         link_change: Some(LinkChange::Saved(saved.link())),
     })
-}
-
-fn offset_bit_range(name: &str, text: &str) -> std::result::Result<(u64, u64), String> {
-    let (byte, suffix) = text.trim().split_once('.').unwrap_or((text.trim(), ""));
-    let byte = byte
-        .parse::<u32>()
-        .ok()
-        .filter(|byte| *byte <= 0x1f_ffff)
-        .ok_or_else(|| format!("PLC 字段 {name} 的地址无效"))?;
-    let bit = matches!(
-        name,
-        "start_signal_offset"
-            | "res_finish_signal_offset"
-            | "res_result_offset"
-            | "res_testing_signal_offset"
-    );
-    let (first, width) = if bit {
-        let bit = suffix
-            .parse::<u8>()
-            .ok()
-            .filter(|bit| *bit < 8)
-            .ok_or_else(|| format!("PLC 字段 {name} 的位号无效"))?;
-        (u64::from(byte) * 8 + u64::from(bit), 1u64)
-    } else {
-        if !suffix.bytes().all(|digit| digit == b'0') {
-            return Err(format!("PLC 字段 {name} 的字节地址无效"));
-        }
-        let width = if matches!(
-            name,
-            "rotation_speed_offset"
-                | "sn_code_offset"
-                | "product_model_offset"
-                | "res_error_code_offset"
-                | "res_sn_code_offset"
-                | "res_product_model_offset"
-        ) {
-            16
-        } else {
-            32
-        };
-        (u64::from(byte) * 8, width)
-    };
-    let end = first + width;
-    if end > (u64::from(0x1f_ffffu32) + 1) * 8 {
-        return Err(format!("PLC 字段 {name} 超出 DB 地址范围"));
-    }
-    Ok((first, end))
-}
-
-pub(crate) fn table_offset_bit_ranges(
-    tx: &Transaction<'_>,
-    plc_id: i64,
-) -> Result<Vec<(String, u64, u64)>> {
-    let table_cols = columns(tx, "plc_field_offset_table")?;
-    let selected: Vec<&'static str> = profile_offset_names()
-        .filter(|name| table_cols.contains(*name))
-        .collect();
-    if selected.is_empty() {
-        return Ok(Vec::new());
-    }
-    let query = format!(
-        "SELECT {} FROM main.plc_field_offset_table WHERE plc_id = ?1 LIMIT 1",
-        selected.join(",")
-    );
-    let mut stmt = tx.prepare(&query).map_err(db_error)?;
-    let mut rows = stmt.query([plc_id]).map_err(db_error)?;
-    let Some(row) = rows.next().map_err(db_error)? else {
-        return Ok(Vec::new());
-    };
-    let mut out = Vec::new();
-    for (idx, name) in selected.iter().enumerate() {
-        if let ValueRef::Text(bytes) = row.get_ref(idx).map_err(db_error)? {
-            let text = std::str::from_utf8(bytes).map_err(db_error)?;
-            if !text.trim().is_empty() {
-                if let Ok((first, end)) = offset_bit_range(name, text) {
-                    out.push(((*name).to_owned(), first, end));
-                }
-            }
-        }
-    }
-    Ok(out)
-}
-
-/// Validate the two develop-only addresses against every statically known
-/// address. STRING bodies remain unknown here: the explicit protocol contract
-/// must still validate full capacities before factory activation.
-fn validate_develop_offsets(offsets: &Offsets) -> std::result::Result<(), String> {
-    let value = |name: &str| offsets.get(name).and_then(Option::as_deref);
-    if value("res_testing_signal_offset").is_some() && value("res_finish_signal_offset").is_none() {
-        return Err("已配置 PLC 测试中位，需要配置完成位".into());
-    }
-    let mut ranges = Vec::new();
-    for name in profile_offset_names() {
-        let Some(text) = value(name) else {
-            continue;
-        };
-        let (first, end) = offset_bit_range(name, text)?;
-        let extra = matches!(name, "rotation_speed_offset" | "res_testing_signal_offset");
-        let writable = !matches!(
-            name,
-            "rotation_speed_offset"
-                | "sn_code_offset"
-                | "product_model_offset"
-                | "current_value_offset"
-        );
-        for &(other, other_first, other_end, other_extra, other_writable) in &ranges {
-            if (extra || other_extra)
-                && (writable || other_writable)
-                && first < other_end
-                && other_first < end
-            {
-                return Err(format!("PLC 字段 {name} 与 {other} 的地址重叠"));
-            }
-        }
-        ranges.push((name, first, end, extra, writable));
-    }
-    Ok(())
 }
 
 fn delete(conn: &mut Connection, id: i64, revision: &str) -> Result<PlcReply> {
@@ -1080,6 +985,198 @@ mod tests {
     }
 
     #[test]
+    fn plc_save_rejects_torque_overlap_without_changing_the_profile() {
+        let (_directory, mut conn) = fixture();
+        conn.execute_batch("CREATE TABLE managed_audio_input_table(hardware_id INTEGER);
+            CREATE TABLE plc_torque_config_table(plc_id INTEGER, torque_offset TEXT, enabled INTEGER);").unwrap();
+        let created = save(&mut conn, None, draft().normalized().unwrap())
+            .unwrap()
+            .value;
+        let plc_id = id(&created["plc_id"]).unwrap();
+        conn.execute(
+            "INSERT INTO plc_torque_config_table VALUES(?1,'120',1)",
+            [plc_id],
+        )
+        .unwrap();
+        let before = status(&conn, plc_id).unwrap();
+        for (field, address) in [("sn_code_offset", "106.0"), ("res_score_offset", "118.0")] {
+            let mut input = view(&before);
+            input
+                .offsets
+                .insert("res_finish_signal_offset".into(), Some("0.2".into()));
+            input.offsets.insert(field.into(), Some(address.into()));
+            let error = save(&mut conn, Some((plc_id, token(&before))), input).unwrap_err();
+            assert_eq!(error.0, "INVALID_ARGUMENT");
+            assert!(
+                error.1.contains(field) && error.1.contains("重叠"),
+                "{error:?}"
+            );
+            assert_eq!(status(&conn, plc_id).unwrap(), before);
+        }
+        let mut input = view(&before);
+        input
+            .offsets
+            .insert("res_finish_signal_offset".into(), Some("0.2".into()));
+        input
+            .offsets
+            .insert("res_sn_code_offset".into(), Some("150".into()));
+        assert_eq!(
+            save(&mut conn, Some((plc_id, token(&before))), input)
+                .unwrap_err()
+                .1,
+            "已配置 PLC 返回 SN，必须同时配置输入 SN 地址"
+        );
+    }
+
+    fn assert_torque_editor_order(develop: bool, torque_first: bool) {
+        let (directory, conn) = fixture();
+        conn.execute_batch(
+            "ALTER TABLE test_config_table ADD COLUMN config_name TEXT;
+             CREATE TABLE channel_config_table(channel_config_id INTEGER PRIMARY KEY,config_id INTEGER,channel_index INTEGER);
+             CREATE TABLE test_config_ai_binding_table(config_id INTEGER);
+             CREATE TABLE users_table(user_name TEXT,access_level TEXT,password TEXT);
+             ALTER TABLE plc_field_offset_table ADD COLUMN rotation_speed_offset TEXT;
+             ALTER TABLE plc_field_offset_table ADD COLUMN res_testing_signal_offset TEXT;",
+        )
+        .unwrap();
+        if develop {
+            conn.execute_batch(
+                "CREATE TABLE managed_audio_input_table(hardware_id INTEGER PRIMARY KEY)",
+            )
+            .unwrap();
+        } else {
+            conn.execute_batch("CREATE TABLE ai_toolchain_table(id INTEGER);
+                CREATE TABLE ai_execution_table(id INTEGER);
+                CREATE TABLE device_table(id INTEGER);
+                CREATE TABLE system_info_table(id INTEGER);
+                CREATE TABLE training_model_table(id INTEGER);
+                CREATE TABLE input_hardware_table(hardware_id INTEGER,alias TEXT,device_name TEXT,hostapi TEXT,
+                    samplerate REAL,channel_count INTEGER,mic_cal TEXT,created_time TEXT,updated_time TEXT);
+                CREATE TABLE historical_metric_cache_table(cache_id INTEGER NOT NULL PRIMARY KEY,
+                    audio_data_id TEXT NOT NULL,file_path TEXT NOT NULL,file_size INTEGER NOT NULL,
+                    file_mtime_ns INTEGER NOT NULL,record_date TEXT NOT NULL,product_model TEXT NOT NULL,
+                    barcode TEXT,label TEXT,label_source TEXT,analyse_config TEXT,config_hash TEXT NOT NULL,
+                    calibration_hash TEXT NOT NULL,algorithm_version TEXT NOT NULL,channel_index INTEGER NOT NULL,
+                    channel_label TEXT NOT NULL,metric_key TEXT NOT NULL,metric_label TEXT NOT NULL,
+                    metric_value REAL,metric_unit TEXT NOT NULL,status TEXT NOT NULL,error_message TEXT,computed_at TEXT NOT NULL);
+                CREATE UNIQUE INDEX cache_key ON historical_metric_cache_table(audio_data_id,config_hash,algorithm_version,channel_index,metric_key);
+                CREATE INDEX cache_audio ON historical_metric_cache_table(audio_data_id);
+                CREATE INDEX cache_model ON historical_metric_cache_table(product_model,record_date);
+                CREATE INDEX cache_metric ON historical_metric_cache_table(metric_key,status);").unwrap();
+            for (table, fields) in [
+                ("channel_config_table", "fft_weighting fft_x_axis_scale stft_color_scale_enabled stft_color_scale_min_db
+                    stft_color_scale_max_db stft_score_enabled stft_score_summary_mode stft_score_percentile
+                    stft_score_loudness_reference_sone stft_score_modulation_reference stft_score_harmonic_ratio_reference
+                    stft_score_frequency_instability_reference stft_score_harmonic_start_order stft_score_harmonic_end_order"),
+                ("test_config_table", "vibration_view_channel_index input_hardware_device_id result_dashboard_layout
+                    current_meter_enabled current_meter_source current_meter_host current_meter_port current_meter_unit_id
+                    current_meter_register_type current_meter_register_address current_meter_register_count current_meter_data_type
+                    current_meter_byte_order current_meter_word_order current_meter_scale current_meter_offset
+                    current_meter_poll_interval_ms current_meter_timeout_ms"),
+            ] {
+                for field in fields.split_whitespace() {
+                    conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {field} TEXT")).unwrap();
+                }
+            }
+        }
+        let dir = directory.path();
+        let path = dir.join("plc-settings.db");
+        let save_profile = |current: Option<(i64, &str)>, profile: Profile| {
+            let (plc_id, revision) = current.unzip();
+            let params = json!({"plc_id":plc_id.map(|id| id.to_string()), "revision":revision, "profile":profile});
+            if develop {
+                call_develop("plc.save_profile", &path, &params, Some(dir))
+            } else {
+                call("plc.save_profile", &path, &params).map(|reply| reply.value)
+            }
+        };
+        let mut cases = vec![
+            ("rotation_speed_offset", "119.0"),
+            ("res_testing_signal_offset", "123.7"),
+            ("sn_code_offset", "106.0"),
+            ("product_model_offset", "84.0"),
+        ];
+        if develop {
+            cases.push(("res_error_code_offset", "110.0"));
+        }
+        for (field, address) in cases {
+            let mut profile = draft();
+            let created = save_profile(None, profile.clone()).unwrap();
+            let plc_id = &created["plc_id"];
+            let config_id = id(plc_id).unwrap();
+            conn.execute(
+                "INSERT INTO test_config_table(config_id,plc_id) VALUES(?1,?1)",
+                [config_id],
+            )
+            .unwrap();
+            let protocol_path = dir.join(crate::develop_plc_layout::FILE_NAME);
+            if develop && field == "res_error_code_offset" {
+                std::fs::write(&protocol_path, json!({"schema":"develop-plc-protocols/v1","stations":[{
+                    "config_id":plc_id,"config_generation":null,"plc_id":plc_id,"revision":"1",
+                    "layout_sha256":"0".repeat(64),"protocol_reference":"test",
+                    "handshake":"held_request_until_reset_and_finish","timing_authority":"host_observed_cursor",
+                    "error_encoding":{"kind":"s7_string","capacity":16},
+                    "capacities":{"input_sn":null,"input_model":null,"output_sn":null,"output_model":null}
+                }]}).to_string()).unwrap();
+            }
+            profile
+                .offsets
+                .insert("res_finish_signal_offset".into(), Some("0.2".into()));
+            profile.offsets.insert(field.into(), Some(address.into()));
+            let current = Some((config_id, token(&created)));
+            let torque_params = json!({"plc_id":plc_id,"enabled":true,"torque_offset":"120"});
+            let save_torque =
+                || crate::develop_torque::config_save(&path, config_id, &torque_params, Some(dir));
+            let error = if torque_first {
+                save_torque().unwrap();
+                let error = save_profile(current, profile).unwrap_err();
+                assert_eq!(
+                    status(&conn, config_id).unwrap()["revision"],
+                    created["revision"]
+                );
+                error
+            } else {
+                save_profile(current, profile).unwrap();
+                let error = save_torque().unwrap_err();
+                assert_eq!(
+                    crate::develop_torque::config_get(&path, &json!({"plc_id":plc_id})).unwrap()
+                        ["enabled"],
+                    false
+                );
+                error
+            };
+            assert_eq!(error.0, "INVALID_ARGUMENT");
+            assert!(
+                error.1.contains(field) && error.1.contains("重叠"),
+                "{error:?}"
+            );
+        }
+        if !develop {
+            // A develop registry is not authoritative for a legacy database.
+            std::fs::write(dir.join(crate::develop_plc_layout::FILE_NAME), b"{").unwrap();
+            crate::develop_torque::config_save(
+                &path,
+                1,
+                &json!({"plc_id":"1","enabled":true,"torque_offset":"200"}),
+                Some(dir),
+            )
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn plc_torque_editor_ranges_match_in_both_legacy_save_orders() {
+        assert_torque_editor_order(false, true);
+        assert_torque_editor_order(false, false);
+    }
+
+    #[test]
+    fn plc_torque_editor_ranges_match_in_both_develop_save_orders() {
+        assert_torque_editor_order(true, true);
+        assert_torque_editor_order(true, false);
+    }
+
+    #[test]
     fn develop_extra_offsets_participate_in_cas_and_survive_legacy_editor_payload() {
         let (_directory, mut conn) = fixture();
         conn.execute_batch(
@@ -1175,21 +1272,23 @@ mod tests {
                     "offsets":{"start_signal_offset":"0.0","res_finish_signal_offset":"0.2",
                         "res_testing_signal_offset":"0.1","rotation_speed_offset":"20.0"}}
             }),
+            None,
         )
         .unwrap();
         let status = call_develop(
             "plc.profile_status",
             &path,
             &json!({"plc_id":created["plc_id"]}),
+            None,
         )
         .unwrap();
         assert_eq!(
             status["profile"]["offsets"]["res_testing_signal_offset"],
             "0.1"
         );
-        let listed = call_develop("plc.profiles", &path, &json!({})).unwrap();
+        let listed = call_develop("plc.profiles", &path, &json!({}), None).unwrap();
         assert_eq!(listed["profiles"].as_array().unwrap().len(), 1);
-        assert!(call_develop("plc.set_connected", &path, &json!({})).is_err());
+        assert!(call_develop("plc.set_connected", &path, &json!({}), None).is_err());
     }
 
     #[test]

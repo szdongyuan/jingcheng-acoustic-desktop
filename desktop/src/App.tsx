@@ -166,6 +166,8 @@ function App() {
   const factory = useFactory(user, plcAvailable);
   const developFactorySupported = develop && status?.capabilities?.develop_factory === true;
   const developFactory = useDevelopFactory(user, developFactorySupported);
+  // The factory poll can observe capture before system.status does. Keep the last observation across a failed poll.
+  const developPlcCaptureActive = developFactory.view.snapshot?.stations.some(station => station.runPhase === 'capturing') === true;
   const factoryLocked = factory.locked || developFactory.locked;
   const manualCapture = useManualCapture(user, manualAvailable || scanAvailable || plcAvailable, factory.job,
     status?.capabilities?.config_dashboard_layout_edit === true);
@@ -502,7 +504,7 @@ function App() {
           onReturnRecovered={() => setPage('records')} />}
         {page === 'records' && (status?.database?.schema === 'develop'
           ? <DevelopArchive supported={status.capabilities?.develop_run_archive === true}
-            historyCache={historyCache}
+            historyCache={historyCache} factoryLocked={factoryLocked}
             available={!loggingOut && !captureBusy && status.database.ready === true}
             exportSupported={status.capabilities?.develop_run_audio_export === true}
             dataExportSupported={status.capabilities?.develop_run_data_export === true}
@@ -521,12 +523,15 @@ function App() {
           recoveredAvailable={recoveredAvailable} onOpenRecovered={recoveredSupported ? openRecoveredReview : undefined}
           pendingRecoverySupported={pendingRecoverySupported} pendingRecoveryAvailable={pendingRecoveryAvailable} />)}
         {page === 'configs' && <ConfigsPage status={operationalStatus} role={user.role} factoryLocked={factoryLocked}
+          developFactory={developFactorySupported ? developFactory : undefined} controlsEnabled={!loggingOut}
+          onOpenPlcHardware={develop && maintenanceRole ? () => leaveCurrentPage(() => setPage('plc')) : undefined}
           productionSelection={develop ? { selected: selectedConfigs, apply: setSelectedConfigs, available: canReadSelection && !selectionPersistence.restoring, persistence: selectionPersistence } : undefined}
           leaveGuard={configLeaveGuard} onConfigRenamed={revalidateConfigSelection}
           plcLimitReceipts={plcLimitReceipts} onDialogChange={onConfigDialogChange} onImportUncertain={warnAboutImport} onInputUncertain={warnAboutInput} onOutputUncertain={warnAboutOutput} onScanUncertain={warnAboutScan} onMetricsUncertain={warnAboutMetrics} onCurrentMeterUncertain={warnAboutCurrentMeter} onAiUncertain={warnAboutAi} onDashboardLayoutUncertain={warnAboutDashboardLayout} onConfigDeleted={onConfigDeleted} onConfigDeletionUncertain={warnAboutConfigDeletion} />}
         {page === 'devices' && <DevicesPage section={develop ? 'audio' : 'all'} status={operationalStatus} role={user.role} factoryLocked={factoryLocked}
           onBindingDialogChange={onBindingDialogChange} onCalibrationSettled={refreshStatus} processPlc={processPlc} />}
         {page === 'plc' && <DevicesPage section="plc" status={operationalStatus} role={user.role} factoryLocked={factoryLocked}
+          developCaptureActive={developPlcCaptureActive || developCaptureSession.anyActive}
           plcProduction={developFactorySupported && <DevelopPlcProductionControls factory={developFactory} configs={selectedConfigs}
             canConnect={canReadSelection && !selectionPersistence.restoring && !exportActive && !bindingActive && !configDialogActive}
             canDisconnect={!loggingOut} canSyncLimits={maintenanceRole && status?.capabilities?.plc_limit_sync === true} observation={standbyView} />}
@@ -1138,7 +1143,7 @@ function TestPageContent({ status, selectedConfigs: configs, setSelectedConfigs,
         扫码录音 · {configs.find(config => config.config_id === capture.state.configId)?.config_name ?? `配置 ID ${capture.state.configId}`}
       </p>}
       {capture && !awaitingPlcJob && <ManualCaptureNotice capture={capture} controlsEnabled={controlsEnabled} />}
-      {developFactory ? <DevelopFactoryStatus factory={developFactory} configs={configs} /> : factory && (factory.available || factory.snapshot?.arm_id) &&
+      {developFactory ? <DevelopFactoryStatus factory={developFactory} configs={configs} canDisconnect={controlsEnabled} /> : factory && (factory.available || factory.snapshot?.arm_id) &&
         <FactoryControls factory={factory} configs={configs} canArm={canArm} controlsEnabled={controlsEnabled} onArm={configIds => {
           if (imported.review?.recordingKind) imported.discard();
           const selection = configIds.length === 1 ? configIds[0] : configIds;

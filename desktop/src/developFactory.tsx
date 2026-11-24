@@ -208,15 +208,33 @@ const runPhases: Record<string, string> = {
   analyzing: '正在分析', sending_result: '正在回传结果', confirmed: '结果已确认', faulted: '结果待核对',
 };
 
-export function DevelopFactoryStatus({ factory, configs }: { factory: DevelopFactory; configs: readonly TestConfigChoice[] }) {
+export function isWaitingForPlcFinish(stations: readonly DevelopFactoryStation[]) {
+  return stations.some(station => station.detail?.includes('等待 PLC 复位完成位'));
+}
+
+export function DevelopFactoryStatus({ factory, configs, canDisconnect = false }: {
+  factory: DevelopFactory; configs: readonly TestConfigChoice[]; canDisconnect?: boolean;
+}) {
   const { view, label } = factory;
-  const stations = view.confirmed ? view.snapshot?.stations ?? [] : [];
-  if (!view.snapshot?.armId && !view.command && !view.snapshot?.detail && !view.commandError && !view.statusError) return null;
+  const { snapshot } = view;
+  const stations = view.confirmed ? snapshot?.stations ?? [] : [];
+  const connected = snapshot?.armId != null;
+  const canRecheck = !view.confirmed && !view.command && !!view.statusError;
+  if (!connected && !view.command && !snapshot?.detail && !view.commandError && !view.statusError) return null;
   return <div className="factory-controls">
     <p role="status" aria-label="PLC 工厂状态">{label}</p>
     {view.confirmed && view.snapshot?.detail && <p className="disabled-hint">{view.snapshot.detail}</p>}
     {view.commandError && <p className="statistics-error" role="alert">{view.commandError}</p>}
     {view.statusError && <p className="statistics-error" role="status">{view.statusError}</p>}
+    {canDisconnect && (connected || canRecheck) && <div className="factory-status-actions">
+      {connected && <button type="button" className="secondary compact" data-testid="test-factory-disarm"
+        disabled={!view.confirmed || view.command || !snapshot.canDisarm} onClick={factory.disarm}>断开检测连接</button>}
+      {canRecheck && <button type="button" className="secondary compact" data-testid="test-factory-recheck"
+        onClick={() => void factory.refresh()}>核对 PLC 状态</button>}
+    </div>}
+    {canDisconnect && connected && view.confirmed && !snapshot.canDisarm && !view.command && <p className="disabled-hint">
+      {isWaitingForPlcFinish(stations) ? '等待 PLC 复位完成位，完成后可断开检测连接。' : '录音、分析或结果回传结束后可断开检测连接。'}
+    </p>}
     {stations.length > 0 && <ul className="factory-stations" aria-label="PLC 工位状态">{stations.map(station =>
       <li key={station.configId}>
         <p><strong>{configs.find(config => config.config_id === station.configId)?.config_name || `配置 ID ${station.configId}`}</strong></p>

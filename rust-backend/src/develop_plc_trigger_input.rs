@@ -18,14 +18,12 @@ use jingchen_backend::plc_trigger::{
 use jingchen_backend::qpc_alignment::QpcClock;
 use rusqlite::{types::ValueRef, Connection, Row, Transaction};
 
+use crate::develop_plc_layout::{INPUT_MODEL_READ_BYTES, INPUT_SN_READ_BYTES, MAX_DB_BYTE};
 use crate::plc_profile::{ConnectionSettings, DEFAULT_DB};
 use crate::plc_transport::PlcTransport;
 
-// S7 uses a 24-bit bit address. Text limits are the existing develop PLC
-// read sizes, excluding the two-byte S7 STRING header.
-const MAX_DB_BYTE: u32 = 0x1f_ffff;
-const SN_BYTES: usize = 15;
-const MODEL_BYTES: usize = 36;
+const SN_BYTES: usize = INPUT_SN_READ_BYTES as usize;
+const MODEL_BYTES: usize = INPUT_MODEL_READ_BYTES as usize;
 const MAX_OFFSET_BYTES: usize = 64;
 const MAX_STATION_BYTES: usize = 4096;
 
@@ -63,6 +61,10 @@ impl FrozenPlcInput {
     /// SN STRING, model STRING and signed INT16 speed offsets respectively.
     pub(crate) fn workorder_offsets(&self) -> (Option<u32>, Option<u32>, Option<u32>) {
         (self.sn, self.model, self.speed)
+    }
+
+    pub(crate) fn torque_offset(&self) -> Option<u32> {
+        self.torque.offset.filter(|_| self.torque.enabled)
     }
 
     pub(crate) fn torque_configured(&self) -> bool {

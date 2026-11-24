@@ -9,45 +9,38 @@
 //! Commissioning writes only local declarations and the initial intent ledger.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeSet,
     fs::{File, OpenOptions},
     io::{Read, Seek, SeekFrom, Write},
     num::NonZeroU64,
-    os::windows::{
-        ffi::OsStrExt,
-        fs::{MetadataExt, OpenOptionsExt},
-        io::AsRawHandle,
-    },
+    os::windows::{ffi::OsStrExt, fs::OpenOptionsExt, io::AsRawHandle},
     path::Path,
 };
 
 use jingchen_backend::{anchored_wav::AnchoredDirectory, config_id_history::is_generation};
-use serde::{Deserialize, Deserializer};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use windows_sys::Win32::Storage::FileSystem::{
-    FileRenameInfo, FileStandardInfo, GetFileInformationByHandleEx, SetFileInformationByHandle,
-    DELETE, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ,
-    FILE_GENERIC_WRITE, FILE_RENAME_INFO, FILE_SHARE_READ, FILE_STANDARD_INFO,
+    FileRenameInfo, SetFileInformationByHandle, DELETE, FILE_FLAG_OPEN_REPARSE_POINT,
+    FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_RENAME_INFO, FILE_SHARE_READ,
 };
 
 use crate::{
     develop_plc_effects::PlcEffectJournal,
-    develop_plc_output_plan::{DeclaredOutputContract, ErrorEncoding},
+    develop_plc_layout::{
+        changed, inspect_file, invalid, open_installed, parse_document, positive_i64,
+        read_document, unavailable, Declarations, DeclaredOutputContract, FILE_NAME,
+    },
     develop_station_plan::{
         StationPlanSet, StationSelection, VersionedOutputContract, MAX_STATIONS,
     },
 };
 
 type Result<T> = std::result::Result<T, (&'static str, String)>;
-const FILE_NAME: &str = "develop_plc_protocols.json";
 
 pub(crate) fn site_protocol_present(data: &std::path::Path) -> bool {
     data.join(FILE_NAME).is_file()
 }
-const MAX_BYTES: u64 = 128 * 1024;
-const MAX_ENTRIES: usize = 256;
-const MAX_REFERENCE_BYTES: usize = 512;
 
 /// Config IDs and the row incarnation expected by the selecting session.
 /// `None` explicitly expects a row with no generation; it does not skip the
@@ -110,12 +103,8 @@ impl ProtocolRegistry {
         }
         let directory =
             AnchoredDirectory::open(data_dir).map_err(|error| unavailable(error.to_string()))?;
-        let mut file = OpenOptions::new()
-            .read(true)
-            .share_mode(FILE_SHARE_READ)
-            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-            .open(directory.resolved_guid_directory().join(FILE_NAME))
-            .map_err(|error| unavailable(format!("无法读取现场 PLC 协议声明：{error}")))?;
+        let mut file = open_installed(&directory)?
+            .ok_or_else(|| unavailable("无法读取现场 PLC 协议声明：文件不存在"))?;
         let bytes = read_document(&mut file)?;
         let file_bytes = bytes.len() as u64;
         let content_sha256 = Sha256::digest(&bytes).into();
@@ -162,38 +151,23 @@ pub(crate) fn installed_status(data: &Path) -> Result<Value> {
     }
     let directory =
         AnchoredDirectory::open(data).map_err(|error| unavailable(error.to_string()))?;
-    let mut file = match OpenOptions::new()
-        .read(true)
-        .share_mode(FILE_SHARE_READ)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(directory.resolved_guid_directory().join(FILE_NAME))
-    {
-        Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(json!({"installed":false}))
-        }
-        Err(error) => return Err(unavailable(error.to_string())),
+    let Some(mut file) = open_installed(&directory)? else {
+        return Ok(json!({"installed":false}));
     };
     let bytes = read_document(&mut file)?;
     let document: Value =
         serde_json::from_slice(&bytes).map_err(|error| invalid(error.to_string()))?;
-    parse_declarations(&bytes, &requested_document(&document)?)?;
+    let (_, expected) = select_declarations(
+        parse_document(&bytes, false)?,
+        &requested_document(&document)?,
+    )?;
+    let sn_warning = expected
+        .iter()
+        .any(|station| station.contract.declared.sn_warning().is_some());
     Ok(json!({
-        "installed":true, "path":data.join(FILE_NAME),
+        "installed":true, "path":data.join(FILE_NAME), "sn_warning":sn_warning,
         "sha256":hex_sha256(Sha256::digest(&bytes).into()), "document":document,
     }))
-}
-
-fn read_document(file: &mut File) -> Result<Vec<u8>> {
-    let file_bytes = inspect_file(file)?;
-    let mut bytes = Vec::new();
-    file.take(MAX_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|error| unavailable(format!("读取 PLC 协议声明失败：{error}")))?;
-    if bytes.len() as u64 != file_bytes {
-        return Err(invalid("PLC 协议声明大小超限或在读取时变化"));
-    }
-    Ok(bytes)
 }
 
 fn compare_frozen(expected: &[ExpectedStation], plan: &StationPlanSet) -> Result<()> {
@@ -478,165 +452,19 @@ fn hex_sha256(hash: [u8; 32]) -> String {
     hash.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-fn inspect_file(file: &File) -> Result<u64> {
-    let metadata = file
-        .metadata()
-        .map_err(|error| unavailable(error.to_string()))?;
-    if !metadata.is_file()
-        || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
-        || !(1..=MAX_BYTES).contains(&metadata.len())
-    {
-        return Err(invalid("PLC 协议声明必须是有界的普通本地文件"));
-    }
-    let mut info = FILE_STANDARD_INFO::default();
-    let ok = unsafe {
-        GetFileInformationByHandleEx(
-            file.as_raw_handle(),
-            FileStandardInfo,
-            (&mut info as *mut FILE_STANDARD_INFO).cast(),
-            std::mem::size_of::<FILE_STANDARD_INFO>() as u32,
-        )
-    };
-    if ok == 0 || info.NumberOfLinks != 1 || info.DeletePending || info.Directory {
-        return Err(invalid("无法确认 PLC 协议文件的唯一链接及持有状态"));
-    }
-    Ok(metadata.len())
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RegistryWire {
-    schema: String,
-    stations: Vec<StationWire>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct StationWire {
-    config_id: String,
-    #[serde(deserialize_with = "present_option")]
-    config_generation: Option<String>,
-    plc_id: String,
-    revision: String,
-    layout_sha256: String,
-    protocol_reference: String,
-    handshake: Handshake,
-    timing_authority: TimingAuthority,
-    error_encoding: EncodingWire,
-    capacities: CapacitiesWire,
-}
-
-#[derive(Deserialize)]
-enum Handshake {
-    #[serde(rename = "held_request_until_reset_and_finish")]
-    HeldRequest,
-}
-
-#[derive(Deserialize)]
-enum TimingAuthority {
-    #[serde(rename = "host_observed_cursor")]
-    HostObservedCursor,
-}
-
-#[derive(Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-enum EncodingWire {
-    Int16,
-    S7String { capacity: u8 },
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct CapacitiesWire {
-    #[serde(deserialize_with = "present_option")]
-    input_sn: Option<u8>,
-    #[serde(deserialize_with = "present_option")]
-    input_model: Option<u8>,
-    #[serde(deserialize_with = "present_option")]
-    output_sn: Option<u8>,
-    #[serde(deserialize_with = "present_option")]
-    output_model: Option<u8>,
-}
-
-fn present_option<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
-    deserializer: D,
-) -> std::result::Result<Option<T>, D::Error> {
-    Option::<T>::deserialize(deserializer)
-}
-
 fn parse_declarations(
     bytes: &[u8],
     requested: &[RequestedStation],
 ) -> Result<(Vec<StationSelection>, Vec<ExpectedStation>)> {
-    if bytes.is_empty()
-        || bytes.len() as u64 > MAX_BYTES
-        || requested.is_empty()
-        || requested.len() > MAX_STATIONS
-    {
+    select_declarations(parse_document(bytes, true)?, requested)
+}
+
+fn select_declarations(
+    mut declarations: Declarations,
+    requested: &[RequestedStation],
+) -> Result<(Vec<StationSelection>, Vec<ExpectedStation>)> {
+    if requested.is_empty() || requested.len() > MAX_STATIONS {
         return Err(invalid("PLC 协议声明或所选工位数量无效"));
-    }
-    let wire: RegistryWire =
-        serde_json::from_slice(bytes).map_err(|_| invalid("PLC 协议声明格式无效"))?;
-    if wire.schema != "develop-plc-protocols/v1" || wire.stations.len() > MAX_ENTRIES {
-        return Err(invalid("PLC 协议声明版本或条目数量不受支持"));
-    }
-    let mut declarations = BTreeMap::new();
-    for station in wire.stations {
-        let config_id =
-            positive_i64(&station.config_id).ok_or_else(|| invalid("PLC 协议配置 ID 无效"))?;
-        let plc_id =
-            positive_i64(&station.plc_id).ok_or_else(|| invalid("PLC 协议设备 ID 无效"))?;
-        let revision = positive_u64(&station.revision)
-            .ok_or_else(|| invalid("PLC 协议版本必须是非零十进制字符串"))?;
-        if station
-            .config_generation
-            .as_deref()
-            .is_some_and(|generation| !is_generation(generation))
-            || station.protocol_reference.is_empty()
-            || station.protocol_reference.len() > MAX_REFERENCE_BYTES
-            || station.protocol_reference.trim() != station.protocol_reference
-            || station.protocol_reference.chars().any(char::is_control)
-        {
-            return Err(invalid("PLC 协议配置代数或现场文档引用无效"));
-        }
-        let layout_sha256 =
-            parse_sha256(&station.layout_sha256).ok_or_else(|| invalid("PLC 协议布局摘要无效"))?;
-        let capacities = station.capacities;
-        if !valid_capacity(capacities.input_sn, 15)
-            || !valid_capacity(capacities.input_model, 36)
-            || !valid_capacity(capacities.output_sn, 1)
-            || !valid_capacity(capacities.output_model, 1)
-        {
-            return Err(invalid("PLC STRING 声明容量无效"));
-        }
-        let encoding = match station.error_encoding {
-            EncodingWire::Int16 => ErrorEncoding::Int16,
-            EncodingWire::S7String { capacity } if (1..=254).contains(&capacity) => {
-                ErrorEncoding::S7String { capacity }
-            }
-            _ => return Err(invalid("PLC 错误码 STRING 容量无效")),
-        };
-        let _declared_policy = (station.handshake, station.timing_authority);
-        let expected = ExpectedStation {
-            config_id,
-            generation: station.config_generation,
-            plc_id,
-            contract: VersionedOutputContract {
-                revision,
-                declared: DeclaredOutputContract {
-                    error_encoding: encoding,
-                    input_sn_capacity: capacities.input_sn,
-                    input_model_capacity: capacities.input_model,
-                    output_sn_capacity: capacities.output_sn,
-                    output_model_capacity: capacities.output_model,
-                },
-            },
-            layout_sha256,
-            protocol_reference: station.protocol_reference,
-        };
-        if declarations.insert(config_id, expected).is_some() {
-            return Err(invalid("同一配置有重复 PLC 协议声明"));
-        }
     }
     let mut selections = Vec::with_capacity(requested.len());
     let mut expected = Vec::with_capacity(requested.len());
@@ -652,21 +480,32 @@ fn parse_declarations(
         {
             return Err(invalid("所选配置或代数无效、重复"));
         }
-        let contract = declarations.remove(&selection.config_id).ok_or_else(|| {
+        let station = declarations.remove(&selection.config_id).ok_or_else(|| {
             unavailable(format!(
                 "配置 {} 缺少现场 PLC 协议声明",
                 selection.config_id
             ))
         })?;
-        if selection.config_generation != contract.generation || !plc_ids.insert(contract.plc_id) {
+        if selection.config_generation != station.generation || !plc_ids.insert(station.plc_id) {
             return Err(changed());
         }
+        let contract = VersionedOutputContract {
+            revision: station.commissioning.revision,
+            declared: station.declared,
+        };
         selections.push(StationSelection {
             config_id: selection.config_id,
             expected_generation: Some(selection.config_generation.clone()),
-            output_contract: Some(contract.contract),
+            output_contract: Some(contract),
         });
-        expected.push(contract);
+        expected.push(ExpectedStation {
+            config_id: station.config_id,
+            generation: station.generation,
+            plc_id: station.plc_id,
+            contract,
+            layout_sha256: station.commissioning.layout_sha256,
+            protocol_reference: station.commissioning.protocol_reference,
+        });
     }
     Ok((selections, expected))
 }
@@ -688,49 +527,10 @@ fn matches_expected(
         && expected.layout_sha256 == layout
 }
 
-fn positive_i64(text: &str) -> Option<i64> {
-    let value = text.parse::<i64>().ok()?;
-    (value > 0 && value.to_string() == text).then_some(value)
-}
-fn positive_u64(text: &str) -> Option<NonZeroU64> {
-    let value = text.parse::<u64>().ok().and_then(NonZeroU64::new)?;
-    (value.to_string() == text).then_some(value)
-}
-fn valid_capacity(value: Option<u8>, min: u8) -> bool {
-    value.is_none_or(|value| (min..=254).contains(&value))
-}
-fn parse_sha256(text: &str) -> Option<[u8; 32]> {
-    let bytes = text.as_bytes();
-    if bytes.len() != 64 {
-        return None;
-    }
-    let hex = |byte| match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        _ => None,
-    };
-    let mut result = [0; 32];
-    for (index, pair) in bytes.chunks_exact(2).enumerate() {
-        result[index] = hex(pair[0])? * 16 + hex(pair[1])?;
-    }
-    Some(result)
-}
-fn invalid(message: impl Into<String>) -> (&'static str, String) {
-    ("PLC_PROTOCOL_INVALID", message.into())
-}
-fn unavailable(message: impl Into<String>) -> (&'static str, String) {
-    ("PLC_PROTOCOL_UNAVAILABLE", message.into())
-}
-fn changed() -> (&'static str, String) {
-    (
-        "PLC_PROTOCOL_CHANGED",
-        "现场 PLC 协议声明与冻结工位不一致，请重新核对".into(),
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::develop_plc_layout::{ErrorEncoding, MAX_BYTES};
     use serde_json::{json, Value};
 
     fn declaration(config_id: &str, plc_id: &str) -> Value {
@@ -756,6 +556,27 @@ mod tests {
                 config_generation: None,
             })
             .collect()
+    }
+
+    #[test]
+    fn unsafe_result_sn_is_inspectable_but_cannot_be_armed() {
+        let tmp = tempfile::tempdir().unwrap();
+        for (input, output, message) in [
+            (None, 16, "已配置 PLC 返回 SN，必须同时配置输入 SN 地址"),
+            (Some(15), 10, "PLC OutputSn STRING 声明容量无效"),
+        ] {
+            let mut station = declaration("7", "11");
+            station["capacities"]["input_sn"] = json!(input);
+            station["capacities"]["output_sn"] = json!(output);
+            std::fs::write(tmp.path().join(FILE_NAME), bytes(vec![station.clone()])).unwrap();
+            let Err(error) = ProtocolRegistry::load(tmp.path(), &request(&[7])) else {
+                panic!("unsafe result SN was admitted");
+            };
+            assert_eq!(error, ("PLC_PROTOCOL_INVALID", message.into()));
+            let status = installed_status(tmp.path()).unwrap();
+            assert_eq!(status["sn_warning"], true);
+            assert_eq!(status["document"]["stations"][0], station);
+        }
     }
 
     #[test]
@@ -972,16 +793,44 @@ mod tests {
             s["revision"] = json!(rev);
             s["protocol_reference"] = json!(reference);
             s.as_object_mut().unwrap().remove("layout_sha256");
-            draft(&conn, data, json!({"schema":"develop-plc-protocols/v1","stations":[s]})).unwrap()
+            draft(
+                &conn,
+                data,
+                json!({"schema":"develop-plc-protocols/v1","stations":[s]}),
+            )
+            .unwrap()
         };
         let doc1 = make_doc("1", "现场协议 v1");
         let doc2 = make_doc("2", "现场协议 v2");
 
         // Replace before first install must fail with PLC_PROTOCOL_MISSING.
-        assert_eq!(replace_installed(&conn, data, &doc1).unwrap_err().0, "PLC_PROTOCOL_MISSING");
+        assert_eq!(
+            replace_installed(&conn, data, &doc1).unwrap_err().0,
+            "PLC_PROTOCOL_MISSING"
+        );
 
+        let mut legacy = doc1.clone();
+        legacy["stations"][0]["capacities"]["output_sn"] = json!(10);
+        let mut unsafe_draft = legacy.clone();
+        unsafe_draft["stations"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("layout_sha256");
+        let invalid = (
+            "PLC_PROTOCOL_INVALID",
+            "PLC OutputSn STRING 声明容量无效".into(),
+        );
+        assert_eq!(draft(&conn, data, unsafe_draft).unwrap_err(), invalid);
+        assert_eq!(install_first(&conn, data, &legacy).unwrap_err(), invalid);
         install_first(&conn, data, &doc1).unwrap();
+        assert_eq!(
+            replace_installed(&conn, data, &legacy).unwrap_err(),
+            invalid
+        );
+        std::fs::write(data.join(FILE_NAME), serde_json::to_vec(&legacy).unwrap()).unwrap();
+        assert_eq!(installed_status(data).unwrap()["sn_warning"], true);
         let replaced = replace_installed(&conn, data, &doc2).unwrap();
+        assert_eq!(installed_status(data).unwrap()["sn_warning"], false);
         assert_eq!(replaced["replaced"], true);
         let on_disk = std::fs::read_to_string(data.join(FILE_NAME)).unwrap();
         assert!(on_disk.contains("现场协议 v2"));
@@ -990,11 +839,20 @@ mod tests {
         let mut journal = PlcEffectJournal::open(data).unwrap();
         let request_payload = br#"["fixture",1]"#.to_vec();
         let intent = PlcEffectIntent {
-            endpoint: PlcEndpoint { plc_id: 11, endpoint: "127.0.0.1:1102".parse().unwrap(), rack: 0, slot: 1, db: 7 },
+            endpoint: PlcEndpoint {
+                plc_id: 11,
+                endpoint: "127.0.0.1:1102".parse().unwrap(),
+                rack: 0,
+                slot: 1,
+                db: 7,
+            },
             kind: EffectKind::Reset,
             run_id: "b319cbd8-29a0-485b-a184-8d1831eab308".into(),
             trigger: DetectedTrigger {
-                id: TriggerId { generation: 1, sequence: 1 },
+                id: TriggerId {
+                    generation: 1,
+                    sequence: 1,
+                },
                 observed: TriggerQpc::new(1, 10_000_000).unwrap(),
                 audio_generation: Some(NonZeroU64::new(1).unwrap()),
             },
@@ -1009,7 +867,12 @@ mod tests {
             ClaimResult::Existing(_) => panic!("expected fresh claim"),
         };
         std::mem::forget(claim);
-        assert_eq!(replace_installed(&conn, data, &doc1).unwrap_err().0, "PLC_RECEIPT_PENDING");
-        assert!(std::fs::read_to_string(data.join(FILE_NAME)).unwrap().contains("现场协议 v2"));
+        assert_eq!(
+            replace_installed(&conn, data, &doc1).unwrap_err().0,
+            "PLC_RECEIPT_PENDING"
+        );
+        assert!(std::fs::read_to_string(data.join(FILE_NAME))
+            .unwrap()
+            .contains("现场协议 v2"));
     }
 }

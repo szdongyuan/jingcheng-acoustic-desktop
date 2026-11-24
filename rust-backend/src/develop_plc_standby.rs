@@ -151,7 +151,8 @@ impl Standby {
     }
 
     pub(crate) fn invalidate_catalog(&mut self) {
-        self.key = None;
+        // Keep the last requested selection so a committed binding can refresh
+        // its standby catalog even if the renderer does not poll again.
         self.cache = None;
         self.pending = None;
         self.read_error = false;
@@ -193,6 +194,23 @@ impl Standby {
         self.links.resume();
     }
 
+    pub(crate) fn maintain(&mut self) {
+        self.links.reap();
+        if self.links.has_deferred_binding_limits() {
+            let ready = self
+                .key
+                .clone()
+                .zip(self.session.clone())
+                .is_some_and(|(key, session)| {
+                    matches!(
+                        self.refresh_catalog(&key, session, false),
+                        Ok((Some(BindingObservation::Validated), _))
+                    )
+                });
+            self.links.advance_binding_limits(ready);
+        }
+    }
+
     /// A nonblocking view; SQLite reads occur on at most one background thread.
     /// Call with a logged-in session, and expose through a distinct standby-only RPC.
     pub(crate) fn snapshot(&mut self, path: &Path, params: &Value) -> Result<Value, RpcError> {
@@ -216,6 +234,55 @@ impl Standby {
                 .map_err(internal)?;
         }
 
+        let (binding_observation, generation) = self.refresh_catalog(&key, session, true)?;
+        if key.selections.is_empty() {
+            return Ok(json!({"observation":"current", "rows":[]}));
+        }
+        let bindings = self.cache.as_ref().map(|cache| &cache.bindings);
+        let rows: Vec<Value> = key
+            .selections
+            .iter()
+            .enumerate()
+            .map(|(index, selection)| {
+                row(
+                    selection.id,
+                    bindings.and_then(|bindings| bindings.get(index)),
+                    &self.links,
+                )
+            })
+            .collect();
+        let observation = if bindings.is_some() {
+            "current"
+        } else if self.read_error {
+            "unavailable"
+        } else {
+            "pending"
+        };
+        // `observation` remains compatible with the existing renderer: the
+        // TCP phase is live, while this additional evidence records whether
+        // the database binding is freshly validated or frozen for capture.
+        let binding_evidence = self.cache.as_ref().map(|cache| {
+            json!({
+                "state": match binding_observation {
+                    Some(BindingObservation::Validated) => "validated",
+                    Some(BindingObservation::Frozen) => "frozen_during_capture",
+                    None => "unavailable",
+                },
+                "validated_capture_generation": cache.capture_generation.to_string(),
+                "capture_generation": generation.to_string(),
+                "age_ms": u64::try_from(cache.at.elapsed().as_millis()).unwrap_or(u64::MAX),
+                "max_initial_age_ms": MAX_AGE.as_millis() as u64,
+            })
+        });
+        Ok(json!({"observation":observation, "rows":rows, "binding_evidence":binding_evidence}))
+    }
+
+    fn refresh_catalog(
+        &mut self,
+        key: &Key,
+        session: Arc<AtomicBool>,
+        prefetch: bool,
+    ) -> Result<(Option<BindingObservation>, u64), RpcError> {
         if self
             .pending
             .as_ref()
@@ -230,7 +297,7 @@ impl Standby {
             // collected. Do not replace a proven snapshot with a canceled
             // read, or apply a read from a different recording epoch.
             let generation = self.resources.capture_generation();
-            if pending.key == key
+            if pending.key == *key
                 && Arc::ptr_eq(&pending.session, &session)
                 && session.load(Ordering::Acquire)
                 && pending.capture_generation == generation
@@ -273,16 +340,19 @@ impl Standby {
         let binding_observation = self
             .cache
             .as_mut()
-            .and_then(|cache| cache.observe(&key, generation, Instant::now(), capture_started));
+            .and_then(|cache| cache.observe(key, generation, Instant::now(), capture_started));
         if binding_observation.is_none() && self.cache.take().is_some() {
             self.links
                 .sync_standby_catalog(Vec::new())
                 .map_err(internal)?;
         }
-        if key.selections.is_empty() {
-            return Ok(json!({"observation":"current", "rows":[]}));
-        }
-        if self.pending.is_none()
+        if !key.selections.is_empty()
+            && (prefetch
+                || self
+                    .cache
+                    .as_ref()
+                    .is_none_or(|cache| cache.at.elapsed() >= REFRESH))
+            && self.pending.is_none()
             && generation % 2 == 0
             && self.resources.capture_generation() == generation
             && Instant::now() >= self.retry_at
@@ -309,43 +379,7 @@ impl Standby {
                 thread,
             });
         }
-        let bindings = self.cache.as_ref().map(|cache| &cache.bindings);
-        let rows: Vec<Value> = key
-            .selections
-            .iter()
-            .enumerate()
-            .map(|(index, selection)| {
-                row(
-                    selection.id,
-                    bindings.and_then(|bindings| bindings.get(index)),
-                    &self.links,
-                )
-            })
-            .collect();
-        let observation = if bindings.is_some() {
-            "current"
-        } else if self.read_error {
-            "unavailable"
-        } else {
-            "pending"
-        };
-        // `observation` remains compatible with the existing renderer: the
-        // TCP phase is live, while this additional evidence records whether
-        // the database binding is freshly validated or frozen for capture.
-        let binding_evidence = self.cache.as_ref().map(|cache| {
-            json!({
-                "state": match binding_observation {
-                    Some(BindingObservation::Validated) => "validated",
-                    Some(BindingObservation::Frozen) => "frozen_during_capture",
-                    None => "unavailable",
-                },
-                "validated_capture_generation": cache.capture_generation.to_string(),
-                "capture_generation": generation.to_string(),
-                "age_ms": u64::try_from(cache.at.elapsed().as_millis()).unwrap_or(u64::MAX),
-                "max_initial_age_ms": MAX_AGE.as_millis() as u64,
-            })
-        });
-        Ok(json!({"observation":observation, "rows":rows, "binding_evidence":binding_evidence}))
+        Ok((binding_observation, generation))
     }
 }
 

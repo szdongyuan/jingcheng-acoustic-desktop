@@ -57,6 +57,7 @@ const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{1
 const knownPhases = new Set<unknown>(['selected', 'saving', 'registered', 'uncertain', 'published_unregistered', 'staged_only', 'failed']);
 const formatDuration = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 6 });
 const mappingPageSize = 24;
+const readbackLockHint = 'PLC 检测连接待命中，已暂停核对导入状态；断开检测连接后可继续核对。';
 const pendingLabels: Record<Exclude<Phase, 'registered'>, string> = {
   selected: '尚未读到保存回执，请核对本次导入状态。',
   saving: '正在保存原 WAV…',
@@ -135,8 +136,10 @@ function release(selection: { token: string }) {
   void invoke('develop.import_audio_release', { source_token: selection.token }).catch(() => {});
 }
 
-export function DevelopOfflineImport({ blocked, onDialogChange, onSaved }: {
+export function DevelopOfflineImport({ blocked, lockBlocked = false, disabledTitle, onDialogChange, onSaved }: {
   blocked: boolean;
+  lockBlocked?: boolean;
+  disabledTitle?: string;
   onDialogChange?: (open: boolean) => void;
   onSaved?: () => void;
 }) {
@@ -158,8 +161,12 @@ export function DevelopOfflineImport({ blocked, onDialogChange, onSaved }: {
   const opener = useRef<HTMLButtonElement>(null);
   const dialog = useRef<HTMLElement>(null);
   const held = useRef<{ token: string; mayRelease: boolean } | null>(null);
-  const currentlyBlocked = useRef(blocked);
-  currentlyBlocked.current = blocked;
+  const mutationsBlocked = blocked || lockBlocked;
+  const currentlyBlocked = useRef(mutationsBlocked);
+  currentlyBlocked.current = mutationsBlocked;
+  const readbackLocked = useRef(lockBlocked);
+  readbackLocked.current = lockBlocked;
+  const deferredReadback = useRef(false);
 
   useEffect(() => {
     alive.current = true;
@@ -192,6 +199,7 @@ export function DevelopOfflineImport({ blocked, onDialogChange, onSaved }: {
   function forget() {
     if (held.current?.mayRelease) release(held.current);
     held.current = null;
+    deferredReadback.current = false;
     setSelection(null);
     setMappingPage(0);
     setSubmitted(false);
@@ -238,6 +246,12 @@ export function DevelopOfflineImport({ blocked, onDialogChange, onSaved }: {
   }
 
   const checkStatus = useCallback(async (current: Selection) => {
+    // The factory lock may change while a save is in flight.
+    if (readbackLocked.current) {
+      deferredReadback.current = true;
+      return null;
+    }
+    deferredReadback.current = false;
     const result = readStatus(await invoke('develop.import_audio_status', { source_token: current.token }), current);
     if (!alive.current || held.current?.token !== current.token) return null;
     setStatus(result);
@@ -250,10 +264,20 @@ export function DevelopOfflineImport({ blocked, onDialogChange, onSaved }: {
   }, [onSaved]);
 
   useEffect(() => {
-    if (!open || !selection || status?.phase !== 'saving' || operation || problem) return;
+    if (!open || !selection || operation) return;
+    const polling = status?.phase === 'saving' && !problem;
+    if (lockBlocked) {
+      if (polling) deferredReadback.current = true;
+      return;
+    }
+    if (deferredReadback.current) {
+      void perform('read', () => checkStatus(selection));
+      return;
+    }
+    if (!polling) return;
     const poll = window.setTimeout(() => void perform('read', () => checkStatus(selection)), 750);
     return () => window.clearTimeout(poll);
-  }, [checkStatus, open, operation, perform, problem, selection, status]);
+  }, [checkStatus, lockBlocked, open, operation, perform, problem, selection, status]);
 
   useEffect(() => {
     if (!open || !submitted || !selection || status?.phase !== 'registered') return;
@@ -313,7 +337,7 @@ export function DevelopOfflineImport({ blocked, onDialogChange, onSaved }: {
   }
 
   function discardSelection() {
-    if (!submitted || !selection || status?.phase !== 'selected' || pending.current) return;
+    if (lockBlocked || !submitted || !selection || status?.phase !== 'selected' || pending.current) return;
     const current = selection;
     void perform('release', async () => {
       const reply = dictionary(await invoke('develop.import_audio_release', { source_token: current.token }));
@@ -339,7 +363,9 @@ export function DevelopOfflineImport({ blocked, onDialogChange, onSaved }: {
     requestAnimationFrame(() => opener.current?.focus());
   }
 
+  const openerDisabled = lockBlocked || (blocked && !submitted);
   function openDialog() {
+    if (openerDisabled) return;
     setOpen(true);
     if (submitted && selection) void perform('read', () => checkStatus(selection));
     else readConfigs('', [null]);
@@ -350,7 +376,7 @@ export function DevelopOfflineImport({ blocked, onDialogChange, onSaved }: {
   }
 
   const draft = selection?.draft;
-  const canEdit = !blocked && !operation && !submitted;
+  const canEdit = !mutationsBlocked && !operation && !submitted;
   const validation = draft ? validateImportedDraft(draft) : '';
   const duration = draft ? importedFileDuration(draft.source) : 0;
   const clipped = draft && Number(draft.start) + Number(draft.duration) > duration + 2 * Number.EPSILON * duration;
@@ -359,7 +385,7 @@ export function DevelopOfflineImport({ blocked, onDialogChange, onSaved }: {
   const mappingEnd = Math.min(mappingStart + mappingPageSize, draft?.assignments.length ?? 0);
 
   return <>
-    <button ref={opener} type="button" className="secondary" disabled={blocked && !submitted} onClick={openDialog}>导入音频分析</button>
+    <button ref={opener} type="button" className="secondary" disabled={openerDisabled} title={disabledTitle} onClick={openDialog}>导入音频分析</button>
     {open && createPortal(<div className="modal-backdrop"><section ref={dialog} tabIndex={-1} className="user-modal imported-audio-modal" role="dialog"
       aria-modal="true" aria-labelledby="develop-offline-import-title" aria-busy={operation !== null}
       onKeyDown={event => { if (event.key === 'Escape' && !operation) { event.stopPropagation(); close(); } }}>
@@ -374,6 +400,7 @@ export function DevelopOfflineImport({ blocked, onDialogChange, onSaved }: {
         </div>
         {page && !page.choices.length && <p role="status">{page.next ? '本批无匹配配置，可继续查看下一批。' : '没有匹配的配置。'}</p>}
         <label>目标配置<select value={config?.config_id ?? ''} disabled={!canEdit || !page?.choices.length} onChange={event => {
+          if (!canEdit) return;
           forget(); setProblem(''); setConfig(page?.choices.find(choice => choice.config_id === event.target.value) ?? null);
         }}><option value="">请选择配置</option>{page?.choices.map(choice => <option key={choice.config_id} value={choice.config_id}>
           {choice.config_name || '未命名配置'}（ID {choice.config_id}）</option>)}</select></label>
@@ -383,7 +410,8 @@ export function DevelopOfflineImport({ blocked, onDialogChange, onSaved }: {
       <form className="user-form" style={submitted ? undefined : { paddingTop: 0 }} onSubmit={submit}>
         {operation && <p role="status">{{ configs: '正在读取配置…', pick: '正在读取 WAV…', save: '正在保存原 WAV 并核对登记…', read: '正在核对本次导入…', release: '正在放弃本次选择…' }[operation]}</p>}
         {problem && <p className="error-banner" role="alert">{problem}</p>}
-        {blocked && !submitted && <p role="status">录音或工厂资源占用，导入已暂停。</p>}
+        {lockBlocked && disabledTitle ? <p role="status">{disabledTitle}。</p>
+          : mutationsBlocked && !submitted && <p role="status">录音或工厂资源占用，导入已暂停。</p>}
         {selection && draft && <dl className="imported-audio-meta">
           <dt>WAV 文件</dt><dd>{draft.source.fileName}</dd>
           <dt>目标配置</dt><dd>{draft.source.configName || draft.source.configId}</dd>
@@ -434,11 +462,14 @@ export function DevelopOfflineImport({ blocked, onDialogChange, onSaved }: {
         {status?.receipt?.warnings.length ? <ul className="hardware-warning">{status.receipt.warnings.map((warning, i) => <li key={i}>{warning}</li>)}</ul> : null}
         {submitted && status?.phase !== 'registered' && (!operation || status) && <p className="hardware-warning" role="status">
           {status ? pendingLabels[status.phase] : '本次导入结果待核对。'} {status?.detail}
+          {lockBlocked && <> {readbackLockHint}</>}
         </p>}
         <div className="modal-actions">
           <button type="button" className="secondary" disabled={!!operation} onClick={close}>{submitted ? '关闭' : '取消'}</button>
-          {submitted && status?.phase === 'selected' && <button type="button" className="secondary" disabled={!!operation} onClick={discardSelection}>放弃本次选择</button>}
-          {submitted && selection && status?.phase !== 'registered' && <button type="button" className="secondary" disabled={!!operation}
+          {submitted && status?.phase === 'selected' && <button type="button" className="secondary" disabled={lockBlocked || !!operation}
+            title={disabledTitle} onClick={discardSelection}>放弃本次选择</button>}
+          {submitted && selection && status?.phase !== 'registered' && <button type="button" className="secondary" disabled={lockBlocked || !!operation}
+            title={lockBlocked ? readbackLockHint : undefined}
             onClick={() => void perform('read', () => checkStatus(selection))}>核对导入状态</button>}
           {!submitted && <button type="submit" className="primary" disabled={!canEdit || !draft || !!validation}>导入 WAV</button>}
         </div>

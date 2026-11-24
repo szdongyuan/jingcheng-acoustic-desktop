@@ -15,8 +15,9 @@ type Dialog = ProfileDialog
 type Check = 'stale' | 'uncertain';
 type Catalog = { profiles: PlcProfileSummary[]; startupSupported: boolean | undefined };
 
-export function PlcSettings({ supported, linksSupported = false, torqueSupported = false, permitted, blocked, onDialogChange, extraActions, productionControls, develop = false, dedicated = false }: {
-  supported: boolean; linksSupported?: boolean; torqueSupported?: boolean; permitted: boolean; blocked: boolean; onDialogChange?: (open: boolean) => void;
+export function PlcSettings({ supported, linksSupported = false, torqueSupported = false, permitted, blocked, readBlocked = blocked, onDialogChange, extraActions, productionControls, develop = false, dedicated = false }: {
+  supported: boolean; linksSupported?: boolean; torqueSupported?: boolean; permitted: boolean; blocked: boolean; readBlocked?: boolean;
+  onDialogChange?: (open: boolean) => void;
   extraActions?: ReactNode;
   productionControls?: ReactNode;
   develop?: boolean;
@@ -30,6 +31,7 @@ export function PlcSettings({ supported, linksSupported = false, torqueSupported
   const [notice, setNotice] = useState('');
   const listSequence = useRef(0);
   const canView = supported && permitted;
+  const canRead = canView && !readBlocked;
   const canEdit = canView && !blocked;
   const profiles = catalog?.profiles;
   const selected = profiles?.find(row => row.plc_id === selectedId);
@@ -41,9 +43,9 @@ export function PlcSettings({ supported, linksSupported = false, torqueSupported
   }, [selectedId]);
   const isSelected = useCallback((id: string) => canRequest.current && selectedScope.current === id, []);
   useLayoutEffect(() => {
-    canRequest.current = canEdit;
+    canRequest.current = canRead;
     return () => { canRequest.current = false; };
-  }, [canEdit]);
+  }, [canRead]);
 
   const reload = useCallback(async (preferredId?: string) => {
     if (!canRequest.current) return null;
@@ -57,7 +59,7 @@ export function PlcSettings({ supported, linksSupported = false, torqueSupported
     const refreshed = readPlcProfiles(value);
     const startupSupported = value?.startup_supported;
     if (!refreshed || (startupSupported !== undefined && typeof startupSupported !== 'boolean')) {
-      setListError(reply.ok ? '后端返回的 PLC 列表无效。' : reply.error.message);
+      setListError(reply.ok ? '后端返回的 PLC 列表无效。' : reply.error.message || '无法读取 PLC 列表。');
       return null;
     }
     setCatalog({ profiles: refreshed, startupSupported });
@@ -69,10 +71,10 @@ export function PlcSettings({ supported, linksSupported = false, torqueSupported
   }, []);
 
   useEffect(() => {
-    if (!canEdit) { setBusy(false); return; }
+    if (!canRead) { setBusy(false); return; }
     void reload();
     return () => { listSequence.current += 1; };
-  }, [canEdit, reload]);
+  }, [canRead, reload]);
   const dialogOpen = dialog !== null;
   useEffect(() => {
     if (!dialogOpen) return;
@@ -99,13 +101,14 @@ export function PlcSettings({ supported, linksSupported = false, torqueSupported
     }
   }, [reload]);
 
+  const stationCount = !canRead ? '当前不可读取' : profiles ? `工位 ${profiles.length}` : listError ? '读取失败' : '读取中…';
   return <section className="panel legacy-card plc-settings">
     <div className="panel-heading">
       <h2>{dedicated ? 'PLC硬件' : 'PLC设置'}</h2>
-      {dedicated && canView && <span className="audio-hardware-count">{profiles ? `工位 ${profiles.length}` : '读取中…'}</span>}
+      {dedicated && canView && <span className="audio-hardware-count">{stationCount}</span>}
     </div>
     {canView ? <>
-      <label>PLC 工位<select value={selectedId} disabled={!canEdit || busy || dialogOpen || !profiles?.length}
+      <label>PLC 工位<select value={selectedId} disabled={!canRead || busy || dialogOpen || !profiles?.length}
         onChange={event => { selectedScope.current = event.target.value; setSelectedId(event.target.value); setNotice(''); }}>
         {!profiles?.length && <option value="">{busy ? '正在读取工位…' : profiles ? '暂无已保存工位' : '尚未读取工位列表'}</option>}
         {profiles?.map(row => <option key={row.plc_id} value={row.plc_id}>{row.name || `PLC ${row.plc_id}`} · ID {row.plc_id}{row.ip && ` · ${row.ip}`}</option>)}
@@ -116,7 +119,7 @@ export function PlcSettings({ supported, linksSupported = false, torqueSupported
           <tbody>{profiles.map(row => {
             const active = row.plc_id === selectedId;
             return <tr key={row.plc_id} className={active ? 'selected' : undefined} aria-selected={active}
-              onClick={() => { if (!canEdit || busy || dialogOpen) return; selectedScope.current = row.plc_id; setSelectedId(row.plc_id); setNotice(''); }}>
+              onClick={() => { if (!canRead || busy || dialogOpen) return; selectedScope.current = row.plc_id; setSelectedId(row.plc_id); setNotice(''); }}>
               <td>{row.plc_id}</td>
               <td>{row.name || `PLC ${row.plc_id}`}</td>
               <td>{row.ip || '—'}</td>
@@ -139,13 +142,15 @@ export function PlcSettings({ supported, linksSupported = false, torqueSupported
           <button type="button" className="secondary compact" disabled={!canEdit || busy || dialogOpen || !!listError}
             onClick={() => open({ kind: 'torque_rules' })}>扭矩规则</button>
         </>}
-        <button type="button" className="secondary compact" disabled={!canEdit || busy || dialogOpen} onClick={() => void reload()}>刷新 PLC 列表</button>
+        <button type="button" className="secondary compact" disabled={!canRead || busy || dialogOpen} onClick={() => void reload()}>刷新 PLC 列表</button>
         {extraActions}
       </div>
-      {!busy && profiles && profiles.length === 0 && !listError && (
+      {canEdit && !busy && profiles && profiles.length === 0 && !listError && (
         <p className="disabled-hint">点击「新增 PLC」配置 IP/端口、机架/槽号、DB 号及读写地址偏移；工艺 PLC 参数请在「工艺 PLC」中配置。</p>
       )}
-      {blocked && !dialogOpen && <p className="disabled-hint">录音和已连接的生产检测结束后可编辑 PLC 设置。</p>}
+      {blocked && !dialogOpen && (canRead
+        ? <p className="disabled-hint" role="status">当前生产检测已连接，PLC 工位列表为只读；断开检测连接且录音结束后可新增、编辑或删除 PLC 设置。</p>
+        : <p className="disabled-hint">录音和已连接的生产检测结束后可编辑 PLC 设置。</p>)}
       {listError && <p className="statistics-error" role="alert">{listError}</p>}
       {notice && <p role="status">{notice}</p>}
     </> : <>

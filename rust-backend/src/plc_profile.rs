@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::ops::Range;
+use std::path::Path;
 use std::time::Duration;
 
 use rusqlite::{Connection, OptionalExtension, Row};
@@ -13,8 +14,12 @@ use crate::plc_transport::PlcTransport;
 mod limit_write;
 pub(crate) use limit_write::{LimitWriteOutcome, LimitWritePlan, LimitWriteStatus};
 
-const MAX_BYTE_OFFSET: u32 = 0x1f_ffff;
-const MAX_STRING_CAPACITY: u8 = 254;
+pub(crate) use crate::develop_plc_layout::overlaps;
+use crate::develop_plc_layout::{
+    contract_for_plc, fits_db, installed_declarations, minimum_string_capacity, start_bit_range,
+    DeclaredOutputContract, ErrorEncoding, MAX_DB_BYTE as MAX_BYTE_OFFSET, MAX_STRING_CAPACITY,
+    OUTPUT_SN_NEEDS_INPUT,
+};
 const DEFAULT_PORT: u16 = 102;
 pub(crate) const DEFAULT_RACK: i64 = 0;
 pub(crate) const DEFAULT_SLOT: i64 = 1;
@@ -39,6 +44,9 @@ enum Field {
     Loudness,
     AiScore,
     Limit,
+    Speed,
+    Testing,
+    Torque,
 }
 
 #[derive(Clone, Copy)]
@@ -46,6 +54,22 @@ enum Kind {
     Bit,
     Text,
     Real,
+    Int16,
+}
+
+const DEVELOP_OFFSETS: &[(Field, &str, Kind)] = &[
+    (Field::Speed, "rotation_speed_offset", Kind::Int16),
+    (Field::Testing, "res_testing_signal_offset", Kind::Bit),
+];
+
+pub(crate) fn develop_offset_names() -> impl Iterator<Item = &'static str> {
+    layout_fields(true).map(|&(_, name, _)| name)
+}
+
+fn layout_fields(develop: bool) -> impl Iterator<Item = &'static (Field, &'static str, Kind)> {
+    OFFSETS
+        .iter()
+        .chain(develop.then_some(DEVELOP_OFFSETS).into_iter().flatten())
 }
 
 const OFFSETS: &[(Field, &str, Kind)] = &[
@@ -78,7 +102,10 @@ pub(crate) fn offset_names() -> impl Iterator<Item = &'static str> {
 
 impl Field {
     fn written(self) -> bool {
-        !matches!(self, Self::Sn | Self::Model | Self::Current | Self::Limit)
+        !matches!(
+            self,
+            Self::Sn | Self::Model | Self::Current | Self::Limit | Self::Speed
+        )
     }
 }
 
@@ -87,6 +114,7 @@ enum Address {
     Bit { byte: u32, bit: u8 },
     Text { byte: u32, capacity: u8 },
     Real { byte: u32 },
+    Int16 { byte: u32 },
 }
 
 impl Address {
@@ -106,6 +134,7 @@ impl Address {
         Some(match kind {
             Kind::Text => Self::Text { byte, capacity: 0 },
             Kind::Real => Self::Real { byte },
+            Kind::Int16 => Self::Int16 { byte },
             Kind::Bit => unreachable!(),
         })
     }
@@ -115,9 +144,9 @@ impl Address {
             Self::Bit { byte, bit } => (byte, bit, 1),
             Self::Text { byte, capacity } => (byte, 0, (u64::from(capacity) + 2) * 8),
             Self::Real { byte } => (byte, 0, 32),
+            Self::Int16 { byte } => (byte, 0, 16),
         };
-        let start = u64::from(byte) * 8 + u64::from(bit);
-        start..start + width
+        start_bit_range(byte, bit, width)
     }
 }
 
@@ -557,17 +586,88 @@ fn read_string_capacity(
     }
 }
 
-pub(crate) fn validate_offsets<'a>(
-    value_at: impl Fn(&'static str) -> Option<&'a str>,
-) -> Result<(), String> {
-    parse_mappings(value_at).map(|_| ())
+pub(crate) enum EditorLayout {
+    Legacy,
+    Develop(Option<DeclaredOutputContract>),
+}
+
+impl EditorLayout {
+    pub(crate) fn load(
+        conn: &Connection,
+        develop: bool,
+        plc_id_for_torque_check: Option<i64>,
+        protocol_dir: Option<&Path>,
+    ) -> Result<Self, String> {
+        if !develop {
+            return Ok(Self::Legacy);
+        }
+        // Profile editing without enabled torque can repair a layout; strict
+        // declaration parity is checked at publication and commissioning.
+        let contract = match plc_id_for_torque_check {
+            Some(id) => contract_for_plc(conn, id, &installed_declarations(protocol_dir)?)?,
+            None => None,
+        };
+        Ok(Self::Develop(contract))
+    }
+
+    fn torque_mappings<'a>(
+        &self,
+        value_at: impl Fn(&'static str) -> Option<&'a str>,
+    ) -> Result<Vec<Mapping>, String> {
+        match self {
+            Self::Develop(contract) => develop_mappings(value_at, *contract, false),
+            // Include the persisted speed/testing fields even on legacy DBs.
+            // Use known STRING minimums for torque protection, but keep the
+            // legacy error field a STRING and never consult develop declarations.
+            Self::Legacy => parse_layout(layout_fields(true), value_at, |_, name, kind, _| {
+                Ok((kind, minimum_string_capacity(name)))
+            }),
+        }
+    }
+
+    pub(crate) fn check_torque<'a>(
+        &self,
+        value_at: impl Fn(&'static str) -> Option<&'a str>,
+        byte: u32,
+    ) -> Result<(), String> {
+        check_torque_mappings(byte, &self.torque_mappings(value_at)?)
+    }
+
+    pub(crate) fn validate_profile<'a>(
+        &self,
+        value_at: impl Fn(&'static str) -> Option<&'a str>,
+        torque: Option<u32>,
+    ) -> Result<(), String> {
+        if matches!(self, Self::Legacy) {
+            parse_mappings(&value_at)?;
+            return torque.map_or(Ok(()), |byte| self.check_torque(value_at, byte));
+        }
+        if value_at("res_sn_code_offset").is_some() && value_at("sn_code_offset").is_none() {
+            return Err(OUTPUT_SN_NEEDS_INPUT.into());
+        }
+        let mappings = self.torque_mappings(&value_at)?;
+        if let Some(byte) = torque {
+            check_torque_mappings(byte, &mappings)?;
+        }
+        if value_at("res_testing_signal_offset").is_some()
+            && value_at("res_finish_signal_offset").is_none()
+        {
+            return Err("已配置 PLC 测试中位，需要配置完成位".into());
+        }
+        validate_mappings(&mappings)
+    }
 }
 
 fn parse_mappings<'a>(
     value_at: impl Fn(&'static str) -> Option<&'a str>,
 ) -> Result<Vec<Mapping>, String> {
     let mappings = parse_address_fields(value_at)?;
-    check_ranges(&mappings)?;
+    validate_mappings(&mappings)?;
+    Ok(mappings)
+}
+
+fn validate_mappings(mappings: &[Mapping]) -> Result<(), String> {
+    check_ranges(mappings)?;
     if !mappings
         .iter()
         .any(|mapping| mapping.field == Field::Finish)
@@ -577,23 +677,96 @@ fn parse_mappings<'a>(
     {
         return Err("已配置 PLC 结果字段，需要配置完成位".into());
     }
-    Ok(mappings)
+    Ok(())
+}
+
+fn check_torque_mappings(byte: u32, mappings: &[Mapping]) -> Result<(), String> {
+    crate::develop_plc_layout::check_torque_overlap(
+        byte,
+        mappings
+            .iter()
+            .map(|mapping| (mapping.name, mapping.address.bits())),
+    )
+}
+
+pub(crate) fn saved_offsets(
+    conn: &Connection,
+    plc_id: i64,
+    develop: bool,
+) -> Result<BTreeMap<&'static str, String>, String> {
+    let db_error = |error: rusqlite::Error| format!("无法读取 PLC 地址映射：{error}");
+    let mut statement = conn
+        .prepare_cached("SELECT * FROM main.plc_field_offset_table WHERE plc_id = ?1 LIMIT 2")
+        .map_err(db_error)?;
+    let mut rows = statement.query([plc_id]).map_err(db_error)?;
+    let Some(row) = rows.next().map_err(db_error)? else {
+        return Ok(BTreeMap::new());
+    };
+    let mut offsets = BTreeMap::new();
+    for &(_, name, _) in layout_fields(develop) {
+        if let Some(value) = optional_column::<String>(row, name).map_err(db_error)? {
+            offsets.insert(name, value);
+        }
+    }
+    if rows.next().map_err(db_error)?.is_some() {
+        return Err(format!("PLC {plc_id} 地址映射不唯一"));
+    }
+    Ok(offsets)
+}
+
+fn develop_mappings<'a>(
+    value_at: impl Fn(&'static str) -> Option<&'a str>,
+    contract: Option<DeclaredOutputContract>,
+    strict_parity: bool,
+) -> Result<Vec<Mapping>, String> {
+    parse_layout(layout_fields(true), value_at, |field, name, kind, value| {
+        let shape = match (field, kind) {
+            (Field::Error, _) => match contract.map(|contract| contract.error_encoding) {
+                Some(ErrorEncoding::S7String { capacity }) => (Kind::Text, capacity),
+                _ => (Kind::Int16, 0),
+            },
+            (_, Kind::Text) => {
+                let capacity = contract.and_then(|contract| contract.capacity(name));
+                if strict_parity && contract.is_some() && value.is_some() != capacity.is_some() {
+                    return Err(format!("PLC {name} 地址与显式 STRING 容量未一一对应"));
+                }
+                (
+                    Kind::Text,
+                    capacity.unwrap_or_else(|| minimum_string_capacity(name)),
+                )
+            }
+            _ => (kind, 0),
+        };
+        Ok(shape)
+    })
 }
 
 fn parse_address_fields<'a>(
     value_at: impl Fn(&'static str) -> Option<&'a str>,
 ) -> Result<Vec<Mapping>, String> {
+    parse_layout(OFFSETS.iter(), value_at, |_, _, kind, _| Ok((kind, 0)))
+}
+
+fn parse_layout<'a>(
+    fields: impl Iterator<Item = &'static (Field, &'static str, Kind)>,
+    value_at: impl Fn(&'static str) -> Option<&'a str>,
+    shape: impl Fn(Field, &'static str, Kind, Option<&str>) -> Result<(Kind, u8), String>,
+) -> Result<Vec<Mapping>, String> {
     let mut mappings = Vec::new();
-    for &(field, name, kind) in OFFSETS {
-        let Some(value) = value_at(name)
+    for &(field, name, kind) in fields {
+        let value = value_at(name)
             .map(str::trim)
-            .filter(|value| !value.is_empty())
-        else {
+            .filter(|value| !value.is_empty());
+        let (kind, capacity) = shape(field, name, kind, value)?;
+        let Some(value) = value else {
             continue;
         };
-        let address = Address::parse(value, kind)
-            .ok_or_else(|| format!("PLC 字段 {name} 的地址无效：{value}"))?;
-        if address.bits().end > (u64::from(MAX_BYTE_OFFSET) + 1) * 8 {
+        let address = match Address::parse(value, kind) {
+            Some(Address::Text { byte, .. }) => Address::Text { byte, capacity },
+            Some(address) => address,
+            None => return Err(format!("PLC 字段 {name} 的地址无效：{value}")),
+        };
+        if !fits_db(&address.bits()) {
             return Err(format!("PLC 字段 {name} 超出 DB 地址范围"));
         }
         mappings.push(Mapping {
@@ -646,10 +819,6 @@ fn check_peer_ranges(
 fn mappings_overlap(left: &Mapping, right: &Mapping) -> bool {
     (left.field.written() || right.field.written())
         && overlaps(&left.address.bits(), &right.address.bits())
-}
-
-fn overlaps(left: &Range<u64>, right: &Range<u64>) -> bool {
-    left.start < right.end && right.start < left.end
 }
 
 enum Write {
@@ -830,6 +999,7 @@ impl PlcProtocol {
                     };
                     Write::Real(byte, value)
                 }
+                Address::Int16 { .. } => unreachable!("legacy results do not use INT16"),
             };
             writes.push((mapping.address.bits(), write));
         }
