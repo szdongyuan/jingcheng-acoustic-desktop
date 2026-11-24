@@ -8,8 +8,7 @@
 .develop-run-history-heading .inline-pill-hint { margin-inline: auto 0; }
 .develop-run-history-message, .develop-run-history-error { font-size: 12px; line-height: 1.5; color: var(--ind-muted, #526075); overflow-wrap: anywhere; }
 .develop-run-history-error { color: var(--ind-ng, #dc2626); }
-.develop-run-list { display: flex; flex: 1; flex-direction: column; min-height: 0; gap: 6px; overflow-y: auto; transition: opacity 120ms ease; }
-.develop-run-list[data-busy="true"] { opacity: 0.72; }
+.develop-run-list { display: flex; flex: 1; flex-direction: column; min-height: 0; gap: 6px; overflow-y: auto; }
 .develop-run-card { flex: none; background: #fff; border: 1px solid var(--ind-border, #d4dce6); border-left: 4px solid #94a3b8; border-radius: 5px; min-width: 0; }
 .develop-run-card.pass { border-left-color: var(--ind-ok, #15803d); background: #f4fbf6; }
 .develop-run-card.fail { border-left-color: var(--ind-ng, #dc2626); background: #fff6f6; }

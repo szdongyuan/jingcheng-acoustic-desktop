@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import { dictionary } from './analysisData';
-import { invokePlcSettings } from './backend';
+import { invokePlcSettings, retryReadOnBackendBusy } from './backend';
 import { ConfigPlcLimitControls } from './ConfigPlcLimitControls';
 import { isPlcId, isPlcRevision, readPlcProfiles, type PlcProfileSummary } from './plcSettingsData';
 
@@ -75,8 +75,9 @@ export function ConfigPlcDialog({ configId, canEdit, limitReceipts, limitsOnly =
 
   const read = useCallback((reason: Recheck | null = null) => run('read', async active => {
     if (!canEdit) return;
-    const reply = await invokePlcSettings('config.plc_status', { config_id: configId });
-    if (!active()) return;
+    const reply = await retryReadOnBackendBusy(
+      () => invokePlcSettings('config.plc_status', { config_id: configId }), { isActive: active });
+    if (!reply || !active()) return;
     if (!reply.ok) { setError(reply.error.message); return; }
     const next = readConfigPlcBinding(reply.value, configId);
     if (!next) { setError('后端未返回当前配置的 PLC 绑定。'); return; }

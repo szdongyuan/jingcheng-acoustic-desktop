@@ -585,20 +585,20 @@ fn db_error(error: impl std::fmt::Display) -> Error {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use rusqlite::Connection;
     use std::{fs, io::Write};
 
-    struct Fixture {
+    pub(crate) struct Fixture {
         _temp: tempfile::TempDir,
-        config: PathBuf,
-        run: PathBuf,
-        source: PathBuf,
+        pub(crate) config: PathBuf,
+        pub(crate) run: PathBuf,
+        pub(crate) source: PathBuf,
         wav: Vec<u8>,
     }
 
-    fn fixture() -> Fixture {
+    pub(crate) fn fixture() -> Fixture {
         let temp = tempfile::tempdir().unwrap();
         let root = fs::canonicalize(temp.path()).unwrap();
         let config = root.join("settings.db");
@@ -650,7 +650,7 @@ mod tests {
         }
     }
 
-    fn save_request(source: &Value) -> Value {
+    pub(crate) fn save_request(source: &Value) -> Value {
         json!({"source_token":source["source_token"],"request":{
             "start_seconds":0.0,"duration_seconds":1.0,"use_calibration":false,
             "frame_range":{"start_frame":"0","end_frame":"4"},

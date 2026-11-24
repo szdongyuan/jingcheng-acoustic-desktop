@@ -263,8 +263,10 @@ td input[type=checkbox], th input[type=checkbox] { accent-color: var(--ind-accen
 .legacy-statistics { display: grid; grid-template-columns: repeat(2, 1fr); gap: 7px 10px; margin-top: 8px; font-size: 12px; color: var(--ind-muted); font-variant-numeric: tabular-nums; }
 .legacy-statistics span:first-child { grid-column: span 2; }
 .legacy-statistics strong { color: var(--ind-ink); }
-.legacy-video { min-height: 180px; display: flex; flex-direction: column; position: relative; }
-.legacy-video[data-custom-size="true"] { flex: none; min-height: 0; z-index: 20; }
+.video-preview-slot { flex: none; min-height: 180px; display: flex; flex-direction: column; }
+.legacy-video { display: flex; flex-direction: column; position: relative; }
+.video-preview-slot > .legacy-video:not([data-custom-size="true"]) { flex: 1 1 auto; width: 100%; height: 100%; min-height: 0; }
+.legacy-video[data-custom-size="true"] { position: fixed; z-index: 35; margin: 0; }
 .legacy-video > .video-preview { flex: 1; display: grid; place-items: center; color: var(--ind-muted); font-size: 12px; border: 1px dashed var(--ind-border); background: var(--ind-surface-subtle); border-radius: var(--ind-radius); margin-top: 8px; }
 .legacy-dashboard { min-width: 0; }
 .legacy-dashboard-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); grid-template-rows: repeat(2, minmax(240px, 1fr)); gap: 6px; }
@@ -272,6 +274,9 @@ td input[type=checkbox], th input[type=checkbox] { accent-color: var(--ind-accen
 .legacy-chart-empty { flex: 1; display: grid; place-items: center; color: #64748b; font-size: 11px; margin-top: 8px; background-image: linear-gradient(#eef2f6 1px, transparent 1px), linear-gradient(90deg, #eef2f6 1px, transparent 1px); background-size: 25% 25%; }
 .legacy-card .panel-heading { flex-wrap: wrap; align-items: center; gap: 4px 8px; }
 .legacy-card .panel-heading h2 { white-space: nowrap; flex-shrink: 0; margin-top: 0; }
+.control-panel .panel-heading { flex-wrap: nowrap; min-width: 0; }
+.control-panel .panel-heading h2, .control-panel .panel-heading .status-badge { white-space: nowrap; }
+.control-panel .panel-heading .status-badge { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .analysis-card-heading { min-height: 22px; margin-bottom: 4px; }
 .analysis-card-title-group { display: inline-flex; align-items: center; gap: 5px; flex: 1 1 auto; min-width: 0; max-width: 100%; flex-wrap: nowrap; }
 .legacy-card .panel-heading .analysis-card-title-group h2 { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -295,9 +300,14 @@ td input[type=checkbox], th input[type=checkbox] { accent-color: var(--ind-accen
 }
 .inline-pill-hint.error { color: #991b1b; background: var(--ind-ng-soft); border-color: var(--ind-ng-border); }
 .inline-pill-hint.ok { color: var(--ind-ok); background: var(--ind-ok-soft); border-color: var(--ind-ok-border); }
-.develop-task-selector { display: flex; flex-direction: row; align-items: center; gap: 6px; margin-top: 6px; }
+.develop-task-selector { display: flex; flex-direction: row; align-items: center; gap: 6px; height: 28px; margin-top: 6px; white-space: nowrap; }
 .develop-task-selector > select { flex: 1; min-width: 0; height: 28px; padding-block: 2px; font-size: 12px; }
-.modal-backdrop { position: fixed; inset: 0; display: grid; place-items: center; background: #0f172a66; z-index: 20; }
+.develop-control-feedback {
+  height: 20px; line-height: 20px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  color: var(--ind-muted); font-size: 11px;
+}
+.develop-control-feedback.error { color: var(--ind-ng); }
+.modal-backdrop { position: fixed; inset: 0; display: grid; place-items: center; background: #0f172a66; z-index: 50; }
 .user-modal { width: 420px; max-height: 90vh; overflow: auto; background: var(--ind-surface); border: 1px solid var(--ind-border); border-radius: 6px; box-shadow: 0 20px 56px #0f172a38; }
 .modal-heading { display: flex; justify-content: space-between; align-items: center; padding: 13px 18px; border-bottom: 1px solid var(--ind-border); background: var(--ind-surface-subtle); }
 .modal-heading h2 { font-size: 15px; color: var(--ind-ink); }

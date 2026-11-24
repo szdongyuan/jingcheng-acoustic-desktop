@@ -11,7 +11,7 @@ import type { useImportedAudio } from './useImportedAudio';
 import { currentAxisLabel, parseCurrentTrace, type CurrentTrace } from './currentTrace';
 import { dashboardPanelTitles, defaultDevelopDashboardLayout, isDefaultDashboardLayout, isDefaultDevelopDashboardLayout, resolveDashboardChannel, type DashboardLayout, type DashboardPanel, type DashboardPresentation } from './dashboardLayout';
 import type { DevelopHistoricalDashboard, HistoricalDashboardSelection } from './developHistoricalDashboard';
-import { useHistoricalAnalysis, type HistoricalAnalysisCache } from './historicalAnalysisCache';
+import { useHistoricalAnalysis, type HistoricalAnalysisCache, type StaleSelectionHandler } from './historicalAnalysisCache';
 import { stftScoreMetrics, vibrationFrequencyMetrics, vibrationPulseMetrics } from './vibrationMetrics';
 import './AnalysisDashboard.css';
 
@@ -69,10 +69,11 @@ function DashboardGrid({ layout, renderPanel, className = '' }: { layout: Dashbo
   </div>;
 }
 
-export function HistoricalAnalysisDashboard({ selection, available, cache, fallbackLayout, onStale }: {
-  selection: HistoricalDashboardSelection; available: boolean; cache?: HistoricalAnalysisCache; fallbackLayout?: DashboardLayout | null; onStale?: () => void;
+export function HistoricalAnalysisDashboard({ selection, available, cache, fallbackLayout, onStaleSelection }: {
+  selection: HistoricalDashboardSelection; available: boolean; cache?: HistoricalAnalysisCache; fallbackLayout?: DashboardLayout | null;
+  onStaleSelection?: StaleSelectionHandler;
 }) {
-  const { snapshot, error, retry } = useHistoricalAnalysis(selection, available, cache, onStale);
+  const { snapshot, error, retry } = useHistoricalAnalysis(selection, available, cache, onStaleSelection);
   const [retained, setRetained] = useState<{ configId: string; snapshot: DevelopHistoricalDashboard } | null>(null);
   useEffect(() => {
     if (snapshot?.layout) {

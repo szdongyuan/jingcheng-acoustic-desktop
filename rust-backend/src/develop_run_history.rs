@@ -140,6 +140,7 @@ struct Query {
     selected: Vec<i64>,
     limit: usize,
     cursor: Option<Cursor>,
+    run_id: Option<String>,
     include_summaries: bool,
     archive: Option<ArchiveFilters>,
 }
@@ -189,10 +190,18 @@ impl Query {
             }
             _ => None,
         };
+        let run_id = match params.get("run_id") {
+            None => None,
+            Some(value) if archive.is_none() && cursor.is_none() => Some(value.as_str()
+                .filter(|id| develop_uuid(id))
+                .ok_or_else(|| invalid("运行记录 ID 无效"))?.to_owned()),
+            Some(_) => return Err(invalid("精确运行记录查询不支持翻页或归档筛选")),
+        };
         Ok(Self {
             selected,
             limit,
             cursor,
+            run_id,
             include_summaries: archive.is_none() && params["include_summaries"] == true,
             archive,
         })
@@ -1154,6 +1163,10 @@ fn run_page(tx: &Transaction<'_>, query: &Query) -> Result<Vec<RunRow>> {
         filters.push(format!("config_id IN ({placeholders})"));
         args.extend(query.selected.iter().copied().map(SqlValue::Integer));
     }
+    if let Some(run_id) = &query.run_id {
+        filters.push("run_id = ?".into());
+        args.push(SqlValue::Text(run_id.clone()));
+    }
     if let Some(cursor) = &query.cursor {
         args.push(SqlValue::Text(cursor.accepted_at.clone()));
         args.push(SqlValue::Text(cursor.run_id.clone()));
@@ -1346,13 +1359,13 @@ fn db_error(error: impl std::fmt::Display) -> RpcError {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use flate2::{write::ZlibEncoder, Compression};
     use sha2::{Digest, Sha256};
     use std::io::Write;
 
-    fn run_fixture(path: &Path) -> Connection {
+    pub(crate) fn run_fixture(path: &Path) -> Connection {
         let conn = Connection::open(path).unwrap();
         conn.execute_batch(
             "PRAGMA application_id=1245924688;
@@ -1381,6 +1394,34 @@ mod tests {
             params![id, config, time, snapshot.to_string()],
         )
         .unwrap();
+    }
+
+    #[test]
+    fn exact_run_history_finds_off_page_runs_and_respects_the_config_filter() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("run_v2.db");
+        let conn = run_fixture(&path);
+        let older = "00000000-0000-4000-8000-000000000001";
+        let newer = "00000000-0000-4000-8000-000000000002";
+        record(&conn, older, 7, "2026-11-22T00:00:01.000000Z", &json!({}));
+        record(&conn, newer, 7, "2026-11-22T00:00:02.000000Z", &json!({}));
+        let first = list(&path, &json!({"config_ids":["7"],"limit":1})).unwrap();
+        assert_eq!(first["entries"][0]["run_id"], newer);
+        let exact = list(&path, &json!({"config_ids":["7"],"limit":1,"run_id":older})).unwrap();
+        let next = list(&path, &json!({"config_ids":["7"],"limit":1,"cursor":first["next_cursor"]})).unwrap();
+        assert_eq!(exact["entries"], next["entries"]);
+        assert_eq!(exact["next_cursor"], Value::Null);
+        for request in [
+            json!({"config_ids":["8"],"run_id":older}),
+            json!({"config_ids":["7"],"run_id":"00000000-0000-4000-8000-000000000003"}),
+        ] {
+            let missing = list(&path, &request).unwrap();
+            assert_eq!(missing["available"], true);
+            assert_eq!(missing["entries"], json!([]));
+        }
+        assert!(list(&path, &json!({"config_ids":["7"],"run_id":"invalid"})).is_err());
+        assert!(list(&path, &json!({"config_ids":["7"],"run_id":older,"cursor":first["next_cursor"]})).is_err());
+        assert!(archive_with_cancellation(&path, &json!({"run_id":older}), || false).is_err());
     }
 
     #[test]

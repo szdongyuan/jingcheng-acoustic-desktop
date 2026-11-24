@@ -60,7 +60,9 @@ test('test page keeps four left cards and the right result dashboard', () => {
   const left = layout.querySelector(':scope > .legacy-test-left');
   const right = layout.querySelector(':scope > .legacy-dashboard');
   assert.ok(left && right);
-  assert.deepEqual([...left.querySelectorAll(':scope > section')].map(card => card.querySelector('h2')?.textContent), ['工单输入', '控制面板', '今日数据统计', '视频预览']);
+  assert.equal(left.querySelectorAll(':scope > .video-preview-slot > section.legacy-video').length, 1);
+  assert.deepEqual([...left.querySelectorAll(':scope > section, :scope > .video-preview-slot > section')]
+    .map(card => card.querySelector('h2')?.textContent), ['工单输入', '控制面板', '今日数据统计', '视频预览']);
   const dashboard = right.querySelector('.legacy-dashboard-grid');
   assert.equal(document.defaultView.getComputedStyle(dashboard).display, 'grid');
   assert.deepEqual([...dashboard.querySelectorAll(':scope > section')].map(card => card.querySelector('h2')?.textContent), ['检测结果', '时频图（频率Hz，幅值dB）', '频谱（dB）', '倍频程（dB）', '振动频率稳定性', '振动脉冲']);

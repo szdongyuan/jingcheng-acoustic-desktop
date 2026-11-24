@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { dictionary } from './analysisData';
-import { errorMessage, invoke, invokePlcSettings } from './backend';
+import { errorMessage, invoke, invokePlcSettings, retryReadOnBackendBusy } from './backend';
 import { DevelopFactoryStatus, type DevelopFactory } from './developFactory';
 import { orderedPlcBindings, useDevelopPlcStandby, type StandbyView } from './DevelopPlcStandby';
 import type { TestConfigChoice } from './TestConfigSelector';
@@ -36,7 +36,9 @@ export function DevelopPlcProductionControls({ factory, configs, canConnect, can
       const issues: string[] = [];
       for (const station of stations) {
         const configId = String(station.config.config_id);
-        const binding = await invokePlcSettings('config.plc_status', { config_id: configId });
+        const binding = await retryReadOnBackendBusy(
+          () => invokePlcSettings('config.plc_status', { config_id: configId }), { isActive: () => mounted.current });
+        if (!binding || !mounted.current) return;
         if (!binding.ok) {
           issues.push(`${station.config.config_name}：${binding.error.message}`);
           continue;

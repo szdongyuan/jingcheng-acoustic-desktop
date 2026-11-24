@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { dictionary } from './analysisData';
-import { invokePlcSettings } from './backend';
+import { invokePlcSettings, retryReadOnBackendBusy } from './backend';
 import {
   draftFromPlc, isPlcId, isPlcRevision, newPlcDraft, parsePlcProfileStatus, plcLinkLabels, plcNumberFields, plcOffsetGroups,
   preparePlcDraft, readPlcLink, readPlcProfiles, type AddressKey, type PlcDraft, type PlcLink, type PlcProfileStatus, type PlcProfileSummary,
@@ -52,8 +52,9 @@ export function PlcSettings({ supported, linksSupported = false, torqueSupported
     const sequence = ++listSequence.current;
     setBusy(true);
     setListError('');
-    const reply = await invokePlcSettings('plc.profiles');
-    if (listSequence.current !== sequence) return null;
+    const isActive = () => canRequest.current && listSequence.current === sequence;
+    const reply = await retryReadOnBackendBusy(() => invokePlcSettings('plc.profiles'), { isActive });
+    if (!reply || !isActive()) return null;
     setBusy(false);
     const value = reply.ok ? dictionary(reply.value) : null;
     const refreshed = readPlcProfiles(value);
@@ -208,10 +209,11 @@ function PlcLinkControls({ plcId, isSelected, enabled, standbyOnly }: {
     if (!allowed.current || !isSelected(plcId) || readTicket.current !== null || changeTicket.current !== null) return;
     const ticket = ++sequence.current;
     readTicket.current = ticket;
-    const reply = await invokePlcSettings('plc.link_status');
+    const isActive = () => allowed.current && isSelected(plcId) && readTicket.current === ticket;
+    const reply = await retryReadOnBackendBusy(() => invokePlcSettings('plc.link_status'), { isActive });
     if (readTicket.current !== ticket) return;
     readTicket.current = null;
-    if (allowed.current && isSelected(plcId)) receiveStatus(reply);
+    if (reply && allowed.current && isSelected(plcId)) receiveStatus(reply);
   }, [plcId, isSelected, receiveStatus]);
 
   useEffect(() => { if (enabled) void readStatus(); }, [enabled, readStatus]);
@@ -231,8 +233,9 @@ function PlcLinkControls({ plcId, isSelected, enabled, standbyOnly }: {
     const active = () => allowed.current && isSelected(plcId) && changeTicket.current === ticket;
     publish({ command: connected, error: '', notice: '' });
     try {
-      const profileReply = await invokePlcSettings('plc.profile_status', { plc_id: plcId });
-      if (!active()) return;
+      const profileReply = await retryReadOnBackendBusy(
+        () => invokePlcSettings('plc.profile_status', { plc_id: plcId }), { isActive: active });
+      if (!profileReply || !active()) return;
       const profile = profileReply.ok ? parsePlcProfileStatus(profileReply.value, plcId) : null;
       if (!profile) {
         publish({ error: profileReply.ok ? '后端返回的设置与所选 PLC 工位不符。' : profileReply.error.message });
@@ -247,8 +250,8 @@ function PlcLinkControls({ plcId, isSelected, enabled, standbyOnly }: {
         publish({ verified: false, error: reply.error.message });
       } else {
         publish({ verified: false, notice: 'PLC 连接请求结果待核对。' });
-        const status = await invokePlcSettings('plc.link_status');
-        if (active() && receiveStatus(status)) publish({ notice: '已核对 PLC 连接状态。' });
+        const status = await retryReadOnBackendBusy(() => invokePlcSettings('plc.link_status'), { isActive: active });
+        if (status && active() && receiveStatus(status)) publish({ notice: '已核对 PLC 连接状态。' });
       }
     } finally {
       if (changeTicket.current === ticket) {
@@ -315,8 +318,9 @@ function PlcProfileDialog({ dialog, canEdit, startupSupported, reload, onClose, 
       else setError('PLC 列表未能刷新，请重试读取。');
       return;
     }
-    const reply = await invokePlcSettings('plc.profile_status', { plc_id: plcId });
-    if (!active()) return;
+    const reply = await retryReadOnBackendBusy(
+      () => invokePlcSettings('plc.profile_status', { plc_id: plcId }), { isActive: active });
+    if (!reply || !active()) return;
     if (!reply.ok) {
       if (reply.error.code === 'PLC_PROFILE_NOT_FOUND' && kind) {
         onFinished('已核对，该 PLC 工位已不存在。');

@@ -91,7 +91,12 @@ pub(crate) fn uses_managed_audio_input(conn: &Connection) -> Result<bool, String
 
 /// Open the configuration store independently of the recording/archive store.
 pub(crate) fn open_configuration(path: &Path, read_only: bool) -> Result<Connection, String> {
-    let conn = open_with_access(path, read_only, true, |_| Ok(()))?;
+    let conn = open_with_access(path, read_only, true, |conn| {
+        if read_only {
+            conn.busy_timeout(std::time::Duration::from_millis(75)).map_err(|error| error.to_string())?;
+        }
+        Ok(())
+    })?;
     if uses_managed_audio_input(&conn)? {
         for (table, fields) in [
             ("test_config_table", &["config_id", "config_name"][..]),
@@ -796,7 +801,7 @@ fn list_records(conn: &Connection, params: &Value, filter: RecordFilter) -> Resu
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn fixtures() -> Connection {
@@ -1160,22 +1165,29 @@ mod tests {
         assert!(!path.exists());
     }
 
+    pub(crate) fn complete_legacy_schema(c: &Connection) {
+        for table in REQUIRED_TABLES.iter().filter(|&&table| table != "historical_metric_cache_table") {
+            c.execute_batch(&format!("CREATE TABLE IF NOT EXISTS {table} (id INTEGER PRIMARY KEY)")).unwrap();
+        }
+        for (table, required) in REQUIRED_COLUMNS {
+            let fields = table_columns(c, table).unwrap();
+            for name in required.iter().filter(|&&name| !fields.iter().any(|column| column.0 == name)) {
+                c.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN \"{name}\" TEXT")).unwrap();
+            }
+        }
+        let columns = CACHE_COLUMNS.iter().map(|(name, ty, required, primary)| format!("\"{name}\" {ty}{}{}", if *required { " NOT NULL" } else { "" }, if *primary { " PRIMARY KEY" } else { "" })).collect::<Vec<_>>().join(",");
+        c.execute_batch(&format!("CREATE TABLE historical_metric_cache_table ({columns});
+            CREATE UNIQUE INDEX required_unique ON historical_metric_cache_table(audio_data_id, config_hash, algorithm_version, channel_index, metric_key);
+            CREATE INDEX required_audio ON historical_metric_cache_table(audio_data_id);
+            CREATE INDEX required_product_date ON historical_metric_cache_table(product_model, record_date);
+            CREATE INDEX required_metric_status ON historical_metric_cache_table(metric_key, status);")).unwrap();
+    }
+
     #[test]
     fn schema_check_accepts_unrelated_expression_indexes_but_requires_legacy_indexes() {
         let c = Connection::open_in_memory().unwrap();
-        for table in REQUIRED_TABLES {
-            let columns = if *table == "historical_metric_cache_table" {
-                CACHE_COLUMNS.iter().map(|(name, ty, required, primary)| format!("\"{name}\" {ty}{}{}", if *required { " NOT NULL" } else { "" }, if *primary { " PRIMARY KEY" } else { "" })).collect::<Vec<_>>().join(",")
-            } else {
-                let mut columns = vec!["id INTEGER PRIMARY KEY".to_string()];
-                if let Some((_, required)) = REQUIRED_COLUMNS.iter().find(|(name, _)| name == table) {
-                    columns.extend(required.iter().map(|name| format!("\"{name}\" TEXT")));
-                }
-                columns.join(",")
-            };
-            c.execute_batch(&format!("CREATE TABLE {table} ({columns})")).unwrap();
-        }
-        c.execute_batch("CREATE UNIQUE INDEX required_unique ON historical_metric_cache_table(audio_data_id, config_hash, algorithm_version, channel_index, metric_key); CREATE INDEX required_audio ON historical_metric_cache_table(audio_data_id); CREATE INDEX required_product_date ON historical_metric_cache_table(product_model, record_date); CREATE INDEX required_metric_status ON historical_metric_cache_table(metric_key, status); CREATE INDEX extra_expression ON historical_metric_cache_table(lower(product_model));").unwrap();
+        complete_legacy_schema(&c);
+        c.execute_batch("CREATE INDEX extra_expression ON historical_metric_cache_table(lower(product_model));").unwrap();
         assert!(validate_schema(&c).is_ok());
         c.execute_batch("DROP INDEX required_audio").unwrap();
         assert!(validate_schema(&c).is_err());

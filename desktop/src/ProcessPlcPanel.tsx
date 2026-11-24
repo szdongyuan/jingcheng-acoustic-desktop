@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type FormEvent } from 'react';
 import { createPortal } from 'react-dom';
 import { dictionary } from './analysisData';
-import { invokePlcSettings } from './backend';
+import { invokePlcSettings, retryReadOnBackendBusy } from './backend';
 import {
   changedProcessSettings, processConnectionFields, processLinkLabels, processOffsetFields,
   readProcessLink, readProcessSnapshot, readProcessValues,
@@ -88,8 +88,8 @@ function ProcessPlcDialog({ blocked, status, onClose }: { blocked: boolean; stat
   const loadSettings = useCallback((verify?: Check) => {
     if (blocked) return;
     void run('settings', async active => {
-      const reply = await invokePlcSettings('plc.process_settings');
-      if (!active()) return;
+      const reply = await retryReadOnBackendBusy(() => invokePlcSettings('plc.process_settings'), { isActive: active });
+      if (!reply || !active()) return;
       const value = reply.ok ? readProcessSnapshot(reply.value) : null;
       if (!value) { setError(reply.ok ? '后端返回的工艺 PLC 设置无效。' : reply.error.message); return; }
       updateSettings(value);

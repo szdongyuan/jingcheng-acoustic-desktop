@@ -243,6 +243,44 @@ export function invoke<T>(method: string, params: Record<string, unknown> = {}):
   return window.backend.invoke<T>(method, params);
 }
 
+const backendBusyPhrases = [
+  '已有后台查询或判定正在执行',
+  '已有后台保存或导出任务正在执行',
+  '同时进行的后台查询过多',
+  '已有后台操作正在完成',
+];
+
+export function isBackendBusyError(error: unknown): boolean {
+  const matchesMessage = (message: unknown) => typeof message === 'string'
+    && backendBusyPhrases.some(phrase => message.includes(phrase));
+  if (error instanceof Error) {
+    return ('code' in error && error.code === 'BACKEND_BUSY') || matchesMessage(error.message);
+  }
+  if (typeof error !== 'object' || error === null || !('ok' in error) || error.ok !== false || !('error' in error)) return false;
+  const details = error.error;
+  return typeof details === 'object' && details !== null && 'code' in details
+    && (details.code === 'BACKEND_BUSY' || (details.code === 'BRIDGE_UNCERTAIN'
+      && 'message' in details && matchesMessage(details.message)));
+}
+
+// Read-only: a mutation with an uncertain reply may already have committed.
+// An inactive request returns undefined; never deliver its result or retry it.
+export async function retryReadOnBackendBusy<T>(request: () => Promise<T>,
+  { isActive, maxRetries = 3, baseDelayMs = 75 }: { isActive: () => boolean; maxRetries?: number; baseDelayMs?: number },
+): Promise<T | undefined> {
+  for (let attempt = 0; isActive(); attempt += 1) {
+    try {
+      const reply = await request();
+      if (!isActive()) return;
+      if (attempt >= maxRetries || !isBackendBusyError(reply)) return reply;
+    } catch (error) {
+      if (!isActive()) return;
+      if (attempt >= maxRetries || !isBackendBusyError(error)) throw error;
+    }
+    await new Promise(resolve => setTimeout(resolve, baseDelayMs * (attempt + 1)));
+  }
+}
+
 export function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }

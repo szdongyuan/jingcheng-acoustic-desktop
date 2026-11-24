@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type RefObject } from 'react';
 import { inputDraftFrom, readInputStatus, type InputStatus } from './ConfigInputDialog';
 import { readConfigPlcBinding, type ConfigPlcBinding } from './ConfigPlcDialog';
-import { errorMessage, invokeConfigInput, invokePlcSettings } from './backend';
+import { errorMessage, invokeConfigInput, invokePlcSettings, retryReadOnBackendBusy } from './backend';
 
 type Result<Snapshot, Draft> = { snapshot: Snapshot; draft: Draft } | { error: string };
 
@@ -20,8 +20,7 @@ function useConfigSection<Snapshot, Draft>(id: string | null, version: number, a
   useEffect(() => {
     if (!needsFetch || id === null) return;
     let active = true;
-    // The sidecar has one snapshot worker for both sections. Serialize
-    // reads across selection changes and skip drafts that have been left.
+    // Serialize reads across selection changes and skip drafts that have been left.
     queue.current = queue.current.then(async () => {
       if (!active) return;
       const snapshot = await read(id, () => active);
@@ -61,11 +60,7 @@ function useConfigSection<Snapshot, Draft>(id: string | null, version: number, a
 }
 
 async function readSnapshot(request: () => ReturnType<typeof invokeConfigInput>, active: () => boolean) {
-  for (let attempt = 0; active(); attempt += 1) {
-    const reply = await request();
-    if (reply.ok || reply.error.code !== 'BACKEND_BUSY' || attempt === 2) return reply;
-    await new Promise(resolve => setTimeout(resolve, 75 * (attempt + 1)));
-  }
+  return retryReadOnBackendBusy(request, { isActive: active, maxRetries: 2 });
 }
 
 async function readInput(configId: string, active: () => boolean) {

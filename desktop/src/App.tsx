@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type Dispatch, type FormEvent, type KeyboardEvent, type MutableRefObject, type ReactNode, type SetStateAction } from 'react';
-import { errorMessage, invoke, invokeDashboardLayout, invokeHistoricalReport } from './backend';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type Dispatch, type FormEvent, type KeyboardEvent, type MutableRefObject, type ReactNode, type SetStateAction } from 'react';
+import { errorMessage, invoke, invokeDashboardLayout, invokeHistoricalReport, retryReadOnBackendBusy } from './backend';
 import UserDialog, { type UserDialogKind } from './UserDialog';
 import { DevicesPage } from './HardwarePage';
 import { AiPage } from './AiPage';
@@ -11,12 +11,12 @@ import { useDevelopPlayback, type DevelopPlayback } from './developPlayback';
 import { emptyWorkorder, useManualCapture, type ManualCapture, type Workorder } from './manualCapture';
 import { RecordingRecoveryDialog } from './RecordingRecoveryDialog';
 import { AnalysisDashboard, HistoricalAnalysisDashboard, LiveRecordingDashboard, useRecordingAnalysis } from './AnalysisDashboard';
-import { HistoricalAnalysisCache } from './historicalAnalysisCache';
-import { DevelopRunHistory, type DevelopRunHistoryCache } from './DevelopRunHistory';
+import { HistoricalAnalysisCache, selectionKey, type StaleSelectionHandler } from './historicalAnalysisCache';
+import { DevelopRunHistory, readExactHistorySelection, type DevelopRunHistoryCache } from './DevelopRunHistory';
 import { DevelopArchive } from './DevelopArchive';
 import { DevelopPlcStandby, orderedPlcBindings, useDevelopPlcStandby, type StandbyView } from './DevelopPlcStandby';
 import { DevelopManualRecorder, useDevelopCaptureSession, type DevelopCaptureSession } from './DevelopManualRecorder';
-import { DevelopFactoryStatus, useDevelopFactory, type DevelopFactory } from './developFactory';
+import { isWaitingForPlcFinish, useDevelopFactory, type DevelopFactory } from './developFactory';
 import { DevelopPlcProductionControls } from './DevelopPlcProductionControls';
 import type { HistoricalDashboardSelection } from './developHistoricalDashboard';
 import { parseDashboardPresentation, type DashboardPresentation } from './dashboardLayout';
@@ -403,6 +403,52 @@ function App() {
   const appHistoryConfigIds = useMemo(() => selectedConfigs.map(config => config.config_id), [selectedConfigs]);
   const appShownHistory = developHistoricalDashboard && historicalSelection && appHistoryConfigIds.includes(historicalSelection.configId)
     ? historicalSelection : null;
+  const appShownHistoryKey = selectionKey(appShownHistory);
+  const historyRecoveryScope = useRef<{ key: string } | null>(null);
+  const canRecoverHistory = page === 'test' && !loggingOut && operationalStatus?.database?.ready === true;
+  useLayoutEffect(() => {
+    historyRecoveryScope.current = user && canRecoverHistory && appShownHistoryKey ? { key: appShownHistoryKey } : null;
+    return () => { historyRecoveryScope.current = null; };
+  }, [user, canRecoverHistory, historyCache, appShownHistoryKey]);
+
+  const recoverHistoricalSelection: StaleSelectionHandler = async (selection, reason) => {
+    const failedKey = selectionKey(selection);
+    const scope = historyRecoveryScope.current;
+    if (scope?.key !== failedKey) return;
+    const replaceFailed = (next: HistoricalDashboardSelection | null) => {
+      setHistoricalSelection(current => selectionKey(current) === failedKey ? next : current);
+    };
+    setHistoryEpoch(value => value + 1);
+    if (reason === 'missing') {
+      replaceFailed(null);
+      return;
+    }
+    historyCache?.invalidate(selection.runId);
+    const isActive = () => historyRecoveryScope.current === scope;
+    const reply = await retryReadOnBackendBusy(() => invoke<unknown>('runs.history', {
+      config_ids: appHistoryConfigIds, run_id: selection.runId, limit: 1,
+    }), { isActive });
+    if (!isActive()) return;
+    const next = readExactHistorySelection(reply, appHistoryConfigIds, selection.runId);
+    replaceFailed(selectionKey(next) === failedKey ? null : next);
+  };
+
+  function handleRunsDeleted(deletedIds: string[]) {
+    const deleted = new Set(deletedIds);
+    historyCache?.invalidate(deletedIds);
+    setHistoricalSelection(current => current && deleted.has(current.runId) ? null : current);
+    setLiveHandoff(current => current && deleted.has(current.runId) ? null : current);
+    const cached = runHistoryStateCache.current;
+    // Drop all cached rows and cursors without turning an unrelated pin into follow-latest.
+    if (cached) runHistoryStateCache.current = {
+      configKey: cached.configKey, followLatest: cached.followLatest,
+      cursor: null, previous: [], page: null, selectedRun: null, previousLatest: undefined,
+      awaitingSettledHead: null, pushedSelectionKey: null,
+    };
+    setHistoryEpoch(value => value + 1);
+    setStatisticsRevision(value => value + 1);
+  }
+
   const appSettlingLiveRun = liveHandoff?.mode === 'settling' ? liveHandoff : null;
   useEffect(() => {
     if (!user || !databasePath) {
@@ -468,7 +514,8 @@ function App() {
   return <div className={`app-shell${develop ? ' develop-app-shell' : ''}${developTestPage ? ' develop-test-shell' : ''}${developConfigPage ? ' develop-config-shell' : ''}`}>
     <div className="workspace">
       <LegacyTopbar user={user} page={page} status={status} factory={factory} developFactory={developFactorySupported ? developFactory : undefined}
-        processPlcLink={processPlc.link} exportActive={exportActive || bindingActive || configDialogActive || loggingOut} userMenuOpen={userMenuOpen} onMenuChange={setUserMenuOpen}
+        processPlcLink={processPlc.link} controlsEnabled={!loggingOut}
+        exportActive={exportActive || bindingActive || configDialogActive || loggingOut} userMenuOpen={userMenuOpen} onMenuChange={setUserMenuOpen}
         onPageChange={next => { if (next !== page) leaveCurrentPage(() => setPage(next)); }}
         onLogout={() => leaveCurrentPage(() => void logout())} onUserDialog={setUserDialog} />
       <main className="page-content">
@@ -485,6 +532,7 @@ function App() {
           statisticsCache={statisticsCache}
           historicalSelection={historicalSelection}
           setHistoricalSelection={setHistoricalSelection}
+          onStaleSelection={recoverHistoricalSelection}
           historyFollowsLatest={historyFollowsLatest}
           setHistoryFollowsLatest={setHistoryFollowsLatest}
           historyEpoch={historyEpoch}
@@ -514,7 +562,7 @@ function App() {
             importSupported={status.capabilities?.develop_offline_import === true}
             importPreviewSupported={status.capabilities?.develop_import_preview === true}
             playback={developPlaybackAvailable ? developPlayback : undefined} onExportingChange={setExportActive}
-            onImportDialogChange={onConfigDialogChange} />
+            onImportDialogChange={onConfigDialogChange} onRunsDeleted={handleRunsDeleted} />
           : <RecordsPage onExportingChange={setExportActive} playback={playback} playbackCanStop={!loggingOut} deletion={deletion}
           playbackAvailable={!loggingOut && !captureBusy && !factoryLocked && status?.database?.ready === true && status?.capabilities?.playback === true}
           barcodeRegexAvailable={status?.capabilities?.records_barcode_regex === true}
@@ -580,9 +628,9 @@ function App() {
   </div>;
 }
 
-export function LegacyTopbar({ user, page, status, factory, developFactory, processPlcLink, exportActive, userMenuOpen, onMenuChange, onPageChange, onLogout, onUserDialog }: {
+export function LegacyTopbar({ user, page, status, factory, developFactory, processPlcLink, controlsEnabled, exportActive, userMenuOpen, onMenuChange, onPageChange, onLogout, onUserDialog }: {
   user: User; page: Page; status: Status | null; factory?: FactoryController; developFactory?: DevelopFactory;
-  processPlcLink?: ProcessLink | null; exportActive: boolean; userMenuOpen: boolean;
+  processPlcLink?: ProcessLink | null; controlsEnabled: boolean; exportActive: boolean; userMenuOpen: boolean;
   onMenuChange: (open: boolean) => void; onPageChange: (page: Page) => void;
   onLogout: () => void; onUserDialog: (kind: UserDialogKind) => void;
 }) {
@@ -592,6 +640,14 @@ export function LegacyTopbar({ user, page, status, factory, developFactory, proc
   const hardwareMenuRef = useRef<HTMLDivElement | null>(null);
   const hardwareDisabled = exportActive || user.role === '操作员';
   const hardwareActive = page === 'devices' || page === 'plc';
+  const hasPlcStatus = Boolean(developFactory || factory?.available || factory?.snapshot?.arm_id);
+  const factoryControls = develop && page !== 'plc' ? developFactory : undefined;
+  const factoryView = factoryControls?.view;
+  const snapshot = factoryView?.snapshot;
+  const waitingForFinish = isWaitingForPlcFinish(snapshot?.stations ?? []);
+  const canRecheck = factoryView && !factoryView.confirmed && !factoryView.command && Boolean(factoryView.statusError);
+  const showFinishNote = factoryView?.confirmed && waitingForFinish;
+  const plcNote = showFinishNote ? '等待 PLC 复位完成位' : factoryView?.commandError || factoryView?.statusError;
 
   useEffect(() => {
     if (!hardwareMenuOpen) return;
@@ -632,9 +688,20 @@ export function LegacyTopbar({ user, page, status, factory, developFactory, proc
     })}</nav>
     <div className="user-menu"><button className="legacy-user-button" disabled={exportActive} aria-expanded={userMenuOpen} onClick={() => { setHardwareMenuOpen(false); onMenuChange(!userMenuOpen); }}>用户 ▾</button>{userMenuOpen && <div className="user-menu-panel"><div className="user-menu-identity">{user.username} · {user.role}</div><button onClick={onLogout}>切换用户</button>{user.role === '管理员' && <><button onClick={() => { onMenuChange(false); onUserDialog('add'); }}>添加用户</button><button onClick={() => { onMenuChange(false); onUserDialog('delete'); }}>删除用户</button></>}<button onClick={() => { onMenuChange(false); onUserDialog('password'); }}>修改密码</button></div>}</div>
     <div className="legacy-plc">
-      <span className="topbar-led"><span className={`dot ${developFactory?.view.snapshot?.armId != null || factory?.snapshot?.arm_id ? 'blue' : developFactory || factory?.available ? 'green' : 'amber'}`} />{developFactory || factory?.available || factory?.snapshot?.arm_id
-        ? <span role="status" aria-label="PLC 监听状态">PLC：{developFactory?.label ?? factory?.label}</span>
-        : status?.database?.schema === 'develop' ? 'PLC 生产触发：未接入' : 'PLC：未接入'}</span>
+      <span className="topbar-led" role={hasPlcStatus ? 'status' : undefined} aria-label={hasPlcStatus ? 'PLC 监听状态' : undefined}>
+        <span aria-hidden="true" className={`dot ${developFactory?.view.snapshot?.armId != null || factory?.snapshot?.arm_id ? 'blue' : developFactory || factory?.available ? 'green' : 'amber'}`} />
+        {hasPlcStatus ? `PLC：${developFactory?.label ?? factory?.label}` : develop ? 'PLC 生产触发：未接入' : 'PLC：未接入'}
+      </span>
+      {factoryControls && factoryView && <>
+        {snapshot?.armId != null && <button type="button" className="secondary compact" data-testid="topbar-factory-disarm"
+          disabled={!controlsEnabled || !factoryView.confirmed || factoryView.command || !snapshot.canDisarm}
+          title={!snapshot.canDisarm ? (waitingForFinish ? '等待 PLC 复位完成位，完成后可断开检测连接。'
+            : '录音、分析或结果回传结束后可断开检测连接。') : undefined}
+          onClick={factoryControls.disarm}>断开检测连接</button>}
+        {canRecheck && <button type="button" className="secondary compact" data-testid="topbar-factory-recheck"
+          disabled={!controlsEnabled} onClick={() => void factoryControls.refresh()}>核对 PLC 状态</button>}
+        {plcNote && <span className="topbar-plc-note" role={!showFinishNote && factoryView.commandError ? 'alert' : 'status'} title={plcNote}>{plcNote}</span>}
+      </>}
       <span className="topbar-led"><span className={`dot ${status?.capabilities?.process_plc === true && processPlcLink?.phase === 'connected' ? 'green' : 'amber'}`} /><span role="status" aria-label="工艺 PLC 状态" data-testid="process-plc-topbar">工艺：{status?.capabilities?.process_plc === true
         ? processPlcLink ? processLinkLabels[processPlcLink.phase] : '状态待核对' : '未接入'}</span></span>
     </div>
@@ -675,6 +742,7 @@ type TestPageProps = {
   statisticsCache?: MutableRefObject<TodayStatistics | null>;
   historicalSelection?: HistoricalDashboardSelection | null;
   setHistoricalSelection?: Dispatch<SetStateAction<HistoricalDashboardSelection | null>>;
+  onStaleSelection?: StaleSelectionHandler;
   historyFollowsLatest?: boolean;
   setHistoryFollowsLatest?: Dispatch<SetStateAction<boolean>>;
   historyEpoch?: number;
@@ -808,7 +876,7 @@ function TestPageContent({ status, selectedConfigs: configs, setSelectedConfigs,
   controlsEnabled = true, onImportDialogChange, imported, selectionPersistence, onReturnRecovered, standbyObservation, historyCache,
   developPlayback, developPlaybackAvailable, onDevelopPhaseChange,
   dashboardCache, runHistoryStateCache, statisticsCache,
-  historicalSelection: liftedHistoricalSelection, setHistoricalSelection: liftedSetHistoricalSelection,
+  historicalSelection: liftedHistoricalSelection, setHistoricalSelection: liftedSetHistoricalSelection, onStaleSelection,
   historyFollowsLatest: liftedHistoryFollowsLatest, setHistoryFollowsLatest: liftedSetHistoryFollowsLatest,
   historyEpoch: liftedHistoryEpoch, setHistoryEpoch: liftedSetHistoryEpoch,
   statisticsRevision: liftedStatisticsRevision, setStatisticsRevision: liftedSetStatisticsRevision,
@@ -1117,7 +1185,7 @@ function TestPageContent({ status, selectedConfigs: configs, setSelectedConfigs,
     </div></section>
     <section className="panel legacy-card control-panel">
       {developRecording ? <DevelopManualRecorder configs={configs} workorder={workorder} controlsEnabled={controlsEnabled}
-        analysisStartAvailable={!factoryLocked}
+        captureRecoveryAvailable={!factoryLocked}
         focusRun={scanRun} onLiveRun={handleDevelopLive}
         onPhaseChange={onDevelopPhaseChange}
         onTerminalObservation={handleDevelopTerminal}
@@ -1143,7 +1211,7 @@ function TestPageContent({ status, selectedConfigs: configs, setSelectedConfigs,
         扫码录音 · {configs.find(config => config.config_id === capture.state.configId)?.config_name ?? `配置 ID ${capture.state.configId}`}
       </p>}
       {capture && !awaitingPlcJob && <ManualCaptureNotice capture={capture} controlsEnabled={controlsEnabled} />}
-      {developFactory ? <DevelopFactoryStatus factory={developFactory} configs={configs} canDisconnect={controlsEnabled} /> : factory && (factory.available || factory.snapshot?.arm_id) &&
+      {!developSchema && factory && (factory.available || factory.snapshot?.arm_id) &&
         <FactoryControls factory={factory} configs={configs} canArm={canArm} controlsEnabled={controlsEnabled} onArm={configIds => {
           if (imported.review?.recordingKind) imported.discard();
           const selection = configIds.length === 1 ? configIds[0] : configIds;
@@ -1209,7 +1277,7 @@ function TestPageContent({ status, selectedConfigs: configs, setSelectedConfigs,
     : shownHistory ? <HistoricalAnalysisDashboard selection={shownHistory} cache={historyCache}
       fallbackLayout={requestedDashboard?.layout}
       available={controlsEnabled && status?.database?.ready === true}
-      onStale={() => setHistoryEpoch(value => value + 1)} />
+      onStaleSelection={onStaleSelection} />
     : developLayoutUnresolved ? <div className="panel legacy-card" role={idleDashboard.error ? 'alert' : 'status'}>
       {idleDashboard.error ? `无法读取已保存的结果布局：${idleDashboard.error}`
         : !isFactoryConfigId(primaryConfig?.config_id) ? '所选配置编号无效，无法读取结果布局。'
