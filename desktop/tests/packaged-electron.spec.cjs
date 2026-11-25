@@ -138,6 +138,7 @@ async function quitSafely({ application, proofPath, backendPid }) {
 }
 
 async function login(page) {
+  await page.getByLabel('权限').selectOption('管理员');
   await page.getByLabel('账号').fill('fixture_admin');
   await page.getByLabel('密码').fill('disposable-dongyuan-password');
   await page.getByRole('button', { name: '登 录' }).click();
@@ -280,7 +281,7 @@ test('安装版 Electron 使用包内侧车与旧格式库完成董源录音和�
     running = application;
     const page = await application.firstWindow();
     await expect(page).toHaveURL('app://desktop/index.html');
-    await expect(page.getByLabel('账号')).toBeVisible();
+    await expect(page.getByRole('button', { name: '直接登录' })).toBeVisible();
     const details = await observePackagedBackend(application, proofPath);
     expect(details).toMatchObject({ packaged: true, backendOverride: null, rendererOverride: null });
     expect(Number.isSafeInteger(details.pid) && details.pid > 0).toBe(true);

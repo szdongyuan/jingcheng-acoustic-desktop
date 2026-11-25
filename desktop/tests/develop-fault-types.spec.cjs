@@ -65,17 +65,21 @@ function sameWindowsPath(actual, expected) {
 
 async function login(page, role, account) {
   await page.getByLabel('权限').selectOption(role);
-  await page.getByLabel('账号').fill(account);
-  await page.getByLabel('密码').fill(password);
-  await expect(page.getByRole('button', { name: '登 录' })).toBeEnabled();
-  await page.getByRole('button', { name: '登 录' }).click();
+  const operatorDirect = role === '操作员';
+  if (!operatorDirect) {
+    await page.getByLabel('账号').fill(account);
+    await page.getByLabel('密码').fill(password);
+  }
+  const submit = page.getByRole('button', { name: operatorDirect ? '直接登录' : '登 录' });
+  await expect(submit).toBeEnabled();
+  await submit.click();
   await expect(page.getByRole('navigation', { name: '主导航' })).toBeVisible();
 }
 
 async function switchUser(page) {
   await page.getByRole('button', { name: /用户/ }).click();
   await page.getByRole('button', { name: '切换用户', exact: true }).click();
-  await expect(page.getByLabel('账号')).toBeVisible();
+  await expect(page.getByRole('button', { name: '直接登录' })).toBeVisible();
 }
 
 async function openConfig(page, config) {
@@ -158,7 +162,7 @@ test('develop 两配置故障字典和终态人工判定经 UI 保存及重启�
         env,
       });
       const page = await applicationProcess.firstWindow();
-      await expect(page.getByLabel('账号')).toBeVisible();
+      await expect(page.getByRole('button', { name: '直接登录' })).toBeVisible();
       const host = await applicationProcess.evaluate(({ app }) => ({
         packaged: app.isPackaged,
         profile: app.getPath('userData'),
@@ -274,7 +278,7 @@ test('develop 两配置故障字典和终态人工判定经 UI 保存及重启�
     );
     expect(witness.ok).toBe(true);
     await switchUser(page);
-    await login(page, '操作员', 'fixture_operator');
+    await login(page, '操作员');
     await expect(page.getByRole('navigation', { name: '主导航' }).getByRole('button', { name: '配置', exact: true })).toBeDisabled();
     const denied = await page.evaluate(async expected => {
       const call = window.backend.invokeFaultTypes;
@@ -328,7 +332,7 @@ test('develop 两配置故障字典和终态人工判定经 UI 保存及重启�
     await chooser.getByRole('button', { name: '确定', exact: true }).click();
     await expect(chooser).toHaveCount(0);
     await switchUser(page);
-    await login(page, '操作员', 'fixture_operator');
+    await login(page, '操作员');
     await expect(page.locator('.test-config-selector')).not.toBeVisible();
     const manualSummary = page.locator('.develop-workorder-disclosure > summary');
     await expect(manualSummary).toHaveText('手动工单输入');
@@ -545,7 +549,7 @@ test('develop 两配置故障字典和终态人工判定经 UI 保存及重启�
 
     await close();
     page = await launch();
-    await login(page, '操作员', 'fixture_operator');
+    await login(page, '操作员');
     const reopenedHistory = page.getByRole('complementary', { name: '结果历史' });
     const reopened = reopenedHistory.locator('.develop-run-card').filter({
       has: page.getByRole('button', { name: `选择运行 ${firstRun}`, exact: true }),

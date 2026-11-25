@@ -73,8 +73,10 @@ async function mount(element, backend, run) {
 
 async function login(doc, role = '工程师') {
   await field(doc.querySelector('.login-card select'), role);
-  await field(doc.querySelector('[autocomplete="username"]'), '测试用户');
-  await field(doc.querySelector('[autocomplete="current-password"]'), '密码');
+  if (role !== '操作员') {
+    await field(doc.querySelector('[autocomplete="username"]'), '测试用户');
+    await field(doc.querySelector('[autocomplete="current-password"]'), '密码');
+  }
   await act(async () => doc.querySelector('.login-card').dispatchEvent(new window.Event('submit', { bubbles: true, cancelable: true })));
 }
 
@@ -103,6 +105,35 @@ const fixtureFor = (params) => ({ ...dashboard, run_id: params.run_id, ...params
 const coded = (code, message) => Object.assign(new Error(message), { code });
 const stale = () => coded('RUN_HISTORY_DASHBOARD_STALE', '已选中的运行或分析结果已变化');
 const historicalCapabilities = { develop_run_history: true, develop_historical_dashboard: true };
+
+test('Test page history playback starts during PLC armed standby', async () => {
+  const starts = [];
+  const playbackId = 'history-playback';
+  let factory = { phase: 'idle', arm_id: null, can_disarm: false, stations: [] };
+  await mount(h(App), { invoke: appBackend({ develop_run_history: true, develop_factory: true, develop_playback: true }, (method, params) => {
+    if (method === 'develop.factory_status') return factory;
+    if (method === 'runs.history') return history([head]);
+    if (method === 'develop.playback_start') {
+      starts.push(params);
+      return { ...params, playback_id: playbackId };
+    }
+    if (method === 'develop.playback_status') return { ...starts[0], playback_id: playbackId, phase: 'completed' };
+    return fail(method);
+  }) }, async (doc, _render, poll) => {
+    await login(doc);
+    assert.ok(doc.querySelector('.app-shell'), 'must log into the Test page');
+    factory = { phase: 'armed', arm_id: 'arm', can_disarm: true, stations: [{ config_id: '7', plc_id: '1', phase: 'ready' }] };
+    await poll();
+    assert.ok(disarm(doc), 'PLC must remain armed');
+    await choose(doc, head);
+    const controls = card(doc, head.run_id).querySelector('[aria-label="历史录音回放"]');
+    const play = button(controls, '播放录音');
+    assert.equal(play.disabled, false);
+    await click(play);
+    assert.deepEqual(starts, [{ run_id: head.run_id, audio_id: head.audio.audio_id }]);
+    assert.match(controls.textContent, /播放结束/);
+  });
+});
 
 function useClock(t) {
   t.mock.timers.enable({ apis: ['setTimeout'] });
@@ -968,7 +999,8 @@ for (const deletedRun of [pinned, older]) test(`archive deletion refreshes histo
     if (method === 'runs.archive_delete') {
       assert.deepEqual(params.run_ids, [deletedRun.run_id]);
       deleted = true;
-      return { deleted_run_ids: [deletedRun.run_id], partial_run_ids: [], rejected_run_ids: [], not_found_run_ids: [], items: [] };
+      return { deleted_run_ids: [deletedRun.run_id], partial_run_ids: [], rejected_run_ids: [], not_found_run_ids: [],
+        unattempted_run_ids: [], restart_required: false, items: [] };
     }
     return fail(method);
   }) }, async doc => {

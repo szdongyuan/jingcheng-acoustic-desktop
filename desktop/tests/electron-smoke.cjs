@@ -101,16 +101,20 @@ async function main() {
     let value;
     while (Date.now() < deadline) {
       const response = await debuggerClient.command("Runtime.evaluate", {
-        expression: "({ready:document.readyState, bridge:typeof window.backend?.invoke, text:document.body.innerText})",
+        expression: `({bridge:typeof window.backend?.invoke, text:document.body.innerText,
+          role:document.querySelector('.login-card select')?.value,
+          credentials:document.querySelectorAll('.login-card input').length})`,
         returnByValue: true,
       });
       value = response.result.value;
-      if (value?.bridge === "function" && value.text.includes("智能电机检测") && value.text.includes("登 录")) break;
+      if (value?.bridge === "function" && value.text.includes("智能电机检测") && value.text.includes("直接登录")) break;
       await wait(100);
     }
     assert.equal(value?.bridge, "function", `preload unavailable: ${stderr}`);
     assert.match(value.text, /智能电机检测/, `React application did not render: ${stderr}`);
-    assert.match(value.text, /登 录/, `Login form did not render: ${stderr}`);
+    assert.match(value.text, /直接登录/, `Direct operator login did not render: ${stderr}`);
+    assert.equal(value.role, '操作员');
+    assert.equal(value.credentials, 0);
     const response = await debuggerClient.command("Runtime.evaluate", {
       expression: "window.backend.invoke('system.status')",
       awaitPromise: true,
@@ -119,6 +123,13 @@ async function main() {
     assert.ok(!response.exceptionDetails, JSON.stringify(response.exceptionDetails));
     assert.equal(response.result.value.database.ready, useFixture);
     if (useFixture) {
+      await debuggerClient.command('Runtime.evaluate', {
+        expression: `(() => {
+          const select = document.querySelector('.login-card select');
+          select.value = '管理员';
+          select.dispatchEvent(new Event('change', { bubbles: true }));
+        })()`,
+      });
       await debuggerClient.command("Runtime.evaluate", {
         expression: `(() => {
           const inputs = document.querySelectorAll('.login-card input');
@@ -129,7 +140,7 @@ async function main() {
       });
       await wait(100);
       await debuggerClient.command("Runtime.evaluate", {
-        expression: "document.querySelector('.login-card').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))",
+        expression: "document.querySelector('.login-submit').click()",
       });
       let layout;
       while (Date.now() < deadline) {
@@ -368,7 +379,8 @@ async function main() {
       const direct = new RustBackend({ executable, env: { ...process.env, APP_DB_PATH: databasePath, JINGCHEN_BASE_DIR: dataRoot, JINGCHEN_CAPTURE_DIAGNOSTICS: '1' }, timeoutMs: 15_000 });
       const exportPath = path.join(temp, 'config-export.dy');
       try {
-        await direct.invoke('auth.login', { username: 'fixture_operator', password: 'fixture-password', role: '操作员' });
+        assert.deepEqual(await direct.invoke('auth.login', { username: '', password: '', role: '操作员' }),
+          { username: '操作员', role: '操作员' });
         await assert.rejects(direct.invoke('config.export', { config_id: savedTiming.result.value.config_id, target_path: exportPath }), error => error.code === 'FORBIDDEN');
         if (process.platform === 'win32') {
           await assert.rejects(direct.invoke('records.play', { audio_data_id: 'missing-record' }), error => error.code === 'FORBIDDEN');
@@ -475,24 +487,19 @@ async function main() {
       await debuggerClient.command('Runtime.evaluate', { expression: "[...document.querySelectorAll('.user-menu-panel button')].find(b => b.textContent.trim() === '切换用户').click()" });
       let loginReady = false;
       while (Date.now() < deadline && !loginReady) {
-        const result = await debuggerClient.command('Runtime.evaluate', { expression: "!!document.querySelector('.login-card')", returnByValue: true });
+        const result = await debuggerClient.command('Runtime.evaluate', {
+          expression: `(() => {
+            const form = document.querySelector('.login-card');
+            const submit = form?.querySelector('.login-submit');
+            return form?.querySelector('select')?.value === '操作员' && !form.querySelector('input')
+              && !submit.disabled && submit.innerText.includes('直接登录');
+          })()`, returnByValue: true,
+        });
         loginReady = result.result.value;
         if (!loginReady) await wait(100);
       }
-      assert.equal(loginReady, true, '切换用户后未显示登录页');
-      await debuggerClient.command('Runtime.evaluate', {
-        expression: `(() => {
-          const inputs = document.querySelectorAll('.login-card input');
-          const setInput = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
-          setInput.call(inputs[0], 'fixture_operator'); inputs[0].dispatchEvent(new Event('input', { bubbles: true }));
-          setInput.call(inputs[1], 'fixture-password'); inputs[1].dispatchEvent(new Event('input', { bubbles: true }));
-          const select = document.querySelector('.login-card select');
-          Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set.call(select, '操作员');
-          select.dispatchEvent(new Event('change', { bubbles: true }));
-        })()`,
-      });
-      await wait(100);
-      await debuggerClient.command('Runtime.evaluate', { expression: "document.querySelector('.login-card').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))" });
+      assert.equal(loginReady, true, '切换用户后未显示直接登录');
+      await debuggerClient.command('Runtime.evaluate', { expression: "document.querySelector('.login-submit').click()" });
       let operatorView;
       while (Date.now() < deadline) {
         const result = await debuggerClient.command('Runtime.evaluate', {
@@ -506,6 +513,12 @@ async function main() {
       assert.match(operatorView?.text || '', /测试配置/);
       assert.match(operatorView?.text || '', /已选 1 项/);
       assert.deepEqual(operatorView?.disabled, [false, true, true, true, true]);
+      await debuggerClient.command('Runtime.evaluate', { expression: "document.querySelector('.legacy-user-button').click()" });
+      const operatorMenu = await debuggerClient.command('Runtime.evaluate', {
+        expression: "[...document.querySelectorAll('.user-menu-panel button')].map(button => button.innerText.trim())", returnByValue: true,
+      });
+      assert.deepEqual(operatorMenu.result.value, ['切换用户']);
+      await debuggerClient.command('Runtime.evaluate', { expression: "document.querySelector('.legacy-user-button').click()" });
       const operatorSelection = await debuggerClient.command('Runtime.evaluate', {
         expression: "[...document.querySelectorAll('.test-config-selected > span')].map(choice => choice.textContent.trim())", returnByValue: true,
       });

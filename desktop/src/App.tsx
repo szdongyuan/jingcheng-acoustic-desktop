@@ -109,16 +109,20 @@ function Login({ status, statusError, exportWarnings, clearExportWarning, config
   status: Status | null; statusError: string; exportWarnings: ExportWarning[]; clearExportWarning: (warning: ExportWarning) => void;
   configurationOutcomeWarnings: ReactNode; refreshStatus: () => void; onLogin: (user: User) => void;
 }) {
-  const [role, setRole] = useState<Role>('管理员');
+  const [role, setRole] = useState<Role>('操作员');
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+  const operatorDirect = role === '操作员';
+  const canSubmit = !busy && Boolean(status?.database?.ready) && (operatorDirect || Boolean(username.trim() && password));
   async function submit(event: FormEvent) {
     event.preventDefault();
     setBusy(true); setError('');
     try {
-      const user = await invoke<User>('auth.login', { username: username.trim(), password, role });
+      const user = await invoke<User>('auth.login', operatorDirect
+        ? { username: '', password: '', role: '操作员' }
+        : { username: username.trim(), password, role });
       setPassword('');
       onLogin(user);
     } catch (err) { setError(errorMessage(err)); }
@@ -132,10 +136,19 @@ function Login({ status, statusError, exportWarnings, clearExportWarning, config
         {exportWarnings.map(warning => <ExportOutcomeWarning key={`${warning.kind}:${warning.target}`} warning={warning} onDismiss={() => clearExportWarning(warning)} />)}
         {configurationOutcomeWarnings}
         {error && <DisplayError>{error}</DisplayError>}
-        <label>权限<select value={role} onChange={e => setRole(e.target.value as Role)}><option>管理员</option><option>工程师</option><option>操作员</option></select></label>
-        <label>账号<input autoComplete="username" required value={username} onChange={e => setUsername(e.target.value)} placeholder="请输入账号" /></label>
-        <label>密码<input autoComplete="current-password" type="password" required value={password} onChange={e => setPassword(e.target.value)} placeholder="请输入密码" /></label>
-        <button className="primary login-submit" disabled={busy || !username.trim() || !password || !status?.database?.ready}>{busy ? '正在登录…' : '登 录'} <span>→</span></button>
+        <label>权限<select value={role} onChange={e => {
+          const nextRole = e.target.value as Role;
+          setRole(nextRole);
+          if (nextRole === '操作员') {
+            setUsername('');
+            setPassword('');
+          }
+        }}><option>操作员</option><option>工程师</option><option>管理员</option></select></label>
+        {!operatorDirect && <>
+          <label>账号<input autoComplete="username" required value={username} onChange={e => setUsername(e.target.value)} placeholder="请输入账号" /></label>
+          <label>密码<input autoComplete="current-password" type="password" required value={password} onChange={e => setPassword(e.target.value)} placeholder="请输入密码" /></label>
+        </>}
+        <button className="primary login-submit" disabled={!canSubmit}>{busy ? '正在登录…' : operatorDirect ? '直接登录' : '登 录'} <span>→</span></button>
         <div className="connection-note"><span className={`dot ${status?.database?.ready ? 'green' : 'amber'}`} />{status?.database?.ready ? '数据库已连接' : statusError ? '后端不可用' : '等待数据库连接'}</div>
       </form>
     </section>
@@ -546,7 +559,7 @@ function App() {
           onReturnRecovered={() => setPage('records')} />}
         {page === 'records' && (status?.database?.schema === 'develop'
           ? <DevelopArchive supported={status.capabilities?.develop_run_archive === true}
-            historyCache={historyCache} factoryLocked={factoryLocked}
+            historyCache={historyCache}
             available={!loggingOut && !captureBusy && status.database.ready === true}
             exportSupported={status.capabilities?.develop_run_audio_export === true}
             dataExportSupported={status.capabilities?.develop_run_data_export === true}
@@ -680,7 +693,7 @@ export function LegacyTopbar({ user, page, status, factory, developFactory, proc
       }
       return <button key={item.id} className={page === item.id ? 'active' : ''} disabled={exportActive || (user.role === '操作员' && item.id !== 'test' && !(recordsAllowed && item.id === 'records'))} onClick={() => { setHardwareMenuOpen(false); onPageChange(item.id); onMenuChange(false); }}>{item.title}</button>;
     })}</nav>
-    <div className="user-menu"><button className="legacy-user-button" disabled={exportActive} aria-expanded={userMenuOpen} onClick={() => { setHardwareMenuOpen(false); onMenuChange(!userMenuOpen); }}>用户 ▾</button>{userMenuOpen && <div className="user-menu-panel"><div className="user-menu-identity">{user.username} · {user.role}</div><button onClick={onLogout}>切换用户</button>{user.role === '管理员' && <><button onClick={() => { onMenuChange(false); onUserDialog('add'); }}>添加用户</button><button onClick={() => { onMenuChange(false); onUserDialog('delete'); }}>删除用户</button></>}<button onClick={() => { onMenuChange(false); onUserDialog('password'); }}>修改密码</button></div>}</div>
+    <div className="user-menu"><button className="legacy-user-button" disabled={exportActive} aria-expanded={userMenuOpen} onClick={() => { setHardwareMenuOpen(false); onMenuChange(!userMenuOpen); }}>用户 ▾</button>{userMenuOpen && <div className="user-menu-panel"><div className="user-menu-identity">{user.username} · {user.role}</div><button onClick={onLogout}>切换用户</button>{user.role === '管理员' && <><button onClick={() => { onMenuChange(false); onUserDialog('add'); }}>添加用户</button><button onClick={() => { onMenuChange(false); onUserDialog('delete'); }}>删除用户</button></>}{user.role !== '操作员' && <button onClick={() => { onMenuChange(false); onUserDialog('password'); }}>修改密码</button>}</div>}</div>
     <div className="legacy-plc">
       <span className="topbar-led" role={hasPlcStatus ? 'status' : undefined} aria-label={hasPlcStatus ? 'PLC 监听状态' : undefined}>
         <span aria-hidden="true" className={`dot ${developFactory?.view.snapshot?.armId != null || factory?.snapshot?.arm_id ? 'blue' : developFactory || factory?.available ? 'green' : 'amber'}`} />
@@ -1276,7 +1289,7 @@ function TestPageContent({ status, selectedConfigs: configs, setSelectedConfigs,
     historyCache={historyCache}
     stateCache={runHistoryStateCache}
     playback={developPlayback}
-    playbackAvailable={controlsEnabled && status?.database?.ready === true && !developCaptureSession.anyActive && !factoryLocked && developPlaybackAvailable === true}
+    playbackAvailable={controlsEnabled && status?.database?.ready === true && !developCaptureSession.anyActive && developPlaybackAvailable === true}
     openedDashboardRunId={shownHistory?.runId} onDashboardSelection={historicalDashboard ? setHistoricalSelection : undefined}
     onFollowLatestChange={setHistoryFollowsLatest}
     onJudgmentSettled={() => {

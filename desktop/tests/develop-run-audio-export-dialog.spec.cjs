@@ -70,10 +70,10 @@ test('the native dialog only accepts trusted, same-login audio export requests',
     const status = await window.evaluate(() => window.backend.invoke('system.status'));
     expect(status.database.schema).toBe('develop');
     expect(path.resolve(status.database.path).toLowerCase()).toBe(database.toLowerCase());
-    await window.getByLabel('权限').selectOption('操作员');
-    await window.getByLabel('账号').fill('fixture_operator');
-    await window.getByLabel('密码').fill('fixture-only-password');
-    await window.getByRole('button', { name: '登 录' }).click();
+    await expect(window.getByLabel('权限')).toHaveValue('操作员');
+    await expect(window.getByLabel('账号')).toHaveCount(0);
+    await expect(window.getByLabel('密码')).toHaveCount(0);
+    await window.getByRole('button', { name: '直接登录' }).click();
     await expect(window.getByRole('navigation', { name: '主导航' })).toBeVisible();
 
     const target = path.join(scratch, 'must-not-be-created.zip');
@@ -112,7 +112,7 @@ test('the native dialog only accepts trusted, same-login audio export requests',
     await window.evaluate(async () => {
       await window.backend.invoke('auth.logout');
       await window.backend.invoke('auth.login', {
-        username: 'fixture_operator', password: 'fixture-only-password', role: '操作员',
+        username: '', password: '', role: '操作员',
       });
     });
     await app.evaluate((_electron, filePath) =>
@@ -397,10 +397,7 @@ test('data management filters, reviews and exports the exact verified native rec
     expect(status.database.schema).toBe('develop');
     expect(sameWindowsPath(status.database.path, database)).toBe(true);
     expect(status.capabilities.develop_run_audio_export).toBe(true);
-    await window.getByLabel('权限').selectOption('操作员');
-    await window.getByLabel('账号').fill('fixture_operator');
-    await window.getByLabel('密码').fill('disposable-dongyuan-password');
-    await window.getByRole('button', { name: '登 录' }).click();
+    await window.getByRole('button', { name: '直接登录' }).click();
     await expect(window.getByRole('navigation', { name: '主导航' })).toBeVisible();
 
     await window.getByRole('button', { name: '数据管理', exact: true }).click();
