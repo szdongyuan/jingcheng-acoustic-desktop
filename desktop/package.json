@@ -75,8 +75,6 @@
       "packElevateHelper": false,
       "deleteAppDataOnUninstall": false,
       "installerIcon": "../assets/logo.ico",
-      "uninstallerIcon": "../assets/logo.ico",
-      "installerHeaderIcon": "../assets/logo.ico",
       "include": "installer/installer.nsh"
     }
   }

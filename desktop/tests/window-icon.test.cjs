@@ -42,13 +42,21 @@ test('the official ICO and favicon PNG exist', () => {
 test('Windows packaging uses the official ICO for the app, installer and runtime resource', () => {
   assert.equal(build.win.target, 'nsis');
   assert.equal(build.win.icon, iconPath);
-  for (const field of ['installerIcon', 'uninstallerIcon', 'installerHeaderIcon']) {
-    assert.equal(build.nsis[field], iconPath, field);
-  }
+  assert.equal(build.nsis.installerIcon, iconPath);
   assert.deepEqual(build.extraResources.find(entry => entry.to === 'icon/logo.ico'), {
     from: iconPath,
     to: 'icon/logo.ico',
   });
+});
+
+test('NSIS inherits the installer icon for the uninstaller', () => {
+  // An explicit uninstallerIcon creates $INSTDIR\uninstallerIcon.ico outside the packed
+  // payload, so uninstall-files.cjs does not list it for removal.
+  assert.equal(build.nsis.uninstallerIcon, undefined);
+});
+
+test('NSIS omits the unused one-click header icon', () => {
+  assert.equal(build.nsis.installerHeaderIcon, undefined);
 });
 
 test('Electron sets the Windows app identity before creating the window and supplies the runtime icon', () => {
