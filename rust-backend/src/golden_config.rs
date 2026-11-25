@@ -865,6 +865,7 @@ mod tests {
                 trusted: false,
                 channel_calibration_revision: 0,
                 correction_db: None,
+                standard_spl: None,
             })
             .collect::<Vec<_>>();
         conn.execute(

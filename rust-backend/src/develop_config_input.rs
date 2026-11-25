@@ -831,6 +831,7 @@ mod tests {
                 trusted: false,
                 channel_calibration_revision: 0,
                 correction_db: None,
+                standard_spl: None,
             })
             .collect();
         let calibration = encode_calibration_json(&channels);

@@ -3403,7 +3403,7 @@ fn serve(
                         .transpose()?;
                     let request = develop_managed_input_write::SaveCalibration {
                         hardware_id, expected_hardware_revision, expected_calibration_revision, channel_index,
-                        trusted, correction_db, dyblue_full_scale_v_peak,
+                        trusted, correction_db, standard_spl: None, dyblue_full_scale_v_peak,
                     };
                     develop_managed_input_write::save_manual_calibration(&backend.db_path, &develop_data_dir, &request)?
                 };

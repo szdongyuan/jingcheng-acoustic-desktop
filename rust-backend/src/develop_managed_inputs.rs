@@ -81,6 +81,8 @@ pub(crate) struct CalibrationChannel {
     #[serde(serialize_with = "exact_unsigned")]
     pub(crate) channel_calibration_revision: u64,
     pub(crate) correction_db: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) standard_spl: Option<f64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -372,6 +374,8 @@ struct LegacyChannel {
     trusted: bool,
     channel_calibration_revision: i64,
     correction_db: Option<Box<RawValue>>,
+    #[serde(default)]
+    standard_spl: Option<Box<RawValue>>,
 }
 
 pub(crate) fn parse_calibration_json(raw: &str, input_channels: u16) -> Result<CalibrationAsset> {
@@ -404,11 +408,24 @@ pub(crate) fn parse_calibration_json(raw: &str, input_channels: u16) -> Result<C
             }
             _ => return Err(invalid_asset("校准可信状态与通道修正值不一致")),
         };
+        let standard_spl = entry
+            .standard_spl
+            .as_deref()
+            .map(|value| {
+                value
+                    .get()
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|spl| entry.trusted && spl.is_finite() && *spl > 0.0)
+                    .ok_or_else(|| invalid_asset("标准声压须为可信通道的有限正数"))
+            })
+            .transpose()?;
         channels.push(CalibrationChannel {
             channel_index: entry.channel_index,
             trusted: entry.trusted,
             channel_calibration_revision: revision,
             correction_db,
+            standard_spl,
         });
     }
     if encode_calibration_json(&channels) != raw {
@@ -436,6 +453,10 @@ pub(crate) fn encode_calibration_json(channels: &[CalibrationChannel]) -> String
             write_python_float(&mut canonical, value);
         } else {
             canonical.push_str("null");
+        }
+        if let Some(value) = channel.standard_spl {
+            canonical.push_str(r#","standard_spl":"#);
+            write_python_float(&mut canonical, value);
         }
         canonical.push('}');
     }
@@ -707,6 +728,29 @@ mod tests {
                 r#""channels":[{"channel_index":1"#
             ),
             2
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn reference_spl_is_additive_in_canonical_calibration_json() {
+        let historical = parse_calibration_json(CALIBRATION, 2).unwrap();
+        assert_eq!(encode_calibration_json(&historical.channels), CALIBRATION);
+
+        let measured = CALIBRATION.replace(
+            r#""correction_db":-1.25}"#,
+            r#""correction_db":-1.25,"standard_spl":114.0}"#,
+        );
+        let saved = parse_calibration_json(&measured, 2).unwrap();
+        assert_eq!(encode_calibration_json(&saved.channels), measured);
+        assert_eq!(json!(saved)["channels"][0]["standard_spl"], 114.0);
+        assert!(json!(saved)["channels"][1].get("standard_spl").is_none());
+        for invalid in ["0.0", "-94.0", "1e+999", "true", r#""94.0""#] {
+            assert!(parse_calibration_json(&measured.replace("114.0", invalid), 2).is_err());
+        }
+        assert!(parse_calibration_json(
+            &CALIBRATION.replace("null}", r#"null,"standard_spl":94.0}"#),
+            2,
         )
         .is_err());
     }

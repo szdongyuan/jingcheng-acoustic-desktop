@@ -211,11 +211,21 @@ impl CapturePlan {
                 )
             })
             .collect::<Vec<_>>();
-        let calibration_snapshot = json!({
+        let mut calibration_snapshot = json!({
             "hardware_id": hardware.hardware_id,
             "calibration_revision": hardware.calibration_revision,
             "channels": channels,
         });
+        let channel_standard_spls: Vec<_> = hardware
+            .calibration
+            .channels
+            .iter()
+            .filter(|channel| channel.trusted)
+            .filter_map(|channel| channel.standard_spl.map(|spl| (channel.channel_index, spl)))
+            .collect();
+        if !channel_standard_spls.is_empty() {
+            calibration_snapshot["channel_standard_spls"] = json!(channel_standard_spls);
+        }
         Ok(Self {
             config_id,
             hardware,
@@ -633,6 +643,31 @@ mod tests {
             plan.calibration_snapshot["channels"][2],
             json!([2, true, 3, 1.5])
         );
+    }
+
+    #[test]
+    fn snapshot_keeps_legacy_bytes_and_projects_trusted_reference_levels_separately() {
+        let (raw, mut hardware) = inputs();
+        let legacy = CapturePlan::freeze(raw.clone(), 1, hardware.clone(), &Value::Null, None)
+            .unwrap()
+            .calibration_snapshot;
+        assert_eq!(
+            legacy.to_string(),
+            concat!(
+                r#"{"hardware_id":3,"calibration_revision":5,"channels":"#,
+                r#"[[0,true,2,0.0],[1,false,0,null],[2,true,3,1.5]]}"#,
+            ),
+        );
+        hardware.calibration.channels[1].standard_spl = Some(94.0);
+        hardware.calibration.channels[2].standard_spl = Some(114.0);
+        let mut measured = CapturePlan::freeze(raw, 1, hardware, &Value::Null, None)
+            .unwrap()
+            .calibration_snapshot;
+        assert_eq!(
+            measured.as_object_mut().unwrap().remove("channel_standard_spls"),
+            Some(json!([[2, 114.0]])),
+        );
+        assert_eq!(measured.to_string(), legacy.to_string());
     }
 
     #[test]

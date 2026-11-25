@@ -43,6 +43,7 @@ pub(crate) struct SaveCalibration {
     pub(crate) channel_index: u16,
     pub(crate) trusted: bool,
     pub(crate) correction_db: Option<f64>,
+    pub(crate) standard_spl: Option<f64>,
     pub(crate) dyblue_full_scale_v_peak: Option<f64>,
 }
 
@@ -98,6 +99,7 @@ fn register_inner<T>(
             trusted: false,
             channel_calibration_revision: 0,
             correction_db: None,
+            standard_spl: None,
         })
         .collect();
     let calibration_json = encode_calibration_json(&channels);
@@ -491,6 +493,12 @@ fn save_calibration_inner<Guard>(
             ))
         }
     }
+    if request
+        .standard_spl
+        .is_some_and(|spl| !request.trusted || !spl.is_finite() || spl <= 0.0)
+    {
+        return Err(invalid("标准声压须为可信通道的有限正数"));
+    }
     let hardware_revision = checked_revision(request.expected_hardware_revision, false)?;
     let calibration_revision = checked_revision(request.expected_calibration_revision, true)?;
     write(path, |tx| {
@@ -515,6 +523,7 @@ fn save_calibration_inner<Guard>(
             next_revision(channel.channel_calibration_revision)? as u64;
         channel.trusted = request.trusted;
         channel.correction_db = request.correction_db;
+        channel.standard_spl = request.standard_spl;
         let next_hardware = next_revision(previous.hardware_revision)?;
         let next_calibration = next_revision(previous.calibration_revision)?;
         let binding_lock = lock_binding(tx, &previous, channel)?;
@@ -805,6 +814,7 @@ mod tests {
             channel_index: 1,
             trusted: true,
             correction_db: Some(0.00001),
+            standard_spl: None,
             dyblue_full_scale_v_peak: None,
         };
         let changed = save_calibration(&path, &calibration).unwrap();
@@ -865,6 +875,58 @@ mod tests {
     }
 
     #[test]
+    fn persists_reference_spl_and_clears_on_manual_save_or_uncalibration() {
+        let (temp, path) = fixture();
+        register(&path, &request("校准设备"), &[synthetic()]).unwrap();
+        let mut calibration = SaveCalibration {
+            hardware_id: 1,
+            expected_hardware_revision: 1,
+            expected_calibration_revision: 0,
+            channel_index: 1,
+            trusted: true,
+            correction_db: Some(94.0),
+            standard_spl: Some(114.0),
+            dyblue_full_scale_v_peak: None,
+        };
+        for invalid in [0.0, -94.0, f64::INFINITY, f64::NAN] {
+            calibration.standard_spl = Some(invalid);
+            assert_eq!(
+                save_manual_calibration(&path, temp.path(), &calibration).unwrap_err().0,
+                "INVALID_ARGUMENT",
+            );
+        }
+        calibration.standard_spl = Some(114.0);
+        calibration.trusted = false;
+        calibration.correction_db = None;
+        assert_eq!(
+            save_manual_calibration(&path, temp.path(), &calibration).unwrap_err().0,
+            "INVALID_ARGUMENT",
+        );
+        for trusted in [false, true] {
+            calibration.trusted = true;
+            calibration.correction_db = Some(94.0);
+            calibration.standard_spl = Some(114.0);
+            let changed = save_manual_calibration(&path, temp.path(), &calibration).unwrap();
+            assert_eq!(changed["calibration"]["channels"][1]["standard_spl"], 114.0);
+            let persisted = crate::develop_managed_inputs::get(&path, 1).unwrap().unwrap();
+            assert_eq!(persisted.calibration.channels[1].standard_spl, Some(114.0));
+            assert_eq!(persisted.calibration.channels[0].standard_spl, None);
+            calibration.expected_hardware_revision += 1;
+            calibration.expected_calibration_revision += 1;
+
+            calibration.trusted = trusted;
+            calibration.correction_db = trusted.then_some(1.0);
+            calibration.standard_spl = None;
+            save_manual_calibration(&path, temp.path(), &calibration).unwrap();
+            let persisted = crate::develop_managed_inputs::get(&path, 1).unwrap().unwrap();
+            assert_eq!(persisted.calibration.channels[1].standard_spl, None);
+            assert_eq!(persisted.calibration.channels[1].trusted, trusted);
+            calibration.expected_hardware_revision += 1;
+            calibration.expected_calibration_revision += 1;
+        }
+    }
+
+    #[test]
     fn refuses_a_mutating_trigger_and_leaves_the_target_unchanged() {
         let (_temporary, path) = fixture();
         let asset = register(&path, &request("存在"), &[synthetic()]).unwrap();
@@ -922,6 +984,7 @@ mod tests {
                 channel_index: 0,
                 trusted: true,
                 correction_db: Some(0.5),
+                standard_spl: None,
                 dyblue_full_scale_v_peak: None,
             },
         )

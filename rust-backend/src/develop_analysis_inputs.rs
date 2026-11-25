@@ -1,7 +1,7 @@
 //! Translate a frozen develop run and its registered PCM16 geometry into the
 //! existing acoustic analyzer, independently of attempt scheduling and storage.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Seek};
 use std::ops::Range;
 
@@ -82,6 +82,8 @@ struct ManagedCalibration {
     #[serde(rename = "calibration_revision")]
     _calibration_revision: u64,
     channels: Vec<(u16, bool, u64, Option<f64>)>,
+    #[serde(default)]
+    channel_standard_spls: Option<Vec<(u16, f64)>>,
 }
 
 #[derive(Deserialize)]
@@ -393,28 +395,77 @@ pub fn managed_correction_pa_per_v(correction_db: f64) -> Option<f64> {
         .then(|| crate::dsp::REF_PRESSURE * 10.0_f64.powf(correction_db / 20.0))
 }
 
-fn decode_calibration(text: &str, hardware_id: u64) -> Result<Value, AnalysisError> {
-    let error = "冻结麦克风校准无效或与录音硬件不一致";
-    let calibration: CalibrationEnvelope = decode_snapshot(text, error)?;
-    let mut gains = Map::new();
-    if let CalibrationEnvelope::Managed(calibration) = calibration {
-        if calibration.hardware_id != hardware_id {
-            return Err(AnalysisError::Unavailable(error));
+const INVALID_CALIBRATION: &str = "冻结麦克风校准无效或与录音硬件不一致";
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FrozenChannelCalibration {
+    pub trusted: bool,
+    pub correction_db: Option<f64>,
+    pub v2pa_factor: Option<f64>,
+    pub standard_spl: Option<f64>,
+}
+
+/// Decode an already-frozen capture snapshot, keyed by physical input channel.
+/// A missing calibration snapshot (`kind: NONE`) has no channel entries.
+pub fn frozen_channel_calibrations(
+    snapshot: &Value,
+) -> Result<BTreeMap<u16, FrozenChannelCalibration>, AnalysisError> {
+    let calibration = CalibrationEnvelope::deserialize(snapshot)
+        .map_err(|_| AnalysisError::Unavailable(INVALID_CALIBRATION))?;
+    Ok(calibration.into_channels(None)?.into_iter().collect())
+}
+
+impl CalibrationEnvelope {
+    fn into_channels(
+        self,
+        hardware_id: Option<u64>,
+    ) -> Result<Vec<(u16, FrozenChannelCalibration)>, AnalysisError> {
+        let invalid = || AnalysisError::Unavailable(INVALID_CALIBRATION);
+        let Self::Managed(calibration) = self else {
+            return Ok(Vec::new());
+        };
+        if hardware_id.is_some_and(|id| id != calibration.hardware_id) {
+            return Err(invalid());
+        }
+        let mut standard_spls = BTreeMap::new();
+        for (channel, spl) in calibration.channel_standard_spls.into_iter().flatten() {
+            if !spl.is_finite() || standard_spls.insert(channel, spl).is_some() {
+                return Err(invalid());
+            }
         }
         let mut seen = BTreeSet::new();
-        for (channel, trusted, _, correction_db) in calibration.channels {
-            if !seen.insert(channel) {
-                return Err(AnalysisError::Unavailable(error));
-            }
-            if let Some(gain) = correction_db
-                .filter(|_| trusted)
-                .and_then(managed_correction_pa_per_v)
-            {
-                gains.insert(
-                    format!("In{}", u32::from(channel) + 1),
-                    json!({ "deviation_value": gain }),
-                );
-            }
+        calibration
+            .channels
+            .into_iter()
+            .map(|(channel, trusted, _, correction_db)| {
+                if !seen.insert(channel) {
+                    return Err(invalid());
+                }
+                Ok((
+                    channel,
+                    FrozenChannelCalibration {
+                        trusted,
+                        correction_db,
+                        v2pa_factor: correction_db
+                            .filter(|_| trusted)
+                            .and_then(managed_correction_pa_per_v),
+                        standard_spl: standard_spls.get(&channel).copied(),
+                    },
+                ))
+            })
+            .collect()
+    }
+}
+
+fn decode_calibration(text: &str, hardware_id: u64) -> Result<Value, AnalysisError> {
+    let calibration: CalibrationEnvelope = decode_snapshot(text, INVALID_CALIBRATION)?;
+    let mut gains = Map::new();
+    for (channel, calibration) in calibration.into_channels(Some(hardware_id))? {
+        if let Some(gain) = calibration.v2pa_factor {
+            gains.insert(
+                format!("In{}", u32::from(channel) + 1),
+                json!({ "deviation_value": gain }),
+            );
         }
     }
     Ok(Value::Object(gains))
@@ -533,6 +584,25 @@ mod tests {
         assert!(channels[1].spl_leq_db.is_none());
         assert!(channels[2].spl_leq_db.is_none());
         assert_eq!(measured.judgment.status, JudgmentStatus::Ok);
+    }
+
+    #[test]
+    fn frozen_analysis_reads_optional_reference_levels_without_changing_gains() {
+        let mut snapshot: Value = serde_json::from_str(CALIBRATION).unwrap();
+        let legacy = decode_calibration(CALIBRATION, 7).unwrap();
+        snapshot["channel_standard_spls"] = json!([[2, 114.0], [4, 94.0]]);
+        assert_eq!(decode_calibration(&snapshot.to_string(), 7).unwrap(), legacy);
+        for malformed in [
+            json!([[2, 94.0], [2, 114.0]]),
+            json!([[2, "NaN"]]),
+            json!([[2, true]]),
+        ] {
+            snapshot["channel_standard_spls"] = malformed;
+            assert!(decode_calibration(&snapshot.to_string(), 7).is_err());
+        }
+        let overflow = r#"{"hardware_id":7,"calibration_revision":3,
+            "channels":[[2,true,1,0.0]],"channel_standard_spls":[[2,1e999]]}"#;
+        assert!(decode_calibration(overflow, 7).is_err());
     }
 
     #[test]
