@@ -2,6 +2,7 @@
 //! uses database admission; the pinned WAV is decoded on a background worker.
 
 use std::collections::HashSet;
+use std::convert::Infallible;
 use std::io::{self, Write};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -21,6 +22,9 @@ use jingchen_backend::record_analysis::imported::{
     ImportRequest, ImportedSource, RecordedReview, RecordedReviewParts,
 };
 use jingchen_backend::record_analysis::AnalysisError;
+use jingchen_backend::wav_calibration_metadata::{
+    self, resolve_imported_wav_calibration, WavCalibrationError, WavCalibrationMetadata,
+};
 use serde_json::{json, Map, Value};
 
 use crate::record_analysis_rpc::{
@@ -296,12 +300,17 @@ pub(crate) enum Pending {
 }
 
 struct PinnedInput {
-    source: Mutex<ImportedSource>,
+    wav: Mutex<PinnedWav>,
     info: WavInfo,
     config: Value,
     calibration: Value,
     frozen_output: Option<FrozenOutput>,
     recorded: Option<RecordedPin>,
+}
+
+struct PinnedWav {
+    source: ImportedSource,
+    calibration_scan: Result<Option<WavCalibrationMetadata>, WavCalibrationError>,
 }
 
 struct RecordedPin {
@@ -380,13 +389,13 @@ impl ImportedClip {
         if self.revoked() {
             return Err("所选 WAV 片段已失效".into());
         }
-        let source = self
+        let wav = self
             .input
-            .source
+            .wav
             .try_lock()
             .map_err(|_| "无法读取所选 WAV 片段".to_string())?;
         PlaybackHandle::start_import_clip(
-            &source,
+            &wav.source,
             self.wav_channel,
             self.range.clone(),
             self.gain_db,
@@ -1179,7 +1188,7 @@ impl Pending {
 
 impl PreparedOpen {
     fn new(
-        source: ImportedSource,
+        mut source: ImportedSource,
         file_name: &str,
         config_id: i64,
         mut snapshot: Value,
@@ -1202,10 +1211,16 @@ impl PreparedOpen {
             describe_source(info, &config, config_id, file_name, default_window(&config))
                 .map_err(invalid)?;
         let calibration = calibration_snapshot(&snapshot["hardware"]["row"]["mic_cal"]);
+        let wav_calibration = source
+            .with_original_wav(|_path, reader| wav_calibration_metadata::read_from_reader(reader))
+            .map_err(|error| ("WAV_ERROR", error.to_string()))?;
         Ok(Self {
             response,
             input: PinnedInput {
-                source: Mutex::new(source),
+                wav: Mutex::new(PinnedWav {
+                    source,
+                    calibration_scan: wav_calibration,
+                }),
                 info,
                 config,
                 calibration,
@@ -1333,7 +1348,10 @@ impl RecordedInput {
             descriptor["ai_rerun_supported"] = json!(true);
         }
         let input = Arc::new(PinnedInput {
-            source: Mutex::new(source),
+            wav: Mutex::new(PinnedWav {
+                source,
+                calibration_scan: Ok(None),
+            }),
             info,
             config,
             calibration,
@@ -1393,17 +1411,38 @@ impl PinnedInput {
         golden_root: &Path,
         cancelled: impl Fn() -> bool,
     ) -> Result<ImportAnalysis, AnalysisError> {
-        let mut source = self
-            .source
+        let mut wav = self
+            .wav
             .lock()
             .map_err(|_| AnalysisError::Unavailable("WAV 无法继续读取，请重新选择文件"))?;
-        source.analyze(
-            &self.config,
-            &self.calibration,
-            request,
-            Some(golden_root),
-            cancelled,
-        )
+        let effective_calibration;
+        let calibration = if self.recorded.is_none() {
+            let mapping: Vec<_> = request
+                .assignments
+                .iter()
+                .filter_map(|assignment| {
+                    assignment
+                        .config_channel()
+                        .map(|index| (assignment.wav_channel(), index))
+                })
+                .collect();
+            effective_calibration = resolve_imported_wav_calibration(
+                &wav.calibration_scan,
+                &mapping,
+                request.use_calibration,
+                |index| {
+                    let key = format!("In{}", u32::from(index) + 1);
+                    Ok::<_, Infallible>(self.calibration.get(key).cloned())
+                },
+            )
+            .expect("frozen DB calibration lookup is infallible")
+            .calibration;
+            &effective_calibration
+        } else {
+            &self.calibration
+        };
+        wav.source
+            .analyze(&self.config, calibration, request, Some(golden_root), cancelled)
     }
 }
 
@@ -1803,7 +1842,7 @@ impl Write for ResultSize {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::fs;
     use std::time::{Duration, Instant};
@@ -1825,6 +1864,37 @@ mod tests {
         bytes
     }
 
+    // Build raw ICMT comments so malformed and Python-style payloads do not
+    // have to pass the Rust writer's schema checks.
+    pub(crate) fn append_calibration_comment(wav: &mut Vec<u8>, body: &str) {
+        use wav_calibration_metadata::{riff_size_for_total_file, MIC_CALIBRATION_PREFIX};
+
+        let payload = format!("{MIC_CALIBRATION_PREFIX}{body}\0");
+        let size = payload.len() as u32;
+        wav.extend(b"LIST");
+        wav.extend((12 + size + size % 2).to_le_bytes());
+        wav.extend(b"INFOICMT");
+        wav.extend(size.to_le_bytes());
+        wav.extend(payload.bytes());
+        if size % 2 != 0 {
+            wav.push(0);
+        }
+        let riff_size = riff_size_for_total_file(wav.len() as u64).unwrap();
+        wav[4..8].copy_from_slice(&riff_size.to_le_bytes());
+    }
+
+    fn calibration_fixture_wav() -> Vec<u8> {
+        let mut wav = fixture_wav();
+        // A 1 kHz square wave with an exact RMS of 0.25 at PCM16 scale.
+        for (i, sample) in wav[44..].chunks_exact_mut(2).enumerate() {
+            let level = if i % 8 < 4 { 8192_i16 } else { -8192 };
+            sample.copy_from_slice(&level.to_le_bytes());
+        }
+        wav
+    }
+
+    const WAV_GAIN: &str = r#"{"recorded_channels":[{"wav_channel_index":0,"calibrated":true,"v2pa_factor":4.0,"standard_spl":null}]}"#;
+
     fn prepared(path: &Path) -> PreparedOpen {
         let source = ImportedSource::open(path).unwrap();
         PreparedOpen::new(
@@ -1834,6 +1904,7 @@ mod tests {
             json!({
                 "normalized":{
                     "config_name":"fixture", "selected_channels":[0],
+                    "channels":[{"channel_index":0,"spl_weighting":"Z"}],
                     "analysis_duration":0.5, "analysis_window_offset_ms":250,
                     "input_device_samplerate":8000, "monitor_gain_db":-6.0,
                 },
@@ -1842,6 +1913,79 @@ mod tests {
             None,
         )
         .unwrap()
+    }
+
+    fn calibrated_review_request() -> ImportRequest {
+        ImportRequest {
+            start_seconds: 0.0,
+            duration_seconds: 0.5,
+            frame_range: None,
+            use_calibration: true,
+            assignments: vec![ChannelAssignment::Config {
+                wav_channel: 0,
+                config_channel: 0,
+            }],
+        }
+    }
+
+    #[test]
+    fn external_review_uses_the_wav_factor_for_metrics_and_overview_only_when_enabled() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("input.wav");
+        let mut wav = calibration_fixture_wav();
+        append_calibration_comment(&mut wav, WAV_GAIN);
+        fs::write(&path, wav).unwrap();
+        let input = prepared(&path).input;
+        let mut request = calibrated_review_request();
+        let enabled = input.analyze(&request, directory.path(), || false).unwrap();
+        let expected = 20.0 * (1.0_f64 / 20e-6).log10();
+        let actual = enabled.channels[0].spl_leq_db.unwrap();
+        assert!((actual - expected).abs() < 1e-6, "{actual} != {expected}");
+
+        request.use_calibration = false;
+        let disabled = input.analyze(&request, directory.path(), || false).unwrap();
+        assert!(disabled.channels[0].spl_leq_db.is_none());
+        assert!(disabled
+            .warnings
+            .iter()
+            .any(|warning| warning.code == "calibration_disabled"));
+        let peak_overview = |analysis: &ImportAnalysis| {
+            analysis.overview[0]
+                .stft
+                .levels_db
+                .iter()
+                .flatten()
+                .flatten()
+                .copied()
+                .reduce(f64::max)
+                .unwrap()
+        };
+        let shift = peak_overview(&enabled) - peak_overview(&disabled);
+        assert!((shift - 20.0 * 4.0_f64.log10()).abs() < 1e-6, "{shift}");
+    }
+
+    #[test]
+    fn external_review_falls_back_on_bad_metadata_but_not_on_explicit_opt_out() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("input.wav");
+        let request = calibrated_review_request();
+        let opt_out = r#"{"recorded_channels":[{"wav_channel_index":0,"calibrated":false,"v2pa_factor":null,"standard_spl":null}]}"#;
+        for (body, calibrated) in [("{", true), (opt_out, false)] {
+            let mut wav = calibration_fixture_wav();
+            append_calibration_comment(&mut wav, body);
+            fs::write(&path, wav).unwrap();
+            let result = prepared(&path)
+                .input
+                .analyze(&request, directory.path(), || false)
+                .unwrap();
+            assert_eq!(result.channels[0].calibrated, calibrated, "{body}");
+            if calibrated {
+                let expected = 20.0 * (0.25_f64 / 20e-6).log10();
+                assert!((result.channels[0].spl_leq_db.unwrap() - expected).abs() < 1e-6);
+            } else {
+                assert!(result.channels[0].spl_leq_db.is_none());
+            }
+        }
     }
 
     fn call(
@@ -2381,7 +2525,8 @@ mod tests {
     fn recorded_review_uses_frozen_payload_and_revokes_complete_clip_on_capture() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("fixture.wav");
-        let bytes = fixture_wav();
+        let mut bytes = calibration_fixture_wav();
+        append_calibration_comment(&mut bytes, WAV_GAIN);
         fs::write(&path, &bytes).unwrap();
         let resources = Arc::new(RuntimeResources::default());
         let parent = Arc::new(AtomicBool::new(false));
@@ -2412,7 +2557,8 @@ mod tests {
         // fixtures in the analysis library, without reserving a device.
         let (pin, initial) = recorded.bind_verified(17, RecordedReviewParts {
             source: ImportedSource::open(&path).unwrap(), file_name: "fixture.wav".into(),
-            config: json!({"config_name":"frozen","selected_channels":[5],"monitor_gain_db":-9.0}),
+            config: json!({"config_name":"frozen","selected_channels":[5],"monitor_gain_db":-9.0,
+                "channels":[{"channel_index":5,"spl_weighting":"Z"}]}),
             calibration: json!({"In6":{"deviation_value":1.0}}),
             frozen_output: None,
             default_range: 2003..5601,
@@ -2426,6 +2572,9 @@ mod tests {
         assert_eq!(bounds(&initial), 2003..5601);
         assert_eq!(initial.assignments, assignments);
         let analysis = pin.analyze(&initial, directory.path(), || false).unwrap();
+        let expected = 20.0 * (0.25_f64 / 20e-6).log10();
+        let actual = analysis.channels[0].spl_leq_db.unwrap();
+        assert!((actual - expected).abs() < 1e-6, "recorded SPL: {actual} != {expected}");
         open.job.publish(Phase::Complete(Arc::new(analysis)), || false);
 
         let status = || {

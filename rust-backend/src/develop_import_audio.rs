@@ -1,7 +1,7 @@
 //! Native develop offline ingress. Registration does not submit an analysis
 //! attempt or interact with any capture or PLC owner.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::windows::ffi::OsStrExt;
@@ -18,6 +18,9 @@ use jingchen_backend::record_analysis::imported::{
     resolve_import_window, ChannelAssignment, ImportRequest, ImportedSource,
 };
 use jingchen_backend::wall_clock::timestamp_parts;
+use jingchen_backend::wav_calibration_metadata::{
+    resolve_imported_wav_calibration, WavCalibrationError, WavCalibrationMetadata,
+};
 use jingchen_backend::{config_read, legacy_config};
 use rusqlite::{
     limits::Limit, params, Connection, OpenFlags, OptionalExtension, Transaction,
@@ -40,6 +43,7 @@ use crate::develop_run_judgment::develop_uuid;
 
 type Error = (&'static str, String);
 type Result<T> = std::result::Result<T, Error>;
+type WavCalibrationScan = std::result::Result<Option<WavCalibrationMetadata>, WavCalibrationError>;
 const MAX_FROZEN_BYTES: usize = 1024 * 1024;
 const MAX_WITNESS_BYTES: usize = 3 * 1024 * 1024;
 const MAX_WAV_BYTES: u64 = u32::MAX as u64 + 8;
@@ -85,6 +89,7 @@ pub(crate) fn freeze(
     expected_generation: Option<&str>,
     info: WavInfo,
     request: &ImportRequest,
+    wav_calibration: &WavCalibrationScan,
     canceled: &impl Fn() -> bool,
 ) -> Result<FrozenImport> {
     media_format(info)?;
@@ -116,7 +121,7 @@ pub(crate) fn freeze(
         config["selected_channels"] = json!([]);
     }
     let selected = jingchen_backend::record_analysis::imported::selected_channels(&config);
-    let (mapping, mapped) = import_mapping(&request.assignments, info.channels, &selected)?;
+    let (mapping, mapping_pairs) = import_mapping(&request.assignments, info.channels, &selected)?;
     let (range, notices) =
         resolve_import_window(info, request).map_err(|error| invalid(error.to_string()))?;
     let frames = [range.start_frame, range.end_frame];
@@ -125,12 +130,13 @@ pub(crate) fn freeze(
     let calibration = freeze_calibration(
         tx,
         config["input_hardware_device_id"].as_i64(),
-        &mapped,
+        &mapping_pairs,
+        wav_calibration,
         request.use_calibration,
         &mut warnings,
     )?;
     let ai_binding = &raw["ai_binding"];
-    let ai_enabled = if mapped.is_empty() || ai_binding.is_null() {
+    let ai_enabled = if mapping_pairs.is_empty() || ai_binding.is_null() {
         false
     } else {
         match (&ai_binding["enabled"], ai_binding["enabled"].as_i64()) {
@@ -170,7 +176,10 @@ pub(crate) fn freeze(
     } else {
         (base_timeout, None)
     };
-    let mapped_channels: Vec<u16> = mapped.iter().copied().collect();
+    let mapped_channels: Vec<u16> = mapping_pairs
+        .iter()
+        .map(|&(_, config_channel)| config_channel)
+        .collect();
     let frozen_goldens = jingchen_backend::develop_goldens::DevelopGoldens::freeze_for_import(
         &data_dir.join("golden_samples"),
         &config,
@@ -218,12 +227,12 @@ fn import_mapping(
     assignments: &[ChannelAssignment],
     count: u16,
     selected: &[u16],
-) -> Result<(Value, BTreeSet<u16>)> {
+) -> Result<(Value, Vec<(u16, u16)>)> {
     if assignments.len() > usize::from(count) {
         return Err(invalid("导入通道映射超过原 WAV 通道数"));
     }
     let mut sources = BTreeSet::new();
-    let mut mapped = BTreeSet::new();
+    let mut by_config_channel = BTreeMap::new();
     let mut active = false;
     let mut rows = Vec::with_capacity(assignments.len());
     for &assignment in assignments {
@@ -233,7 +242,9 @@ fn import_mapping(
         }
         let (mode, target) = match assignment {
             ChannelAssignment::Config { config_channel, .. } => {
-                if !selected.contains(&config_channel) || !mapped.insert(config_channel) {
+                if !selected.contains(&config_channel)
+                    || by_config_channel.insert(config_channel, column).is_some()
+                {
                     return Err(invalid("目标配置通道重复或不在配置的选中通道内"));
                 }
                 ("config", Some(config_channel))
@@ -249,45 +260,50 @@ fn import_mapping(
     }
     Ok((
         json!({"schema":"audio-import-map/v2","source_channel_count":count,"assignments":rows}),
-        mapped,
+        by_config_channel
+            .into_iter()
+            .map(|(config_channel, wav_channel)| (wav_channel, config_channel))
+            .collect(),
     ))
 }
 
 fn freeze_calibration(
     tx: &Transaction<'_>,
     hardware_id: Option<i64>,
-    mapped: &BTreeSet<u16>,
+    mapping_pairs: &[(u16, u16)],
+    wav_calibration: &WavCalibrationScan,
     enabled: bool,
     warnings: &mut Vec<String>,
 ) -> Result<Value> {
-    let mut gains = Map::new();
-    if enabled && !mapped.is_empty() {
-        let asset = hardware_id
-            .filter(|id| *id > 0)
-            .map(|id| read_by_hardware_id(tx, id))
-            .transpose()?
-            .flatten();
-        for &index in mapped {
-            let gain = asset
-                .as_ref()
-                .and_then(|asset| asset.calibration.channels.get(usize::from(index)))
-                .filter(|entry| entry.channel_index == index && entry.trusted)
-                .and_then(|entry| entry.correction_db)
-                .and_then(managed_correction_pa_per_v);
-            if let Some(gain) = gain {
-                gains.insert(
-                    format!("In{}", u32::from(index) + 1),
-                    json!({"deviation_value":gain}),
-                );
-            } else {
-                warnings.push(format!(
-                    "配置物理通道 {} 没有可用的冻结麦克风校准。",
-                    u32::from(index) + 1
-                ));
-            }
+    // The resolver calls this only for missing overrides. Cache the lookup,
+    // including a missing row, across all channels that need DB fallback.
+    let mut asset = None;
+    let resolved = resolve_imported_wav_calibration(wav_calibration, mapping_pairs, enabled, |index| {
+        if asset.is_none() {
+            asset = Some(
+                hardware_id
+                    .filter(|id| *id > 0)
+                    .map(|id| read_by_hardware_id(tx, id))
+                    .transpose()?
+                    .flatten(),
+            );
         }
-    }
-    Ok(Value::Object(gains))
+        let gain = asset
+            .as_ref()
+            .and_then(Option::as_ref)
+            .and_then(|asset| asset.calibration.channels.get(usize::from(index)))
+            .filter(|entry| entry.channel_index == index && entry.trusted)
+            .and_then(|entry| entry.correction_db)
+            .and_then(managed_correction_pa_per_v);
+        Ok::<_, Error>(gain.map(|gain| json!({"deviation_value":gain})))
+    })?;
+    warnings.extend(resolved.uncalibrated_config_channels.iter().map(|&index| {
+        format!(
+            "配置物理通道 {} 没有可用的冻结麦克风校准。",
+            u32::from(index) + 1
+        )
+    }));
+    Ok(resolved.calibration)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1129,7 +1145,8 @@ mod tests {
         let bytes = make_wav(&path, false);
         let mut original = ImportedSource::open(&path).unwrap();
         let tx = config.unchecked_transaction().unwrap();
-        let frozen = freeze(&tx, &root, 1, None, original.info(), &request(), &|| false).unwrap();
+        let frozen = freeze(&tx, &root, 1, None, original.info(), &request(), &Ok(None), &|| false)
+            .unwrap();
         assert_eq!(frozen.frames, [1, 4]);
         assert_eq!(
             frozen.config["channel_mapping"]["assignments"][0],
@@ -1200,8 +1217,9 @@ mod tests {
         wrong
             .assignments
             .push(ChannelAssignment::Chart { wav_channel: 2 });
-        assert!(freeze(&tx, &root, 1, None, original.info(), &wrong, &|| false).is_err());
-        let frozen = freeze(&tx, &root, 1, None, original.info(), &request(), &|| false).unwrap();
+        assert!(freeze(&tx, &root, 1, None, original.info(), &wrong, &Ok(None), &|| false).is_err());
+        let frozen = freeze(&tx, &root, 1, None, original.info(), &request(), &Ok(None), &|| false)
+            .unwrap();
         tx.commit().unwrap();
         let result = prepare(&db, ids(), &mut original, frozen, &|| false);
         assert!(matches!(result, Err(("IMPORT_FORMAT_UNSUPPORTED", _))));
@@ -1209,7 +1227,8 @@ mod tests {
         let storage = Connection::open(&db).unwrap();
         storage.pragma_update(None, "user_version", 3).unwrap();
         let tx = config.unchecked_transaction().unwrap();
-        let frozen = freeze(&tx, &root, 1, None, original.info(), &request(), &|| false).unwrap();
+        let frozen = freeze(&tx, &root, 1, None, original.info(), &request(), &Ok(None), &|| false)
+            .unwrap();
         tx.commit().unwrap();
         let prepared = prepare(&db, ids(), &mut original, frozen, &|| false).unwrap();
         let (receipt, _) = prepared.commit(&|| false, || Ok(())).unwrap();
