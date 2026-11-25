@@ -82,6 +82,12 @@ struct RpcHarness {
 
 impl RpcHarness {
     fn new(db_path: &Path, data_dir: &Path) -> Self {
+        let mut rpc = Self::start(db_path, data_dir);
+        rpc.login();
+        rpc
+    }
+
+    fn start(db_path: &Path, data_dir: &Path) -> Self {
         let (send, receiver) = mpsc::channel();
         let (reply, replies) = mpsc::channel();
         let (finished, done) = mpsc::channel();
@@ -113,7 +119,7 @@ impl RpcHarness {
             serve(backend, output, server_resources, windows);
             let _ = finished.send(());
         });
-        let mut rpc = Self {
+        Self {
             send,
             replies,
             server: Some(server),
@@ -123,13 +129,15 @@ impl RpcHarness {
             resources,
             gate,
             layout,
-        };
-        let auth = rpc.ok(
+        }
+    }
+
+    fn login(&mut self) {
+        let auth = self.ok(
             "auth.login",
             json!({"username":"fixture","password":"fixture-pass","role":"Engineer"}),
         );
         assert_eq!(auth["role"], "工程师");
-        rpc
     }
 
     fn dispatch(&mut self, method: &str, params: Value) -> u64 {
@@ -312,8 +320,82 @@ impl Fixture {
     }
 }
 
+fn assert_fresh_develop_session(rpc: &mut RpcHarness) {
+    assert_eq!(rpc.ok("test.today_statistics", json!({}))["total"], 0);
+    assert_eq!(rpc.ok("runs.history", json!({"config_ids":[CONFIG]}))["available"], true);
+    assert!(rpc.ok("devices.channel_workbench_get", json!({})).is_object());
+    #[cfg(feature = "production-audio")]
+    assert_eq!(rpc.ok("develop.analysis_status", json!({}))["phase"], "idle");
+    assert!(rpc.ok("config.package_picker_ticket", json!({}))["ticket"].is_string());
+}
+
 #[test]
-fn develop_system_status_advertises_configuration_packages() {
+fn status_detects_a_develop_database_installed_after_startup() {
+    let fixture = Fixture::new(true);
+    let installed = fixture.data_dir.join("jingchen.db");
+    let runs = fixture.data_dir.join("run_v2.db");
+    let mut rpc = RpcHarness::start(&installed, &fixture.data_dir);
+    assert_eq!(rpc.ok("system.status", json!({}))["database"]["ready"], false);
+    assert!(!runs.exists());
+    std::fs::rename(&fixture.db_path, &installed).unwrap();
+
+    let status = rpc.ok("system.status", json!({}));
+    assert_eq!(status["database"]["schema"], "develop");
+    #[cfg(feature = "production-audio")]
+    assert_eq!(status["recording"]["phase"], "idle");
+    assert!(runs.is_file());
+    rpc.login();
+    assert_fresh_develop_session(&mut rpc);
+}
+
+#[test]
+fn login_detects_a_develop_database_installed_after_startup_without_status() {
+    let fixture = Fixture::new(true);
+    let installed = fixture.data_dir.join("jingchen.db");
+    let runs = fixture.data_dir.join("run_v2.db");
+    let mut rpc = RpcHarness::start(&installed, &fixture.data_dir);
+    // Synchronize with serve's entry without refreshing database status.
+    rpc.ok("auth.logout", json!({}));
+    assert!(!runs.exists());
+    std::fs::rename(&fixture.db_path, &installed).unwrap();
+
+    rpc.login();
+    assert_fresh_develop_session(&mut rpc);
+    assert!(runs.is_file());
+}
+
+#[test]
+fn status_retries_develop_bootstrap_after_a_transient_storage_error() {
+    let fixture = Fixture::new(true);
+    let data = fixture.data_dir.join("separate-data");
+    std::fs::write(&data, b"temporary obstruction").unwrap();
+    let mut rpc = RpcHarness::start(&fixture.db_path, &data);
+    let status = rpc.ok("system.status", json!({}));
+    assert_eq!(status["database"]["schema"], "develop");
+    std::fs::remove_file(&data).unwrap();
+    rpc.ok("system.status", json!({}));
+    assert!(data.join("run_v2.db").is_file());
+}
+
+#[test]
+fn status_does_not_switch_database_modes_during_a_session() {
+    let fixture = Fixture::new(false);
+    let mut rpc = fixture.rpc();
+    Connection::open(&fixture.db_path).unwrap()
+        .execute_batch("CREATE TABLE managed_audio_input_table(hardware_id INTEGER PRIMARY KEY);")
+        .unwrap();
+
+    let runs = fixture.data_dir.join("run_v2.db");
+    assert_eq!(rpc.ok("system.status", json!({}))["database"]["schema"], "develop");
+    assert!(!runs.exists());
+    rpc.error("devices.channel_workbench_get", json!({}), "METHOD_NOT_FOUND");
+    rpc.ok("auth.logout", json!({}));
+    rpc.ok("system.status", json!({}));
+    assert!(runs.is_file());
+}
+
+#[test]
+fn develop_configuration_packages_round_trip_through_rpc() {
     let dir = tempfile::tempdir().unwrap();
     let db_path = dir.path().join("jingchen.db");
     let db = Connection::open(&db_path).unwrap();
@@ -323,12 +405,28 @@ fn develop_system_status_advertises_configuration_packages() {
         .unwrap();
     configure_auth(&db);
     drop(db);
-    let status = RpcHarness::new(&db_path, dir.path()).ok("system.status", json!({}));
+    let data_dir = dir.path().canonicalize().unwrap();
+    let mut rpc = RpcHarness::new(&db_path, &data_dir);
+    let status = rpc.ok("system.status", json!({}));
     assert_eq!(status["database"]["schema"], "develop");
     assert_eq!(status["database"]["ready"], true);
     for capability in ["config_package_import", "config_package_golden_export", "config_package_ai"] {
         assert_eq!(status["capabilities"][capability], true, "{capability}");
     }
+    let ticket = rpc.ok("config.package_picker_ticket", json!({}))["ticket"].clone();
+    let package = data_dir.join("config.dy");
+    assert_eq!(rpc.ok("config.export", json!({"config_id":"1","target_path":package,"ticket":ticket}))["cancelled"], false);
+    Connection::open(&db_path).unwrap()
+        .execute("UPDATE test_config_table SET config_name='Local config'", []).unwrap();
+    let preview = rpc.ok("config.package_open_import", json!({"source_path":package,"ticket":ticket}));
+    assert_eq!(preview["config_id"], Value::Null);
+    let current = rpc.ok("config.package_status", json!({"token":preview["token"]}));
+    assert_eq!(current["revision"], preview["revision"]);
+    let result = rpc.ok("config.package_apply", json!({
+        "token":preview["token"], "revision":current["revision"], "action":"create", "ai_action":"clear"
+    }));
+    assert_eq!(result["status"], "created");
+    rpc.ok("config.package_release", json!({"token":preview["token"]}));
 }
 
 #[cfg(feature = "production-audio")]
@@ -1075,22 +1173,7 @@ fn init_capture_fixture(fixture: &Fixture, hardware_id: &Value, record_seconds: 
         ALTER TABLE test_config_ai_binding_table ADD COLUMN timeout_ms INTEGER;",
     )
     .unwrap();
-    let runs = Connection::open(fixture.data_dir.join("run_v2.db")).unwrap();
-    runs.execute_batch("PRAGMA application_id=1245924688; PRAGMA user_version=3;
-        CREATE TABLE run (run_id TEXT PRIMARY KEY, ingress_kind TEXT, trigger_source TEXT, config_id INTEGER,
-            hardware_id INTEGER, imported_expected_frame_count INTEGER, imported_source_identity TEXT, imported_source_path TEXT,
-            causal_revision INTEGER, config_snapshot_json TEXT, hardware_snapshot_json TEXT,
-            calibration_snapshot_json TEXT, current_trace_json TEXT, state TEXT, judgment TEXT, judgment_source TEXT,
-            fault_type TEXT, manual_judgment_revision INTEGER, judged_at TEXT, terminal_code TEXT,
-            terminal_summary TEXT, accepted_at TEXT, terminal_at TEXT, updated_at TEXT);
-        CREATE TABLE audio (audio_id TEXT PRIMARY KEY,save_job_id TEXT UNIQUE,run_id TEXT UNIQUE,
-            source_kind TEXT,source_identity TEXT,content_revision INTEGER,final_path TEXT COLLATE NOCASE UNIQUE,
-            container_format TEXT CHECK(container_format IN ('WAV_PCM','WAV_IEEE_FLOAT')), sample_rate_hz INTEGER,
-            channel_count INTEGER,frame_count INTEGER,duration_ms INTEGER,byte_size INTEGER,closed_verified_at TEXT,created_at TEXT);
-        CREATE TABLE analysis_attempt(attempt_id TEXT PRIMARY KEY,run_id TEXT,audio_id TEXT,attempt_kind TEXT,
-            state TEXT,judgment TEXT,result_payload_json TEXT,error_code TEXT,error_summary TEXT,queued_at TEXT,
-            started_at TEXT,terminal_at TEXT,updated_at TEXT);
-        CREATE UNIQUE INDEX uq_attempt_initial_per_run ON analysis_attempt(run_id) WHERE attempt_kind='INITIAL';").unwrap();
+    develop_capture_store::ensure_initialized(&fixture.data_dir.join("run_v2.db")).unwrap();
 }
 
 #[cfg(feature = "production-audio")]

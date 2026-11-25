@@ -404,6 +404,93 @@ impl<'a> EncodedAcceptance<'a> {
     }
 }
 
+/// Bootstrap only a missing run database. Existing entries belong to the
+/// operator; the store's normal open paths validate them without replacing them.
+pub(crate) fn ensure_initialized(db_path: &Path) -> Result<()> {
+    use std::io::ErrorKind;
+
+    if !is_absolute_file_path(db_path) {
+        return Err(invalid("运行数据库需要绝对路径"));
+    }
+    match fs::symlink_metadata(db_path) {
+        Ok(_) => return Ok(()),
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        Err(error) => return Err(db_error(error)),
+    }
+
+    let parent = db_path.parent().ok_or_else(|| invalid("运行数据库需要绝对路径"))?;
+    let metadata = match fs::symlink_metadata(parent) {
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            fs::create_dir_all(parent).map_err(db_error)?;
+            fs::symlink_metadata(parent)
+        }
+        result => result,
+    }.map_err(db_error)?;
+    if !metadata.is_dir() || metadata.file_type().is_symlink() {
+        return Err(db_error("运行数据库父路径并非普通目录"));
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(db_error("运行数据库父路径并非普通目录"));
+        }
+    }
+
+    let staging = tempfile::Builder::new()
+        .prefix("run_v2.db.")
+        .suffix(".tmp")
+        .tempfile_in(parent)
+        .map_err(db_error)?;
+    let conn = Connection::open_with_flags(
+        staging.path(),
+        OpenFlags::SQLITE_OPEN_READ_WRITE
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX
+            | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    ).map_err(db_error)?;
+    conn.execute_batch(include_str!("develop_run_schema_v3.sql")).map_err(db_error)?;
+    if schema_version(&conn).map_err(schema_error)? != 3 {
+        return Err(("CAPTURE_STORE_SCHEMA", "新运行数据库必须为版本 3".into()));
+    }
+    conn.close().map_err(|(_, error)| db_error(error))?;
+    staging.as_file().sync_all().map_err(db_error)?;
+    // Close the file handle before moving it on Windows, but retain the
+    // TempPath to clean up staging on either a race or a failed publish.
+    let staging = staging.into_temp_path();
+    match publish_new_database(&staging, db_path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == ErrorKind::AlreadyExists => Ok(()),
+        Err(error) => Err(db_error(error)),
+    }
+}
+
+#[cfg(windows)]
+fn publish_new_database(staging: &Path, target: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        MoveFileExW, SetFileAttributesW, FILE_ATTRIBUTE_NORMAL, MOVEFILE_WRITE_THROUGH,
+    };
+
+    let wide_path = |path: &Path| path.as_os_str().encode_wide().chain(Some(0)).collect::<Vec<_>>();
+    let source = wide_path(staging);
+    let destination = wide_path(target);
+    // SAFETY: both paths are NUL-terminated and valid for the calls. Omitting
+    // MOVEFILE_REPLACE_EXISTING makes a competing publisher safe.
+    if unsafe {
+        SetFileAttributesW(source.as_ptr(), FILE_ATTRIBUTE_NORMAL) == 0
+            || MoveFileExW(source.as_ptr(), destination.as_ptr(), MOVEFILE_WRITE_THROUGH) == 0
+    } {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn publish_new_database(staging: &Path, target: &Path) -> std::io::Result<()> {
+    fs::hard_link(staging, target)
+}
+
 pub(crate) struct CaptureStore<'path> {
     db_path: &'path Path,
 }
@@ -887,6 +974,79 @@ pub(crate) mod tests {
     const AUDIO_B: &str = "12345678-1234-4321-8234-123456782002";
     const SAVE_A: &str = "12345678-1234-4321-8234-123456783001";
     const SAVE_B: &str = "12345678-1234-4321-8234-123456783002";
+
+    #[test]
+    fn bootstrap_creates_schema_v3_in_missing_parent_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("new/data/run_v2.db");
+        assert!(crate::develop_run_history::open_read_only(&path).unwrap().is_none());
+        assert!(!path.parent().unwrap().exists());
+        ensure_initialized(&path).unwrap();
+        let conn = crate::develop_run_history::open_read_only(&path).unwrap().unwrap();
+        assert_eq!(conn.pragma_query_value(None, "application_id", |r| r.get::<_, i64>(0)).unwrap(), 1245924688);
+        assert_eq!(conn.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0)).unwrap(), 3);
+        assert_eq!(schema_version(&conn).unwrap(), 3);
+        let store = CaptureStore::new(&path);
+        store.check_encoding(WavEncoding::Pcm).unwrap();
+        store.check_encoding(WavEncoding::IeeeFloat).unwrap();
+        assert_eq!(fs::read_dir(path.parent().unwrap()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn bootstrap_preserves_existing_runs_and_other_existing_targets() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("run_v2.db");
+        ensure_initialized(&path).unwrap();
+        CaptureStore::new(&path).accept(&accepted(dir.path(), RUN_A, WavEncoding::Pcm)).unwrap();
+        let before = fs::read(&path).unwrap();
+        ensure_initialized(&path).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), before);
+
+        let existing_dir = dir.path().join("directory");
+        fs::create_dir(&existing_dir).unwrap();
+        ensure_initialized(&existing_dir).unwrap();
+        assert!(existing_dir.is_dir());
+        let unknown_file = dir.path().join("unknown.db");
+        fs::write(&unknown_file, b"existing unknown format").unwrap();
+        ensure_initialized(&unknown_file).unwrap();
+        assert_eq!(fs::read(unknown_file).unwrap(), b"existing unknown format");
+    }
+
+    #[test]
+    fn bootstrap_rejects_relative_paths_and_non_directory_parents() {
+        assert_eq!(ensure_initialized(Path::new("run_v2.db")).unwrap_err().0, "CAPTURE_STORE_ARGUMENT");
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("file");
+        fs::write(&file, b"untouched").unwrap();
+        assert_eq!(ensure_initialized(&file.join("run_v2.db")).unwrap_err().0, "CAPTURE_STORE_DATABASE");
+        assert_eq!(fs::read(file).unwrap(), b"untouched");
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn bootstrap_never_follows_a_link_at_the_target_or_parent() {
+        #[cfg(unix)]
+        use std::os::unix::fs::symlink as symlink_dir;
+        #[cfg(windows)]
+        use std::os::windows::fs::symlink_dir;
+
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        fs::create_dir(&real).unwrap();
+        let link = dir.path().join("link");
+        if let Err(error) = symlink_dir(&real, &link) {
+            #[cfg(windows)]
+            if error.raw_os_error() == Some(1314) {
+                eprintln!("symlink test requires Windows developer mode or symlink privilege");
+                return;
+            }
+            panic!("cannot create fixture symlink: {error}");
+        }
+        ensure_initialized(&link).unwrap();
+        assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+        assert_eq!(ensure_initialized(&link.join("run_v2.db")).unwrap_err().0, "CAPTURE_STORE_DATABASE");
+        assert!(!real.join("run_v2.db").exists());
+    }
 
     pub(crate) fn fixture(version: i64) -> (tempfile::TempDir, PathBuf, Connection) {
         let directory = tempfile::tempdir().unwrap();

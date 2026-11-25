@@ -84,6 +84,53 @@
   ${EndIf}
 !macroend
 
+; Inline in the install hook: only grant access to the app's mutable data.
+!macro jcPrepareDataDirectory
+  Push $0
+  Push $1
+  System::Call 'kernel32::GetFileAttributesW(w "$INSTDIR\data")i.r0?e'
+  Pop $1
+  ${If} $0 = -1
+    ${If} $1 <> 2
+    ${AndIf} $1 <> 3
+      Goto jc_data_dir_failed
+    ${EndIf}
+  ${Else}
+    IntOp $1 $0 & 0x410 ; DIRECTORY | REPARSE_POINT
+    ${If} $1 <> 0x10
+      Goto jc_data_dir_failed
+    ${EndIf}
+  ${EndIf}
+
+  ClearErrors
+  CreateDirectory "$INSTDIR\data"
+  IfErrors jc_data_dir_failed
+  System::Call 'kernel32::GetFileAttributesW(w "$INSTDIR\data")i.r0?e'
+  Pop $1
+  IntOp $1 $0 & 0x410
+  ${If} $1 <> 0x10
+    Goto jc_data_dir_failed
+  ${EndIf}
+  ${If} $installMode == "all"
+    nsExec::ExecToStack '"$SYSDIR\icacls.exe" "$INSTDIR\data" /grant "*S-1-5-32-545:(OI)(CI)M"'
+    Pop $0
+    Pop $1
+    ${If} $0 != "0"
+      Goto jc_data_dir_failed
+    ${EndIf}
+  ${EndIf}
+  Goto jc_data_dir_ok
+  jc_data_dir_failed:
+    Pop $1
+    Pop $0
+    MessageBox MB_OK|MB_ICONSTOP "无法设置数据目录写入权限。请检查安装目录中的 data 权限后重试。" /SD IDOK
+    SetErrorLevel 2
+    Quit
+  jc_data_dir_ok:
+    Pop $1
+    Pop $0
+!macroend
+
 ; The payload's uninstaller and builder registration already exist here.
 ; Publish the marker last, only after both binding values were stored.
 !macro customInstall
@@ -115,6 +162,7 @@
   IfErrors jc_record_binding_failed
   WriteRegStr SHELL_CONTEXT "${UNINSTALL_REGISTRY_KEY}" "JingchenPreservesRecordingData" "1"
   IfErrors jc_record_binding_failed
+  !insertmacro jcPrepareDataDirectory
   Pop $3
   Pop $2
   Pop $1

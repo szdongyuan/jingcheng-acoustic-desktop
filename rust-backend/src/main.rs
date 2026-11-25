@@ -426,10 +426,14 @@ struct Backend {
     user: Option<(String, String)>,
 }
 
+fn detect_develop_configuration(db_path: &Path) -> Result<bool, String> {
+    database::open_configuration(db_path, true)
+        .and_then(|db| database::uses_managed_audio_input(&db))
+}
+
 impl Backend {
     fn database_status(&self) -> Value {
-        match database::open_configuration(&self.db_path, true)
-            .and_then(|db| database::uses_managed_audio_input(&db)) {
+        match detect_develop_configuration(&self.db_path) {
             Ok(true) => json!({"path":self.db_path.to_string_lossy(),"ready":true,"schema":"develop"}),
             Ok(false) => json!({"path":self.db_path.to_string_lossy(),"ready":true}),
             Err(error) => json!({"path":self.db_path.to_string_lossy(),"ready":false,"error":error}),
@@ -1474,6 +1478,8 @@ fn develop_method_available(method: &str) -> bool {
         | "test.config_choices" | "test.restore_config_selection"
         | "config.list" | "config.get" | "config.create" | "config.rename" | "config.update_timing"
         | "config.delete_prepare" | "config.delete" | "config.delete_status"
+        | "config.export" | "config.package_picker_ticket" | "config.package_open_import"
+        | "config.package_status" | "config.package_apply" | "config.package_release"
         | "config.input_status" | "config.update_input" | "config.update_develop_global"
         | "config.output_status" | "config.update_output"
         | "config.plc_status" | "config.update_plc"
@@ -2537,30 +2543,44 @@ fn main() {
     serve(backend, output, resources, #[cfg(windows)] windows);
 }
 
+#[cfg(windows)]
+fn initialize_develop_runtime(
+    db_path: &Path,
+    data_dir: &Path,
+    run_db: &Path,
+    resources: &Arc<RuntimeResources>,
+    initialized: &mut bool,
+) {
+    if *initialized {
+        return;
+    }
+    let bootstrap = develop_capture_store::ensure_initialized(run_db);
+    let replay = resources.begin(Work::DatabaseRead).and_then(|_lease| {
+        develop_channel_workbench::replay_on_startup(db_path, data_dir)
+    });
+    *initialized = bootstrap.is_ok() && replay.is_ok();
+    for (code, message) in [bootstrap, replay].into_iter().filter_map(Result::err) {
+        eprintln!("{code}: {message}");
+    }
+}
+
 fn serve(
     mut backend: Backend,
     output: SharedOutput,
     resources: Arc<RuntimeResources>,
     #[cfg(windows)] windows: WindowsRpcContext,
 ) {
-    let develop_configuration = database::open_test_config_choices(&backend.db_path)
-        .and_then(|db| database::uses_managed_audio_input(&db))
-        .unwrap_or(false);
+    let mut develop_configuration = detect_develop_configuration(&backend.db_path).unwrap_or(false);
+    #[cfg(windows)]
+    let mut develop_initialized = false;
     #[cfg(windows)]
     let WindowsRpcContext { input, wake_handle, input_closed, develop_data_dir, device_write_gate, read_epoch, limit_layout } = windows;
     #[cfg(windows)]
-    if develop_configuration {
-        let replay = resources.begin(Work::DatabaseRead).and_then(|_lease| {
-            develop_channel_workbench::replay_on_startup(&backend.db_path, &develop_data_dir)
-        });
-        if let Err((code, message)) = replay {
-            // Preserve the recovery journal. Inventory and acquisition retry
-            // and surface the error if the underlying fault persists.
-            eprintln!("{code}: {message}");
-        }
-    }
-    #[cfg(windows)]
     let develop_run_db = develop_data_dir.join("run_v2.db");
+    #[cfg(windows)]
+    if develop_configuration {
+        initialize_develop_runtime(&backend.db_path, &develop_data_dir, &develop_run_db, &resources, &mut develop_initialized);
+    }
     let mut workers: Vec<(thread::JoinHandle<()>, Arc<ExportControl>)> = Vec::new();
     #[cfg(windows)]
     let mut device_workers: Vec<thread::JoinHandle<()>> = Vec::new();
@@ -5436,6 +5456,21 @@ fn serve(
             #[cfg(not(windows))]
             return backend.call(method, &params);
         })();
+        // The login has revoked the previous session. Choose the mode for
+        // this new one after dropping its synchronous database lease.
+        if method == "auth.login" && result.is_ok() {
+            if let Ok(is_develop) = detect_develop_configuration(&backend.db_path) {
+                if is_develop != develop_configuration {
+                    develop_configuration = is_develop;
+                    #[cfg(windows)]
+                    { develop_initialized = false; }
+                }
+                #[cfg(windows)]
+                if develop_configuration {
+                    initialize_develop_runtime(&backend.db_path, &develop_data_dir, &develop_run_db, &resources, &mut develop_initialized);
+                }
+            }
+        }
         #[cfg(windows)]
         if matches!(method, "auth.login" | "auth.logout") {
             golden_editor.clear();
@@ -5462,6 +5497,20 @@ fn serve(
         }
         if method == "system.status" {
             if let Ok(status) = &mut result {
+                // Do not change the routing of a live session or infer mode
+                // from an unavailable database or a cached status response.
+                if backend.user.is_none() && status["database"]["cached"] != true && status["database"]["ready"] == true {
+                    let is_develop = status["database"]["schema"] == "develop";
+                    if is_develop != develop_configuration {
+                        develop_configuration = is_develop;
+                        #[cfg(windows)]
+                        { develop_initialized = false; }
+                    }
+                    #[cfg(windows)]
+                    if develop_configuration {
+                        initialize_develop_runtime(&backend.db_path, &develop_data_dir, &develop_run_db, &resources, &mut develop_initialized);
+                    }
+                }
                 #[cfg(windows)]
                 {
                     let phase = recording.runtime_phase();

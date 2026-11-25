@@ -99,6 +99,12 @@ test('NSIS leaves running processes and recording data intact', { skip: process.
       'Function .onInit', '  ReadEnvStr $hasPerMachineInstallation "JINGCHEN_TEST_MACHINE"',
       '  StrCpy $installMode "CurrentUser"', `  StrCpy $INSTDIR ${nsisPath(installRoot)}`,
       '  StrCmp "compile-only" "never" 0 +2', '  Call NeverCalledCompileOnly',
+      '  ${GetParameters} $0', '  ClearErrors', '  ${GetOptions} $0 "--prepare-data" $1',
+      '  ${IfNot} ${Errors}',
+      '    ReadEnvStr $INSTDIR "JINGCHEN_TEST_ROOT"',
+      '    ReadEnvStr $installMode "JINGCHEN_TEST_INSTALL_MODE"',
+      '    !insertmacro jcPrepareDataDirectory',
+      '    SetErrorLevel 0', '    Quit', '  ${EndIf}',
       '  ${GetParameters} $0', '  ClearErrors', '  ${GetOptions} $0 "--verify-binding" $1',
       '  ${IfNot} ${Errors}',
       '    ReadEnvStr $0 "JINGCHEN_TEST_REGISTERED"', '    ReadEnvStr $1 "JINGCHEN_TEST_RECORDED"',
@@ -127,6 +133,44 @@ test('NSIS leaves running processes and recording data intact', { skip: process.
   }
   const install = () => run(installer, ['/S']).status;
   const uninstall = (...args) => run(uninstaller, ['/S', ...args, `_?=${root}`], { windowsVerbatimArguments: true }).status;
+
+  const prepareData = (target, mode = 'CurrentUser') => run(installer, ['/S', '--prepare-data'], {
+    env: { ...process.env, JINGCHEN_TEST_ROOT: target, JINGCHEN_TEST_INSTALL_MODE: mode },
+  }).status;
+  const icacls = path.join(process.env.SystemRoot, 'System32', 'icacls.exe');
+  const acl = target => {
+    const saved = path.join(root, 'acl.txt');
+    const exported = run(icacls, [target, '/save', saved]);
+    assert.equal(exported.status, 0, exported.stdout + exported.stderr);
+    return fs.readFileSync(saved, 'utf16le').split(/\r?\n/)[1];
+  };
+  const freshRoot = path.join(root, 'fresh');
+  const freshData = path.join(freshRoot, 'data');
+  assert.equal(prepareData(freshRoot), 0);
+  assert.ok(fs.lstatSync(freshData).isDirectory(), 'per-user install creates a missing data directory');
+  const userAcl = acl(path.join(installRoot, 'data'));
+  assert.equal(prepareData(installRoot), 0, 'per-user upgrade accepts existing data');
+  assert.equal(acl(path.join(installRoot, 'data')), userAcl, 'per-user upgrade leaves permissions unchanged');
+  checkBusinessFiles();
+
+  fs.rmdirSync(freshData);
+  fs.writeFileSync(freshData, 'not a directory');
+  assert.equal(prepareData(freshRoot), 2, 'a data file is not replaced');
+  assert.equal(fs.readFileSync(freshData, 'utf8'), 'not a directory');
+  fs.unlinkSync(freshData);
+  fs.symlinkSync(externalRoot, freshData, 'junction');
+  try {
+    const externalAcl = acl(externalRoot);
+    assert.equal(prepareData(freshRoot, 'all'), 2, 'a data junction is not granted permissions');
+    assert.equal(acl(externalRoot), externalAcl);
+    checkBusinessFiles();
+  } finally {
+    fs.unlinkSync(freshData);
+  }
+  const parentAcl = acl(freshRoot);
+  assert.equal(prepareData(freshRoot, 'all'), 0, 'machine install grants access to its data directory');
+  assert.match(acl(freshData), /\(A;OICI;0x1301bf;;;(?:BU|S-1-5-32-545)\)/i, 'inheritable Users Modify ACE');
+  assert.equal(acl(freshRoot), parentAcl, 'permission grant is scoped to data');
 
   const command = `"${path.join(installRoot, uninstallFilename)}" /currentuser`;
   const recordedDigest = hashes(installRoot, [uninstallFilename])[0].toUpperCase();

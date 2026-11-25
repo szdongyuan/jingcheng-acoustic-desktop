@@ -58,9 +58,9 @@ impl FrozenTorqueConfig {
         };
         let offset = parse_enabled_offset(&text)?;
         let mut rules = Vec::new();
-        if table_exists(conn, RULES_TABLE).map_err(read_error)? {
+        if let Some((rule_type, match_value, _)) = rule_read_columns(conn).map_err(read_error)? {
             let mut stmt = conn
-                .prepare("SELECT rule_type, match_value, torque_value FROM main.torque_rule_table ORDER BY id ASC")
+                .prepare(&format!("SELECT {rule_type}, {match_value}, torque_value FROM main.torque_rule_table ORDER BY id ASC"))
                 .map_err(read_error)?;
             let mut rows = stmt.query([]).map_err(read_error)?;
             while let Some(row) = rows.next().map_err(read_error)? {
@@ -93,7 +93,9 @@ fn enabled_raw_offset(
     conn: &Connection,
     plc_id: i64,
 ) -> std::result::Result<Option<String>, String> {
-    if !table_exists(conn, CONFIG_TABLE).map_err(read_error)? {
+    if !table_exists(conn, CONFIG_TABLE).map_err(read_error)?
+        || !has_column(&table_columns(conn, CONFIG_TABLE).map_err(read_error)?, "torque_offset")
+    {
         return Ok(None);
     }
     conn.query_row(
@@ -205,27 +207,24 @@ pub(crate) fn config_get(path: &Path, params: &Value) -> Result<Value> {
         .transaction_with_behavior(TransactionBehavior::Deferred)
         .map_err(db_error)?;
     require_plc_exists(&tx, plc_id)?;
-    if !table_exists(&tx, CONFIG_TABLE).map_err(db_error)? {
-        tx.commit().map_err(db_error)?;
-        return Ok(json!({"plc_id": plc_id.to_string(), "enabled": false, "torque_offset": null, "updated_time": null}));
-    }
-    let row = tx
-        .query_row(
-            "SELECT torque_offset, enabled, updated_time FROM main.plc_torque_config_table WHERE plc_id = ?1",
+    let columns = if table_exists(&tx, CONFIG_TABLE).map_err(db_error)? {
+        table_columns(&tx, CONFIG_TABLE).map_err(db_error)?
+    } else {
+        Vec::new()
+    };
+    let row = if has_column(&columns, "torque_offset") {
+        let updated_time = updated_time_column(&columns);
+        tx.query_row(
+            &format!("SELECT torque_offset, enabled, {updated_time} FROM main.plc_torque_config_table WHERE plc_id = ?1"),
             [plc_id],
-            |row| {
-                Ok((
-                    row.get::<_, Option<String>>(0)?,
-                    row.get::<_, i64>(1)?,
-                    row.get::<_, String>(2)?,
-                ))
-            },
-        )
-        .optional()
-        .map_err(db_error)?;
+            |row| Ok((row.get::<_, Option<String>>(0)?, row.get::<_, i64>(1)?, row.get::<_, String>(2)?)),
+        ).optional().map_err(db_error)?
+    } else {
+        None
+    };
     tx.commit().map_err(db_error)?;
     let (torque_offset, enabled, updated_time) = match row {
-        Some((offset, enabled, updated)) => (offset, enabled == 1, Some(updated)),
+        Some((offset, enabled, updated)) => (offset, enabled == 1, (!updated.is_empty()).then_some(updated)),
         None => (None, false, None),
     };
     Ok(json!({
@@ -317,15 +316,15 @@ pub(crate) fn rules_list(path: &Path) -> Result<Value> {
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Deferred)
         .map_err(db_error)?;
-    if !table_exists(&tx, RULES_TABLE).map_err(db_error)? {
+    let Some((rule_type, match_value, updated_time)) = rule_read_columns(&tx).map_err(db_error)? else {
         tx.commit().map_err(db_error)?;
         return Ok(json!({"rules": []}));
-    }
+    };
     let mut stmt = tx
-        .prepare(
-            "SELECT id, rule_type, match_value, torque_value, updated_time
-             FROM main.torque_rule_table ORDER BY rule_type ASC, match_value ASC, id ASC",
-        )
+        .prepare(&format!(
+            "SELECT id, {rule_type}, {match_value}, torque_value, {updated_time}
+             FROM main.torque_rule_table ORDER BY {rule_type} ASC, {match_value} ASC, id ASC",
+        ))
         .map_err(db_error)?;
     let mut rows = stmt.query([]).map_err(db_error)?;
     let mut rules = Vec::new();
@@ -447,14 +446,61 @@ pub(crate) fn rule_delete(path: &Path, params: &Value) -> Result<Value> {
 }
 
 fn ensure_schema(tx: &Transaction<'_>) -> Result<()> {
-    tx.execute_batch(
-        "CREATE TABLE IF NOT EXISTS main.plc_torque_config_table (
-            plc_id INTEGER NOT NULL PRIMARY KEY,
-            torque_offset TEXT,
-            enabled INTEGER NOT NULL DEFAULT 0,
-            updated_time TEXT NOT NULL DEFAULT ''
-        );
-        CREATE TABLE IF NOT EXISTS main.torque_rule_table (
+    if !table_exists(tx, CONFIG_TABLE).map_err(db_error)? {
+        tx.execute_batch(
+            "CREATE TABLE main.plc_torque_config_table (
+                plc_id INTEGER NOT NULL PRIMARY KEY,
+                torque_offset TEXT,
+                enabled INTEGER NOT NULL DEFAULT 0,
+                updated_time TEXT NOT NULL DEFAULT ''
+            );",
+        ).map_err(db_error)?;
+    } else {
+        let columns = table_columns(tx, CONFIG_TABLE).map_err(db_error)?;
+        if !has_column(&columns, "torque_offset") {
+            tx.execute_batch("ALTER TABLE main.plc_torque_config_table ADD COLUMN torque_offset TEXT;")
+                .map_err(db_error)?;
+        }
+        if !has_column(&columns, "updated_time") {
+            tx.execute_batch("ALTER TABLE main.plc_torque_config_table ADD COLUMN updated_time TEXT NOT NULL DEFAULT '';")
+                .map_err(db_error)?;
+        }
+    }
+
+    if !table_exists(tx, RULES_TABLE).map_err(db_error)? {
+        create_rule_table(tx, RULES_TABLE).map_err(db_error)?;
+    } else {
+        let columns = table_columns(tx, RULES_TABLE).map_err(db_error)?;
+        if !has_current_rule_columns(&columns) {
+            // Keep the smallest ID when legacy keys collide after trimming.
+            tx.execute_batch("DROP TABLE IF EXISTS main.torque_rule_table__migrating;")
+                .map_err(db_error)?;
+            create_rule_table(tx, "torque_rule_table__migrating").map_err(db_error)?;
+            if has_legacy_rule_columns(&columns) {
+                tx.execute_batch(
+                    "INSERT OR IGNORE INTO main.torque_rule_table__migrating
+                        (id, rule_type, match_value, torque_value, updated_time)
+                     SELECT id, lower(trim(match_type)), trim(match_key), torque_value, ''
+                     FROM main.torque_rule_table
+                     WHERE trim(match_type) IN ('model', 'sn') AND trim(match_key) <> ''
+                     ORDER BY id;",
+                ).map_err(db_error)?;
+            }
+            tx.execute_batch(
+                "DROP TABLE main.torque_rule_table;
+                 ALTER TABLE main.torque_rule_table__migrating RENAME TO torque_rule_table;",
+            ).map_err(db_error)?;
+        } else if !has_column(&columns, "updated_time") {
+            tx.execute_batch("ALTER TABLE main.torque_rule_table ADD COLUMN updated_time TEXT NOT NULL DEFAULT '';")
+                .map_err(db_error)?;
+        }
+    }
+    Ok(())
+}
+
+fn create_rule_table(tx: &Transaction<'_>, table: &str) -> rusqlite::Result<()> {
+    tx.execute_batch(&format!(
+        "CREATE TABLE main.{table} (
             id INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
             rule_type TEXT NOT NULL,
             match_value TEXT NOT NULL,
@@ -462,13 +508,49 @@ fn ensure_schema(tx: &Transaction<'_>) -> Result<()> {
             updated_time TEXT NOT NULL DEFAULT '',
             UNIQUE(rule_type, match_value)
         );",
-    )
-    .map_err(db_error)
+    ))
+}
+
+fn table_columns(conn: &Connection, table: &str) -> rusqlite::Result<Vec<String>> {
+    // Only called with the module's fixed table names. A missing table has no rows.
+    let mut stmt = conn.prepare(&format!("PRAGMA main.table_info({table})"))?;
+    let columns = stmt.query_map([], |row| row.get(1))?;
+    columns.collect()
+}
+
+fn has_column(columns: &[String], name: &str) -> bool {
+    columns.iter().any(|column| column == name)
+}
+
+fn updated_time_column(columns: &[String]) -> &'static str {
+    if has_column(columns, "updated_time") { "updated_time" } else { "''" }
+}
+
+fn has_current_rule_columns(columns: &[String]) -> bool {
+    has_column(columns, "rule_type") && has_column(columns, "match_value")
+}
+
+fn has_legacy_rule_columns(columns: &[String]) -> bool {
+    has_column(columns, "match_type") && has_column(columns, "match_key")
+}
+
+fn rule_read_columns(conn: &Connection) -> rusqlite::Result<Option<(&'static str, &'static str, &'static str)>> {
+    if !table_exists(conn, RULES_TABLE)? {
+        return Ok(None);
+    }
+    let columns = table_columns(conn, RULES_TABLE)?;
+    Ok(if has_current_rule_columns(&columns) {
+        Some(("rule_type", "match_value", updated_time_column(&columns)))
+    } else if has_legacy_rule_columns(&columns) {
+        Some(("match_type", "match_key", "''"))
+    } else {
+        None
+    })
 }
 
 fn table_exists(conn: &Connection, table: &str) -> rusqlite::Result<bool> {
     conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+        "SELECT EXISTS(SELECT 1 FROM main.sqlite_master WHERE type='table' AND name=?1)",
         [table],
         |row| row.get(0),
     )
@@ -609,6 +691,98 @@ mod tests {
             _value: bool,
         ) -> std::result::Result<(), String> {
             Ok(())
+        }
+    }
+
+    fn legacy_torque_fixture() -> (tempfile::TempDir, std::path::PathBuf, Connection) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cfg.db");
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch(
+            "CREATE TABLE managed_audio_input_table(hardware_id INTEGER PRIMARY KEY);
+             CREATE TABLE test_config_table(config_id INTEGER PRIMARY KEY, config_name TEXT);
+             CREATE TABLE channel_config_table(channel_config_id INTEGER PRIMARY KEY, config_id INTEGER, channel_index INTEGER);
+             CREATE TABLE test_config_ai_binding_table(config_id INTEGER);
+             CREATE TABLE users_table(user_name TEXT, access_level TEXT, password TEXT);
+             CREATE TABLE plc_table(id INTEGER PRIMARY KEY);
+             INSERT INTO plc_table VALUES(5);
+             CREATE TABLE plc_torque_config_table (
+                plc_id INTEGER NOT NULL PRIMARY KEY, enabled INTEGER NOT NULL DEFAULT 0,
+                match_type TEXT NOT NULL DEFAULT 'model', read_db_number INTEGER, read_byte_offset INTEGER,
+                write_db_number INTEGER, write_byte_offset INTEGER
+             );
+             INSERT INTO plc_torque_config_table VALUES (5,1,'model',2,120,3,124);
+             CREATE TABLE torque_rule_table (
+                id INTEGER NOT NULL PRIMARY KEY, match_type TEXT NOT NULL,
+                match_key TEXT NOT NULL, torque_value REAL NOT NULL
+             );
+             INSERT INTO torque_rule_table VALUES
+                (17,'model',' M-100 ',18.5), (21,'sn','SN-999',24.25);",
+        ).unwrap();
+        (dir, path, db)
+    }
+
+    #[test]
+    fn legacy_torque_reads_do_not_modify_the_database() {
+        let (_dir, path, db) = legacy_torque_fixture();
+        let before = std::fs::read(&path).unwrap();
+        assert_eq!(enabled_offset(&db, 5).unwrap(), None);
+        assert_eq!(FrozenTorqueConfig::load(&db, 5).unwrap(), FrozenTorqueConfig::disabled());
+        assert_eq!(config_get(&path, &json!({"plc_id":"5"})).unwrap(), json!({
+            "plc_id":"5", "enabled":false, "torque_offset":null, "updated_time":null
+        }));
+        assert_eq!(rules_list(&path).unwrap(), json!({"rules":[
+            {"id":17,"rule_type":"model","match_value":" M-100 ","torque_value":18.5,"updated_time":""},
+            {"id":21,"rule_type":"sn","match_value":"SN-999","torque_value":24.25,"updated_time":""}
+        ]}));
+        assert_eq!(std::fs::read(path).unwrap(), before);
+    }
+
+    #[test]
+    fn torque_reads_support_new_offsets_with_legacy_rules_and_no_timestamp() {
+        let (_dir, path, db) = legacy_torque_fixture();
+        db.execute_batch("ALTER TABLE plc_torque_config_table ADD COLUMN torque_offset TEXT;
+            UPDATE plc_torque_config_table SET torque_offset='120';
+            INSERT INTO torque_rule_table VALUES (9,'sn','SN-999',-1), (10,'other','M-100',2);")
+            .unwrap();
+        assert_eq!(config_get(&path, &json!({"plc_id":5})).unwrap(), json!({
+            "plc_id":"5", "enabled":true, "torque_offset":"120", "updated_time":null
+        }));
+        let frozen = FrozenTorqueConfig::load(&db, 5).unwrap();
+        assert_eq!(frozen.offset, Some(120));
+        assert_eq!(lookup_rule(&frozen.rules, "model", Some("M-100")), Some(18.5));
+        assert_eq!(lookup_rule(&frozen.rules, "sn", Some("SN-999")), Some(24.25));
+        assert_eq!(frozen.rules.len(), 2);
+    }
+
+    #[test]
+    fn each_torque_write_can_upgrade_legacy_tables_without_losing_valid_rules() {
+        for first_write in ["config_save", "rule_save", "rule_delete"] {
+            let (_dir, path, db) = legacy_torque_fixture();
+            db.execute_batch("INSERT INTO torque_rule_table VALUES
+                (25,'model','M-100',99), (26,'other','ignored',1), (27,'sn',' ',2);").unwrap();
+            let config = json!({"enabled":true,"torque_offset":"120"});
+            let new_rule = json!({"rule_type":"sn","match_value":"SN-new","torque_value":11.25});
+            match first_write {
+                "config_save" => assert_eq!(config_save(&path, 5, &config, None).unwrap()["saved"], true),
+                "rule_save" => assert!(rule_save(&path, &new_rule).unwrap()["rule"]["id"].as_i64().unwrap() > 21),
+                _ => assert_eq!(rule_delete(&path, &json!({"id":21})).unwrap()["deleted"], true),
+            }
+            let rules = rules_list(&path).unwrap();
+            assert_eq!(rules["rules"][0], json!({
+                "id":17,"rule_type":"model","match_value":"M-100","torque_value":18.5,"updated_time":""
+            }));
+            assert_eq!(rules["rules"].as_array().unwrap().len(), match first_write {
+                "config_save" => 2, "rule_save" => 3, _ => 1,
+            });
+            assert_eq!(db.query_row(
+                "SELECT read_byte_offset FROM plc_torque_config_table WHERE plc_id=5", [], |row| row.get::<_, i64>(0)
+            ).unwrap(), 120);
+            let saved = config_save(&path, 5, &config, None).unwrap();
+            assert!(saved["updated_time"].as_str().is_some_and(|time| !time.is_empty()));
+            assert_eq!(enabled_offset(&db, 5).unwrap(), Some(120));
+            assert_eq!(rule_save(&path, &json!({"rule_type":"model","match_value":"M-100","torque_value":12})).unwrap_err().0,
+                "TORQUE_RULE_CONFLICT");
         }
     }
 
