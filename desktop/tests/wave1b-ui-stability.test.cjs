@@ -623,6 +623,74 @@ test('run cards hand failed analysis to the ACTIVE row and reopen only for a fre
   });
 });
 
+test('run cards read back a completed retry that follows an archived failed attempt', async t => {
+  const advance = useClock(t);
+  const saved = live(1, { phase: 'saved', audio_id: uuid(101) });
+  const failed = { phase: 'failed', run_id: saved.run_id, audio_id: saved.audio_id, attempt_id: uuid(201) };
+  const succeeded = { ...failed, phase: 'succeeded', attempt_id: uuid(202) };
+  const active = entry(1, { state: 'ACTIVE', latest_successful_attempt: null, audio: null });
+  const settled = entry(1, { latest_successful_attempt: { attempt_id: succeeded.attempt_id, audio_matches_run: true } });
+  const retryReadback = Promise.withResolvers();
+  let analysis = { phase: 'idle' };
+  let db = history([active]);
+  let reads = 0;
+  await mount(h(App), { invoke: appBackend({ ...runCardCapabilities, develop_historical_dashboard: false }, method => {
+    if (method === 'develop.capture_status') return captureList(saved);
+    if (method === 'develop.analysis_status') return analysis;
+    if (method === 'runs.history') { reads++; return db; }
+    return fail(method);
+  }) }, async doc => {
+    await login(doc);
+    assert.match(card(doc, saved.run_id).textContent, /待分析/);
+    analysis = failed;
+    await advance(500);
+    assert.match(card(doc, saved.run_id).textContent, /在途记录 · 状态待核对/);
+    const readsBeforeRetry = reads;
+    db = retryReadback.promise;
+    analysis = { ...succeeded, jobs: [failed, succeeded] };
+    await advance(500);
+    assert.equal(reads, readsBeforeRetry + 1, 'a retry that finished between polls triggers a history read');
+    assert.match(card(doc, saved.run_id).textContent, /在途记录 · 状态待核对/, 'an archived retry does not reopen the placeholder');
+    assert.equal(doc.querySelector('.control-panel .status-badge').textContent, '分析已保存');
+    db = history([settled]);
+    await resolve(retryReadback, db);
+    assert.deepEqual(runIds(doc), [saved.run_id]);
+    assert.match(card(doc, saved.run_id).textContent, /通过.*平均声压级/);
+    await advance(500);
+    assert.equal(reads, readsBeforeRetry + 1, 'repeated archive entries do not trigger another history read');
+    assert.equal(doc.querySelector('.control-panel .status-badge').textContent, '分析已保存');
+  });
+});
+
+test('recorder observes every terminal attempt once even when display selects a different job', async t => {
+  const advance = useClock(t);
+  const saved = live(1, { phase: 'saved', audio_id: uuid(101) });
+  const failed = { phase: 'failed', run_id: saved.run_id, audio_id: saved.audio_id, attempt_id: uuid(201) };
+  const succeeded = { ...failed, phase: 'succeeded', attempt_id: uuid(202) };
+  const running = { ...failed, phase: 'running', attempt_id: uuid(203) };
+  let analysis = { phase: 'idle' };
+  const terminalPhases = [];
+  await mount(h(DevelopManualRecorder, { configs: [config], workorder: {}, available: true, analysisSupported: true,
+    onTerminalObservation: ({ phase }) => { if (phase !== 'saved') terminalPhases.push(phase); },
+  }), { invoke: async method => {
+    if (method === 'develop.capture_status') return captureList(saved);
+    if (method === 'develop.analysis_status') return analysis;
+    return fail(method);
+  } }, async doc => {
+    analysis = { ...running, jobs: [failed, failed, succeeded, running] };
+    await advance(500);
+    assert.equal(doc.querySelector('.status-badge').textContent, '分析中');
+    assert.deepEqual(terminalPhases, ['failed', 'succeeded']);
+    const completed = { ...running, phase: 'no_result' };
+    analysis = { ...completed, jobs: [failed, succeeded, completed] };
+    await advance(120);
+    assert.equal(doc.querySelector('.status-badge').textContent, '分析未形成判定');
+    assert.deepEqual(terminalPhases, ['failed', 'succeeded', 'no_result'], 'a lifecycle settlement only notifies once');
+    await advance(500);
+    assert.deepEqual(terminalPhases, ['failed', 'succeeded', 'no_result']);
+  });
+});
+
 test('run cards release only the confirmed-missing pin and let the recorder stop a different selected task', async t => {
   const advance = useClock(t);
   const exactPinned = Promise.withResolvers();

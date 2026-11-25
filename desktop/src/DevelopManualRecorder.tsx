@@ -49,6 +49,7 @@ export type LiveRun = {
 };
 type Lifecycle = LiveRun & { captureObserved?: boolean; settledAtEpoch?: number; analysisAttemptId?: string };
 type ExactHistoryState = 'missing' | 'active' | 'settled';
+type AttemptObservation = 'active' | { terminalAtEpoch: number };
 const liveLabels = {
   pending: '正在提交录音', preparing: phases.preparing, capturing: phases.capturing, saving: phases.saving,
   commit_pending: phases.commit_pending, awaiting_analysis: phases.saved, analyzing: '分析中',
@@ -206,7 +207,7 @@ export function useDevelopCaptureSession({
   const version = useRef(0);
   const captureRequest = useRef(false);
   const latestAnalysisJobs = useRef<AnalysisStatus[]>([]);
-  const observedAttempts = useRef(new Map<string, 'active' | 'terminal'>());
+  const observedAttempts = useRef(new Map<string, AttemptObservation>());
   const wakeCaptureRef = useRef<(delayMs?: number) => void>(() => {});
   const wakeAnalysisRef = useRef<() => void>(() => {});
   const onLiveRunRef = useRef(onLiveRun);
@@ -254,17 +255,27 @@ export function useDevelopCaptureSession({
     setSnapshot(next);
   }
 
-  function settle(run: Lifecycle, stage: 'awaiting_history' | 'reconciling_disappeared', phase?: string): Lifecycle {
-    onTerminalObservationRef.current?.({ runId: run.runId, phase });
-    return { ...run, stage, label: liveLabels[stage], settledAtEpoch: settings.current.historyEpoch + 1 };
+  function observeTerminal(runId: string, phase?: string, attemptId?: string): number {
+    const previous = attemptId ? observedAttempts.current.get(attemptId) : undefined;
+    if (previous && previous !== 'active') return previous.terminalAtEpoch;
+    const terminalAtEpoch = settings.current.historyEpoch + 1;
+    if (attemptId) observedAttempts.current.set(attemptId, { terminalAtEpoch });
+    onTerminalObservationRef.current?.({ runId, phase });
+    return terminalAtEpoch;
+  }
+
+  function settle(run: Lifecycle, stage: 'awaiting_history' | 'reconciling_disappeared', phase?: string, attemptId?: string): Lifecycle {
+    return { ...run, stage, label: liveLabels[stage], settledAtEpoch: observeTerminal(run.runId, phase, attemptId) };
   }
 
   function observeAnalysis(run: Lifecycle, job: AnalysisStatus, freshAttempt = false): Lifecycle {
-    if ((run.stage === 'awaiting_history' && !freshAttempt) || job.phase === 'idle') return run;
+    const terminal = terminalAnalysis.has(job.phase);
+    const differentTerminal = terminal && job.attempt_id && job.attempt_id !== run.analysisAttemptId;
+    if ((run.stage === 'awaiting_history' && !freshAttempt && !differentTerminal) || job.phase === 'idle') return run;
     const audioId = job.audio_id ?? run.audioId;
     const analysisAttemptId = job.attempt_id ?? run.analysisAttemptId;
-    if (terminalAnalysis.has(job.phase)) {
-      return settle({ ...run, audioId, analysisAttemptId }, 'awaiting_history', job.phase);
+    if (terminal) {
+      return settle({ ...run, audioId, analysisAttemptId }, 'awaiting_history', job.phase, job.attempt_id);
     }
     const label = analysisPhases[job.phase];
     if (run.stage === 'analyzing' && run.label === label && run.audioId === audioId && run.analysisAttemptId === analysisAttemptId) return run;
@@ -575,27 +586,32 @@ export function useDevelopCaptureSession({
         if (live && result && Object.hasOwn(analysisPhases, result.phase)) {
           const jobs = Array.isArray(result.jobs) && result.jobs.length ? result.jobs : [result];
           const ledger = lifecycleByRunId.current;
-          const currentJobs = new Map<string, AnalysisStatus>();
+          const displayedAttempts = new Map(latestAnalysisJobs.current.map(job => [job.run_id, job.attempt_id]));
+          const currentJobs = new Map<string, { job: AnalysisStatus; priority: number }>();
           for (const job of jobs) {
             const runId = job?.run_id;
             if (!runId || job.phase === 'idle' || !Object.hasOwn(analysisPhases, job.phase)) continue;
-            const tracked = ledger.get(runId) ?? closedRuns.current.get(runId);
-            const active = activeAnalysis.has(job.phase);
-            // The status list can contain archived attempts alongside a retry.
-            if (job.attempt_id && observedAttempts.current.get(job.attempt_id) === 'terminal'
-              && (active || (tracked?.analysisAttemptId && tracked.analysisAttemptId !== job.attempt_id))) continue;
-            const current = currentJobs.get(runId);
-            if (!current || (active && !activeAnalysis.has(current.phase))) currentJobs.set(runId, job);
-          }
-          latestAnalysisJobs.current = [...currentJobs.values()];
-          setAnalysisJobs(latestAnalysisJobs.current);
-          let changed = false;
-          for (const [runId, job] of currentJobs) {
             const attemptId = job.attempt_id;
             const previous = attemptId ? observedAttempts.current.get(attemptId) : undefined;
+            const wasTerminal = previous !== undefined && previous !== 'active';
             const active = activeAnalysis.has(job.phase);
-            const terminal = terminalAnalysis.has(job.phase);
-            const freshAttempt = active && !!attemptId && previous === undefined;
+            const newTerminal = attemptId && terminalAnalysis.has(job.phase) && !wasTerminal;
+            // Observe every completion, even when a different attempt drives the card.
+            if (newTerminal) observeTerminal(runId, job.phase, attemptId);
+            const trackedAttempt = ledger.get(runId)?.analysisAttemptId ?? displayedAttempts.get(runId)
+              ?? closedRuns.current.get(runId)?.analysisAttemptId;
+            if (wasTerminal && (active || (trackedAttempt && trackedAttempt !== attemptId))) continue;
+            const priority = active ? 2 : newTerminal ? 1 : 0;
+            const current = currentJobs.get(runId);
+            if (!current || priority > current.priority) currentJobs.set(runId, { job, priority });
+          }
+          latestAnalysisJobs.current = [...currentJobs.values()].map(({ job }) => job);
+          setAnalysisJobs(latestAnalysisJobs.current);
+          let changed = false;
+          for (const [runId, { job }] of currentJobs) {
+            const attemptId = job.attempt_id;
+            const active = activeAnalysis.has(job.phase);
+            const freshAttempt = active && !!attemptId && !observedAttempts.current.has(attemptId);
             const run = ledger.get(runId) ?? (freshAttempt ? closedRuns.current.get(runId) : null);
             if (active) nextDelay = 120;
             if (run) {
@@ -605,10 +621,8 @@ export function useDevelopCaptureSession({
                 ledger.set(runId, next);
                 changed = true;
               }
-            } else if (terminal && attemptId && previous !== 'terminal') {
-              onTerminalObservationRef.current?.({ runId, phase: job.phase });
             }
-            if (attemptId && (active || terminal)) observedAttempts.current.set(attemptId, terminal ? 'terminal' : 'active');
+            if (freshAttempt) observedAttempts.current.set(attemptId, 'active');
           }
           if (changed) publishRuns();
           if ([...ledger.values()].some(run => run.stage === 'awaiting_analysis' || run.stage === 'reconciling_disappeared')) nextDelay = 120;
