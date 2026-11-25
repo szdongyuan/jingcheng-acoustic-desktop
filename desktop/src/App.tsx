@@ -561,6 +561,7 @@ function App() {
           ? <DevelopArchive supported={status.capabilities?.develop_run_archive === true}
             historyCache={historyCache}
             available={!loggingOut && !captureBusy && status.database.ready === true}
+            captureActive={developPlcCaptureActive || developCaptureSession.anyActive}
             exportSupported={status.capabilities?.develop_run_audio_export === true}
             dataExportSupported={status.capabilities?.develop_run_data_export === true}
             deleteSupported={status.capabilities?.develop_run_delete === true}
