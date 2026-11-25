@@ -213,6 +213,8 @@ pub fn read_config_export<T>(
 #[cfg(windows)]
 pub struct PackageExport<'a> {
     pub target: &'a Path,
+    /// Active develop data directory, in addition to the configuration DB's parent.
+    pub develop_data_dir: Option<&'a Path>,
     pub snapshot: &'a ConfigExportSnapshot,
     pub golden_root: Option<&'a Path>,
     pub ai: Option<AiExport<'a>>,
@@ -229,6 +231,7 @@ pub fn publish_config_export<L>(
 ) -> Result<PackageSummary, String> {
     let PackageExport {
         target,
+        develop_data_dir,
         snapshot,
         golden_root,
         ai,
@@ -238,25 +241,33 @@ pub fn publish_config_export<L>(
         binding,
         exported_at,
     } = snapshot;
-    export_generated_with_lease(conn, target, control, stop, acquire, |file, cancelled| {
-        let mut opened = match golden_root {
-            Some(root) => Some(open_golden_files(config, root, cancelled)?),
-            None => None,
-        };
-        let mut samples = opened.as_deref_mut().map(golden_sources);
-        match (ai, samples.as_deref_mut()) {
-            (Some(ai), samples) => {
-                write_package_with_ai(file, config, binding, samples, ai, exported_at, cancelled)
+    export_generated_with_lease(
+        conn,
+        develop_data_dir,
+        target,
+        control,
+        stop,
+        acquire,
+        |file, cancelled| {
+            let mut opened = match golden_root {
+                Some(root) => Some(open_golden_files(config, root, cancelled)?),
+                None => None,
+            };
+            let mut samples = opened.as_deref_mut().map(golden_sources);
+            match (ai, samples.as_deref_mut()) {
+                (Some(ai), samples) => {
+                    write_package_with_ai(file, config, binding, samples, ai, exported_at, cancelled)
+                }
+                (None, Some(samples)) => {
+                    write_config_package(file, config, binding, samples, exported_at, cancelled)
+                }
+                (None, None) => {
+                    write_config_only_package(file, config, binding, exported_at, cancelled)
+                }
             }
-            (None, Some(samples)) => {
-                write_config_package(file, config, binding, samples, exported_at, cancelled)
-            }
-            (None, None) => {
-                write_config_only_package(file, config, binding, exported_at, cancelled)
-            }
-        }
-        .map_err(|error| format!("配置包导出失败：{error}"))
-    })
+            .map_err(|error| format!("配置包导出失败：{error}"))
+        },
+    )
 }
 
 fn required(row: &Map<String, Value>, key: &str) -> Result<(), String> {

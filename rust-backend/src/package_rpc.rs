@@ -614,6 +614,7 @@ fn golden_managed_root() -> PathBuf {
 
 pub(crate) fn export(
     db_path: &Path,
+    develop_data_dir: Option<&Path>,
     config_id: i64,
     target: &Path,
     options: ConfigExportOptions,
@@ -679,6 +680,7 @@ pub(crate) fn export(
     let golden_root = golden_managed_root();
     let export = PackageExport {
         target,
+        develop_data_dir,
         snapshot: &snapshot,
         golden_root: options
             .include_golden_samples
@@ -758,6 +760,89 @@ mod tests {
     }
 
     #[test]
+    fn develop_package_export_protects_split_directory_artifacts() {
+        use std::fs;
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("cfg");
+        let data = dir.path().join("plant").join("data");
+        fs::create_dir(&cfg).unwrap();
+        fs::create_dir_all(&data).unwrap();
+        let db_path = cfg.join("settings.db");
+        let golden = data.join("golden_samples").join("sample.wav");
+        fs::create_dir(golden.parent().unwrap()).unwrap();
+        fs::write(&golden, b"golden sample").unwrap();
+        let conn = develop_database(&db_path);
+        conn.execute(
+            "UPDATE channel_config_table SET golden_sample_path=?1",
+            [golden.to_str().unwrap()],
+        )
+        .unwrap();
+        drop(conn);
+
+        let mut protected = vec![(db_path.clone(), "数据库"), (golden, "黄金样本")];
+        for root in [&data, &cfg] {
+            let audio = root.join("run_audio");
+            fs::create_dir(&audio).unwrap();
+            let wav = audio.join("recording.WAV");
+            let journal = wav.with_extension("JCR");
+            fs::write(&wav, b"registered recording").unwrap();
+            fs::write(&journal, b"recovery journal").unwrap();
+            let runs = root.join("run_v2.db");
+            let run_db = Connection::open(&runs).unwrap();
+            run_db
+                .execute_batch("CREATE TABLE audio (final_path TEXT NOT NULL);")
+                .unwrap();
+            run_db
+                .execute("INSERT INTO audio VALUES (?1)", [wav.to_str().unwrap()])
+                .unwrap();
+            drop(run_db);
+
+            let sidecar = root.join("develop_cpal_bindings.db-wal");
+            fs::write(&sidecar, b"bindings WAL").unwrap();
+            protected.extend([
+                (wav, "音频文件"),
+                (journal, "音频文件"),
+                (runs, "数据库"),
+                (sidecar, "数据库"),
+            ]);
+        }
+
+        let resources = Arc::new(RuntimeResources::default());
+        let gate = Mutex::new(DeviceWriteGate::new().unwrap());
+        let export_to = |target: &Path| {
+            export(
+                &db_path,
+                Some(&data),
+                1,
+                target,
+                ConfigExportOptions::default(),
+                &ExportControl::new(),
+                &resources,
+                &gate,
+                0,
+            )
+        };
+        let target = dir.path().join("config.dy");
+        fs::write(&target, b"old package").unwrap();
+        export_to(&target).unwrap();
+        assert!(fs::read(&target).unwrap().starts_with(b"PK"));
+        fs::remove_file(&target).unwrap();
+
+        for (path, message) in protected {
+            let original = fs::read(&path).unwrap();
+            fs::hard_link(&path, &target).unwrap();
+            let Err(error) = export_to(&target) else {
+                panic!("export replaced a hard link to {}", path.display());
+            };
+            assert!(error.contains(message), "{}: {error}", path.display());
+            assert_eq!(fs::read(&target).unwrap(), original);
+            assert_eq!(fs::read(&path).unwrap(), original);
+            fs::remove_file(&target).unwrap();
+        }
+    }
+
+    #[test]
     fn develop_package_export_preview_and_apply_round_trip() {
         let dir = tempfile::tempdir().unwrap();
         let source_dir = dir.path().join("source");
@@ -774,6 +859,7 @@ mod tests {
         let gate = Mutex::new(DeviceWriteGate::new().unwrap());
         export(
             &source,
+            None,
             1,
             &package,
             ConfigExportOptions::default(),

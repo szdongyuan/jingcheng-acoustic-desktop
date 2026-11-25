@@ -5105,6 +5105,8 @@ fn serve(
                 Err((code, message)) => { if send_response(&output, &error_response(id, code, message)).is_err() { break; } continue; }
             };
             let db_path = backend.db_path.clone();
+            #[cfg(windows)]
+            let export_data_dir = develop_data_dir.clone();
             let worker_output = Arc::clone(&output);
             let control = Arc::new(ExportControl::new());
             let worker_control = Arc::clone(&control);
@@ -5118,7 +5120,17 @@ fn serve(
                 let result = std::panic::catch_unwind(|| {
                     #[cfg(windows)]
                     {
-                        package_rpc::export(&db_path, config_id, &target, options, &worker_control, &worker_resources, &session_gate, epoch)
+                        package_rpc::export(
+                            &db_path,
+                            Some(&export_data_dir),
+                            config_id,
+                            &target,
+                            options,
+                            &worker_control,
+                            &worker_resources,
+                            &session_gate,
+                            epoch,
+                        )
                     }
                     #[cfg(not(windows))]
                     {

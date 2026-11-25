@@ -150,13 +150,17 @@ pub(crate) fn export_generated<T>(
     control: &ExportControl,
     build: impl FnOnce(&mut File, &dyn Fn() -> bool) -> Result<T, String>,
 ) -> Result<T, String> {
-    export_generated_with_lease(conn, target_path, control, &|| false, || Ok(()), build)
+    export_generated_with_lease(
+        conn, None, target_path, control, &|| false, || Ok(()), build,
+    )
 }
 
-/// Copy long-running package assets without admission. Recheck the protection
-/// scan's database revision and exact target again under the publication guard.
+/// Copy long-running package assets without admission. For develop exports,
+/// guard the configuration DB's directory and any separate active data directory.
+/// Recheck the configuration DB version and target under the publication guard.
 pub(crate) fn export_generated_with_lease<T, L>(
     conn: &Connection,
+    develop_data_dir: Option<&Path>,
     target_path: &Path,
     control: &ExportControl,
     stop: &dyn Fn() -> bool,
@@ -177,7 +181,13 @@ pub(crate) fn export_generated_with_lease<T, L>(
             .filter(|name| safe_component(name))
             .ok_or("目标文件名不安全")?;
         let target_before = target_stamp(&target_path)?;
-        protect_target(conn, &target_path, target_before.as_ref(), &cancelled)?;
+        protect_target(
+            conn,
+            develop_data_dir,
+            &target_path,
+            target_before.as_ref(),
+            &cancelled,
+        )?;
         check_cancelled(&cancelled)?;
         let mut temp =
             NamedTempFile::new_in(parent).map_err(|e| format!("无法创建临时归档：{e}"))?;
@@ -190,7 +200,13 @@ pub(crate) fn export_generated_with_lease<T, L>(
         if target_stamp(&target_path)? != target_before {
             return Err("目标文件在导出期间发生变化，请重新导出".into());
         }
-        protect_target(conn, &target_path, target_before.as_ref(), &cancelled)?;
+        protect_target(
+            conn,
+            develop_data_dir,
+            &target_path,
+            target_before.as_ref(),
+            &cancelled,
+        )?;
         check_cancelled(&cancelled)?;
         control.commit(|| {
             let _lease = acquire()?;
@@ -255,7 +271,7 @@ fn export_records_impl(
     }
 
     let target_before = target_stamp(&target_path)?;
-    protect_target(conn, &target_path, target_before.as_ref(), is_cancelled)?;
+    protect_target(conn, None, &target_path, target_before.as_ref(), is_cancelled)?;
     let records = load_records(conn, ids, is_cancelled)?;
     let mut paths_seen = HashSet::new();
     for record in &records {
@@ -353,7 +369,7 @@ fn export_records_impl(
     if target_stamp(&target_path)? != target_before {
         return Err("目标文件在导出期间发生变化，请重新导出".into());
     }
-    protect_target(conn, &target_path, target_before.as_ref(), is_cancelled)?;
+    protect_target(conn, None, &target_path, target_before.as_ref(), is_cancelled)?;
     check_cancelled(is_cancelled)?;
     publish_hook(zip_temp, &target_path, target_before.is_some())?;
     Ok(ExportSummary {
@@ -566,6 +582,7 @@ fn target_stamp(path: &Path) -> Result<Option<Stamp>, String> {
 
 fn protect_target(
     conn: &Connection,
+    develop_data_dir: Option<&Path>,
     target: &Path,
     target_stamp: Option<&Stamp>,
     cancel: &dyn Fn() -> bool,
@@ -586,7 +603,19 @@ fn protect_target(
         )
         .map_err(|error| format!("无法读取数据库结构：{error}"))?;
     let paths = if develop {
-        develop_audio_paths(database_path, target_stamp, cancel)?
+        let config_dir = database_path
+            .filter(|path| !path.as_os_str().is_empty())
+            .and_then(Path::parent);
+        // APP_DB_PATH can place the configuration outside the active archive.
+        // Keep guarding the old location too, but scan an aliased directory once.
+        let active_dir = develop_data_dir
+            .filter(|dir| !config_dir.is_some_and(|config| same_directory(config, dir)));
+        let mut paths = Vec::new();
+        for directory in config_dir.into_iter().chain(active_dir) {
+            check_cancelled(cancel)?;
+            paths.extend(develop_audio_paths(directory, database_path, target_stamp, cancel)?);
+        }
+        paths
     } else {
         read_audio_paths(conn, "SELECT file_path FROM audio_data_table", cancel)?
     };
@@ -633,18 +662,18 @@ fn protect_database_files(path: &Path, target: &Stamp) -> Result<(), String> {
     Ok(())
 }
 
+fn same_directory(left: &Path, right: &Path) -> bool {
+    left == right
+        || matches!((fs::canonicalize(left), fs::canonicalize(right)), (Ok(a), Ok(b)) if a == b)
+}
+
 /// Protect the separate develop databases before reading the recording registry.
 fn develop_audio_paths(
+    directory: &Path,
     database_path: Option<&Path>,
     target: &Stamp,
     cancel: &dyn Fn() -> bool,
 ) -> Result<Vec<String>, String> {
-    let Some(database_path) = database_path.filter(|path| !path.as_os_str().is_empty()) else {
-        return Ok(Vec::new());
-    };
-    let Some(directory) = database_path.parent() else {
-        return Ok(Vec::new());
-    };
     let run_path = directory.join("run_v2.db");
     protect_database_files(&run_path, target)?;
     for name in [
@@ -655,7 +684,7 @@ fn develop_audio_paths(
         "develop_stream_generations.db",
     ] {
         let path = directory.join(name);
-        if path != database_path {
+        if Some(path.as_path()) != database_path {
             protect_database_files(&path, target)?;
         }
     }
@@ -1387,7 +1416,7 @@ mod tests {
         let target = dir.path().join("config.dy");
         fs::write(&target, b"previous package").unwrap();
         let result = export_generated_with_lease(
-            &conn, &target, &ExportControl::new(), &|| false,
+            &conn, None, &target, &ExportControl::new(), &|| false,
             || {
                 writer.execute("INSERT INTO channel_config_table (golden_sample_path) VALUES (?1)",
                     [target.to_str().unwrap()]).map_err(|error| error.to_string())?;
