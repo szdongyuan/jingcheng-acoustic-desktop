@@ -2074,6 +2074,97 @@ fn archive_delete_stops_between_committed_runs_when_resident_capture_starts() {
     assert_eq!(second_files.each_ref().map(|path| std::fs::read(path).unwrap()), second_bytes);
 }
 
+#[test]
+fn direct_operator_password_change_is_forbidden_before_resource_admission() {
+    let fixture = Fixture::new(true);
+    let mut rpc = RpcHarness::start(&fixture.db_path, &fixture.data_dir);
+    assert_eq!(
+        rpc.ok("auth.login", json!({"role":"操作员"})),
+        json!({"username":"操作员","role":"操作员"})
+    );
+    let request = json!({"old_password":"old","new_password":"new"});
+    for work in [Work::ResidentCapture, Work::Storage] {
+        let _busy = rpc.resources.begin(work).unwrap();
+        assert_eq!(
+            rpc.error("auth.change_password", request.clone(), "FORBIDDEN"),
+            "当前操作员会话未绑定数据库账号，不能修改密码"
+        );
+    }
+
+    rpc.login();
+    for (work, expected) in [
+        (Work::ResidentCapture, "CAPTURE_BUSY"),
+        (Work::Storage, "BACKEND_BUSY"),
+    ] {
+        let _busy = rpc.resources.begin(work).unwrap();
+        rpc.error("auth.change_password", request.clone(), expected);
+    }
+}
+
+#[cfg(feature = "production-audio")]
+#[test]
+fn develop_playback_blocks_asio_during_arm_preparation() {
+    const CHILD: &str = "JINGCHEN_TEST_ARM_PREPARATION_PLAYBACK";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "rpc_dispatch_tests::develop_playback_blocks_asio_during_arm_preparation",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    // Only this subprocess seals native admission. If the RPC reaches the
+    // ASIO lease, it fails with the shutdown error instead of the arm policy.
+    assert_eq!(
+        jingchen_backend::audio_process_lease::AudioProcessLease::seal_for_shutdown(),
+        Ok(())
+    );
+    let fixture = Fixture::new(true);
+    let (_root, run_db, conn, _) = develop_playback_input::tests::fixture();
+    conn.execute(
+        "UPDATE run SET config_snapshot_json=json_set(config_snapshot_json,
+          '$.config.output_device_name','Archived ASIO device','$.config.output_device_hostapi','ASIO')",
+        [],
+    ).unwrap();
+    drop(conn);
+    let mut rpc = RpcHarness::new(&fixture.db_path, run_db.parent().unwrap());
+    let _preparing = rpc.resources.begin(Work::DevelopArm).unwrap();
+    assert!(!rpc.resources.capture_active());
+    let request = json!({
+        "run_id":develop_playback_input::tests::RUN,
+        "audio_id":develop_playback_input::tests::AUDIO,
+    });
+    let id = rpc.dispatch("develop.playback_start", request.clone());
+    let (first, second) = (rpc.receive(), rpc.receive());
+    let (ack, event) = if first["id"] == id {
+        (first, second)
+    } else {
+        (second, first)
+    };
+    assert_eq!(ack["id"], id, "{ack}");
+    assert_eq!(ack["result"]["run_id"], request["run_id"], "{ack}");
+    assert_eq!(event["event"], "develop.playback_status", "{event}");
+    assert_eq!(
+        event["data"]["playback_id"],
+        ack["result"]["playback_id"],
+        "{event}"
+    );
+    assert_eq!(event["data"]["phase"], "failed", "{event}");
+    assert_eq!(
+        event["data"]["message"],
+        "PLC 检测连接待命或准备期间仅支持 WASAPI 输出回放，请先断开检测连接后再使用 ASIO 回放"
+    );
+}
+
 #[cfg(feature = "production-audio")]
 #[test]
 fn develop_playback_is_admitted_during_an_armed_resident_capture() {

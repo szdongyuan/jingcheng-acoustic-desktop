@@ -244,9 +244,16 @@ impl RuntimeResources {
         })
     }
 
-    #[cfg(all(windows, feature = "production-audio"))]
+    #[cfg(windows)]
     pub(crate) fn is_develop_armed(&self) -> bool {
-        self.state.lock().map_or(true, |state| state.develop_armed)
+        #[cfg(feature = "production-audio")]
+        {
+            self.state.lock().map_or(true, |state| state.develop_armed)
+        }
+        #[cfg(not(feature = "production-audio"))]
+        {
+            false
+        }
     }
 
     #[cfg(windows)]

@@ -9,6 +9,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use jingchen_backend::anchored_wav::is_canonical_volume_path;
+use jingchen_backend::audio_output::OutputHost;
 use jingchen_backend::audio_process_lease::AudioProcessLease;
 use jingchen_backend::playback_output::{PlaybackHandle, PlaybackPhase, PlaybackSnapshot};
 use rusqlite::Connection;
@@ -325,8 +326,9 @@ impl PlaybackJobs {
                     run_id: request.run_id.clone(),
                     audio_id: request.audio_id.clone(),
                 };
+                let resources = Arc::clone(resources);
                 self.launch(id, source, lease, Some(run_guard), output, move |job, output| {
-                    play_develop(job, &run_db_path, &request, output)
+                    play_develop(job, &run_db_path, &request, &resources, output)
                 })
             }
             _ => Err(("METHOD_NOT_FOUND", "未知的运行录音播放操作".into())),
@@ -675,6 +677,7 @@ fn play_develop(
     job: &Job,
     db_path: &Path,
     request: &RunPlaybackRequest,
+    resources: &RuntimeResources,
     output: &SharedOutput,
 ) -> Result<Phase, String> {
     if job.stop_requested() {
@@ -687,6 +690,11 @@ fn play_develop(
     };
     if job.stop_requested() {
         return Ok(Phase::Stopped);
+    }
+    // The DevelopPlayback lease prevents a new DevelopArm until this worker
+    // releases the output, so a disarmed station cannot arm after this check.
+    if resources.is_develop_armed() && prepared.route.host() != Some(OutputHost::Wasapi) {
+        return Err("PLC 检测连接待命或准备期间仅支持 WASAPI 输出回放，请先断开检测连接后再使用 ASIO 回放".into());
     }
     let playback = PlaybackHandle::start_run_with_stop(
         prepared.reader,

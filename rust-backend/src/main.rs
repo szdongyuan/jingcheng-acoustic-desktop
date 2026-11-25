@@ -596,6 +596,13 @@ impl Backend {
         }
     }
 
+    fn authorize_password_change(&self) -> Result<(), (&'static str, String)> {
+        if self.direct_operator {
+            return Err(("FORBIDDEN", "当前操作员会话未绑定数据库账号，不能修改密码".into()));
+        }
+        Ok(())
+    }
+
     fn call_user_operation(
         &self,
         method: &str,
@@ -603,8 +610,8 @@ impl Backend {
         mac_address: impl FnOnce() -> Result<String, String>,
     ) -> Result<Value, (&'static str, String)> {
         let (username, role) = self.user.as_ref().ok_or(("UNAUTHENTICATED", "请先登录".into()))?;
-        if method == "auth.change_password" && self.direct_operator {
-            return Err(("FORBIDDEN", "当前操作员会话未绑定数据库账号，不能修改密码".into()));
+        if method == "auth.change_password" {
+            self.authorize_password_change()?;
         }
         if method.starts_with("users.") && role != "管理员" {
             return Err(("FORBIDDEN", "当前用户没有管理用户的权限".into()));
@@ -5618,6 +5625,9 @@ fn serve(
             layout_readers.shutdown();
         }
         let mut result = (|| {
+            if method == "auth.change_password" {
+                backend.authorize_password_change()?;
+            }
             let _lease = match synchronous_work(method) {
                 Some(work) if backend.user.is_some() || matches!(method, "system.status" | "auth.login") => {
                     match resources.begin(work) {

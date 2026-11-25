@@ -111,6 +111,15 @@ pub enum OutputRoute {
 }
 
 impl OutputRoute {
+    pub fn host(&self) -> Option<OutputHost> {
+        match self {
+            Self::DefaultWasapi => Some(OutputHost::Wasapi),
+            Self::Bound(endpoint) => Some(endpoint.host),
+            Self::Legacy { host, .. } => Some(*host),
+            Self::Unavailable(_) => None,
+        }
+    }
+
     /// Absent binding metadata is compatible with old configurations and
     /// journals. Once a binding was invalidated, its former name is no
     /// longer a substitute for the device that the user confirmed.
@@ -179,6 +188,33 @@ fn legacy_rate(value: &Value) -> Option<u32> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn route_host_identifies_default_bound_legacy_and_unavailable_output() {
+        for (route, expected) in [
+            (OutputRoute::DefaultWasapi, Some(OutputHost::Wasapi)),
+            (
+                OutputRoute::Bound(OutputEndpoint {
+                    host: OutputHost::Asio,
+                    device_id: "asio:device".into(),
+                    device_name: "driver".into(),
+                    sample_rate: 48000,
+                }),
+                Some(OutputHost::Asio),
+            ),
+            (
+                OutputRoute::Legacy {
+                    host: OutputHost::Wasapi,
+                    device_name: "speaker".into(),
+                    sample_rate: None,
+                },
+                Some(OutputHost::Wasapi),
+            ),
+            (OutputRoute::Unavailable("invalid route".into()), None),
+        ] {
+            assert_eq!(route.host(), expected, "{route:?}");
+        }
+    }
 
     #[test]
     fn legacy_output_only_defaults_when_all_fields_are_empty() {
