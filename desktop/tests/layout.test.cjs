@@ -5830,6 +5830,40 @@ test('live current updates without new audio and keeps sampling while audio is u
   });
 });
 
+test('develop preview renders loudness from the eighth acoustic lane without raising the legacy limit', async () => {
+  const { LiveRecordingDashboard } = await server.ssrLoadModule('/src/AnalysisDashboard.tsx');
+  const audio = liveFixture();
+  const channels = Array.from({ length: 8 }, (_, source_channel) => ({ ...audio.snapshot.channels[0], source_channel }));
+  const loudness = channels.map(({ source_channel }) => ({ source_channel, status: 'measured', unit: 'phon', value: 40 + source_channel, end_frame: '48001' }));
+  const render = develop => React.createElement(LiveRecordingDashboard, { key: String(develop), develop, jobId: 'multi-loudness', configId: '7' });
+  await withMountedPage(render(true), async (method, params) => {
+    const develop = method === 'develop.live_preview';
+    assert.ok(develop || method === 'test.live_preview');
+    return { ...audio, ...params, loudness, snapshot: { ...audio.snapshot, channels: develop ? channels : channels.slice(0, 2) } };
+  }, async (document, window, root) => {
+    await changeImportedField(window, document.querySelector('.analysis-summary-heading select'), '7');
+    assert.equal(document.querySelector('[aria-label="实时响度读数"]')?.textContent, '47 phon');
+    await React.act(async () => root.render(render(false)));
+    assert.equal(document.querySelector('[aria-label="实时响度读数"]'), null);
+  });
+});
+
+test('develop configuration only explains the disabled Save button when the main form is clean and editable', async () => {
+  const { DevelopConfigEditor } = await server.ssrLoadModule('/src/DevelopConfigEditor.tsx');
+  const props = { config: {}, fields: { name: '配置', record: '1', analysis: '1', offset: '0', allowIncomplete: false },
+    settings: [], channelSettings: [] };
+  const show = overrides => documentFor(React.createElement(DevelopConfigEditor, { ...props, ...overrides }));
+  const hint = document => document.querySelector('.develop-config-save-hint');
+  const clean = show({});
+  assert.equal(goldenButton(clean, '保存配置').disabled, true);
+  assert.equal(goldenButton(clean, '保存配置').title, '当前无未保存的页内修改；声学参数、黄金样本等弹窗设置已即时保存');
+  assert.equal(hint(clean)?.textContent, '当前无未保存修改（弹窗设置已即时保存）');
+  for (const overrides of [{ dirty: true }, { disabled: true }, { saveBlocked: true }, { error: '错误' }, { editProblem: '检查修改' }, { needsReadback: true }]) {
+    assert.equal(hint(show(overrides)), null);
+  }
+  assert.equal(goldenButton(show({ dirty: true }), '保存配置').disabled, false);
+});
+
 test('live loudness follows the selected sound lane and clears across stale, invalid, failed and replaced jobs', async () => {
   const pending = [];
   const audio = liveFixture();

@@ -52,6 +52,7 @@ export function DevelopConfigEditor({ config, fields, disabled, loading = false,
   const manualJudgment = config.manual_judgment_buttons_visible === true || config.manual_judgment_buttons_visible === 1;
   const plcId = config.plc_id_exact ?? config.plc_id;
   const plcLabel = typeof config.plc_device_label === 'string' ? config.plc_device_label.trim() : '';
+  const cleanAndEditable = !dirty && !disabled && !saveBlocked;
   function submit(event: FormEvent) { event.preventDefault(); onSave(); }
 
   return <form className="develop-config-editor" data-busy={loading ? 'true' : undefined} onSubmit={submit} noValidate>
@@ -114,7 +115,12 @@ export function DevelopConfigEditor({ config, fields, disabled, loading = false,
       {error ? <p className="statistics-error" role="alert">{error}</p> : editProblem && <p className="hardware-warning" role="status">{editProblem}</p>}
       {needsReadback && <button type="button" className="secondary" onClick={onReadback}>重新读取配置</button>}
       {dirty && !needsReadback && <button type="button" className="secondary" disabled={saving} onClick={onCancel}>取消更改</button>}
-      <button type="submit" className="primary" disabled={disabled || saveBlocked || !dirty}>{saving ? '正在保存…' : '保存配置'}</button>
+      {cleanAndEditable && !error && !editProblem && !needsReadback &&
+        <span className="develop-config-save-hint">当前无未保存修改（弹窗设置已即时保存）</span>}
+      <button type="submit" className="primary" disabled={disabled || saveBlocked || !dirty}
+        title={cleanAndEditable ? '当前无未保存的页内修改；声学参数、黄金样本等弹窗设置已即时保存' : undefined}>
+        {saving ? '正在保存…' : '保存配置'}
+      </button>
     </div>
   </form>;
 }

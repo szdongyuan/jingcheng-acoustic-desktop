@@ -1,6 +1,9 @@
 import { useEffect, useRef, useState } from 'react';
 import { errorMessage, invoke } from './backend';
+import { dictionary } from './analysisData';
 import { DevelopCaptureRecovery } from './DevelopCaptureRecovery';
+import type { DevelopFactoryStation } from './developFactory';
+import { parseLiveLoudness, parseLiveSpl } from './livePreview';
 import type { TestConfigChoice } from './TestConfigSelector';
 
 const phases = {
@@ -28,6 +31,32 @@ export type LiveMonitorTelemetry = {
   underruns?: number;
   error?: string | null;
 };
+type Workorder = { sn: string | null; model: string | null };
+export type LiveMetrics = { sourceChannel: number; spl: ReturnType<typeof parseLiveSpl>; loudness: ReturnType<typeof parseLiveLoudness> };
+type LiveStage = 'pending' | 'preparing' | 'capturing' | 'saving' | 'commit_pending' | 'awaiting_analysis'
+  | 'analyzing' | 'reconciling_disappeared' | 'awaiting_history';
+export type LiveRun = {
+  runId: string;
+  configId: string;
+  startSeq: number;
+  triggerSource?: RecordingStatus['trigger_source'];
+  workorder: Workorder | null;
+  audioId?: string | null;
+  lastLiveMetrics?: LiveMetrics | null;
+  torque?: number | null;
+  stage: LiveStage;
+  label: string;
+};
+type Lifecycle = LiveRun & { captureObserved?: boolean; settledAtEpoch?: number };
+type ExactHistoryState = 'missing' | 'active' | 'settled';
+const liveLabels = {
+  pending: '正在提交录音', preparing: phases.preparing, capturing: phases.capturing, saving: phases.saving,
+  commit_pending: phases.commit_pending, awaiting_analysis: phases.saved, analyzing: '分析中',
+  reconciling_disappeared: '录音状态待核对', awaiting_history: '等待历史结果',
+} satisfies Record<LiveStage, string>;
+const preTerminalCapture = new Set<LiveStage>(['preparing', 'capturing', 'saving', 'commit_pending']);
+const activeAnalysis = new Set<AnalysisStatus['phase']>(['verifying', 'queued', 'running', 'saving', 'commit_pending']);
+const terminalAnalysis = new Set<AnalysisStatus['phase']>(['succeeded', 'no_result', 'failed', 'canceled', 'interrupted']);
 type RecordingStatus = {
   phase: Phase;
   run_id?: string;
@@ -43,6 +72,8 @@ type RecordingStatus = {
   volatile_recovery_path?: string | null;
   volatile_recovery_error?: string | null;
   live_monitor?: LiveMonitorTelemetry | null;
+  workorder?: Workorder | null;
+  live_metrics?: LiveMetrics | null;
 };
 type RecordingSnapshot = { latest: RecordingStatus; runs: RecordingStatus[] | null; liveMonitor: LiveMonitorTelemetry | null };
 
@@ -62,10 +93,30 @@ type AnalysisStatus = {
   jobs?: AnalysisStatus[];
 };
 
+function parseWorkorder(value: unknown): Workorder | null {
+  const raw = dictionary(value);
+  const clean = (text: unknown) => typeof text === 'string' ? text.trim() || null : null;
+  const sn = clean(raw?.sn ?? raw?.barcode);
+  const model = clean(raw?.model ?? raw?.product_model);
+  return sn || model ? { sn, model } : null;
+}
+
+function mergeWorkorder(first?: Workorder | null, fallback?: Workorder | null): Workorder | null {
+  const sn = first?.sn ?? fallback?.sn ?? null;
+  const model = first?.model ?? fallback?.model ?? null;
+  return sn || model ? { sn, model } : null;
+}
+
 function parseStatus(value: unknown): RecordingStatus {
-  if (value && typeof value === 'object' && 'phase' in value && typeof value.phase === 'string'
-    && Object.prototype.hasOwnProperty.call(phases, value.phase)) return value as RecordingStatus;
-  throw new Error('无法核对录音状态。');
+  const raw = dictionary(value);
+  if (!raw || typeof raw.phase !== 'string' || !Object.hasOwn(phases, raw.phase)) throw new Error('无法核对录音状态。');
+  const metrics = dictionary(raw.live_metrics);
+  const source = metrics?.source_channel;
+  const spl = parseLiveSpl(metrics?.spl);
+  const loudness = parseLiveLoudness(metrics?.loudness);
+  return { ...raw as RecordingStatus, workorder: parseWorkorder(raw.workorder),
+    live_metrics: typeof source === 'number' && Number.isSafeInteger(source) && source >= 0 && (spl || loudness)
+      ? { sourceChannel: source, spl, loudness } : null };
 }
 
 export function parseLiveMonitor(value: unknown): LiveMonitorTelemetry | null {
@@ -91,17 +142,17 @@ export function parseLiveMonitor(value: unknown): LiveMonitorTelemetry | null {
 function parseSnapshot(value: unknown): RecordingSnapshot {
   const latest = parseStatus(value);
   const liveMonitor = parseLiveMonitor(latest.live_monitor);
-  if (!('runs' in latest)) return { latest, runs: null, liveMonitor };
-  if (!Array.isArray(latest.runs)) throw new Error('无法核对录音任务列表。');
+  const raw = dictionary(value)!;
+  if (!Object.hasOwn(raw, 'runs')) return { latest, runs: null, liveMonitor };
+  if (!Array.isArray(raw.runs)) throw new Error('无法核对录音任务列表。');
   const seen = new Set<string>();
-  const runs = latest.runs.map(run => {
+  const runs = raw.runs.map(run => {
     const status = parseStatus(run);
     if (typeof status.run_id !== 'string' || !status.run_id || typeof status.config_id !== 'string' || !status.config_id
       || seen.has(status.run_id) || status.phase === 'idle') throw new Error('无法核对录音任务列表。');
     seen.add(status.run_id);
     return status;
   });
-  if (latest.run_id && !seen.has(latest.run_id)) runs.unshift(latest);
   return { latest, runs, liveMonitor };
 }
 
@@ -116,6 +167,10 @@ export function useDevelopCaptureSession({
   controlsEnabled = true,
   analysisSupported,
   focusRun,
+  pinnedRunId,
+  onPendingRunResolved,
+  historyEpoch = 0,
+  factoryStations,
   onLiveRun,
   onTerminalObservation,
   onPhaseChange,
@@ -126,21 +181,31 @@ export function useDevelopCaptureSession({
   controlsEnabled?: boolean;
   analysisSupported?: boolean;
   focusRun?: string | null;
+  pinnedRunId?: string | null;
+  onPendingRunResolved?: (tempKey: string, runId: string | null) => void;
+  historyEpoch?: number;
+  factoryStations?: readonly DevelopFactoryStation[];
   onLiveRun?: (recording: { runId: string; configId: string } | null) => void;
   onTerminalObservation?: (info?: { runId?: string; phase?: string }) => void;
   onPhaseChange?: (phase: string) => void;
 }) {
   const [snapshot, setSnapshot] = useState<RecordingSnapshot | null>(null);
+  const snapshotRef = useRef<RecordingSnapshot | null>(null);
+  const [liveRuns, setLiveRuns] = useState<LiveRun[]>([]);
+  const lifecycleByRunId = useRef(new Map<string, Lifecycle>());
+  const closedRuns = useRef(new Set<string>());
+  const historyChecks = useRef(new Set<Lifecycle>());
+  const startSeq = useRef(0);
+  const settings = useRef({ pinnedRunId, onPendingRunResolved, historyEpoch, analysisSupported, factoryStations });
+  settings.current = { pinnedRunId, onPendingRunResolved, historyEpoch, analysisSupported, factoryStations };
   const [focusedRun, setFocusedRun] = useState<string | null>(null);
   const [sending, setSending] = useState(false);
   const [error, setError] = useState('');
   const [analysis, setAnalysis] = useState<AnalysisStatus | null>(null);
   const version = useRef(0);
   const captureRequest = useRef(false);
-  const seenRunIds = useRef<Set<string> | null>(null);
-  const observedCaptureTerminals = useRef(new Set<string>());
+  const latestAnalysisJobs = useRef<AnalysisStatus[]>([]);
   const observedAnalysisTerminals = useRef(new Set<string>());
-  const awaitingAnalysisRef = useRef(false);
   const wakeCaptureRef = useRef<(delayMs?: number) => void>(() => {});
   const wakeAnalysisRef = useRef<() => void>(() => {});
   const onLiveRunRef = useRef(onLiveRun);
@@ -151,16 +216,20 @@ export function useDevelopCaptureSession({
   onPhaseChangeRef.current = onPhaseChange;
   const configId = configs[0]?.config_id;
   const runs = snapshot?.runs;
-  const status = runs?.find(run => run.run_id === focusedRun) ?? snapshot?.latest;
+  const status = pinnedRunId != null ? runs?.find(run => run.run_id === pinnedRunId) ?? null
+    : runs?.find(run => run.run_id === focusedRun) ?? snapshot?.latest;
   const active = status ? activeRecording(status) : false;
-  const anyActive = runs ? runs.some(activeRecording) : active;
+  const anyActive = Boolean(runs?.some(activeRecording) || (snapshot && activeRecording(snapshot.latest))
+    || liveRuns.some(run => run.stage === 'pending' || (preTerminalCapture.has(run.stage) && run.stage !== 'commit_pending')));
   const activeCount = runs ? runs.filter(activeRecording).length : (active ? 1 : 0);
   const atCapacity = activeCount >= 6;
   const recoveryBlocks = runs ? runs.reduce((total, run) => total + (run.volatile_recovery_blocks ?? 0), 0) : status?.volatile_recovery_blocks ?? 0;
   const canStart = enabled && controlsEnabled && available && snapshot !== null && !atCapacity && !sending && !!configId && recoveryBlocks === 0;
   const localJob = status?.trigger_source !== 'PLC';
+  const pinnedStage = pinnedRunId == null ? null : liveRuns.find(run => run.runId === pinnedRunId)?.stage;
   const canStop = enabled && controlsEnabled && localJob && !!status?.run_id && !sending && !status.stop_requested
-    && (status.phase === 'preparing' || status.phase === 'capturing');
+    && (status.phase === 'preparing' || status.phase === 'capturing')
+    && (pinnedRunId == null || pinnedStage === 'preparing' || pinnedStage === 'capturing');
   const savedRun = analysisSupported && status?.phase === 'saved' && status.audio_id ? status : null;
   const analysisJobs = analysis?.jobs?.length ? analysis.jobs : analysis ? [analysis] : [];
   const currentAnalysis = savedRun
@@ -176,15 +245,215 @@ export function useDevelopCaptureSession({
     if (enabled && focusRun) setFocusedRun(focusRun);
   }, [enabled, focusRun]);
 
+  function publishRuns() {
+    setLiveRuns([...lifecycleByRunId.current.values()].sort((a, b) => b.startSeq - a.startSeq));
+  }
+
+  function publishSnapshot(next: RecordingSnapshot | null) {
+    snapshotRef.current = next;
+    setSnapshot(next);
+  }
+
+  function settle(run: Lifecycle, stage: 'awaiting_history' | 'reconciling_disappeared', phase?: string): Lifecycle {
+    onTerminalObservationRef.current?.({ runId: run.runId, phase });
+    return { ...run, stage, label: liveLabels[stage], settledAtEpoch: settings.current.historyEpoch + 1 };
+  }
+
+  function observeAnalysis(run: Lifecycle, job: AnalysisStatus): Lifecycle {
+    if (run.stage === 'awaiting_history' || job.phase === 'idle') return run;
+    if (terminalAnalysis.has(job.phase)) {
+      return settle({ ...run, audioId: job.audio_id ?? run.audioId }, 'awaiting_history', job.phase);
+    }
+    const audioId = job.audio_id ?? run.audioId;
+    const label = analysisPhases[job.phase];
+    if (run.stage === 'analyzing' && run.label === label && run.audioId === audioId) return run;
+    return { ...run, stage: 'analyzing', label, audioId, settledAtEpoch: undefined };
+  }
+
+  function observeDisappearance(run: Lifecycle): Lifecycle {
+    const reconciling = settle(run, 'reconciling_disappeared', 'disappeared');
+    const job = latestAnalysisJobs.current.find(item => item.run_id === run.runId);
+    return job ? observeAnalysis(reconciling, job) : reconciling;
+  }
+
+  function enrichFromStation(run: Lifecycle, station: DevelopFactoryStation): Lifecycle {
+    // Keep the in-flight exact lookup tied to this disappearance observation.
+    if (run.stage === 'reconciling_disappeared') return run;
+    const merged = { ...run, workorder: mergeWorkorder(run.workorder, station.workorder), torque: station.workorder?.torque ?? run.torque };
+    if (run.stage === 'awaiting_history') return merged;
+    switch (station.runPhase) {
+      case 'analyzing':
+        return run.stage === 'analyzing' ? merged : { ...merged, stage: 'analyzing', label: liveLabels.analyzing };
+      case 'sending_result':
+      case 'confirmed':
+        return settle(merged, 'awaiting_history', 'succeeded');
+      case 'faulted':
+        // Factory failure alone cannot resolve an uncertain capture commit.
+        return !run.captureObserved || run.stage === 'analyzing' || run.stage === 'awaiting_analysis'
+          ? settle(merged, 'awaiting_history', 'failed') : merged;
+      case 'capturing':
+        return !run.captureObserved && run.stage === 'preparing' ? { ...merged, stage: 'capturing', label: liveLabels.capturing } : merged;
+      default:
+        return merged;
+    }
+  }
+
+  function ingestCapture(next: RecordingSnapshot, completePoll: boolean) {
+    const ledger = lifecycleByRunId.current;
+    const candidates = next.runs ?? [next.latest];
+    const visible = new Set(candidates.map(run => run.run_id));
+    const pending = [...ledger.values()].filter(run => run.stage === 'pending');
+    const ordered = candidates.flatMap(status => {
+      const { run_id: runId, config_id: configId, phase } = status;
+      if (!runId || !configId || phase === 'idle' || closedRuns.current.has(runId)) return [];
+      const prior = ledger.get(runId);
+      // A concurrent start's receipt, not an unrelated poll/receipt, owns its key handoff.
+      if (!prior && pending.some(run => run.configId === configId && run.triggerSource === status.trigger_source)) return [];
+      return [{ status, runId, configId, phase, prior }];
+    });
+    const backfilledSeq = new Map<string, number>();
+    let previousSeq = 0;
+    let gapStart = 0;
+    for (const [index, { prior }] of ordered.entries()) {
+      if (!prior) continue;
+      const nextKnownSeq = prior.startSeq;
+      // Fit earlier unseen runs below this anchor without renumbering starts.
+      // If provisional anchors disagree, still keep backfill below the next one.
+      const lower = previousSeq < nextKnownSeq ? previousSeq : 0;
+      const count = index - gapStart;
+      for (let offset = 0; offset < count; offset++) {
+        backfilledSeq.set(ordered[gapStart + offset].runId, lower + (nextKnownSeq - lower) * (offset + 1) / (count + 1));
+      }
+      previousSeq = nextKnownSeq;
+      gapStart = index + 1;
+    }
+    let newlyArrived: string | undefined;
+    let wakeAnalysis = false;
+    for (const { status, runId, configId, phase, prior } of ordered) {
+      if (!prior?.captureObserved && activeRecording(status)) newlyArrived = runId;
+      const seq = prior?.startSeq ?? backfilledSeq.get(runId) ?? ++startSeq.current;
+      let run: Lifecycle = {
+        ...prior, runId, configId, startSeq: seq, captureObserved: true,
+        triggerSource: status.trigger_source ?? prior?.triggerSource,
+        workorder: mergeWorkorder(status.workorder, prior?.workorder), audioId: status.audio_id ?? prior?.audioId,
+        lastLiveMetrics: status.live_metrics ? { ...status.live_metrics,
+          spl: status.live_metrics.spl ?? prior?.lastLiveMetrics?.spl ?? null,
+          loudness: status.live_metrics.loudness ?? prior?.lastLiveMetrics?.loudness ?? null,
+        } : prior?.lastLiveMetrics,
+        stage: prior?.stage ?? 'preparing', label: prior?.label ?? liveLabels.preparing,
+      };
+      if (phase === 'saved' || phase === 'failed' || phase === 'canceled') {
+        if (run.stage !== 'awaiting_history' && run.stage !== 'analyzing' && run.stage !== 'awaiting_analysis') {
+          if (phase === 'saved' && settings.current.analysisSupported) {
+            run = { ...run, stage: 'awaiting_analysis', label: liveLabels.awaiting_analysis, settledAtEpoch: undefined };
+            wakeAnalysis = true;
+            onTerminalObservationRef.current?.({ runId, phase });
+          } else {
+            run = settle(run, 'awaiting_history', phase);
+          }
+        }
+      } else if (run.stage !== 'analyzing' && run.stage !== 'awaiting_history' && run.stage !== 'awaiting_analysis') {
+        const progress = activeRecording(status) && status.target_frames
+          ? ` ${Math.min(100, Math.round(100 * (status.durable_frames ?? 0) / status.target_frames))}%` : '';
+        run = { ...run, stage: phase, label: `${liveLabels[phase]}${progress}`, settledAtEpoch: undefined };
+      }
+      const job = latestAnalysisJobs.current.find(item => item.run_id === runId);
+      if (job) run = observeAnalysis(run, job);
+      const station = settings.current.factoryStations?.find(item => item.runId === runId);
+      if (station) run = enrichFromStation(run, station);
+      ledger.set(runId, run);
+    }
+    if (completePoll && next.runs) {
+      for (const run of ledger.values()) {
+        if (!run.captureObserved || visible.has(run.runId) || !preTerminalCapture.has(run.stage)) continue;
+        ledger.set(run.runId, observeDisappearance(run));
+        wakeAnalysis = true;
+      }
+    }
+    publishSnapshot(next);
+    publishRuns();
+    if (newlyArrived && settings.current.pinnedRunId == null) setFocusedRun(newlyArrived);
+    if (wakeAnalysis) wakeAnalysisRef.current();
+  }
+
+  function registerPendingIntent(configId: string, workorder: unknown, triggerSource: 'MANUAL' | 'SCANNER') {
+    const seq = ++startSeq.current;
+    const runId = `pending:${seq}`;
+    lifecycleByRunId.current.set(runId, { runId, configId, startSeq: seq, triggerSource,
+      workorder: parseWorkorder(workorder), stage: 'pending', label: liveLabels.pending });
+    publishRuns();
+    return runId;
+  }
+
+  function adoptScanReceipt(tempKey: string, receipt: unknown) {
+    const ledger = lifecycleByRunId.current;
+    const pending = ledger.get(tempKey);
+    if (!pending) return; // The session ended before the receipt arrived.
+    const raw = dictionary(receipt);
+    const runId = raw?.run_id;
+    if (typeof runId !== 'string' || !runId || runId.startsWith('pending:')
+      || (raw?.config_id !== undefined && raw.config_id !== pending.configId)) throw new Error('无法核对刚提交的录音任务。');
+    // Older scanner bridges may only acknowledge the run ID.
+    const phase = pending.triggerSource === 'SCANNER' ? 'preparing' : undefined;
+    const next = parseSnapshot({ phase, config_id: pending.configId, trigger_source: pending.triggerSource, ...raw });
+    if (!next.runs?.some(run => run.run_id === runId)) {
+      next.runs = [...(next.runs ?? snapshotRef.current?.runs ?? []).filter(run => run.run_id !== runId), next.latest];
+    }
+    const existing = ledger.get(runId);
+    ledger.delete(tempKey);
+    ledger.set(runId, { ...pending, ...existing, runId, startSeq: pending.startSeq,
+      workorder: mergeWorkorder(existing?.workorder, pending.workorder), captureObserved: true });
+    version.current += 1;
+    settings.current.onPendingRunResolved?.(tempKey, runId);
+    if (settings.current.pinnedRunId == null || settings.current.pinnedRunId === tempKey) setFocusedRun(runId);
+    ingestCapture(next, false);
+  }
+
+  function rejectPendingIntent(tempKey: string) {
+    if (!lifecycleByRunId.current.delete(tempKey)) return;
+    settings.current.onPendingRunResolved?.(tempKey, null);
+    publishRuns();
+  }
+
+  function ackHistorySettled(epoch: number, rows: readonly { runId: string; state: string }[], configIds: readonly string[],
+    lookup: (run: LiveRun, isActive: () => boolean) => Promise<ExactHistoryState | undefined>) {
+    const ledger = lifecycleByRunId.current;
+    const states = new Map(rows.map(row => [row.runId, row.state]));
+    const close = (runId: string) => {
+      closedRuns.current.add(runId);
+      if (closedRuns.current.size > 256) closedRuns.current.delete(closedRuns.current.values().next().value!);
+      return ledger.delete(runId);
+    };
+    let changed = false;
+    for (const run of ledger.values()) {
+      const state = states.get(run.runId);
+      if (run.settledAtEpoch !== undefined && epoch < run.settledAtEpoch) continue;
+      if (state && state !== 'ACTIVE') {
+        changed = close(run.runId) || changed;
+      } else if (run.stage === 'awaiting_history' && !state && configIds.includes(run.configId)) {
+        changed = close(run.runId) || changed;
+      } else if (run.stage === 'reconciling_disappeared' && !state && !historyChecks.current.has(run)) {
+        const isActive = () => ledger.get(run.runId) === run;
+        historyChecks.current.add(run);
+        void lookup(run, isActive).then(result => {
+          if (isActive() && (result === 'missing' || result === 'settled') && close(run.runId)) publishRuns();
+        }).catch(() => { /* An unavailable read is not evidence of absence. */ })
+          .finally(() => historyChecks.current.delete(run));
+      }
+    }
+    if (changed) publishRuns();
+  }
+
   useEffect(() => {
     if (!enabled) {
       version.current += 1;
       captureRequest.current = false;
-      seenRunIds.current = null;
-      observedCaptureTerminals.current = new Set();
-      observedAnalysisTerminals.current = new Set();
-      awaitingAnalysisRef.current = false;
-      setSnapshot(null);
+      lifecycleByRunId.current.clear();
+      closedRuns.current.clear();
+      latestAnalysisJobs.current = [];
+      observedAnalysisTerminals.current.clear();
+      publishRuns();
+      publishSnapshot(null);
       setFocusedRun(null);
       setSending(false);
       setError('');
@@ -193,25 +462,29 @@ export function useDevelopCaptureSession({
   }, [enabled]);
 
   useEffect(() => {
-    if (!enabled || !snapshot) return;
-    const candidates = [snapshot.latest, ...(snapshot.runs ?? [])].filter(
-      (run): run is RecordingStatus & { run_id: string } => typeof run.run_id === 'string' && run.run_id.length > 0,
-    );
-    if (candidates.length === 0) return;
-    if (seenRunIds.current === null) {
-      seenRunIds.current = new Set(candidates.map(run => run.run_id));
-      return;
+    if (!enabled || !factoryStations) return;
+    const ledger = lifecycleByRunId.current;
+    const stationIds = new Set<string>();
+    let changed = false;
+    let wakeAnalysis = false;
+    for (const station of factoryStations) {
+      const runId = station.runId;
+      if (!runId || closedRuns.current.has(runId)) continue;
+      stationIds.add(runId);
+      const prior = ledger.get(runId);
+      const run: Lifecycle = prior ?? { runId, configId: station.configId, startSeq: ++startSeq.current,
+        triggerSource: 'PLC', stage: 'preparing', label: liveLabels.preparing, workorder: null };
+      ledger.set(runId, enrichFromStation(run, station));
+      changed = true;
     }
-    const seen = seenRunIds.current;
-    const newlyArrived = candidates.find(run => !seen.has(run.run_id) && activeRecording(run));
-    for (const run of candidates) seen.add(run.run_id);
-    while (seen.size > 128) {
-      const oldest = seen.values().next().value;
-      if (oldest === undefined) break;
-      seen.delete(oldest);
+    for (const run of ledger.values()) {
+      if (run.triggerSource !== 'PLC' || run.captureObserved || stationIds.has(run.runId) || !preTerminalCapture.has(run.stage)) continue;
+      ledger.set(run.runId, observeDisappearance(run));
+      changed = wakeAnalysis = true;
     }
-    if (newlyArrived) setFocusedRun(newlyArrived.run_id);
-  }, [enabled, snapshot]);
+    if (changed) publishRuns();
+    if (wakeAnalysis) wakeAnalysisRef.current();
+  }, [enabled, factoryStations]);
 
   useEffect(() => {
     if (!enabled) {
@@ -234,54 +507,40 @@ export function useDevelopCaptureSession({
   }, [enabled]);
 
   useEffect(() => {
-    if (!enabled || !snapshot) return;
-    const terminalRuns = (snapshot.runs ?? [snapshot.latest])
-      .filter((run): run is RecordingStatus & { run_id: string } =>
-        Boolean(run.run_id) && (run.phase === 'saved' || run.phase === 'canceled' || run.phase === 'failed'));
-    const terminals = new Set(terminalRuns.map(run => JSON.stringify([run.run_id, run.phase])));
-    const newlySettled = terminalRuns.filter(run => !observedCaptureTerminals.current.has(JSON.stringify([run.run_id, run.phase])));
-    observedCaptureTerminals.current = terminals;
-    if (newlySettled.some(run => run.phase === 'saved')) {
-      awaitingAnalysisRef.current = true;
-      wakeAnalysisRef.current();
-    }
-    // A preflight failure may have a run_id without a durable row. This only
-    // requests a fresh read; the run database decides what is counted.
-    if (newlySettled.length > 0) {
-      const nonSaved = newlySettled.find(run => run.phase !== 'saved');
-      onTerminalObservationRef.current?.(nonSaved ? { runId: nonSaved.run_id, phase: nonSaved.phase } : undefined);
-    }
-  }, [enabled, snapshot]);
-
-  useEffect(() => {
     if (!enabled) {
       wakeCaptureRef.current = () => {};
       return;
     }
     let live = true;
     let timer: ReturnType<typeof setTimeout>;
+    let inFlight = false;
+    let queuedDelay: number | undefined;
     const refresh = async () => {
       const expected = version.current;
+      inFlight = true;
       let nextDelay = 500;
       try {
         const response = parseSnapshot(await invoke<unknown>('develop.capture_status'));
         if (live && version.current === expected && !captureRequest.current) {
-          setSnapshot(response);
+          ingestCapture(response, true);
           setError('');
-          const busy = response.runs ? response.runs.some(activeRecording) : activeRecording(response.latest);
-          if (busy) nextDelay = 150;
+          if (response.runs?.some(activeRecording) || activeRecording(response.latest)) nextDelay = 150;
         }
       } catch (failure) {
         if (live && version.current === expected && !captureRequest.current) {
           setError(errorMessage(failure));
         }
+      } finally {
+        inFlight = false;
+        if (live) timer = setTimeout(() => void refresh(), queuedDelay ?? nextDelay);
+        queuedDelay = undefined;
       }
-      if (live) timer = setTimeout(() => void refresh(), nextDelay);
     };
     const wake = (delayMs = 0) => {
       if (!live) return;
       clearTimeout(timer);
-      timer = setTimeout(() => void refresh(), delayMs);
+      if (inFlight) queuedDelay = delayMs;
+      else timer = setTimeout(() => void refresh(), delayMs);
     };
     wakeCaptureRef.current = wake;
     void refresh();
@@ -308,33 +567,33 @@ export function useDevelopCaptureSession({
         return;
       }
       inFlight = true;
-      let nextDelay = awaitingAnalysisRef.current ? 120 : 500;
+      let nextDelay = 500;
       try {
         const result = await invoke<AnalysisStatus>('develop.analysis_status');
-        if (live && result && Object.prototype.hasOwnProperty.call(analysisPhases, result.phase)) {
+        if (live && result && Object.hasOwn(analysisPhases, result.phase)) {
           setAnalysis(result);
-          const list = result.jobs?.length ? result.jobs : result.run_id ? [result] : [];
-          const hasActive = list.some(job => ['verifying', 'queued', 'running', 'saving'].includes(job.phase));
-          if (hasActive) {
-            nextDelay = 120;
-            awaitingAnalysisRef.current = true;
-          }
-          let newTerminal: { runId: string; phase: string } | null = null;
-          for (const job of list) {
-            if (!job.run_id || !job.attempt_id
-              || !['succeeded', 'no_result', 'failed', 'canceled', 'interrupted'].includes(job.phase)) continue;
-            const key = JSON.stringify([job.run_id, job.attempt_id, job.phase]);
-            if (!observedAnalysisTerminals.current.has(key)) {
-              observedAnalysisTerminals.current.add(key);
-              newTerminal = { runId: job.run_id, phase: job.phase };
+          const jobs = Array.isArray(result.jobs) && result.jobs.length ? result.jobs : [result];
+          latestAnalysisJobs.current = jobs.filter(job => job?.run_id && Object.hasOwn(analysisPhases, job.phase));
+          const ledger = lifecycleByRunId.current;
+          const seen = new Set<string>();
+          let changed = false;
+          for (const job of latestAnalysisJobs.current) {
+            const runId = job.run_id!;
+            if (seen.has(runId)) continue;
+            seen.add(runId);
+            const run = ledger.get(runId);
+            if (activeAnalysis.has(job.phase)) nextDelay = 120;
+            const terminalKey = terminalAnalysis.has(job.phase) ? JSON.stringify([runId, job.attempt_id, job.phase]) : null;
+            if (run) {
+              const next = observeAnalysis(run, job);
+              if (run !== next) { ledger.set(runId, next); changed = true; }
+            } else if (terminalKey && job.attempt_id && !observedAnalysisTerminals.current.has(terminalKey)) {
+              onTerminalObservationRef.current?.({ runId, phase: job.phase });
             }
+            if (terminalKey) observedAnalysisTerminals.current.add(terminalKey);
           }
-          if (newTerminal) {
-            if (!hasActive) awaitingAnalysisRef.current = false;
-            onTerminalObservationRef.current?.(newTerminal);
-          } else if (!hasActive) {
-            awaitingAnalysisRef.current = false;
-          }
+          if (changed) publishRuns();
+          if ([...ledger.values()].some(run => run.stage === 'awaiting_analysis' || run.stage === 'reconciling_disappeared')) nextDelay = 120;
         }
       } catch (failure) {
         if (live) setError(errorMessage(failure));
@@ -367,27 +626,31 @@ export function useDevelopCaptureSession({
     if (captureRequest.current) return;
     captureRequest.current = true;
     version.current += 1;
+    const tempKey = method === 'develop.capture_start' && typeof params.config_id === 'string'
+      ? registerPendingIntent(params.config_id, params.workorder, 'MANUAL') : null;
     setSending(true);
     setError('');
     try {
-      const result = parseSnapshot(await invoke<unknown>(method, params));
-      if (!result.latest.run_id || (method === 'develop.capture_stop' && result.latest.run_id !== params.run_id)
-        || (method === 'develop.capture_start' && result.latest.config_id && result.latest.config_id !== params.config_id)) {
-        throw new Error('无法核对刚提交的录音任务。');
+      const receipt = await invoke<unknown>(method, params);
+      if (tempKey) {
+        adoptScanReceipt(tempKey, receipt);
+      } else {
+        const result = parseSnapshot(receipt);
+        if (!result.latest.run_id || result.latest.run_id !== params.run_id) throw new Error('无法核对刚提交的录音任务。');
+        version.current += 1;
+        ingestCapture(result, false);
       }
-      version.current += 1;
-      setSnapshot(result);
-      setFocusedRun(result.latest.run_id);
-      wakeCaptureRef.current(120);
     } catch (failure) {
+      if (tempKey) rejectPendingIntent(tempKey);
       // A transport failure can arrive after dispatch. Require a new poll
       // before enabling another start.
       version.current += 1;
-      setSnapshot(null);
+      publishSnapshot(null);
       setError(errorMessage(failure));
     } finally {
       captureRequest.current = false;
       setSending(false);
+      wakeCaptureRef.current(120);
     }
   }
 
@@ -402,9 +665,16 @@ export function useDevelopCaptureSession({
     canStart,
     canStop,
     currentAnalysis,
+    analysisJobs,
+    liveRuns,
     sending,
     error,
     setFocusedRun,
+    registerPendingIntent,
+    adoptScanReceipt,
+    rejectPendingIntent,
+    ackHistorySettled,
+    wakeCapture: (delayMs?: number) => wakeCaptureRef.current(delayMs),
     issue,
   };
 }

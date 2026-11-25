@@ -146,6 +146,7 @@
 .develop-config-channel-label { font-size: 13px; color: var(--ind-ink-secondary, #334155); font-weight: 500; }
 .develop-config-save { flex: none; display: flex; flex-wrap: wrap; gap: 8px; align-items: center; justify-content: flex-end; padding-top: 8px; border-top: 1px solid var(--ind-border-subtle); }
 .develop-config-save p { margin: 0; flex: 1; }
+.develop-config-save-hint { margin-inline-end: auto; color: var(--ind-muted, #526075); font-size: 12px; }
 
 .production-config-modal { width: min(520px, calc(100vw - 32px)); }
 .production-config-content { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; padding: 14px; font-size: 12px; color: var(--ind-ink-secondary, #273449); }

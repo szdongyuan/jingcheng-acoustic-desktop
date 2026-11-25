@@ -12,7 +12,7 @@ import { emptyWorkorder, useManualCapture, type ManualCapture, type Workorder } 
 import { RecordingRecoveryDialog } from './RecordingRecoveryDialog';
 import { AnalysisDashboard, HistoricalAnalysisDashboard, LiveRecordingDashboard, useRecordingAnalysis } from './AnalysisDashboard';
 import { HistoricalAnalysisCache, selectionKey, type StaleSelectionHandler } from './historicalAnalysisCache';
-import { DevelopRunHistory, readExactHistorySelection, type DevelopRunHistoryCache } from './DevelopRunHistory';
+import { DevelopRunHistory, LiveRunStatusPanel, readExactHistorySelection, type DevelopRunHistoryCache } from './DevelopRunHistory';
 import { DevelopArchive } from './DevelopArchive';
 import { DevelopPlcStandby, orderedPlcBindings, useDevelopPlcStandby, type StandbyView } from './DevelopPlcStandby';
 import { DevelopManualRecorder, useDevelopCaptureSession, type DevelopCaptureSession } from './DevelopManualRecorder';
@@ -181,7 +181,10 @@ function App() {
   const [historyEpoch, setHistoryEpoch] = useState(0);
   const [statisticsRevision, setStatisticsRevision] = useState(0);
   const [liveHandoff, setLiveHandoff] = useState<{ runId: string; configId: string; mode: 'live' | 'settling' } | null>(null);
-  const [developScanRun, setDevelopScanRun] = useState<string | null>(null);
+  const [pinnedLiveRunId, setPinnedLiveRunId] = useState<string | null>(null);
+  const handlePendingRunResolved = useCallback((tempKey: string, runId: string | null) => {
+    setPinnedLiveRunId(current => current === tempKey ? runId : current);
+  }, []);
   const [logoutError, setLogoutError] = useState('');
   const [exportActive, setExportActive] = useState(false);
   const [bindingActive, setBindingActive] = useState(false);
@@ -360,33 +363,20 @@ function App() {
     }
     const previous = factoryRunStates.current;
     const next = new Map<string, string>();
-    const anyCapturing = factoryStations.some(item => item.runId && item.runPhase === 'capturing');
     for (const station of factoryStations) {
       const stateKey = `${station.runId ?? ''}:${station.runPhase ?? ''}`;
       next.set(station.configId, stateKey);
-      if (previous === null) {
-        if (station.runId && station.runPhase === 'capturing') {
-          handleDevelopLive({ runId: station.runId, configId: station.configId });
-        }
-        continue;
-      }
-      if (previous.get(station.configId) === stateKey) continue;
-      if (station.runId && station.runPhase === 'capturing') {
-        handleDevelopLive({ runId: station.runId, configId: station.configId });
-        setHistoryEpoch(epoch => epoch + 1);
-      } else if (station.runPhase === 'analyzing') {
-        if (!anyCapturing) handleDevelopLive(null);
+      if (!previous || previous.get(station.configId) === stateKey) continue;
+      if (station.runPhase === 'capturing' || station.runPhase === 'analyzing') {
         setHistoryEpoch(epoch => epoch + 1);
       } else if (station.runPhase === 'sending_result' || station.runPhase === 'confirmed') {
-        if (!anyCapturing) handleDevelopLive(null);
         handleDevelopTerminal(station.runId ? { runId: station.runId, phase: 'succeeded' } : undefined);
       } else if (station.runPhase === 'faulted') {
-        if (!anyCapturing) handleDevelopLive(null);
         handleDevelopTerminal(station.runId ? { runId: station.runId, phase: 'failed' } : undefined);
       }
     }
     factoryRunStates.current = next;
-  }, [factoryStations, handleDevelopLive, handleDevelopTerminal]);
+  }, [factoryStations, handleDevelopTerminal]);
   const canStartDevelopLocalSession = !factoryLocked || developFactory?.permitsLocalCapture === true;
   const developRecorderAvailable = Boolean(user && !loggingOut && operationalStatus?.database?.ready === true && canStartDevelopLocalSession);
   const developCaptureSession = useDevelopCaptureSession({
@@ -395,7 +385,10 @@ function App() {
     available: developRecorderAvailable,
     controlsEnabled: !loggingOut,
     analysisSupported: developAnalysisSupported,
-    focusRun: developScanRun,
+    pinnedRunId: pinnedLiveRunId,
+    onPendingRunResolved: handlePendingRunResolved,
+    historyEpoch,
+    factoryStations,
     onLiveRun: handleDevelopLive,
     onTerminalObservation: handleDevelopTerminal,
     onPhaseChange: setDevelopPhase,
@@ -438,6 +431,7 @@ function App() {
     historyCache?.invalidate(deletedIds);
     setHistoricalSelection(current => current && deleted.has(current.runId) ? null : current);
     setLiveHandoff(current => current && deleted.has(current.runId) ? null : current);
+    setPinnedLiveRunId(current => current && deleted.has(current) ? null : current);
     const cached = runHistoryStateCache.current;
     // Drop all cached rows and cursors without turning an unrelated pin into follow-latest.
     if (cached) runHistoryStateCache.current = {
@@ -459,7 +453,7 @@ function App() {
       setHistoryEpoch(0);
       setStatisticsRevision(0);
       setLiveHandoff(null);
-      setDevelopScanRun(null);
+      setPinnedLiveRunId(null);
       setDevelopPhase('idle');
     }
   }, [user, databasePath]);
@@ -542,8 +536,8 @@ function App() {
           liveHandoff={liveHandoff}
           setLiveHandoff={setLiveHandoff}
           developCaptureSession={developManualSupported ? developCaptureSession : undefined}
-          scanRun={developScanRun}
-          setScanRun={setDevelopScanRun}
+          pinnedLiveRunId={pinnedLiveRunId}
+          setPinnedLiveRunId={setPinnedLiveRunId}
           developPhase={developPhase}
           developPlayback={developPlaybackAvailable ? developPlayback : undefined}
           developPlaybackAvailable={developPlaybackAvailable}
@@ -752,8 +746,8 @@ type TestPageProps = {
   liveHandoff?: LiveHandoffState;
   setLiveHandoff?: Dispatch<SetStateAction<LiveHandoffState>>;
   developCaptureSession?: DevelopCaptureSession;
-  scanRun?: string | null;
-  setScanRun?: Dispatch<SetStateAction<string | null>>;
+  pinnedLiveRunId?: string | null;
+  setPinnedLiveRunId?: Dispatch<SetStateAction<string | null>>;
   developPhase?: string;
 };
 
@@ -881,7 +875,8 @@ function TestPageContent({ status, selectedConfigs: configs, setSelectedConfigs,
   historyEpoch: liftedHistoryEpoch, setHistoryEpoch: liftedSetHistoryEpoch,
   statisticsRevision: liftedStatisticsRevision, setStatisticsRevision: liftedSetStatisticsRevision,
   liveHandoff: liftedLiveHandoff, setLiveHandoff: liftedSetLiveHandoff,
-  developCaptureSession, scanRun: liftedScanRun, setScanRun: liftedSetScanRun, developPhase }: TestPageProps & {
+  developCaptureSession: liftedDevelopCaptureSession, pinnedLiveRunId: liftedPinnedLiveRunId, setPinnedLiveRunId: liftedSetPinnedLiveRunId,
+  developPhase }: TestPageProps & {
     selectedConfigs: TestConfigChoice[]; setSelectedConfigs: Dispatch<SetStateAction<TestConfigChoice[]>>;
     imported: ReturnType<typeof useImportedAudio>;
     onReturnRecovered?: () => void;
@@ -892,6 +887,10 @@ function TestPageContent({ status, selectedConfigs: configs, setSelectedConfigs,
   const developRecording = developSchema && status?.capabilities?.develop_manual_recording === true;
   const developRecordingAnalysis = developRecording && status?.capabilities?.develop_record_analysis === true;
   const historyConfigIds = configs.map(config => config.config_id);
+  const configNames = new Map(configs.map(config => [config.config_id, config.config_name]));
+  const [localPinnedLiveRunId, setLocalPinnedLiveRunId] = useState<string | null>(null);
+  const pinnedLiveRunId = liftedPinnedLiveRunId !== undefined ? liftedPinnedLiveRunId : localPinnedLiveRunId;
+  const setPinnedLiveRunId = liftedSetPinnedLiveRunId ?? setLocalPinnedLiveRunId;
   const [localHistoricalSelection, setLocalHistoricalSelection] = useState<HistoricalDashboardSelection | null>(null);
   const [localHistoryFollowsLatest, setLocalHistoryFollowsLatest] = useState(true);
   const [localHistoryEpoch, setLocalHistoryEpoch] = useState(0);
@@ -953,7 +952,7 @@ function TestPageContent({ status, selectedConfigs: configs, setSelectedConfigs,
   const statisticsRevision = liftedStatisticsRevision !== undefined ? liftedStatisticsRevision : localStatisticsRevision;
   const setStatisticsRevision = liftedSetStatisticsRevision ?? setLocalStatisticsRevision;
   const developCaptureInFlight = Boolean(
-    developCaptureSession?.active
+    liftedDevelopCaptureSession?.anyActive
     || liveHandoff?.mode === 'live'
     || developPhase === 'preparing' || developPhase === 'capturing' || developPhase === 'saving'
     || !recordingIdle(status),
@@ -978,7 +977,7 @@ function TestPageContent({ status, selectedConfigs: configs, setSelectedConfigs,
   const canScan = localEntryReady && scanAvailable && validFactorySelection(armConfigIds) && judgment.state?.phase !== 'saving';
   const developScan = developRecording && status?.capabilities?.develop_scan_trigger === true;
   const developLivePreviewCapable = status?.capabilities?.develop_live_preview === true;
-  const liftedSessionActive = developCaptureSession !== undefined;
+  const liftedSessionActive = liftedDevelopCaptureSession !== undefined;
   const historyFollowsLatestRef = useRef(historyFollowsLatest);
   historyFollowsLatestRef.current = historyFollowsLatest;
   const livePreviewCapableRef = useRef(developLivePreviewCapable);
@@ -1005,7 +1004,21 @@ function TestPageContent({ status, selectedConfigs: configs, setSelectedConfigs,
       setLiveHandoff(cur => (cur?.mode === 'settling' && cur.runId === info.runId ? null : cur));
     }
   }, [setStatisticsRevision, setHistoryEpoch, setLiveHandoff]);
-  const showDevelopLive = liveHandoff?.mode === 'live' && controlsEnabled && developLivePreviewCapable;
+  const localDevelopCaptureSession = useDevelopCaptureSession({
+    enabled: developRecording && !liftedSessionActive,
+    configs, controlsEnabled, available: status?.database?.ready === true && canStartDevelopLocal,
+    analysisSupported: developRecordingAnalysis,
+    pinnedRunId: pinnedLiveRunId,
+    onPendingRunResolved: (tempKey, runId) => setPinnedLiveRunId(current => current === tempKey ? runId : current),
+    historyEpoch,
+    factoryStations: developFactory?.view.confirmed ? developFactory.view.snapshot?.stations : undefined,
+    onLiveRun: liftedSessionActive ? undefined : handleDevelopLive,
+    onTerminalObservation: handleDevelopTerminal,
+    onPhaseChange: onDevelopPhaseChange,
+  });
+  const developCaptureSession = liftedDevelopCaptureSession ?? localDevelopCaptureSession;
+  const liveRuns = developCaptureSession.liveRuns.filter(run => historyConfigIds.includes(run.configId));
+  const targetLive = historyFollowsLatest ? liveRuns[0] : liveRuns.find(run => run.runId === pinnedLiveRunId);
   const settlingLiveRun = liveHandoff?.mode === 'settling' ? liveHandoff : null;
   useEffect(() => {
     if (liftedSessionActive) return;
@@ -1041,15 +1054,25 @@ function TestPageContent({ status, selectedConfigs: configs, setSelectedConfigs,
       });
     return () => { active = false; };
   }, [liftedSessionActive, settlingLiveRun, shownHistory, historyCache, historicalDashboard, controlsEnabled, status?.database?.ready, setLiveHandoff]);
-  const activeDevelopLive = showDevelopLive
-    ? liveHandoff
-    : (settlingLiveRun && controlsEnabled && developLivePreviewCapable && historyFollowsLatest ? settlingLiveRun : null);
+  const matchingHandoff = historyFollowsLatest && liveHandoff && (targetLive
+    ? targetLive.runId === liveHandoff.runId && !['pending', 'preparing', 'reconciling_disappeared'].includes(targetLive.stage)
+    : settlingLiveRun && shownHistory?.runId === settlingLiveRun.runId);
+  const activeDevelopLive = controlsEnabled && developLivePreviewCapable
+    ? targetLive?.stage === 'capturing' ? targetLive : matchingHandoff ? liveHandoff : null
+    : null;
+  const clearLivePin = useCallback(() => {
+    setPinnedLiveRunId(null);
+    developCaptureSession.setFocusedRun(null);
+  }, [setPinnedLiveRunId, developCaptureSession.setFocusedRun]);
+  function selectPendingRun(runId: string, head: boolean) {
+    setHistoricalSelection(null);
+    setHistoryFollowsLatest(head);
+    setPinnedLiveRunId(head ? null : runId);
+    if (!runId.startsWith('pending:')) developCaptureSession.setFocusedRun(runId);
+  }
   const developLayoutUnresolved = developSchema && !!primaryConfig && !requestedDashboard && !analysisHasDashboard
     && !imported.review?.dashboard && !liveJob && !activeDevelopLive;
   const scanSending = useRef(false);
-  const [localScanRun, setLocalScanRun] = useState<string | null>(null);
-  const scanRun = liftedScanRun !== undefined ? liftedScanRun : localScanRun;
-  const setScanRun = liftedSetScanRun ?? setLocalScanRun;
   const [scanError, setScanError] = useState('');
   function scanBarcode(event: KeyboardEvent<HTMLInputElement>) {
     if ((!canScan && !developScan) || event.key !== 'Enter' || event.repeat || event.nativeEvent.isComposing || event.keyCode === 229
@@ -1063,16 +1086,21 @@ function TestPageContent({ status, selectedConfigs: configs, setSelectedConfigs,
       if (!config) { setScanError('扫码录音前请选择一个配置。'); return; }
       scanSending.current = true;
       setScanError('');
-      const trimmedModel = workorder.product_model.trim();
-      void invoke<{ run_id: string }>('develop.capture_scan', {
+      const model = workorder.product_model.trim();
+      const order = model ? { sn: barcode, model } : { sn: barcode };
+      const pendingTempKey = developCaptureSession.registerPendingIntent(config.config_id, order, 'SCANNER');
+      void invoke<unknown>('develop.capture_scan', {
         config_id: config.config_id,
         config_generation: config.config_generation ?? null,
         scan_id: crypto.randomUUID(),
-        workorder: trimmedModel ? { sn: barcode, model: trimmedModel } : { sn: barcode },
-      }).then(receipt => {
-        if (typeof receipt?.run_id !== 'string' || !receipt.run_id) throw new Error('请在当前任务中核对扫码录音。');
-        setScanRun(receipt.run_id);
-      }).catch(error => setScanError(errorMessage(error))).finally(() => { scanSending.current = false; });
+        workorder: order,
+      }).then(receipt => developCaptureSession.adoptScanReceipt(pendingTempKey, receipt)).catch(error => {
+        developCaptureSession.rejectPendingIntent(pendingTempKey);
+        setScanError(errorMessage(error));
+      }).finally(() => {
+        scanSending.current = false;
+        developCaptureSession.wakeCapture(120);
+      });
       return;
     }
     if (!canScan || !capture) return;
@@ -1186,10 +1214,6 @@ function TestPageContent({ status, selectedConfigs: configs, setSelectedConfigs,
     <section className="panel legacy-card control-panel">
       {developRecording ? <DevelopManualRecorder configs={configs} workorder={workorder} controlsEnabled={controlsEnabled}
         captureRecoveryAvailable={!factoryLocked}
-        focusRun={scanRun} onLiveRun={handleDevelopLive}
-        onPhaseChange={onDevelopPhaseChange}
-        onTerminalObservation={handleDevelopTerminal}
-        analysisSupported={developRecordingAnalysis}
         session={developCaptureSession}
         available={status?.database?.ready === true && canStartDevelopLocal} /> : <>
       <div className="panel-heading"><h2>控制面板</h2><span className="status-badge" role="status">{awaitingPlcJob ? '准备录音' : capture ? capturePhaseLabels[capture.state.phase] : recording ? '状态待确认' : '不可用'}</span></div>
@@ -1246,11 +1270,13 @@ function TestPageContent({ status, selectedConfigs: configs, setSelectedConfigs,
     supported={status?.capabilities?.develop_run_history === true}
     manualJudgmentSupported={status?.capabilities?.develop_manual_judgment === true}
     captureRecoverySupported={status?.capabilities?.develop_capture_recovery === true}
-    liveRunActive={Boolean(activeDevelopLive)}
+    configNames={configNames} liveRuns={liveRuns} liveRunActive={developCaptureSession.anyActive}
+    pinnedLiveRunId={pinnedLiveRunId} onSelectPendingRun={selectPendingRun} onClearLivePin={clearLivePin}
+    onHistorySettled={developCaptureSession.ackHistorySettled}
     historyCache={historyCache}
     stateCache={runHistoryStateCache}
     playback={developPlayback}
-    playbackAvailable={controlsEnabled && status?.database?.ready === true && !showDevelopLive && !factoryLocked && developPlaybackAvailable === true}
+    playbackAvailable={controlsEnabled && status?.database?.ready === true && !developCaptureSession.anyActive && !factoryLocked && developPlaybackAvailable === true}
     openedDashboardRunId={shownHistory?.runId} onDashboardSelection={historicalDashboard ? setHistoricalSelection : undefined}
     onFollowLatestChange={setHistoryFollowsLatest}
     onJudgmentSettled={() => {
@@ -1274,6 +1300,7 @@ function TestPageContent({ status, selectedConfigs: configs, setSelectedConfigs,
           developSchema,
         ])) ?? undefined}
       develop />
+    : targetLive && (historyFollowsLatest || !shownHistory) ? <LiveRunStatusPanel run={targetLive} />
     : shownHistory ? <HistoricalAnalysisDashboard selection={shownHistory} cache={historyCache}
       fallbackLayout={requestedDashboard?.layout}
       available={controlsEnabled && status?.database?.ready === true}

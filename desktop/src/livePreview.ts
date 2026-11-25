@@ -49,7 +49,7 @@ function isUint64(raw: unknown): raw is string {
   return typeof raw === 'string' && /^(?:0|[1-9]\d{0,19})$/.test(raw) && BigInt(raw) <= 18_446_744_073_709_551_615n;
 }
 
-function parseLiveSpl(raw: unknown): LiveSpl | null {
+export function parseLiveSpl(raw: unknown): LiveSpl | null {
   const value = dictionary(raw);
   if (!value) return null;
   if (value.status === 'unavailable') {
@@ -64,26 +64,32 @@ function parseLiveSpl(raw: unknown): LiveSpl | null {
   return { status: 'measured', weighting, levelDb: level_db };
 }
 
-function parseLoudness(raw: unknown): ReadonlyMap<number, LiveLoudness> {
-  if (!Array.isArray(raw) || raw.length === 0 || raw.length > 2) return noLoudness;
+function parseLoudness(raw: unknown, channelLimit = 2): ReadonlyMap<number, LiveLoudness> {
+  if (!Array.isArray(raw) || raw.length === 0 || raw.length > channelLimit) return noLoudness;
   const readings = new Map<number, LiveLoudness>();
   const seen = new Set<number>();
   for (const item of raw) {
     const entry = dictionary(item);
     if (!entry) continue;
-    const { source_channel: source, status, unit, value, end_frame, reason } = entry;
+    const source = entry.source_channel;
     if (!finite(source) || !Number.isSafeInteger(source) || source < 0) continue;
     if (seen.has(source)) { readings.delete(source); continue; }
     seen.add(source);
-    if (status === 'measured' && (unit === 'sone' || unit === 'phon') && finite(value) && value >= 0
-      && isUint64(end_frame) && end_frame !== '0') {
-      readings.set(source, { status, unit, value });
-    } else if (status === 'unavailable' && (reason === 'uncalibrated' || reason === 'invalid_settings' || reason === 'awaiting_samples'
-      || reason === 'stale' || reason === 'calculation_failed')) {
-      readings.set(source, { status, reason });
-    }
+    const reading = parseLiveLoudness(entry);
+    if (reading) readings.set(source, reading);
   }
   return readings.size ? readings : noLoudness;
+}
+
+export function parseLiveLoudness(raw: unknown): LiveLoudness | null {
+  const entry = dictionary(raw);
+  if (!entry) return null;
+  const { status, unit, value, end_frame, reason } = entry;
+  if (status === 'measured' && (unit === 'sone' || unit === 'phon') && finite(value) && value >= 0
+    && isUint64(end_frame) && end_frame !== '0') return { status, unit, value };
+  if (status === 'unavailable' && (reason === 'uncalibrated' || reason === 'invalid_settings' || reason === 'awaiting_samples'
+    || reason === 'stale' || reason === 'calculation_failed')) return { status, reason };
+  return null;
 }
 
 function parseSnapshot(raw: unknown, channelLimit: number, develop = false): PreviewSnapshot | null {
@@ -164,7 +170,7 @@ export function useLivePreview(jobId: string, configId: string, develop = false)
 
         const hasCurrent = Object.hasOwn(reply, 'current');
         const current = parseCurrentTrace(hasCurrent ? reply.current : dictionary(reply.snapshot)?.current);
-        const loudness = parseLoudness(reply.loudness);
+        const loudness = parseLoudness(reply.loudness, develop ? 8 : 2);
         const audioUnavailable = () => {
           after = null;
           publish('unavailable', null, current, loudness);
