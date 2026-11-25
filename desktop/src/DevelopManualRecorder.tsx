@@ -326,24 +326,31 @@ export function useDevelopCaptureSession({
     const backfilledSeq = new Map<string, number>();
     let previousSeq = 0;
     let gapStart = 0;
-    for (const [index, { prior }] of ordered.entries()) {
-      if (!prior) continue;
-      const nextKnownSeq = prior.startSeq;
-      // Fit earlier unseen runs below this anchor without renumbering starts.
-      // If provisional anchors disagree, still keep backfill below the next one.
-      const lower = previousSeq < nextKnownSeq ? previousSeq : 0;
-      const count = index - gapStart;
+    const interpolateGap = (end: number, upper: number) => {
+      // If fixed anchors disagree, still keep backfill below the next one.
+      const lower = previousSeq < upper ? previousSeq : 0;
+      const count = end - gapStart;
       for (let offset = 0; offset < count; offset++) {
-        backfilledSeq.set(ordered[gapStart + offset].runId, lower + (nextKnownSeq - lower) * (offset + 1) / (count + 1));
+        backfilledSeq.set(ordered[gapStart + offset].runId, lower + (upper - lower) * (offset + 1) / (count + 1));
       }
-      previousSeq = nextKnownSeq;
+    };
+    for (const [index, { prior }] of ordered.entries()) {
+      // A station-only card gets its authoritative position on the first capture observation.
+      if (!prior?.captureObserved) continue;
+      interpolateGap(index, prior.startSeq);
+      previousSeq = prior.startSeq;
       gapStart = index + 1;
+    }
+    if (pending.length && gapStart < ordered.length) {
+      // A local start that has not been acknowledged yet is newer than this backfill.
+      const minPendingSeq = Math.min(...pending.map(run => run.startSeq));
+      if (minPendingSeq > previousSeq) interpolateGap(ordered.length, minPendingSeq);
     }
     let newlyArrived: string | undefined;
     let wakeAnalysis = false;
     for (const { status, runId, configId, phase, prior } of ordered) {
       if (!prior?.captureObserved && activeRecording(status)) newlyArrived = runId;
-      const seq = prior?.startSeq ?? backfilledSeq.get(runId) ?? ++startSeq.current;
+      const seq = prior?.captureObserved ? prior.startSeq : backfilledSeq.get(runId) ?? ++startSeq.current;
       let run: Lifecycle = {
         ...prior, runId, configId, startSeq: seq, captureObserved: true,
         triggerSource: status.trigger_source ?? prior?.triggerSource,
@@ -600,10 +607,12 @@ export function useDevelopCaptureSession({
             if (newTerminal) observeTerminal(runId, job.phase, attemptId);
             const trackedAttempt = ledger.get(runId)?.analysisAttemptId ?? displayedAttempts.get(runId)
               ?? closedRuns.current.get(runId)?.analysisAttemptId;
-            if (wasTerminal && (active || (trackedAttempt && trackedAttempt !== attemptId))) continue;
-            const priority = active ? 2 : newTerminal ? 1 : 0;
+            const isTop = result.run_id === runId && !!result.attempt_id && attemptId === result.attempt_id;
+            if (wasTerminal && !isTop && !active && trackedAttempt && trackedAttempt !== attemptId) continue;
+            const priority = active ? 3 : isTop ? 2 : newTerminal ? 1 : 0;
             const current = currentJobs.get(runId);
-            if (!current || priority > current.priority) currentJobs.set(runId, { job, priority });
+            // Later entries win ties among FIFO archived attempts.
+            if (!current || priority >= current.priority) currentJobs.set(runId, { job, priority });
           }
           latestAnalysisJobs.current = [...currentJobs.values()].map(({ job }) => job);
           setAnalysisJobs(latestAnalysisJobs.current);

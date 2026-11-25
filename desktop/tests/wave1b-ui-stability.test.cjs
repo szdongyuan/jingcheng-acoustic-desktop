@@ -3,17 +3,18 @@ const { readFileSync, realpathSync } = require('node:fs');
 const path = require('node:path');
 const { after, before, test } = require('node:test');
 const { JSDOM, VirtualConsole } = require('jsdom');
-const { act, createElement: h } = require(realpathSync.native(require.resolve('react')));
+const { act, createElement: h, useState } = require(realpathSync.native(require.resolve('react')));
 const { createRoot } = require(realpathSync.native(require.resolve('react-dom/client')));
 const dashboard = require('./fixtures/develop-historical-dashboard.json');
 
-let server, App, DevelopManualRecorder, DevelopRunHistory;
+let server, App, TestPage, DevelopManualRecorder, DevelopRunHistory, useDevelopFactory;
 before(async () => {
   const { createServer } = await import('vite');
   server = await createServer({ root: path.resolve(__dirname, '..'), server: { middlewareMode: true }, appType: 'custom', logLevel: 'silent' });
-  ({ default: App } = await server.ssrLoadModule('/src/App.tsx'));
+  ({ default: App, TestPage } = await server.ssrLoadModule('/src/App.tsx'));
   ({ DevelopManualRecorder } = await server.ssrLoadModule('/src/DevelopManualRecorder.tsx'));
   ({ DevelopRunHistory } = await server.ssrLoadModule('/src/DevelopRunHistory.tsx'));
+  ({ useDevelopFactory } = await server.ssrLoadModule('/src/developFactory.tsx'));
 });
 after(async () => { await server?.close(); });
 
@@ -411,6 +412,64 @@ test('run cards keep insertion order for three PLC runs while the factory report
   });
 });
 
+for (const withPending of [false, true]) {
+  test(`run cards reconcile opposing factory station order ${withPending ? 'below a pending scan' : 'without a pending start'}`, async t => {
+    const advance = useClock(t);
+    const configs = [config, otherConfig];
+    const earlier = live(10, { phase: 'preparing' });
+    const a = live(11, { config_id: '8', trigger_source: 'PLC', workorder: null });
+    const b = live(12, { config_id: '7', trigger_source: 'PLC', workorder: null });
+    const stations = [b, a].map(run => ({ config_id: run.config_id, plc_id: run.config_id,
+      phase: 'ready', run_id: run.run_id, run_phase: 'capturing',
+      workorder: { sn: `PLC-${run.config_id}`, model: `M-${run.config_id}`, torque: Number(run.config_id) },
+    }));
+    let factory = { phase: 'idle', arm_id: null, can_disarm: false, stations: [] };
+    let capture = captureList(earlier);
+    const owner = {};
+    const scanReceipt = Promise.withResolvers();
+    const status = { database: { ready: true, schema: 'develop' }, recording: { phase: 'idle' },
+      capabilities: { ...runCardCapabilities, develop_scan_trigger: true } };
+    function View({ selectedConfigs }) {
+      const developFactory = useDevelopFactory(owner, true);
+      const [workorder, setWorkorder] = useState({ barcode: '', product_model: '' });
+      return h(TestPage, { status, selectedConfigs, developFactory, workorder, setWorkorder });
+    }
+    await mount(h(View, { selectedConfigs: withPending ? [config] : configs }), { invoke: async (method, params) => {
+      if (method === 'develop.capture_status') return capture;
+      if (method === 'develop.factory_status') return factory;
+      if (method === 'develop.capture_scan') return scanReceipt.promise;
+      if (method === 'develop.analysis_status') return { phase: 'idle' };
+      if (method === 'develop.live_preview') return { phase: 'ended', ...params };
+      if (method === 'runs.history') return history([]);
+      return fail(method);
+    } }, async (doc, render, poll) => {
+      factory = { phase: 'armed', arm_id: 'arm', can_disarm: true, can_local_capture: true, stations };
+      await poll();
+      const prefix = [];
+      if (withPending) {
+        await scan(doc, 'WAITING-SCAN');
+        const [intent] = runIds(doc);
+        assert.match(intent, /^pending:/);
+        prefix.push(intent);
+        // Scanner admission requires one selection. Show both stations before the capture poll.
+        await render(h(View, { selectedConfigs: configs }));
+      }
+      assert.deepEqual(runIds(doc), [...prefix, a.run_id, b.run_id, earlier.run_id], 'factory status alone gives provisional order');
+      const aCard = card(doc, a.run_id);
+      const bCard = card(doc, b.run_id);
+      capture = captureList(earlier, a, b);
+      await advance(150);
+      assert.deepEqual(runIds(doc), [...prefix, b.run_id, a.run_id, earlier.run_id], 'capture insertion order replaces station order');
+      assert.equal(card(doc, a.run_id), aCard);
+      assert.equal(card(doc, b.run_id), bCard);
+      assert.match(aCard.textContent, /PLC-8.*M-8.*8\.00 N·m/);
+      assert.match(bCard.textContent, /PLC-7.*M-7.*7\.00 N·m/);
+      await advance(150);
+      assert.deepEqual(runIds(doc), [...prefix, b.run_id, a.run_id, earlier.run_id], 'capture-anchored order stays stable');
+    });
+  });
+}
+
 test('run cards retain retired saved runs, pin Stop to the exact run, and promote the settled pin after history readback', async t => {
   const advance = useClock(t);
   const previews = [];
@@ -661,6 +720,31 @@ test('run cards read back a completed retry that follows an archived failed atte
     assert.equal(doc.querySelector('.control-panel .status-badge').textContent, '分析已保存');
   });
 });
+
+for (const topLevel of [true, false]) {
+  test(`recorder displays a successful retry first seen with an older failure ${topLevel ? 'using backend focus' : 'using FIFO order'}`, async t => {
+    const advance = useClock(t);
+    const saved = live(1, { phase: 'saved', audio_id: uuid(101) });
+    const failed = { phase: 'failed', run_id: saved.run_id, audio_id: saved.audio_id, attempt_id: uuid(201) };
+    const succeeded = { ...failed, phase: 'succeeded', attempt_id: uuid(202) };
+    const analysis = { ...(topLevel ? succeeded : { phase: 'idle' }), jobs: [failed, succeeded] };
+    let polls = 0;
+    await mount(h(DevelopManualRecorder, { configs: [config], workorder: {}, available: true, analysisSupported: true }), {
+      invoke: async method => {
+        if (method === 'develop.capture_status') return captureList(saved);
+        if (method === 'develop.analysis_status') { polls++; return analysis; }
+        return fail(method);
+      },
+    }, async doc => {
+      const badge = doc.querySelector('.status-badge');
+      assert.equal(badge.textContent, '分析已保存');
+      const initialPolls = polls;
+      await advance(500);
+      assert.ok(polls > initialPolls);
+      assert.equal(badge.textContent, '分析已保存', 'seen archive entries must not change the selected retry');
+    });
+  });
+}
 
 test('recorder observes every terminal attempt once even when display selects a different job', async t => {
   const advance = useClock(t);
