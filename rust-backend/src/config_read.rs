@@ -1,4 +1,4 @@
-//! Read-only inspection of legacy configuration rows and related hardware.
+//! Read-only inspection of configuration rows and related hardware.
 //! `get_config` preserves raw SQLite values; the consistent snapshot API also
 //! provides a separately normalized view after its read transaction ends.
 
@@ -258,11 +258,12 @@ pub(crate) fn read_package_config_in_transaction(
         .map(|(snapshot, ())| snapshot)
 }
 
-/// Owned legacy rows from one database read snapshot.
+/// Owned configuration rows from one database read snapshot.
 pub struct ConsistentConfigSnapshot {
     raw: Value,
     hardware_id: Option<i64>,
     hardware_row: Option<Value>,
+    develop: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -290,10 +291,11 @@ impl ConsistentConfigSnapshot {
             raw,
             hardware_id,
             hardware_row,
+            develop,
         } = self;
         let config = raw["config"].as_object().ok_or("配置记录无效")?;
         let managed = hardware_id.is_some();
-        let (count_status, count) = hardware_channel_count(managed, hardware_row.as_ref())?;
+        let (count_status, count) = hardware_channel_count(managed, develop, hardware_row.as_ref())?;
         let channel_count = Some(count.unwrap_or(0));
         let mut projection = std::borrow::Cow::Borrowed(&raw);
         if monitor_optional {
@@ -441,14 +443,28 @@ where
         )
     };
     let inspected = inspect(tx, id, config)?;
-    let row = match id {
-        Some(id) => query_one(
+    let develop = tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM main.sqlite_schema WHERE type='table' AND name='managed_audio_input_table')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|error| format!("配置结构读取失败：{error}"))?;
+    let row = match (develop, id) {
+        (true, Some(id)) => query_one(
+            tx,
+            "SELECT * FROM main.managed_audio_input_table WHERE hardware_id = ?1",
+            id,
+            &mut budget,
+        )?,
+        (true, None) => None,
+        (false, Some(id)) => query_one(
             tx,
             "SELECT * FROM input_hardware_table WHERE hardware_id = ?1",
             id,
             &mut budget,
         )?,
-        None => query_one(
+        (false, None) => query_one(
             tx,
             "SELECT * FROM device_table WHERE id = ?1",
             1,
@@ -460,6 +476,7 @@ where
             raw,
             hardware_id: id,
             hardware_row: row,
+            develop,
         },
         inspected,
     ))
@@ -478,16 +495,17 @@ fn exact_integer(value: i64) -> Value {
 // remains explicit in the returned hardware status and raw row.
 fn hardware_channel_count(
     managed: bool,
+    develop: bool,
     row: Option<&Value>,
 ) -> Result<(&'static str, Option<usize>), String> {
     let Some(row) = row else {
         return Ok(("missing_row", None));
     };
     let row = row.as_object().ok_or("输入硬件记录无效")?;
-    let key = if managed {
-        "channel_count"
-    } else {
-        "input_channel_count"
+    let key = match (managed, develop) {
+        (true, true) => "descriptor_input_channels",
+        (true, false) => "channel_count",
+        (false, _) => "input_channel_count",
     };
     let value = if managed {
         crate::legacy_channel::field(row, key, Value::Null)
@@ -747,6 +765,31 @@ mod tests {
     }
 
     #[test]
+    fn develop_snapshot_reads_the_bound_managed_input_and_allows_no_binding() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = Connection::open(dir.path().join("jingchen.db")).unwrap();
+        conn.execute_batch(include_str!("../tests/fixtures/develop_package_config.sql"))
+            .unwrap();
+
+        let bound = get_consistent_config(&conn, 1).unwrap();
+        assert_eq!(bound["hardware"]["source"], "managed");
+        assert_eq!(bound["hardware"]["requested_id"], 8);
+        assert_eq!(bound["hardware"]["channel_count_status"], "recorded");
+        assert_eq!(bound["hardware"]["channel_count"], 4);
+        assert_eq!(bound["hardware"]["row"]["alias"], "Managed fixture");
+        assert_eq!(bound["normalized"]["monitor_channel_index"], 2);
+
+        conn.execute("UPDATE test_config_table SET input_hardware_device_id=NULL", [])
+            .unwrap();
+        let unbound = get_consistent_config(&conn, 1).unwrap();
+        assert_eq!(unbound["hardware"]["channel_count_status"], "missing_row");
+        assert!(unbound["hardware"]["channel_count"].is_null());
+        assert!(unbound["hardware"]["requested_id"].is_null());
+        assert!(unbound["hardware"]["row"].is_null());
+        assert_eq!(unbound["normalized"]["monitor_channel_index"], 2);
+    }
+
+    #[test]
     fn missing_hardware_is_explicit_and_does_not_use_the_other_source() {
         let conn = Connection::open_in_memory().unwrap();
         seed_consistent(&conn);
@@ -815,7 +858,10 @@ mod tests {
             blob["hardware"]["row"]["input_channel_count"]["$sqlite_blob_base64"],
             "IDJfMCA="
         );
-        assert!(hardware_channel_count(false, Some(&json!({"input_channel_count": 3.7}))).is_err());
+        assert!(
+            hardware_channel_count(false, false, Some(&json!({"input_channel_count": 3.7})))
+                .is_err()
+        );
         for id in ["bad", "0", "-1"] {
             conn.execute(
                 "UPDATE test_config_table SET input_hardware_device_id=?1",

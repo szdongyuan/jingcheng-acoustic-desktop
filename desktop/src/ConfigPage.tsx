@@ -177,6 +177,7 @@ export function ConfigsPage({ status = null, role, factoryLocked = false, develo
   const inFlight = useRef(false);
   const lifetime = useRef(0);
   const detailConfigIdRef = useRef<string | null>(null);
+  const develop = status?.database?.schema === 'develop';
   const maintenanceRole = role === '管理员' || role === '工程师';
   const canWrite = maintenanceRole && ['unavailable', 'not_ready', 'idle', 'stopped'].includes(status?.recording?.phase || '');
   const goldenAvailable = status?.capabilities?.golden_config === true;
@@ -214,8 +215,13 @@ export function ConfigsPage({ status = null, role, factoryLocked = false, develo
   const canIncludeAi = canProbeExportAi && exportId !== null && exportAiConfig === exportId;
   const goldenExportBlocked = exportId !== null && includeGoldenSamples && !canIncludeGolden;
   const aiExportBlocked = exportId !== null && includeAiToolchain && !canIncludeAi;
-  const exportBlocked = goldenExportBlocked || aiExportBlocked;
   const current = selected === null ? undefined : rows.find(row => exactConfigId(row) === selected);
+  const detailMatchesSelection = selected !== null && !!current && !!detail && exactConfigId(detail.config) === selected;
+  const canSubmitExport = !develop || (configResourcesAvailable && !factoryLocked && detailMatchesSelection);
+  const exportBlocked = goldenExportBlocked || aiExportBlocked || (exportId !== null && !canSubmitExport);
+  // A transient factory or recording lock must not discard the export options.
+  const exportPaused = develop && exportId !== null && maintenanceRole
+    && (factoryLocked || status?.recording?.resources_busy === true);
 
   useEffect(() => {
     let active = true;
@@ -274,14 +280,12 @@ export function ConfigsPage({ status = null, role, factoryLocked = false, develo
     return () => { active = false; };
   }, [canProbeExportAi, exportId]);
   useEffect(() => {
-    if (dialog && isBasicDialog(dialog) && !saving && !canWrite && !dialogError) {
+    if (dialog && isBasicDialog(dialog) && !saving && !canWrite && !dialogError && !exportPaused) {
       setDialog(null); onDialogChange?.(false); setNotice({ message: '录音状态或用户权限已变化，请确认后重试。', checkResult: true });
     }
-  }, [canWrite, dialog, saving, dialogError, onDialogChange]);
+  }, [canWrite, dialog, saving, dialogError, exportPaused, onDialogChange]);
 
-  const detailMatchesSelection = selected !== null && !!current && !!detail && exactConfigId(detail.config) === selected;
   const pages = Math.max(1, Math.ceil(total / (pageSize || 50)));
-  const develop = status?.database?.schema === 'develop';
   const globalSnapshot = develop && detailMatchesSelection && detail ? timingSnapshot(detail.config) : null;
   const draft = globalDraft?.id === selected ? globalDraft : null;
   const fields = draft?.fields ?? (globalSnapshot && globalFields(globalSnapshot));
@@ -802,8 +806,8 @@ export function ConfigsPage({ status = null, role, factoryLocked = false, develo
               disabled={!canDelete || busy || saving || !current} onClick={() => navigateAfterGlobalEdit(openDeletion)}>删除</button>}
             {importAvailable && <button type="button" className="secondary compact" disabled={!canImport || busy || saving}
               onClick={() => navigateAfterGlobalEdit(openImport)}>导入</button>}
-            {!develop && <button type="button" className="secondary compact" disabled={!canEditGlobal || saving}
-              onClick={() => navigateAfterGlobalEdit(openExport)}>导出</button>}
+            <button type="button" className="secondary compact" disabled={!canEditGlobal || saving || !!dialog}
+              onClick={() => navigateAfterGlobalEdit(openExport)}>导出</button>
           </div>
           {productionSelection && <button type="button" className="secondary" disabled={!productionSelection.available || saving}
             onClick={() => navigateAfterGlobalEdit(openProductionSelection)}>选择使用配置</button>}

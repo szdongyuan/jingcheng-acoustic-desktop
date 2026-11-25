@@ -720,6 +720,9 @@ fn system_status(
         status["capabilities"]["develop_scan_trigger"] = json!(cfg!(all(windows, feature = "production-audio")));
         status["capabilities"]["develop_live_preview"] = json!(cfg!(all(windows, feature = "production-audio")));
         status["capabilities"]["golden_config"] = json!(cfg!(windows));
+        status["capabilities"]["config_package_import"] = json!(cfg!(windows));
+        status["capabilities"]["config_package_golden_export"] = json!(cfg!(windows));
+        status["capabilities"]["config_package_ai"] = json!(cfg!(windows));
         status["capabilities"]["config_dashboard_layout_edit"] = json!(cfg!(windows));
         status["capabilities"]["config_channel_metrics_edit"] = json!(cfg!(windows));
         status["capabilities"]["config_current_meter_edit"] = json!(cfg!(windows));
@@ -3403,7 +3406,7 @@ fn serve(
                         .transpose()?;
                     let request = develop_managed_input_write::SaveCalibration {
                         hardware_id, expected_hardware_revision, expected_calibration_revision, channel_index,
-                        trusted, correction_db, dyblue_full_scale_v_peak,
+                        trusted, correction_db, standard_spl: None, dyblue_full_scale_v_peak,
                     };
                     develop_managed_input_write::save_manual_calibration(&backend.db_path, &develop_data_dir, &request)?
                 };
@@ -5102,6 +5105,8 @@ fn serve(
                 Err((code, message)) => { if send_response(&output, &error_response(id, code, message)).is_err() { break; } continue; }
             };
             let db_path = backend.db_path.clone();
+            #[cfg(windows)]
+            let export_data_dir = develop_data_dir.clone();
             let worker_output = Arc::clone(&output);
             let control = Arc::new(ExportControl::new());
             let worker_control = Arc::clone(&control);
@@ -5115,7 +5120,17 @@ fn serve(
                 let result = std::panic::catch_unwind(|| {
                     #[cfg(windows)]
                     {
-                        package_rpc::export(&db_path, config_id, &target, options, &worker_control, &worker_resources, &session_gate, epoch)
+                        package_rpc::export(
+                            &db_path,
+                            Some(&export_data_dir),
+                            config_id,
+                            &target,
+                            options,
+                            &worker_control,
+                            &worker_resources,
+                            &session_gate,
+                            epoch,
+                        )
                     }
                     #[cfg(not(windows))]
                     {

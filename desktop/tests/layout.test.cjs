@@ -2636,6 +2636,195 @@ function packagePreview(changes = {}) {
   };
 }
 
+const developPackageConfig = { config_id: '7', config_name: '生产配置', record_duration: 5, analysis_duration: 2,
+  analysis_window_offset_ms: 0, allow_incomplete_recording_analysis: 0, updated_time: null };
+const packageList = configs => ({ configs, total: configs.length, page: 1, page_size: 50 });
+const packageDetail = config => ({ config, channels: [], ai_binding: null });
+const configToolbar = document => document.querySelector('.develop-config-toolbar');
+const toolbarExport = document => audioImportButton(configToolbar(document), '导出');
+const packageDialog = document => document.querySelector('[role="dialog"]');
+
+function developPackagePage({ role = '工程师', factoryLocked = false, recording = { phase: 'idle' } } = {}) {
+  return React.createElement(pages.ConfigsPage, { role, factoryLocked, status: { database: { schema: 'develop' }, recording,
+    capabilities: { config_delete: true, config_package_import: true, config_package_golden_export: true, config_package_ai: true } } });
+}
+
+function developPackageBackend({ list = () => packageList([developPackageConfig]), detail = () => packageDetail(developPackageConfig) } = {}) {
+  return async (method, params) => {
+    if (method === 'config.list') return list();
+    assert.equal(method, 'config.get');
+    return detail(params.config_id);
+  };
+}
+
+const clickConfigPackage = (scope, label) => React.act(async () => audioImportButton(scope, label).click());
+
+test('develop configuration package toolbar exports the selected config with optional assets', async () => {
+  const backend = developPackageBackend();
+  const calls = [];
+  backend.invokeAiBinding = async (method, params) => {
+    calls.push([method, params]);
+    return goldenSuccess({ config_id: '7', enabled: true, toolchain_id: 'ai-tool', toolchains: [{ toolchain_id: 'ai-tool' }] });
+  };
+  backend.invokeConfigPackage = async (method, params) => {
+    calls.push([method, params]);
+    return goldenSuccess({ cancelled: false, ai_toolchain: true, ai_program_files: 2 });
+  };
+  await withMountedPage(developPackagePage(), backend, async document => {
+    const toolbar = configToolbar(document);
+    assert.deepEqual([...toolbar.querySelectorAll('button')].map(button => button.textContent), ['新建', '删除', '导入', '导出']);
+    assert.equal(toolbarExport(document).disabled, false);
+    await clickConfigPackage(toolbar, '导出');
+    const dialog = packageDialog(document);
+    assert.equal(dialog?.querySelector('h2').textContent, '导出配置包');
+    assert.equal(toolbarExport(document).disabled, true, 'background action is disabled while a dialog is open');
+    const options = ['包含黄金样本', '包含 AI 工具链', '包含 AI 程序'].map(label => inputControl(dialog, label));
+    assert.ok(options.every(option => !option.checked));
+    assert.equal(options[2].disabled, true);
+    await React.act(async () => { options[0].click(); options[1].click(); });
+    assert.equal(options[2].disabled, false);
+    await React.act(async () => options[2].click());
+    await clickConfigPackage(dialog, '选择保存位置');
+    assert.deepEqual(calls, [
+      ['config.ai_status', { config_id: '7' }],
+      ['config.export', { config_id: '7', include_golden_samples: true, include_ai_toolchain: true, include_ai_package: true }],
+    ]);
+    assert.equal(packageDialog(document), null);
+    assert.equal(document.querySelector('.develop-config-header [role="status"]').textContent, '配置包已导出。');
+    assert.equal(toolbarExport(document).disabled, false);
+  });
+});
+
+test('develop export rechecks factory and recording locks while the dialog is open', async () => {
+  const backend = developPackageBackend();
+  const calls = [];
+  backend.invokeConfigPackage = async (method, params) => {
+    calls.push([method, params]);
+    return goldenSuccess({ cancelled: false });
+  };
+  const idle = developPackagePage();
+  await withMountedPage(idle, backend, async (document, window, root) => {
+    await clickConfigPackage(configToolbar(document), '导出');
+    const dialog = packageDialog(document);
+    const button = audioImportButton(dialog, '选择保存位置');
+    const golden = inputControl(dialog, '包含黄金样本');
+    const submit = () => dialog.querySelector('form').dispatchEvent(new window.Event('submit', { bubbles: true, cancelable: true }));
+    assert.equal(button.disabled, false);
+
+    // Block even a config-only export, without relying on the optional asset guards.
+    for (const blocked of [developPackagePage({ factoryLocked: true }), developPackagePage({ recording: { phase: 'idle', resources_busy: true } })]) {
+      await React.act(async () => { root.render(blocked); });
+      assert.equal(button.disabled, true);
+      await React.act(async () => { submit(); });
+      assert.deepEqual(calls, []);
+      assert.equal(packageDialog(document), dialog);
+      await React.act(async () => { root.render(idle); });
+      assert.equal(button.disabled, false);
+    }
+
+    await React.act(async () => golden.click());
+    await React.act(async () => { root.render(developPackagePage({ recording: { phase: 'recording', resources_busy: true } })); });
+    assert.equal(packageDialog(document), dialog);
+    assert.equal(button.disabled, true);
+    assert.equal(golden.checked, true);
+    await React.act(async () => { root.render(idle); });
+    assert.equal(golden.checked, true);
+    await clickConfigPackage(dialog, '选择保存位置');
+    assert.deepEqual(calls, [['config.export', { config_id: '7', include_golden_samples: true }]]);
+  });
+});
+
+test('develop configuration package export resolves unsaved edits before opening', async () => {
+  let savedConfig = developPackageConfig;
+  const backend = developPackageBackend({ detail: () => packageDetail(savedConfig) });
+  const save = Promise.withResolvers();
+  const saves = [];
+  backend.invokeConfigInput = async (method, params) => { saves.push([method, params]); return save.promise; };
+  await withMountedPage(developPackagePage(), backend, async (document, window) => {
+    const name = inputControl(document.querySelector('.develop-config-editor'), '配置名称');
+    await changeImportedField(window, name, '未保存名称');
+    await clickConfigPackage(configToolbar(document), '导出');
+    assert.equal(packageDialog(document)?.querySelector('h2').textContent, '配置有未保存的更改');
+    await clickConfigPackage(packageDialog(document), '取消');
+    assert.equal(packageDialog(document), null);
+    assert.equal(name.value, '未保存名称');
+    assert.deepEqual(saves, []);
+
+    await clickConfigPackage(document, '保存配置');
+    assert.equal(saves[0]?.[0], 'config.update_develop_global');
+    assert.equal(toolbarExport(document).disabled, true, 'saving disables export even with no open dialog');
+    await clickConfigPackage(configToolbar(document), '导出');
+    assert.equal(packageDialog(document), null);
+    await React.act(async () => {
+      savedConfig = { ...developPackageConfig, config_name: '未保存名称' };
+      save.resolve(goldenSuccess({ config_id_exact: '7', changed: true, warnings: [] }));
+    });
+    await changeImportedField(window, name, '第二次未保存');
+    await clickConfigPackage(configToolbar(document), '导出');
+    assert.equal(packageDialog(document)?.querySelector('h2').textContent, '配置有未保存的更改');
+    await clickConfigPackage(packageDialog(document), '放弃更改');
+    assert.equal(packageDialog(document)?.querySelector('h2').textContent, '导出配置包');
+    assert.equal(name.value, savedConfig.config_name);
+    assert.equal(saves.length, 1);
+  });
+});
+
+test('develop configuration package import opens the .dy dialog and selects the imported configuration', async () => {
+  const imported = { ...developPackageConfig, config_id: '8', config_name: '导入的生产配置' };
+  const configs = [developPackageConfig];
+  const backend = developPackageBackend({ list: () => packageList(configs), detail: id => packageDetail(configs.find(config => config.config_id === id)) });
+  const calls = [];
+  backend.invokeConfigPackage = async (method, params) => {
+    calls.push([method, params]);
+    if (method === 'config.package_pick_import') return goldenSuccess({ canceled: false, package: packagePreview({
+      config_id: null, config_name: imported.config_name, ai_toolchain_id: null, reusable_ai: false,
+      contents: { config: true, golden_samples: true, ai_toolchain: false, ai_package: false }, warnings: [],
+    }) });
+    if (method === 'config.package_release') return goldenSuccess({ released: true });
+    assert.equal(method, 'config.package_apply');
+    configs.push(imported);
+    return goldenSuccess({ status: 'created', config_id: '8', config_name: imported.config_name, ai_binding_status: 'cleared', warnings: [] });
+  };
+  await withMountedPage(developPackagePage(), backend, async document => {
+    await clickConfigPackage(configToolbar(document), '导入');
+    assert.equal(packageDialog(document)?.querySelector('h2').textContent, '导入配置包');
+    await clickConfigPackage(packageDialog(document), '选择 .dy 文件');
+    await clickConfigPackage(packageDialog(document), '确认导入');
+    assert.deepEqual(calls, [
+      ['config.package_pick_import', {}],
+      ['config.package_apply', { token: 'package-token', revision: 'rev-1', action: 'create', ai_action: 'clear' }],
+      ['config.package_release', { token: 'package-token' }],
+    ]);
+    assert.equal(packageDialog(document), null);
+    assert.equal(document.querySelector('.develop-config-list [aria-pressed="true"]').textContent, imported.config_name);
+    assert.equal(document.querySelector('.develop-config-header [role="status"]').textContent, '已导入配置（ID 8）。');
+    assert.equal(toolbarExport(document).disabled, false);
+  });
+});
+
+test('develop configuration package export requires loaded selection, idle resources and maintenance access', async () => {
+  const list = Promise.withResolvers();
+  const detail = Promise.withResolvers();
+  const backend = developPackageBackend({ list: () => list.promise, detail: () => detail.promise });
+  await withMountedPage(developPackagePage(), backend, async (document, _window, root) => {
+    assert.equal(toolbarExport(document).disabled, true, 'list loading');
+    await React.act(async () => list.resolve(packageList([developPackageConfig])));
+    assert.equal(toolbarExport(document).disabled, true, 'selected detail loading');
+    await React.act(async () => detail.resolve(packageDetail(developPackageConfig)));
+    assert.equal(toolbarExport(document).disabled, false);
+    for (const props of [{ factoryLocked: true }, { role: '操作员' },
+      { recording: { phase: 'idle', resources_busy: true } }, { recording: { phase: 'running' } }]) {
+      await React.act(async () => root.render(developPackagePage(props)));
+      assert.equal(toolbarExport(document).disabled, true, JSON.stringify(props));
+      await clickConfigPackage(configToolbar(document), '导出');
+      assert.equal(packageDialog(document), null);
+    }
+  });
+  await withMountedPage(developPackagePage(), developPackageBackend({ list: () => packageList([]) }), async document => {
+    assert.equal(toolbarExport(document).disabled, true, 'no selected config');
+  });
+});
+
 test('AI configuration archive gates program export and asks for explicit local overwrite', async () => {
   const writes = [];
   const calls = [];
@@ -8626,11 +8815,7 @@ test('develop configuration opens sub-dialogs directly without false unsaved pro
     assert.equal(metricsField(metricsDialog, '物理通道').value, '2');
     await React.act(async () => { goldenButton(metricsDialog, '取消').click(); });
 
-    // Unsupported export button is hidden in develop toolbar.
-    assert.equal(
-      [...document.querySelectorAll('.develop-config-toolbar button')].some(btn => btn.textContent.trim() === '导出'),
-      false,
-    );
+    assert.equal(toolbarExport(document).disabled, false, 'closing a sub-dialog restores access to export');
 
     // Leaving the config via leaveGuard still shows the unsaved changes guard.
     await React.act(async () => { leaveGuard.current(() => {}); });

@@ -217,6 +217,7 @@ pub(super) struct SaveTarget {
     hardware_id: i64,
     calibration_revision: u64,
     channel_index: u16,
+    reference_db: u16,
     binding: NativeBinding,
     test_only: bool,
 }
@@ -236,6 +237,7 @@ impl SaveTarget {
             channel_index: self.channel_index,
             trusted: true,
             correction_db: Some(correction_db),
+            standard_spl: Some(f64::from(self.reference_db)),
             dyblue_full_scale_v_peak: None,
         };
         develop_managed_input_write::save_measured_calibration(&self.path, &self.data, &request, &self.binding)
@@ -349,6 +351,7 @@ fn prepare(path: &Path, data: &Path, request: &Request) -> Result<SaveTarget, Rp
         hardware_id: request.hardware_id,
         calibration_revision: revisions.calibration,
         channel_index: request.channel_index,
+        reference_db: request.reference_db(),
         binding,
         test_only: revisions.test_only,
     })
@@ -661,6 +664,70 @@ mod tests {
             let previous = std::mem::replace(&mut params[field], invalid);
             assert_eq!(parse(&params).err().unwrap().0, "INVALID_ARGUMENT");
             params[field] = previous;
+        }
+    }
+
+    #[test]
+    fn measured_save_persists_the_reference_for_each_supported_calibrator() {
+        use crate::develop_native_binding::{BindNativeInput, NativeBindingStore};
+        use jingchen_backend::cpal_input::{HostKind, InputDevice, InputFormat};
+        use rusqlite::Connection;
+
+        for reference_db in [94, 114] {
+            let temp = tempfile::tempdir().unwrap();
+            let path = temp.path().join("config.db");
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(r#"
+                CREATE TABLE managed_audio_input_table(
+                    hardware_id INTEGER PRIMARY KEY, alias TEXT, hardware_revision INTEGER,
+                    stable_backend_uid TEXT, descriptor_device_name TEXT, descriptor_hostapi_name TEXT,
+                    descriptor_sample_rate_hz REAL, descriptor_input_channels INTEGER,
+                    calibration_revision INTEGER, calibration_json TEXT, updated_time TEXT
+                );
+                CREATE TABLE test_config_table(input_hardware_device_id INTEGER);
+                INSERT INTO managed_audio_input_table VALUES(1, 'Mic', 1, NULL, 'USB', 'Windows WASAPI',
+                    48000, 1, 0, '{"version":1,"channels":[{"channel_index":0,"trusted":false,"channel_calibration_revision":0,"correction_db":null}]}', NULL);
+            "#).unwrap();
+            let binding_path = temp.path().join("develop_cpal_bindings.db");
+            NativeBindingStore::new(&binding_path)
+                .bind(
+                    &conn,
+                    &BindNativeInput {
+                        hardware_id: 1,
+                        expected_hardware_revision: 1,
+                        expected_binding_revision: None,
+                        host: HostKind::Wasapi,
+                        device_id: "synthetic".into(),
+                    },
+                    &[InputDevice {
+                        host: HostKind::Wasapi,
+                        id: "synthetic".into(),
+                        name: "USB".into(),
+                        formats: vec![InputFormat {
+                            channels: 1,
+                            min_sample_rate: 48_000,
+                            max_sample_rate: 48_000,
+                            sample_format: "F32".into(),
+                        }],
+                    }],
+                )
+                .unwrap();
+            drop(conn);
+            let request = parse(&json!({
+                "job_id": "9e13ad98c420446f9210a0af1b2a6307", "hardware_id": "1", "channel_index": 0,
+                "expected_hardware_revision": "1", "expected_calibration_revision": "0",
+                "expected_binding_revision": "1", "reference_db": reference_db,
+            })).unwrap();
+            let target = prepare(&path, temp.path(), &request).unwrap();
+            let saved = target.save(101.0).unwrap();
+            let asset = crate::develop_managed_inputs::get(&path, 1).unwrap().unwrap();
+            let channel = &asset.calibration.channels[0];
+            assert_eq!(channel.correction_db, Some(101.0));
+            assert_eq!(channel.standard_spl, Some(f64::from(reference_db)));
+            assert_eq!(
+                saved["calibration"]["channels"][0]["standard_spl"],
+                f64::from(reference_db),
+            );
         }
     }
 

@@ -19,7 +19,9 @@ use std::sync::{
 use std::time::SystemTime;
 
 use jingchen_backend::anchored_wav::AnchoredDirectory;
+use jingchen_backend::develop_capture_audio::DevelopArtifactIdentity;
 use jingchen_backend::wall_clock::timestamp_parts;
+use jingchen_backend::wav_calibration_metadata::build_single_channel_metadata;
 use jingchen_backend::wav_store::{WavContainer, WavSpec};
 use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
@@ -242,7 +244,7 @@ struct PreparedRun {
     manifest: RecordManifest,
     mono: WavSpec,
     header_len: u64,
-    pcm_len: u64,
+    trailer_bytes: u64,
 }
 
 struct WrittenAudio {
@@ -268,6 +270,12 @@ impl PreparedRun {
         }
 
         let frozen: Value = serde_json::from_str(source.config_json()).map_err(failure)?;
+        let calibration: Value =
+            serde_json::from_str(source.calibration_json()).map_err(failure)?;
+        let (_, hardware, _) = registered.frozen_inputs();
+        let hardware: Value = serde_json::from_str(hardware).map_err(failure)?;
+        let identity = DevelopArtifactIdentity::deserialize(&hardware["capture_artifacts"])
+            .map_err(failure)?;
         let channels = channel_order(&frozen, registered.channel_count)?;
         let mono = WavSpec {
             sample_rate: registered.sample_rate_hz,
@@ -279,19 +287,26 @@ impl PreparedRun {
             ..mono
         };
         let header_len = interleaved.pcm16_header_len().map_err(failure)?;
-        let pcm_len = mono
+        let expected_pcm_bytes = interleaved
             .expected_frames
-            .checked_mul(2)
-            .ok_or_else(|| invalid("PCM16 长度超限"))?;
+            .checked_mul(u64::from(interleaved.channels) * 2);
         if interleaved.pcm16_container().map_err(failure)? != WavContainer::Riff
-            || pcm_len
-                .checked_mul(u64::from(interleaved.channels))
+            || expected_pcm_bytes
                 .and_then(|bytes| bytes.checked_add(header_len))
+                .and_then(|bytes| bytes.checked_add(identity.trailer_bytes))
                 != Some(registered.byte_size)
         {
             return Err(invalid("登记的 WAV 不是可导出的完整原生 PCM16 RIFF"));
         }
-        let manifest = RecordManifest::new(sequence, run_id, &facts, &frozen, &channels, mono)?;
+        let manifest = RecordManifest::new(
+            sequence,
+            run_id,
+            &facts,
+            &frozen,
+            &calibration,
+            &channels,
+            mono,
+        )?;
         Ok(Self {
             source,
             facts,
@@ -299,7 +314,7 @@ impl PreparedRun {
             manifest,
             mono,
             header_len,
-            pcm_len,
+            trailer_bytes: identity.trailer_bytes,
         })
     }
 
@@ -321,13 +336,13 @@ impl PreparedRun {
                 input,
                 &mut spool,
                 channel_count,
-                self.pcm_len,
+                self.manifest.pcm_len,
+                self.trailer_bytes,
                 &source_digest,
                 cancelled,
             )
         })??;
-        self.manifest
-            .write(zip, &mut spool, self.pcm_len, cancelled)?;
+        self.manifest.write(zip, &mut spool, cancelled)?;
         Ok(WrittenAudio {
             source_digest,
             channel_digests,
@@ -519,6 +534,7 @@ fn split_samples(
     output: &mut File,
     channel_count: u16,
     pcm_len: u64,
+    trailer_bytes: u64,
     expected: &[u8; 32],
     cancelled: &impl Fn() -> bool,
 ) -> Result<Vec<[u8; 32]>> {
@@ -529,6 +545,7 @@ fn split_samples(
     let mut mono = vec![0; block_frames * 2];
     let mut digest = Sha256::new();
     let mut channel_digests = vec![Sha256::new(); channels];
+    // The pinned source verifier matched this frame count to the WAV data chunk.
     let mut position = 0;
     while position != pcm_len {
         check_cancel(cancelled)?;
@@ -552,10 +569,12 @@ fn split_samples(
         }
         position += frames as u64 * 2;
     }
-    if input.read(&mut [0]).map_err(failure)? != 0
-        || &<[u8; 32]>::from(digest.finalize()) != expected
-    {
+    if &<[u8; 32]>::from(digest.finalize()) != expected {
         return Err(invalid("复制的完整 PCM 样本与原生录音封存摘要不符"));
+    }
+    let copied = copy_bounded(input, &mut io::sink(), trailer_bytes, cancelled)?;
+    if copied != trailer_bytes || input.read(&mut [0]).map_err(failure)? != 0 {
+        return Err(invalid("原生录音 WAV 尾部长度与登记不符"));
     }
     Ok(channel_digests
         .into_iter()
@@ -591,8 +610,21 @@ struct RecordManifest {
     directory: String,
     path: String,
     contents: Vec<u8>,
-    channels: Vec<String>,
+    channels: Vec<RecordChannel>,
+    pcm_len: u64,
+}
+
+struct RecordChannel {
+    source_channel: u16,
+    path: String,
     header: [u8; 44],
+    trailer: Vec<u8>,
+}
+
+impl RecordChannel {
+    fn byte_size(&self, pcm_len: u64) -> u64 {
+        self.header.len() as u64 + pcm_len + self.trailer.len() as u64
+    }
 }
 
 impl RecordManifest {
@@ -601,6 +633,7 @@ impl RecordManifest {
         run_id: &str,
         facts: &Terminal,
         frozen: &Value,
+        calibration: &Value,
         channels: &[u16],
         mono: WavSpec,
     ) -> Result<Self> {
@@ -616,15 +649,29 @@ impl RecordManifest {
         let model = text(["model", "product_model"]);
         let directory = format!("records/{sequence:06}_{}", sn_segment(sn));
         let path = format!("{directory}/manifest.json");
-        let paths: Vec<_> = channels
+        let pcm_len = mono
+            .expected_frames
+            .checked_mul(2)
+            .ok_or_else(|| invalid("单通道 RIFF 样本长度超限"))?;
+        let channels = channels
             .iter()
-            .map(|id| format!("{directory}/audio/CH{}.wav", u32::from(*id) + 1))
-            .collect();
+            .map(|&source_channel| {
+                let trailer = build_single_channel_metadata(source_channel, calibration)
+                    .map_err(failure)?
+                    .encode_info_list_chunk()
+                    .map_err(failure)?;
+                Ok(RecordChannel {
+                    source_channel,
+                    path: format!("{directory}/audio/CH{}.wav", u32::from(source_channel) + 1),
+                    header: mono_header(mono.sample_rate, pcm_len, trailer.len())?,
+                    trailer,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
         let entries: Vec<_> = channels
             .iter()
-            .zip(&paths)
             .enumerate()
-            .map(|(index, (id, path))| json!({"position":index+1,"source_channel":id,"path":path}))
+            .map(|(index, item)| json!({"position":index+1,"source_channel":item.source_channel,"path":item.path}))
             .collect();
         let record = json!({
             "schema":"jingcheng-run-export-record/v2","sequence":sequence,
@@ -640,8 +687,8 @@ impl RecordManifest {
             directory,
             path,
             contents: serde_json::to_vec(&record).map_err(failure)?,
-            channels: paths,
-            header: mono_header(mono)?,
+            channels,
+            pcm_len,
         })
     }
 
@@ -649,30 +696,21 @@ impl RecordManifest {
         &self,
         zip: &mut ZipWriter<&mut File>,
         source: &mut File,
-        pcm_len: u64,
         cancelled: &impl Fn() -> bool,
     ) -> Result<()> {
         check_cancel(cancelled)?;
         write_manifest(zip, &self.path, &self.contents)?;
-        let size = pcm_len + self.header.len() as u64;
-        let options = zip_options().large_file(size >= u64::from(u32::MAX));
         source.seek(SeekFrom::Start(0)).map_err(failure)?;
-        for name in &self.channels {
+        for item in &self.channels {
             check_cancel(cancelled)?;
-            zip.start_file(name, options).map_err(failure)?;
-            zip.write_all(&self.header).map_err(failure)?;
-            let mut stream = (&mut *source).take(pcm_len);
-            io::copy(
-                &mut CancelReader {
-                    source: &mut stream,
-                    cancelled,
-                },
-                zip,
-            )
-            .map_err(failure)?;
-            if stream.limit() != 0 {
+            let options =
+                zip_options().large_file(item.byte_size(self.pcm_len) >= u64::from(u32::MAX));
+            zip.start_file(&item.path, options).map_err(failure)?;
+            zip.write_all(&item.header).map_err(failure)?;
+            if copy_bounded(source, zip, self.pcm_len, cancelled)? != self.pcm_len {
                 return Err(invalid("暂存音频通道帧数不足"));
             }
+            zip.write_all(&item.trailer).map_err(failure)?;
         }
         Ok(())
     }
@@ -681,7 +719,6 @@ impl RecordManifest {
         &self,
         zip: &mut ZipArchive<&mut File>,
         start: usize,
-        pcm_len: u64,
         hashes: &[[u8; 32]],
         cancelled: &impl Fn() -> bool,
     ) -> Result<()> {
@@ -690,25 +727,26 @@ impl RecordManifest {
         if self.channels.len() != hashes.len() {
             return Err(invalid("导出音频的通道摘要数量不符"));
         }
-        for (index, (name, hash)) in self.channels.iter().zip(hashes).enumerate() {
+        for (index, (item, hash)) in self.channels.iter().zip(hashes).enumerate() {
             check_cancel(cancelled)?;
             let mut member = zip.by_index(start + index + 1).map_err(failure)?;
-            let mut header = [0; 44];
-            if member.name() != name || member.size() != pcm_len + header.len() as u64 {
+            if member.name() != item.path || member.size() != item.byte_size(self.pcm_len) {
                 return Err(invalid("压缩包中音频通道身份或长度不符"));
             }
+            let mut header = [0; 44];
             member.read_exact(&mut header).map_err(failure)?;
             let mut digest = Sha256::new();
-            io::copy(
-                &mut CancelReader {
-                    source: &mut member,
-                    cancelled,
-                },
-                &mut digest,
-            )
-            .map_err(failure)?;
-            if header != self.header || &<[u8; 32]>::from(digest.finalize()) != hash {
+            let copied = copy_bounded(&mut member, &mut digest, self.pcm_len, cancelled)?;
+            if copied != self.pcm_len
+                || header != item.header
+                || &<[u8; 32]>::from(digest.finalize()) != hash
+            {
                 return Err(invalid("压缩包读回的 WAV 头或 PCM 样本不符"));
+            }
+            let mut trailer = vec![0; item.trailer.len()];
+            member.read_exact(&mut trailer).map_err(failure)?;
+            if trailer != item.trailer || member.read(&mut [0]).map_err(failure)? != 0 {
+                return Err(invalid("压缩包读回的 WAV 校准尾部不符"));
             }
         }
         Ok(())
@@ -766,39 +804,45 @@ fn verify_package(
     let mut start = 1;
     for (index, (run, audio)) in runs.iter().zip(written).enumerate() {
         run.manifest
-            .verify(
-                &mut zip,
-                start,
-                run.pcm_len,
-                &audio.channel_digests,
-                cancelled,
-            )
+            .verify(&mut zip, start, &audio.channel_digests, cancelled)
             .map_err(|error| selection_error(selections, index, error))?;
         start += 1 + run.manifest.channels.len();
     }
     Ok(())
 }
 
-fn mono_header(spec: WavSpec) -> Result<[u8; 44]> {
-    let data = spec
-        .expected_frames
-        .checked_mul(2)
-        .and_then(|n| u32::try_from(n).ok())
-        .ok_or_else(|| invalid("单通道 RIFF 样本长度超限"))?;
+fn mono_header(sample_rate: u32, pcm_len: u64, trailer_len: usize) -> Result<[u8; 44]> {
+    let data = u32::try_from(pcm_len).map_err(|_| invalid("单通道 RIFF 样本长度超限"))?;
     let riff = data
         .checked_add(36)
+        .and_then(|size| size.checked_add(u32::try_from(trailer_len).ok()?))
         .ok_or_else(|| invalid("单通道 RIFF 长度超限"))?;
-    let rate = spec
-        .sample_rate
+    let rate = sample_rate
         .checked_mul(2)
         .ok_or_else(|| invalid("音频字节速率超限"))?;
     let mut bytes =
         *b"RIFF    WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00        \x02\x00\x10\x00data    ";
     bytes[4..8].copy_from_slice(&riff.to_le_bytes());
-    bytes[24..28].copy_from_slice(&spec.sample_rate.to_le_bytes());
+    bytes[24..28].copy_from_slice(&sample_rate.to_le_bytes());
     bytes[28..32].copy_from_slice(&rate.to_le_bytes());
     bytes[40..44].copy_from_slice(&data.to_le_bytes());
     Ok(bytes)
+}
+
+fn copy_bounded(
+    source: &mut (impl Read + ?Sized),
+    target: &mut impl Write,
+    len: u64,
+    cancelled: &impl Fn() -> bool,
+) -> Result<u64> {
+    io::copy(
+        &mut CancelReader {
+            source: &mut source.take(len),
+            cancelled,
+        },
+        target,
+    )
+    .map_err(failure)
 }
 
 struct CancelReader<'a, R, F> {
@@ -1032,9 +1076,15 @@ fn failure(error: impl std::fmt::Display) -> (&'static str, String) {
 pub(crate) mod tests {
     use super::*;
     use jingchen_backend::develop_capture_audio::{
-        DevelopArtifactIdentity, DevelopAudioSpec, DevelopAudioWriter, ProjectedChunk,
+        DevelopAudioSpec, DevelopAudioWriter, ProjectedChunk,
     };
+    use jingchen_backend::playback_wav::WavStream;
+    use jingchen_backend::wav_calibration_metadata::{
+        build_capture_metadata, read_from_reader, RecordedChannelCalibration,
+    };
+    use jingchen_backend::wav_validation::validate_wav_and_hash;
     use rusqlite::{params, Connection};
+    use std::io::Cursor;
 
     const RUN: &str = "12345678-1234-4321-8234-123456783101";
     const AUDIO: &str = "12345678-1234-4321-8234-123456783102";
@@ -1069,6 +1119,7 @@ pub(crate) mod tests {
         sn: &str,
         channel_order: [u16; 2],
         samples: [f32; 6],
+        with_trailer: bool,
     ) -> DevelopArtifactIdentity {
         let RunAudioExportSelection { run_id, audio_id } = selection;
         let config = json!({
@@ -1079,7 +1130,17 @@ pub(crate) mod tests {
         });
         let managed = json!({"hardware_id":"42","alias":"device"});
         let binding = json!({"hardware_id":"42","binding_revision":"7","sample_rate_hz":48000,"channel_count":6});
-        let calibration = json!({"hardware_id":42,"channels":[]});
+        let mut calibration = json!({"hardware_id":42,"calibration_revision":1,
+            "channels":[[channel_order[0],false,1,null],[channel_order[1],true,1,94.0]]});
+        let calibration_trailer = if with_trailer {
+            calibration["channel_standard_spls"] = json!([[channel_order[1], 114.0]]);
+            build_capture_metadata(&channel_order, &calibration)
+                .unwrap()
+                .encode_info_list_chunk()
+                .unwrap()
+        } else {
+            Vec::new()
+        };
         let spec = DevelopAudioSpec {
             run_id: run_id.clone(),
             audio_id: audio_id.clone(),
@@ -1092,6 +1153,7 @@ pub(crate) mod tests {
                 expected_frames: 3,
             },
             source_channels: channel_order.to_vec(),
+            calibration_trailer,
             context: json!({"config":config,"hardware":managed,"binding":binding,
                 "calibration":calibration,"frame_origin":"fresh_stream"}),
         };
@@ -1130,22 +1192,259 @@ pub(crate) mod tests {
                 ],
             )
             .unwrap();
-        connection.execute("INSERT INTO audio VALUES (?1,?2,?3,'CAPTURED_AUDIO',?4,1,?5,'WAV_PCM',48000,2,3,1,56,?6,?6)",
-            params![audio_id,save_id,run_id,identity.source_identity,identity.logical_wav_path.to_str().unwrap(),FINISHED]).unwrap();
+        let size = fs::metadata(&identity.logical_wav_path).unwrap().len();
+        connection.execute("INSERT INTO audio VALUES (?1,?2,?3,'CAPTURED_AUDIO',?4,1,?5,'WAV_PCM',48000,2,3,1,?6,?7,?7)",
+            params![audio_id,save_id,run_id,identity.source_identity,identity.logical_wav_path.to_str().unwrap(),size,FINISHED]).unwrap();
         identity
     }
 
     pub(crate) fn registered_audio_fixture(root: &Path) -> RunAudioExportSelection {
+        let (_, selection, _) = stereo_fixture(root, false);
+        selection
+    }
+
+    fn stereo_fixture(
+        root: &Path,
+        with_trailer: bool,
+    ) -> (Connection, RunAudioExportSelection, DevelopArtifactIdentity) {
         let connection = create_store(&root.join("run_v2.db"));
         let selection = RunAudioExportSelection {
             run_id: RUN.into(),
             audio_id: AUDIO.into(),
         };
-        record_audio_fixture(
-            root, &connection, &selection, SAVE, "EXPORT01.WAV", "fixture",
-            [3, 0], [0.5, -0.5, 0.25, -0.25, 1.0, 0.0],
+        let identity = record_audio_fixture(
+            root,
+            &connection,
+            &selection,
+            SAVE,
+            "EXPORT01.WAV",
+            "fixture",
+            [3, 0],
+            [0.5, -0.5, 0.25, -0.25, 1.0, 0.0],
+            with_trailer,
         );
-        selection
+        (connection, selection, identity)
+    }
+
+    fn declare_trailer_bytes(connection: &Connection, run_id: &str, length: u64) {
+        connection.execute(
+            "UPDATE run SET hardware_snapshot_json = json_set(hardware_snapshot_json, '$.capture_artifacts.trailer_bytes', ?1)
+             WHERE run_id = ?2",
+            params![length, run_id],
+        ).unwrap();
+    }
+
+    fn expected_calibrated_factor() -> f64 {
+        20e-6 * 10.0_f64.powf(94.0 / 20.0)
+    }
+
+    fn assert_mono_wav(
+        bytes: &[u8],
+        expected_pcm: &[u8],
+        source_channel: u16,
+        v2pa_factor: Option<f64>,
+        standard_spl: Option<f64>,
+    ) {
+        let mut reader = Cursor::new(bytes);
+        let (info, hash) = validate_wav_and_hash(&mut reader, 48_000).unwrap();
+        assert_eq!((info.channels, info.frames, info.data_bytes), (1, 3, 6));
+        assert_eq!(hash, <[u8; 32]>::from(Sha256::digest(expected_pcm)));
+        assert_eq!(
+            u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize,
+            bytes.len() - 8
+        );
+        assert_eq!(&bytes[44..50], expected_pcm);
+        let wav = WavStream::open(&mut reader).unwrap();
+        assert_eq!((wav.info().channels, wav.info().frames), (1, 3));
+        let metadata = read_from_reader(&mut reader)
+            .unwrap()
+            .expect("mono calibration trailer");
+        assert_eq!(
+            metadata.recorded_channels,
+            [RecordedChannelCalibration {
+                wav_channel_index: 0,
+                physical_input_channel: Some(source_channel),
+                v2pa_factor,
+                standard_spl,
+                calibrated: v2pa_factor.is_some(),
+            }]
+        );
+    }
+
+    #[test]
+    fn exports_trailer_bearing_stereo_as_mono_with_frozen_channel_calibration() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap();
+        let path = root.join("run_v2.db");
+        let (_, _, identity) = stereo_fixture(&root, true);
+        let source = fs::read(&identity.logical_wav_path).unwrap();
+        assert!(identity.trailer_bytes > 0);
+        assert_eq!(&source[56..60], b"LIST");
+        assert_eq!(&source[64..72], b"INFOICMT");
+        let output = root.join("record.zip");
+        let report = export(&path, RUN, AUDIO, &output, Arc::new(AtomicBool::new(false))).unwrap();
+        assert_eq!(report.source_channels, [3, 0]);
+        assert_eq!(report.pcm16_sha256, hex(&Sha256::digest(&source[44..56])));
+        let mut zip = ZipArchive::new(File::open(output).unwrap()).unwrap();
+        let factor = expected_calibrated_factor();
+        for (column, (physical, v2pa, spl)) in [(3, None, None), (0, Some(factor), Some(114.0))]
+            .into_iter()
+            .enumerate()
+        {
+            let expected_pcm: Vec<_> = source[44..56]
+                .chunks_exact(4)
+                .flat_map(|frame| frame[column * 2..column * 2 + 2].iter().copied())
+                .collect();
+            let mut bytes = Vec::new();
+            zip.by_name(&format!(
+                "records/000001_fixture/audio/CH{}.wav",
+                physical + 1
+            ))
+            .unwrap()
+            .read_to_end(&mut bytes)
+            .unwrap();
+            assert_mono_wav(&bytes, &expected_pcm, physical, v2pa, spl);
+        }
+    }
+
+    #[test]
+    fn split_samples_reads_exact_pcm_and_requires_the_declared_trailer_length() {
+        let pcm = [1, 2, 3, 4, 5, 6, 7, 8];
+        let mut source = pcm.to_vec();
+        source.extend_from_slice(b"LIST");
+        let digest = Sha256::digest(pcm).into();
+        let mut spool = tempfile::tempfile().unwrap();
+        let hashes = split_samples(
+            &mut source.as_slice(),
+            &mut spool,
+            2,
+            4,
+            4,
+            &digest,
+            &|| false,
+        )
+        .unwrap();
+        let channels = [[1, 2, 5, 6], [3, 4, 7, 8]];
+        assert_eq!(
+            hashes,
+            channels.map(|channel| <[u8; 32]>::from(Sha256::digest(channel)))
+        );
+        spool.rewind().unwrap();
+        let mut samples = Vec::new();
+        spool.read_to_end(&mut samples).unwrap();
+        assert_eq!(samples, channels.concat());
+        for declared in [0, 3, 5] {
+            assert!(split_samples(
+                &mut source.as_slice(),
+                &mut spool,
+                2,
+                4,
+                declared,
+                &digest,
+                &|| false
+            )
+            .is_err());
+        }
+    }
+
+    #[test]
+    fn mono_riff_size_checks_trailer_at_the_u32_limit() {
+        // The maximum even RIFF size leaves space for a four-byte trailer here.
+        let pcm_len = u64::from(u32::MAX) - 1 - 36 - 4;
+        let header = mono_header(48_000, pcm_len, 4).unwrap();
+        assert_eq!(header[4..8], (u32::MAX - 1).to_le_bytes());
+        assert_eq!(header[40..44], (pcm_len as u32).to_le_bytes());
+        assert!(mono_header(48_000, pcm_len, 6).is_err());
+    }
+
+    #[test]
+    fn rejects_misdeclared_truncated_and_overlong_source_trailers_without_publication() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap();
+        let path = root.join("run_v2.db");
+        let (connection, _, identity) = stereo_fixture(&root, true);
+        let source = fs::read(&identity.logical_wav_path).unwrap();
+        let mut extra = source.clone();
+        extra.push(0);
+        for (declared, bytes) in [
+            (identity.trailer_bytes - 2, source.as_slice()),
+            (identity.trailer_bytes, &source[..source.len() - 1]),
+            (identity.trailer_bytes, extra.as_slice()),
+        ] {
+            declare_trailer_bytes(&connection, RUN, declared);
+            fs::write(&identity.logical_wav_path, bytes).unwrap();
+            let output = root.join("invalid.zip");
+            assert!(export(&path, RUN, AUDIO, &output, Arc::new(AtomicBool::new(false))).is_err());
+            assert!(!output.exists());
+        }
+    }
+
+    #[test]
+    fn manifest_rejects_substituted_truncated_and_extra_mono_trailer_bytes() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap();
+        let selection = registered_audio_fixture(&root);
+        let path = root.join("run_v2.db");
+        let mut run =
+            PreparedRun::open(&AnalysisStore::new(&path), &path, &selection, 1, &|| false).unwrap();
+        let destination = Destination::open(&root.join("record.zip")).unwrap();
+        let mut staged = tempfile::tempfile().unwrap();
+        let mut zip = ZipWriter::new(&mut staged);
+        let written = run.write_zip(&mut zip, &destination, &|| false).unwrap();
+        zip.finish().unwrap();
+        let mut archive = ZipArchive::new(&mut staged).unwrap();
+        run.manifest
+            .verify(&mut archive, 0, &written.channel_digests, &|| false)
+            .unwrap();
+        let members: Vec<_> = (0..archive.len())
+            .map(|index| {
+                let mut file = archive.by_index(index).unwrap();
+                let name = file.name().to_owned();
+                let mut bytes = Vec::new();
+                file.read_to_end(&mut bytes).unwrap();
+                (name, bytes)
+            })
+            .collect();
+        let original = &members[2].1;
+        let field = b"\"physical_input_channel\":0";
+        let offset = original
+            .windows(field.len())
+            .position(|bytes| bytes == field)
+            .expect("mono calibration with the original physical input channel");
+        let mut substituted = original.clone();
+        // Still valid RIFF and JSON, same length and PCM. Rebuild the ZIP so its CRC also matches.
+        substituted[offset + field.len() - 1] = b'1';
+        assert_mono_wav(
+            &substituted,
+            &original[44..50],
+            1,
+            Some(expected_calibrated_factor()),
+            None,
+        );
+        let mut extra = original.clone();
+        extra.push(0);
+        for changed in [
+            substituted.as_slice(),
+            &original[..original.len() - 1],
+            &extra,
+        ] {
+            let mut file = tempfile::tempfile().unwrap();
+            let mut zip = ZipWriter::new(&mut file);
+            for (index, (name, bytes)) in members.iter().enumerate() {
+                zip.start_file(name, zip_options()).unwrap();
+                zip.write_all(if index == 2 { changed } else { bytes })
+                    .unwrap();
+            }
+            zip.finish().unwrap();
+            let mut archive = ZipArchive::new(&mut file).unwrap();
+            assert_eq!(
+                run.manifest
+                    .verify(&mut archive, 0, &written.channel_digests, &|| false)
+                    .unwrap_err()
+                    .0,
+                "RUN_AUDIO_EXPORT_INVALID"
+            );
+        }
     }
 
     #[test]
@@ -1168,7 +1467,12 @@ pub(crate) mod tests {
             " CON/a. ",
             [3, 0],
             [0.5, -0.5, 0.25, -0.25, 1.0, 0.0],
+            false,
         );
+        assert!(serde_json::to_value(&identity)
+            .unwrap()
+            .get("trailer_bytes")
+            .is_none());
         drop(connection);
 
         let source = fs::read(&identity.logical_wav_path).unwrap();
@@ -1208,7 +1512,8 @@ pub(crate) mod tests {
                 .collect();
             assert_eq!(actual[22..24], [1, 0]);
             assert_eq!(actual[40..44], [6, 0, 0, 0]);
-            assert_eq!(&actual[44..], expected);
+            let factor = (column == 1).then(expected_calibrated_factor);
+            assert_mono_wav(&actual, &expected, channel - 1, factor, None);
         }
         assert_eq!(fs::read(&path).unwrap(), db);
         assert_eq!(fs::read(&identity.logical_wav_path).unwrap(), source);
@@ -1282,6 +1587,7 @@ pub(crate) mod tests {
             " CON/a. ",
             [3, 0],
             [0.5, -0.5, 0.25, -0.25, 1.0, 0.0],
+            false,
         );
         let second_file = record_audio_fixture(
             &root,
@@ -1292,7 +1598,9 @@ pub(crate) mod tests {
             " CON/a. ",
             [2, 5],
             [-0.25, 0.75, 0.0, -0.125, -1.0, 0.25],
+            false,
         );
+        declare_trailer_bytes(&connection, &second.run_id, 0);
         drop(connection);
 
         let selected = [second.clone(), first.clone()];
@@ -1348,7 +1656,8 @@ pub(crate) mod tests {
                     .chunks_exact(4)
                     .flat_map(|frame| frame[column * 2..column * 2 + 2].iter().copied())
                     .collect();
-                assert_eq!(&mono[44..], expected);
+                let factor = (column == 1).then(expected_calibrated_factor);
+                assert_mono_wav(&mono, &expected, channel, factor, None);
             }
             assert_eq!(
                 fs::read(&registered_files[index].logical_wav_path).unwrap(),

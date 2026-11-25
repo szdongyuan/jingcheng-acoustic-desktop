@@ -15,7 +15,7 @@ use jingchen_backend::record_analysis::imported::{
     default_window, resolve_import_window, selected_channels, ChannelAssignment, ImportFrameRange,
     ImportRequest, ImportedSource,
 };
-use jingchen_backend::{config_read, legacy_config};
+use jingchen_backend::{config_read, legacy_config, wav_calibration_metadata};
 use rusqlite::Transaction;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -215,6 +215,18 @@ impl ImportSession {
         let invalidated = Arc::clone(&job.invalidated);
         let cancel = || canceled() || invalidated.load(Ordering::Acquire);
         let source = job.source.as_mut().ok_or_else(stale)?;
+        check_cancel(&cancel)?;
+        let wav_calibration = match source.with_original_wav(|_path, reader| {
+            wav_calibration_metadata::read_from_reader(reader)
+        }) {
+            Ok(metadata) => metadata, // Missing or invalid metadata can fall back to DB.
+            Err(error) => {
+                // Do not put an unusable reader back into the selection.
+                let detail = error.to_string();
+                job.settle(Phase::Failed, Some(detail.clone()))?;
+                return Err(("WAV_ERROR", detail));
+            }
+        };
         let config_frozen = {
             check_cancel(&cancel)?;
             let conn = open_configuration(&job.config_db)?;
@@ -231,6 +243,7 @@ impl ImportSession {
                 job.config_generation.as_deref(),
                 source.info(),
                 &request.request,
+                &wav_calibration,
                 &cancel,
             )?;
             tx.commit().map_err(db_error)?;
@@ -587,6 +600,7 @@ fn db_error(error: impl std::fmt::Display) -> Error {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::import_audio_rpc::tests::append_calibration_comment;
     use rusqlite::Connection;
     use std::{fs, io::Write};
 
@@ -650,12 +664,248 @@ pub(crate) mod tests {
         }
     }
 
+    impl Fixture {
+        fn write_calibration_comment(&self, body: &str) -> Vec<u8> {
+            let mut wav = self.wav.clone();
+            append_calibration_comment(&mut wav, body);
+            fs::write(&self.source, &wav).unwrap();
+            wav
+        }
+
+        fn open_selection(&self, editor: &ImportSession) -> Value {
+            editor.open(&self.config, 1, None, &self.source, 7, &|| false).unwrap()
+        }
+    }
+
+    pub(crate) fn install_stereo_calibration(conn: &Connection) {
+        conn.execute_batch(
+            "DROP TABLE IF EXISTS managed_audio_input_table;
+             CREATE TABLE managed_audio_input_table(
+                hardware_id INTEGER PRIMARY KEY, alias TEXT, hardware_revision INTEGER,
+                stable_backend_uid TEXT, descriptor_device_name TEXT, descriptor_hostapi_name TEXT,
+                descriptor_sample_rate_hz REAL, descriptor_input_channels INTEGER,
+                calibration_revision INTEGER, calibration_json TEXT);",
+        )
+        .unwrap();
+        let calibration = json!({"version":1,"channels":[
+            {"channel_index":0,"trusted":true,"channel_calibration_revision":1,"correction_db":0.0},
+            {"channel_index":1,"trusted":true,"channel_calibration_revision":1,"correction_db":20.0},
+        ]});
+        conn.execute(
+            "INSERT INTO managed_audio_input_table VALUES(1,'stereo',1,'uid-1','Stereo','Windows WASAPI',8000.0,2,1,?1)",
+            [calibration.to_string()],
+        )
+        .unwrap();
+    }
+
     pub(crate) fn save_request(source: &Value) -> Value {
         json!({"source_token":source["source_token"],"request":{
             "start_seconds":0.0,"duration_seconds":1.0,"use_calibration":false,
             "frame_range":{"start_frame":"0","end_frame":"4"},
             "assignments":[{"kind":"config","wav_channel":1,"config_channel":7},{"kind":"chart","wav_channel":0}],
         }})
+    }
+
+    const PYTHON_DEVELOP_COMMENT: &str = r#"{"recorded_channels":[
+        {"wav_channel_index":0,"calibrated":true,"v2pa_factor":2.5,"standard_spl":94.0},
+        {"wav_channel_index":1,"calibrated":false,"v2pa_factor":null,"standard_spl":null}
+    ]}"#;
+
+    fn configure_stereo(conn: &Connection, hardware: Option<i64>) {
+        conn.execute(
+            "UPDATE test_config_table SET selected_channels='[0,1]',input_hardware_device_id=?1",
+            [hardware],
+        )
+        .unwrap();
+        conn.execute_batch(
+            "UPDATE channel_config_table SET channel_index=0;
+             INSERT INTO channel_config_table VALUES(2,1,1);",
+        )
+        .unwrap();
+    }
+
+    fn stereo_save_request(view: &Value) -> Value {
+        let mut params = save_request(view);
+        params["request"]["use_calibration"] = json!(true);
+        params["request"]["assignments"] = json!([
+            {"kind":"config","wav_channel":0,"config_channel":1},
+            {"kind":"config","wav_channel":1,"config_channel":0},
+        ]);
+        params
+    }
+
+    fn saved_calibration(run_db: &Path) -> Value {
+        let text: String = Connection::open(run_db)
+            .unwrap()
+            .query_row("SELECT calibration_snapshot_json FROM run", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        serde_json::from_str(&text).unwrap()
+    }
+
+    #[test]
+    fn python_wav_calibration_overrides_db_and_explicit_opt_out_omits_the_swapped_key() {
+        let fixture = fixture();
+        let conn = Connection::open(&fixture.config).unwrap();
+        install_stereo_calibration(&conn);
+        configure_stereo(&conn, Some(1));
+        let wav = fixture.write_calibration_comment(PYTHON_DEVELOP_COMMENT);
+        let editor = ImportSession::default();
+        let mut params = stereo_save_request(&fixture.open_selection(&editor));
+        params["request"]["frame_range"] = Value::Null;
+        let (saved, ()) = editor
+            .save(&fixture.run, 7, &params, &|| false, || Ok(()))
+            .unwrap();
+
+        assert_eq!(
+            saved_calibration(&fixture.run),
+            json!({"In2":{"deviation_value":2.5}}),
+        );
+        assert_eq!(
+            saved["receipt"]["warnings"],
+            json!([
+                "分析窗口已裁剪到 WAV 文件末尾",
+                "裁剪后的分析窗口过短，分析结果可能不稳定",
+                "配置物理通道 1 没有可用的冻结麦克风校准。",
+            ]),
+        );
+        assert_eq!(
+            fs::read(saved["receipt"]["final_path"].as_str().unwrap()).unwrap(),
+            wav,
+        );
+    }
+
+    #[test]
+    fn metadata_without_a_usable_match_falls_back_to_db_calibration() {
+        let unmatched = PYTHON_DEVELOP_COMMENT
+            .replace("\"wav_channel_index\":0", "\"wav_channel_index\":99")
+            .replace("\"wav_channel_index\":1", "\"wav_channel_index\":98");
+        let invalid_field = PYTHON_DEVELOP_COMMENT.replace("2.5", "0");
+        let missing_key = PYTHON_DEVELOP_COMMENT.replace(",\"standard_spl\":94.0", "");
+        let non_universal = format!(r#"{{"backend":"vkinging",{}"#, &PYTHON_DEVELOP_COMMENT[1..]);
+        let partial = r#"{"recorded_channels":[{"wav_channel_index":0,"calibrated":true,"v2pa_factor":2.5,"standard_spl":null}]}"#;
+        for (body, in2) in [
+            (None, 0.0002),
+            (Some("{"), 0.0002),
+            (Some(invalid_field.as_str()), 0.0002),
+            (Some(missing_key.as_str()), 0.0002),
+            (Some(non_universal.as_str()), 0.0002),
+            (Some(unmatched.as_str()), 0.0002),
+            (Some(partial), 2.5),
+        ] {
+            let fixture = fixture();
+            let conn = Connection::open(&fixture.config).unwrap();
+            install_stereo_calibration(&conn);
+            configure_stereo(&conn, Some(1));
+            if let Some(body) = body {
+                fixture.write_calibration_comment(body);
+            }
+            let editor = ImportSession::default();
+            let params = stereo_save_request(&fixture.open_selection(&editor));
+            let (saved, ()) = editor
+                .save(&fixture.run, 7, &params, &|| false, || Ok(()))
+                .unwrap();
+            assert_eq!(
+                saved_calibration(&fixture.run),
+                json!({"In1":{"deviation_value":0.00002}, "In2":{"deviation_value":in2}}),
+                "{body:?}",
+            );
+            assert_eq!(saved["receipt"]["warnings"], json!([]), "{body:?}");
+        }
+    }
+
+    #[test]
+    fn complete_override_or_disabled_calibration_requires_no_hardware_lookup() {
+        for (hardware, missing_row, enabled) in [
+            (None, false, true),
+            (Some(1), true, true),
+            (Some(1), false, true),
+            (Some(1), false, false),
+        ] {
+            let fixture = fixture();
+            let conn = Connection::open(&fixture.config).unwrap();
+            configure_stereo(&conn, hardware);
+            if missing_row {
+                install_stereo_calibration(&conn);
+                conn.execute("DELETE FROM managed_audio_input_table", [])
+                    .unwrap();
+            }
+            // Otherwise the test table has no calibration columns: any
+            // attempt to read a managed hardware row would error.
+            fixture.write_calibration_comment(PYTHON_DEVELOP_COMMENT);
+            let editor = ImportSession::default();
+            let mut params = stereo_save_request(&fixture.open_selection(&editor));
+            params["request"]["use_calibration"] = json!(enabled);
+            editor.save(&fixture.run, 7, &params, &|| false, || Ok(())).unwrap();
+            let expected = if enabled {
+                json!({"In2":{"deviation_value":2.5}})
+            } else {
+                json!({})
+            };
+            assert_eq!(
+                saved_calibration(&fixture.run),
+                expected,
+                "hardware={hardware:?}, missing_row={missing_row}, enabled={enabled}",
+            );
+        }
+    }
+
+    #[test]
+    fn unusable_pinned_reader_aborts_before_config_snapshot_or_publication() {
+        use jingchen_backend::playback_wav::WavStreamError;
+        use jingchen_backend::record_analysis::AnalysisError;
+
+        let fixture = fixture();
+        let conn = Connection::open(&fixture.config).unwrap();
+        install_stereo_calibration(&conn);
+        configure_stereo(&conn, Some(1));
+        let mut wav = fixture.wav.clone();
+        wav[20..22].copy_from_slice(&3_u16.to_le_bytes()); // IEEE float
+        wav[28..32].copy_from_slice(&64_000_u32.to_le_bytes());
+        wav[32..34].copy_from_slice(&8_u16.to_le_bytes());
+        wav[34..36].copy_from_slice(&32_u16.to_le_bytes());
+        wav[44..48].copy_from_slice(&f32::NAN.to_le_bytes());
+        fs::write(&fixture.source, &wav).unwrap();
+        let editor = ImportSession::default();
+        let view = fixture.open_selection(&editor);
+        {
+            // Poison the real decoder via a failed sample read; a reader
+            // poisoned by a failed restore gives the same outer ReaderFailed.
+            let mut state = editor.lock().unwrap();
+            let source = state.current.as_mut().unwrap().source.as_mut().unwrap();
+            let request = ImportRequest {
+                start_seconds: 0.0,
+                duration_seconds: 1.0,
+                frame_range: None,
+                use_calibration: false,
+                assignments: vec![ChannelAssignment::Chart { wav_channel: 0 }],
+            };
+            assert!(matches!(
+                source.analyze(&json!({}), &json!({}), &request, None, || false),
+                Err(AnalysisError::Wav(WavStreamError::NonFiniteSample)),
+            ));
+            assert!(matches!(
+                source.with_original_wav(|_, _| ()),
+                Err(AnalysisError::Wav(WavStreamError::ReaderFailed)),
+            ));
+        }
+        // If save proceeds into the config snapshot it will report this
+        // change instead of telling the user to select a usable WAV.
+        conn.execute("UPDATE test_config_table SET config_name='changed'", [])
+            .unwrap();
+        let params = stereo_save_request(&view);
+        let error = editor
+            .save(&fixture.run, 7, &params, &|| false, || -> Result<()> {
+                panic!("unusable WAV must not reach commit authorization")
+            })
+            .unwrap_err();
+        assert_eq!(error.0, "WAV_ERROR");
+        let token = json!({"source_token":view["source_token"]});
+        let status = editor.status(&fixture.run, 7, &token, &|| false).unwrap();
+        assert_eq!(status["phase"], "failed");
+        assert_eq!(status["detail"], error.1);
+        assert!(!fixture.run.parent().unwrap().join("run_audio").exists());
     }
 
     #[test]

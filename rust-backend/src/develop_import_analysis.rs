@@ -754,6 +754,9 @@ fn analysis_error(error: impl std::fmt::Display) -> Error {
 mod tests {
     use super::*;
     use crate::develop_import_audio::{self, ImportIds};
+    use crate::develop_import_rpc::tests::install_stereo_calibration;
+    use crate::import_audio_rpc::tests::append_calibration_comment;
+    use jingchen_backend::wav_calibration_metadata;
     use rusqlite::Connection;
     use std::fs;
 
@@ -826,6 +829,33 @@ mod tests {
         assert_eq!(measured.automatic_judgment(), None);
     }
 
+    #[test]
+    fn imported_spl_uses_the_wav_factor_frozen_and_registered_with_the_original() {
+        let factor = 2.5;
+        let fixture = fixture_with_calibration(3, false, Some(factor));
+        let mut input = open(&fixture.db, RUN, AUDIO, &|| false).unwrap();
+        assert_eq!(input.calibration, json!({"In2":{"deviation_value":factor}}));
+        let measured = input.analyze(&|| false).unwrap();
+        let [chart, mapped] = measured.analysis.channels.as_slice() else {
+            panic!("expected the original two WAV channels");
+        };
+        assert_eq!(chart.source_channel, 0);
+        assert!(chart.spl_leq_db.is_none());
+        assert_eq!(mapped.source_channel, 1);
+        assert!(mapped.calibrated);
+        let rms = ((2..4096)
+            .map(|frame| {
+                let pcm = ((frame as f64 * 0.2).sin() * 12000.0) as i16 / 2;
+                (f64::from(pcm) / 32768.0).powi(2)
+            })
+            .sum::<f64>()
+            / 4094.0)
+            .sqrt();
+        let expected = 20.0 * (rms * factor / 20e-6).log10();
+        let actual = mapped.spl_leq_db.unwrap();
+        assert!((actual - expected).abs() < 1e-6, "{actual} != {expected}");
+    }
+
     struct Fixture {
         _temporary: tempfile::TempDir,
         db: PathBuf,
@@ -833,6 +863,10 @@ mod tests {
     }
 
     fn fixture(version: i64, float: bool) -> Fixture {
+        fixture_with_calibration(version, float, None)
+    }
+
+    fn fixture_with_calibration(version: i64, float: bool, wav_factor: Option<f64>) -> Fixture {
         let temporary = tempfile::tempdir().unwrap();
         let dir = fs::canonicalize(temporary.path()).unwrap();
         let db = dir.join("run_v2.db");
@@ -888,8 +922,28 @@ mod tests {
                 wav.extend((sample / 2).to_le_bytes());
             }
         }
+        let config_channel = if let Some(factor) = wav_factor {
+            install_stereo_calibration(&config);
+            config
+                .execute_batch(
+                    "UPDATE test_config_table SET selected_channels='[1]',input_hardware_device_id=1;
+                     UPDATE channel_config_table SET channel_index=1;
+                     ALTER TABLE channel_config_table ADD COLUMN spl_weighting TEXT DEFAULT 'Z';",
+                )
+                .unwrap();
+            let comment = json!({"recorded_channels":[{
+                "wav_channel_index":1,"v2pa_factor":factor,"standard_spl":94.0,"calibrated":true
+            }]});
+            append_calibration_comment(&mut wav, &comment.to_string());
+            1
+        } else {
+            7
+        };
         fs::write(&original_path, &wav).unwrap();
         let mut source = ImportedSource::open(&original_path).unwrap();
+        let wav_calibration = source
+            .with_original_wav(|_, reader| wav_calibration_metadata::read_from_reader(reader))
+            .unwrap();
         let tx = config.unchecked_transaction().unwrap();
         let frozen = develop_import_audio::freeze(
             &tx,
@@ -900,7 +954,7 @@ mod tests {
             &ImportRequest {
                 start_seconds: 0.0,
                 duration_seconds: 1.0,
-                use_calibration: false,
+                use_calibration: wav_factor.is_some(),
                 frame_range: Some(ImportFrameRange {
                     start_frame: 2,
                     end_frame: 4096,
@@ -909,10 +963,11 @@ mod tests {
                     ChannelAssignment::Chart { wav_channel: 0 },
                     ChannelAssignment::Config {
                         wav_channel: 1,
-                        config_channel: 7,
+                        config_channel,
                     },
                 ],
             },
+            &wav_calibration,
             &|| false,
         )
         .unwrap();
@@ -1066,6 +1121,7 @@ mod tests {
                     },
                 ],
             },
+            &Ok(None),
             &|| false,
         )
         .unwrap();
@@ -1222,7 +1278,10 @@ mod tests {
             ],
         };
         let tx = cfg.unchecked_transaction().unwrap();
-        let frozen = develop_import_audio::freeze(&tx, &dir, 1, None, source.info(), &req, &|| false).unwrap();
+        let frozen = develop_import_audio::freeze(
+            &tx, &dir, 1, None, source.info(), &req, &Ok(None), &|| false,
+        )
+        .unwrap();
         tx.commit().unwrap();
         let ids = ImportIds {
             run_id: RUN.into(),
@@ -1270,7 +1329,9 @@ mod tests {
         // Fail closed if an enabled AI binding has an unregistered toolchain.
         cfg.execute("DELETE FROM ai_toolchain_table", []).unwrap();
         let tx = cfg.unchecked_transaction().unwrap();
-        let broken = develop_import_audio::freeze(&tx, &dir, 1, None, source.info(), &req, &|| false);
+        let broken = develop_import_audio::freeze(
+            &tx, &dir, 1, None, source.info(), &req, &Ok(None), &|| false,
+        );
         assert!(matches!(broken, Err(("ANALYSIS_AI_CONFIG", _))));
     }
 }

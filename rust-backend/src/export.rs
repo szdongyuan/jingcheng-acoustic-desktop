@@ -2,7 +2,7 @@
 //! The archive is built in the destination directory and published only after
 //! every selected file and the pre-existing target have been rechecked.
 
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 #[cfg(not(windows))]
 use sha1::{Digest, Sha1};
 use std::collections::HashSet;
@@ -150,13 +150,17 @@ pub(crate) fn export_generated<T>(
     control: &ExportControl,
     build: impl FnOnce(&mut File, &dyn Fn() -> bool) -> Result<T, String>,
 ) -> Result<T, String> {
-    export_generated_with_lease(conn, target_path, control, &|| false, || Ok(()), build)
+    export_generated_with_lease(
+        conn, None, target_path, control, &|| false, || Ok(()), build,
+    )
 }
 
-/// Copy long-running package assets without admission. Recheck the protection
-/// scan's database revision and exact target again under the publication guard.
+/// Copy long-running package assets without admission. For develop exports,
+/// guard the configuration DB's directory and any separate active data directory.
+/// Recheck the configuration DB version and target under the publication guard.
 pub(crate) fn export_generated_with_lease<T, L>(
     conn: &Connection,
+    develop_data_dir: Option<&Path>,
     target_path: &Path,
     control: &ExportControl,
     stop: &dyn Fn() -> bool,
@@ -177,7 +181,13 @@ pub(crate) fn export_generated_with_lease<T, L>(
             .filter(|name| safe_component(name))
             .ok_or("目标文件名不安全")?;
         let target_before = target_stamp(&target_path)?;
-        protect_target(conn, &target_path, target_before.as_ref(), &cancelled)?;
+        protect_target(
+            conn,
+            develop_data_dir,
+            &target_path,
+            target_before.as_ref(),
+            &cancelled,
+        )?;
         check_cancelled(&cancelled)?;
         let mut temp =
             NamedTempFile::new_in(parent).map_err(|e| format!("无法创建临时归档：{e}"))?;
@@ -190,7 +200,13 @@ pub(crate) fn export_generated_with_lease<T, L>(
         if target_stamp(&target_path)? != target_before {
             return Err("目标文件在导出期间发生变化，请重新导出".into());
         }
-        protect_target(conn, &target_path, target_before.as_ref(), &cancelled)?;
+        protect_target(
+            conn,
+            develop_data_dir,
+            &target_path,
+            target_before.as_ref(),
+            &cancelled,
+        )?;
         check_cancelled(&cancelled)?;
         control.commit(|| {
             let _lease = acquire()?;
@@ -255,7 +271,7 @@ fn export_records_impl(
     }
 
     let target_before = target_stamp(&target_path)?;
-    protect_target(conn, &target_path, target_before.as_ref(), is_cancelled)?;
+    protect_target(conn, None, &target_path, target_before.as_ref(), is_cancelled)?;
     let records = load_records(conn, ids, is_cancelled)?;
     let mut paths_seen = HashSet::new();
     for record in &records {
@@ -353,7 +369,7 @@ fn export_records_impl(
     if target_stamp(&target_path)? != target_before {
         return Err("目标文件在导出期间发生变化，请重新导出".into());
     }
-    protect_target(conn, &target_path, target_before.as_ref(), is_cancelled)?;
+    protect_target(conn, None, &target_path, target_before.as_ref(), is_cancelled)?;
     check_cancelled(is_cancelled)?;
     publish_hook(zip_temp, &target_path, target_before.is_some())?;
     Ok(ExportSummary {
@@ -566,6 +582,7 @@ fn target_stamp(path: &Path) -> Result<Option<Stamp>, String> {
 
 fn protect_target(
     conn: &Connection,
+    develop_data_dir: Option<&Path>,
     target: &Path,
     target_stamp: Option<&Stamp>,
     cancel: &dyn Fn() -> bool,
@@ -573,32 +590,41 @@ fn protect_target(
     let Some(target_stamp) = target_stamp else {
         return Ok(());
     };
-    if let Some(database_path) = conn.path() {
-        for suffix in ["", "-wal", "-shm", "-journal"] {
-            let database = PathBuf::from(format!("{database_path}{suffix}"));
-            if same_existing_file(&database, target_stamp)? {
-                return Err("导出目标不能覆盖数据库或其辅助文件".into());
-            }
-        }
+    let database_path = conn.path().map(Path::new);
+    if let Some(path) = database_path {
+        protect_database_files(path, target_stamp)?;
     }
-    // Finish the SQLite read before touching the filesystem. Holding a cursor
-    // across a large file scan can otherwise delay recording commits.
-    let paths = {
-        let mut stmt = conn
-            .prepare("SELECT file_path FROM audio_data_table")
-            .map_err(|e| e.to_string())?;
-        let mut rows = stmt.query([]).map_err(|e| e.to_string())?;
+    let develop: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM main.sqlite_schema WHERE type='table' AND name='managed_audio_input_table')
+             AND NOT EXISTS(SELECT 1 FROM main.sqlite_schema WHERE type='table' AND name='audio_data_table')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|error| format!("无法读取数据库结构：{error}"))?;
+    let paths = if develop {
+        let config_dir = database_path
+            .filter(|path| !path.as_os_str().is_empty())
+            .and_then(Path::parent);
+        // APP_DB_PATH can place the configuration outside the active archive.
+        // Keep guarding the old location too, but scan an aliased directory once.
+        let active_dir = develop_data_dir
+            .filter(|dir| !config_dir.is_some_and(|config| same_directory(config, dir)));
         let mut paths = Vec::new();
-        while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+        for directory in config_dir.into_iter().chain(active_dir) {
             check_cancelled(cancel)?;
-            paths.push(row.get::<_, String>(0).map_err(|e| e.to_string())?);
+            paths.extend(develop_audio_paths(directory, database_path, target_stamp, cancel)?);
         }
         paths
+    } else {
+        read_audio_paths(conn, "SELECT file_path FROM audio_data_table", cancel)?
     };
     for text in paths {
         check_cancelled(cancel)?;
         let path = normalize_source_path(&text)?;
-        if same_existing_file(&path, target_stamp)? {
+        if same_existing_file(&path, target_stamp)?
+            || (develop && same_existing_file(&path.with_extension("JCR"), target_stamp)?)
+        {
             return Err(format!("导出目标不能覆盖音频文件：{}", target.display()));
         }
     }
@@ -623,6 +649,78 @@ fn protect_target(
         }
     }
     Ok(())
+}
+
+fn protect_database_files(path: &Path, target: &Stamp) -> Result<(), String> {
+    for suffix in ["", "-wal", "-shm", "-journal"] {
+        let mut candidate = path.as_os_str().to_owned();
+        candidate.push(suffix);
+        if same_existing_file(Path::new(&candidate), target)? {
+            return Err("导出目标不能覆盖数据库或其辅助文件".into());
+        }
+    }
+    Ok(())
+}
+
+fn same_directory(left: &Path, right: &Path) -> bool {
+    left == right
+        || matches!((fs::canonicalize(left), fs::canonicalize(right)), (Ok(a), Ok(b)) if a == b)
+}
+
+/// Protect the separate develop databases before reading the recording registry.
+fn develop_audio_paths(
+    directory: &Path,
+    database_path: Option<&Path>,
+    target: &Stamp,
+    cancel: &dyn Fn() -> bool,
+) -> Result<Vec<String>, String> {
+    let run_path = directory.join("run_v2.db");
+    protect_database_files(&run_path, target)?;
+    for name in [
+        "jingchen.db",
+        "develop_cpal_bindings.db",
+        "develop_plc_effects.db",
+        "develop_station_generations.db",
+        "develop_stream_generations.db",
+    ] {
+        let path = directory.join(name);
+        if Some(path.as_path()) != database_path {
+            protect_database_files(&path, target)?;
+        }
+    }
+    match fs::symlink_metadata(&run_path) {
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(format!("无法检查运行数据库：{error}")),
+    }
+    let run_db = Connection::open_with_flags(
+        &run_path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX
+            | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+    .map_err(|error| format!("无法打开运行数据库：{error}"))?;
+    run_db
+        .execute_batch("PRAGMA query_only=ON")
+        .map_err(|error| format!("无法初始化运行数据库：{error}"))?;
+    read_audio_paths(&run_db, "SELECT final_path FROM main.audio", cancel)
+}
+
+fn read_audio_paths(
+    conn: &Connection,
+    sql: &str,
+    cancel: &dyn Fn() -> bool,
+) -> Result<Vec<String>, String> {
+    // Finish the SQLite read before touching the filesystem. Holding a cursor
+    // across a large file scan can otherwise delay recording commits.
+    let mut stmt = conn.prepare(sql).map_err(|e| e.to_string())?;
+    let mut rows = stmt.query([]).map_err(|e| e.to_string())?;
+    let mut paths = Vec::new();
+    while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+        check_cancelled(cancel)?;
+        paths.push(row.get::<_, String>(0).map_err(|e| e.to_string())?);
+    }
+    Ok(paths)
 }
 
 fn golden_sample_paths(
@@ -871,6 +969,104 @@ mod tests {
             conn.execute("INSERT INTO audio_data_table VALUES (?1,?2,'M1',48000,'2026-01-01T10:00:00+08:00',?3,'manual','SN-1','Cfg','{}')", params![id,path.to_str().unwrap(),label]).unwrap();
         }
         conn
+    }
+
+    fn develop_config(dir: &Path) -> Connection {
+        let conn = Connection::open(dir.join("jingchen.db")).unwrap();
+        conn.execute_batch(include_str!("../tests/fixtures/develop_package_config.sql"))
+            .unwrap();
+        conn
+    }
+
+    #[test]
+    fn develop_config_package_creates_and_replaces_unprotected_targets() {
+        use crate::config_package_import::read_config_package;
+        use crate::config_package_io::export_config_only;
+
+        let dir = tempfile::tempdir().unwrap();
+        let conn = develop_config(dir.path());
+        let target = dir.path().join("config.dy");
+        for name in ["Develop package", "Changed configuration"] {
+            conn.execute("UPDATE test_config_table SET config_name=?1", [name])
+                .unwrap();
+            export_config_only(&conn, 1, &target, &ExportControl::new()).unwrap();
+            let package = read_config_package(File::open(&target).unwrap(), &|| false).unwrap();
+            assert_eq!(package.config["config_name"], name);
+            assert_eq!(package.config["monitor_channel_index"], 2);
+        }
+    }
+
+    #[test]
+    fn develop_config_package_preserves_databases_and_registered_artifacts() {
+        use crate::config_package_io::export_config_only;
+        use crate::wav_store::{FinishMode, WavOutcome, WavSpec, WavStore};
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let conn = develop_config(root);
+        let wav = root.join("recording.WAV");
+        let mut writer = WavStore::create_new(
+            &wav,
+            WavSpec { sample_rate: 48_000, channels: 1, expected_frames: 1 },
+        )
+        .unwrap();
+        writer.append(&[0.125]).unwrap();
+        assert_eq!(writer.finish(FinishMode::Complete).outcome, WavOutcome::Complete);
+        let journal = wav.with_extension("JCR");
+        fs::write(&journal, b"recovery journal").unwrap();
+        let runs = root.join("run_v2.db");
+        let run_db = Connection::open(&runs).unwrap();
+        run_db.execute_batch("CREATE TABLE audio (audio_id TEXT PRIMARY KEY, final_path TEXT NOT NULL UNIQUE);")
+            .unwrap();
+        run_db.execute(
+            "INSERT INTO audio VALUES ('recording', ?1)",
+            [wav.to_str().unwrap()],
+        )
+        .unwrap();
+        drop(run_db);
+        let golden = root.join("golden.wav");
+        fs::copy(&wav, &golden).unwrap();
+        conn.execute(
+            "UPDATE channel_config_table SET golden_sample_path=?1",
+            [golden.to_str().unwrap()],
+        )
+        .unwrap();
+
+        let mut protected = vec![
+            (root.join("jingchen.db"), "数据库"),
+            (runs, "数据库"),
+            (wav, "音频文件"),
+            (journal, "音频文件"),
+            (golden, "黄金样本"),
+        ];
+        for name in [
+            "develop_cpal_bindings.db",
+            "develop_plc_effects.db",
+            "develop_station_generations.db",
+            "develop_stream_generations.db",
+        ] {
+            for suffix in ["", "-wal", "-shm", "-journal"] {
+                let path = root.join(format!("{name}{suffix}"));
+                fs::write(&path, b"database or sidecar").unwrap();
+                protected.push((path, "数据库"));
+            }
+        }
+        for (path, message) in protected {
+            let original = fs::read(&path).unwrap();
+            let alias = root.join("protected.dy");
+            fs::hard_link(&path, &alias).unwrap();
+            for target in [&path, &alias] {
+                let error = export_config_only(&conn, 1, target, &ExportControl::new()).unwrap_err();
+                assert!(error.contains(message), "{}: {error}", target.display());
+                assert_eq!(fs::read(target).unwrap(), original);
+            }
+            fs::remove_file(alias).unwrap();
+        }
+
+        let target = root.join("ordinary.dy");
+        fs::write(&target, b"old package").unwrap();
+        export_config_only(&conn, 1, &target, &ExportControl::new()).unwrap();
+        assert_ne!(fs::read(target).unwrap(), b"old package");
     }
 
     #[test]
@@ -1220,7 +1416,7 @@ mod tests {
         let target = dir.path().join("config.dy");
         fs::write(&target, b"previous package").unwrap();
         let result = export_generated_with_lease(
-            &conn, &target, &ExportControl::new(), &|| false,
+            &conn, None, &target, &ExportControl::new(), &|| false,
             || {
                 writer.execute("INSERT INTO channel_config_table (golden_sample_path) VALUES (?1)",
                     [target.to_str().unwrap()]).map_err(|error| error.to_string())?;

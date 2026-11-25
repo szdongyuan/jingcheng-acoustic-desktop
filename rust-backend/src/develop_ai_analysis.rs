@@ -1454,6 +1454,7 @@ mod tests {
                 expected_frames: 960,
             },
             source_channels: vec![7, 2],
+            calibration_trailer: Vec::new(),
             context: json!({"config":config,"hardware":hardware,"binding":binding,
                 "calibration":calibration,"frame_origin":"resident_cursor"}),
         };

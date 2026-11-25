@@ -90,5 +90,6 @@ pub mod vibration;
 pub mod vibration_payload;
 pub mod vibration_trend;
 pub mod wall_clock;
+pub mod wav_calibration_metadata;
 pub mod wav_store;
 pub mod wav_validation;

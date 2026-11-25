@@ -269,11 +269,7 @@ where
         .ok_or_else(|| invalid("录音路径不是 UTF-8"))?;
     let frame_count =
         i64::try_from(identity.expected_frames).map_err(|_| invalid("目标帧数超出范围"))?;
-    let data_bytes = identity
-        .expected_frames
-        .checked_mul(u64::from(identity.channels))
-        .and_then(|v| v.checked_mul(2))
-        .and_then(|v| v.checked_add(identity.header_bytes))
+    let byte_size = completed_wav_bytes(&identity)
         .and_then(|v| i64::try_from(v).ok())
         .ok_or_else(|| invalid("WAV 目标长度超出范围"))?;
     let duration_ms = i64::try_from(
@@ -307,7 +303,7 @@ where
             identity.channels,
             frame_count,
             duration_ms,
-            data_bytes
+            byte_size
         ])
         .map_err(db_error)?;
     let mut audio_for_run_exists = false;
@@ -500,13 +496,17 @@ fn cancelled_error() -> (&'static str, String) {
     cancelled()
 }
 
+fn completed_wav_bytes(identity: &DevelopArtifactIdentity) -> Option<u64> {
+    identity.expected_frames
+        .checked_mul(u64::from(identity.channels))?
+        .checked_mul(2)?
+        .checked_add(identity.header_bytes)?
+        .checked_add(identity.trailer_bytes)
+}
+
 fn registered_matches_snapshot(db: &DbSnapshot, registered: &RegisteredAudio) -> bool {
     let identity = &db.identity;
-    let expected_bytes = identity
-        .expected_frames
-        .checked_mul(u64::from(identity.channels))
-        .and_then(|value| value.checked_mul(2))
-        .and_then(|value| value.checked_add(identity.header_bytes));
+    let expected_bytes = completed_wav_bytes(identity);
     let expected_duration =
         (u128::from(identity.expected_frames) * 1000).div_ceil(u128::from(identity.sample_rate));
     db.audio == AudioStatus::MatchingMetadata
@@ -905,6 +905,7 @@ mod tests {
                 expected_frames: 6,
             },
             source_channels: vec![1],
+            calibration_trailer: Vec::new(),
             context,
         };
         let mut writer = DevelopAudioWriter::create(&root, "RECOV001.WAV", spec, 1024).unwrap();
@@ -955,10 +956,14 @@ mod tests {
     }
 
     fn register_audio(fixture: &Fixture) -> RegisteredAudio {
+        register_audio_with_size(fixture, 56)
+    }
+
+    fn register_audio_with_size(fixture: &Fixture, size: u64) -> RegisteredAudio {
         fixture.db.execute(
-            "INSERT INTO audio VALUES (?1,?2,?3,'CAPTURED_AUDIO',?4,1,?5,'WAV_PCM',48000,1,6,1,56,'2026-01-01','2026-01-01')",
+            "INSERT INTO audio VALUES (?1,?2,?3,'CAPTURED_AUDIO',?4,1,?5,'WAV_PCM',48000,1,6,1,?6,'2026-01-01','2026-01-01')",
             params![AUDIO, SAVE, RUN, fixture.identity.source_identity,
-                fixture.identity.logical_wav_path.to_str().unwrap()]
+                fixture.identity.logical_wav_path.to_str().unwrap(), size]
         ).unwrap();
         AnalysisStore::new(&fixture.path)
             .registered_audio(RUN, AUDIO)
@@ -970,6 +975,11 @@ mod tests {
     }
 
     fn sealed_fixture_with_origin(origin: &str) -> (Fixture, RegisteredAudio) {
+        sealed_fixture_with_trailer(origin, false)
+    }
+
+    fn sealed_fixture_with_trailer(origin: &str, calibrated: bool) -> (Fixture, RegisteredAudio) {
+        use jingchen_backend::wav_calibration_metadata::build_capture_metadata;
         let first = if origin == "fresh_stream" { 0 } else { 8192 };
         let mut fixture = fixture_with_origin(false, origin, first,
             json!({"mode":origin,"trigger_clock_verified":false}));
@@ -979,7 +989,18 @@ mod tests {
         ).unwrap();
         let config: Value = serde_json::from_str(&config_json).unwrap();
         let mut hardware: Value = serde_json::from_str(&hardware_json).unwrap();
-        let calibration: Value = serde_json::from_str(&calibration_json).unwrap();
+        let mut calibration: Value = serde_json::from_str(&calibration_json).unwrap();
+        let calibration_trailer = if calibrated {
+            calibration = json!({"hardware_id":42,"calibration_revision":1,
+                "channels":[[1,true,1,94.0]],"channel_standard_spls":[[1,114.0]]});
+            build_capture_metadata(&[1], &calibration)
+                .unwrap()
+                .encode_info_list_chunk()
+                .unwrap()
+        } else {
+            Vec::new()
+        };
+        let completed_size = 56 + calibration_trailer.len() as u64;
         let context = json!({"config":config,"hardware":hardware["managed_input"],
             "binding":hardware["native_binding"],"calibration":calibration,
             "frame_origin":origin});
@@ -995,6 +1016,7 @@ mod tests {
                 expected_frames: 6,
             },
             source_channels: vec![1],
+            calibration_trailer,
             context,
         };
         let root = fixture.path.parent().unwrap();
@@ -1023,12 +1045,30 @@ mod tests {
         fixture
             .db
             .execute(
-                "UPDATE run SET hardware_snapshot_json=?1 WHERE run_id=?2",
-                params![hardware.to_string(), RUN],
+                "UPDATE run SET hardware_snapshot_json=?1, calibration_snapshot_json=?2 WHERE run_id=?3",
+                params![hardware.to_string(), calibration.to_string(), RUN],
             )
             .unwrap();
-        let registered = register_audio(&fixture);
+        let registered = register_audio_with_size(&fixture, completed_size);
         (fixture, registered)
+    }
+
+    #[test]
+    fn registered_native_wav_accounts_for_the_trailer_in_both_snapshot_checks() {
+        let (fixture, registered) = sealed_fixture_with_trailer("fresh_stream", true);
+        let read = || read_snapshot(&fixture.path, RUN, Arc::new(Mutex::new(|| false))).unwrap();
+        let snapshot = read();
+        assert!(snapshot.audio == AudioStatus::MatchingMetadata);
+        assert!(registered_matches_snapshot(&snapshot, &registered));
+        let mut wrong_size = registered.clone();
+        wrong_size.byte_size = 56;
+        assert!(!registered_matches_snapshot(&snapshot, &wrong_size));
+        assert!(open_analysis_capture(&fixture.path, &registered, || false).is_ok());
+        fixture
+            .db
+            .execute("UPDATE audio SET byte_size=56 WHERE run_id=?1", [RUN])
+            .unwrap();
+        assert!(read().audio == AudioStatus::Conflict);
     }
 
     #[test]

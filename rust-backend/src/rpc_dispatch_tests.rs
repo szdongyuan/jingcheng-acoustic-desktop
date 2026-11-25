@@ -312,6 +312,25 @@ impl Fixture {
     }
 }
 
+#[test]
+fn develop_system_status_advertises_configuration_packages() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("jingchen.db");
+    let db = Connection::open(&db_path).unwrap();
+    db.execute_batch(include_str!("../tests/fixtures/develop_package_config.sql"))
+        .unwrap();
+    db.execute_batch("CREATE TABLE users_table(user_name TEXT, access_level TEXT, password TEXT);")
+        .unwrap();
+    configure_auth(&db);
+    drop(db);
+    let status = RpcHarness::new(&db_path, dir.path()).ok("system.status", json!({}));
+    assert_eq!(status["database"]["schema"], "develop");
+    assert_eq!(status["database"]["ready"], true);
+    for capability in ["config_package_import", "config_package_golden_export", "config_package_ai"] {
+        assert_eq!(status["capabilities"][capability], true, "{capability}");
+    }
+}
+
 #[cfg(feature = "production-audio")]
 #[test]
 fn dyblue_system_status_uses_commissioned_protocol_from_rpc_context() {
