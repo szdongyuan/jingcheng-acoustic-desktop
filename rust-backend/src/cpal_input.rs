@@ -931,7 +931,7 @@ impl InputStream {
         let acquire = || match config.host {
             HostKind::Wasapi => AudioProcessLease::try_acquire_wasapi_resident(&config.device_id),
             HostKind::Dyblue => AudioProcessLease::try_acquire_dyblue_resident(&config.device_id),
-            HostKind::Asio => AudioProcessLease::try_acquire(),
+            HostKind::Asio => AudioProcessLease::try_acquire_capture(),
         };
         Self::open_with_lease(config, acquire, None, expected_formats).map(|(stream, _)| stream)
     }

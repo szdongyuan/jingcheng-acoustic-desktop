@@ -609,6 +609,11 @@ impl Backend {
             "操作员" | "Operator" => ("Operator", "操作员"),
             _ => return Err(("INVALID_ARGUMENT", "请选择有效权限".into())),
         };
+        if stored_role == "Operator" && username.is_empty() && password.is_empty() {
+            let _db = database::open_configuration(&self.db_path, true).map_err(|e| ("DATABASE_ERROR", e))?;
+            self.user = Some(("操作员".to_string(), "操作员".to_string()));
+            return Ok(json!({"username":"操作员","role":"操作员"}));
+        }
         if username.is_empty() || password.is_empty() {
             return Err(("INVALID_ARGUMENT", "请输入账号和密码".into()));
         }
@@ -773,6 +778,88 @@ fn system_status(
 mod tests {
     use super::*;
 
+    fn login_fixture() -> (tempfile::TempDir, Backend, rusqlite::Connection) {
+        let temp = tempfile::tempdir().unwrap();
+        let db_path = temp.path().join("settings.db");
+        let db = rusqlite::Connection::open(&db_path).unwrap();
+        db.execute_batch("CREATE TABLE managed_audio_input_table(hardware_id INTEGER);
+            CREATE TABLE test_config_table(config_id INTEGER,config_name TEXT);
+            CREATE TABLE channel_config_table(channel_config_id INTEGER,config_id INTEGER,channel_index INTEGER);
+            CREATE TABLE test_config_ai_binding_table(config_id INTEGER);
+            CREATE TABLE users_table(user_name TEXT,access_level TEXT,password TEXT);").unwrap();
+        (temp, Backend { db_path, user: None }, db)
+    }
+
+    #[test]
+    fn direct_operator_login_needs_no_user_row_or_credentials() {
+        let (_temp, mut backend, mut db) = login_fixture();
+        for params in [
+            json!({"role":"操作员"}),
+            json!({"username":"","password":"","role":"操作员"}),
+            json!({"role":"Operator"}),
+        ] {
+            assert_eq!(
+                backend.call("auth.login", &params).unwrap(),
+                json!({"username":"操作员","role":"操作员"})
+            );
+            assert_eq!(backend.user, Some(("操作员".into(), "操作员".into())));
+        }
+        let (username, role) = backend.user.as_ref().unwrap();
+        let error = users::call(
+            &mut db, username, role, "auth.change_password",
+            &json!({"old_password":"old","new_password":"new"}),
+            "aa:bb:cc:dd:ee:ff",
+        ).unwrap_err();
+        assert_eq!(error.0, "FORBIDDEN");
+    }
+
+    #[test]
+    fn direct_operator_login_still_requires_a_readable_configuration_database() {
+        let temp = tempfile::tempdir().unwrap();
+        let db_path = temp.path().join("settings.db");
+        let mut backend = Backend { db_path: db_path.clone(), user: None };
+        for corrupt in [false, true] {
+            if corrupt {
+                std::fs::write(&db_path, b"not a SQLite database").unwrap();
+            }
+            backend.user = Some(("prior".into(), "管理员".into()));
+            assert_eq!(
+                backend.login(&json!({"role":"操作员"})).unwrap_err().0,
+                "DATABASE_ERROR"
+            );
+            assert!(backend.user.is_none());
+            assert_eq!(db_path.exists(), corrupt);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn credentialed_operator_login_still_checks_legacy_passwords_and_rejects_partial_credentials() {
+        let (_temp, mut backend, db) = login_fixture();
+        let hash = auth::legacy_hash(&auth::mac_address().unwrap(), "legacy", "secret");
+        db.execute("INSERT INTO users_table VALUES('legacy','Operator',?1)", [hash]).unwrap();
+        assert_eq!(
+            backend.login(&json!({"username":"legacy","password":"secret","role":"Operator"})).unwrap(),
+            json!({"username":"legacy","role":"操作员"})
+        );
+        assert_eq!(
+            backend.login(&json!({"username":"legacy","password":"wrong","role":"操作员"})).unwrap_err().0,
+            "AUTH_FAILED"
+        );
+        assert!(backend.user.is_none());
+        for params in [
+            json!({"username":"legacy","role":"Operator"}),
+            json!({"password":"secret","role":"操作员"}),
+            json!({"role":"Admin"}),
+            json!({"role":"Engineer"}),
+        ] {
+            assert_eq!(
+                backend.login(&params).unwrap_err(),
+                ("INVALID_ARGUMENT", "请输入账号和密码".into())
+            );
+        }
+    }
+
     #[cfg(windows)]
     #[test]
     fn a_short_response_lock_does_not_cancel_a_history_read() {
@@ -904,6 +991,11 @@ mod tests {
         let edit = reply();
         assert_eq!(edit["id"], 4);
         assert_eq!(edit["error"]["code"], "FACTORY_BUSY", "{edit}");
+        writeln!(input, "{}", json!({"id":5,"method":"develop.import_audio_picker_ticket",
+            "params":{"config_id":"1","config_generation":null}})).unwrap();
+        let picker = reply();
+        assert_eq!(picker["id"], 5);
+        assert!(picker["result"]["ticket"].is_string(), "{picker}");
         drop(input);
         let deadline = Instant::now() + Duration::from_secs(5);
         let status = loop {
@@ -2818,13 +2910,14 @@ fn serve(
         if develop_configuration && matches!(method, "develop.import_audio_picker_ticket" | "develop.import_audio_open_source"
             | "develop.import_audio_save" | "develop.import_audio_status" | "develop.import_audio_release") {
             let release = method == "develop.import_audio_release";
+            let track_capture = method != "develop.import_audio_status";
             let picker = matches!(method, "develop.import_audio_picker_ticket" | "develop.import_audio_open_source");
             let capture_generation = resources.capture_generation();
             let admitted = (|| {
                 authorize_test_configuration(&backend)?;
                 let (session, ticket) = config_picker_ticket(&device_write_gate)?;
-                if !release && (capture_generation & 1 != 0 || develop_factory.in_use()) {
-                    return Err(("CAPTURE_BUSY", "请在录音和 PLC 检测结束后导入音频".into()));
+                if !release && track_capture && capture_generation & 1 != 0 {
+                    return Err(("CAPTURE_BUSY", "当前正在录音，请等待录音结束后再导入音频".into()));
                 }
                 let selection = if picker {
                     let id = positive_config_id(&params["config_id"])?;
@@ -2887,7 +2980,8 @@ fn serve(
             let work = move |permit| {
                 let _background = runtime_resources::BackgroundIo::enter();
                 let canceled = || {
-                    worker_input.load(Ordering::Acquire) || worker_resources.capture_generation() != capture_generation
+                    worker_input.load(Ordering::Acquire)
+                        || (track_capture && worker_resources.capture_generation() != capture_generation)
                         || read_session_revoked(&session_gate, session)
                 };
                 let result = std::panic::catch_unwind(|| {
@@ -3213,9 +3307,8 @@ fn serve(
             continue;
         }
         #[cfg(all(windows, feature = "production-audio"))]
-        if develop_configuration && develop_factory.in_use() && (
-            (method == "develop.playback_start" && develop_recording.runtime_phase() != "idle")
-            || matches!(method,
+        if develop_configuration && develop_factory.in_use()
+            && matches!(method,
                 "develop.analysis_start"
                 | "config.create" | "config.rename" | "config.update_timing"
                 | "config.update_fault_types" | "config.update_input" | "config.update_output" | "config.update_develop_global" | "devices.bind_native_input"
@@ -3229,7 +3322,7 @@ fn serve(
                 | "devices.channel_workbench_save"
                 | "devices.calibration_start" | "devices.calibration_apply"
             )
-        ) {
+        {
             let response = error_response(id, "FACTORY_BUSY", "请先停止自动检测，再执行此操作");
             if send_response(&output, &response).is_err() { break; }
             continue;
@@ -3675,8 +3768,14 @@ fn serve(
                 "runs.capture_recovery" | "runs.capture_export_recovery" | "runs.archive_delete" => &mut develop_recovery_files,
                 _ => &mut develop_judgment_workers,
             };
+            let capture_generation = resources.capture_generation();
             let session = match authorize_test_configuration(&backend)
-                .and_then(|_| reader.check_available())
+                .and_then(|()| {
+                    if method == "runs.archive_delete" && capture_generation & 1 != 0 {
+                        return Err(("CAPTURE_BUSY", "当前正在录音，请等待录音结束后再删除记录".into()));
+                    }
+                    reader.check_available()
+                })
                 .and_then(|()| if method == "runs.manual_judgment_target" {
                     read_session_epoch(&read_epoch)
                 } else {
@@ -3692,7 +3791,6 @@ fn serve(
             let session_gate = Arc::clone(&device_write_gate);
             let worker_resources = Arc::clone(&resources);
             let worker_input = Arc::clone(&input_closed);
-            let capture_generation = resources.capture_generation();
             let db_path = develop_run_db.clone();
             let source_dir = develop_data_dir.join("run_audio");
             let worker_id = id.clone();
@@ -3709,10 +3807,11 @@ fn serve(
                     match operation.as_str() {
                         "runs.archive_delete" => {
                             let run_ids = develop_run_delete::parse_run_ids(&params)?;
+                            let _file_locks = worker_resources.lock_runs_for_delete(&run_ids)?;
                             let _runs = run_ids.iter()
                                 .map(|run_id| worker_resources.protect_run_result(run_id))
                                 .collect::<Result<Vec<_>, _>>()?;
-                            let _lease = worker_resources.begin(Work::DeviceChange)?;
+                            let _lease = worker_resources.begin(Work::RunJudgmentCommit)?;
                             let _session = device_write_guard(&session_gate, session)?;
                             develop_run_delete::delete_runs(&db_path, &run_ids, || {
                                 capture_cancelled() || worker_input.load(Ordering::Acquire)

@@ -17,7 +17,7 @@ use windows_sys::Win32::Storage::FileSystem::{GetFileType, FILE_SHARE_READ, FILE
 
 use crate::develop_playback_input::{self, RunPlaybackRequest};
 use crate::import_audio_rpc::{identifier, ImportAudioEditor, ImportedClip};
-use crate::runtime_resources::{Lease, RuntimeResources, Work};
+use crate::runtime_resources::{Lease, OwnedPlaybackRunLease, RuntimeResources, Work};
 use crate::{database, send_response, SharedOutput};
 
 type RpcError = (&'static str, String);
@@ -316,7 +316,8 @@ impl PlaybackJobs {
             }
             "develop.playback_start" => {
                 let request = RunPlaybackRequest::read(params)?;
-                let lease = self.admit(resources)?;
+                let run_guard = resources.lock_run_for_playback(&request.run_id)?;
+                let lease = self.admit_develop(resources)?;
                 let id = self.next_id()?;
                 let run_db_path = run_db_path.to_owned();
                 let source = Source::Develop {
@@ -324,7 +325,7 @@ impl PlaybackJobs {
                     run_id: request.run_id.clone(),
                     audio_id: request.audio_id.clone(),
                 };
-                self.launch(id, source, lease, output, move |job, output| {
+                self.launch(id, source, lease, Some(run_guard), output, move |job, output| {
                     play_develop(job, &run_db_path, &request, output)
                 })
             }
@@ -388,7 +389,7 @@ impl PlaybackJobs {
                     source_token: token.to_owned(),
                     analysis_id: analysis.to_owned(),
                 };
-                self.launch(id.to_owned(), source, lease, output, move |job, output| {
+                self.launch(id.to_owned(), source, lease, None, output, move |job, output| {
                     play_clip(job, &clip, output)
                 })
             }
@@ -416,6 +417,7 @@ impl PlaybackJobs {
             id,
             Source::Record(record_id.clone()),
             lease,
+            None,
             output,
             move |job, output| play_record(job, &record_id, &db_path, output),
         )
@@ -430,10 +432,18 @@ impl PlaybackJobs {
     }
 
     fn admit(&self, resources: &Arc<RuntimeResources>) -> Result<Lease, RpcError> {
+        self.admit_work(resources, Work::Playback)
+    }
+
+    fn admit_develop(&self, resources: &Arc<RuntimeResources>) -> Result<Lease, RpcError> {
+        self.admit_work(resources, Work::DevelopPlayback)
+    }
+
+    fn admit_work(&self, resources: &Arc<RuntimeResources>, work: Work) -> Result<Lease, RpcError> {
         if self.worker.is_some() {
             return Err(("PLAYBACK_BUSY", "请先停止当前播放".into()));
         }
-        resources.begin(Work::Playback)
+        resources.begin(work)
     }
 
     fn launch(
@@ -441,6 +451,7 @@ impl PlaybackJobs {
         id: String,
         source: Source,
         lease: Lease,
+        run_guard: Option<OwnedPlaybackRunLease>,
         output: &SharedOutput,
         play: impl FnOnce(&Job, &SharedOutput) -> Result<Phase, String> + Send + 'static,
     ) -> Result<Value, RpcError> {
@@ -468,6 +479,7 @@ impl PlaybackJobs {
                 // File handles are closed and the native owner has completed
                 // teardown or quarantined the driver.
                 drop(lease);
+                drop(run_guard);
                 let (phase, message) = match result {
                     Ok(Ok(phase)) => (phase, None),
                     Ok(Err(message)) => (Phase::Failed, Some(message)),
@@ -877,6 +889,7 @@ mod tests {
                     analysis_id: "3".repeat(32),
                 },
                 lease,
+                None,
                 &output,
                 move |job, _| {
                     wait.recv().unwrap();
@@ -933,6 +946,49 @@ mod tests {
         assert_eq!(observed.try_recv(), Ok(true));
         assert!(resources.begin(Work::Capture).is_ok());
         assert!(controller.try_shutdown(Duration::ZERO));
+    }
+
+    #[test]
+    fn develop_supervisor_holds_run_lock_until_playback_worker_exits() {
+        let resources = Arc::new(RuntimeResources::default());
+        let output = crate::shared_output(std::io::sink());
+        let mut controller = PlaybackJobs::default();
+        let run_ids = ["run-under-review".to_owned()];
+        let guard = resources.lock_run_for_playback(&run_ids[0]).unwrap();
+        let lease = controller.admit_develop(&resources).unwrap();
+        let (opened, playing) = std::sync::mpsc::channel();
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        controller
+            .launch(
+                "1".into(),
+                Source::Develop {
+                    epoch: 1,
+                    run_id: run_ids[0].clone(),
+                    audio_id: "audio".into(),
+                },
+                lease,
+                Some(guard),
+                &output,
+                move |_, _| {
+                    opened.send(()).unwrap();
+                    let _ = wait.recv_timeout(Duration::from_secs(2));
+                    Ok(Phase::Stopped)
+                },
+            )
+            .unwrap();
+        playing.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(matches!(
+            resources.lock_runs_for_delete(&run_ids),
+            Err(("PLAYBACK_BUSY", _))
+        ));
+        assert!(matches!(
+            controller.admit_develop(&resources),
+            Err(("PLAYBACK_BUSY", _))
+        ));
+        release.send(()).unwrap();
+        assert!(controller.release_develop_for_capture(Duration::from_secs(2)).is_ok());
+        assert!(resources.lock_runs_for_delete(&run_ids).is_ok());
+        assert!(resources.begin(Work::DevelopPlayback).is_ok());
     }
 
     #[test]

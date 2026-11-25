@@ -32,6 +32,8 @@ pub(crate) enum Work {
     DyblueEndpointsWrite,
     DeviceChange,
     Playback,
+    #[cfg(windows)]
+    DevelopPlayback,
     CalibrationSave,
     Storage,
     #[cfg(windows)]
@@ -54,6 +56,8 @@ struct State {
     capture_started: Option<Instant>,
     #[cfg(all(windows, feature = "production-audio"))]
     develop_armed: bool,
+    #[cfg(windows)]
+    develop_playback: bool,
     #[cfg(windows)]
     resident_storage: Option<Arc<StorageGuard>>,
     driver: Option<Work>,
@@ -83,11 +87,20 @@ impl State {
     }
 }
 
+#[cfg(windows)]
+#[derive(Default)]
+struct RunFileLocks {
+    playing: BTreeSet<String>,
+    deleting: BTreeSet<String>,
+}
+
 #[derive(Default)]
 pub(crate) struct RuntimeResources {
     state: Mutex<State>,
     #[cfg(windows)]
     result_writers: Mutex<BTreeSet<String>>,
+    #[cfg(windows)]
+    run_file_locks: Mutex<RunFileLocks>,
     #[cfg(all(windows, feature = "production-audio"))]
     resident_sources: Arc<crate::develop_resident_actor::ResidentFleet>,
     #[cfg(windows)]
@@ -107,6 +120,18 @@ pub(crate) struct Lease {
 pub(crate) struct RunResultLease<'a> {
     resources: &'a RuntimeResources,
     run_id: String,
+}
+
+#[cfg(windows)]
+pub(crate) struct OwnedPlaybackRunLease {
+    resources: Arc<RuntimeResources>,
+    run_id: String,
+}
+
+#[cfg(windows)]
+pub(crate) struct RunDeleteLease<'a> {
+    resources: &'a RuntimeResources,
+    run_ids: Vec<String>,
 }
 
 type RpcError = (&'static str, String);
@@ -173,6 +198,58 @@ impl Drop for BackgroundIo {
 
 impl RuntimeResources {
     #[cfg(windows)]
+    pub(crate) fn lock_run_for_playback(
+        self: &Arc<Self>,
+        run_id: &str,
+    ) -> Result<OwnedPlaybackRunLease, RpcError> {
+        let mut locks = self
+            .run_file_locks
+            .lock()
+            .map_err(|_| ("BACKEND_ERROR", "运行文件资源不可用".into()))?;
+        if locks.deleting.contains(run_id) {
+            return Err(("RUN_DELETE_BUSY", "所选运行正在删除，请稍后重试".into()));
+        }
+        // A second guard for the same ID must not clear the first guard's lock.
+        if !locks.playing.insert(run_id.to_owned()) {
+            return Err(("PLAYBACK_BUSY", "请先停止当前播放".into()));
+        }
+        Ok(OwnedPlaybackRunLease {
+            resources: Arc::clone(self),
+            run_id: run_id.into(),
+        })
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn lock_runs_for_delete(
+        &self,
+        run_ids: &[String],
+    ) -> Result<RunDeleteLease<'_>, RpcError> {
+        let mut locks = self
+            .run_file_locks
+            .lock()
+            .map_err(|_| ("BACKEND_ERROR", "运行文件资源不可用".into()))?;
+        if run_ids.iter().any(|id| locks.playing.contains(id)) {
+            return Err((
+                "PLAYBACK_BUSY",
+                "所选运行正在回放录音，请先停止回放后再删除".into(),
+            ));
+        }
+        if run_ids.iter().any(|id| locks.deleting.contains(id)) {
+            return Err(("RUN_DELETE_BUSY", "所选运行正在删除，请稍后重试".into()));
+        }
+        locks.deleting.extend(run_ids.iter().cloned());
+        Ok(RunDeleteLease {
+            resources: self,
+            run_ids: run_ids.to_vec(),
+        })
+    }
+
+    #[cfg(all(windows, feature = "production-audio"))]
+    pub(crate) fn is_develop_armed(&self) -> bool {
+        self.state.lock().map_or(true, |state| state.develop_armed)
+    }
+
+    #[cfg(windows)]
     pub(crate) fn protect_run_result(&self, run_id: &str) -> Result<RunResultLease<'_>, RpcError> {
         let mut writers = self
             .result_writers
@@ -197,6 +274,15 @@ impl RuntimeResources {
             .state
             .lock()
             .map_err(|_| ("BACKEND_ERROR", "资源状态不可用".into()))?;
+        #[cfg(windows)]
+        if state.develop_playback
+            && matches!(
+                work,
+                Work::Capture | Work::DeviceScan | Work::DeviceChange | Work::Playback
+            )
+        {
+            return Err(("BACKEND_BUSY", "设备正在使用，请稍后重试".into()));
+        }
         #[cfg(all(windows, feature = "production-audio"))]
         if (state.develop_armed
             && matches!(
@@ -209,7 +295,11 @@ impl RuntimeResources {
                     | Work::DeviceChange
                     | Work::Playback
             ))
-            || (work == Work::DevelopArm && (state.driver.is_some() || state.storage || state.network.is_some()))
+            || (work == Work::DevelopArm
+                && (state.driver.is_some()
+                    || state.storage
+                    || state.network.is_some()
+                    || state.develop_playback))
         {
             return Err((
                 "FACTORY_DEVICE_BUSY",
@@ -237,7 +327,7 @@ impl RuntimeResources {
         #[cfg(windows)]
         let shared_during_capture = matches!(
             work,
-            Work::FactoryAnalysisCommit | Work::RunJudgmentCommit
+            Work::FactoryAnalysisCommit | Work::RunJudgmentCommit | Work::DevelopPlayback
         ) && state.resident_captures != 0;
         #[cfg(not(windows))]
         let shared_during_capture = false;
@@ -286,6 +376,14 @@ impl RuntimeResources {
             }
         }
         match work {
+            #[cfg(windows)]
+            Work::DevelopPlayback if state.develop_playback => {
+                return Err(("PLAYBACK_BUSY", "请先停止当前播放".into()));
+            }
+            #[cfg(windows)]
+            Work::DevelopPlayback if state.driver.is_some() => {
+                return Err(("BACKEND_BUSY", "设备正在使用，请稍后重试".into()));
+            }
             Work::DeviceScan | Work::DeviceChange | Work::Playback if state.driver.is_some() => {
                 return Err(("BACKEND_BUSY", "设备正在使用，请稍后重试".into()));
             }
@@ -323,7 +421,7 @@ impl RuntimeResources {
                         "分析或判定提交的跨进程存储保护不可用".into(),
                     ))?,
             ))
-        } else if shared_during_capture {
+        } else if shared_during_capture && work != Work::DevelopPlayback {
             // Completed runs can commit analysis or manual judgment while another
             // resident window records. Both owners share the cross-process lease.
             Some(Arc::clone(state.resident_storage.as_ref().ok_or((
@@ -346,6 +444,8 @@ impl RuntimeResources {
             None
         };
         match work {
+            #[cfg(windows)]
+            Work::DevelopPlayback => state.develop_playback = true,
             Work::Capture => {
                 state.capture = true;
                 #[cfg(windows)]
@@ -448,17 +548,45 @@ impl Drop for RunResultLease<'_> {
     }
 }
 
+#[cfg(windows)]
+impl Drop for OwnedPlaybackRunLease {
+    fn drop(&mut self) {
+        self.resources
+            .run_file_locks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .playing
+            .remove(&self.run_id);
+    }
+}
+
+#[cfg(windows)]
+impl Drop for RunDeleteLease<'_> {
+    fn drop(&mut self) {
+        let mut locks = self
+            .resources
+            .run_file_locks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for run_id in &self.run_ids {
+            locks.deleting.remove(run_id);
+        }
+    }
+}
+
 impl Lease {
-    /// Only sidecar driver work calls this, after admission excluded writers.
-    /// Drain any idle native owner off the dispatcher before opening a host.
+    /// Drain idle native owners off the dispatcher before opening a host,
+    /// except for develop review sharing the armed station's driver.
     #[cfg(windows)]
     pub(crate) fn prepare_driver(&self) -> Result<(), RpcError> {
         debug_assert!(matches!(
             self.work,
-            Work::DeviceScan | Work::DeviceChange | Work::Playback
+            Work::DeviceScan | Work::DeviceChange | Work::Playback | Work::DevelopPlayback
         ));
         #[cfg(feature = "production-audio")]
-        self.resources.resident_sources.retire_idle()?;
+        if self.work != Work::DevelopPlayback || !self.resources.is_develop_armed() {
+            self.resources.resident_sources.retire_idle()?;
+        }
         Ok(())
     }
 }
@@ -474,6 +602,8 @@ impl Drop for Lease {
         #[cfg(windows)]
         drop(self.recording_storage.take());
         match self.work {
+            #[cfg(windows)]
+            Work::DevelopPlayback => state.develop_playback = false,
             Work::Capture => {
                 state.capture = false;
                 #[cfg(windows)]
@@ -817,6 +947,82 @@ mod tests {
         drop(recording);
         drop(arm);
         assert!(resources.begin(Work::DeviceScan).is_ok());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn develop_playback_does_not_occupy_storage_or_block_independent_work() {
+        let resources = Arc::new(RuntimeResources::default());
+        for work in [Work::AnalysisCommit, Work::FactoryAnalysisCommit, Work::RunJudgmentCommit,
+            Work::DatabaseRead, Work::Storage, Work::PackageIo, Work::NetworkDeviceScan, Work::DyblueEndpointsWrite] {
+            let playback = resources.begin(Work::DevelopPlayback).unwrap();
+            assert!(!resources.storage_busy());
+            assert!(resources.begin(work).is_ok(), "{work:?} during playback");
+            drop(playback);
+            let other = resources.begin(work).unwrap();
+            assert!(resources.begin(Work::DevelopPlayback).is_ok(), "playback during {work:?}");
+            drop(other);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn develop_playback_blocks_only_competing_driver_work_and_can_share_resident_capture() {
+        let resources = Arc::new(RuntimeResources::default());
+        for work in [Work::Capture, Work::DeviceChange, Work::DeviceScan, Work::Playback] {
+            let competing = resources.begin(work).unwrap();
+            let expected = if work == Work::Capture { "CAPTURE_BUSY" } else { "BACKEND_BUSY" };
+            assert!(matches!(resources.begin(Work::DevelopPlayback), Err((code, _)) if code == expected));
+            drop(competing);
+        }
+        #[cfg(feature = "production-audio")]
+        let arm = resources.begin(Work::DevelopArm).unwrap();
+        for capture_first in [true, false] {
+            let mut capture = capture_first.then(|| resources.begin(Work::ResidentCapture).unwrap());
+            let playback = resources.begin(Work::DevelopPlayback).unwrap();
+            let capture = capture.take().unwrap_or_else(|| resources.begin(Work::ResidentCapture).unwrap());
+            assert!(playback.recording_storage.is_none());
+            assert!(matches!(resources.begin(Work::DevelopPlayback), Err(("PLAYBACK_BUSY", _))));
+            for work in [Work::Capture, Work::DeviceScan, Work::DeviceChange, Work::Playback] {
+                assert!(matches!(resources.begin(work), Err(("BACKEND_BUSY", _))), "{work:?}");
+            }
+            #[cfg(feature = "production-audio")]
+            assert!(matches!(resources.begin(Work::DevelopArm), Err(("FACTORY_DEVICE_BUSY", _))));
+            drop((playback, capture));
+        }
+        #[cfg(feature = "production-audio")]
+        {
+            assert!(resources.is_develop_armed());
+            drop(arm);
+            assert!(!resources.is_develop_armed());
+            let playback = resources.begin(Work::DevelopPlayback).unwrap();
+            assert!(matches!(resources.begin(Work::DevelopArm), Err(("FACTORY_DEVICE_BUSY", _))));
+            drop(playback);
+            assert!(resources.begin(Work::DevelopArm).is_ok());
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn run_file_locks_exclude_the_same_runs_atomically_but_not_result_edits() {
+        let resources = Arc::new(RuntimeResources::default());
+        let both = ["run-b".into(), "run-a".into()];
+        let playing = resources.lock_run_for_playback("run-a").unwrap();
+        assert!(matches!(resources.lock_run_for_playback("run-a"), Err(("PLAYBACK_BUSY", _))));
+        let result_edit = resources.protect_run_result("run-a").unwrap();
+        assert!(matches!(resources.lock_runs_for_delete(&both), Err(("PLAYBACK_BUSY", _))));
+        assert!(resources.lock_run_for_playback("run-b").is_ok());
+        std::thread::spawn(move || drop(playing)).join().unwrap();
+        let deleting = resources.lock_runs_for_delete(&both).unwrap();
+        for id in &both {
+            assert!(matches!(resources.lock_run_for_playback(id), Err(("RUN_DELETE_BUSY", _))));
+        }
+        let overlapping = ["run-c".into(), "run-b".into()];
+        assert!(matches!(resources.lock_runs_for_delete(&overlapping), Err(("RUN_DELETE_BUSY", _))));
+        assert!(resources.lock_runs_for_delete(&overlapping[..1]).is_ok());
+        drop((deleting, result_edit));
+        assert!(resources.lock_run_for_playback("run-a").is_ok());
+        assert!(resources.lock_runs_for_delete(&both).is_ok());
     }
 
     #[cfg(windows)]

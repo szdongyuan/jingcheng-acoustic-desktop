@@ -649,7 +649,10 @@ fn run_analysis(
     let committer = Committer {
         control: &control,
         resources,
-        work: if matches!(mode, AnalysisMode::Factory | AnalysisMode::Automatic) {
+        work: if matches!(
+            mode,
+            AnalysisMode::Factory | AnalysisMode::Automatic | AnalysisMode::Imported
+        ) {
             Work::FactoryAnalysisCommit
         } else {
             Work::AnalysisCommit

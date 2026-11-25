@@ -1958,6 +1958,131 @@ fn plc_four_config_workers_leave_other_read_lanes_free_and_reject_the_fifth_read
 
 #[cfg(feature = "production-audio")]
 #[test]
+fn armed_archive_delete_rejects_active_capture_and_yields_to_a_new_capture() {
+    let fixture = Fixture::new(true);
+    develop_capture_store::ensure_initialized(&fixture.data_dir.join("run_v2.db")).unwrap();
+    let mut rpc = fixture.rpc();
+    let _arm = rpc.resources.begin(Work::DevelopArm).unwrap();
+    let ids = json!(["00000000-0000-4000-8000-000000000001"]);
+    let request = json!({"run_ids":ids});
+    let capture = rpc.resources.begin(Work::ResidentCapture).unwrap();
+    assert_eq!(rpc.error("runs.archive_delete", request.clone(), "CAPTURE_BUSY"),
+        "当前正在录音，请等待录音结束后再删除记录");
+    drop(capture);
+    let job = rpc.pause("runs.archive_delete", request.clone());
+    let capture = rpc.resources.begin(Work::ResidentCapture).unwrap();
+    assert_eq!(rpc.finish(job)["unattempted_run_ids"], ids);
+    drop(capture);
+    assert_eq!(rpc.ok("runs.archive_delete", request)["not_found_run_ids"], ids);
+}
+
+#[cfg(feature = "production-audio")]
+#[test]
+fn develop_playback_is_admitted_during_an_armed_resident_capture() {
+    let fixture = Fixture::new(true);
+    let mut rpc = fixture.rpc();
+    let _arm = rpc.resources.begin(Work::DevelopArm).unwrap();
+    let _capture = rpc.resources.begin(Work::ResidentCapture).unwrap();
+    // No native sound device is needed: admission succeeds, then the worker
+    // reports a missing recording while resolving these valid UUIDs.
+    let request = json!({"run_id":"00000000-0000-4000-8000-000000000001",
+        "audio_id":"00000000-0000-4000-8000-000000000002"});
+    let id = rpc.dispatch("develop.playback_start", request.clone());
+    let mut acknowledged = false;
+    let mut failed = false;
+    while !acknowledged || !failed {
+        let reply = rpc.receive();
+        if reply["id"] == id {
+            assert_eq!(reply["result"]["run_id"], request["run_id"], "{reply}");
+            acknowledged = true;
+        } else {
+            assert_eq!(reply["event"], "develop.playback_status", "{reply}");
+            assert_eq!(reply["data"]["phase"], "failed", "{reply}");
+            failed = true;
+        }
+    }
+}
+
+#[test]
+fn archive_delete_and_develop_playback_refuse_the_same_run_in_both_directions() {
+    let fixture = Fixture::new(true);
+    let mut rpc = fixture.rpc();
+    let run_id = "00000000-0000-4000-8000-000000000001";
+    let ids = [run_id.to_owned()];
+    let resources = Arc::clone(&rpc.resources);
+    let playing = resources.lock_run_for_playback(run_id).unwrap();
+    assert_eq!(rpc.error("runs.archive_delete", json!({"run_ids":ids}), "PLAYBACK_BUSY"),
+        "所选运行正在回放录音，请先停止回放后再删除");
+    drop(playing);
+    let deleting = resources.lock_runs_for_delete(&ids).unwrap();
+    rpc.error("develop.playback_start", json!({"run_id":run_id,
+        "audio_id":"00000000-0000-4000-8000-000000000002"}), "RUN_DELETE_BUSY");
+    drop(deleting);
+    assert_eq!(rpc.ok("runs.archive_delete", json!({"run_ids":ids}))["not_found_run_ids"], json!(ids));
+}
+
+#[cfg(feature = "production-audio")]
+#[test]
+fn imported_initial_analysis_commits_while_armed_and_capturing() {
+    let fixture = develop_import_rpc::tests::fixture();
+    let db = Connection::open(&fixture.config).unwrap();
+    add_plc(&db);
+    configure_auth(&db);
+    drop(db);
+    std::fs::remove_file(&fixture.run).unwrap();
+    develop_capture_store::ensure_initialized(&fixture.run).unwrap();
+    // Seed a real import, then keep the run DB's write slot until the
+    // dispatcher has logged in and a resident capture has started.
+    let editor = develop_import_rpc::ImportSession::default();
+    let source = editor.open(&fixture.config, 1, None, &fixture.source, 7, &|| false).unwrap();
+    let (saved, ()) = editor.save(&fixture.run, 7, &develop_import_rpc::tests::save_request(&source),
+        &|| false, || Ok(())).unwrap();
+    assert_eq!(saved["phase"], "registered");
+    drop(editor);
+
+    let mut writer = Connection::open(&fixture.run).unwrap();
+    let write = writer.transaction_with_behavior(TransactionBehavior::Immediate).unwrap();
+    let rpc_path = fixture.run.parent().unwrap();
+    let mut rpc = RpcHarness::new(&fixture.config, rpc_path);
+    let _arm = rpc.resources.begin(Work::DevelopArm).unwrap();
+    let pair = json!({"run_id":source["run_id"],"audio_id":source["audio_id"]});
+    let until = Instant::now() + DEADLINE;
+    loop {
+        let status = rpc.ok("develop.analysis_status", pair.clone());
+        if status["phase"] == "commit_pending" {
+            break;
+        }
+        assert!(matches!(status["phase"].as_str(), Some("idle" | "verifying"))
+            && Instant::now() < until, "expected the imported analysis to wait on the DB: {status}");
+        thread::sleep(Duration::from_millis(20));
+    }
+    let capture = rpc.resources.begin(Work::ResidentCapture).unwrap();
+    drop(write);
+    let until = Instant::now() + DEADLINE;
+    loop {
+        let status = rpc.ok("develop.analysis_status", pair.clone());
+        if status["phase"] == "no_result" {
+            break;
+        }
+        assert!(matches!(status["phase"].as_str(), Some("queued" | "running" | "commit_pending"))
+            && Instant::now() < until, "imported analysis did not settle during capture: {status}");
+        thread::sleep(Duration::from_millis(20));
+    }
+    let db = Connection::open(&fixture.run).unwrap();
+    let attempt: (String, String) = db.query_row(
+        "SELECT attempt_kind,state FROM analysis_attempt WHERE run_id=?1",
+        [source["run_id"].as_str().unwrap()], |row| Ok((row.get(0)?, row.get(1)?)),
+    ).unwrap();
+    assert_eq!(attempt, ("INITIAL".into(), "NO_RESULT".into()));
+    drop(db);
+    drop(capture);
+    let deleted = rpc.ok("runs.archive_delete", json!({"run_ids":[source["run_id"]]}));
+    assert_eq!(deleted["deleted_run_ids"], json!([source["run_id"]]));
+    assert!(fixture.source.is_file(), "the offline source is not owned by the archive");
+}
+
+#[cfg(feature = "production-audio")]
+#[test]
 fn plc_develop_import_open_and_status_are_queries_but_save_owns_the_write_lane() {
     let fixture = develop_import_rpc::tests::fixture();
     let db = Connection::open(&fixture.config).unwrap();
@@ -1965,6 +2090,7 @@ fn plc_develop_import_open_and_status_are_queries_but_save_owns_the_write_lane()
     configure_auth(&db);
     drop(db);
     let mut rpc = RpcHarness::new(&fixture.config, fixture.run.parent().unwrap());
+    let _arm = rpc.resources.begin(Work::DevelopArm).unwrap();
     let mut params = json!({"config_id":"1","config_generation":null,"source_path":fixture.source});
     params["ticket"] =
         rpc.ok("develop.import_audio_picker_ticket", params.clone())["ticket"].clone();
@@ -1991,4 +2117,13 @@ fn plc_develop_import_open_and_status_are_queries_but_save_owns_the_write_lane()
         "8"
     );
     assert_eq!(rpc.finish(save)["phase"], "registered");
+
+    let token = json!({"source_token":source["source_token"]});
+    let status = rpc.pause("develop.import_audio_status", token.clone());
+    let _capture = rpc.resources.begin(Work::ResidentCapture).unwrap();
+    assert_eq!(rpc.finish(status)["phase"], "registered");
+    assert_eq!(rpc.ok("develop.import_audio_status", token.clone())["phase"], "registered");
+    assert_eq!(rpc.error("develop.import_audio_picker_ticket", json!({"config_id":"1","config_generation":null}),
+        "CAPTURE_BUSY"), "当前正在录音，请等待录音结束后再导入音频");
+    assert_eq!(rpc.ok("develop.import_audio_release", token)["released"], true);
 }
