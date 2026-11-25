@@ -373,19 +373,22 @@ pub(crate) fn rule_save(path: &Path, params: &Value) -> Result<Value> {
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(db_error)?;
     ensure_schema(&tx)?;
-    let conflict: Option<i64> = tx
-        .query_row(
-            "SELECT id FROM main.torque_rule_table WHERE rule_type = ?1 AND match_value = ?2 LIMIT 1",
-            params![rule_type, match_value],
-            |row| row.get(0),
-        )
-        .optional()
-        .map_err(db_error)?;
-    if conflict.is_some_and(|existing| Some(existing) != id) {
-        return Err((
-            "TORQUE_RULE_CONFLICT",
-            "相同类型和匹配值的扭矩规则已存在".into(),
-        ));
+    {
+        // Migrated keys retain their padding; compare them as the runtime does.
+        let mut stmt = tx.prepare(
+            "SELECT id, match_value FROM main.torque_rule_table WHERE rule_type = ?1 ORDER BY id ASC",
+        ).map_err(db_error)?;
+        let mut rows = stmt.query([rule_type]).map_err(db_error)?;
+        while let Some(row) = rows.next().map_err(db_error)? {
+            let row_id: i64 = row.get(0).map_err(db_error)?;
+            let stored: String = row.get(1).map_err(db_error)?;
+            if Some(row_id) != id && stored.trim() == match_value {
+                return Err((
+                    "TORQUE_RULE_CONFLICT",
+                    "相同类型和匹配值的扭矩规则已存在".into(),
+                ));
+            }
+        }
     }
     let row_id = if let Some(existing_id) = id {
         let updated = tx
@@ -836,6 +839,40 @@ mod tests {
             }
         }
         assert!(failures.is_empty(), "expected conflict and byte-identical rollback: {failures:?}");
+    }
+
+    #[test]
+    fn first_rule_save_rejects_padded_lookup_key_and_rolls_back_migration() {
+        let (_dir, path, _db) = legacy_torque_fixture();
+        let before = std::fs::read(&path).unwrap();
+        let error = rule_save(&path, &json!({"rule_type":"model","match_value":"M-100","torque_value":99}))
+            .unwrap_err();
+        assert_eq!(error.0, "TORQUE_RULE_CONFLICT");
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+
+    #[test]
+    fn first_rule_edit_rejects_another_rules_unicode_padded_lookup_key() {
+        let (_dir, path, db) = legacy_torque_fixture();
+        db.execute(
+            "UPDATE torque_rule_table SET match_key=?1 WHERE id=17",
+            ["\u{2003}M-100\u{00a0}"],
+        ).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let error = rule_save(&path, &json!({"id":21,"rule_type":"model","match_value":"M-100","torque_value":99}))
+            .unwrap_err();
+        assert_eq!(error.0, "TORQUE_RULE_CONFLICT");
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+
+    #[test]
+    fn first_rule_edit_can_unpad_its_own_key() {
+        let (_dir, path, _db) = legacy_torque_fixture();
+        let saved = rule_save(&path, &json!({"id":17,"rule_type":"model","match_value":"M-100","torque_value":99}))
+            .unwrap();
+        assert_eq!(saved["rule"]["id"], 17);
+        assert_eq!(saved["rule"]["match_value"], "M-100");
+        assert_eq!(rules_list(&path).unwrap()["rules"][0], saved["rule"]);
     }
 
     #[test]
