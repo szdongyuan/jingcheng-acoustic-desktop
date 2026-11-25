@@ -6,7 +6,7 @@ const vm = require('node:vm');
 const { before, after, test } = require('node:test');
 const { JSDOM } = require('jsdom');
 const ts = require('typescript');
-const { act, createElement: h } = require(fs.realpathSync.native(require.resolve('react')));
+const { act, createElement: h, StrictMode } = require(fs.realpathSync.native(require.resolve('react')));
 const reactClient = fs.realpathSync.native(require.resolve('react-dom/client'));
 
 let server, backend, hardware, model;
@@ -271,6 +271,192 @@ test('publishes Dyblue and native scan results as each finishes; native hosts ar
     assert.doesNotMatch(field(doc, '网络设备').textContent, /Dyblue input/);
     await act(async () => jobs.Dyblue.resolve(ok([device()])));
     assert.match(field(doc, '网络设备').textContent, /Dyblue input/);
+  });
+});
+
+const scanHosts = ['Wasapi', 'Dyblue', 'Asio'];
+const scannedHosts = s => s.params(rpc.enumerate).map(p => p.host);
+const scanStore = () => store({ inputs: [], disk: workbench(scanHosts.map(host => row(host, null, { protocol: host })), []) });
+const scanJobs = () => Object.fromEntries(scanHosts.map(host => [host, defer()]));
+const finishHost = (jobs, host) => act(async () => jobs[host].resolve(ok([device(host)])));
+const scanPage = props => h(hardware.DevelopManagedInputs, { ...base, ...props });
+const busyMessages = { Wasapi: '设备正在使用，请稍后重试', Dyblue: '网口设备正在扫描或更新，请稍后重试' };
+const scanRejection = (code, message) => ({ ok: false, error: { code, message, requestMayHaveBeenSent: false } });
+
+function assertScanned(doc, hosts = scanHosts) {
+  for (const host of hosts) assert.match(field(doc, `${host}设备`).textContent, new RegExp(`${host} input`));
+}
+
+test('StrictMode shares one hardware scan and never collides with its own backend leases', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const s = scanStore();
+  const jobs = scanJobs();
+  const started = new Set();
+  s.overrides[rpc.enumerate] = ({ host }) => {
+    if (started.has(host)) return scanRejection(host === 'Dyblue' ? 'RESOURCE_BUSY' : 'BACKEND_BUSY', busyMessages[host] ?? busyMessages.Wasapi);
+    started.add(host);
+    return jobs[host].promise;
+  };
+  await withDom({ invokeManagedHardware: s.dispatch }, async (doc, render) => {
+    await render(h(StrictMode, null, scanPage()));
+    assert.deepEqual(scannedHosts(s), ['Wasapi', 'Dyblue']);
+    await finishHost(jobs, 'Dyblue');
+    assertScanned(doc, ['Dyblue']);
+    await finishHost(jobs, 'Wasapi');
+    await finishHost(jobs, 'Asio');
+    assert.deepEqual(scannedHosts(s), scanHosts);
+    assertScanned(doc);
+    assert.doesNotMatch(doc.body.textContent, /设备正在使用|网口设备正在扫描或更新/);
+    assert.equal(button(doc, '刷新设备').disabled, false);
+  });
+});
+
+test('Dyblue remount replays results and errors settled while detached, then receives the remaining host', async () => {
+  const s = scanStore();
+  const jobs = scanJobs();
+  s.overrides[rpc.enumerate] = ({ host }) => jobs[host].promise;
+  await withDom({ invokeManagedHardware: s.dispatch }, async (doc, render) => {
+    await render(scanPage());
+    await render(null);
+    await finishHost(jobs, 'Wasapi');
+    await act(async () => jobs.Dyblue.resolve(scanRejection('DEVICE_ERROR', '网口不可达')));
+    // The function identity, not the surrounding backend object, owns the active cycle.
+    window.backend = { invokeManagedHardware: s.dispatch };
+    await render(scanPage());
+    assert.deepEqual(scannedHosts(s), scanHosts, 'native scan advances even with no subscribers');
+    assertScanned(doc, ['Wasapi']);
+    assert.match(doc.querySelector('[role="alert"]').textContent, /dyblue: 网口不可达/);
+    assert.doesNotMatch(field(doc, 'Asio设备').textContent, /Asio input/);
+    await finishHost(jobs, 'Asio');
+    assertScanned(doc, ['Asio']);
+    assert.deepEqual(scannedHosts(s), scanHosts);
+  });
+});
+
+test('Dyblue scan stays on its original bridge when the invoke function changes', async () => {
+  const first = scanStore(), second = scanStore();
+  const jobs = scanJobs();
+  first.overrides[rpc.enumerate] = ({ host }) => jobs[host].promise;
+  await withDom({ invokeManagedHardware: first.dispatch }, async (doc, render) => {
+    await render(scanPage({ key: 'first' }));
+    window.backend.invokeManagedHardware = second.dispatch;
+    await render(scanPage({ key: 'second' }));
+    assert.deepEqual(scannedHosts(second), scanHosts);
+    assertScanned(doc);
+    await finishHost(jobs, 'Wasapi');
+    await finishHost(jobs, 'Asio');
+    await act(async () => jobs.Dyblue.resolve(scanRejection('DEVICE_ERROR', '旧桥接扫描失败')));
+    assert.deepEqual(scannedHosts(first), scanHosts);
+    assert.deepEqual(scannedHosts(second), scanHosts);
+    assert.equal(doc.querySelector('[role="alert"]')?.textContent, undefined, 'the detached bridge must not publish to the new page');
+  });
+});
+
+for (const trigger of ['manual refresh', 'endpoint save']) test(`forced rescan from ${trigger} waits for the active bridge cycle`, async () => {
+  const s = scanStore();
+  const jobs = scanJobs();
+  const show = includePeer => h('div', null,
+    h('div', { id: 'controls' }, scanPage()),
+    includePeer && h('div', { id: 'peer' }, scanPage()));
+  await withDom({ invokeManagedHardware: s.dispatch }, async (doc, render) => {
+    // Open the controls after their initial scan; a peer can start a scan independently.
+    await render(show(false));
+    const controls = doc.querySelector('#controls');
+    if (trigger === 'endpoint save') await click(button(controls, '网口设备'));
+    const before = s.count(rpc.enumerate);
+    assert.equal(before, 3);
+    const pending = new Set(scanHosts);
+    s.overrides[rpc.enumerate] = ({ host }, normal) => pending.delete(host) ? jobs[host].promise : normal();
+    await render(show(true));
+    if (trigger === 'endpoint save') {
+      await click(button(doc.querySelector('[role="dialog"]'), '保存'));
+      assert.equal(s.count(rpc.dyblue_endpoints_save), 1);
+      assert.ok(!doc.querySelector('[role="dialog"]'), 'the saved dialog closes before scanning');
+    } else await click(button(controls, '刷新设备'));
+    assert.deepEqual(scannedHosts(s).slice(before), ['Wasapi', 'Dyblue']);
+    await finishHost(jobs, 'Wasapi');
+    await finishHost(jobs, 'Asio');
+    assert.deepEqual(scannedHosts(s).slice(before), scanHosts, 'must wait even after both native hosts resolve');
+    assert.equal(button(controls, '刷新中…').disabled, true);
+    await finishHost(jobs, 'Dyblue');
+    assert.deepEqual(scannedHosts(s).slice(before), [...scanHosts, ...scanHosts]);
+    assertScanned(controls);
+    assert.match(controls.textContent, /已刷新系统设备（共 3 个输入端点）/);
+    assert.equal(controls.querySelector('[role="alert"]')?.textContent, undefined);
+  });
+});
+
+for (const [host, code] of [['Wasapi', 'BACKEND_BUSY'], ['Dyblue', 'RESOURCE_BUSY']]) {
+  test(`${host} retries transient busy (${code}) without publishing an error`, async t => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const s = scanStore();
+    let attempts = 0;
+    s.overrides[rpc.enumerate] = (p, normal) => p.host === host && ++attempts === 1
+      ? scanRejection(code, busyMessages[host]) : normal();
+    await mount(s, async doc => {
+      assert.equal(attempts, 1);
+      assert.equal(doc.querySelector('[role="alert"]')?.textContent, undefined);
+      assertScanned(doc, host === 'Wasapi' ? ['Dyblue'] : ['Wasapi', 'Asio']);
+      await act(async () => t.mock.timers.tick(199));
+      assert.equal(attempts, 1);
+      await act(async () => t.mock.timers.tick(1));
+      assert.equal(attempts, 2);
+      assert.deepEqual(scannedHosts(s), host === 'Wasapi' ? ['Wasapi', 'Dyblue', 'Wasapi', 'Asio']
+        : ['Wasapi', 'Dyblue', 'Asio', 'Dyblue']);
+      assertScanned(doc);
+      assert.equal(doc.querySelector('[role="alert"]')?.textContent, undefined);
+    });
+  });
+}
+
+test('persistent busy surfaces the last error after three backoff delays', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const s = scanStore();
+  let attempts = 0;
+  s.overrides[rpc.enumerate] = ({ host }, normal) => host === 'Dyblue'
+    ? scanRejection('RESOURCE_BUSY', `${busyMessages.Dyblue} (${++attempts})`) : normal();
+  await mount(s, async doc => {
+    for (const [index, delay] of [200, 400, 600].entries()) {
+      assert.equal(doc.querySelector('[role="alert"]')?.textContent, undefined);
+      await act(async () => t.mock.timers.tick(delay - 1));
+      assert.equal(attempts, index + 1);
+      await act(async () => t.mock.timers.tick(1));
+      assert.equal(attempts, index + 2);
+    }
+    assert.match(doc.querySelector('[role="alert"]').textContent, /dyblue: .*\(4\)/);
+    assert.deepEqual(scannedHosts(s), [...scanHosts, 'Dyblue', 'Dyblue', 'Dyblue']);
+    assert.equal(button(doc, '刷新设备').disabled, false);
+  });
+});
+
+for (const [host, code] of [['Wasapi', 'CAPTURE_BUSY'], ['Dyblue', 'FACTORY_DEVICE_BUSY']]) {
+  test(`${host} surfaces genuine busy (${code}) without retrying or masking it`, async t => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const s = scanStore();
+    // Even wording recognized by the general backend-busy helper cannot override this code.
+    const message = `${busyMessages[host]}（已有后台操作正在完成）`;
+    s.overrides[rpc.enumerate] = (p, normal) => p.host === host ? scanRejection(code, message) : normal();
+    await mount(s, async doc => {
+      assert.equal(doc.querySelector('[role="alert"]').textContent, `${host === 'Wasapi' ? 'WASAPI' : 'dyblue'}: ${message}`);
+      assertScanned(doc, scanHosts.filter(other => other !== host));
+      await act(async () => t.mock.timers.tick(1200));
+      assert.deepEqual(scannedHosts(s), scanHosts);
+      assert.equal(button(doc, '刷新设备').disabled, false);
+    });
+  });
+}
+
+test('Dyblue scan preserves bridge envelope validation and reports IPC failures by host', async () => {
+  const s = scanStore();
+  s.overrides[rpc.enumerate] = ({ host }) => {
+    if (host === 'Wasapi') return [device(host)];
+    if (host === 'Asio') return ok(null);
+    throw new Error('IPC disconnected');
+  };
+  await mount(s, async doc => {
+    assert.equal(doc.querySelector('[role="alert"]').textContent,
+      'WASAPI: 采集硬件后端返回了无效结果。；ASIO: 系统设备列表无效；dyblue: IPC disconnected');
+    assert.deepEqual(scannedHosts(s), scanHosts);
   });
 });
 

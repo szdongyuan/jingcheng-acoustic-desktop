@@ -11,6 +11,7 @@ use crate::develop_capture_store::{
 };
 use crate::develop_live_monitor::DevelopLiveMonitor;
 use crate::develop_native_binding::NativeBinding;
+use crate::develop_plc_trigger_input::FrozenPlcInput;
 use crate::develop_resident_actor::{
     ResidentEnd, ResidentFleet, ResidentSource, ResidentWindow, MAX_RECORDINGS,
 };
@@ -25,7 +26,7 @@ use jingchen_backend::develop_capture_audio::{
     DevelopAudioWriter, ProjectedChunk, MAX_CONTEXT_BYTES,
 };
 use jingchen_backend::develop_capture_source::{ProjectedBlock, SourceOutcome};
-use jingchen_backend::develop_resident_input::{ResidentTriggerTicket, ResidentUnprocessedTail};
+use jingchen_backend::develop_resident_input::{ResidentTicketObservation, ResidentTriggerTicket, ResidentUnprocessedTail};
 use jingchen_backend::plc_trigger::DetectedTrigger;
 use jingchen_backend::wav_store::DurablePayloadDigest;
 use jingchen_backend::wav_validation::WavEncoding;
@@ -50,6 +51,7 @@ const CHECKPOINT_PERIOD: Duration = Duration::from_millis(250);
 const PLC_WORKORDER_WAIT: Duration = Duration::from_secs(8);
 const WINDOW_METADATA_POLL: Duration = Duration::from_millis(5);
 const MAX_SCANS_PER_SESSION: usize = 65_536;
+const MAX_WORKORDER_TEXT_BYTES: usize = 1024;
 static GOLDEN_READERS: AtomicUsize = AtomicUsize::new(0);
 
 #[path = "develop_live_preview.rs"]
@@ -302,7 +304,38 @@ struct PendingRecovery {
     audio: VolatileRecovery,
 }
 
+#[derive(Default)]
+struct WorkorderSummary {
+    sn: Option<String>,
+    model: Option<String>,
+}
+
+impl WorkorderSummary {
+    fn from_json(workorder: &Value) -> Self {
+        let text = |keys: [&str; 2]| {
+            keys.into_iter()
+                .find_map(|key| workorder[key].as_str().and_then(trimmed_workorder_text))
+                .map(str::to_owned)
+        };
+        Self {
+            sn: text(["sn", "barcode"]),
+            model: text(["model", "product_model"]),
+        }
+    }
+}
+
+fn trimmed_workorder_text(text: &str) -> Option<&str> {
+    // Match the capture plan's raw byte bound before trimming or copying.
+    if text.len() > MAX_WORKORDER_TEXT_BYTES || text.chars().any(char::is_control) {
+        return None;
+    }
+    let text = text.trim();
+    (!text.is_empty()).then_some(text)
+}
+
 struct Status {
+    sn: Option<String>,
+    model: Option<String>,
     phase: &'static str,
     frame_origin: &'static str,
     target: u64,
@@ -321,6 +354,13 @@ struct Status {
     code: Option<&'static str>,
 }
 
+impl Status {
+    fn set_workorder(&mut self, workorder: WorkorderSummary) {
+        self.sn = workorder.sn;
+        self.model = workorder.model;
+    }
+}
+
 impl Control {
     fn new(saved_notify: Arc<AtomicBool>) -> Self {
         Self::with_wake(saved_notify, crate::WakeHandle::default())
@@ -333,6 +373,8 @@ impl Control {
             saved_notify,
             wake,
             status: Mutex::new(Status {
+                sn: None,
+                model: None,
                 phase: "preparing",
                 frame_origin: "resident_cursor",
                 target: 0,
@@ -540,6 +582,7 @@ impl ManualRecorder {
             session,
             CaptureTrigger::Manual,
             resources,
+            WorkorderSummary::from_json(&workorder),
             move |run_id, control, fleet| {
                 capture(
                     data,
@@ -575,19 +618,26 @@ impl ManualRecorder {
         }
         let live_monitor = Arc::clone(&self.live_monitor);
         let data = self.data.clone();
-        let outcome = self.enqueue(config_id, session, CaptureTrigger::Scanner, resources, move |run_id, control, fleet| {
-            capture(
-                data,
-                config_path,
-                config_id,
-                workorder,
-                Some(request),
-                run_id,
-                control,
-                fleet,
-                &live_monitor,
-            )
-        });
+        let outcome = self.enqueue(
+            config_id,
+            session,
+            CaptureTrigger::Scanner,
+            resources,
+            WorkorderSummary::from_json(&workorder),
+            move |run_id, control, fleet| {
+                capture(
+                    data,
+                    config_path,
+                    config_id,
+                    workorder,
+                    Some(request),
+                    run_id,
+                    control,
+                    fleet,
+                    &live_monitor,
+                )
+            },
+        );
         if let Ok(value) = &outcome {
             if let Some(run_id) = value["run_id"].as_str() {
                 self.scans.mark_started(session, &scan_id, run_id);
@@ -627,6 +677,7 @@ impl ManualRecorder {
             session,
             CaptureTrigger::Plc,
             lease,
+            WorkorderSummary::default(),
             move |run_id, control, _| capture_plc(&data, request, run_id, control, &live_monitor),
         )
         .map_err(|error| (None, error))
@@ -668,10 +719,11 @@ impl ManualRecorder {
         session: u64,
         trigger: CaptureTrigger,
         resources: &Arc<RuntimeResources>,
+        workorder: WorkorderSummary,
         perform: impl FnOnce(String, &Control, &ResidentFleet) -> Result<()> + Send + 'static,
     ) -> Result<Value> {
         let lease = self.reserve_enqueue(config_id, resources)?;
-        self.spawn_with_lease(config_id, session, trigger, lease, perform)
+        self.spawn_with_lease(config_id, session, trigger, lease, workorder, perform)
     }
 
     fn spawn_with_lease(
@@ -680,6 +732,7 @@ impl ManualRecorder {
         session: u64,
         trigger: CaptureTrigger,
         lease: crate::runtime_resources::Lease,
+        workorder: WorkorderSummary,
         perform: impl FnOnce(String, &Control, &ResidentFleet) -> Result<()> + Send + 'static,
     ) -> Result<Value> {
         let run_id = new_uuid()?;
@@ -687,6 +740,7 @@ impl ManualRecorder {
             Arc::clone(&self.saved_notify),
             self.wake_handle.clone(),
         ));
+        control.update(|status| status.set_workorder(workorder));
         if let Some(preview) = &self.preview { preview.register(&control.preview); }
         let job_control = Arc::clone(&control);
         let job_run = run_id.clone();
@@ -910,7 +964,7 @@ impl Job {
             .as_ref()
             .map_or(0, |pending| pending.audio.block_count());
         let preparation_retained = self.control.preparation_custody.lock().map_err(internal)?.is_some();
-        Ok(json!({
+        let mut snapshot = json!({
             "config_id": self.config_id.to_string(), "run_id": self.run_id, "phase": status.phase,
             "trigger_source": self.trigger.text(),
             "target_frames": status.target, "received_frames": status.received, "durable_frames": status.durable,
@@ -924,7 +978,16 @@ impl Job {
             "stop_requested": self.control.canceled.load(Ordering::Acquire),
             "frame_origin": status.frame_origin, "source_generation": status.source_generation,
             "source_start_frame": status.source_start,
-        }))
+        });
+        if status.sn.is_some() || status.model.is_some() {
+            snapshot["workorder"] = json!({"sn": status.sn, "model": status.model});
+        }
+        if !self.worker.is_finished() && matches!(status.phase, "preparing" | "capturing" | "saving") {
+            if let Some(metrics) = self.control.preview.read_live_summary(true) {
+                snapshot["live_metrics"] = metrics;
+            }
+        }
+        Ok(snapshot)
     }
 }
 
@@ -1111,28 +1174,20 @@ fn capture_plc(
         status.target = base_plan.spec.expected_frames;
     });
     let mut buffered = VecDeque::new();
-    let order =
-        wait_plc_workorder(&request.workorder, &window, control, &mut buffered).and_then(|order| {
-            if order.workorder.trigger == request.trigger
-                && order.plc == *request.station.plc()
-                && order.observed_at <= observation.observation_begin
-                && window.source_start == observation.source_cursor
-                && order.capture.config_id == base_plan.config_id
-                && order.capture.spec == base_plan.spec
-                && order.capture.physical_columns == base_plan.physical_columns
-                && order.binding.hardware_id == binding.hardware_id
-                && order.binding.binding_revision == binding.binding_revision
-                && order.binding.host == binding.host
-                && order.binding.device_id == binding.device_id
-            {
-                Ok(order)
-            } else {
-                Err((
-                    "CAPTURE_PLC_OBSERVATION",
-                    "PLC 工单、录音游标与冻结工位不一致".into(),
-                ))
-            }
-        });
+    let order = wait_plc_workorder(
+        &request.workorder,
+        control,
+        &mut buffered,
+        PlcWorkorderContext {
+            trigger: request.trigger,
+            plc: request.station.plc(),
+            observation,
+            window_start: window.source_start,
+            capture: base_plan,
+            binding,
+        },
+        |wait| receive_preview(&window, &control.preview, Some(wait)),
+    );
     match order {
         Ok(order) => write_window(
             CaptureWrite {
@@ -1155,22 +1210,58 @@ fn capture_plc(
     }
 }
 
+struct PlcWorkorderContext<'a> {
+    trigger: DetectedTrigger,
+    plc: &'a FrozenPlcInput,
+    observation: ResidentTicketObservation,
+    window_start: u64,
+    capture: &'a CapturePlan,
+    binding: &'a NativeBinding,
+}
+
+impl PlcWorkorderContext<'_> {
+    fn matches(&self, order: &StationRunPlan) -> bool {
+        order.workorder.trigger == self.trigger
+            && order.plc == *self.plc
+            && order.observed_at <= self.observation.observation_begin
+            && self.window_start == self.observation.source_cursor
+            && order.capture.config_id == self.capture.config_id
+            && order.capture.spec == self.capture.spec
+            && order.capture.physical_columns == self.capture.physical_columns
+            && order.binding.hardware_id == self.binding.hardware_id
+            && order.binding.binding_revision == self.binding.binding_revision
+            && order.binding.host == self.binding.host
+            && order.binding.device_id == self.binding.device_id
+    }
+}
+
 fn wait_plc_workorder(
     workorder: &Receiver<Result<Arc<StationRunPlan>>>,
-    window: &ResidentWindow,
     control: &Control,
     buffered: &mut VecDeque<ProjectedBlock>,
+    expected: PlcWorkorderContext<'_>,
+    receive: impl FnMut(Duration) -> std::result::Result<ProjectedBlock, RecvTimeoutError>,
 ) -> Result<Arc<StationRunPlan>> {
-    receive_window_metadata(workorder, window, &control.canceled, &control.preview, buffered, PLC_WORKORDER_WAIT)
-        .map_err(|failure| {
-            let detail = match failure {
-                MetadataWait::Canceled => "等待 PLC 工单时录音已停止",
-                MetadataWait::TimedOut => "等待 PLC 工单超时，保留已采样本",
-                MetadataWait::Disconnected => "PLC 工单通道在确认前关闭",
-                MetadataWait::Capacity => "PLC 工单等待超过采样保留容量",
-            };
-            ("CAPTURE_PLC_WORKORDER", detail.into())
-        })?
+    let order = receive_window_metadata(
+        workorder, &control.canceled, buffered, PLC_WORKORDER_WAIT, receive,
+    ).map_err(|failure| {
+        let detail = match failure {
+            MetadataWait::Canceled => "等待 PLC 工单时录音已停止",
+            MetadataWait::TimedOut => "等待 PLC 工单超时，保留已采样本",
+            MetadataWait::Disconnected => "PLC 工单通道在确认前关闭",
+            MetadataWait::Capacity => "PLC 工单等待超过采样保留容量",
+        };
+        ("CAPTURE_PLC_WORKORDER", detail.into())
+    })??;
+    if !expected.matches(&order) {
+        return Err((
+            "CAPTURE_PLC_OBSERVATION",
+            "PLC 工单、录音游标与冻结工位不一致".into(),
+        ));
+    }
+    let summary = WorkorderSummary::from_json(&order.capture.config_snapshot["workorder"]);
+    control.update(|status| status.set_workorder(summary));
+    Ok(order)
 }
 
 enum MetadataWait {
@@ -1192,11 +1283,10 @@ fn receive_preview(
 
 fn receive_window_metadata<T>(
     metadata: &Receiver<T>,
-    window: &ResidentWindow,
     canceled: &AtomicBool,
-    preview: &preview::View,
     buffered: &mut VecDeque<ProjectedBlock>,
     timeout: Duration,
+    mut receive: impl FnMut(Duration) -> std::result::Result<ProjectedBlock, RecvTimeoutError>,
 ) -> std::result::Result<T, MetadataWait> {
     let deadline = Instant::now() + timeout;
     let mut ended = false;
@@ -1227,7 +1317,7 @@ fn receive_window_metadata<T>(
         if buffered.len() >= MAX_PREPARATION_BLOCKS || buffered.try_reserve(1).is_err() {
             return Err(MetadataWait::Capacity);
         }
-        match receive_preview(window, preview, Some(WINDOW_METADATA_POLL)) {
+        match receive(WINDOW_METADATA_POLL) {
             Ok(block) => {
                 let size = std::mem::size_of_val(block.samples.as_ref());
                 buffered.push_back(block);
@@ -1351,7 +1441,9 @@ fn capture_golden_references(
     }
     // Keep draining the exact window while the optional reference is hashed.
     // WAV registration proceeds after a bounded wait even if the file stalls.
-    let reference = receive_window_metadata(&receiver, window, &control.canceled, &control.preview, buffered, CHECKPOINT_PERIOD);
+    let reference = receive_window_metadata(&receiver, &control.canceled, buffered, CHECKPOINT_PERIOD,
+        |wait| receive_preview(window, &control.preview, Some(wait)),
+    );
     canceled.store(true, Ordering::Release);
     Some(reference.unwrap_or_else(|failure| unavailable_golden_references(match failure {
         MetadataWait::Canceled => "等待黄金样本核验时录音已停止",
@@ -2236,6 +2328,207 @@ mod tests {
     use std::sync::mpsc::sync_channel;
 
     #[test]
+    fn start_and_scan_snapshots_include_only_nonempty_workorders() {
+        let resources = Arc::new(RuntimeResources::default());
+        let data = tempfile::tempdir().unwrap();
+        let mut recorder = ManualRecorder {
+            data: data.path().to_owned(),
+            ..ManualRecorder::default()
+        };
+        let missing_config = data.path().join("missing-capture-config.db");
+        let manual = recorder.start(
+            missing_config.clone(), 7, json!({"barcode":" SN-01 ","product_model":" M-100 "}), 1, &resources,
+        ).unwrap();
+        assert_eq!(manual["workorder"], json!({"sn":"SN-01","model":"M-100"}));
+        assert_eq!(manual["runs"][0]["workorder"], manual["workorder"]);
+
+        let empty = recorder.start(
+            missing_config.clone(), 8, json!({"barcode":"  ","product_model":""}), 1, &resources,
+        ).unwrap();
+        assert!(empty.get("workorder").is_none());
+
+        let scan = recorder.start_scan(
+            missing_config,
+            &json!({
+                "config_id":"9","config_generation":null,"scan_id":"scan-1",
+                "workorder":{"sn":" SCAN-09 ","product_model":"   "}
+            }),
+            1,
+            &resources,
+        ).unwrap();
+        assert_eq!(scan["workorder"], json!({"sn":"SCAN-09","model":null}));
+        recorder.shutdown();
+    }
+
+    #[test]
+    fn failed_manual_job_does_not_retain_an_oversized_barcode() {
+        let resources = Arc::new(RuntimeResources::default());
+        let data = tempfile::tempdir().unwrap();
+        let mut recorder = ManualRecorder {
+            data: data.path().to_owned(),
+            ..ManualRecorder::default()
+        };
+        // Missing run DB forces preflight to fail before any device is opened.
+        let receipt = recorder.start(
+            data.path().join("config.db"), 7, json!({"barcode": "序".repeat(342)}), 1, &resources,
+        ).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !recorder.jobs[0].worker.is_finished() {
+            assert!(Instant::now() < deadline, "manual preflight did not finish");
+            thread::sleep(Duration::from_millis(1));
+        }
+        let failed = recorder.status(1).unwrap();
+        let run = &failed["runs"][0];
+        assert_eq!(run["run_id"], receipt["run_id"]);
+        assert_eq!(run["phase"], "failed");
+        assert!(recorder.jobs[0].control.status.lock().unwrap().sn.is_none());
+        assert!(receipt.get("workorder").is_none());
+        assert!(run.get("workorder").is_none());
+        recorder.shutdown();
+    }
+
+    #[test]
+    fn status_workorder_text_is_bounded_and_rejects_control_characters() {
+        let max_bytes = "é".repeat(512);
+        let bounded = WorkorderSummary::from_json(&json!({"sn": &max_bytes, "product_model":" M1 "}));
+        assert_eq!(bounded.sn.as_deref(), Some(max_bytes.as_str()));
+        assert_eq!(bounded.model.as_deref(), Some("M1"));
+
+        for invalid in [format!(" {max_bytes}"), "SN\0BAD".into(), "\tMODEL".into(), "M\n1".into()] {
+            let text = WorkorderSummary::from_json(&json!({"sn": &invalid, "model": &invalid}));
+            assert!(text.sn.is_none(), "retained invalid SN: {invalid:?}");
+            assert!(text.model.is_none(), "retained invalid model: {invalid:?}");
+        }
+    }
+
+    fn plc_run_plan() -> StationRunPlan {
+        use crate::develop_plc_trigger_input::ObservedWorkorder;
+        use jingchen_backend::cpal_input::HostKind;
+
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE test_config_table(config_id INTEGER,config_name TEXT,plc_id INTEGER,
+                 input_hardware_device_id INTEGER,input_device_samplerate REAL,selected_channels TEXT,
+                 record_duration REAL,analysis_duration REAL,analysis_window_offset_ms INTEGER,
+                 fault_types_json TEXT,manual_judgment_buttons_visible INTEGER);
+             CREATE TABLE channel_config_table(channel_config_id INTEGER,config_id INTEGER,channel_index INTEGER);
+             CREATE TABLE test_config_ai_binding_table(binding_id INTEGER,config_id INTEGER);
+             CREATE TABLE managed_audio_input_table(hardware_id INTEGER,alias TEXT,hardware_revision INTEGER,
+                 stable_backend_uid TEXT,descriptor_device_name TEXT,descriptor_hostapi_name TEXT,
+                 descriptor_sample_rate_hz REAL,descriptor_input_channels INTEGER,calibration_revision INTEGER,
+                 calibration_json TEXT,created_time TEXT,updated_time TEXT);
+             CREATE TABLE plc_table(id INTEGER,plc_name TEXT,plc_ip TEXT,plc_rack INTEGER,plc_slot INTEGER,
+                 plc_db_number INTEGER,plc_poll_interval_ms INTEGER,plc_reconnect_interval_ms INTEGER);
+             CREATE TABLE plc_field_offset_table(plc_id INTEGER,start_signal_offset TEXT,sn_code_offset TEXT,
+                 product_model_offset TEXT,rotation_speed_offset TEXT);
+             INSERT INTO test_config_table VALUES(7,'Fixture',11,31,48000,'[0]',1,1,0,'[]',1);
+             INSERT INTO channel_config_table VALUES(1,7,0);
+             INSERT INTO plc_table VALUES(11,'PLC A','127.0.0.1:1102',0,1,7,50,3000);
+             INSERT INTO plc_field_offset_table VALUES(11,'0.2','8.0','40.0',NULL);",
+        ).unwrap();
+        let calibration = r#"{"version":1,"channels":[{"channel_index":0,"trusted":true,"channel_calibration_revision":1,"correction_db":0.0}]}"#;
+        conn.execute(
+            "INSERT INTO managed_audio_input_table VALUES(31,'Fixture',1,NULL,'Input','Windows WASAPI',48000,1,1,?1,'2026','2026')",
+            [calibration],
+        ).unwrap();
+        let plc = FrozenPlcInput::load(&conn, 7, None).unwrap();
+        let tx = conn.unchecked_transaction().unwrap();
+        let capture = CapturePlan::read(
+            &tx, 7, &json!({"barcode":" PLC-SN ","product_model":" PLC-MODEL "}),
+        ).unwrap();
+        let binding = NativeBinding {
+            hardware_id: 31,
+            hardware_revision: 1,
+            hardware_signature: "a".repeat(64),
+            binding_revision: 1,
+            host: HostKind::Wasapi,
+            device_id: "fixture".into(),
+            device_name: "Input".into(),
+            sample_rate_hz: 48_000,
+            channel_count: 1,
+            sample_formats: vec!["F32".into()],
+        };
+        let workorder = ObservedWorkorder {
+            trigger: DetectedTrigger {
+                id: TriggerId { generation: 1, sequence: 1 },
+                observed: TriggerQpc::new(123, 10_000_000).unwrap(),
+                audio_generation: NonZeroU64::new(42),
+            },
+            config_id: 7,
+            plc_id: 11,
+            sn: Some("PLC-SN".into()),
+            model: Some("PLC-MODEL".into()),
+            rotation_speed: None,
+            torque: None,
+            torque_source: None,
+            torque_status: None,
+        };
+        StationRunPlan { plc, capture, binding, workorder, observed_at: Instant::now(), output: None }
+    }
+
+    #[test]
+    fn plc_snapshot_only_exposes_workorder_after_the_wait_resolves() {
+        let resources = Arc::new(RuntimeResources::default());
+        let mut recorder = ManualRecorder::default();
+        let order = Arc::new(plc_run_plan());
+        let mut base_capture = order.capture.clone();
+        base_capture.config_snapshot["workorder"] = json!({});
+        let plc = order.plc.clone();
+        let binding = order.binding.clone();
+        let trigger = order.workorder.trigger;
+        let observation_begin = Instant::now();
+        let observation = ResidentTicketObservation {
+            generation: 42,
+            source_cursor: 8192,
+            observation_begin,
+            observation_end: observation_begin,
+            monotonic_seconds: 0.2,
+        };
+        let (deliver, metadata) = sync_channel(1);
+        let (waiting, started_wait) = sync_channel(1);
+        let (settled, completed_wait) = sync_channel(1);
+        let receipt = recorder.enqueue(
+            base_capture.config_id, 1, CaptureTrigger::Plc, &resources, WorkorderSummary::default(),
+            move |_, control, _| {
+                let mut buffered = VecDeque::new();
+                wait_plc_workorder(
+                    &metadata,
+                    control,
+                    &mut buffered,
+                    PlcWorkorderContext {
+                        trigger,
+                        plc: &plc,
+                        observation,
+                        window_start: 8192,
+                        capture: &base_capture,
+                        binding: &binding,
+                    },
+                    // Stand in for an ended device feed, after observing an empty metadata channel.
+                    |_| {
+                        waiting.send(()).unwrap();
+                        Err(RecvTimeoutError::Disconnected)
+                    },
+                )?;
+                settled.send(()).unwrap();
+                Ok(())
+            },
+        ).unwrap();
+        assert!(receipt.get("workorder").is_none());
+        started_wait.recv_timeout(Duration::from_secs(2)).unwrap();
+        let preparing = recorder.status(1).unwrap();
+        assert_eq!(preparing["runs"][0]["phase"], "preparing");
+        assert!(preparing["runs"][0].get("workorder").is_none());
+
+        deliver.send(Ok(order)).unwrap();
+        completed_wait.recv_timeout(Duration::from_secs(2)).unwrap();
+        let accepted = recorder.status(1).unwrap();
+        let run = &accepted["runs"][0];
+        assert_eq!(run["run_id"], receipt["run_id"]);
+        assert_eq!(run["workorder"], json!({"sn":"PLC-SN","model":"PLC-MODEL"}));
+        recorder.shutdown();
+    }
+
+    #[test]
     fn resident_writer_starts_without_waiting_for_an_existing_analysis_commit() {
         let resources = Arc::new(RuntimeResources::default());
         let commit = resources.begin(Work::AnalysisCommit).unwrap();
@@ -2243,7 +2536,7 @@ mod tests {
         let (entered, observed) = sync_channel(1);
         let (release, resume) = sync_channel(1);
         recorder
-            .enqueue(7, 1, CaptureTrigger::Manual, &resources, move |_, _, _| {
+            .enqueue(7, 1, CaptureTrigger::Manual, &resources, WorkorderSummary::default(), move |_, _, _| {
                 entered.send(()).unwrap();
                 resume.recv_timeout(Duration::from_secs(2)).unwrap();
                 Ok(())
@@ -2285,7 +2578,7 @@ mod tests {
         };
         let (entered, observed) = sync_channel(1);
         let (release, resume) = sync_channel(1);
-        recorder.enqueue(7, 1, CaptureTrigger::Manual, &resources, move |_, _, _| {
+        recorder.enqueue(7, 1, CaptureTrigger::Manual, &resources, WorkorderSummary::default(), move |_, _, _| {
             entered.send(()).unwrap();
             resume.recv_timeout(Duration::from_secs(2)).unwrap();
             Ok(())
@@ -2308,7 +2601,7 @@ mod tests {
             let (release_tx, release_rx) = sync_channel(1);
             let entered = entered_tx.clone();
             releases.push(release_tx);
-            recorder.enqueue(7, 1, CaptureTrigger::Manual, &resources, move |_, _, _| {
+            recorder.enqueue(7, 1, CaptureTrigger::Manual, &resources, WorkorderSummary::default(), move |_, _, _| {
                 let _ = entered.send(());
                 let _ = release_rx.recv_timeout(Duration::from_secs(2));
                 Ok(())
@@ -2317,7 +2610,7 @@ mod tests {
         for _ in 0..MAX_RECORDINGS {
             entered_rx.recv_timeout(Duration::from_secs(1)).unwrap();
         }
-        let err = recorder.enqueue(7, 1, CaptureTrigger::Manual, &resources, |_, _, _| Ok(()))
+        let err = recorder.enqueue(7, 1, CaptureTrigger::Manual, &resources, WorkorderSummary::default(), |_, _, _| Ok(()))
             .unwrap_err();
         assert_eq!(err.0, "CAPTURE_BUSY");
         for release in releases {

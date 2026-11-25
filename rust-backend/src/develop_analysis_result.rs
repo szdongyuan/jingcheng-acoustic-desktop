@@ -712,6 +712,20 @@ fn channel_result(channel: &ChannelAnalysis, checks: &Checks<'_>) -> Value {
     })
 }
 
+// Full-window scalars, not reconstructed from plot peaks or reduced bins.
+fn scalar_for(kind: JudgmentMetric, channel: &ChannelAnalysis) -> Option<(f64, &'static str)> {
+    match kind {
+        JudgmentMetric::Spl => channel.spl_max_db.map(|value| (value, "dB SPL")),
+        JudgmentMetric::SplAverage => channel.spl_leq_db.map(|value| (value, "dB SPL")),
+        JudgmentMetric::Loudness => channel.loudness.as_ref().map(|trace| (trace.max, trace.unit)),
+        JudgmentMetric::LoudnessAverage => channel
+            .loudness
+            .as_ref()
+            .map(|trace| (trace.average, trace.unit)),
+        JudgmentMetric::Fft | JudgmentMetric::Octave | JudgmentMetric::Ai => None,
+    }
+}
+
 fn summary_row(metric: Metric, lanes: &[Lane<'_>], checks: &Checks<'_>) -> Value {
     let matching = |lane: &Lane<'_>| {
         checks
@@ -721,22 +735,33 @@ fn summary_row(metric: Metric, lanes: &[Lane<'_>], checks: &Checks<'_>) -> Value
     let preferred = lanes
         .iter()
         .find(|lane| matching(lane).is_some_and(|check| check.status == CheckStatus::Ng))
-        .or_else(|| lanes.iter().find(|lane| matching(lane).is_some()));
+        .or_else(|| lanes.iter().find(|lane| matching(lane).is_some()))
+        .or_else(|| {
+            lanes.iter().find(|lane| {
+                lane.judged
+                    && lane.measured.role == ChannelRole::Sound
+                    && scalar_for(metric.kind, lane.measured).is_some_and(|(value, _)| value.is_finite())
+            })
+        });
     let measured = preferred.map(|lane| lane.measured);
-    // These are full-window scalars. Plot peaks and reduced FFT bins cannot
-    // reconstruct the measured extrema or deviations used by other checks.
-    let actual = measured.and_then(|channel| match metric.kind {
-        JudgmentMetric::SplAverage => channel.spl_leq_db.map(|value| (value, "dB SPL")),
-        JudgmentMetric::LoudnessAverage => channel
-            .loudness
-            .as_ref()
-            .map(|trace| (trace.average, trace.unit)),
-        _ => None,
-    });
+    let actual = measured
+        .and_then(|channel| scalar_for(metric.kind, channel))
+        .filter(|(value, _)| value.is_finite());
+    let scalar = matches!(
+        metric.kind,
+        JudgmentMetric::Spl
+            | JudgmentMetric::SplAverage
+            | JudgmentMetric::Loudness
+            | JudgmentMetric::LoudnessAverage
+    );
+    // A check still determines the outcome, even when it has no displayable scalar.
+    let channel_index = measured
+        .filter(|_| !scalar || actual.is_some())
+        .map(|channel| channel.source_channel);
     row(
         metric.key,
         metric.label,
-        measured.map(|channel| channel.source_channel),
+        channel_index,
         actual,
         preferred.and_then(matching),
     )
@@ -889,7 +914,26 @@ mod tests {
         })
     }
 
+    const CALIBRATION: &str = r#"{"hardware_id":7,"calibration_revision":1,"channels":[[1,true,1,94.0],[3,true,1,94.0]]}"#;
+
     fn measure(envelope: &Value) -> RecordAnalysis {
+        measure_with_calibration(envelope, CALIBRATION)
+    }
+
+    fn measure_with_calibration(envelope: &Value, calibration: &str) -> RecordAnalysis {
+        measure_pcm(envelope, calibration, (0..FRAMES).map(|index| {
+            let phase = TAU * (index % 64) as f64 / 64.0;
+            let vibration = (phase.sin() * 3000.0).round() as i16;
+            let sound = ((3.0 * phase).sin() * 8000.0).round() as i16;
+            [vibration, sound]
+        }))
+    }
+
+    fn measure_pcm(
+        envelope: &Value,
+        calibration: &str,
+        frames: impl Iterator<Item = [i16; 2]>,
+    ) -> RecordAnalysis {
         let facts = RegisteredPcmFacts {
             audio_id: "c00d1400-7c99-42d6-8cf3-7ee579d9377e",
             config_id: CONFIG_ID,
@@ -898,7 +942,6 @@ mod tests {
             channel_count: 2,
             frame_count: FRAMES,
         };
-        let calibration = r#"{"hardware_id":7,"calibration_revision":1,"channels":[[1,true,1,94.0],[3,true,1,94.0]]}"#;
         let frozen =
             FrozenDevelopAnalysis::decode(facts, &envelope.to_string(), calibration).unwrap();
         let bytes = FRAMES as u32 * 4;
@@ -914,10 +957,7 @@ mod tests {
         wav.extend(16_u16.to_le_bytes());
         wav.extend(b"data");
         wav.extend(bytes.to_le_bytes());
-        for index in 0..FRAMES {
-            let phase = TAU * (index % 64) as f64 / 64.0;
-            let vibration = (phase.sin() * 3000.0).round() as i16;
-            let sound = ((3.0 * phase).sin() * 8000.0).round() as i16;
+        for [vibration, sound] in frames {
             wav.extend(vibration.to_le_bytes());
             wav.extend(sound.to_le_bytes());
         }
@@ -988,6 +1028,132 @@ mod tests {
             .as_array()
             .is_some_and(|values| !values.is_empty()));
         assert!(vibration.get("spl").is_none());
+    }
+
+    #[test]
+    fn checked_silence_preserves_the_ng_judgment_without_a_scalar_channel_label() {
+        let envelope = envelope();
+        let analysis = measure_pcm(
+            &envelope,
+            CALIBRATION,
+            std::iter::repeat_n([0; 2], FRAMES as usize),
+        );
+        let sound = &analysis.channels[1];
+        assert!(sound.calibrated);
+        assert!(sound.spl_leq_db.is_none_or(|level| level == f64::NEG_INFINITY));
+
+        let projected = project(&analysis, CONFIG_ID, &envelope, DURATION).unwrap().unwrap();
+        assert_eq!(projected.judgment, "FAIL");
+        let row = &projected.result["summary_payload"]["rows"][1];
+        assert_eq!(row["item_key"], "spl_average");
+        assert_eq!(row["status"], "NG");
+        assert_eq!(row["constrained"], true);
+        assert_eq!(row["actual_value"], Value::Null);
+        assert_eq!(row["actual_display"], "--");
+        assert_eq!(row["channel_index"], Value::Null);
+        assert_eq!(row["channel_label"], "--");
+    }
+
+    #[test]
+    fn unconstrained_scalar_rows_use_the_measured_sound_lane() {
+        let mut envelope = envelope();
+        envelope["config"]["channels"][0]["loudness_unit"] = json!("phon");
+        let analysis = measure(&envelope);
+        let sound = &analysis.channels[1];
+        let trace = sound.loudness.as_ref().unwrap();
+        let projected = project(&analysis, CONFIG_ID, &envelope, DURATION).unwrap().unwrap();
+        let rows = &projected.result["summary_payload"]["rows"];
+        for (index, key, value, unit) in [
+            (0, "spl", sound.spl_max_db.unwrap(), "dB SPL"),
+            (2, "loudness", trace.max, "phon"),
+            (3, "loudness_average", trace.average, "phon"),
+        ] {
+            assert!(value.is_finite());
+            assert_eq!(rows[index]["item_key"], key);
+            assert_eq!(rows[index]["actual_value"], value);
+            assert_eq!(rows[index]["actual_display"], format!("{value:.2} {unit}"));
+            assert_eq!(rows[index]["channel_index"], 3);
+            assert_eq!(rows[index]["status"], "OK");
+            assert_eq!(rows[index]["constrained"], false);
+        }
+    }
+
+    #[test]
+    fn scalar_fallback_skips_nonfinite_unjudged_and_vibration_lanes() {
+        let mut envelope = envelope();
+        envelope["config"]["vibration_view_channel_index"] = Value::Null;
+        let mut analysis = measure(&envelope);
+        let [second, first] = analysis.channels.as_mut_slice() else { panic!("expected two lanes") };
+        first.spl_leq_db = Some(f64::NAN);
+        second.spl_leq_db = Some(55.0);
+        fn lane(measured: &ChannelAnalysis, judged: bool) -> Lane<'_> {
+            Lane { measured, judged, settings: &Value::Null, config_channel: None }
+        }
+        let metric = METRICS[1];
+        let checks = Checks::new();
+        let row = summary_row(metric, &[lane(first, true), lane(second, true)], &checks);
+        assert_eq!(row["channel_index"], 1);
+        assert_eq!(row["actual_value"], 55.0);
+        assert_eq!(row["constrained"], false);
+        assert_empty_summary_row(&summary_row(metric, &[lane(first, true), lane(second, false)], &checks));
+        second.role = ChannelRole::Vibration;
+        assert_empty_summary_row(&summary_row(metric, &[lane(first, true), lane(second, true)], &checks));
+    }
+
+    fn assert_empty_summary_row(row: &Value) {
+        assert!(row["channel_index"].is_null());
+        assert_eq!(row["channel_label"], "--");
+        assert!(row["actual_value"].is_null());
+        assert_eq!(row["actual_display"], "--");
+        assert_eq!(row["constrained"], false);
+    }
+
+    #[test]
+    fn checks_keep_priority_over_unchecked_lanes_and_spectra_stay_check_only() {
+        let mut envelope = envelope();
+        envelope["config"]["vibration_view_channel_index"] = Value::Null;
+        let analysis = measure(&envelope);
+        let lanes = validate_lanes(&analysis, &envelope).unwrap();
+        assert_eq!(lanes[0].measured.source_channel, 3);
+        assert!(lanes[0].measured.spl_max_db.unwrap().is_finite());
+        let mut checks = Checks::new();
+        let check = |source, metric, status| JudgmentCheck { source_channel: Some(source), metric, status, detail: None };
+        let ng = check(1, JudgmentMetric::Spl, CheckStatus::Ng);
+        checks.insert((1, ng.metric as u8), &ng);
+        let ng_row = summary_row(METRICS[0], &lanes, &checks);
+        assert_eq!(ng_row["channel_index"], 1);
+        assert_eq!(ng_row["actual_value"], json!(lanes[1].measured.spl_max_db));
+        assert_eq!(ng_row["status"], "NG");
+        assert_eq!(ng_row["constrained"], true);
+        let ok = check(1, JudgmentMetric::Spl, CheckStatus::Ok);
+        checks.insert((1, ok.metric as u8), &ok);
+        let ok_row = summary_row(METRICS[0], &lanes, &checks);
+        assert_eq!(ok_row["channel_index"], 1);
+        assert_eq!(ok_row["status"], "OK");
+        assert_eq!(ok_row["constrained"], true);
+
+        let fft = check(1, JudgmentMetric::Fft, CheckStatus::Ok);
+        let octave = check(1, JudgmentMetric::Octave, CheckStatus::Ok);
+        for (metric, check) in [(METRICS[4], &fft), (METRICS[5], &octave)] {
+            assert_empty_summary_row(&summary_row(metric, &lanes, &checks));
+            checks.insert((1, metric.kind as u8), check);
+            let row = summary_row(metric, &lanes, &checks);
+            assert_eq!(row["channel_index"], 1);
+            assert_eq!(row["constrained"], true);
+            assert_eq!(row["actual_display"], "--");
+        }
+    }
+
+    #[test]
+    fn uncalibrated_sound_lanes_have_no_scalar_summary() {
+        let envelope = envelope();
+        let calibration = r#"{"hardware_id":7,"calibration_revision":1,"channels":[[1,true,1,94.0],[3,false,0,null]]}"#;
+        let analysis = measure_with_calibration(&envelope, calibration);
+        let lanes = validate_lanes(&analysis, &envelope).unwrap();
+        assert!(!lanes[0].measured.calibrated);
+        for metric in &METRICS[..4] {
+            assert_empty_summary_row(&summary_row(*metric, &lanes, &Checks::new()));
+        }
     }
 
     #[test]

@@ -120,6 +120,105 @@ async function loadInventory(): Promise<ManagedInput[]> {
 
 const noDevices = { Wasapi: null, Asio: null, Dyblue: null };
 
+type HardwareBridge = NonNullable<Window['backend']>['invokeManagedHardware'];
+type HostScanResult = { host: InputHost; devices: InputDevice[]; error: string | null };
+type ScanSubscriber = {
+  onHost: (result: HostScanResult) => void;
+  onComplete?: (results: Iterable<HostScanResult>) => void;
+};
+type ScanCycle = {
+  settled: Promise<void>;
+  subscribe: (subscriber: ScanSubscriber) => () => void;
+};
+
+const scanRetryDelays = [200, 400, 600];
+
+async function enumerateHost(request: HardwareBridge, host: InputHost): Promise<HostScanResult> {
+  const failed = (message: string) => ({ host, devices: [], error: sanitizeDeviceText(message) });
+  if (!request) return failed('采集硬件桥接不可用，请重新启动应用。');
+
+  for (let attempt = 0; ; attempt++) {
+    let reply: unknown;
+    // Keep later hosts and retries on the bridge that started the cycle.
+    try { reply = await request('devices.enumerate', { host }); }
+    catch (error) { return failed(errorMessage(error)); }
+
+    if (isObject(reply) && reply.ok === true && 'value' in reply) {
+      return Array.isArray(reply.value) ? { host, devices: reply.value, error: null } : failed('系统设备列表无效');
+    }
+    if (!isObject(reply) || reply.ok !== false || !isObject(reply.error)
+      || typeof reply.error.code !== 'string' || typeof reply.error.message !== 'string') {
+      return failed('采集硬件后端返回了无效结果。');
+    }
+    // As in backend.ts, error codes come from structured replies, not transport exceptions or message text.
+    const { code, message } = reply.error;
+    const delay = scanRetryDelays[attempt];
+    if (delay === undefined || (code !== 'BACKEND_BUSY' && code !== 'RESOURCE_BUSY')) return failed(message);
+    await new Promise(resolve => setTimeout(resolve, delay));
+  }
+}
+
+class BridgeScanCoordinator {
+  private active?: ScanCycle;
+  private queued?: ScanCycle;
+
+  constructor(private readonly request: HardwareBridge) {}
+
+  subscribe(force: boolean, subscriber: ScanSubscriber): () => void {
+    const active = this.active;
+    if (!active) return (this.active = this.createCycle()).subscribe(subscriber);
+    if (!force) return active.subscribe(subscriber);
+
+    const queued = this.queued ??= this.createCycle(active);
+    // Continue publishing the current cycle while the requested refresh waits its turn.
+    const detachActive = active.subscribe({ onHost: subscriber.onHost });
+    const detachQueued = queued.subscribe(subscriber);
+    return () => { detachActive(); detachQueued(); };
+  }
+
+  private createCycle(previous?: ScanCycle): ScanCycle {
+    const results = new Map<InputHost, HostScanResult>();
+    const subscribers = new Set<ScanSubscriber>();
+    const scanHost = async (host: InputHost) => {
+      const result = await enumerateHost(this.request, host);
+      results.set(host, result);
+      for (const subscriber of subscribers) subscriber.onHost(result);
+    };
+    const settled = (previous?.settled ?? Promise.resolve()).then(async () => {
+      const native = scanHost('Wasapi').then(() => scanHost('Asio'));
+      await Promise.all([native, scanHost('Dyblue')]);
+    }).finally(() => {
+      // Reserve the next cycle before releasing this one; its RPCs still await settlement.
+      this.active = this.queued;
+      this.queued = undefined;
+      for (const subscriber of subscribers) subscriber.onComplete?.(results.values());
+      subscribers.clear();
+    });
+    return {
+      settled,
+      subscribe(subscriber) {
+        subscribers.add(subscriber);
+        for (const result of results.values()) subscriber.onHost(result);
+        return () => subscribers.delete(subscriber);
+      },
+    };
+  }
+}
+
+const noHardwareBridge = {};
+const bridgeScans = new WeakMap<object, BridgeScanCoordinator>();
+
+function getScanCoordinator(): BridgeScanCoordinator {
+  const request = window.backend?.invokeManagedHardware;
+  const key = request ?? noHardwareBridge;
+  let coordinator = bridgeScans.get(key);
+  if (!coordinator) {
+    coordinator = new BridgeScanCoordinator(request);
+    bridgeScans.set(key, coordinator);
+  }
+  return coordinator;
+}
+
 export function DevelopManagedInputs({
   supported,
   permitted,
@@ -163,12 +262,11 @@ export function DevelopManagedInputs({
   const [calibrationRowId, setCalibrationRowId] = useState<string | null>(null);
 
   const mountedRef = useRef(true);
-  const scanInFlightRef = useRef(false);
+  const scanSubscriptionRef = useRef<{ coordinator: BridgeScanCoordinator; detach: () => void } | null>(null);
   const verifiedWorkbenchRef = useRef<WorkbenchDocument | null>(null);
   const refreshGenerationRef = useRef(0);
   const blockedRef = useRef(blocked);
   blockedRef.current = blocked;
-  const scanGenerationRef = useRef(0);
   const returnFocusRowRef = useRef<string | null>(null);
   const tableWrapRef = useRef<HTMLDivElement | null>(null);
 
@@ -182,9 +280,9 @@ export function DevelopManagedInputs({
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
-      scanGenerationRef.current++;
       refreshGenerationRef.current++;
-      scanInFlightRef.current = false;
+      scanSubscriptionRef.current?.detach();
+      scanSubscriptionRef.current = null;
     };
   }, []);
 
@@ -290,51 +388,38 @@ export function DevelopManagedInputs({
     if (repairDeferred && !loading && !blocked && !loadError) void refreshInventoryAndBindings();
   }, [repairDeferred, loading, blocked, loadError, refreshInventoryAndBindings]);
 
-  const scanAllHosts = useCallback(async (manual = false) => {
-    if (!supported || !permitted || blocked || scanInFlightRef.current) return;
-    scanInFlightRef.current = true;
-    const generation = ++scanGenerationRef.current;
+  const scanAllHosts = useCallback((force = false) => {
+    if (!mountedRef.current || !supported || !permitted || blocked) return;
+    const coordinator = getScanCoordinator();
+    if (!force && scanSubscriptionRef.current?.coordinator === coordinator) return;
+    scanSubscriptionRef.current?.detach();
     setScanBusy(true);
-    if (manual) setFeedback(null);
-    const current = () => mountedRef.current && scanGenerationRef.current === generation;
-    let count = 0;
-    let hadError = false;
-    const scanHost = async (host: InputHost) => {
-      if (!current()) return;
-      let list: InputDevice[];
-      let error = '';
-      try {
-        list = await invokeManagedHardware<InputDevice[]>('devices.enumerate', { host });
-        if (!Array.isArray(list)) throw new Error('系统设备列表无效');
-      } catch (err) {
-        list = [];
-        hadError = true;
-        error = sanitizeDeviceText(errorMessage(err));
-      }
-      if (!current()) return;
-      count += list.length;
-      setScannedByHost(previous => ({ ...previous, [host]: list }));
-      setScanErrors(previous => ({ ...previous, [host]: error }));
-    };
-    try {
-      const native = scanHost('Wasapi').then(() => scanHost('Asio'));
-      await Promise.all([native, scanHost('Dyblue')]);
-      if (current() && manual && !hadError) setFeedback({
-        text: count > 0 ? `已刷新系统设备（共 ${count} 个输入端点）。` : '已刷新，未发现系统输入设备。', error: false,
-      });
-    } finally {
-      if (current()) {
-        scanInFlightRef.current = false;
+    if (force) setFeedback(null);
+    const detach = coordinator.subscribe(force, {
+      onHost({ host, devices, error }) {
+        setScannedByHost(previous => ({ ...previous, [host]: devices }));
+        setScanErrors(previous => ({ ...previous, [host]: error ?? '' }));
+      },
+      onComplete(results) {
+        scanSubscriptionRef.current = null;
         setScanBusy(false);
-      }
-    }
+        if (!force) return;
+        let count = 0;
+        for (const { devices, error } of results) {
+          if (error !== null) return;
+          count += devices.length;
+        }
+        setFeedback({
+          text: count > 0 ? `已刷新系统设备（共 ${count} 个输入端点）。` : '已刷新，未发现系统输入设备。', error: false,
+        });
+      },
+    });
+    scanSubscriptionRef.current = { coordinator, detach };
   }, [supported, permitted, blocked]);
 
   useEffect(() => {
-    if (supported && permitted && !blocked) {
-      void scanAllHosts(false);
-    }
-  }, [supported, permitted, blocked, scanAllHosts]);
+    scanAllHosts();
+  }, [scanAllHosts]);
 
   const updateWorkbench = useCallback(async (updater: (doc: WorkbenchDocument) => WorkbenchDocument) => {
     const previous = verifiedWorkbenchRef.current;
@@ -1055,7 +1140,7 @@ export function DevelopManagedInputs({
                 type="button"
                 className="secondary compact"
                 disabled={blocked || scanBusy || mutating || anyRowBusy || showEndpoints}
-                onClick={() => void scanAllHosts(true)}
+                onClick={() => scanAllHosts(true)}
               >
                 {scanBusy ? '刷新中…' : '刷新设备'}
               </button>
@@ -1540,7 +1625,7 @@ export function DevelopManagedInputs({
       {showEndpoints && permitted && supported && (
         <DyblueEndpointsModal canWrite={canWrite && !blocked} onClose={() => setShowEndpoints(false)} onSaved={() => {
           setShowEndpoints(false);
-          void scanAllHosts(true);
+          scanAllHosts(true);
         }} />
       )}
 

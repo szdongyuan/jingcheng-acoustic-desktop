@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type MutableRefObject } from 'react';
 import { dictionary } from './analysisData';
-import { errorMessage, invoke, isBackendBusyError } from './backend';
+import { errorMessage, invoke, isBackendBusyError, retryReadOnBackendBusy } from './backend';
+import type { DevelopCaptureSession, LiveMetrics, LiveRun } from './DevelopManualRecorder';
 import { DevelopCaptureRecovery } from './DevelopCaptureRecovery';
 import type { HistoricalDashboardSelection } from './developHistoricalDashboard';
 import { DevelopPlaybackControls, verifiedChannelIds, type DevelopPlayback, type DevelopPlaybackTarget } from './developPlayback';
@@ -93,15 +94,44 @@ function metricResult(row: Record<string, unknown> | undefined, ai: boolean) {
   return result;
 }
 
+const unavailableMetric = {
+  awaiting_samples: '等待连续采样', uncalibrated: '麦克风校准不可用', invalid_settings: '测量设置无效',
+  no_signal: '暂无声学信号', stale: '读数已过期，等待新采样', calculation_failed: '当前样本无法计算响度',
+};
+
+function LiveMeasurements({ metrics }: { metrics?: LiveMetrics | null }) {
+  const { spl, loudness } = metrics ?? {};
+  const missing = '等待声学通道读数（振动通道不提供此读数）';
+  return <dl className="develop-run-averages">
+    <div><dt>实时声压级</dt><dd title={spl?.status === 'measured' ? `${spl.weighting} 计权` : spl ? unavailableMetric[spl.reason] : missing}>
+      {spl?.status === 'measured' ? `${spl.levelDb.toFixed(2)} dB SPL` : '--'}</dd></div>
+    <div><dt>实时响度</dt><dd title={loudness?.status === 'unavailable' ? unavailableMetric[loudness.reason] : !loudness ? missing : undefined}>
+      {loudness?.status === 'measured' ? `${loudness.value.toFixed(2)} ${loudness.unit}` : '--'}</dd></div>
+  </dl>;
+}
+
+function workorderText(sn: string | null | undefined, model: string | null | undefined, torque?: number | null) {
+  return `SN：${sn || '—'}${model ? ` · 型号：${model}` : ''}${torque != null ? ` · 扭矩：${torque.toFixed(2)} N·m` : ''}`;
+}
+
+export function LiveRunStatusPanel({ run }: { run: LiveRun }) {
+  return <section className="panel legacy-card develop-live-status">
+    <div className="panel-heading"><h2>实时运行状态</h2><span className="status-badge" role="status">{run.label}</span></div>
+    <p>{workorderText(run.workorder?.sn, run.workorder?.model, run.torque)}</p>
+    <LiveMeasurements metrics={run.lastLiveMetrics} />
+  </section>;
+}
+
 function HistoryMeasurements({ entry }: { entry: HistoryEntry }) {
+  if (entry.state === 'ACTIVE') return <div className="develop-run-measurements"><LiveMeasurements /></div>;
   const average = (key: string) => {
     const value = measurement(entry.summary.get(key)?.actual_display);
     return value && value !== '-' ? value : '--';
   };
   return <div className="develop-run-measurements">
     <dl className="develop-run-averages">
-      <div><dt>{entry.state === 'ACTIVE' ? '声压级' : '平均声压级'}</dt><dd>{average('spl_average')}</dd></div>
-      <div><dt>{entry.state === 'ACTIVE' ? '响度' : '平均响度'}</dt><dd>{average('loudness_average')}</dd></div>
+      <div><dt>平均声压级</dt><dd>{average('spl_average')}</dd></div>
+      <div><dt>平均响度</dt><dd>{average('loudness_average')}</dd></div>
     </dl>
     <table className="develop-run-summary" aria-label="检测结果明细">
       <thead><tr><th scope="col">项目</th><th scope="col">实测值</th><th scope="col">电流</th><th scope="col">结果</th></tr></thead>
@@ -218,6 +248,19 @@ function readPage(value: unknown, configIds: readonly string[], previous: Cursor
   return { available: page.available, reason, entries, next };
 }
 
+async function lookupRunHistory(run: LiveRun, isActive: () => boolean) {
+  const configIds = [run.configId];
+  const value = await retryReadOnBackendBusy(() => invoke<unknown>('runs.history', {
+    config_ids: configIds, run_id: run.runId, limit: 1,
+  }), { isActive });
+  if (!isActive()) return;
+  const page = readPage(value, configIds, null);
+  if (!page.available) return page.reason === 'database_missing' ? 'missing' : undefined;
+  if (page.next || page.entries.some(entry => entry.runId !== run.runId)) return;
+  const entry = page.entries[0];
+  return !entry ? 'missing' : entry.state === 'ACTIVE' ? 'active' : 'settled';
+}
+
 export function readExactHistorySelection(value: unknown, configIds: readonly string[], runId: string): HistoricalDashboardSelection | null {
   const page = readPage(value, configIds, null);
   if (!page.available) throw new Error(unavailableReason(page.reason));
@@ -317,12 +360,20 @@ export type DevelopRunHistoryCache = {
   pushedSelectionKey: string | null;
 };
 
-export function DevelopRunHistory({ configIds, supported, available, manualJudgmentSupported = false, captureRecoverySupported = false, activityRevision = 0, liveRunActive = false, historyCache, stateCache, playback, playbackAvailable = false, openedDashboardRunId, onDashboardSelection, onFollowLatestChange, onJudgmentSettled, onHistoryRefresh }: {
+export function DevelopRunHistory({ configIds, configNames, supported, available, manualJudgmentSupported = false, captureRecoverySupported = false,
+  activityRevision = 0, liveRunActive = false, liveRuns = [], pinnedLiveRunId, onSelectPendingRun, onClearLivePin, onHistorySettled,
+  historyCache, stateCache, playback, playbackAvailable = false, openedDashboardRunId, onDashboardSelection, onFollowLatestChange, onJudgmentSettled, onHistoryRefresh }: {
   configIds: readonly string[]; supported: boolean; available: boolean; manualJudgmentSupported?: boolean;
   openedDashboardRunId?: string;
   captureRecoverySupported?: boolean;
   activityRevision?: number;
   liveRunActive?: boolean;
+  configNames?: ReadonlyMap<string, string>;
+  liveRuns?: readonly LiveRun[];
+  pinnedLiveRunId?: string | null;
+  onSelectPendingRun?: (runId: string, head: boolean) => void;
+  onClearLivePin?: () => void;
+  onHistorySettled?: DevelopCaptureSession['ackHistorySettled'];
   historyCache?: HistoricalAnalysisCache;
   stateCache?: MutableRefObject<DevelopRunHistoryCache | null>;
   playback?: DevelopPlayback;
@@ -373,7 +424,16 @@ export function DevelopRunHistory({ configIds, supported, available, manualJudgm
   const historyRetryTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const historyRetryCount = useRef(0);
   const runHistoryFetchRef = useRef<() => void>(() => {});
-  const selectedEntry = page?.entries.find(entry => entry.runId === selectedRun) ?? null;
+  const entriesByRunId = new Map(page?.entries.map(entry => [entry.runId, entry]));
+  const visibleLive = cursor === null ? liveRuns.filter(run => {
+    const entry = entriesByRunId.get(run.runId);
+    return !entry || entry.state === 'ACTIVE';
+  }) : [];
+  const visibleLiveIds = new Set(visibleLive.map(run => run.runId));
+  const selectedLiveRun = followLatest ? visibleLive[0]?.runId : pinnedLiveRunId;
+  const selectedEntry = selectedLiveRun ? null : entriesByRunId.get(selectedRun ?? '') ?? null;
+  const historyObservation = useRef({ activityRevision, onHistorySettled });
+  historyObservation.current = { activityRevision, onHistorySettled };
   const targetReadable = supported && available && manualJudgmentSupported && !busy && !submitting && !needsReadback
     && page?.available === true && selectedEntry !== null && selectedEntry.state !== 'ACTIVE'
     && selectedEntry.showManualButtons && selectedEntry.targetAvailable;
@@ -429,6 +489,7 @@ export function DevelopRunHistory({ configIds, supported, available, manualJudgm
         historyQueued.current = true;
         return;
       }
+      const { activityRevision: startedAtEpoch } = historyObservation.current;
       const token = Symbol('runs.history');
       historyActiveToken.current = token;
       setError('');
@@ -440,6 +501,9 @@ export function DevelopRunHistory({ configIds, supported, available, manualJudgm
         const nextPage = readPage(value, requestedConfigs, cursor);
         setPage(nextPage);
         if (nextPage.available) setNeedsReadback(false);
+        if (cursor === null && (nextPage.available || nextPage.reason === 'database_missing')) {
+          historyObservation.current.onHistorySettled?.(startedAtEpoch, nextPage.entries, requestedConfigs, lookupRunHistory);
+        }
         const first = nextPage.entries[0] ?? null;
         const headId = first?.runId ?? null;
         const headChanged = cursor === null && nextPage.available && previousLatest.current !== undefined
@@ -568,7 +632,18 @@ export function DevelopRunHistory({ configIds, supported, available, manualJudgm
   }, [targetReadable, selectedEntry, selectionEpoch]);
 
   useEffect(() => {
-    if (!openedDashboardRunId || busy || page?.available !== true) return;
+    if (!pinnedLiveRunId || page?.available !== true) return;
+    const entry = page.entries.find(row => row.runId === pinnedLiveRunId && row.state !== 'ACTIVE');
+    if (!entry) return;
+    setSelectedRun(entry.runId);
+    const selection = dashboardSelection(entry);
+    pushedSelectionKey.current = selection ? JSON.stringify(selection) : 'null';
+    onDashboardSelectionRef.current?.(selection);
+    onClearLivePin?.();
+  }, [pinnedLiveRunId, page, onClearLivePin]);
+
+  useEffect(() => {
+    if (!openedDashboardRunId || pinnedLiveRunId || busy || page?.available !== true) return;
     const opened = page.entries.find(entry => entry.runId === openedDashboardRunId);
     if (!opened) return;
       setSelectedRun(opened.runId);
@@ -578,7 +653,7 @@ export function DevelopRunHistory({ configIds, supported, available, manualJudgm
         pushedSelectionKey.current = nextKey;
         onDashboardSelection?.(nextSel);
       }
-    }, [busy, openedDashboardRunId, onDashboardSelection, page]);
+    }, [busy, openedDashboardRunId, pinnedLiveRunId, onDashboardSelection, page]);
 
   useEffect(() => {
     if (!historyCache || !onDashboardSelection || !available || liveRunActive || page?.available !== true) return;
@@ -613,14 +688,24 @@ export function DevelopRunHistory({ configIds, supported, available, manualJudgm
   }
   function selectRun(runId: string) {
     if (writeInFlight.current) return;
-    setFollowLatest(liveRunActive ? false : page?.entries[0]?.runId === runId);
+    onClearLivePin?.();
+    setFollowLatest(liveRunActive || visibleLive.length ? false : page?.entries[0]?.runId === runId);
     applySelection(runId);
+  }
+  function selectLiveRun(runId: string) {
+    if (writeInFlight.current) return;
+    const head = runId === visibleLive[0]?.runId;
+    invalidateTarget();
+    setSelectedRun(null);
+    setFollowLatest(head);
+    onSelectPendingRun?.(runId, head);
   }
   function toggleFollowLatest() {
     if (writeInFlight.current || submitting) return;
     const enabling = !followLatest;
     setFollowLatest(enabling);
     if (!enabling) return;
+    onClearLivePin?.();
     if (cursor) {
       jumpToLatest.current = true;
       invalidateTarget();
@@ -718,17 +803,31 @@ export function DevelopRunHistory({ configIds, supported, available, manualJudgm
     </div>
     {notice && (selectedRun !== notice.runId || !page?.entries.some(entry => entry.runId === notice.runId)) &&
       <p className="develop-run-history-message" role={notice.uncertain ? 'alert' : 'status'}>运行 {notice.runId}：{notice.message}</p>}
-    {!supported ? <p className="develop-run-history-message">当前后端尚未提供运行历史。</p>
+    {!supported && !visibleLive.length ? <p className="develop-run-history-message">当前后端尚未提供运行历史。</p>
       : !validSelection ? <p className="develop-run-history-message" role="alert">所选配置无效，无法查询运行历史。</p>
       : !requestedConfigs.length ? <p className="develop-run-history-message">请选择配置查看运行历史。</p>
-      : !available && !page ? <p className="develop-run-history-message">当前暂停读取运行历史。</p>
+      : !available && !page && !visibleLive.length ? <p className="develop-run-history-message">当前暂停读取运行历史。</p>
       : <>
-        {busy && !page && <p className="develop-run-history-message" role="status">正在读取运行历史…</p>}
+        {busy && !page && !visibleLive.length && <p className="develop-run-history-message" role="status">正在读取运行历史…</p>}
         {page && !page.available && <p className="develop-run-history-message" role="status">{unavailableReason(page.reason)}</p>}
-        {page?.available && page.entries.length === 0 && <p className="develop-run-history-message">本批没有运行记录。</p>}
-        {page?.available && <div className="develop-run-list" ref={list} data-busy={busy ? 'true' : 'false'}>
-          {page.entries.map(entry => {
-            const selected = entry.runId === selectedRun;
+        {page?.available && page.entries.length === 0 && !visibleLive.length && <p className="develop-run-history-message">本批没有运行记录。</p>}
+        {(visibleLive.length > 0 || page?.available) && <div className="develop-run-list" ref={list} data-busy={busy ? 'true' : 'false'}>
+          {visibleLive.map(run => {
+            const entry = entriesByRunId.get(run.runId);
+            const selected = selectedLiveRun === run.runId;
+            return <article className={`develop-run-card active${selected ? ' selected' : ''}`} key={run.runId}
+              onClick={event => { if ((event.target as Element).closest?.('.develop-run-measurements')) selectLiveRun(run.runId); }}>
+              <button type="button" className="develop-run-select" aria-pressed={selected} disabled={submitting}
+                aria-label={`选择运行 ${run.runId}`} onClick={() => selectLiveRun(run.runId)}>
+                <strong className="develop-run-config">配置：{entry?.configName || configNames?.get(run.configId) || `ID ${run.configId}`}</strong>
+                <span>{workorderText(run.workorder?.sn ?? entry?.sn, run.workorder?.model ?? entry?.model, run.torque ?? entry?.torque)}</span>
+                <strong className="develop-run-conclusion active">{run.label}</strong>
+              </button>
+              <div className="develop-run-measurements"><LiveMeasurements metrics={run.lastLiveMetrics} /></div>
+            </article>;
+          })}
+          {page?.entries.filter(entry => !visibleLiveIds.has(entry.runId)).map(entry => {
+            const selected = entry === selectedEntry;
             const result = runStatus(entry);
             const recorded = savedJudgment(entry);
             const current = selected && target?.value.runId === entry.runId && target.epoch === targetEpoch.current ? target.value : null;
@@ -753,7 +852,7 @@ export function DevelopRunHistory({ configIds, supported, available, manualJudgm
               <button type="button" className="develop-run-select" aria-pressed={selected}
                 disabled={submitting} aria-label={`选择运行 ${entry.runId}`} onClick={() => selectRun(entry.runId)}>
                 <strong className="develop-run-config">配置：{entry.configName || `ID ${entry.configId}`}</strong>
-                <span>SN：{entry.sn || '—'}{entry.model ? ` · 型号：${entry.model}` : ''}{entry.torque !== null ? ` · 扭矩：${entry.torque.toFixed(2)} N·m` : ''}</span>
+                <span>{workorderText(entry.sn, entry.model, entry.torque)}</span>
                 <strong className={`develop-run-conclusion ${result.tone}`}>{result.label}{result.tone === 'fail' && entry.faultType && entry.faultType !== '不良' && `：${entry.faultType}`}</strong>
                 {recorded && <span>{recorded}{entry.judgment === 'FAIL' && entry.faultLabel ? `：${entry.faultLabel}` : ''}</span>}
               </button>
@@ -778,9 +877,9 @@ export function DevelopRunHistory({ configIds, supported, available, manualJudgm
             </article>;
           })}
         </div>}
-        {page?.available && <div className="develop-run-pagination">
+        {(visibleLive.length > 0 || page?.available) && <div className="develop-run-pagination">
           <button type="button" className="secondary compact" disabled={!available || busy || submitting || !previous.length} onClick={back}>上一批</button>
-          <button type="button" className="secondary compact" disabled={!available || busy || submitting || !page.next} onClick={next}>下一批</button>
+          <button type="button" className="secondary compact" disabled={!available || busy || submitting || !page?.next} onClick={next}>下一批</button>
           <button type="button" className="secondary compact develop-run-follow" disabled={submitting} aria-pressed={followLatest}
             title={followLatest ? '新结果到达时自动跟随' : '当前结果已固定，点击跟随最新'} onClick={toggleFollowLatest}>跟随最新</button>
         </div>}
