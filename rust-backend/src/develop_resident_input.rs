@@ -996,6 +996,7 @@ mod tests {
 
     fn configuration() -> InputConfig {
         InputConfig {
+            dyblue: None,
             host: HostKind::Wasapi,
             device_id: "test-source".into(),
             sample_rate: 10,
@@ -1808,6 +1809,7 @@ mod tests {
             panic!("需要唯一的董源六通道 WASAPI 输入")
         };
         let config = InputConfig {
+            dyblue: None,
             host: HostKind::Wasapi,
             device_id: device.id.clone(),
             sample_rate: 48000,

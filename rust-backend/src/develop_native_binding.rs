@@ -19,7 +19,7 @@ use crate::{
 };
 
 const APPLICATION_ID: i64 = 0x4A43_4249;
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 const MAX_DEVICE_ID_BYTES: usize = 2048;
 const MAX_DEVICE_NAME_BYTES: usize = 1024;
 const BUSY_WINDOW: Duration = Duration::from_millis(25);
@@ -54,6 +54,18 @@ pub(crate) struct NativeBinding {
     pub sample_formats: Vec<String>,
 }
 
+#[derive(Debug)]
+pub(crate) enum PreserveBindingOutcome {
+    Synced(NativeBinding),
+    NoBinding,
+    Diverged(String),
+}
+
+// Owning this connection keeps the IMMEDIATE transaction alive; dropping it
+// before committing rolls back all changes, including a schema migration.
+#[cfg(feature = "production-audio")]
+pub(crate) struct NativeBindingHold(Connection);
+
 impl NativeBinding {
     /// Pass a fresh CPAL catalog for this exact host when starting, after an
     /// explicit enumeration or a trusted native owner query.
@@ -75,8 +87,7 @@ pub(crate) struct NativeBindingStore<'path> {
 enum Access {
     Read,
     Bind,
-    #[cfg(feature = "production-audio")]
-    Hold,
+    ExistingWrite,
 }
 
 impl<'path> NativeBindingStore<'path> {
@@ -136,14 +147,14 @@ impl<'path> NativeBindingStore<'path> {
         configuration: &Connection,
         hardware_id: i64,
         expected: &NativeBinding,
-    ) -> Result<Connection> {
+    ) -> Result<NativeBindingHold> {
         let asset = managed_asset(configuration, hardware_id)?;
         let host = managed_host(&asset)?;
         let conn = self
-            .open(Access::Hold)?
+            .open(Access::ExistingWrite)?
             .ok_or_else(|| stale("本机设备绑定已不存在，请重新确认绑定"))?;
         conn.execute_batch("BEGIN IMMEDIATE").map_err(db_error)?;
-        require_schema(&conn, false)?;
+        require_schema(&conn, true)?;
         if self
             .read_current(&conn, &asset, host, hardware_id)?
             .as_ref()
@@ -151,13 +162,13 @@ impl<'path> NativeBindingStore<'path> {
         {
             return Err(stale("本机设备绑定已变化，请重新确认绑定"));
         }
-        Ok(conn)
+        Ok(NativeBindingHold(conn))
     }
 
     #[cfg(feature = "production-audio")]
     pub(crate) fn commit_held_for_calibration(
         &self,
-        held: Connection,
+        NativeBindingHold(held): NativeBindingHold,
         asset: &ManagedInputAsset,
         expected: &NativeBinding,
     ) -> Result<NativeBinding> {
@@ -194,6 +205,9 @@ impl<'path> NativeBindingStore<'path> {
         if changed != 1 {
             return Err(stale("本机设备绑定未通过版本核对"));
         }
+        #[cfg(test)]
+        crate::develop_channel_workbench::run_fault(self.sidecar, "held_commit")
+            .map_err(db_error)?;
         held.execute_batch("COMMIT").map_err(|error| {
             (
                 "NATIVE_BINDING_COMMIT_UNCERTAIN",
@@ -211,32 +225,45 @@ impl<'path> NativeBindingStore<'path> {
         &self,
         asset: &ManagedInputAsset,
         previous_hardware_revision: u64,
-    ) -> Result<Option<NativeBinding>> {
-        match fs::symlink_metadata(self.sidecar) {
-            Ok(known) if known.is_file() && !known.file_type().is_symlink() => {}
-            _ => return Ok(None),
-        }
-        let host = managed_host(asset)?;
-        let expected_signature = hardware_signature(asset)?;
-        let (rate, channels) = native_geometry(asset)?;
-        let machine = self.machine()?;
-        let mut conn = self
-            .open(Access::Bind)?
-            .ok_or_else(|| db_error("绑定数据库无法打开"))?;
+    ) -> Result<PreserveBindingOutcome> {
+        #[cfg(test)]
+        crate::develop_channel_workbench::run_fault(self.sidecar, "binding_metadata")
+            .map_err(db_error)?;
+        let Some(mut conn) = self.open(Access::ExistingWrite)? else {
+            return Ok(PreserveBindingOutcome::NoBinding);
+        };
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(db_error)?;
-        require_schema(&tx, false)?;
-        let Some(prior) = read_record(&tx, &machine, asset.hardware_id as i64)? else {
-            return Ok(None);
+        let migrated = require_schema(&tx, true)?;
+        let machine = self.machine()?;
+        let prior = read_record(&tx, &machine, asset.hardware_id as i64)?;
+        let Some(prior) = prior else {
+            if migrated {
+                tx.commit().map_err(db_error)?;
+            }
+            return Ok(PreserveBindingOutcome::NoBinding);
         };
-        if prior.hardware_revision != previous_hardware_revision
-            || prior.host != host
-            || prior.hardware_signature != expected_signature
+        let (rate, channels) = native_geometry(asset)?;
+        if (prior.hardware_revision != previous_hardware_revision
+            && prior.hardware_revision != asset.hardware_revision)
+            || Some(prior.host) != managed_host(asset).ok()
+            || prior.hardware_signature != hardware_signature(asset)?
             || prior.sample_rate_hz != rate
             || prior.channel_count != channels
         {
-            return Ok(None);
+            if migrated {
+                tx.commit().map_err(db_error)?;
+            }
+            return Ok(PreserveBindingOutcome::Diverged(
+                "受管输入描述或设备绑定版本已改变".into(),
+            ));
+        }
+        if prior.hardware_revision == asset.hardware_revision {
+            if migrated {
+                tx.commit().map_err(db_error)?;
+            }
+            return Ok(PreserveBindingOutcome::Synced(prior));
         }
         let binding_revision = prior
             .binding_revision
@@ -266,7 +293,7 @@ impl<'path> NativeBindingStore<'path> {
                 format!("本机设备绑定同步结果待核对，请重新读取：{error}"),
             )
         })?;
-        Ok(Some(NativeBinding {
+        Ok(PreserveBindingOutcome::Synced(NativeBinding {
             hardware_revision: asset.hardware_revision,
             binding_revision,
             ..prior
@@ -374,8 +401,7 @@ impl<'path> NativeBindingStore<'path> {
         let flags = match access {
             Access::Read => OpenFlags::SQLITE_OPEN_READ_ONLY,
             Access::Bind => OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE,
-            #[cfg(feature = "production-audio")]
-            Access::Hold => OpenFlags::SQLITE_OPEN_READ_WRITE,
+            Access::ExistingWrite => OpenFlags::SQLITE_OPEN_READ_WRITE,
         };
         let conn = Connection::open_with_flags(
             self.sidecar,
@@ -384,11 +410,11 @@ impl<'path> NativeBindingStore<'path> {
         .map_err(db_error)?;
         conn.busy_timeout(BUSY_WINDOW).map_err(db_error)?;
         conn.set_limit(Limit::SQLITE_LIMIT_LENGTH, 64 * 1024);
-        if matches!(access, Access::Bind) {
+        if matches!(access, Access::Read) {
+            require_schema(&conn, false)?;
+        } else {
             conn.pragma_update(None, "synchronous", "FULL")
                 .map_err(db_error)?;
-        } else if matches!(access, Access::Read) {
-            require_schema(&conn, false)?;
         }
         Ok(Some(conn))
     }
@@ -418,6 +444,7 @@ fn managed_host(asset: &ManagedInputAsset) -> Result<HostKind> {
     match asset.descriptor.hostapi_name.as_str() {
         "Windows WASAPI" => Ok(HostKind::Wasapi),
         "ASIO" => Ok(HostKind::Asio),
+        name if name.eq_ignore_ascii_case("dyblue") => Ok(HostKind::Dyblue),
         _ => Err(stale("该受管输入的驱动无法与 WASAPI 或 ASIO 对应")),
     }
 }
@@ -434,14 +461,12 @@ fn require_current_asset(
         || rate != binding.sample_rate_hz
         || channels != binding.channel_count
     {
-        return Err(stale(
-            "输入设备配置或硬件版本已改变，请重新确认绑定",
-        ));
+        return Err(stale("输入设备配置或硬件版本已改变，请重新确认绑定"));
     }
     Ok(())
 }
 
-fn hardware_signature(asset: &ManagedInputAsset) -> Result<String> {
+pub(crate) fn hardware_signature(asset: &ManagedInputAsset) -> Result<String> {
     let bytes = serde_json::to_vec(&(
         "develop-managed-input/v1",
         &asset.descriptor,
@@ -457,6 +482,42 @@ fn native_geometry(asset: &ManagedInputAsset) -> Result<(u32, u16)> {
         return Err(invalid("受管输入采样率无效"));
     }
     Ok((rate as u32, asset.descriptor.input_channels))
+}
+
+/// One probe supplies both the normalized inventory and duplicate detection.
+pub(crate) fn enumerate_inputs(
+    data: &Path,
+    host: HostKind,
+    requested: Option<&str>,
+) -> Result<Vec<InputDevice>> {
+    use jingchen_backend::{cpal_input, dyblue_protocol::*};
+    if host != HostKind::Dyblue {
+        return cpal_input::enumerate(host).map_err(|detail| ("DEVICE_ERROR", detail));
+    }
+    let endpoints = load_endpoints(data)
+        .map_err(|e| ("STORAGE_ERROR", format!("无法读取网口设备配置：{e}")))?;
+    let catalog = probe_endpoints_detailed(
+        &endpoints.endpoints,
+        std::time::Instant::now() + DYBLUE_OPEN_TIMEOUT,
+    );
+    if let Some(id) = requested {
+        resolve_dyblue_endpoint(&catalog, id).map_err(|e| ("DEVICE_ERROR", e.to_string()))?;
+    }
+    Ok(catalog
+        .unique
+        .into_iter()
+        .map(|(id, card)| InputDevice {
+            host,
+            id: format!("dyblue:{id}"),
+            name: format!("{} ({})", card.model, card.endpoint),
+            formats: vec![cpal_input::InputFormat {
+                channels: card.channels,
+                min_sample_rate: DYBLUE_SAMPLE_RATE_MIN,
+                max_sample_rate: DYBLUE_SAMPLE_RATE_MAX,
+                sample_format: "F32".into(),
+            }],
+        })
+        .collect())
 }
 
 pub(crate) fn exact_device<'a>(
@@ -550,6 +611,7 @@ fn read_record(db: &Connection, machine: &str, hardware_id: i64) -> Result<Optio
     let host = match host.as_str() {
         "WASAPI" => HostKind::Wasapi,
         "ASIO" => HostKind::Asio,
+        "DYBLUE" => HostKind::Dyblue,
         _ => return Err(db_error("本机设备绑定记录的驱动类型无效")),
     };
     let sample_formats: Vec<String> = serde_json::from_str(&formats_json).map_err(db_error)?;
@@ -582,7 +644,7 @@ fn read_record(db: &Connection, machine: &str, hardware_id: i64) -> Result<Optio
     }))
 }
 
-fn require_schema(conn: &Connection, writable: bool) -> Result<()> {
+fn require_schema(conn: &Connection, writable: bool) -> Result<bool> {
     let id: i64 = conn
         .pragma_query_value(None, "application_id", |row| row.get(0))
         .map_err(db_error)?;
@@ -596,33 +658,32 @@ fn require_schema(conn: &Connection, writable: bool) -> Result<()> {
             |row| row.get(0),
         )
         .map_err(db_error)?;
-    if id == APPLICATION_ID && version == SCHEMA_VERSION && count == 1 {
+    if id == APPLICATION_ID && matches!(version, 1 | SCHEMA_VERSION) && count == 1 {
         let exists: bool = conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM main.sqlite_schema WHERE name='native_input_binding' AND type='table')",
             [], |row| row.get(0),
         ).map_err(db_error)?;
         if exists {
-            return Ok(());
+            if !writable || version == SCHEMA_VERSION {
+                return Ok(false);
+            }
+            conn.execute_batch("ALTER TABLE main.native_input_binding RENAME TO binding_v1;")
+                .map_err(db_error)?;
+            create_schema(conn)?;
+            conn.execute_batch(
+                "INSERT INTO main.native_input_binding
+                SELECT machine_fingerprint,hardware_id,hardware_revision,hardware_signature,
+                       binding_revision,cpal_host,cpal_device_id,cpal_device_name,
+                       sample_rate_hz,channel_count,sample_formats_json FROM main.binding_v1;
+                DROP TABLE main.binding_v1;",
+            )
+            .map_err(db_error)?;
+            return Ok(true);
         }
     }
     if writable && id == 0 && version == 0 && count == 0 {
-        conn.execute_batch(
-            "CREATE TABLE main.native_input_binding (
-                machine_fingerprint TEXT NOT NULL, hardware_id INTEGER NOT NULL CHECK(hardware_id>0),
-                hardware_revision INTEGER NOT NULL CHECK(hardware_revision>0), hardware_signature TEXT NOT NULL,
-                binding_revision INTEGER NOT NULL CHECK(binding_revision>0),
-                cpal_host TEXT NOT NULL CHECK(cpal_host IN ('WASAPI','ASIO')),
-                cpal_device_id TEXT NOT NULL, cpal_device_name TEXT NOT NULL,
-                sample_rate_hz INTEGER NOT NULL CHECK(sample_rate_hz>0),
-                channel_count INTEGER NOT NULL CHECK(channel_count>0), sample_formats_json TEXT NOT NULL,
-                PRIMARY KEY(machine_fingerprint, hardware_id)
-            ) STRICT, WITHOUT ROWID;"
-        ).map_err(db_error)?;
-        conn.pragma_update(None, "application_id", APPLICATION_ID)
-            .map_err(db_error)?;
-        conn.pragma_update(None, "user_version", SCHEMA_VERSION)
-            .map_err(db_error)?;
-        return Ok(());
+        create_schema(conn)?;
+        return Ok(true);
     }
     Err((
         "NATIVE_BINDING_SCHEMA",
@@ -630,10 +691,30 @@ fn require_schema(conn: &Connection, writable: bool) -> Result<()> {
     ))
 }
 
+fn create_schema(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+            "CREATE TABLE main.native_input_binding (
+                machine_fingerprint TEXT NOT NULL, hardware_id INTEGER NOT NULL CHECK(hardware_id>0),
+                hardware_revision INTEGER NOT NULL CHECK(hardware_revision>0), hardware_signature TEXT NOT NULL,
+                binding_revision INTEGER NOT NULL CHECK(binding_revision>0),
+                cpal_host TEXT NOT NULL CHECK(cpal_host IN ('WASAPI','ASIO','DYBLUE')),
+                cpal_device_id TEXT NOT NULL, cpal_device_name TEXT NOT NULL,
+                sample_rate_hz INTEGER NOT NULL CHECK(sample_rate_hz>0),
+                channel_count INTEGER NOT NULL CHECK(channel_count>0), sample_formats_json TEXT NOT NULL,
+                PRIMARY KEY(machine_fingerprint, hardware_id)
+            ) STRICT, WITHOUT ROWID;"
+        ).map_err(db_error)?;
+    conn.pragma_update(None, "application_id", APPLICATION_ID)
+        .map_err(db_error)?;
+    conn.pragma_update(None, "user_version", SCHEMA_VERSION)
+        .map_err(db_error)
+}
+
 fn host_text(host: HostKind) -> &'static str {
     match host {
         HostKind::Wasapi => "WASAPI",
         HostKind::Asio => "ASIO",
+        HostKind::Dyblue => "DYBLUE",
     }
 }
 
@@ -744,7 +825,7 @@ mod tests {
         let original = store.bind(&config, &request, catalog).unwrap();
         request.expected_binding_revision = Some(original.binding_revision);
         let hold = store.hold_current(&config, HARDWARE, &original).unwrap();
-        assert!(!hold.is_autocommit());
+        assert!(!hold.0.is_autocommit());
         assert_eq!(
             store.bind(&config, &request, catalog).unwrap_err().0,
             "NATIVE_BINDING_DATABASE"
@@ -957,6 +1038,156 @@ mod tests {
         assert_eq!(other.binding_revision(HARDWARE).unwrap(), Some(1));
     }
 
+    // Hard-code the v1 CHECK constraint and version: neither can be derived
+    // from the implementation's latest schema in a migration test.
+    fn v1_sidecar(path: &Path) -> Connection {
+        let db = Connection::open(path).unwrap();
+        db.execute_batch("PRAGMA application_id=0x4A434249; PRAGMA user_version=1;
+            CREATE TABLE native_input_binding (
+                machine_fingerprint TEXT NOT NULL, hardware_id INTEGER NOT NULL CHECK(hardware_id>0),
+                hardware_revision INTEGER NOT NULL CHECK(hardware_revision>0), hardware_signature TEXT NOT NULL,
+                binding_revision INTEGER NOT NULL CHECK(binding_revision>0),
+                cpal_host TEXT NOT NULL CHECK(cpal_host IN ('WASAPI','ASIO')),
+                cpal_device_id TEXT NOT NULL, cpal_device_name TEXT NOT NULL,
+                sample_rate_hz INTEGER NOT NULL CHECK(sample_rate_hz>0),
+                channel_count INTEGER NOT NULL CHECK(channel_count>0), sample_formats_json TEXT NOT NULL,
+                PRIMARY KEY(machine_fingerprint,hardware_id)
+            ) STRICT, WITHOUT ROWID;").unwrap();
+        db
+    }
+
+    #[test]
+    fn dyblue_v1_reads_do_not_migrate_but_early_calibration_exits_do() {
+        for diverged in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let path = temp.path().join("bindings.db");
+            let db = v1_sidecar(&path);
+            let store = NativeBindingStore {
+                sidecar: &path,
+                fingerprint: machine_a,
+            };
+            let config = install_managed_schema();
+            let asset = managed_asset(&config, HARDWARE).unwrap();
+            for (machine, host) in [("a", "WASAPI"), ("b", "ASIO")] {
+                db.execute("INSERT INTO native_input_binding VALUES (?1,?2,1,?3,4,?4,'endpoint','card',48000,1,'[\"I16\"]')",
+                    params![machine.repeat(40), if diverged { HARDWARE } else { HARDWARE + 1 }, "e".repeat(64), host]).unwrap();
+            }
+            let version = || {
+                db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+                    .unwrap()
+            };
+            assert_eq!(
+                store.binding_revision(HARDWARE).unwrap(),
+                diverged.then_some(4)
+            );
+            assert_eq!(version(), 1);
+            store
+                .preserve_after_calibration(&asset, asset.hardware_revision - 1)
+                .unwrap();
+            assert_eq!(version(), 2);
+            assert_eq!(db.query_row("SELECT group_concat(cpal_host || ':' || binding_revision, ',') FROM native_input_binding", [], |r| r.get::<_, String>(0)).unwrap(), "WASAPI:4,ASIO:4");
+        }
+    }
+
+    #[cfg(feature = "production-audio")]
+    #[test]
+    fn dyblue_v1_current_then_measured_hold_migrates_only_on_commit() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("bindings.db");
+        let db = v1_sidecar(&path);
+        let store = NativeBindingStore {
+            sidecar: &path,
+            fingerprint: machine_a,
+        };
+        let config = install_managed_schema();
+        let asset = managed_asset(&config, HARDWARE).unwrap();
+        db.execute("INSERT INTO native_input_binding VALUES (?1,?2,?3,?4,4,'WASAPI','endpoint','card',48000,2,'[\"I16\"]')",
+            params![machine_a().unwrap(), HARDWARE, asset.hardware_revision, hardware_signature(&asset).unwrap()]).unwrap();
+        let version = || {
+            db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+                .unwrap()
+        };
+        let binding = store.current(&config, HARDWARE).unwrap().unwrap();
+        assert_eq!(version(), 1);
+        let hold = store.hold_current(&config, HARDWARE, &binding).unwrap();
+        assert_eq!(version(), 1);
+        drop(hold);
+        assert_eq!(version(), 1);
+        let hold = store.hold_current(&config, HARDWARE, &binding).unwrap();
+        config
+            .execute(
+                "UPDATE managed_audio_input_table SET hardware_revision=hardware_revision+1",
+                [],
+            )
+            .unwrap();
+        let updated = managed_asset(&config, HARDWARE).unwrap();
+        let saved = store
+            .commit_held_for_calibration(hold, &updated, &binding)
+            .unwrap();
+        assert_eq!(version(), 2);
+        assert_eq!(store.current(&config, HARDWARE).unwrap(), Some(saved));
+    }
+
+    #[test]
+    fn dyblue_v1_bind_migrates_to_store_network_protocol() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("bindings.db");
+        let db = v1_sidecar(&path);
+        let store = NativeBindingStore {
+            sidecar: &path,
+            fingerprint: machine_a,
+        };
+        let config = install_managed_schema();
+        config
+            .execute(
+                "UPDATE managed_audio_input_table SET descriptor_hostapi_name='Dyblue'",
+                [],
+            )
+            .unwrap();
+        let request = BindNativeInput {
+            hardware_id: HARDWARE,
+            expected_hardware_revision: HARDWARE_REVISION,
+            expected_binding_revision: None,
+            host: HostKind::Dyblue,
+            device_id: "dyblue:card".into(),
+        };
+        let binding = store
+            .bind(
+                &config,
+                &request,
+                &[endpoint(HostKind::Dyblue, "dyblue:card", "F32")],
+            )
+            .unwrap();
+        assert_eq!(store.current(&config, HARDWARE).unwrap(), Some(binding));
+        assert_eq!(
+            db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+                .unwrap(),
+            2
+        );
+        assert_eq!(
+            db.query_row("SELECT cpal_host FROM native_input_binding", [], |r| r
+                .get::<_, String>(
+                0
+            ))
+            .unwrap(),
+            "DYBLUE"
+        );
+    }
+
+    #[test]
+    fn dyblue_preserve_rejects_non_file_metadata() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = NativeBindingStore {
+            sidecar: temp.path(),
+            fingerprint: machine_a,
+        };
+        let asset = managed_asset(&install_managed_schema(), HARDWARE).unwrap();
+        assert_eq!(
+            store.preserve_after_calibration(&asset, 1).unwrap_err().0,
+            "NATIVE_BINDING_DATABASE"
+        );
+    }
+
     #[test]
     fn calibration_revision_advance_preserves_matching_native_binding() {
         let temp = tempfile::tempdir().unwrap();
@@ -985,10 +1216,12 @@ mod tests {
         let updated_asset = crate::develop_managed_inputs::read_by_hardware_id(&config, HARDWARE)
             .unwrap()
             .unwrap();
-        let preserved = store
+        let PreserveBindingOutcome::Synced(preserved) = store
             .preserve_after_calibration(&updated_asset, HARDWARE_REVISION)
             .unwrap()
-            .expect("calibration revision bump should preserve existing native binding");
+        else {
+            panic!("calibration revision bump should preserve existing native binding")
+        };
         assert_eq!(preserved.hardware_revision, HARDWARE_REVISION + 1);
         assert_eq!(preserved.binding_revision, original.binding_revision + 1);
         assert_eq!(
@@ -1005,10 +1238,9 @@ mod tests {
                     [],
                 )
                 .unwrap();
-            let next_asset =
-                crate::develop_managed_inputs::read_by_hardware_id(&config, HARDWARE)
-                    .unwrap()
-                    .unwrap();
+            let next_asset = crate::develop_managed_inputs::read_by_hardware_id(&config, HARDWARE)
+                .unwrap()
+                .unwrap();
             let committed = store
                 .commit_held_for_calibration(hold, &next_asset, &preserved)
                 .unwrap();
@@ -1030,10 +1262,12 @@ mod tests {
         let mismatched = crate::develop_managed_inputs::read_by_hardware_id(&config, HARDWARE)
             .unwrap()
             .unwrap();
-        assert!(store
-            .preserve_after_calibration(&mismatched, HARDWARE_REVISION + 2)
-            .unwrap()
-            .is_none());
+        assert!(matches!(
+            store
+                .preserve_after_calibration(&mismatched, HARDWARE_REVISION + 2)
+                .unwrap(),
+            PreserveBindingOutcome::Diverged(_)
+        ));
         assert_eq!(
             store.current(&config, HARDWARE).unwrap_err().0,
             "NATIVE_BINDING_STALE"

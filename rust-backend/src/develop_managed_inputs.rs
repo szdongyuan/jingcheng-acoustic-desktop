@@ -12,7 +12,10 @@ use serde_json::{json, value::RawValue, Value};
 use sha2::{Digest, Sha256};
 use windows_sys::Win32::Globalization::{IsNormalizedString, NormalizationC};
 
-use crate::database;
+use crate::{
+    database,
+    develop_channel_workbench::{self, RangeState},
+};
 
 pub(crate) const MAX_MANAGED_INPUTS: usize = 6;
 pub(crate) const MAX_CHANNELS: u16 = 508;
@@ -89,6 +92,10 @@ pub(crate) struct FrozenCalibrationChannel {
 }
 
 impl ManagedInputAsset {
+    pub(crate) fn is_dyblue(&self) -> bool {
+        self.descriptor.hostapi_name.eq_ignore_ascii_case("dyblue")
+    }
+
     /// Project the sorted physical channel references. The caller keeps the
     /// configured WAV column order separately. This only proves calibration
     /// metadata and must be paired with a separately verified native owner.
@@ -143,11 +150,49 @@ fn calibration_required(channel: u16) -> RpcError {
     )
 }
 
-pub(crate) fn list(path: &Path) -> Result<Value> {
-    let assets = inventory(path)?;
-    Ok(json!({"source":"managed_audio_input_table","inputs":assets}))
+pub(crate) fn list_enriched(path: &Path, data: &Path) -> Result<Value> {
+    let files = develop_channel_workbench::lock(data)?;
+    let conn = database::open_device_settings(path, true).map_err(db_error)?;
+    let tx = conn.unchecked_transaction().map_err(db_error)?;
+    let assets = read_inventory(&tx)?;
+    let ranges = files.reconcile(&assets)?;
+    let inputs = assets
+        .iter()
+        .map(|asset| {
+            enrich_managed_asset(
+                &ranges,
+                asset,
+                managed_input_in_use(&tx, asset.hardware_id)?,
+            )
+        })
+        .collect::<Result<Vec<_>>>()?;
+    tx.commit().map_err(db_error)?;
+    Ok(json!({"source":"managed_audio_input_table","inputs":inputs}))
 }
 
+pub(crate) fn managed_input_in_use(conn: &Connection, hardware_id: u64) -> Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM main.test_config_table WHERE input_hardware_device_id=?1)",
+        [hardware_id as i64],
+        |row| row.get(0),
+    )
+    .map_err(db_error)
+}
+
+pub(crate) fn enrich_managed_asset(
+    ranges: &RangeState,
+    asset: &ManagedInputAsset,
+    in_use: bool,
+) -> Result<Value> {
+    let mut dto = json!(asset);
+    dto["in_use"] = json!(in_use);
+    if asset.is_dyblue() {
+        dto["dyblue_channel_ranges"] = ranges.enriched_ranges(asset)?;
+    }
+    Ok(dto)
+}
+
+#[cfg(test)]
 pub(crate) fn inventory(path: &Path) -> Result<Vec<ManagedInputAsset>> {
     let conn = database::open_device_settings(path, true).map_err(db_error)?;
     let tx = conn.unchecked_transaction().map_err(db_error)?;
@@ -156,6 +201,7 @@ pub(crate) fn inventory(path: &Path) -> Result<Vec<ManagedInputAsset>> {
     Ok(assets)
 }
 
+#[cfg(test)]
 pub(crate) fn get(path: &Path, hardware_id: i64) -> Result<Option<ManagedInputAsset>> {
     let conn = database::open_device_settings(path, true).map_err(db_error)?;
     let tx = conn.unchecked_transaction().map_err(db_error)?;
@@ -454,6 +500,7 @@ mod tests {
                 created_time TEXT NOT NULL,updated_time TEXT NOT NULL
              );
              CREATE TABLE input_hardware_table(hardware_id INTEGER PRIMARY KEY, device_name TEXT);
+             CREATE TABLE test_config_table(input_hardware_device_id INTEGER);
              INSERT INTO input_hardware_table VALUES(9007199254740993,'同号的旧表记录');",
         )
         .unwrap();
@@ -482,7 +529,7 @@ mod tests {
         let before = conn
             .pragma_query_value(None, "schema_version", |row| row.get::<_, i64>(0))
             .unwrap();
-        let dto = list(&path).unwrap();
+        let dto = list_enriched(&path, temp.path()).unwrap();
         let first = &dto["inputs"][0];
         assert_eq!(dto["source"], "managed_audio_input_table");
         assert_eq!(first["hardware_id"], HARDWARE_ID.to_string());

@@ -366,6 +366,7 @@ mod tests {
 
     fn config(sample_rate: u32) -> InputConfig {
         InputConfig {
+            dyblue: None,
             host: HostKind::Asio,
             device_id: "synthetic".into(),
             sample_rate,

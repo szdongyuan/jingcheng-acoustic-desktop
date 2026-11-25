@@ -51,6 +51,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         println!("HOST WASAPI | {} | 48000 Hz | 6 channels", device.name);
         Ok(InputConfig {
+            dyblue: None,
             host: HostKind::Wasapi,
             device_id: device.id,
             sample_rate: 48_000,

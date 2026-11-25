@@ -201,7 +201,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         println!("HOST WASAPI | {} | {} Hz | {} channels", device.name, RATE, CHANNELS);
         let config = InputConfig { host:HostKind::Wasapi, device_id:device.id, sample_rate:RATE,
-            channels:CHANNELS, max_callback_frames:8192, queue_capacity:128 };
+            channels:CHANNELS, max_callback_frames:8192, queue_capacity:128, dyblue:None };
         let mut worker = CpalCaptureWorker::open(&config, 128)?;
         worker.set_stream_generation(GENERATION)?;
         worker.set_keep_stream_open(true)?;

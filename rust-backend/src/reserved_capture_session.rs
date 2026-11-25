@@ -1097,6 +1097,7 @@ mod tests {
         .unwrap();
         ReservedCaptureSessionInput {
             input: InputConfig {
+                dyblue: None,
                 host: HostKind::Wasapi,
                 device_id: "id".into(),
                 sample_rate: 48_000,
@@ -1214,7 +1215,7 @@ mod tests {
                 record_date:"2026-11-20".into(), barcode:None, analyse_config:None },
             config, json!({}), json!({})).unwrap();
         let request = ReservedCaptureSessionInput {
-            input:InputConfig { host, device_id:"synthetic".into(), sample_rate:1_000,
+            input:InputConfig { dyblue:None, host, device_id:"synthetic".into(), sample_rate:1_000,
                 channels:2, max_callback_frames:8, queue_capacity:8 },
             database_path:database, request_id:"prestart-retirement".into(),
             manifest_json:serde_json::to_vec(&manifest).unwrap(), duration_seconds:0.004,
@@ -1239,7 +1240,7 @@ mod tests {
             LegacyMetadata { product_model:"test".into(), record_date:"2026-11-20".into(),
                 barcode:None, analyse_config:None }, json!({}), json!({}), json!({})).unwrap();
         ReservedCaptureSessionInput {
-            input: InputConfig { host, device_id:"synthetic".into(), sample_rate:1_000,
+            input: InputConfig { dyblue: None, host, device_id:"synthetic".into(), sample_rate:1_000,
                 channels:2, max_callback_frames:8, queue_capacity:8 },
             database_path:database, request_id:"early-request".into(),
             manifest_json:serde_json::to_vec(&manifest).unwrap(), duration_seconds:0.004,

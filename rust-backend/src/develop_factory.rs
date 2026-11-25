@@ -54,6 +54,7 @@ type Result<T> = std::result::Result<T, (&'static str, String)>;
 pub(crate) static PREPARATION_BARRIER: OnceLock<fn(&AtomicBool) -> Result<()>> = OnceLock::new();
 
 pub(crate) struct PreparedArm {
+    run_db: std::path::PathBuf,
     session: u64,
     stations: Vec<PreparedStation>,
     resources: Arc<RuntimeResources>,
@@ -169,7 +170,7 @@ impl PreparedArm {
             if canceled.load(Ordering::Acquire) {
                 return Err(("FACTORY_CANCELED", "工位准备已取消".into()));
             }
-            let input = input_config(station.binding())?;
+            let input = input_config(data, station.binding(), station.channel_ranges_v())?;
             let feedback = if let Some(output) = station.output() {
                 let snapshot = &station.capture().config_snapshot;
                 if check_initial_analysis_input(snapshot)? {
@@ -249,6 +250,7 @@ impl PreparedArm {
             }
         }
         Ok(Self {
+            run_db: data.join("run_v2.db"),
             session,
             stations,
             resources: Arc::clone(resources),
@@ -287,6 +289,7 @@ impl PreparedArm {
             let devices = Arc::clone(&self._devices);
             let trigger_resources = Arc::clone(&self.resources);
             let poll_resources = Arc::clone(&self.resources);
+            let run_db = self.run_db.clone();
             let feedback_state = Arc::new(std::sync::Mutex::new(StationFeedbackState {
                 journal,
                 pending: VecDeque::new(),
@@ -465,7 +468,7 @@ impl PreparedArm {
                     let mut state = poll_feedback
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    drain_pending_results(&mut state, io, stop, &poll_resources, &poll_waiting)
+                    drain_pending_results(&mut state, io, stop, &poll_resources, &poll_waiting, &run_db)
                 },
             )
             .map_err(|detail| ("FACTORY_WORKER", detail))?;
@@ -520,6 +523,7 @@ fn drain_pending_results<T: PlcTransport>(
     stop: &Arc<AtomicBool>,
     resources: &RuntimeResources,
     waiting_finish_clear: &AtomicBool,
+    run_db: &Path,
 ) -> std::result::Result<(), StationError> {
     let StationFeedbackState {
         journal,
@@ -546,6 +550,7 @@ fn drain_pending_results<T: PlcTransport>(
             item.overlapped,
             stop,
             resources,
+            run_db,
         );
         Ok((result, output.plan().expected_after_completion()[0]))
     })
@@ -666,6 +671,7 @@ fn confirm_result<T: PlcTransport>(
     overlapped: bool,
     stop: &Arc<AtomicBool>,
     resources: &RuntimeResources,
+    run_db: &Path,
 ) -> std::result::Result<(), StationError> {
     if completion.run_id != checkpoint.run_id() {
         return Err(StationError::Fault(
@@ -676,13 +682,10 @@ fn confirm_result<T: PlcTransport>(
         .protect_run_result(&completion.run_id)
         .map_err(|(_, detail)| StationError::Fault(detail))?;
     let _background = crate::runtime_resources::BackgroundIo::enter();
-    let run_db = database::configured_base_directory()
-        .join("data")
-        .join("run_v2.db");
     let stop_signal = Arc::clone(stop);
     let canceled = move || stop_signal.load(Ordering::Acquire);
     let verified = develop_plc_result::resolve(
-        &run_db,
+        run_db,
         station,
         checkpoint,
         &completion.audio_id,
@@ -1110,7 +1113,7 @@ mod tests {
         let resources = Arc::new(RuntimeResources::default());
         let mut standby = Standby::new(Arc::clone(&resources));
         standby.start_session();
-        let mut recorder = ManualRecorder::new(resources.resident_sources());
+        let mut recorder = ManualRecorder::new(resources.resident_sources(), data.clone());
         let prepared = PreparedArm::prepare(
             &configuration,
             &data,

@@ -10,13 +10,18 @@ import {
   sensitivityMvPaFromCorrectionDb,
 } from './audioReadings';
 import {
+  DYBLUE_DEFAULT_RANGE_V,
+  DYBLUE_RANGE_OPTIONS_V,
+  dyblueRangeLabel,
   exactNumber,
   protocolLabel,
   type BindingStatus,
   type ChannelRow,
   type ManagedInput,
+  type NativeBinding,
 } from './audioChannelModel';
-import { errorMessage, invoke, invokeCalibration } from './backend';
+import type { CommitPhysicalValuesResult } from './DevelopManagedInputs';
+import { errorMessage, invokeManagedHardwareReply } from './backend';
 import { CalibrationWaveform, type EnvelopePoint } from './CalibrationWaveform';
 import { chainFullScaleSpl } from './audioReadings';
 
@@ -91,7 +96,7 @@ function settingsFromRow(
   prev?: { level: '94' | '114'; frequency: string; correction: string; duration: string },
 ): CalibrationSettingsDraft {
   return {
-    voltage: cleanNumericText(row.full_scale_v_peak ?? DEFAULT_CARD_V_PEAK) || '1',
+    voltage: cleanNumericText(row.full_scale_v_peak ?? (row.protocol === 'Dyblue' ? DYBLUE_DEFAULT_RANGE_V : DEFAULT_CARD_V_PEAK)),
     sensitivity: cleanNumericText(row.sensitivity_mv_pa) || '',
     level: prev?.level ?? '94',
     frequency: prev?.frequency ?? '1000',
@@ -176,7 +181,7 @@ export function AudioCalibrationModal({
   blocked: boolean;
   canWrite: boolean;
   captureEnabled: boolean;
-  onSavePhysicalParams: (rowId: string, fullScaleVPeak: number, sensitivityMvPa: number) => Promise<void>;
+  onSavePhysicalParams: (rowId: string, fullScaleVPeak: number, sensitivityMvPa: number) => Promise<CommitPhysicalValuesResult>;
   onAppliedCapture: (rowId: string, candidateMvPa: number) => Promise<void>;
   onQuickRebind: (hardwareId: string) => Promise<void>;
   onClose: () => void;
@@ -235,7 +240,7 @@ export function AudioCalibrationModal({
     const currentId = activeJobIdRef.current ?? job?.jobId;
     if (!currentId || !isActivePhase(job?.phase)) return true;
     setCommand('cancel');
-    const reply = await invokeCalibration('devices.calibration_cancel', { job_id: currentId });
+    const reply = await invokeManagedHardwareReply('devices.calibration_cancel', { job_id: currentId });
     if (!mountedRef.current) return false;
     if (!reply.ok) {
       setCommand(null);
@@ -244,7 +249,7 @@ export function AudioCalibrationModal({
     }
     const deadline = Date.now() + 8000;
     while (Date.now() < deadline && mountedRef.current) {
-      const statusReply = await invokeCalibration('devices.calibration_status', { job_id: currentId });
+      const statusReply = await invokeManagedHardwareReply('devices.calibration_status', { job_id: currentId });
       if (!mountedRef.current) return false;
       if (statusReply.ok) {
         const snap = parseSnapshot(statusReply.value);
@@ -269,7 +274,7 @@ export function AudioCalibrationModal({
     if (!captureEnabled || !captureActive || !job?.jobId) return;
     let active = true;
     const poll = async () => {
-      const reply = await invokeCalibration('devices.calibration_status', { job_id: job.jobId });
+      const reply = await invokeManagedHardwareReply('devices.calibration_status', { job_id: job.jobId });
       if (!active || !mountedRef.current) return;
       if (reply.ok) {
         const snap = parseSnapshot(reply.value);
@@ -323,25 +328,26 @@ export function AudioCalibrationModal({
     return { levelDb: levelDb as 94 | 114, frequencyHz, levelCorrectionDb, durationS };
   };
 
-  const applyParams = async (quietIfUnchanged = false): Promise<boolean> => {
-    if (!row) return false;
+  const applyParams = async (): Promise<{ asset: ManagedInput; binding: NativeBinding | null } | null> => {
+    if (!row) return null;
     try {
       const vPeak = isFinitePositive(settings.voltage, '采集卡量程');
       const sMvPa = isFinitePositive(settings.sensitivity, '灵敏度');
       validateCaptureParams(settings);
-      if (quietIfUnchanged && !dirty) return true;
       setCommand('saveParams');
-      await onSavePhysicalParams(row.id, vPeak, sMvPa);
-      if (!mountedRef.current) return false;
-      setBaseline(settings);
-      setCommand(null);
-      return true;
-    } catch (error) {
-      if (mountedRef.current) {
-        setCommand(null);
-        setPopupError(sanitizeDeviceText(errorMessage(error)));
+      const result = await onSavePhysicalParams(row.id, vPeak, sMvPa);
+      if (!mountedRef.current) return null;
+      if (!result.ok) {
+        setPopupError(result.message);
+        return null;
       }
-      return false;
+      setBaseline(settings);
+      return result.kind === 'managed' ? { asset: result.asset, binding: result.binding } : null;
+    } catch (error) {
+      if (mountedRef.current) setPopupError(sanitizeDeviceText(errorMessage(error)));
+      return null;
+    } finally {
+      if (mountedRef.current) setCommand(null);
     }
   };
 
@@ -378,17 +384,16 @@ export function AudioCalibrationModal({
     && job.channelIndex === row.physical_channel - 1;
 
   const startCapture = async (purpose: Purpose) => {
-    if (blocked || command !== null || captureActive) return;
+    if (!captureEnabled || blocked || command !== null || captureActive) return;
     try {
       if (!row.enabled || !asset || !activeBinding) {
         throw new Error('请先在表格中选择系统设备并确认通道已启用');
       }
       const captureParams = validateCaptureParams(settings);
-      if (dirty) {
-        const ok = await applyParams(false);
-        if (!ok || !mountedRef.current) return;
-      }
-      if (purpose === 'test' && validSensitivity === null) {
+      const target = dirty ? await applyParams() : { asset, binding: activeBinding };
+      if (!target || !mountedRef.current) return;
+      if (!target.binding) throw new Error('请重新确认设备绑定后再开始录制');
+      if (purpose === 'test' && !dirty && validSensitivity === null) {
         throw new Error('缺少有效灵敏度或量程，请先校准');
       }
       const bytes = globalThis.crypto.getRandomValues(new Uint8Array(16));
@@ -400,14 +405,14 @@ export function AudioCalibrationModal({
       setJobPurpose(purpose);
       setJobDurationS(captureParams.durationS);
       setCommand('start');
-      const reply = await invokeCalibration('devices.calibration_start', {
+      const reply = await invokeManagedHardwareReply('devices.calibration_start', {
         job_id: jobId,
-        hardware_id: asset.hardware_id,
+        hardware_id: target.asset.hardware_id,
         channel_index: row.physical_channel - 1,
         reference_db: captureParams.levelDb,
-        expected_hardware_revision: asset.hardware_revision,
-        expected_calibration_revision: asset.calibration_revision,
-        expected_binding_revision: activeBinding.binding_revision,
+        expected_hardware_revision: target.asset.hardware_revision,
+        expected_calibration_revision: target.asset.calibration_revision,
+        expected_binding_revision: target.binding.binding_revision,
         duration_s: captureParams.durationS,
         level_correction_db: captureParams.levelCorrectionDb,
         frequency_hz: captureParams.frequencyHz,
@@ -442,7 +447,7 @@ export function AudioCalibrationModal({
     setCommand('apply');
     setPopupError('');
     try {
-      const reply = await invokeCalibration('devices.calibration_apply', { job_id: job.jobId });
+      const reply = await invokeManagedHardwareReply('devices.calibration_apply', { job_id: job.jobId });
       if (!mountedRef.current) return;
       if (!reply.ok) {
         setPopupError(sanitizeDeviceText(reply.error.message));
@@ -608,13 +613,21 @@ export function AudioCalibrationModal({
               <div className="calibration-fields">
                 <label className="calibration-field">
                   <span className="calibration-field-label">采集卡量程 <span className="calibration-unit">Vpeak</span></span>
-                  <input
+                  {row.protocol === 'Dyblue' ? (
+                    <select aria-label="采集卡量程" value={settings.voltage}
+                      onChange={event => setSettings({ ...settings, voltage: event.target.value })}>
+                      {!DYBLUE_RANGE_OPTIONS_V.some(range => String(range) === settings.voltage) && (
+                        <option value={settings.voltage} disabled>{settings.voltage} V（待核对）</option>
+                      )}
+                      {DYBLUE_RANGE_OPTIONS_V.map(range => <option key={range} value={range}>{dyblueRangeLabel(range)}</option>)}
+                    </select>
+                  ) : <input
                     aria-label="采集卡量程"
                     type="number"
                     step="any"
                     value={settings.voltage}
                     onChange={event => setSettings({ ...settings, voltage: event.target.value })}
-                  />
+                  />}
                 </label>
                 <label className="calibration-field">
                   <span className="calibration-field-label">灵敏度 <span className="calibration-unit">mV/Pa</span></span>
@@ -722,7 +735,7 @@ export function AudioCalibrationModal({
                   type="button"
                   className="primary"
                   disabled={locked || !canWrite}
-                  onClick={() => void applyParams(false)}
+                  onClick={() => void applyParams()}
                 >
                   {command === 'saveParams' ? '保存中…' : '应用参数'}
                 </button>

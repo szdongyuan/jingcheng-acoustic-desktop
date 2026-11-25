@@ -95,6 +95,7 @@ mod tests {
 
     fn input() -> InputConfig {
         InputConfig {
+            dyblue: None,
             host: HostKind::Asio,
             device_id: "asio:recording".into(),
             sample_rate: 48_000,

@@ -258,6 +258,12 @@ impl ResidentFleet {
                     let entry = &sources[pos];
                     config.sample_rate == entry.config.sample_rate
                         && config.channels == entry.config.channels
+                        && match (&config.dyblue, &entry.config.dyblue) {
+                            (Some(new), Some(old)) => new.channel_ranges_v == old.channel_ranges_v
+                                && new.endpoints == old.endpoints,
+                            (None, None) => true,
+                            _ => false,
+                        }
                         && sample_formats == entry.sample_formats
                 };
                 if !format_matches {
@@ -270,7 +276,11 @@ impl ResidentFleet {
                     if in_use {
                         return Err((
                             "CAPTURE_SOURCE_FORMAT",
-                            "同一输入设备的驻留采样格式已改变".into(),
+                            if config.dyblue.is_some() {
+                                "同一网口设备的驻留采样格式、量程或地址已改变".into()
+                            } else {
+                                "同一输入设备的驻留采样格式已改变".into()
+                            },
                         ));
                     }
                     sources[pos].handle.state.retire();
@@ -1252,6 +1262,7 @@ mod tests {
             .source(
                 &data,
                 &InputConfig {
+                    dyblue: None,
                     host: HostKind::Wasapi,
                     device_id: device.id,
                     sample_rate: 48_000,
@@ -1420,6 +1431,7 @@ mod tests {
     fn idle_mismatched_format_source_is_retired_and_replaced_without_restart() {
         let fleet = ResidentFleet::default();
         let old_config = InputConfig {
+            dyblue: None,
             host: jingchen_backend::cpal_input::HostKind::Wasapi,
             device_id: "device-1".into(),
             sample_rate: 44_100,
@@ -1428,6 +1440,7 @@ mod tests {
             queue_capacity: 32,
         };
         let new_config = InputConfig {
+            dyblue: None,
             sample_rate: 48_000,
             channels: 4,
             ..old_config.clone()
@@ -1533,6 +1546,7 @@ mod tests {
         let fleet = ResidentFleet::default();
         let make_entry = |device_id: &str| {
             let config = InputConfig {
+                dyblue: None,
                 host: jingchen_backend::cpal_input::HostKind::Wasapi,
                 device_id: device_id.into(),
                 sample_rate: 48_000,

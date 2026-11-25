@@ -7,18 +7,25 @@ import {
   sensitivityMvPaFromCorrectionDb,
 } from './audioReadings';
 
-export type InputHost = 'Wasapi' | 'Asio';
+export type InputHost = 'Wasapi' | 'Asio' | 'Dyblue';
 export type InputFormat = { channels: number; min_sample_rate: number; max_sample_rate: number; sample_format: string };
 export type InputDevice = { host: InputHost; id: string; name: string; formats: InputFormat[] };
 export type ManagedChannel = { channel_index: number; trusted: boolean; correction_db: number | null };
-export type ManagedInput = {
+export type ManagedInputAsset = {
   hardware_id: string;
   hardware_revision: string;
   calibration_revision: string;
   alias: string;
   descriptor: { device_name: string; hostapi_name: string; sample_rate_hz: number; input_channels: number };
   calibration: { channels: ManagedChannel[] };
+  in_use?: boolean;
+  dyblue_channel_ranges?: (ManagedChannel & {
+    full_scale_v_peak: number;
+    channel_calibration_revision: number;
+    workbench_conflict?: boolean;
+  })[];
 };
+export type ManagedInput = ManagedInputAsset;
 export type NativeBinding = {
   hardware_id: string;
   hardware_revision: string;
@@ -67,6 +74,10 @@ export const SUPPORTED_FORMATS = new Set(['F32', 'F64', 'I8', 'I16', 'I24', 'I32
 export const STANDARD_SAMPLE_RATES = [
   8000, 11025, 16000, 22050, 32000, 44100, 48000, 88200, 96000, 176400, 192000, 352800, 384000,
 ];
+export const DYBLUE_RANGE_OPTIONS_V = [10, 5, 2.5, 1, 0.5, 0.1, 0.02] as const;
+export const DYBLUE_DEFAULT_RANGE_V = 10;
+export const DYBLUE_DEFAULT_SAMPLE_RATE = 51200;
+export const DYBLUE_SAMPLE_RATES = [8000, 12800, 16000, 20480, 25600, 32000, 44100, 48000, 51200, 96000, 102400] as const;
 export const WORKBENCH_STORAGE_KEY = 'jc-develop-channel-workbench:v1';
 
 export function emptyWorkbench(): WorkbenchDocument {
@@ -80,11 +91,22 @@ export function exactNumber(value: unknown): value is string {
 export function savedHost(name: string): InputHost | null {
   if (name === 'Windows WASAPI') return 'Wasapi';
   if (name === 'ASIO') return 'Asio';
+  if (name === 'dyblue') return 'Dyblue';
   return null;
 }
 
 export function protocolLabel(host: InputHost): string {
-  return host === 'Wasapi' ? 'WASAPI' : 'ASIO';
+  return host === 'Dyblue' ? 'dyblue' : host === 'Wasapi' ? 'WASAPI' : 'ASIO';
+}
+
+export function dyblueRangeLabel(volts: number): string {
+  return volts >= 1 ? `±${volts} V` : `±${volts * 1000} mV`;
+}
+
+export function authoritativeRangeVForAssetChannel(asset: ManagedInput, channelIndex: number, fallback?: number): number {
+  return savedHost(asset.descriptor.hostapi_name) === 'Dyblue'
+    ? asset.dyblue_channel_ranges?.find(ch => ch.channel_index === channelIndex)?.full_scale_v_peak ?? DYBLUE_DEFAULT_RANGE_V
+    : fallback ?? DEFAULT_CARD_V_PEAK;
 }
 
 export function supportedFormatsOf(device: InputDevice | undefined): InputFormat[] {
@@ -101,11 +123,9 @@ export function maxChannelsFor(device: InputDevice | undefined, rate: number | n
 export function supportedRatesForDevice(device: InputDevice | undefined, physicalChannel: number): number[] {
   const formats = supportedFormatsOf(device).filter(format => format.channels >= physicalChannel);
   if (!formats.length) return [];
-  const candidates = new Set(STANDARD_SAMPLE_RATES);
-  for (const format of formats) {
-    candidates.add(format.min_sample_rate);
-    candidates.add(format.max_sample_rate);
-  }
+  const candidates = device?.host === 'Dyblue' ? DYBLUE_SAMPLE_RATES : new Set([
+    ...STANDARD_SAMPLE_RATES, ...formats.flatMap(format => [format.min_sample_rate, format.max_sample_rate]),
+  ]);
   return [...candidates]
     .filter(rate => formats.some(format => format.min_sample_rate <= rate && rate <= format.max_sample_rate))
     .sort((a, b) => a - b);
@@ -166,9 +186,9 @@ export function parseWorkbenchDocument(raw: unknown): WorkbenchDocument {
     if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
     const row = item as Record<string, unknown>;
     if (typeof row.id !== 'string' || !row.id) continue;
-    const protocol: InputHost = row.protocol === 'Asio' ? 'Asio' : 'Wasapi';
+    const protocol: InputHost = row.protocol === 'Dyblue' || row.protocol === 'Asio' ? row.protocol : 'Wasapi';
     const fullScale = typeof row.full_scale_v_peak === 'number' && Number.isFinite(row.full_scale_v_peak) && row.full_scale_v_peak > 0
-      ? row.full_scale_v_peak : DEFAULT_CARD_V_PEAK;
+      ? row.full_scale_v_peak : protocol === 'Dyblue' ? DYBLUE_DEFAULT_RANGE_V : DEFAULT_CARD_V_PEAK;
     const sensitivity = typeof row.sensitivity_mv_pa === 'number' && Number.isFinite(row.sensitivity_mv_pa) && row.sensitivity_mv_pa > 0
       ? row.sensitivity_mv_pa
       : row.sensitivity_mv_pa === null ? null : DEFAULT_SENSITIVITY_MV_PA;
@@ -201,7 +221,8 @@ export function reconcileWorkbench(
   doc: WorkbenchDocument,
   inventory: ManagedInput[],
   bindings: Record<string, BindingStatus>,
-): { doc: WorkbenchDocument; changed: boolean } {
+): { doc: WorkbenchDocument; changed: boolean; hasConflict: boolean } {
+  const hasConflict = inventory.some(asset => asset.dyblue_channel_ranges?.some(ch => ch.workbench_conflict));
   const byHardwareId = new Map(inventory.map(item => [item.hardware_id, item]));
   let changed = false;
   const knownSet = new Set(doc.known_hardware_ids);
@@ -223,7 +244,9 @@ export function reconcileWorkbench(
     const nextProtocol = savedHost(asset.descriptor.hostapi_name) ?? row.protocol;
     const nextChannel = Math.max(1, Math.min(asset.descriptor.input_channels, row.physical_channel));
     const channelData = asset.calibration?.channels?.find(ch => ch.channel_index === nextChannel - 1);
-    const vPeak = row.full_scale_v_peak ?? DEFAULT_CARD_V_PEAK;
+    if (asset.dyblue_channel_ranges?.some(ch => ch.workbench_conflict
+      && (ch.channel_index === row.physical_channel - 1 || ch.channel_index === nextChannel - 1))) return row;
+    const vPeak = authoritativeRangeVForAssetChannel(asset, nextChannel - 1, row.full_scale_v_peak ?? undefined);
     let nextSensitivity = row.sensitivity_mv_pa ?? DEFAULT_SENSITIVITY_MV_PA;
     let nextSource = row.calibration_source;
     if (channelData?.trusted && channelData.correction_db != null) {
@@ -243,7 +266,9 @@ export function reconcileWorkbench(
     const nextDeviceId = binding?.device_id ?? row.device_id;
     const nextDeviceName = binding?.device_name ?? asset.descriptor.device_name;
     if (
-      nextProtocol !== row.protocol
+      vPeak !== row.full_scale_v_peak
+      || nextSensitivity !== row.sensitivity_mv_pa
+      || nextProtocol !== row.protocol
       || nextChannel !== row.physical_channel
       || asset.descriptor.sample_rate_hz !== row.sample_rate
       || nextDeviceId !== row.device_id
@@ -281,8 +306,9 @@ export function reconcileWorkbench(
         }));
     const singleChannel = channels.length === 1;
     for (const ch of channels) {
+      const vPeak = authoritativeRangeVForAssetChannel(asset, ch.channel_index);
       const computed = ch.trusted && ch.correction_db != null
-        ? sensitivityMvPaFromCorrectionDb(ch.correction_db, DEFAULT_CARD_V_PEAK)
+        ? sensitivityMvPaFromCorrectionDb(ch.correction_db, vPeak)
         : null;
       nextRows.push({
         id: globalThis.crypto?.randomUUID?.() ?? `row-${asset.hardware_id}-${ch.channel_index}-${Date.now()}`,
@@ -294,7 +320,7 @@ export function reconcileWorkbench(
         device_name: binding?.device_name ?? asset.descriptor.device_name,
         physical_channel: ch.channel_index + 1,
         sample_rate: asset.descriptor.sample_rate_hz,
-        full_scale_v_peak: DEFAULT_CARD_V_PEAK,
+        full_scale_v_peak: vPeak,
         sensitivity_mv_pa: computed ?? DEFAULT_SENSITIVITY_MV_PA,
         calibration_source: computed != null ? 'manual' : null,
         last_calibrated_at_ms: null,
@@ -310,6 +336,7 @@ export function reconcileWorkbench(
       rows: nextRows,
     },
     changed,
+    hasConflict,
   };
 }
 

@@ -367,7 +367,8 @@ export function DevicesPage({ status, role, factoryLocked = false, section = 'al
       </div>;
     }
     const nativeBindingSupported = status?.capabilities?.develop_native_input_binding === true;
-    const canWriteManaged = status?.capabilities?.develop_managed_input_write === true;
+    const workbenchSupported = status?.capabilities?.develop_channel_workbench === true;
+    const canWriteManaged = canMaintainHardware && status?.capabilities?.develop_managed_input_write === true;
     return <div className="develop-hardware-shell">
       <DevelopManagedInputs
         supported={nativeBindingSupported}
@@ -376,8 +377,8 @@ export function DevicesPage({ status, role, factoryLocked = false, section = 'al
         refresh={revision}
         canWrite={canWriteManaged}
         canRemove={status?.capabilities?.develop_managed_input_remove === true}
-        workbenchSupported={status?.capabilities?.develop_channel_workbench === true}
-        calibrationCaptureEnabled={developCalibrationCaptureEnabled}
+        workbenchSupported={workbenchSupported}
+        calibrationCaptureEnabled={workbenchSupported && developCalibrationCaptureEnabled}
         onBusyChange={setNativeBindingBusy}
         onRetry={reloadDevices}
       />

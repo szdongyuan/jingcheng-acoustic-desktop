@@ -54,6 +54,30 @@
   flex-wrap: wrap;
 }
 
+.dyblue-endpoints-modal {
+  width: min(640px, calc(100vw - 32px));
+}
+
+.dyblue-endpoints-list {
+  display: grid;
+  gap: 8px;
+  max-height: 55vh;
+  overflow: auto;
+  margin-bottom: 8px;
+}
+
+.dyblue-endpoint-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(5rem, 7rem) auto;
+  align-items: end;
+  gap: 8px;
+}
+
+.dyblue-endpoint-row input {
+  min-width: 0;
+  width: 100%;
+}
+
 .audio-table-scroll {
   flex: 1;
   min-height: 0;

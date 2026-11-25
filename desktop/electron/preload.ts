@@ -13,6 +13,13 @@ const manualCaptureMethods = new Set(["test.start_manual", "test.start_scan", "t
 const calibrationMethods = new Set([
   "devices.calibration_start", "devices.calibration_status", "devices.calibration_cancel", "devices.calibration_apply",
 ]);
+const managedHardwareMethods = new Set([
+  'devices.managed_inputs', 'devices.register_managed_input', 'devices.rename_managed_input',
+  'devices.remove_managed_input', 'devices.save_managed_calibration', 'devices.native_binding',
+  'devices.bind_native_input', 'devices.enumerate', 'devices.channel_workbench_get',
+  'devices.channel_workbench_save', 'devices.dyblue_endpoints_get', 'devices.dyblue_endpoints_save',
+  ...calibrationMethods,
+]);
 const factoryMethods = new Set(["factory.status", "factory.arm", "factory.disarm"]);
 const plcSettingsMethods = new Set([
   "plc.profiles", "plc.profile_status", "plc.save_profile", "plc.delete_profile", "plc.link_status", "plc.set_link", "config.plc_status", "config.update_plc",
@@ -83,6 +90,20 @@ contextBridge.exposeInMainWorld("backend", {
       return { ok: false, error: { code: "INVALID_REQUEST", message: "无效的录音校准操作", requestMayHaveBeenSent: false } };
     }
     return ipcRenderer.invoke("backend:invoke", method, params);
+  },
+  async invokeManagedHardware(method: string, params: unknown = {}): Promise<Reply> {
+    if (!managedHardwareMethods.has(method)) {
+      return { ok: false, error: { code: 'INVALID_REQUEST', message: '无效的采集硬件操作', requestMayHaveBeenSent: false } };
+    }
+    try {
+      const reply: Reply = await ipcRenderer.invoke('backend:invoke', method, params);
+      if (reply.ok) return reply;
+      return { ok: false, error: { ...reply.error,
+        requestMayHaveBeenSent: reply.error.requestMayHaveBeenSent ?? false } };
+    } catch (error) {
+      return { ok: false, error: { code: 'BRIDGE_UNCERTAIN',
+        message: error instanceof Error ? error.message : String(error), requestMayHaveBeenSent: true } };
+    }
   },
   async invokeFactory(method: string, params: unknown = {}): Promise<Reply> {
     if (!factoryMethods.has(method)) {

@@ -18,7 +18,7 @@ use rusqlite::{Connection, Transaction};
 use serde_json::{Map, Value};
 
 use crate::develop_capture_plan::CapturePlan;
-use crate::develop_native_binding::{NativeBinding, NativeBindingStore};
+use crate::develop_native_binding::NativeBinding;
 use crate::develop_plc_output_plan::{DeclaredOutputContract, FrozenPlcOutput};
 use crate::develop_plc_trigger_input::{
     FrozenPlcInput, ObservedWorkorder, StartObservation, TriggerReader,
@@ -57,6 +57,7 @@ pub(crate) struct StationPlan {
     plc: FrozenPlcInput,
     capture: CapturePlan,
     binding: NativeBinding,
+    channel_ranges_v: Option<Vec<f64>>,
     output: Option<StationOutput>,
 }
 
@@ -101,10 +102,26 @@ impl StationPlanSet {
         binding_path: &Path,
         selection: &[StationSelection],
     ) -> Result<Self> {
-        let store = NativeBindingStore::new(binding_path);
-        Self::load_with(config, selection, |tx, hardware_id| {
-            store.current(tx, hardware_id)
-        })
+        let data = binding_path.parent().ok_or_else(|| invalid("缺少采集硬件配置目录"))?;
+        let files = crate::develop_channel_workbench::lock(data)?;
+        let mut by_hardware = BTreeMap::new();
+        let mut plans = Self::load_with(config, selection, |tx, hardware_id| {
+            let (binding, ranges) = files.binding_and_ranges(tx, hardware_id)?;
+            by_hardware.insert(hardware_id as u64, ranges);
+            Ok(binding)
+        })?;
+        let mut source_ranges = BTreeMap::new();
+        for station in &mut plans.stations {
+            station.channel_ranges_v = by_hardware[&station.binding.hardware_id].clone();
+            if let Some(ranges) = &station.channel_ranges_v {
+                if let Some(prior) = source_ranges.insert(station.binding.device_id.clone(), ranges.clone()) {
+                    if prior != *ranges {
+                        return Err(("WORKBENCH_RANGE_CONFLICT", "同一网口设备的工位量程不一致".into()));
+                    }
+                }
+            }
+        }
+        Ok(plans)
     }
 
     fn load_with(
@@ -181,6 +198,7 @@ impl StationPlanSet {
                 plc,
                 capture,
                 binding,
+                channel_ranges_v: None,
                 output,
             });
         }
@@ -211,6 +229,9 @@ impl StationPlan {
     }
     pub(crate) fn binding(&self) -> &NativeBinding {
         &self.binding
+    }
+    pub(crate) fn channel_ranges_v(&self) -> Option<Vec<f64>> {
+        self.channel_ranges_v.clone()
     }
     pub(crate) fn output(&self) -> Option<&StationOutput> {
         self.output.as_ref()
@@ -403,7 +424,9 @@ fn validate_source_pair(first: &NativeBinding, second: &NativeBinding) -> Result
             "CAPTURE_SOURCE_CONFLICT",
             "当前 ASIO 输入不能与其他设备同时驻留".into(),
         ));
-    } else if first.host == second.host && first.device_id.eq_ignore_ascii_case(&second.device_id) {
+    } else if first.host == HostKind::Wasapi && second.host == HostKind::Wasapi
+        && first.device_id.eq_ignore_ascii_case(&second.device_id)
+    {
         return Err((
             "CAPTURE_SOURCE_CONFLICT",
             "输入设备编号仅大小写不同，无法建立独立驻留源".into(),
@@ -763,6 +786,99 @@ mod tests {
     }
 
     #[test]
+    fn dyblue_load_resolves_persisted_station_range_and_rejects_mismatch() {
+        use crate::develop_native_binding::{BindNativeInput, NativeBindingStore};
+        use jingchen_backend::cpal_input::{InputDevice, InputFormat};
+        use std::fs;
+
+        let data = tempfile::tempdir().unwrap();
+        let conn = Connection::open(data.path().join("settings.db")).unwrap();
+        install_fixture(&conn);
+        conn.execute(
+            "UPDATE managed_audio_input_table SET descriptor_hostapi_name='dyblue',
+                descriptor_input_channels=1, calibration_json=?1 WHERE hardware_id=31",
+            [r#"{"version":1,"channels":[{"channel_index":0,"trusted":true,"channel_calibration_revision":1,"correction_db":0.0}]}"#],
+        )
+        .unwrap();
+        conn.execute_batch(
+            "UPDATE test_config_table SET selected_channels='[0]' WHERE config_id=1;
+             DELETE FROM channel_config_table WHERE config_id=1 AND channel_index=1;",
+        )
+        .unwrap();
+
+        let binding_path = data.path().join("develop_cpal_bindings.db");
+        let endpoint = InputDevice {
+            host: HostKind::Dyblue,
+            id: "dyblue:station-fixture".into(),
+            name: "Dyblue station fixture".into(),
+            formats: vec![InputFormat {
+                channels: 1,
+                min_sample_rate: 4_000,
+                max_sample_rate: 102_400,
+                sample_format: "F32".into(),
+            }],
+        };
+        let request = BindNativeInput {
+            hardware_id: 31,
+            expected_hardware_revision: 2,
+            expected_binding_revision: None,
+            host: endpoint.host,
+            device_id: endpoint.id.clone(),
+        };
+        let saved_binding = NativeBindingStore::new(&binding_path)
+            .bind(&conn, &request, &[endpoint])
+            .unwrap();
+        let schema_version = Connection::open(&binding_path)
+            .unwrap()
+            .pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))
+            .unwrap();
+        assert_eq!(schema_version, 2);
+        fs::write(
+            data.path().join("develop_dyblue_channel_ranges.json"),
+            json!({"version":1,"assets":{"31":{"channels":[{
+                "channel_index":0,"full_scale_v_peak":2.5,"trusted":true,
+                "correction_db":0.0,"channel_calibration_revision":1,"pending_update":null
+            }]}}}).to_string(),
+        )
+        .unwrap();
+        let write_workbench = |range| {
+            fs::write(
+                data.path().join("develop_channel_workbench.json"),
+                json!({"version":1,"known_hardware_ids":["31"],"rows":[{
+                    "hardware_id":"31","physical_channel":1,"full_scale_v_peak":range
+                }]}).to_string(),
+            )
+            .unwrap();
+        };
+        write_workbench(2.5);
+        let selection = selections(&[1]);
+        let stations = StationPlanSet::load(&conn, &binding_path, &selection)
+            .unwrap()
+            .into_stations();
+        let [station] = stations.as_slice() else {
+            panic!("expected exactly one station");
+        };
+        assert_eq!(station.binding(), &saved_binding);
+        assert_eq!(station.channel_ranges_v(), Some(vec![2.5]));
+
+        write_workbench(5.0);
+        let Err((code, _)) = StationPlanSet::load(&conn, &binding_path, &selection) else {
+            panic!("station preflight admitted a stale workbench range");
+        };
+        assert_eq!(code, "DYBLUE_RANGE_MISMATCH");
+    }
+
+    #[test]
+    fn dyblue_distinct_machine_ids_coexist_with_dyblue_or_wasapi_but_not_asio() {
+        let network = binding(31, HostKind::Dyblue, "dyblue:Card");
+        let other = binding(32, HostKind::Dyblue, "dyblue:card");
+        assert!(validate_source_pair(&network, &other).is_ok());
+        assert!(validate_source_pair(&network, &binding(32, HostKind::Wasapi, "wasapi-endpoint")).is_ok());
+        assert_eq!(validate_source_pair(&network, &binding(32, HostKind::Asio, "asio")).unwrap_err().0,
+            "CAPTURE_SOURCE_CONFLICT");
+    }
+
+    #[test]
     fn only_compatible_sources_can_share_or_coexist() {
         let base = binding(31, HostKind::Wasapi, "endpoint-A");
         assert!(validate_source_pair(&base, &binding(32, HostKind::Wasapi, "endpoint-A")).is_ok());
@@ -843,6 +959,8 @@ mod tests {
             .with_workorder(&reader, &observation, &order, generation)
             .unwrap();
         assert_eq!(conn.total_changes(), before);
+        assert_eq!(&run.plc, station.plc());
+        assert_eq!(&run.binding, station.binding());
         assert_eq!(
             run.capture.config_snapshot["config"]["config_name"],
             "工位 A"

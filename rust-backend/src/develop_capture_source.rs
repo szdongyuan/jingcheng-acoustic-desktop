@@ -361,6 +361,7 @@ mod tests {
 
     fn synthetic_source() -> FreshCaptureSource {
         let config = InputConfig {
+            dyblue: None,
             host: HostKind::Wasapi,
             device_id: "synthetic".into(),
             sample_rate: 48_000,

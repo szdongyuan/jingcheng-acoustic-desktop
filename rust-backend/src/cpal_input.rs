@@ -1,7 +1,8 @@
-//! CPAL WASAPI/ASIO input. The audio callback only copies into a bounded,
+//! WASAPI, ASIO and dyblue input. The audio callback only copies into a bounded,
 //! preallocated queue; persistence and IPC belong on other threads.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
@@ -14,6 +15,11 @@ use crate::audio::AudioBlock;
 use crate::audio_output::OutputRoute;
 use crate::audio_process_lease::{AudioLeaseError, AudioProcessLease, WasapiMonitorPermit};
 use crate::capture_worker::{LiveMonitorControl, LiveMonitorReceiver};
+use crate::dyblue_input::{DyblueStream, DyblueTeardownReport};
+use crate::dyblue_protocol::{
+    probe_endpoints_detailed, DyblueEndpoint, DYBLUE_OPEN_TIMEOUT, DYBLUE_SAMPLE_RATE_MAX,
+    DYBLUE_SAMPLE_RATE_MIN,
+};
 
 mod asio_monitor;
 pub(crate) mod asio_owner;
@@ -28,12 +34,14 @@ const MAX_INPUT_POOL_BYTES: usize = 512 * 1024 * 1024;
 pub enum HostKind {
     Wasapi,
     Asio,
+    Dyblue,
 }
 
 impl HostKind {
     pub(crate) fn cpal_id(self) -> Result<cpal::HostId, String> {
         match self {
             Self::Wasapi => Ok(cpal::HostId::Wasapi),
+            Self::Dyblue => Err("dyblue 不使用 CPAL 驱动".into()),
             Self::Asio => {
                 #[cfg(feature = "asio")]
                 {
@@ -80,6 +88,25 @@ pub fn enumerate(host_kind: HostKind) -> Result<Vec<InputDevice>, String> {
     enumerate_native(host_kind, host_id)
 }
 
+/// Scan explicit TCP endpoints without acquiring or preparing a native driver.
+pub fn enumerate_dyblue(endpoints: &[DyblueEndpoint]) -> Vec<InputDevice> {
+    probe_endpoints_detailed(endpoints, Instant::now() + DYBLUE_OPEN_TIMEOUT)
+        .unique
+        .into_iter()
+        .map(|(id, card)| InputDevice {
+            host: HostKind::Dyblue,
+            id: format!("dyblue:{id}"),
+            name: format!("{} ({})", card.model, card.endpoint),
+            formats: vec![InputFormat {
+                channels: card.channels,
+                min_sample_rate: DYBLUE_SAMPLE_RATE_MIN,
+                max_sample_rate: DYBLUE_SAMPLE_RATE_MAX,
+                sample_format: "F32".into(),
+            }],
+        })
+        .collect()
+}
+
 fn enumerate_native(host_kind: HostKind, host_id: cpal::HostId) -> Result<Vec<InputDevice>, String> {
     let host = cpal::host_from_id(host_id).map_err(|e| e.to_string())?;
     let devices = host.input_devices().map_err(|e| e.to_string())?;
@@ -112,15 +139,24 @@ fn enumerate_native(host_kind: HostKind, host_id: cpal::HostId) -> Result<Vec<In
 }
 
 #[derive(Debug, Clone)]
+pub struct DyblueOpenConfig {
+    pub channels: u16,
+    pub sample_rate: u32,
+    pub channel_ranges_v: Vec<f64>,
+    pub endpoints: Vec<DyblueEndpoint>,
+}
+
+#[derive(Debug, Clone)]
 pub struct InputConfig {
     pub host: HostKind,
     pub device_id: String,
     pub sample_rate: u32,
     pub channels: u16,
-    /// Maximum frames per CPAL callback. Larger blocks fault, never truncate.
+    /// Maximum frames per input callback. Larger blocks fault, never truncate.
     pub max_callback_frames: usize,
     /// Count of preallocated blocks available to the nonblocking callback.
     pub queue_capacity: usize,
+    pub dyblue: Option<DyblueOpenConfig>,
 }
 
 impl InputConfig {
@@ -206,7 +242,7 @@ struct Chunk {
     wasapi_qpc_diagnostic: Option<WasapiQpcDiagnostic>,
 }
 
-struct Shared {
+pub(crate) struct Shared {
     free: ArrayQueue<Chunk>,
     ready: ArrayQueue<Chunk>,
     channels: usize,
@@ -214,6 +250,7 @@ struct Shared {
     positive_full_scale: f32,
     capture_clock_supported: bool,
     next_sample: AtomicU64,
+    dyblue_clean_prefix: Option<AtomicU64>,
     // Registered data callbacks. MAX is a permanent saturation/fault
     // sentinel; it is never decremented or treated as a quiescent stream.
     callback_active: AtomicUsize,
@@ -294,6 +331,7 @@ impl Shared {
             // evidence for a trigger-aligned production result.
             capture_clock_supported: config.host == HostKind::Wasapi,
             next_sample: AtomicU64::new(0),
+            dyblue_clean_prefix: (config.host == HostKind::Dyblue).then(|| AtomicU64::new(0)),
             callback_active: AtomicUsize::new(0),
             fault: AtomicU8::new(0),
             origin: Instant::now(),
@@ -305,7 +343,15 @@ impl Shared {
         })
     }
 
-    fn fail(&self, fault: InputFault) {
+    pub(crate) fn request_stop(&self) {
+        self.stop_requested.store(true, Ordering::SeqCst);
+    }
+
+    pub(crate) fn stop_requested(&self) -> bool {
+        self.stop_requested.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn fail(&self, fault: InputFault) {
         let _ = self
             .fault
             .compare_exchange(0, fault as u8, Ordering::AcqRel, Ordering::Acquire);
@@ -351,7 +397,7 @@ impl Shared {
         inspect().is_some()
     }
 
-    fn check_callback_quiescence(&self, native_quiescent: bool) -> bool {
+    pub(crate) fn check_callback_quiescence(&self, native_quiescent: bool) -> bool {
         if native_quiescent && self.callback_active.load(Ordering::SeqCst) != 0 {
             // The vendored backend promised its callbacks had retired, while
             // an application callback is still active. Even if it later
@@ -433,33 +479,35 @@ impl Shared {
         capture_delay: Option<f64>,
         wasapi_qpc_diagnostic: Option<WasapiQpcDiagnostic>,
         before_enqueue: F,
-    ) where f32: FromSample<T> {
+    ) -> Option<u64> where f32: FromSample<T> {
         if !self.started_capture.load(Ordering::Acquire)
-            || self.stop_requested.load(Ordering::SeqCst)
-            || !self.note_callback()
+            || self.stop_requested()
+            || (self.dyblue_clean_prefix.is_none() && !self.note_callback())
             || self.fault.load(Ordering::Acquire) != 0
             || self.backend_faults() != 0
         {
-            return;
+            return None;
         }
         let callback_time = self.origin.elapsed().as_secs_f64();
         if data.is_empty() || data.len() % self.channels != 0 {
             self.fail(InputFault::InvalidCallback);
-            return;
+            return None;
         }
         let frames = data.len() / self.channels;
         if frames > self.max_frames {
             self.fail(InputFault::CallbackTooLarge);
-            return;
+            return None;
         }
         let start = self.next_sample.load(Ordering::Relaxed);
         let Some(end) = start.checked_add(frames as u64) else {
             self.fail(InputFault::SampleIndexOverflow);
-            return;
+            return None;
         };
         let Some(mut chunk) = self.free.pop() else {
-            self.fail(InputFault::QueueFull);
-            return;
+            if self.dyblue_clean_prefix.is_none() || !self.stop_requested() {
+                self.fail(InputFault::QueueFull);
+            }
+            return None;
         };
         for (output, input) in chunk.samples[..data.len()].iter_mut().zip(data.iter()) {
             *output = f32::from_sample(*input);
@@ -477,15 +525,22 @@ impl Shared {
         };
         if self.fault.load(Ordering::Acquire) != 0 || self.backend_faults() != 0 {
             let _ = self.free.push(chunk);
-            return;
+            return None;
         }
         before_enqueue();
+        if self.dyblue_clean_prefix.is_some() && self.stop_requested() {
+            let _ = self.free.push(chunk);
+            return None;
+        }
         if let Err(chunk) = self.ready.push(chunk) {
             let _ = self.free.push(chunk);
             self.fail(InputFault::QueueFull);
-            return;
+            return None;
         }
         self.next_sample.store(end, Ordering::Release);
+        if let Some(prefix) = &self.dyblue_clean_prefix {
+            prefix.store(end, Ordering::Release);
+        }
         // Advance clean prefix after this exact block was accepted by our queue
         // and the backend confirms contiguous period/release integrity.
         if self
@@ -496,6 +551,21 @@ impl Shared {
         {
             self.fail(InputFault::InvalidCallback);
         }
+        Some(end)
+    }
+
+    pub(crate) fn accept_dyblue_callback(&self, data: &[f32]) -> bool {
+        let Some(mut guard) = self.enter_callback(|| {}) else { return false; };
+        let accepted = self.accept_callback(data, None, None, || {}).is_some();
+        guard.completed = true;
+        accepted
+    }
+
+    fn clean_prefix(&self) -> Option<u64> {
+        if let Some(prefix) = &self.dyblue_clean_prefix {
+            return Some(prefix.load(Ordering::Acquire));
+        }
+        self.integrity.get().and_then(|handle| handle.clean_through_frames())
     }
 
     fn backend_faults(&self) -> u32 {
@@ -670,19 +740,26 @@ struct OpenedInput {
 enum NativeInputStream {
     Wasapi(cpal::Stream),
     Asio(asio_owner::OwnedStream),
+    Dyblue(DyblueStream),
 }
 
 impl NativeInputStream {
-    fn play(&self) -> Result<(), String> {
+    fn play(&mut self) -> Result<(), String> {
         match self {
             Self::Wasapi(stream) => stream.play().map_err(|error| error.to_string()),
             Self::Asio(stream) => stream.play(),
+            Self::Dyblue(stream) => stream.start(),
         }
     }
 }
 
-struct StopWait {
-    receiver: StopReceiver,
+enum StopWait {
+    Native(NativeStopWait),
+    Dyblue(Receiver<DyblueTeardownReport>),
+}
+
+struct NativeStopWait {
+    receiver: NativeStopReceiver,
     complete: bool,
     native_retained: bool,
     pause_error: Option<String>,
@@ -690,17 +767,23 @@ struct StopWait {
 }
 
 enum StopReceiver {
-    Wasapi(std::sync::mpsc::Receiver<Option<String>>),
-    Asio(std::sync::mpsc::Receiver<Result<(), String>>),
+    Native(NativeStopReceiver),
+    Dyblue(Receiver<DyblueTeardownReport>),
+}
+
+enum NativeStopReceiver {
+    Wasapi(Receiver<Option<String>>),
+    Asio(Receiver<Result<(), String>>),
 }
 
 /// On spawn failure retain the resource on the caller, rather than dropping a
 /// potentially blocking driver object as part of the rejected closure.
-fn launch_teardown<R, F, S>(resource: R, teardown: F, spawn: S)
-    -> Result<std::sync::mpsc::Receiver<Option<String>>, (R, std::io::Error)>
+fn launch_teardown<R, T, F, S>(resource: R, teardown: F, spawn: S)
+    -> Result<Receiver<T>, (R, std::io::Error)>
 where
     R: Send + 'static,
-    F: FnOnce(R) -> Option<String> + Send + 'static,
+    T: Send + 'static,
+    F: FnOnce(R) -> T + Send + 'static,
     S: FnOnce(Box<dyn FnOnce() + Send>) -> std::io::Result<()>,
 {
     let held = Arc::new(Mutex::new(Some(resource)));
@@ -723,17 +806,41 @@ where
 
 impl StopWait {
     fn new(receiver: StopReceiver, handle: Option<cpal::capture_integrity::CaptureIntegrityHandle>) -> Self {
-        Self { receiver, complete: false, native_retained: false, pause_error: None, handle }
+        match receiver {
+            StopReceiver::Native(receiver) => Self::Native(NativeStopWait {
+                receiver, complete: false, native_retained: false, pause_error: None, handle,
+            }),
+            StopReceiver::Dyblue(receiver) => Self::Dyblue(receiver),
+        }
+    }
+
+    fn native_retained(&self) -> bool {
+        matches!(self, Self::Native(wait) if wait.native_retained)
     }
 
     /// Returns (quiescent, pause/error text, terminal failure). A timeout is
     /// intentionally not terminal: the same receiver remains valid for retry.
     fn wait(&mut self, timeout: Duration) -> (bool, Option<String>, bool) {
+        match self {
+            Self::Native(wait) => wait.wait(timeout),
+            Self::Dyblue(receiver) => match receiver.recv_timeout(timeout) {
+                Ok(report) if report.reader_joined && report.sockets_closed && report.callback_quiescent =>
+                    (true, report.error, false),
+                Ok(report) => (false, report.error.or_else(|| Some("dyblue 采集未确认关闭".into())), true),
+                Err(RecvTimeoutError::Timeout) => (false, Some("dyblue 采集仍在关闭，请稍后重试".into()), false),
+                Err(RecvTimeoutError::Disconnected) => (false, Some("dyblue 关闭线程异常终止".into()), true),
+            },
+        }
+    }
+}
+
+impl NativeStopWait {
+    fn wait(&mut self, timeout: Duration) -> (bool, Option<String>, bool) {
         let start = Instant::now();
         if !self.complete {
             let result = match &self.receiver {
-                StopReceiver::Wasapi(receiver) => receiver.recv_timeout(timeout).map(Ok),
-                StopReceiver::Asio(receiver) => receiver.recv_timeout(timeout).map(|result| result.map(|()| None)),
+                NativeStopReceiver::Wasapi(receiver) => receiver.recv_timeout(timeout).map(Ok),
+                NativeStopReceiver::Asio(receiver) => receiver.recv_timeout(timeout).map(|result| result.map(|()| None)),
             };
             match result {
                 Ok(Ok(error)) => {
@@ -790,11 +897,11 @@ fn asio_native_stop_error_never_certifies_native_release() {
     let error = "ASIO native capture stop failed".to_owned();
     sender.send(Err(error.clone())).unwrap();
     let mut wait = StopWait::new(
-        StopReceiver::Asio(receiver),
+        StopReceiver::Native(NativeStopReceiver::Asio(receiver)),
         Some(cpal::capture_integrity::CaptureIntegrityHandle::default()),
     );
     assert_eq!(wait.wait(Duration::ZERO), (false, Some(error), true));
-    assert!(wait.native_retained);
+    assert!(wait.native_retained());
 }
 
 impl InputStream {
@@ -823,6 +930,7 @@ impl InputStream {
     ) -> Result<Self, String> {
         let acquire = || match config.host {
             HostKind::Wasapi => AudioProcessLease::try_acquire_wasapi_resident(&config.device_id),
+            HostKind::Dyblue => AudioProcessLease::try_acquire_dyblue_resident(&config.device_id),
             HostKind::Asio => AudioProcessLease::try_acquire(),
         };
         Self::open_with_lease(config, acquire, None, expected_formats).map(|(stream, _)| stream)
@@ -843,10 +951,11 @@ impl InputStream {
         monitor: Option<AsioMonitorRequest>,
         expected_formats: Option<Vec<String>>,
     ) -> Result<(Self, Option<String>), String> {
-        let host_id = config.host.cpal_id()?;
+        let native_host = (config.host != HostKind::Dyblue).then(|| config.host.cpal_id()).transpose()?;
         let driver = Arc::new(acquire().map_err(|error| error.to_string())?);
         let (stream, opened) = match config.host {
             HostKind::Wasapi => {
+                let host_id = native_host.expect("WASAPI host ID");
                 let (stream, opened) = driver.guard_native_setup(
                     "WASAPI 打开输入流时异常终止，无法确认设备已释放",
                     || Self::build_native(config, host_id, &driver, monitor, expected_formats.as_deref()),
@@ -854,12 +963,24 @@ impl InputStream {
                 (NativeInputStream::Wasapi(stream), opened)
             }
             HostKind::Asio => {
+                let host_id = native_host.expect("ASIO host ID");
                 let config = config.clone();
                 let open_driver = Arc::clone(&driver);
                 let (stream, opened) = asio_owner::open(Arc::clone(&driver), move || {
                     Self::build_native(&config, host_id, &open_driver, monitor, expected_formats.as_deref())
                 })?;
                 (NativeInputStream::Asio(stream), opened)
+            }
+            HostKind::Dyblue => {
+                if monitor.is_some() {
+                    return Err("dyblue 不支持 ASIO 同驱动监听".into());
+                }
+                if expected_formats.as_deref().is_some_and(|formats| formats != ["F32"]) {
+                    return Err("原输入设备的采样格式已变化，需要重新确认绑定".into());
+                }
+                let shared = Arc::new(Shared::new(config)?);
+                let stream = DyblueStream::open(config, Arc::clone(&shared), Arc::clone(&driver))?;
+                (NativeInputStream::Dyblue(stream), OpenedInput { shared, monitor_error: None })
             }
         };
         let stream = Self {
@@ -1006,12 +1127,12 @@ impl InputStream {
     }
 
     pub fn start(&mut self) -> Result<(), String> {
-        self.start_with(|stream| stream.as_ref().ok_or("stream is closed")?.play())
+        self.start_with(|stream| stream.as_mut().ok_or("stream is closed")?.play())
     }
 
     fn start_with(
         &mut self,
-        play: impl FnOnce(&Option<NativeInputStream>) -> Result<(), String>,
+        play: impl FnOnce(&mut Option<NativeInputStream>) -> Result<(), String>,
     ) -> Result<(), String> {
         if self.start_attempted {
             return Err("a stopped stream cannot be restarted".into());
@@ -1024,7 +1145,7 @@ impl InputStream {
             .last_callback_ns
             .store(elapsed_ns(self.shared.origin), Ordering::Release);
         self.shared.started_capture.store(true, Ordering::Release);
-        if let Err(error) = play(&self.stream) {
+        if let Err(error) = play(&mut self.stream) {
             self.shared.started_capture.store(false, Ordering::Release);
             self.shared.fail(InputFault::DeviceError);
             return Err(error);
@@ -1063,7 +1184,7 @@ impl InputStream {
     /// Seal the application gate before waiting for native teardown. The
     /// caller must first establish the unstarted/empty ownership invariant.
     pub(crate) fn stop_unstarted(&mut self, timeout: Duration) -> StopReport {
-        self.shared.stop_requested.store(true, Ordering::SeqCst);
+        self.shared.request_stop();
         self.stop(timeout)
     }
 
@@ -1143,7 +1264,7 @@ impl InputStream {
         let (sender, receiver) = std::sync::mpsc::sync_channel(1);
         self.stop_report = None;
         self.stop_wait = Some(StopWait::new(
-            StopReceiver::Wasapi(receiver),
+            StopReceiver::Native(NativeStopReceiver::Wasapi(receiver)),
             Some(cpal::capture_integrity::CaptureIntegrityHandle::default()),
         ));
         sender
@@ -1154,7 +1275,7 @@ impl InputStream {
         let (sender, receiver) = std::sync::mpsc::sync_channel(1);
         self.stop_report = None;
         self.stop_wait = Some(StopWait::new(
-            StopReceiver::Asio(receiver),
+            StopReceiver::Native(NativeStopReceiver::Asio(receiver)),
             Some(cpal::capture_integrity::CaptureIntegrityHandle::default()),
         ));
         sender
@@ -1207,16 +1328,14 @@ impl InputStream {
             .get()
             .and_then(|handle| handle.diagnostic())
     }
-    /// Present only for a fixed WASAPI endpoint whose packet prefix has been
-    /// checked and released. ASIO and unsupported endpoints return None.
+    /// Checked packet prefix: WASAPI-confirmed release or validated dyblue
+    /// packets accepted into the queue. ASIO returns None.
     pub fn clean_through_frames(&self) -> Option<u64> {
-        self.shared.stable_clean_prefix(|| self.shared.integrity.get()
-            .and_then(|handle| handle.clean_through_frames()))
+        self.shared.stable_clean_prefix(|| self.shared.clean_prefix())
     }
     /// Backend capability only; this does not validate any prefix or fault.
     pub(crate) fn supports_clean_prefix(&self) -> bool {
-        self.shared.supports_clean_prefix(|| self.shared.integrity.get()
-            .and_then(|handle| handle.clean_through_frames()))
+        self.shared.supports_clean_prefix(|| self.shared.clean_prefix())
     }
     /// A scheduling denial is a performance warning, not evidence of lost
     /// samples. Actual xrun and integrity faults remain terminal.
@@ -1228,7 +1347,8 @@ impl InputStream {
     }
 
     pub fn check_timeout(&self, timeout: Duration) -> Option<InputFault> {
-        if self.started && !timeout.is_zero() {
+        // dyblue enforces its fixed absolute stall budget in the wire reader.
+        if self.started && self.shared.dyblue_clean_prefix.is_none() && !timeout.is_zero() {
             let timeout_ns = u64::try_from(timeout.as_nanos()).unwrap_or(u64::MAX);
             loop {
                 let last = self.shared.last_callback_ns.load(Ordering::Acquire);
@@ -1269,7 +1389,7 @@ impl InputStream {
             report.backend_faults |= self.backend_faults();
             return report;
         }
-        self.shared.stop_requested.store(true, Ordering::SeqCst);
+        self.shared.request_stop();
         if self.stop_wait.is_none() {
             let Some(stream) = self.stream.take() else {
                 let report = StopReport {
@@ -1286,11 +1406,15 @@ impl InputStream {
             };
             let handle = self.shared.integrity.get().cloned();
             let started = self.started;
-            let receiver = match stream {
-                NativeInputStream::Asio(stream) => StopReceiver::Asio(stream.close()),
+            let closing = match stream {
+                NativeInputStream::Asio(stream) => Ok(StopReceiver::Native(NativeStopReceiver::Asio(stream.close()))),
+                NativeInputStream::Dyblue(stream) => launch_teardown(stream, DyblueStream::finish,
+                    |task| std::thread::Builder::new().name("dyblue-stop".into()).spawn(task).map(|_| ()))
+                    .map(StopReceiver::Dyblue)
+                    .map_err(|(stream, error)| (NativeInputStream::Dyblue(stream), error)),
                 NativeInputStream::Wasapi(stream) => {
                     let teardown_lease = self.process_lease.clone();
-                    let closing = launch_teardown(stream,
+                    launch_teardown(stream,
                         move |stream| {
                             let pause_error = if started {
                                 stream.pause().err().map(|e| e.to_string())
@@ -1304,30 +1428,36 @@ impl InputStream {
                             pause_error
                         },
                         |task| std::thread::Builder::new().name("cpal-stop".into())
-                            .spawn(task).map(|_| ()));
-                    match closing {
-                        Ok(receiver) => StopReceiver::Wasapi(receiver),
-                        Err((stream, error)) => {
-                            self.stream = Some(NativeInputStream::Wasapi(stream));
-                            return StopReport {
-                                quiescent: false,
-                                native_closed: false,
-                                pending: false,
-                                backend_faults: self.backend_faults(),
-                                fault: self.fault(),
-                                pause_error: Some(format!("cannot start audio teardown thread: {error}")),
-                                diagnostic: self.diagnostic(),
-                            };
-                        }
-                    }
+                            .spawn(task).map(|_| ()))
+                        .map(|receiver| StopReceiver::Native(NativeStopReceiver::Wasapi(receiver)))
+                        .map_err(|(stream, error)| (NativeInputStream::Wasapi(stream), error))
                 }
             };
+            let receiver = match closing {
+                Ok(receiver) => receiver,
+                Err((stream, error)) => {
+                    self.stream = Some(stream);
+                    return StopReport {
+                        quiescent: false,
+                        native_closed: false,
+                        pending: false,
+                        backend_faults: self.backend_faults(),
+                        fault: self.fault(),
+                        pause_error: Some(format!("cannot start audio teardown thread: {error}")),
+                        diagnostic: self.diagnostic(),
+                    };
+                }
+            };
+            if matches!(receiver, StopReceiver::Dyblue(_)) {
+                // The pending sockets/reader hold their own copy until exit.
+                self.process_lease = None;
+            }
             self.started = false;
             self.stop_wait = Some(StopWait::new(receiver, handle));
         }
         let stop = self.stop_wait.as_mut().expect("teardown state exists");
         let (native_quiescent, mut pause_error, terminal) = stop.wait(timeout);
-        let native_retained = stop.native_retained;
+        let native_retained = stop.native_retained();
         let quiescent = if native_retained {
             // The ASIO owner deliberately retains the unclosed driver. The
             // hardware lease stays held, but admitted PCM can still be saved.
@@ -1362,7 +1492,7 @@ impl InputStream {
     pub(crate) fn stop_waiting(&self) -> bool {
         self.stop_report.is_none()
             && (self.stream.is_some()
-                || self.stop_wait.as_ref().is_some_and(|wait| !wait.native_retained))
+                || self.stop_wait.as_ref().is_some_and(|wait| !wait.native_retained()))
     }
 
     pub(crate) fn application_prefix_sealed(&self) -> bool {
@@ -1493,6 +1623,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn dyblue_callback_prefix_only_moves_for_blocks_the_queue_accepted() {
+        let config = InputConfig { host: HostKind::Dyblue, device_id: "dyblue:synthetic".into(),
+            sample_rate: 51_200, channels: 1, max_callback_frames: 4, queue_capacity: 2, dyblue: None };
+        let input = InputStream::synthetic(&config).unwrap();
+        assert_eq!(input.clean_through_frames(), Some(0));
+        assert!(input.shared.accept_dyblue_callback(&[0.0, 0.5]));
+        assert_eq!(input.clean_through_frames(), Some(2));
+        assert!(input.shared.accept_dyblue_callback(&[-0.5]));
+        assert_eq!(input.clean_through_frames(), Some(3));
+        assert!(!input.shared.accept_dyblue_callback(&[0.0]));
+        assert_eq!(input.fault(), Some(InputFault::QueueFull));
+        assert_eq!(input.accepted_through(), 3);
+        assert_eq!(input.shared.clean_prefix(), Some(3));
+        assert_eq!(input.clean_through_frames(), None);
+    }
+
+    #[test]
     fn cursor_observer_is_source_weak_and_rejects_a_stopped_gate() {
         let config = InputConfig {
             host: HostKind::Wasapi,
@@ -1501,6 +1648,7 @@ mod tests {
             channels: 2,
             max_callback_frames: 4,
             queue_capacity: 2,
+            dyblue: None,
         };
         let input = InputStream::synthetic(&config).unwrap();
         let observer = input.cursor_observer();
@@ -1529,6 +1677,7 @@ mod tests {
             channels: 1,
             max_callback_frames: 4,
             queue_capacity: 2,
+            dyblue: None,
         }).unwrap();
         input.process_lease = Some(Arc::new(AudioProcessLease::try_acquire_named(&name).unwrap()));
         input.synthetic_push(&[0.25, -0.5], None);
@@ -1548,6 +1697,7 @@ mod tests {
                 channels: 2,
                 max_callback_frames: 4,
                 queue_capacity: 2,
+                dyblue: None,
             })
             .unwrap(),
         );
@@ -1712,6 +1862,7 @@ mod tests {
     #[test]
     fn non_wasapi_host_with_clean_prefix_supports_and_verifies_prefix() {
         let config = InputConfig {
+            dyblue: None,
             host: HostKind::Asio,
             device_id: "asio-test".into(),
             sample_rate: 48_000,
@@ -1731,7 +1882,7 @@ mod tests {
     #[test]
     fn cached_stop_does_not_claim_quiescence_while_application_callback_is_active() {
         let config = InputConfig { host:HostKind::Wasapi, device_id:"synthetic".into(), sample_rate:48_000,
-            channels:2, max_callback_frames:4, queue_capacity:2 };
+            channels:2, max_callback_frames:4, queue_capacity:2, dyblue:None };
         let mut stream = InputStream::synthetic(&config).unwrap();
         let shared = Arc::clone(&stream.shared);
         let mut guard = shared.enter_callback(|| {}).unwrap();
@@ -1749,7 +1900,7 @@ mod tests {
     #[test]
     fn prestart_native_close_contradiction_stays_unconfirmed_after_callback_exits() {
         let config = InputConfig { host:HostKind::Wasapi, device_id:"synthetic".into(), sample_rate:48_000,
-            channels:2, max_callback_frames:4, queue_capacity:2 };
+            channels:2, max_callback_frames:4, queue_capacity:2, dyblue:None };
         let mut stream = InputStream::synthetic_unstarted(&config).unwrap();
         let shared = Arc::clone(&stream.shared);
         let mut guard = shared.enter_callback(|| {}).unwrap();
@@ -1768,7 +1919,7 @@ mod tests {
     #[test]
     fn callback_and_pool_limits_are_checked_without_allocating_the_pool() {
         let mut config = InputConfig { host:HostKind::Wasapi, device_id:"test".into(), sample_rate:48_000,
-            channels:1, max_callback_frames:MAX_PREALLOCATED_CALLBACK_BYTES / 4, queue_capacity:2 };
+            channels:1, max_callback_frames:MAX_PREALLOCATED_CALLBACK_BYTES / 4, queue_capacity:2, dyblue:None };
         assert_eq!(input_buffer_sample_count(&config).unwrap() * 4, MAX_PREALLOCATED_CALLBACK_BYTES);
         config.max_callback_frames += 1;
         assert!(input_buffer_sample_count(&config).unwrap_err().contains("4 MiB"));
@@ -1785,7 +1936,7 @@ mod tests {
     #[test]
     fn oversized_actual_callback_faults_without_truncating_prior_queue() {
         let config = InputConfig { host:HostKind::Wasapi, device_id:"test".into(), sample_rate:48_000,
-            channels:1, max_callback_frames:MAX_PREALLOCATED_CALLBACK_BYTES / 4, queue_capacity:2 };
+            channels:1, max_callback_frames:MAX_PREALLOCATED_CALLBACK_BYTES / 4, queue_capacity:2, dyblue:None };
         let shared = Arc::new(Shared::new(&config).unwrap());
         shared.started_capture.store(true, Ordering::Release);
         shared.push(&[1.0_f32, 2.0], Some(0.01));
@@ -1833,7 +1984,7 @@ mod tests {
     #[test]
     fn asio_synthesized_timestamp_never_claims_a_trusted_capture_clock() {
         let mut config = InputConfig { host:HostKind::Asio, device_id:"test".into(), sample_rate:48_000,
-            channels:2, max_callback_frames:4, queue_capacity:2 };
+            channels:2, max_callback_frames:4, queue_capacity:2, dyblue:None };
         let shared = Arc::new(Shared::new(&config).unwrap());
         shared.started_capture.store(true, Ordering::Release);
         shared.push(&[1.0_f32; 4], Some(0.01));
@@ -1872,7 +2023,7 @@ mod tests {
         }
 
         let config = InputConfig { host:HostKind::Asio, device_id:"test".into(), sample_rate:48_000,
-            channels:2, max_callback_frames:4, queue_capacity:2 };
+            channels:2, max_callback_frames:4, queue_capacity:2, dyblue:None };
         let asio = Arc::new(Shared::new(&config).unwrap());
         asio.started_capture.store(true, Ordering::Release);
         asio.push_with_qpc(&[2.0_f32; 4], Some(0.01), diagnose_wasapi_qpc(true, 123_400, 124_000));
@@ -1934,7 +2085,7 @@ mod tests {
     fn stop_timeout_can_be_retried_after_teardown_really_finishes() {
         let (sender, receiver) = std::sync::mpsc::sync_channel(1);
         let mut wait = StopWait::new(
-            StopReceiver::Wasapi(receiver),
+            StopReceiver::Native(NativeStopReceiver::Wasapi(receiver)),
             Some(cpal::capture_integrity::CaptureIntegrityHandle::default()),
         );
         let first = wait.wait(Duration::from_millis(1));
@@ -1961,7 +2112,7 @@ mod tests {
         let resource = BlockingDrop { entered: entered_tx, release: release_rx };
         let (result_tx, result_rx) = mpsc::channel();
         let probe = std::thread::spawn(move || {
-            let result = launch_teardown(resource, |resource| { drop(resource); None }, |task| {
+            let result = launch_teardown(resource, |resource| { drop(resource); None::<String> }, |task| {
                 drop(task);
                 Err(std::io::Error::other("injected spawn failure"))
             });
@@ -1978,7 +2129,7 @@ mod tests {
         probe.join().unwrap();
         let (resource, _) = match result { Err(error) => error, Ok(_) => panic!("spawn should fail") };
         assert!(entered_rx.try_recv().is_err(), "resource was dropped on failed spawn");
-        let receiver = match launch_teardown(resource, |resource| { drop(resource); None }, |task| {
+        let receiver = match launch_teardown(resource, |resource| { drop(resource); None::<String> }, |task| {
             std::thread::Builder::new().spawn(task).map(|_| ())
         }) { Ok(receiver) => receiver, Err(_) => panic!("retry should start") };
         entered_rx.recv_timeout(Duration::from_secs(1)).unwrap();

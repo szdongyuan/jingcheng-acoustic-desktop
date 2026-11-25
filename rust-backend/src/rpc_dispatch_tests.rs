@@ -180,6 +180,13 @@ impl RpcHarness {
         self.result(id)
     }
 
+    fn error(&mut self, method: &str, params: Value, code: &str) -> Value {
+        let id = self.dispatch(method, params);
+        let reply = self.reply(id);
+        assert_eq!(reply["error"]["code"], code, "{method}: {reply}");
+        reply["error"]["message"].clone()
+    }
+
     fn busy(&mut self, method: &str, params: Value, message: &str) {
         let id = self.dispatch(method, params);
         assert_eq!(
@@ -229,11 +236,13 @@ impl Drop for RpcHarness {
 
 fn configure_auth(db: &Connection) {
     let mac = auth::mac_address().unwrap();
-    db.execute(
-        "INSERT INTO users_table VALUES('fixture','Engineer',?1)",
-        [auth::legacy_hash(&mac, "fixture", "fixture-pass")],
-    )
-    .unwrap();
+    for (name, role) in [("fixture", "Engineer"), ("operator", "Operator")] {
+        db.execute(
+            "INSERT INTO users_table VALUES(?1,?2,?3)",
+            rusqlite::params![name, role, auth::legacy_hash(&mac, name, "fixture-pass")],
+        )
+        .unwrap();
+    }
 }
 
 fn add_plc(db: &Connection) {
@@ -271,7 +280,14 @@ impl Fixture {
         configure_auth(&db);
         if develop {
             db.execute_batch(
-                "CREATE TABLE managed_audio_input_table(hardware_id INTEGER PRIMARY KEY);",
+                "CREATE TABLE managed_audio_input_table(
+                    hardware_id INTEGER PRIMARY KEY AUTOINCREMENT, alias TEXT NOT NULL UNIQUE,
+                    hardware_revision INTEGER NOT NULL, stable_backend_uid TEXT UNIQUE,
+                    descriptor_device_name TEXT NOT NULL, descriptor_hostapi_name TEXT NOT NULL,
+                    descriptor_sample_rate_hz REAL NOT NULL, descriptor_input_channels INTEGER NOT NULL,
+                    calibration_revision INTEGER NOT NULL, calibration_json TEXT NOT NULL,
+                    created_time TEXT NOT NULL, updated_time TEXT NOT NULL
+                );",
             )
             .unwrap();
         } else {
@@ -294,6 +310,1303 @@ impl Fixture {
     fn rpc(&self) -> RpcHarness {
         RpcHarness::new(&self.db_path, &self.data_dir)
     }
+}
+
+#[cfg(feature = "production-audio")]
+#[test]
+fn dyblue_system_status_uses_commissioned_protocol_from_rpc_context() {
+    const CHILD: &str = "JINGCHEN_TEST_DYBLUE_ISOLATED_STATUS";
+    if std::env::var_os(CHILD).is_none() {
+        let default_root = tempfile::tempdir().unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "rpc_dispatch_tests::dyblue_system_status_uses_commissioned_protocol_from_rpc_context", "--nocapture"])
+            .env(CHILD, "1")
+            .env("JINGCHEN_BASE_DIR", default_root.path())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+
+    let fixture = Fixture::new(true);
+    let mut rpc = fixture.rpc();
+    let status = |rpc: &mut RpcHarness| {
+        rpc.ok("system.status", json!({}))["capabilities"]["develop_factory_startup"].clone()
+    };
+    assert_eq!(status(&mut rpc), false);
+    let protocol = json!({"schema":"develop-plc-protocols/v1","stations":[{
+        "config_id":CONFIG,"config_generation":null,"plc_id":"8","revision":"1",
+        "layout_sha256":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        "protocol_reference":"loopback fixture","handshake":"held_request_until_reset_and_finish",
+        "timing_authority":"host_observed_cursor","error_encoding":{"kind":"int16"},
+        "capacities":{"input_sn":null,"input_model":null,"output_sn":null,"output_model":null}
+    }]});
+    std::fs::write(
+        fixture.data_dir.join(develop_plc_layout::FILE_NAME),
+        serde_json::to_vec(&protocol).unwrap(),
+    )
+    .unwrap();
+    develop_plc_effects::PlcEffectJournal::initialize(&fixture.data_dir).unwrap();
+    assert_eq!(
+        develop_plc_contracts::installed_status(&fixture.data_dir).unwrap()["installed"],
+        true
+    );
+    assert!(!develop_plc_contracts::site_protocol_present(
+        &default_develop_data_dir()
+    ));
+    assert_eq!(status(&mut rpc), true);
+}
+
+#[test]
+fn dyblue_rpc_endpoint_contract_and_admission() {
+    let fixture = Fixture::new(true);
+    let mut rpc = fixture.rpc();
+    let default = json!({"version":1,"endpoints":[{"ip":"192.168.1.199","port":30431}]});
+    assert_eq!(rpc.ok("devices.dyblue_endpoints_get", json!({})), default);
+    let request = json!({"endpoints":[{"ip":"LOCALHOST"}]});
+    for (work, code) in [
+        #[cfg(all(windows, feature = "production-audio"))]
+        (Work::DevelopArm, "FACTORY_DEVICE_BUSY"),
+        (Work::Capture, "CAPTURE_BUSY"),
+        (Work::CalibrationSave, "RESOURCE_BUSY"),
+        (Work::NetworkDeviceScan, "RESOURCE_BUSY"),
+        (Work::DeviceScan, "RESOURCE_BUSY"),
+    ] {
+        let lease = rpc.resources.begin(work).unwrap();
+        rpc.error("devices.dyblue_endpoints_save", request.clone(), code);
+        assert!(!fixture
+            .data_dir
+            .join("develop_dyblue_endpoints.json")
+            .exists());
+        drop(lease);
+    }
+    rpc.error(
+        "devices.dyblue_endpoints_save",
+        json!({"endpoints":[{"ip":"LOCALHOST"},{"ip":"localhost"}]}),
+        "INVALID_ARGUMENT",
+    );
+    let expected = json!({"version":1,"endpoints":[{"ip":"localhost","port":30431}]});
+    assert_eq!(rpc.ok("devices.dyblue_endpoints_save", request), expected);
+    assert_eq!(rpc.ok("devices.dyblue_endpoints_get", json!({})), expected);
+    assert_eq!(
+        rpc.ok(
+            "auth.login",
+            json!({"username":"operator","password":"fixture-pass","role":"Operator"})
+        )["role"],
+        "操作员"
+    );
+    rpc.error(
+        "devices.dyblue_endpoints_save",
+        json!({"endpoints":[]}),
+        "FORBIDDEN",
+    );
+    assert_eq!(
+        jingchen_backend::dyblue_protocol::load_endpoints(&fixture.data_dir)
+            .unwrap()
+            .endpoints
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn dyblue_rpc_classic_and_output_reject_before_driver_admission() {
+    let fixture = Fixture::new(false);
+    let mut rpc = fixture.rpc();
+    let _driver = rpc.resources.begin(Work::DeviceScan).unwrap();
+    for host in ["Dyblue", "DYBLUE", "dyblue"] {
+        for method in [
+            "devices.enumerate",
+            "devices.add",
+            "devices.bind",
+            "devices.list",
+            "devices.enumerate_output",
+        ] {
+            let detail = rpc.error(
+                method,
+                json!({"host":host,"binding_catalog":true}),
+                "INVALID_ARGUMENT",
+            );
+            assert_eq!(
+                detail,
+                if method == "devices.enumerate_output" {
+                    "输出设备仅支持 WASAPI 或 ASIO"
+                } else {
+                    "dyblue 仅支持采集硬件管理模式"
+                }
+            );
+        }
+    }
+}
+
+const RANGE_FILE: &str = "develop_dyblue_channel_ranges.json";
+const BINDING_FILE: &str = "develop_cpal_bindings.db";
+const LOOPBACK_ADC_PEAK: f64 = 50_000.0;
+const LOOPBACK_SCALE_DIVISOR: f64 = 1_000_000.0;
+
+struct LoopbackCard {
+    endpoint: Value,
+    configured_ranges: Arc<Mutex<Vec<String>>>,
+    stop: Arc<AtomicBool>,
+    listener: Option<thread::JoinHandle<()>>,
+}
+
+impl LoopbackCard {
+    fn new(machine_id: &'static str, geometry_delay: Duration) -> Self {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = json!({"ip":"127.0.0.1","port":listener.local_addr().unwrap().port()});
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let quit = stop.clone();
+        let rate = Arc::new(std::sync::atomic::AtomicU32::new(8000));
+        let configured_ranges = Arc::new(Mutex::new(Vec::new()));
+        let ranges = configured_ranges.clone();
+        let worker = thread::spawn(move || {
+            while !quit.load(std::sync::atomic::Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        let rate = rate.clone();
+                        let ranges = ranges.clone();
+                        thread::spawn(move || {
+                            let _ = serve_card(stream, machine_id, geometry_delay, &rate, &ranges);
+                        });
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(1))
+                    }
+                    Err(error) => panic!("loopback accept: {error}"),
+                }
+            }
+        });
+        Self {
+            endpoint,
+            configured_ranges,
+            stop,
+            listener: Some(worker),
+        }
+    }
+}
+
+impl Drop for LoopbackCard {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Release);
+        self.listener.take().unwrap().join().unwrap();
+    }
+}
+
+fn serve_card(
+    stream: std::net::TcpStream,
+    machine_id: &str,
+    geometry_delay: Duration,
+    rate: &std::sync::atomic::AtomicU32,
+    ranges: &Mutex<Vec<String>>,
+) -> io::Result<()> {
+    use std::io::{BufRead, BufReader, Read};
+    use std::sync::atomic::Ordering::Relaxed;
+    stream.set_nonblocking(false)?;
+    stream.set_nodelay(true)?;
+    stream.set_read_timeout(Some(Duration::from_secs(3)))?;
+    let mut stream = BufReader::new(stream);
+    let mut line = String::new();
+    let mut frame = 0_u32;
+    while stream.read_line(&mut line)? != 0 {
+        let tokens: Vec<_> = line.split_ascii_whitespace().collect();
+        match tokens.as_slice() {
+            ["READ", _, .., attr] => {
+                let value = match *attr {
+                    "MachineId" => machine_id.to_owned(),
+                    "Model" => "VE3668N".into(),
+                    "DeviceStatus" => "Available".into(),
+                    "InputRange" if tokens.contains(&"voltage0") => {
+                        thread::sleep(geometry_delay);
+                        "10V".into()
+                    }
+                    "SamplingFrequency" => rate.load(Relaxed).to_string(),
+                    "ScaleMultiplier" => "1".into(),
+                    "ScaleDivisor" => LOOPBACK_SCALE_DIVISOR.to_string(),
+                    _ => {
+                        writeln!(stream.get_mut(), "-22")?;
+                        line.clear();
+                        continue;
+                    }
+                };
+                write!(stream.get_mut(), "{}\n{value}\n", value.len())?;
+            }
+            ["WRITE", _, .., attr, len] => {
+                let mut bytes = vec![0; len.parse().unwrap()];
+                stream.read_exact(&mut bytes)?;
+                if *attr == "SamplingFrequency" {
+                    rate.store(
+                        std::str::from_utf8(&bytes).unwrap().parse().unwrap(),
+                        Relaxed,
+                    );
+                } else if *attr == "InputRange" {
+                    ranges
+                        .lock()
+                        .unwrap()
+                        .push(String::from_utf8(bytes).unwrap());
+                }
+                writeln!(stream.get_mut(), "{len}")?;
+            }
+            ["OPEN2", _, _, "00000201", "CYCLIC"] => writeln!(stream.get_mut(), "0")?,
+            ["READBUF2", _, n] => {
+                let frames = (n.parse::<usize>().unwrap() / 8).min(128);
+                thread::sleep(Duration::from_secs_f64(
+                    frames as f64 / f64::from(rate.load(Relaxed)),
+                ));
+                write!(stream.get_mut(), "{}\n00000201\n", frames * 8)?;
+                let mut payload = Vec::with_capacity(frames * 8);
+                for _ in 0..frames {
+                    let radians =
+                        f64::from(frame % rate.load(Relaxed)) * std::f64::consts::TAU * 1000.0
+                            / f64::from(rate.load(Relaxed));
+                    payload.extend_from_slice(
+                        &((radians.sin() * LOOPBACK_ADC_PEAK) as i32).to_le_bytes(),
+                    );
+                    payload.extend_from_slice(&0_u32.to_le_bytes());
+                    frame += 1;
+                }
+                stream.get_mut().write_all(&payload)?;
+            }
+            ["CLOSE", _] => break, // immediate EOF is a valid CLOSE response
+            _ => panic!("unexpected card command: {line}"),
+        }
+        line.clear();
+    }
+    Ok(())
+}
+
+fn register_card(rpc: &mut RpcHarness, host: &str, alias: &str, id: &str) -> Value {
+    rpc.ok(
+        "devices.register_managed_input",
+        json!({"host":host,"alias":alias,"device_id":id,"sample_rate":8000,"channels":1}),
+    )["managed_input"]
+        .clone()
+}
+
+fn bind_card(rpc: &mut RpcHarness, asset: &Value, expected_binding_revision: Value) -> Value {
+    bind_card_to(rpc, asset, expected_binding_revision, "dyblue:loopback")
+}
+
+fn bind_card_to(
+    rpc: &mut RpcHarness,
+    asset: &Value,
+    expected_binding_revision: Value,
+    device_id: &str,
+) -> Value {
+    rpc.ok("devices.bind_native_input", json!({"host":"dyblue","hardware_id":asset["hardware_id"],
+        "expected_hardware_revision":asset["hardware_revision"],"expected_binding_revision":expected_binding_revision,
+        "device_id":device_id}))
+}
+
+fn range_doc(fixture: &Fixture) -> Value {
+    serde_json::from_slice(&std::fs::read(fixture.data_dir.join(RANGE_FILE)).unwrap()).unwrap()
+}
+
+fn workbench(asset: &Value, values: &[f64]) -> Value {
+    json!({"version":1,"known_hardware_ids":[asset["hardware_id"]],"rows":values.iter().enumerate().map(|(i,v)|
+        json!({"id":format!("row-{i}"),"hardware_id":asset["hardware_id"],"physical_channel":1,"full_scale_v_peak":v,"notes":"kept"})).collect::<Vec<_>>()})
+}
+
+fn calibration(asset: &Value, target: f64, correction: Option<f64>) -> Value {
+    json!({"hardware_id":asset["hardware_id"],"expected_hardware_revision":asset["hardware_revision"],
+        "expected_calibration_revision":asset["calibration_revision"],"channel_index":0,
+        "trusted":correction.is_some(),"correction_db":correction,"dyblue_full_scale_v_peak":target})
+}
+
+fn fault_once(path: &Path, stage: &'static str) {
+    develop_channel_workbench::inject_fault(
+        path,
+        stage,
+        Box::new(|| Err(io::Error::from(io::ErrorKind::PermissionDenied))),
+    );
+}
+
+#[test]
+fn dyblue_rpc_enriched_rollback_and_no_row_range_survives() {
+    let fixture = Fixture::new(true);
+    let card = LoopbackCard::new("loopback", Duration::ZERO);
+    let mut rpc = fixture.rpc();
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let silent_endpoint = json!({"ip":"127.0.0.1","port":silent.local_addr().unwrap().port()});
+    rpc.ok(
+        "devices.dyblue_endpoints_save",
+        json!({"endpoints":[card.endpoint,silent_endpoint]}),
+    );
+    // A driver scan must not prevent TCP discovery, even with a silent peer.
+    let _driver = rpc.resources.begin(Work::DeviceScan).unwrap();
+    for host in ["Dyblue", "DYBLUE", "dyblue"] {
+        let cards = rpc.ok("devices.enumerate", json!({"host":host}));
+        assert_eq!(
+            cards,
+            json!([{"host":"Dyblue","id":"dyblue:loopback","name":format!("VE3668N (127.0.0.1:{})", card.endpoint["port"]),
+            "formats":[{"channels":1,"min_sample_rate":4000,"max_sample_rate":102400,"sample_format":"F32"}]}])
+        );
+    }
+    assert!(card.configured_ranges.lock().unwrap().is_empty());
+    drop(_driver);
+    rpc.ok(
+        "devices.dyblue_endpoints_save",
+        json!({"endpoints":[silent_endpoint]}),
+    );
+    assert_eq!(
+        rpc.ok("devices.enumerate", json!({"host":"Dyblue"})),
+        json!([])
+    );
+    rpc.ok(
+        "devices.dyblue_endpoints_save",
+        json!({"endpoints":[card.endpoint]}),
+    );
+    let asset = register_card(&mut rpc, "DYBLUE", "loopback", "dyblue:loopback");
+    assert_eq!(asset["dyblue_channel_ranges"][0]["full_scale_v_peak"], 10.0);
+    assert!(asset["in_use"].is_boolean());
+    let conn = Connection::open(&fixture.db_path).unwrap();
+    conn.execute(
+        "UPDATE test_config_table SET input_hardware_device_id=?1",
+        [asset["hardware_id"].as_str().unwrap()],
+    )
+    .unwrap();
+    let asset = rpc.ok("devices.rename_managed_input", json!({"hardware_id":asset["hardware_id"],
+        "expected_hardware_revision":asset["hardware_revision"],"expected_alias":"loopback","alias":"renamed"}))["managed_input"].clone();
+    assert_eq!(asset["in_use"], true);
+    assert_eq!(asset["dyblue_channel_ranges"][0]["full_scale_v_peak"], 10.0);
+    let bound = bind_card(&mut rpc, &asset, Value::Null);
+    assert_eq!(bound["binding"]["host"], "Dyblue");
+    let old = workbench(&asset, &[10.0]);
+    assert_eq!(rpc.ok("devices.channel_workbench_save", old.clone()), old);
+    fault_once(&fixture.data_dir, "range_stage");
+    rpc.error(
+        "devices.save_managed_calibration",
+        calibration(&asset, 2.5, Some(130.0)),
+        "STORAGE_ERROR",
+    );
+    assert!(
+        range_doc(&fixture)["assets"][asset["hardware_id"].as_str().unwrap()]["channels"][0]
+            ["pending_update"]
+            .is_null()
+    );
+    let updated = rpc.ok(
+        "devices.save_managed_calibration",
+        calibration(&asset, 2.5, Some(130.0)),
+    )["managed_input"]
+        .clone();
+    assert_eq!(updated["in_use"], true);
+    assert_eq!(
+        updated["dyblue_channel_ranges"][0]["full_scale_v_peak"],
+        2.5
+    );
+    assert_eq!(rpc.ok("devices.channel_workbench_get", json!({})), old);
+    fault_once(&fixture.data_dir, "range_clear");
+    let next = workbench(&updated, &[2.5]);
+    assert_eq!(rpc.ok("devices.channel_workbench_save", next.clone()), next);
+    let id = asset["hardware_id"].as_str().unwrap();
+    assert!(range_doc(&fixture)["assets"][id]["channels"][0]["pending_update"].is_object());
+    let inventory = rpc.ok("devices.managed_inputs", json!({}));
+    assert_eq!(inventory["source"], "managed_audio_input_table");
+    assert_eq!(inventory["inputs"][0]["in_use"], true);
+    assert!(range_doc(&fixture)["assets"][id]["channels"][0]["pending_update"].is_null());
+    rpc.ok("devices.channel_workbench_save", workbench(&asset, &[]));
+    let updated = rpc.ok(
+        "devices.save_managed_calibration",
+        calibration(&updated, 10.0, None),
+    )["managed_input"]
+        .clone();
+    assert_eq!(updated["calibration"]["channels"][0]["trusted"], false);
+    assert!(updated["calibration"]["channels"][0]["correction_db"].is_null());
+    assert_eq!(
+        updated["dyblue_channel_ranges"][0]["full_scale_v_peak"],
+        10.0
+    );
+    let mut missing_null = calibration(&updated, 10.0, None);
+    missing_null
+        .as_object_mut()
+        .unwrap()
+        .remove("correction_db");
+    rpc.error(
+        "devices.save_managed_calibration",
+        missing_null,
+        "INVALID_ARGUMENT",
+    );
+    let updated = rpc.ok(
+        "devices.save_managed_calibration",
+        calibration(&updated, 2.5, Some(130.0)),
+    )["managed_input"]
+        .clone();
+    let edited = rpc.ok(
+        "devices.save_managed_calibration",
+        calibration(&updated, 5.0, Some(117.0)),
+    )["managed_input"]
+        .clone();
+    assert_eq!(edited["dyblue_channel_ranges"][0]["full_scale_v_peak"], 5.0);
+    let updated = rpc.ok(
+        "devices.save_managed_calibration",
+        calibration(&edited, 2.5, Some(130.0)),
+    )["managed_input"]
+        .clone();
+    assert_eq!(updated["calibration"]["channels"][0]["trusted"], true);
+    assert_eq!(
+        updated["calibration"]["channels"][0]["correction_db"],
+        130.0
+    );
+    assert_eq!(
+        updated["dyblue_channel_ranges"][0]["full_scale_v_peak"],
+        2.5
+    );
+    assert_eq!(
+        rpc.ok("devices.managed_inputs", json!({}))["inputs"][0],
+        updated
+    );
+    rpc.error(
+        "devices.remove_managed_input",
+        json!({"hardware_id":id,"expected_hardware_revision":updated["hardware_revision"]}),
+        "MANAGED_INPUT_IN_USE",
+    );
+}
+
+#[test]
+fn dyblue_rpc_replay_keeps_durable_intent_through_both_replacements() {
+    for diverged in [false, true] {
+        let fixture = Fixture::new(true);
+        let card = LoopbackCard::new("loopback", Duration::ZERO);
+        let mut rpc = fixture.rpc();
+        rpc.ok(
+            "devices.dyblue_endpoints_save",
+            json!({"endpoints":[card.endpoint]}),
+        );
+        let asset = register_card(&mut rpc, "Dyblue", "loopback", "dyblue:loopback");
+        let id = asset["hardware_id"].as_str().unwrap();
+        bind_card(&mut rpc, &asset, Value::Null);
+        let old = workbench(&asset, &[10.0, 5.0, 2.5]);
+        // Simulate an out-of-band mismatch, not a valid workbench save.
+        std::fs::write(
+            fixture.data_dir.join("develop_channel_workbench.json"),
+            serde_json::to_vec(&old).unwrap(),
+        )
+        .unwrap();
+        fault_once(&fixture.data_dir.join(BINDING_FILE), "binding_metadata");
+        rpc.error(
+            "devices.save_managed_calibration",
+            calibration(&asset, 2.5, Some(125.0)),
+            "MANAGED_INPUT_COMMIT_UNCERTAIN",
+        );
+        let channel = |doc: Value| doc["assets"][id]["channels"][0].clone();
+        let active = channel(range_doc(&fixture));
+        assert_eq!(active["full_scale_v_peak"], 10.0);
+        assert!(active["pending_update"]["binding_sync"]["hardware_signature"].is_string());
+        if diverged {
+            Connection::open(&fixture.data_dir.join(BINDING_FILE))
+                .unwrap()
+                .execute(
+                    "UPDATE native_input_binding SET hardware_signature=?1",
+                    ["e".repeat(64)],
+                )
+                .unwrap();
+        }
+        fault_once(&fixture.data_dir, "workbench_repair");
+        rpc.error("devices.managed_inputs", json!({}), "STORAGE_ERROR");
+        let active = channel(range_doc(&fixture));
+        assert_eq!(active["full_scale_v_peak"], 2.5);
+        assert!(active["pending_update"].is_object());
+        assert_eq!(rpc.ok("devices.channel_workbench_get", json!({})), old);
+        fault_once(&fixture.data_dir, "range_clear");
+        rpc.error("devices.managed_inputs", json!({}), "STORAGE_ERROR");
+        let repaired = workbench(&asset, &[2.5, 5.0, 2.5]);
+        assert_eq!(rpc.ok("devices.channel_workbench_get", json!({})), repaired);
+        assert!(channel(range_doc(&fixture))["pending_update"].is_object());
+        let inventory = rpc.ok("devices.managed_inputs", json!({}));
+        let updated = &inventory["inputs"][0];
+        assert_eq!(
+            updated["dyblue_channel_ranges"][0]["workbench_conflict"],
+            true
+        );
+        assert_eq!(rpc.ok("devices.channel_workbench_get", json!({})), repaired);
+        assert!(channel(range_doc(&fixture))["pending_update"].is_null());
+        let binding = rpc.ok("devices.native_binding", json!({"hardware_id":id}));
+        assert_eq!(binding["state"], if diverged { "stale" } else { "bound" });
+        if diverged {
+            assert_eq!(
+                bind_card(&mut rpc, updated, binding["binding_revision"].clone())["state"],
+                "bound"
+            );
+        } else {
+            assert_eq!(binding["binding_revision"], "2");
+        }
+        let params =
+            json!({"hardware_id":id,"expected_hardware_revision":updated["hardware_revision"]});
+        Connection::open(&fixture.db_path)
+            .unwrap()
+            .execute(
+                "UPDATE test_config_table SET input_hardware_device_id=NULL",
+                [],
+            )
+            .unwrap();
+        fault_once(&fixture.data_dir, "range_prune");
+        let removed = rpc.ok("devices.remove_managed_input", params);
+        assert_eq!(removed["removed"], true);
+        assert_eq!(removed["sidecar_cleanup_pending"], true);
+        assert!(range_doc(&fixture)["assets"][id].is_object());
+        assert_eq!(
+            rpc.ok("devices.managed_inputs", json!({}))["inputs"],
+            json!([])
+        );
+        assert!(range_doc(&fixture)["assets"].get(id).is_none());
+    }
+}
+
+#[test]
+fn dyblue_restart_replays_before_first_workbench_read() {
+    let fixture = Fixture::new(true);
+    let card = LoopbackCard::new("loopback", Duration::ZERO);
+    let mut rpc = fixture.rpc();
+    rpc.ok(
+        "devices.dyblue_endpoints_save",
+        json!({"endpoints":[card.endpoint]}),
+    );
+    let asset = register_card(&mut rpc, "Dyblue", "restart", "dyblue:loopback");
+    rpc.ok("devices.channel_workbench_save", workbench(&asset, &[10.0]));
+    // Unbound manual saves still manage the independent range sidecar.
+    rpc.ok(
+        "devices.save_managed_calibration",
+        calibration(&asset, 2.5, Some(125.0)),
+    );
+    assert_eq!(
+        rpc.ok("devices.channel_workbench_get", json!({})),
+        workbench(&asset, &[10.0])
+    );
+    drop(rpc);
+    let mut restarted = fixture.rpc();
+    assert_eq!(
+        restarted.ok("devices.channel_workbench_get", json!({})),
+        workbench(&asset, &[2.5])
+    );
+}
+
+#[test]
+fn dyblue_rpc_rejects_duplicate_identity_for_both_writes() {
+    let fixture = Fixture::new(true);
+    let card = LoopbackCard::new("loopback", Duration::ZERO);
+    let mut rpc = fixture.rpc();
+    rpc.ok(
+        "devices.dyblue_endpoints_save",
+        json!({"endpoints":[card.endpoint]}),
+    );
+    let asset = register_card(&mut rpc, "Dyblue", "loopback", "dyblue:loopback");
+    let duplicate = LoopbackCard::new("loopback", Duration::from_millis(750));
+    rpc.ok(
+        "devices.dyblue_endpoints_save",
+        json!({"endpoints":[card.endpoint,duplicate.endpoint]}),
+    );
+    for (method, params) in [
+        (
+            "devices.register_managed_input",
+            json!({"alias":"duplicate","host":"dyblue","device_id":"dyblue:loopback","sample_rate":8000,"channels":1}),
+        ),
+        (
+            "devices.bind_native_input",
+            json!({"hardware_id":asset["hardware_id"],"expected_hardware_revision":"1","host":"DYBLUE","device_id":"dyblue:loopback"}),
+        ),
+    ] {
+        let detail = rpc.error(method, params, "DEVICE_ERROR");
+        assert!(
+            detail
+                .as_str()
+                .unwrap()
+                .contains("发现重复的 MachineId=loopback"),
+            "{detail}"
+        );
+    }
+    assert_eq!(
+        rpc.ok("devices.enumerate", json!({"host":"Dyblue"})),
+        json!([])
+    );
+}
+
+#[cfg(feature = "production-audio")]
+fn poll(mut read: impl FnMut() -> Value, done: impl Fn(&Value) -> bool) -> Value {
+    let deadline = Instant::now() + DEADLINE;
+    loop {
+        let state = read();
+        if done(&state) {
+            return state;
+        }
+        assert!(Instant::now() < deadline, "last status: {state}");
+        thread::sleep(Duration::from_millis(15));
+    }
+}
+
+#[cfg(feature = "production-audio")]
+fn calibration_run(rpc: &mut RpcHarness, asset: &Value, binding: &Value, job_id: &str) -> Value {
+    rpc.ok("devices.calibration_start", json!({"hardware_id":asset["hardware_id"], "job_id":job_id,
+        "expected_hardware_revision":asset["hardware_revision"],"expected_calibration_revision":asset["calibration_revision"],
+        "expected_binding_revision":binding["binding_revision"],"channel_index":0,"reference_db":94,"duration_s":2}));
+    poll(
+        || rpc.ok("devices.calibration_status", json!({"job_id":job_id})),
+        |s| matches!(s["phase"].as_str(), Some("measured" | "failed")),
+    )
+}
+
+#[cfg(feature = "production-audio")]
+#[test]
+fn dyblue_rpc_measured_hold_rollback_and_uncertain_commit_replay() {
+    let fixture = Fixture::new(true);
+    let card = LoopbackCard::new("measured", Duration::ZERO);
+    let mut rpc = fixture.rpc();
+    rpc.ok(
+        "devices.dyblue_endpoints_save",
+        json!({"endpoints":[card.endpoint]}),
+    );
+    let asset = register_card(&mut rpc, "Dyblue", "measured", "dyblue:measured");
+    bind_card_to(&mut rpc, &asset, Value::Null, "dyblue:measured");
+    let asset = rpc.ok(
+        "devices.save_managed_calibration",
+        calibration(&asset, 2.5, None),
+    )["managed_input"]
+        .clone();
+    let id = asset["hardware_id"].as_str().unwrap();
+    let binding = rpc.ok("devices.native_binding", json!({"hardware_id":id}));
+    let job = "10000000000000000000000000000001";
+    let measured = calibration_run(&mut rpc, &asset, &binding, job);
+    assert_eq!(measured["phase"], "measured", "{measured}");
+    assert_eq!(
+        card.configured_ranges.lock().unwrap().last().unwrap(),
+        jingchen_backend::dyblue_protocol::canonical_range(2.5).unwrap()
+    );
+    let mut db = Connection::open(fixture.data_dir.join(BINDING_FILE)).unwrap();
+    let competing_binding_writer = db
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .unwrap();
+    // Even cleanup can be interrupted; next read discards the staged update
+    // against the still-unchanged managed SQLite tuple.
+    fault_once(&fixture.data_dir, "range_abort");
+    rpc.error(
+        "devices.calibration_apply",
+        json!({"job_id":job}),
+        "NATIVE_BINDING_DATABASE",
+    );
+    drop(competing_binding_writer);
+    let pending = || range_doc(&fixture)["assets"][id]["channels"][0]["pending_update"].clone();
+    assert!(pending().is_object());
+    assert_eq!(
+        rpc.ok("devices.managed_inputs", json!({}))["inputs"][0],
+        asset
+    );
+    assert!(pending().is_null());
+    fault_once(&fixture.data_dir.join(BINDING_FILE), "held_commit");
+    let uncertain = rpc.ok("devices.calibration_apply", json!({"job_id":job}));
+    assert_eq!(uncertain["phase"], "save_uncertain", "{uncertain}");
+    assert_eq!(uncertain["error"]["code"], "MANAGED_INPUT_COMMIT_UNCERTAIN");
+    assert_eq!(
+        pending()["binding_sync"]["hardware_signature"],
+        binding["binding"]["hardware_signature"]
+    );
+    assert_eq!(
+        rpc.ok("devices.native_binding", json!({"hardware_id":id}))["state"],
+        "stale"
+    );
+    fault_once(&fixture.data_dir.join(BINDING_FILE), "binding_metadata");
+    rpc.error(
+        "devices.managed_inputs",
+        json!({}),
+        "NATIVE_BINDING_DATABASE",
+    );
+    assert!(pending()["binding_sync"].is_object());
+    let updated = rpc.ok("devices.managed_inputs", json!({}))["inputs"][0].clone();
+    assert!(pending().is_null());
+    assert_eq!(updated["hardware_revision"], "3");
+    assert_eq!(updated["calibration"]["channels"][0]["trusted"], true);
+    let binding = rpc.ok("devices.native_binding", json!({"hardware_id":id}));
+    assert_eq!(binding["state"], "bound");
+    assert_eq!(binding["binding_revision"], "3");
+    let job = "10000000000000000000000000000002";
+    assert_eq!(
+        calibration_run(&mut rpc, &updated, &binding, job)["phase"],
+        "measured"
+    );
+    let saved = rpc.ok("devices.calibration_apply", json!({"job_id":job}));
+    assert_eq!(saved["phase"], "saved", "{saved}");
+    assert_eq!(saved["managed_input"]["in_use"], true);
+    assert_eq!(
+        saved["managed_input"]["dyblue_channel_ranges"][0]["full_scale_v_peak"],
+        2.5
+    );
+}
+
+#[cfg(feature = "production-audio")]
+fn init_capture_fixture(fixture: &Fixture, hardware_id: &Value, record_seconds: f64) {
+    let conn = Connection::open(&fixture.db_path).unwrap();
+    conn.execute("UPDATE test_config_table SET input_hardware_device_id=?1, input_device_samplerate=8000,
+        selected_channels='[0]',record_duration=?2,analysis_duration=0.2,analysis_window_offset_ms=0,
+        vibration_view_channel_index=NULL,monitor_channel_index=0,monitor_gain_db=0", rusqlite::params![hardware_id.as_str(),record_seconds]).unwrap();
+    conn.execute_batch(
+        "DELETE FROM channel_config_table WHERE channel_index<>0;
+        ALTER TABLE channel_config_table ADD COLUMN spl_upper_enabled INTEGER;
+        ALTER TABLE channel_config_table ADD COLUMN spl_upper_limit REAL;
+        ALTER TABLE channel_config_table ADD COLUMN spl_average_upper_enabled INTEGER;
+        ALTER TABLE channel_config_table ADD COLUMN spl_average_upper_limit REAL;
+        ALTER TABLE channel_config_table ADD COLUMN spl_weighting TEXT;
+        UPDATE channel_config_table SET spl_upper_enabled=1,spl_upper_limit=150.0,
+            spl_average_upper_enabled=1,spl_average_upper_limit=150.0,spl_weighting='Z';
+        ALTER TABLE test_config_ai_binding_table ADD COLUMN enabled INTEGER;
+        ALTER TABLE test_config_ai_binding_table ADD COLUMN toolchain_id TEXT;
+        ALTER TABLE test_config_ai_binding_table ADD COLUMN timeout_ms INTEGER;",
+    )
+    .unwrap();
+    let runs = Connection::open(fixture.data_dir.join("run_v2.db")).unwrap();
+    runs.execute_batch("PRAGMA application_id=1245924688; PRAGMA user_version=3;
+        CREATE TABLE run (run_id TEXT PRIMARY KEY, ingress_kind TEXT, trigger_source TEXT, config_id INTEGER,
+            hardware_id INTEGER, imported_expected_frame_count INTEGER, imported_source_identity TEXT, imported_source_path TEXT,
+            causal_revision INTEGER, config_snapshot_json TEXT, hardware_snapshot_json TEXT,
+            calibration_snapshot_json TEXT, current_trace_json TEXT, state TEXT, judgment TEXT, judgment_source TEXT,
+            fault_type TEXT, manual_judgment_revision INTEGER, judged_at TEXT, terminal_code TEXT,
+            terminal_summary TEXT, accepted_at TEXT, terminal_at TEXT, updated_at TEXT);
+        CREATE TABLE audio (audio_id TEXT PRIMARY KEY,save_job_id TEXT UNIQUE,run_id TEXT UNIQUE,
+            source_kind TEXT,source_identity TEXT,content_revision INTEGER,final_path TEXT COLLATE NOCASE UNIQUE,
+            container_format TEXT CHECK(container_format IN ('WAV_PCM','WAV_IEEE_FLOAT')), sample_rate_hz INTEGER,
+            channel_count INTEGER,frame_count INTEGER,duration_ms INTEGER,byte_size INTEGER,closed_verified_at TEXT,created_at TEXT);
+        CREATE TABLE analysis_attempt(attempt_id TEXT PRIMARY KEY,run_id TEXT,audio_id TEXT,attempt_kind TEXT,
+            state TEXT,judgment TEXT,result_payload_json TEXT,error_code TEXT,error_summary TEXT,queued_at TEXT,
+            started_at TEXT,terminal_at TEXT,updated_at TEXT);
+        CREATE UNIQUE INDEX uq_attempt_initial_per_run ON analysis_attempt(run_id) WHERE attempt_kind='INITIAL';").unwrap();
+}
+
+#[cfg(feature = "production-audio")]
+fn manual_capture(rpc: &mut RpcHarness) -> Value {
+    let accepted = rpc.ok("develop.capture_start", json!({"config_id":CONFIG}));
+    let run_id = &accepted["run_id"];
+    assert!(run_id.is_string(), "{accepted}");
+    poll(
+        || {
+            rpc.ok("develop.capture_status", json!({}))["runs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r["run_id"] == *run_id)
+                .unwrap()
+                .clone()
+        },
+        |r| {
+            matches!(
+                r["phase"].as_str(),
+                Some("saved" | "failed" | "commit_pending")
+            )
+        },
+    )
+}
+
+#[cfg(feature = "production-audio")]
+fn assert_calibrated_loopback_spl(
+    rpc: &mut RpcHarness,
+    run: &Value,
+    range_v: f64,
+    correction_db: f64,
+) {
+    let params = json!({"run_id":run["run_id"],"audio_id":run["audio_id"]});
+    let analyzed = poll(
+        || rpc.ok("develop.analysis_status", params.clone()),
+        |a| {
+            matches!(
+                a["phase"].as_str(),
+                Some("succeeded" | "failed" | "no_result" | "commit_pending")
+            )
+        },
+    );
+    assert_eq!(analyzed["phase"], "succeeded", "{analyzed}");
+    // Analysis status only publishes identity/phase. Read the exact published
+    // attempt through the historical dashboard, not a recomputed metric.
+    let dashboard = rpc.ok(
+        "runs.historical_dashboard",
+        json!({"run_id":run["run_id"],"config_id":CONFIG,
+        "expected":{"causal_revision":analyzed["causal_revision"],"manual_judgment_revision":null,
+        "latest_successful_attempt_id":analyzed["attempt_id"]}}),
+    );
+    let rows = dashboard["review"]["summary_payload"]["rows"]
+        .as_array()
+        .unwrap_or_else(|| panic!("missing published analysis: {dashboard}"));
+    let average = rows
+        .iter()
+        .find(|row| row["item_key"] == "spl_average" && row["channel_index"] == 0)
+        .and_then(|row| row["actual_value"].as_f64())
+        .expect("missing channel 1 average SPL");
+    // Unit scale multiplier, a Z-weighted sine, and correction in dB SPL per
+    // normalized full-scale sample. A normalization range of 10 V is ~12 dB low.
+    let rms = LOOPBACK_ADC_PEAK / LOOPBACK_SCALE_DIVISOR / range_v / std::f64::consts::SQRT_2;
+    let expected = correction_db + 20.0 * rms.log10();
+    assert!(
+        (average - expected).abs() <= 0.5,
+        "published SPL {average:.3} dB, expected {expected:.3} dB"
+    );
+}
+
+#[cfg(feature = "production-audio")]
+#[test]
+fn dyblue_rpc_capture_conflict_zero_rows_dsp_and_ambiguous_open() {
+    let fixture = Fixture::new(true);
+    let card = LoopbackCard::new("loopback", Duration::ZERO);
+    let mut rpc = fixture.rpc();
+    rpc.ok(
+        "devices.dyblue_endpoints_save",
+        json!({"endpoints":[card.endpoint]}),
+    );
+    let asset = register_card(&mut rpc, "Dyblue", "loopback", "dyblue:loopback");
+    bind_card(&mut rpc, &asset, Value::Null);
+    init_capture_fixture(&fixture, &asset["hardware_id"], 0.4);
+    rpc.ok("devices.channel_workbench_save", workbench(&asset, &[10.0]));
+    fault_once(&fixture.data_dir, "range_promote");
+    rpc.error(
+        "devices.save_managed_calibration",
+        calibration(&asset, 2.5, Some(130.0)),
+        "MANAGED_INPUT_COMMIT_UNCERTAIN",
+    );
+    let first = manual_capture(&mut rpc);
+    assert_eq!(first["phase"], "saved", "{first}");
+    assert_eq!(first["durable_frames"], 3200);
+    assert_eq!(
+        rpc.ok("devices.channel_workbench_get", json!({})),
+        workbench(&asset, &[2.5])
+    );
+    assert_calibrated_loopback_spl(&mut rpc, &first, 2.5, 130.0);
+    let bad = workbench(&asset, &[2.5, 5.0]);
+    rpc.error(
+        "devices.channel_workbench_save",
+        bad.clone(),
+        "WORKBENCH_RANGE_CONFLICT",
+    );
+    // Persist out-of-band versions to exercise start admission, rather than
+    // the stricter workbench save validation exercised above.
+    let mut missing = workbench(&asset, &[2.5]);
+    missing["rows"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("full_scale_v_peak");
+    for (index, (doc, expected)) in [
+        (workbench(&asset, &[5.0]), "DYBLUE_RANGE_MISMATCH"),
+        (bad, "WORKBENCH_RANGE_CONFLICT"),
+        (workbench(&asset, &[0.0]), "WORKBENCH_RANGE_CONFLICT"),
+        (missing, "WORKBENCH_RANGE_CONFLICT"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        std::fs::write(
+            fixture.data_dir.join("develop_channel_workbench.json"),
+            serde_json::to_vec(&doc).unwrap(),
+        )
+        .unwrap();
+        let current = rpc.ok("devices.managed_inputs", json!({}))["inputs"][0].clone();
+        assert_eq!(
+            current["dyblue_channel_ranges"][0]["workbench_conflict"],
+            true
+        );
+        let refused = manual_capture(&mut rpc);
+        assert_eq!(refused["code"], expected, "{refused}");
+        let binding = rpc.ok(
+            "devices.native_binding",
+            json!({"hardware_id":asset["hardware_id"]}),
+        );
+        let job_id = format!("{:032x}", index + 1);
+        let refused = calibration_run(&mut rpc, &current, &binding, &job_id);
+        assert_eq!(refused["error"]["code"], expected, "{refused}");
+    }
+    rpc.ok("devices.channel_workbench_save", workbench(&asset, &[]));
+    let second = manual_capture(&mut rpc);
+    assert_eq!(second["phase"], "saved", "{second}");
+    assert_calibrated_loopback_spl(&mut rpc, &second, 2.5, 130.0);
+    assert_eq!(
+        card.configured_ranges.lock().unwrap().last().unwrap(),
+        jingchen_backend::dyblue_protocol::canonical_range(2.5).unwrap()
+    );
+    let duplicate = LoopbackCard::new("loopback", Duration::from_millis(750));
+    rpc.ok(
+        "devices.dyblue_endpoints_save",
+        json!({"endpoints":[card.endpoint,duplicate.endpoint]}),
+    );
+    let refused = manual_capture(&mut rpc);
+    assert_eq!(refused["phase"], "failed");
+    assert!(
+        refused["detail"]
+            .as_str()
+            .unwrap()
+            .contains("发现重复的 MachineId=loopback"),
+        "{refused}"
+    );
+}
+
+#[test]
+fn dyblue_rpc_serializes_inventory_replay_against_registration() {
+    let fixture = Fixture::new(true);
+    let card = LoopbackCard::new("loopback", Duration::ZERO);
+    let mut reader = fixture.rpc();
+    let mut writer = fixture.rpc();
+    Connection::open(&fixture.db_path)
+        .unwrap()
+        .execute_batch("PRAGMA journal_mode=WAL")
+        .unwrap();
+    reader.ok(
+        "devices.dyblue_endpoints_save",
+        json!({"endpoints":[card.endpoint]}),
+    );
+    let asset = register_card(&mut writer, "Dyblue", "original", "dyblue:loopback");
+    reader.ok("devices.channel_workbench_save", workbench(&asset, &[10.0]));
+    reader.ok(
+        "devices.save_managed_calibration",
+        calibration(&asset, 2.5, Some(125.0)),
+    );
+    let (reading, entered) = mpsc::channel();
+    let (release, finish) = mpsc::channel::<()>();
+    develop_channel_workbench::inject_fault(
+        &fixture.data_dir,
+        "range_reconcile",
+        Box::new(move || {
+            reading.send(()).unwrap();
+            // The failure/unwind path drops the sender too.
+            assert!(!matches!(
+                finish.recv_timeout(2 * DEADLINE),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            ));
+            Ok(())
+        }),
+    );
+    let (writing, attempting) = mpsc::channel();
+    develop_channel_workbench::inject_fault(
+        &fixture.data_dir,
+        "range_register",
+        Box::new(move || {
+            writing.send(()).unwrap();
+            Ok(())
+        }),
+    );
+    let list_id = reader.dispatch("devices.managed_inputs", json!({}));
+    entered.recv_timeout(DEADLINE).unwrap();
+    let add_id = writer.dispatch(
+        "devices.register_managed_input",
+        json!({"host":"Dyblue","alias":"concurrent",
+        "device_id":"dyblue:loopback","sample_rate":8000,"channels":1}),
+    );
+    attempting.recv_timeout(DEADLINE).unwrap();
+    assert!(matches!(
+        writer.replies.recv_timeout(Duration::from_millis(75)),
+        Err(mpsc::RecvTimeoutError::Timeout)
+    ));
+    drop(release);
+    assert_eq!(
+        reader.result(list_id)["inputs"].as_array().unwrap().len(),
+        1
+    );
+    let registered = writer.result(add_id)["managed_input"].clone();
+    let doc = range_doc(&fixture);
+    assert_eq!(
+        doc["assets"][asset["hardware_id"].as_str().unwrap()]["channels"][0]["full_scale_v_peak"],
+        2.5
+    );
+    assert_eq!(
+        doc["assets"][registered["hardware_id"].as_str().unwrap()]["channels"][0]
+            ["full_scale_v_peak"],
+        10.0
+    );
+    assert_eq!(
+        reader.ok("devices.channel_workbench_get", json!({})),
+        workbench(&asset, &[2.5])
+    );
+}
+
+#[cfg(feature = "production-audio")]
+fn serve_plc(mut peer: std::net::TcpStream, flags: &std::sync::atomic::AtomicU8) -> io::Result<()> {
+    use std::{io::Read, sync::atomic::Ordering::SeqCst};
+    fn recv(peer: &mut std::net::TcpStream) -> io::Result<Vec<u8>> {
+        let mut header = [0; 4];
+        peer.read_exact(&mut header)?;
+        assert_eq!(header[..2], [3, 0]);
+        let len = usize::from(u16::from_be_bytes([header[2], header[3]]));
+        assert!((7..=487).contains(&len));
+        let mut body = vec![0; len - 4];
+        peer.read_exact(&mut body)?;
+        Ok(body)
+    }
+    fn send(peer: &mut std::net::TcpStream, body: &[u8]) -> io::Result<()> {
+        let [hi, lo] = ((body.len() + 4) as u16).to_be_bytes();
+        peer.write_all(&[&[3, 0, hi, lo], body].concat())
+    }
+    peer.set_nonblocking(false)?;
+    peer.set_nodelay(true)?;
+    peer.set_read_timeout(Some(DEADLINE))?;
+    let request = recv(&mut peer)?;
+    assert_eq!(request[1], 0xe0);
+    send(&mut peer, &[9, 0xd0, 0, 1, 0, 7, 0, 0xc0, 1, 10])?;
+    loop {
+        let request = recv(&mut peer)?;
+        let params = &request[13..13 + usize::from(u16::from_be_bytes([request[9], request[10]]))];
+        let data = &request[13 + params.len()..];
+        let mut read = Vec::new();
+        let (response, payload): (&[u8], &[u8]) = match params[0] {
+            0xf0 => (params, &[]),
+            4 => {
+                let n = usize::from(u16::from_be_bytes([params[6], params[7]]));
+                let offset =
+                    (u32::from_be_bytes([0, params[11], params[12], params[13]]) / 8) as usize;
+                let [hi, lo] = ((n * 8) as u16).to_be_bytes();
+                read.extend_from_slice(&[0xff, 4, hi, lo]);
+                read.extend((0..n).map(|i| {
+                    if i + offset == 0 {
+                        flags.load(SeqCst)
+                    } else {
+                        0
+                    }
+                }));
+                (&[4, 1], &read)
+            }
+            5 => {
+                assert_eq!(params[5], 1, "reset only writes S7 bits");
+                let bit = 1 << params[13];
+                assert!(matches!(bit, 4 | 8));
+                if data[4] != 0 {
+                    flags.fetch_or(bit, SeqCst);
+                } else {
+                    flags.fetch_and(!bit, SeqCst);
+                }
+                (&[5, 1], &[0xff])
+            }
+            op => panic!("unexpected S7 operation {op:#x}"),
+        };
+        let mut ack = vec![2, 0xf0, 0x80, 0x32, 3, 0, 0, request[7], request[8]];
+        ack.extend_from_slice(&(response.len() as u16).to_be_bytes());
+        ack.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+        ack.extend_from_slice(&[0, 0]);
+        ack.extend_from_slice(response);
+        ack.extend_from_slice(payload);
+        send(&mut peer, &ack)?;
+    }
+}
+
+#[cfg(feature = "production-audio")]
+#[test]
+fn dyblue_armed_reset_station_waits_for_live_clean_prefix() {
+    use crate::develop_plc_effects::PlcEffectJournal;
+    use crate::{
+        develop_factory::PreparedArm,
+        develop_plc_output_plan::{DeclaredOutputContract, ErrorEncoding},
+        develop_station_plan::{StationSelection, VersionedOutputContract},
+        develop_station_worker::Phase,
+    };
+    use std::{
+        num::NonZeroU64,
+        sync::atomic::{AtomicU8, Ordering::SeqCst},
+    };
+    let fixture = Fixture::new(true);
+    let card = LoopbackCard::new("plc-dyblue", Duration::ZERO);
+    let mut rpc = fixture.rpc();
+    rpc.ok(
+        "devices.dyblue_endpoints_save",
+        json!({"endpoints":[card.endpoint]}),
+    );
+    let asset = register_card(&mut rpc, "Dyblue", "reset station", "dyblue:plc-dyblue");
+    bind_card_to(&mut rpc, &asset, Value::Null, "dyblue:plc-dyblue");
+    rpc.ok(
+        "devices.save_managed_calibration",
+        calibration(&asset, 2.5, Some(130.0)),
+    );
+    init_capture_fixture(&fixture, &asset["hardware_id"], 1.5);
+    let plc = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = plc.local_addr().unwrap();
+    let flags = Arc::new(AtomicU8::new(0));
+    let registers = flags.clone();
+    let conn = Connection::open(&fixture.db_path).unwrap();
+    conn.execute(
+        "UPDATE plc_table SET plc_ip=?1, plc_poll_interval_ms=50",
+        [address.to_string()],
+    )
+    .unwrap();
+    for field in [
+        "start_signal",
+        "sn_code",
+        "product_model",
+        "rotation_speed",
+        "res_testing_signal",
+        "res_finish_signal",
+        "res_error_code",
+        "res_sn_code",
+        "res_result",
+        "res_score",
+        "res_spl",
+        "res_loudness",
+        "res_vibrate_data",
+        "res_ai_score",
+        "res_product_model",
+        "res_spl_limit_up",
+        "res_spl_limit_down",
+        "res_loudness_limit_up",
+        "res_loudness_limit_down",
+        "res_vibrate_limit_up",
+        "res_vibrate_limit_down",
+        "res_ai_score_limit_down",
+    ] {
+        conn.execute(
+            &format!("ALTER TABLE plc_field_offset_table ADD COLUMN {field}_offset TEXT"),
+            [],
+        )
+        .unwrap();
+    }
+    conn.execute("INSERT INTO plc_field_offset_table(plc_id,start_signal_offset,res_testing_signal_offset,
+        res_finish_signal_offset,res_result_offset,res_error_code_offset) VALUES(8,'0.2','0.3','0.4','0.5','104.0')", []).unwrap();
+    PlcEffectJournal::initialize(&fixture.data_dir).unwrap();
+    let selection = [StationSelection {
+        config_id: CONFIG.parse().unwrap(),
+        expected_generation: None,
+        output_contract: Some(VersionedOutputContract {
+            revision: NonZeroU64::new(1).unwrap(),
+            declared: DeclaredOutputContract {
+                error_encoding: ErrorEncoding::Int16,
+                input_sn_capacity: None,
+                input_model_capacity: None,
+                output_sn_capacity: None,
+                output_model_capacity: None,
+            },
+        }),
+    }];
+    let resources = Arc::new(RuntimeResources::default());
+    let prepared = PreparedArm::prepare(
+        &fixture.db_path,
+        &fixture.data_dir,
+        &selection,
+        1,
+        &resources,
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    drop(rpc);
+    plc.set_nonblocking(true).unwrap();
+    let server = thread::spawn(move || {
+        let deadline = Instant::now() + DEADLINE;
+        let peer = loop {
+            match plc.accept() {
+                Ok((peer, _)) => break peer,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock && Instant::now() < deadline => {
+                    thread::sleep(Duration::from_millis(2))
+                }
+                Err(e) => panic!("PLC test never received station connection: {e}"),
+            }
+        };
+        let _ = serve_plc(peer, &registers);
+    });
+    let mut standby = develop_plc_standby::Standby::new(resources.clone());
+    standby.start_session();
+    let mut recorder = develop_capture_rpc::ManualRecorder::new(
+        resources.resident_sources(),
+        fixture.data_dir.clone(),
+    );
+    let arm = prepared.activate(&mut standby, 1).unwrap();
+    let deadline = Instant::now() + DEADLINE;
+    while arm.observations()[0].1.phase != Phase::Ready {
+        assert!(Instant::now() < deadline, "{:?}", arm.observations());
+        thread::sleep(Duration::from_millis(10));
+    }
+    flags.store(4, SeqCst);
+    let admission = loop {
+        if let Some(admission) = arm.admit(&mut recorder).pop() {
+            break admission;
+        }
+        assert!(Instant::now() < deadline, "{:?}", arm.observations());
+        thread::sleep(Duration::from_millis(10));
+    };
+    let id = admission.status.unwrap()["run_id"].clone();
+    while flags.load(SeqCst) != 8 {
+        assert!(
+            Instant::now() < deadline,
+            "{:?}; {}",
+            arm.observations(),
+            recorder.status(1).unwrap()
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    let prefix = admission
+        .checkpoint
+        .get()
+        .expect("reset needs a durable live prefix");
+    assert!(prefix.frames() > 0 && prefix.frames() < 12000);
+    assert_eq!(prefix.run_id(), id.as_str().unwrap());
+    let captured = poll(
+        || recorder.status(1).unwrap()["runs"][0].clone(),
+        |r| matches!(r["phase"].as_str(), Some("saved" | "failed")),
+    );
+    assert_eq!(captured["phase"], "saved", "{captured}");
+    assert_eq!(captured["trigger_source"], "PLC");
+    assert_eq!(captured["durable_frames"], 12000);
+    assert_eq!(
+        card.configured_ranges.lock().unwrap().last().unwrap(),
+        jingchen_backend::dyblue_protocol::canonical_range(2.5).unwrap()
+    );
+    arm.shutdown(&mut standby);
+    recorder.try_shutdown(Duration::from_secs(2)).unwrap();
+    standby.shutdown();
+    server.join().unwrap();
+}
+
+#[cfg(feature = "production-audio")]
+#[test]
+fn dyblue_two_live_residents_share_wasapi_monitor_admission_and_exclude_asio() {
+    use jingchen_backend::{
+        audio_process_lease::AudioLeaseError,
+        cpal_input::{DyblueOpenConfig, HostKind, InputConfig},
+        dyblue_protocol::DyblueEndpoint,
+    };
+    let data = tempfile::tempdir().unwrap();
+    let cards = [
+        LoopbackCard::new("Pair", Duration::ZERO),
+        LoopbackCard::new("pair", Duration::ZERO),
+    ];
+    let endpoints: Vec<DyblueEndpoint> = cards
+        .iter()
+        .map(|c| serde_json::from_value(c.endpoint.clone()).unwrap())
+        .collect();
+    let fleet = develop_resident_actor::ResidentFleet::default();
+    let canceled = AtomicBool::new(false);
+    let open = |id: &str, range| {
+        fleet.source(
+            data.path(),
+            &InputConfig {
+                host: HostKind::Dyblue,
+                device_id: format!("dyblue:{id}"),
+                sample_rate: 8000,
+                channels: 1,
+                max_callback_frames: 1024,
+                queue_capacity: 16,
+                dyblue: Some(DyblueOpenConfig {
+                    channels: 1,
+                    sample_rate: 8000,
+                    channel_ranges_v: vec![range],
+                    endpoints: endpoints.clone(),
+                }),
+            },
+            &["F32".into()],
+            &develop_capture_rpc::new_uuid().unwrap(),
+            &canceled,
+        )
+    };
+    let first = open("Pair", 2.5).unwrap();
+    let second = open("pair", 5.0).unwrap();
+    assert_ne!(
+        first.wait_ready(&canceled).unwrap(),
+        second.wait_ready(&canceled).unwrap()
+    );
+    assert!(first.supports_live_certificate() && second.supports_live_certificate());
+    let _monitor = first.try_share_wasapi_monitor().unwrap();
+    assert!(matches!(
+        AudioProcessLease::try_acquire(),
+        Err(AudioLeaseError::Busy)
+    ));
+    assert_eq!(open("Pair", 10.0).err().unwrap().0, "CAPTURE_SOURCE_FORMAT");
+    assert_eq!(
+        cards[0].configured_ranges.lock().unwrap().as_slice(),
+        [jingchen_backend::dyblue_protocol::canonical_range(2.5).unwrap()]
+    );
+    assert_eq!(
+        cards[1].configured_ranges.lock().unwrap().as_slice(),
+        [jingchen_backend::dyblue_protocol::canonical_range(5.0).unwrap()]
+    );
 }
 
 fn plc_read_probes() -> [(&'static str, &'static str, Value); 4] {

@@ -9,6 +9,7 @@ use std::sync::mpsc::RecvTimeoutError;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use jingchen_backend::cpal_input::InputConfig;
 use jingchen_backend::develop_capture_source::{ProjectedBlock, SourceOutcome};
 use jingchen_backend::mic_calibration::{MeasureError, Measurement, Phase, Reference, Window};
 use serde_json::Value;
@@ -21,7 +22,7 @@ use crate::database;
 use crate::develop_capture_rpc::{input_config, new_uuid};
 use crate::develop_managed_input_write::{self, SaveCalibration};
 use crate::develop_managed_inputs::read_by_hardware_id;
-use crate::develop_native_binding::{NativeBinding, NativeBindingStore};
+use crate::develop_native_binding::NativeBinding;
 use crate::develop_resident_actor::{ResidentEnd, ResidentFleet, ResidentWindow};
 
 const READ_POLL: Duration = Duration::from_millis(100);
@@ -210,7 +211,8 @@ fn decimal(value: &Value, allow_zero: bool, detail: &str) -> Result<u64, RpcErro
 
 pub(super) struct SaveTarget {
     path: PathBuf,
-    binding_path: PathBuf,
+    data: PathBuf,
+    input: InputConfig,
     _database: File,
     hardware_id: i64,
     calibration_revision: u64,
@@ -220,7 +222,7 @@ pub(super) struct SaveTarget {
 }
 
 impl SaveTarget {
-    pub(super) fn save(&self, correction_db: f64) -> Result<(), RpcError> {
+    pub(super) fn save(&self, correction_db: f64) -> Result<Value, RpcError> {
         if self.test_only {
             return Err((
                 "CALIBRATION_NOT_READY",
@@ -232,16 +234,11 @@ impl SaveTarget {
             expected_hardware_revision: self.binding.hardware_revision,
             expected_calibration_revision: self.calibration_revision,
             channel_index: self.channel_index,
-            correction_db,
+            trusted: true,
+            correction_db: Some(correction_db),
+            dyblue_full_scale_v_peak: None,
         };
-        let store = NativeBindingStore::new(&self.binding_path);
-        develop_managed_input_write::save_measured_calibration(
-            &self.path,
-            &request,
-            &store,
-            &self.binding,
-        )
-        .map(|_| ())
+        develop_managed_input_write::save_measured_calibration(&self.path, &self.data, &request, &self.binding)
     }
 }
 
@@ -277,11 +274,11 @@ pub(super) fn measure(job: &Job, path: &Path, data: &Path, fleet: &ResidentFleet
     let RequestTarget::Managed(options) = &job.request.target else {
         return Outcome::Failed(("CALIBRATION_CHANGED", "校准目标已变化".into()));
     };
-    let target = match prepare(path, data.join("develop_cpal_bindings.db"), &job.request) {
+    let target = match prepare(path, data, &job.request) {
         Ok(target) => target,
         Err(error) => return Outcome::Failed(error),
     };
-    let measured = measure_resident(job, data, fleet, &target.binding, options).and_then(|measurement| {
+    let measured = measure_resident(job, fleet, &target, options).and_then(|measurement| {
         let value = Correction::from_rms(
             measurement.rms,
             job.request.reference_db(),
@@ -298,10 +295,11 @@ pub(super) fn measure(job: &Job, path: &Path, data: &Path, fleet: &ResidentFleet
     }
 }
 
-fn prepare(path: &Path, binding_path: PathBuf, request: &Request) -> Result<SaveTarget, RpcError> {
+fn prepare(path: &Path, data: &Path, request: &Request) -> Result<SaveTarget, RpcError> {
     let RequestTarget::Managed(revisions) = &request.target else {
         return Err(("CALIBRATION_CHANGED", "校准目标已变化".into()));
     };
+    let files = crate::develop_channel_workbench::lock(data)?;
     let (path, database) = pin_database(path)?;
     let mut configuration =
         database::open_device_settings(&path, true).map_err(|detail| ("DATABASE_ERROR", detail))?;
@@ -337,16 +335,16 @@ fn prepare(path: &Path, binding_path: PathBuf, request: &Request) -> Result<Save
             "受管输入校准版本已达上限".into(),
         ));
     }
-    let binding = NativeBindingStore::new(&binding_path)
-        .current(&transaction, request.hardware_id)?
-        .filter(|binding| binding.binding_revision == revisions.binding)
+    let (binding, ranges) = files.binding_and_ranges(&transaction, request.hardware_id)?;
+    let binding = binding.filter(|binding| binding.binding_revision == revisions.binding)
         .ok_or((
             "NATIVE_BINDING_STALE",
             "请先刷新并确认输入设备绑定后再开始校准".into(),
         ))?;
     Ok(SaveTarget {
         path,
-        binding_path,
+        data: data.to_owned(),
+        input: input_config(data, &binding, ranges)?,
         _database: database,
         hardware_id: request.hardware_id,
         calibration_revision: revisions.calibration,
@@ -358,11 +356,11 @@ fn prepare(path: &Path, binding_path: PathBuf, request: &Request) -> Result<Save
 
 fn measure_resident(
     job: &Job,
-    data: &Path,
     fleet: &ResidentFleet,
-    binding: &NativeBinding,
+    target: &SaveTarget,
     options: &Revisions,
 ) -> Result<Measurement, MeasureError> {
+    let binding = &target.binding;
     if let Some(freq) = options.frequency_hz() {
         if freq >= f64::from(binding.sample_rate_hz) * 0.4 {
             return Err(MeasureError::Signal(
@@ -391,12 +389,11 @@ fn measure_resident(
             MeasureError::Capture(detail)
         }
     };
-    let input = input_config(binding).map_err(source_error)?;
     let source_request = format!("calibration-{}", new_uuid().map_err(source_error)?);
     let source = fleet
         .source(
-            data,
-            &input,
+            &target.data,
+            &target.input,
             &binding.sample_formats,
             &source_request,
             &job.cancel,
@@ -688,7 +685,7 @@ mod tests {
                 value: ReadingValue::Correction(
                     Correction::from_rms(measurement.rms, 94, 0.0).unwrap(),
                 ),
-            })),
+            }, None)),
             ..Default::default()
         };
         let snapshot = state.snapshot(&request, false);

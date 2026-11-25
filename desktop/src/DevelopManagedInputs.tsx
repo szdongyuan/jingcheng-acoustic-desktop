@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { errorMessage, invoke } from './backend';
+import { errorMessage, invokeManagedHardware, isAmbiguousWriteError } from './backend';
+import { DyblueEndpointsModal } from './DyblueEndpointsModal';
 import {
   DEFAULT_CARD_V_PEAK,
   DEFAULT_SENSITIVITY_MV_PA,
@@ -19,8 +20,12 @@ import {
 } from './AudioHardwareMenus';
 import { useAudioColumnLayout, type AudioColumnId } from './audioHardwareLayout';
 import {
+  DYBLUE_DEFAULT_RANGE_V,
+  DYBLUE_DEFAULT_SAMPLE_RATE,
+  DYBLUE_RANGE_OPTIONS_V,
   WORKBENCH_STORAGE_KEY,
-  emptyWorkbench,
+  authoritativeRangeVForAssetChannel,
+  dyblueRangeLabel,
   exactNumber,
   maxChannelsFor,
   newChannelRow,
@@ -42,9 +47,78 @@ import {
   type InputDevice,
   type InputHost,
   type ManagedInput,
+  type NativeBinding,
   type WorkbenchDocument,
 } from './audioChannelModel';
 import './AudioHardwareTable.css';
+
+export type CommitPhysicalValuesResult =
+  | { ok: true; kind: 'managed'; asset: ManagedInput; binding: NativeBinding | null }
+  | { ok: true; kind: 'workbench_only' }
+  | { ok: false; uncertain?: boolean; message: string };
+
+function isObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function validateWorkbench(raw: unknown): WorkbenchDocument {
+  const nullablePositive = (v: unknown) => v === null || (typeof v === 'number' && Number.isFinite(v) && v > 0);
+  const nullableText = (v: unknown) => v === null || (typeof v === 'string' && v.length > 0);
+  if (!isObject(raw) || raw.version !== 1 || !Array.isArray(raw.known_hardware_ids) || !Array.isArray(raw.rows)
+    || raw.known_hardware_ids.length > 256 || !raw.known_hardware_ids.every(exactNumber)
+    || raw.rows.length > 512 || !raw.rows.every(row => isObject(row)
+      && typeof row.id === 'string' && row.id !== '' && typeof row.name === 'string' && row.name.trim() !== ''
+      && typeof row.enabled === 'boolean' && (row.protocol === 'Wasapi' || row.protocol === 'Asio' || row.protocol === 'Dyblue')
+      && (row.hardware_id === null || exactNumber(row.hardware_id)) && nullableText(row.device_id) && nullableText(row.device_name)
+      && typeof row.physical_channel === 'number' && Number.isInteger(row.physical_channel) && row.physical_channel >= 1
+      && nullablePositive(row.sample_rate) && nullablePositive(row.full_scale_v_peak) && nullablePositive(row.sensitivity_mv_pa)
+      && (row.calibration_source === null || row.calibration_source === 'manual' || row.calibration_source === 'acoustic_capture')
+      && (row.last_calibrated_at_ms === null || Number.isFinite(row.last_calibrated_at_ms)) && typeof row.sensor_notes === 'string')
+    || new Set(raw.rows.map(row => row.id)).size !== raw.rows.length) {
+    throw Object.assign(new Error('后端返回了无效的通道工作台'), { code: 'INVALID_REPLY' });
+  }
+  // Do not normalize recovery snapshots: even an unfamiliar field can distinguish two writes.
+  return raw as WorkbenchDocument;
+}
+
+export async function loadStoredWorkbenchStrict(): Promise<WorkbenchDocument> {
+  return validateWorkbench(await invokeManagedHardware('devices.channel_workbench_get'));
+}
+
+export async function persistWorkbenchStrict(nextDoc: WorkbenchDocument, adoptVerifiedWorkbench: (doc: WorkbenchDocument) => void) {
+  const savedDoc = validateWorkbench(await invokeManagedHardware<WorkbenchDocument>('devices.channel_workbench_save', nextDoc));
+  adoptVerifiedWorkbench(savedDoc);
+}
+
+function sameWorkbench(left: WorkbenchDocument, right: WorkbenchDocument): boolean {
+  // JSON-RPC/serde may reorder object fields; row order remains significant.
+  const canonical = (doc: WorkbenchDocument) => JSON.stringify(doc, (_, value) => isObject(value)
+    ? Object.fromEntries(Object.keys(value).sort().map(key => [key, value[key]])) : value);
+  return canonical(left) === canonical(right);
+}
+
+function displayWorkbenchCache(): WorkbenchDocument | null {
+  try {
+    const saved = globalThis.localStorage?.getItem(WORKBENCH_STORAGE_KEY);
+    return saved ? parseWorkbenchDocument(JSON.parse(saved)) : null;
+  } catch { return null; }
+}
+
+function validAsset(asset: ManagedInput | undefined): asset is ManagedInput {
+  return !!asset && exactNumber(asset.hardware_id) && exactNumber(asset.hardware_revision)
+    && (asset.calibration_revision === '0' || exactNumber(asset.calibration_revision))
+    && typeof asset.alias === 'string' && typeof asset.descriptor?.device_name === 'string'
+    && typeof asset.descriptor.hostapi_name === 'string';
+}
+
+async function loadInventory(): Promise<ManagedInput[]> {
+  const reply = await invokeManagedHardware<unknown>('devices.managed_inputs');
+  if (!isObject(reply) || reply.source !== 'managed_audio_input_table' || !Array.isArray(reply.inputs) || !reply.inputs.every(validAsset)
+    || new Set(reply.inputs.map(input => input.hardware_id)).size !== reply.inputs.length) throw new Error('输入硬件列表无效');
+  return reply.inputs;
+}
+
+const noDevices = { Wasapi: null, Asio: null, Dyblue: null };
 
 export function DevelopManagedInputs({
   supported,
@@ -71,9 +145,14 @@ export function DevelopManagedInputs({
 }) {
   const [inventory, setInventory] = useState<ManagedInput[] | null>(null);
   const [workbench, setWorkbench] = useState<WorkbenchDocument | null>(null);
+  const [cachedWorkbench] = useState(displayWorkbenchCache);
+  const [loading, setLoading] = useState(true);
+  const [hasConflict, setHasConflict] = useState(false);
+  const [repairDeferred, setRepairDeferred] = useState(false);
+  const [showEndpoints, setShowEndpoints] = useState(false);
   const [loadError, setLoadError] = useState('');
   const [bindings, setBindings] = useState<Record<string, BindingStatus>>({});
-  const [scannedByHost, setScannedByHost] = useState<Record<InputHost, InputDevice[] | null>>({ Wasapi: null, Asio: null });
+  const [scannedByHost, setScannedByHost] = useState<Record<InputHost, InputDevice[] | null>>(noDevices);
   const [scanErrors, setScanErrors] = useState<Partial<Record<InputHost, string>>>({});
   const [scanBusy, setScanBusy] = useState(false);
   const [cellDrafts, setCellDrafts] = useState<Record<string, string>>({});
@@ -85,6 +164,10 @@ export function DevelopManagedInputs({
 
   const mountedRef = useRef(true);
   const scanInFlightRef = useRef(false);
+  const verifiedWorkbenchRef = useRef<WorkbenchDocument | null>(null);
+  const refreshGenerationRef = useRef(0);
+  const blockedRef = useRef(blocked);
+  blockedRef.current = blocked;
   const scanGenerationRef = useRef(0);
   const returnFocusRowRef = useRef<string | null>(null);
   const tableWrapRef = useRef<HTMLDivElement | null>(null);
@@ -92,58 +175,55 @@ export function DevelopManagedInputs({
   const columns = useAudioColumnLayout();
   const columnMenu = useAudioColumnMenu();
   const anyRowBusy = Object.values(rowBusy).some(Boolean);
-  const editsBlocked = blocked || mutating || anyRowBusy;
+  const editsBlocked = blocked || loading || repairDeferred || !!loadError || !workbenchSupported || mutating || anyRowBusy || showEndpoints;
   const rowMenu = useAudioRowMenu(editsBlocked || !!noteRowId || !!calibrationRowId);
 
   useEffect(() => {
     mountedRef.current = true;
-    return () => { mountedRef.current = false; };
+    return () => {
+      mountedRef.current = false;
+      scanGenerationRef.current++;
+      refreshGenerationRef.current++;
+      scanInFlightRef.current = false;
+    };
   }, []);
 
   useEffect(() => {
-    onBusyChange(mutating || anyRowBusy || !!calibrationRowId);
-  }, [mutating, anyRowBusy, calibrationRowId, onBusyChange]);
+    onBusyChange(mutating || anyRowBusy || !!calibrationRowId || showEndpoints);
+  }, [mutating, anyRowBusy, calibrationRowId, showEndpoints, onBusyChange]);
 
   useEffect(() => () => onBusyChange(false), [onBusyChange]);
 
-  const loadStoredWorkbench = useCallback(async (): Promise<WorkbenchDocument> => {
-    if (workbenchSupported) {
-      try {
-        const reply = await invoke<unknown>('devices.channel_workbench_get');
-        return parseWorkbenchDocument(reply);
-      } catch {
-        /* Fall back gracefully if workbench file hasn't been created or localStorage exists */
-      }
-    }
-    try {
-      const saved = globalThis.localStorage?.getItem(WORKBENCH_STORAGE_KEY);
-      if (saved) return parseWorkbenchDocument(JSON.parse(saved));
-    } catch {
-      /* Ignore corrupt local preference */
-    }
-    return emptyWorkbench();
-  }, [workbenchSupported]);
+  const adoptVerifiedWorkbench = useCallback((diskDoc: WorkbenchDocument) => {
+    if (!mountedRef.current) return;
+    verifiedWorkbenchRef.current = diskDoc;
+    setWorkbench(diskDoc);
+    try { globalThis.localStorage?.setItem(WORKBENCH_STORAGE_KEY, JSON.stringify(diskDoc)); }
+    catch { /* Display cache must not block the verified document. */ }
+  }, []);
 
-  const persistWorkbench = useCallback(async (nextDoc: WorkbenchDocument) => {
-    try {
-      globalThis.localStorage?.setItem(WORKBENCH_STORAGE_KEY, JSON.stringify(nextDoc));
-    } catch {
-      /* Preference caching must never block operation */
-    }
-    if (!workbenchSupported) return;
-    try {
-      await invoke('devices.channel_workbench_save', nextDoc);
-    } catch (error) {
-      if (mountedRef.current) {
-        setFeedback({ text: `通道配置保存失败：${sanitizeDeviceText(errorMessage(error))}`, error: true });
-      }
-    }
-  }, [workbenchSupported]);
+  const saveWorkbench = useCallback((nextDoc: WorkbenchDocument) =>
+    persistWorkbenchStrict(nextDoc, adoptVerifiedWorkbench), [adoptVerifiedWorkbench]);
+
+  const adoptAsset = useCallback((asset: ManagedInput) => {
+    if (!mountedRef.current) return;
+    setInventory(previous => previous?.some(item => item.hardware_id === asset.hardware_id)
+      ? previous.map(item => item.hardware_id === asset.hardware_id ? asset : item) : [...(previous ?? []), asset]);
+  }, []);
+
+  const forgetAsset = useCallback((asset: ManagedInput) => {
+    setInventory(previous => previous?.filter(item => item.hardware_id !== asset.hardware_id) ?? null);
+    setBindings(previous => {
+      const next = { ...previous };
+      delete next[asset.hardware_id];
+      return next;
+    });
+  }, []);
 
   const checkBinding = useCallback(async (asset: ManagedInput): Promise<BindingStatus> => {
     setBindings(previous => ({ ...previous, [asset.hardware_id]: { pending: true } }));
     try {
-      const reply = await invoke<BindingState>('devices.native_binding', { hardware_id: asset.hardware_id });
+      const reply = await invokeManagedHardware<BindingState>('devices.native_binding', { hardware_id: asset.hardware_id });
       const resolved: BindingStatus = { pending: false, result: readBinding(reply, asset) };
       if (mountedRef.current) {
         setBindings(previous => ({ ...previous, [asset.hardware_id]: resolved }));
@@ -159,49 +239,56 @@ export function DevelopManagedInputs({
   }, []);
 
   const refreshInventoryAndBindings = useCallback(async () => {
+    const generation = ++refreshGenerationRef.current;
     if (!supported || !permitted) return;
+    const current = () => mountedRef.current && generation === refreshGenerationRef.current;
+    setLoading(true);
     setLoadError('');
     try {
-      const [inputsReply, initialDoc] = await Promise.all([
-        invoke<{ inputs: ManagedInput[] }>('devices.managed_inputs'),
-        workbench ? Promise.resolve(workbench) : loadStoredWorkbench(),
-      ]);
-      if (!mountedRef.current) return;
-      if (
-        !Array.isArray(inputsReply?.inputs)
-        || !inputsReply.inputs.every(input => exactNumber(input?.hardware_id) && exactNumber(input.hardware_revision)
-          && typeof input.alias === 'string' && typeof input.descriptor?.device_name === 'string'
-          && typeof input.descriptor.hostapi_name === 'string')
-        || new Set(inputsReply.inputs.map(input => input.hardware_id)).size !== inputsReply.inputs.length
-      ) {
-        throw new Error('输入硬件列表无效');
-      }
+      // Inventory replays range writes before the strict read of the workbench.
+      const inputs = await loadInventory();
+      if (!current()) return;
+      const initialDoc = workbenchSupported ? await loadStoredWorkbenchStrict() : null;
       const nextBindings: Record<string, BindingStatus> = {};
-      await Promise.all(inputsReply.inputs.map(async asset => {
+      await Promise.all(inputs.map(async asset => {
         try {
-          const reply = await invoke<BindingState>('devices.native_binding', { hardware_id: asset.hardware_id });
+          const reply = await invokeManagedHardware<BindingState>('devices.native_binding', { hardware_id: asset.hardware_id });
           nextBindings[asset.hardware_id] = { pending: false, result: readBinding(reply, asset) };
         } catch (error) {
           nextBindings[asset.hardware_id] = { pending: false, error: sanitizeDeviceText(errorMessage(error)) };
         }
       }));
-      if (!mountedRef.current) return;
-      const reconciled = reconcileWorkbench(initialDoc, inputsReply.inputs, nextBindings);
-      setInventory(inputsReply.inputs);
-      setBindings(nextBindings);
-      setWorkbench(reconciled.doc);
-      if (reconciled.changed) {
-        void persistWorkbench(reconciled.doc);
+      if (!current()) return;
+      if (initialDoc) {
+        const reconciled = reconcileWorkbench(initialDoc, inputs, nextBindings);
+        setHasConflict(reconciled.hasConflict);
+        const needsRepair = !reconciled.hasConflict && reconciled.changed && canWrite;
+        setRepairDeferred(needsRepair && blockedRef.current);
+        if (needsRepair && !blockedRef.current) {
+          await persistWorkbenchStrict(reconciled.doc, savedDoc => { if (current()) adoptVerifiedWorkbench(savedDoc); });
+        } else {
+          adoptVerifiedWorkbench(initialDoc);
+          // A projection while read-only is display only, never a write base.
+          if (!reconciled.hasConflict && reconciled.changed) setWorkbench(reconciled.doc);
+        }
       }
+      if (!current()) return;
+      setInventory(inputs);
+      setBindings(nextBindings);
     } catch (error) {
-      if (mountedRef.current) setLoadError(sanitizeDeviceText(errorMessage(error)));
+      if (current()) setLoadError(sanitizeDeviceText(errorMessage(error)));
+    } finally {
+      if (current()) setLoading(false);
     }
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [supported, permitted, loadStoredWorkbench, persistWorkbench]);
+  }, [supported, permitted, canWrite, workbenchSupported, adoptVerifiedWorkbench]);
 
   useEffect(() => {
     void refreshInventoryAndBindings();
   }, [refreshInventoryAndBindings, refresh]);
+
+  useEffect(() => {
+    if (repairDeferred && !loading && !blocked && !loadError) void refreshInventoryAndBindings();
+  }, [repairDeferred, loading, blocked, loadError, refreshInventoryAndBindings]);
 
   const scanAllHosts = useCallback(async (manual = false) => {
     if (!supported || !permitted || blocked || scanInFlightRef.current) return;
@@ -209,34 +296,37 @@ export function DevelopManagedInputs({
     const generation = ++scanGenerationRef.current;
     setScanBusy(true);
     if (manual) setFeedback(null);
-    const nextDevices: Record<InputHost, InputDevice[] | null> = { Wasapi: null, Asio: null };
-    const nextErrors: Partial<Record<InputHost, string>> = {};
+    const current = () => mountedRef.current && scanGenerationRef.current === generation;
+    let count = 0;
+    let hadError = false;
+    const scanHost = async (host: InputHost) => {
+      if (!current()) return;
+      let list: InputDevice[];
+      let error = '';
+      try {
+        list = await invokeManagedHardware<InputDevice[]>('devices.enumerate', { host });
+        if (!Array.isArray(list)) throw new Error('系统设备列表无效');
+      } catch (err) {
+        list = [];
+        hadError = true;
+        error = sanitizeDeviceText(errorMessage(err));
+      }
+      if (!current()) return;
+      count += list.length;
+      setScannedByHost(previous => ({ ...previous, [host]: list }));
+      setScanErrors(previous => ({ ...previous, [host]: error }));
+    };
     try {
-      for (const host of ['Wasapi', 'Asio'] as const) {
-        try {
-          const list = await invoke<InputDevice[]>('devices.enumerate', { host });
-          if (!mountedRef.current || scanGenerationRef.current !== generation) return;
-          if (!Array.isArray(list)) throw new Error('系统设备列表无效');
-          nextDevices[host] = list;
-        } catch (error) {
-          if (!mountedRef.current || scanGenerationRef.current !== generation) return;
-          nextDevices[host] = [];
-          nextErrors[host] = sanitizeDeviceText(errorMessage(error));
-        }
-      }
-      if (!mountedRef.current || scanGenerationRef.current !== generation) return;
-      setScannedByHost(nextDevices);
-      setScanErrors(nextErrors);
-      if (manual) {
-        const count = (nextDevices.Wasapi?.length ?? 0) + (nextDevices.Asio?.length ?? 0);
-        setFeedback({
-          text: count > 0 ? `已刷新系统设备（共 ${count} 个输入端点）。` : '已刷新，未发现系统输入设备。',
-          error: false,
-        });
-      }
+      const native = scanHost('Wasapi').then(() => scanHost('Asio'));
+      await Promise.all([native, scanHost('Dyblue')]);
+      if (current() && manual && !hadError) setFeedback({
+        text: count > 0 ? `已刷新系统设备（共 ${count} 个输入端点）。` : '已刷新，未发现系统输入设备。', error: false,
+      });
     } finally {
-      scanInFlightRef.current = false;
-      if (mountedRef.current) setScanBusy(false);
+      if (current()) {
+        scanInFlightRef.current = false;
+        setScanBusy(false);
+      }
     }
   }, [supported, permitted, blocked]);
 
@@ -246,40 +336,65 @@ export function DevelopManagedInputs({
     }
   }, [supported, permitted, blocked, scanAllHosts]);
 
-  const updateWorkbench = useCallback((updater: (doc: WorkbenchDocument) => WorkbenchDocument, save = true) => {
-    setWorkbench(previous => {
-      if (!previous) return previous;
-      const next = updater(previous);
-      if (save) void persistWorkbench(next);
-      return next;
-    });
-  }, [persistWorkbench]);
-
-  const saveChannelCalibration = useCallback(async (
-    asset: ManagedInput,
-    channelIndex: number,
-    vPeak: number,
-    sensitivityMvPa: number,
-  ): Promise<ManagedInput> => {
-    const correctionDb = correctionDbFromPhysical(vPeak, sensitivityMvPa);
-    if (correctionDb == null || correctionDb < -400 || correctionDb > 400) {
-      throw new Error('灵敏度与采集卡量程对应的修正值超出有效范围');
+  const updateWorkbench = useCallback(async (updater: (doc: WorkbenchDocument) => WorkbenchDocument) => {
+    const previous = verifiedWorkbenchRef.current;
+    if (!previous || !canWrite || !workbenchSupported) return;
+    setMutating(true);
+    try {
+      await saveWorkbench(updater(previous));
+    } catch (error) {
+      setFeedback({ text: `通道配置保存失败：${sanitizeDeviceText(errorMessage(error))}`, error: true });
+    } finally {
+      if (mountedRef.current) setMutating(false);
     }
-    const response = await invoke<{ managed_input: ManagedInput }>('devices.save_managed_calibration', {
+  }, [canWrite, workbenchSupported, saveWorkbench]);
+
+  const writeCalibration = useCallback(async (
+    asset: ManagedInput, channelIndex: number, vPeak: number, trusted: boolean, correctionDb: number | null,
+  ): Promise<ManagedInput> => {
+    const { managed_input: updated } = await invokeManagedHardware<{ managed_input: ManagedInput }>('devices.save_managed_calibration', {
       hardware_id: asset.hardware_id,
       expected_hardware_revision: asset.hardware_revision,
       expected_calibration_revision: asset.calibration_revision,
       channel_index: channelIndex,
-      correction_db: correctionDb,
+      trusted,
+      correction_db: trusted ? correctionDb : null,
+      ...(savedHost(asset.descriptor.hostapi_name) === 'Dyblue' && { dyblue_full_scale_v_peak: vPeak }),
     });
-    const updated = response?.managed_input;
-    if (!updated || updated.hardware_id !== asset.hardware_id) {
-      throw new Error('校准更新回执与当前设备不一致');
-    }
-    setInventory(previous => previous?.map(item => item.hardware_id === updated.hardware_id ? updated : item) ?? null);
-    await checkBinding(updated);
+    if (!validAsset(updated) || updated.hardware_id !== asset.hardware_id) throw new Error('校准更新回执与当前设备不一致');
+    adoptAsset(updated);
     return updated;
-  }, [checkBinding]);
+  }, [adoptAsset]);
+
+  const saveChannelCalibration = useCallback(async (
+    asset: ManagedInput, channelIndex: number, vPeak: number, sensitivityMvPa: number,
+  ) => {
+    const correctionDb = correctionDbFromPhysical(vPeak, sensitivityMvPa);
+    if (correctionDb == null || correctionDb < -400 || correctionDb > 400) {
+      throw Object.assign(new Error('灵敏度与采集卡量程对应的修正值超出有效范围'), { code: 'INVALID_ARGUMENT' });
+    }
+    const updated = await writeCalibration(asset, channelIndex, vPeak, true, correctionDb);
+    const status = await checkBinding(updated);
+    const binding = 'result' in status && status.result.state === 'bound' ? status.result.binding : null;
+    return { asset: updated, binding };
+  }, [checkBinding, writeCalibration]);
+
+  const renameAsset = useCallback(async (asset: ManagedInput, alias: string) => {
+    const { managed_input: updated } = await invokeManagedHardware<{ managed_input: ManagedInput }>('devices.rename_managed_input', {
+      hardware_id: asset.hardware_id, expected_hardware_revision: asset.hardware_revision, expected_alias: asset.alias, alias,
+    });
+    if (!validAsset(updated) || updated.hardware_id !== asset.hardware_id || updated.alias !== alias) throw new Error('更新设备名称回执无效');
+    adoptAsset(updated);
+    return updated;
+  }, [adoptAsset]);
+
+  const removeAsset = useCallback(async (asset: ManagedInput) => {
+    const reply = await invokeManagedHardware<{ hardware_id: string; removed: boolean }>('devices.remove_managed_input', {
+      hardware_id: asset.hardware_id, expected_hardware_revision: asset.hardware_revision,
+    });
+    if (reply?.removed !== true || reply.hardware_id !== asset.hardware_id) throw new Error('移除设备回执与当前选择不一致');
+    forgetAsset(asset);
+  }, [forgetAsset]);
 
   const findBoundHardwareForEndpoint = useCallback((host: InputHost, endpointId: string): ManagedInput | undefined => {
     if (!inventory) return undefined;
@@ -296,7 +411,7 @@ export function DevelopManagedInputs({
     endpoint: InputDevice,
     knownRevision: string | null,
   ): Promise<BindingState> => {
-    const reply = await invoke<BindingState>('devices.bind_native_input', {
+    const reply = await invokeManagedHardware<BindingState>('devices.bind_native_input', {
       hardware_id: asset.hardware_id,
       expected_hardware_revision: asset.hardware_revision,
       expected_binding_revision: knownRevision,
@@ -400,10 +515,11 @@ export function DevelopManagedInputs({
       let createdNew = false;
       if (!asset) {
         const rates = supportedRatesForDevice(endpoint, 1);
-        const rate = pickDefaultRate(rates) ?? formats[0].min_sample_rate;
+        const rate = host === 'Dyblue' && rates.includes(DYBLUE_DEFAULT_SAMPLE_RATE)
+          ? DYBLUE_DEFAULT_SAMPLE_RATE : pickDefaultRate(rates) ?? formats[0].min_sample_rate;
         const maxCh = maxChannelsFor(endpoint, rate) || formats[0].channels;
         const alias = suggestUniqueAlias(row.name || endpoint.name, inventory);
-        const registered = await invoke<{ managed_input: ManagedInput }>('devices.register_managed_input', {
+        const registered = await invokeManagedHardware<{ managed_input: ManagedInput }>('devices.register_managed_input', {
           host,
           device_id: endpoint.id,
           alias,
@@ -411,15 +527,11 @@ export function DevelopManagedInputs({
           channels: maxCh,
         });
         const created = registered?.managed_input;
-        if (!created || !exactNumber(created.hardware_id) || !exactNumber(created.hardware_revision)) {
-          throw new Error('登记输入设备回执不完整');
-        }
+        if (!validAsset(created)) throw new Error('登记输入设备回执不完整');
+        adoptAsset(created);
         await bindHardwareToEndpoint(created, host, endpoint, null);
         asset = created;
         createdNew = true;
-        if (mountedRef.current) {
-          setInventory(previous => previous ? [...previous, created] : [created]);
-        }
       }
 
       // Pick an unused physical channel on that asset when the user adds another channel row on the same device
@@ -433,7 +545,7 @@ export function DevelopManagedInputs({
       }
 
       const channelInfo = asset.calibration?.channels?.find(ch => ch.channel_index === nextPhysicalChannel - 1);
-      const vPeak = row.full_scale_v_peak ?? DEFAULT_CARD_V_PEAK;
+      const vPeak = authoritativeRangeVForAssetChannel(asset, nextPhysicalChannel - 1, row.full_scale_v_peak ?? undefined);
       let sensitivityMvPa = row.sensitivity_mv_pa ?? DEFAULT_SENSITIVITY_MV_PA;
       let calibrationSource = row.calibration_source ?? 'manual';
 
@@ -445,12 +557,12 @@ export function DevelopManagedInputs({
         }
       } else {
         // Persist default 1000 mV/Pa (+ card range) to backend so this channel is calibrated right away
-        asset = await saveChannelCalibration(asset, nextPhysicalChannel - 1, vPeak, sensitivityMvPa);
+        asset = (await saveChannelCalibration(asset, nextPhysicalChannel - 1, vPeak, sensitivityMvPa)).asset;
         calibrationSource = 'manual';
       }
 
       const finalAsset = asset;
-      updateWorkbench(doc => ({
+      await updateWorkbench(doc => ({
         ...doc,
         known_hardware_ids: createdNew && !doc.known_hardware_ids.includes(finalAsset.hardware_id)
           ? [...doc.known_hardware_ids, finalAsset.hardware_id]
@@ -476,7 +588,7 @@ export function DevelopManagedInputs({
     }
   }, [
     canWrite, editsBlocked, workbench, inventory, scannedByHost, bindings,
-    findBoundHardwareForEndpoint, bindHardwareToEndpoint, saveChannelCalibration, updateWorkbench,
+    findBoundHardwareForEndpoint, bindHardwareToEndpoint, saveChannelCalibration, updateWorkbench, adoptAsset,
   ]);
 
   const commitName = useCallback(async (row: ChannelRow, raw: string) => {
@@ -494,15 +606,7 @@ export function DevelopManagedInputs({
       setRowBusy(prev => ({ ...prev, [row.id]: true }));
       try {
         const nextAlias = suggestUniqueAlias(trimmed, inventory, asset.hardware_id);
-        const { managed_input: updated } = await invoke<{ managed_input: ManagedInput }>('devices.rename_managed_input', {
-          hardware_id: asset.hardware_id,
-          expected_hardware_revision: asset.hardware_revision,
-          expected_alias: asset.alias,
-          alias: nextAlias,
-        });
-        if (mountedRef.current && updated?.hardware_id === asset.hardware_id) {
-          setInventory(prev => prev?.map(item => item.hardware_id === updated.hardware_id ? updated : item) ?? null);
-        }
+        await renameAsset(asset, nextAlias);
       } catch (error) {
         if (mountedRef.current) {
           setFeedback({ text: `更新名称失败：${sanitizeDeviceText(errorMessage(error))}`, error: true });
@@ -516,36 +620,88 @@ export function DevelopManagedInputs({
       ...doc,
       rows: doc.rows.map(item => item.id === row.id ? { ...item, name: trimmed } : item),
     }));
-  }, [canWrite, editsBlocked, workbench, inventory, updateWorkbench]);
+  }, [canWrite, editsBlocked, workbench, inventory, updateWorkbench, renameAsset]);
 
-  const commitPhysicalValues = useCallback(async (row: ChannelRow, nextVPeak: number, nextSensitivityMvPa: number) => {
-    if (!canWrite || !workbench || !inventory) return;
-    const asset = row.hardware_id ? inventory.find(item => item.hardware_id === row.hardware_id) : undefined;
-    setRowBusy(prev => ({ ...prev, [row.id]: true }));
+  const commitPhysicalValues = useCallback(async (rowId: string, nextVPeak: number, nextSensitivityMvPa: number): Promise<CommitPhysicalValuesResult> => {
+    const prevDoc = verifiedWorkbenchRef.current;
+    const row = prevDoc?.rows.find(item => item.id === rowId);
+    const fail = (message: string, uncertain = false): CommitPhysicalValuesResult => {
+      if (mountedRef.current) setFeedback({ text: message, error: true });
+      return { ok: false, ...(uncertain && { uncertain }), message };
+    };
+    if (!canWrite || editsBlocked || !prevDoc || !inventory || !row) return fail('当前无法保存通道参数');
+    const asset = inventory.find(item => item.hardware_id === row.hardware_id);
+    const channelIndex = row.physical_channel - 1;
+    const dyblue = row.protocol === 'Dyblue';
+    if (dyblue && !DYBLUE_RANGE_OPTIONS_V.some(range => range === nextVPeak)) return fail('请选择有效的网口设备量程');
+    const prevChannel = asset?.dyblue_channel_ranges?.find(ch => ch.channel_index === channelIndex)
+      ?? asset?.calibration.channels.find(ch => ch.channel_index === channelIndex);
+    const previousRange = asset ? authoritativeRangeVForAssetChannel(asset, channelIndex, row.full_scale_v_peak ?? undefined) : DEFAULT_CARD_V_PEAK;
+    const matches = (item: ChannelRow) => item.id === row.id || (!!asset && item.hardware_id === asset.hardware_id
+      && item.physical_channel === row.physical_channel);
+    const editedAt = Date.now();
+    const nextDoc: WorkbenchDocument = {
+      ...prevDoc,
+      rows: prevDoc.rows.map(item => matches(item) ? {
+        ...item,
+        full_scale_v_peak: nextVPeak,
+        sensitivity_mv_pa: nextSensitivityMvPa,
+        calibration_source: 'manual',
+        last_calibrated_at_ms: editedAt,
+      } : item),
+    };
+    const repairDoc = dyblue && asset && previousRange !== nextVPeak ? {
+      ...prevDoc,
+      rows: prevDoc.rows.map(item => matches(item) ? { ...item, full_scale_v_peak: nextVPeak } : item),
+    } : null;
+    setRowBusy(prev => ({ ...prev, [rowId]: true }));
     setFeedback(null);
     try {
+      let result: Extract<CommitPhysicalValuesResult, { ok: true }> = { ok: true, kind: 'workbench_only' };
       if (asset) {
-        await saveChannelCalibration(asset, row.physical_channel - 1, nextVPeak, nextSensitivityMvPa);
+        try {
+          const committed = await saveChannelCalibration(asset, channelIndex, nextVPeak, nextSensitivityMvPa);
+          result = { ok: true, kind: 'managed', ...committed };
+        } catch (error) {
+          const message = sanitizeDeviceText(errorMessage(error));
+          if (!isAmbiguousWriteError(error)) return fail(`保存校准失败：${message}`);
+          setLoadError('校准写入结果待核对，请重新读取。');
+          return fail(`校准写入结果待核对：${message}`, true);
+        }
       }
-      updateWorkbench(doc => ({
-        ...doc,
-        rows: doc.rows.map(item => item.id === row.id ? {
-          ...item,
-          full_scale_v_peak: nextVPeak,
-          sensitivity_mv_pa: nextSensitivityMvPa,
-          calibration_source: 'manual',
-          last_calibrated_at_ms: Date.now(),
-        } : item),
-      }));
-    } catch (error) {
-      if (mountedRef.current) {
-        setFeedback({ text: `保存参数失败：${sanitizeDeviceText(errorMessage(error))}`, error: true });
+      try {
+        await saveWorkbench(nextDoc);
+        return result;
+      } catch (error) {
+        if (isAmbiguousWriteError(error)) {
+          let diskDoc: WorkbenchDocument;
+          try { diskDoc = await loadStoredWorkbenchStrict(); }
+          catch {
+            setLoadError('参数保存结果未确认，请重新读取。');
+            return fail('参数保存结果未确认，无法读取磁盘状态。', true);
+          }
+          adoptVerifiedWorkbench(diskDoc);
+          if (sameWorkbench(diskDoc, nextDoc)) return result;
+          if (!sameWorkbench(diskDoc, prevDoc)) return fail(repairDoc && sameWorkbench(diskDoc, repairDoc)
+            ? '量程变更已同步至磁盘，其余修改未确认，已加载最新状态'
+            : '参数保存结果未确认，已加载最新状态。', true);
+        }
+        if (result.kind === 'managed') {
+          try {
+            const restored = await writeCalibration(result.asset, channelIndex, previousRange,
+              prevChannel?.trusted === true, prevChannel?.correction_db ?? null);
+            await checkBinding(restored);
+          } catch (rollbackError) {
+            setLoadError('校准恢复结果待核对，请重新读取。');
+            return fail(`校准恢复结果待核对：${sanitizeDeviceText(errorMessage(rollbackError))}`, true);
+          }
+        }
+        return fail(`保存参数失败：${sanitizeDeviceText(errorMessage(error))}`);
       }
-      throw error;
     } finally {
-      if (mountedRef.current) setRowBusy(prev => ({ ...prev, [row.id]: false }));
+      if (mountedRef.current) setRowBusy(prev => ({ ...prev, [rowId]: false }));
     }
-  }, [canWrite, workbench, inventory, saveChannelCalibration, updateWorkbench]);
+  }, [canWrite, editsBlocked, inventory, saveChannelCalibration, saveWorkbench, adoptVerifiedWorkbench, writeCalibration, checkBinding]);
 
   const commitCellNumber = useCallback((row: ChannelRow, kind: 'range' | 'sens', raw: string) => {
     const key = `${row.id}:${kind}`;
@@ -560,14 +716,16 @@ export function DevelopManagedInputs({
       setFeedback({ text: kind === 'range' ? '采集卡量程必须大于 0 V。' : '灵敏度必须大于 0 mV/Pa。', error: true });
       return;
     }
-    const prevRange = row.full_scale_v_peak ?? DEFAULT_CARD_V_PEAK;
-    const prevSens = row.sensitivity_mv_pa ?? DEFAULT_SENSITIVITY_MV_PA;
+    const latest = verifiedWorkbenchRef.current?.rows.find(item => item.id === row.id);
+    if (!latest) return;
+    const prevRange = latest.full_scale_v_peak ?? (latest.protocol === 'Dyblue' ? DYBLUE_DEFAULT_RANGE_V : DEFAULT_CARD_V_PEAK);
+    const prevSens = latest.sensitivity_mv_pa ?? DEFAULT_SENSITIVITY_MV_PA;
     if (kind === 'range') {
       if (Math.abs(parsed - prevRange) < 1e-12) return;
-      void commitPhysicalValues(row, parsed, prevSens).catch(() => {});
+      void commitPhysicalValues(row.id, parsed, prevSens);
     } else {
       if (Math.abs(parsed - prevSens) < 1e-12) return;
-      void commitPhysicalValues(row, prevRange, parsed).catch(() => {});
+      void commitPhysicalValues(row.id, prevRange, parsed);
     }
   }, [canWrite, editsBlocked, commitPhysicalValues]);
 
@@ -582,7 +740,7 @@ export function DevelopManagedInputs({
       return;
     }
     const channelData = asset.calibration?.channels?.find(ch => ch.channel_index === nextCh - 1);
-    const vPeak = row.full_scale_v_peak ?? DEFAULT_CARD_V_PEAK;
+    const vPeak = authoritativeRangeVForAssetChannel(asset, nextCh - 1, row.full_scale_v_peak ?? undefined);
     let nextSens = row.sensitivity_mv_pa ?? DEFAULT_SENSITIVITY_MV_PA;
     let nextSource = row.calibration_source;
     if (channelData?.trusted && channelData.correction_db != null) {
@@ -610,6 +768,7 @@ export function DevelopManagedInputs({
       rows: doc.rows.map(item => item.id === row.id ? {
         ...item,
         physical_channel: nextCh,
+        full_scale_v_peak: vPeak,
         sensitivity_mv_pa: nextSens,
         calibration_source: nextSource,
       } : item),
@@ -617,7 +776,8 @@ export function DevelopManagedInputs({
   }, [canWrite, editsBlocked, inventory, saveChannelCalibration, updateWorkbench]);
 
   const changeRowRate = useCallback(async (row: ChannelRow, nextRate: number) => {
-    if (!canWrite || editsBlocked || !workbench || !inventory || nextRate === row.sample_rate) return;
+    const prevDoc = verifiedWorkbenchRef.current;
+    if (!canWrite || editsBlocked || !prevDoc || !inventory || nextRate === row.sample_rate) return;
     if (!row.hardware_id) {
       updateWorkbench(doc => ({
         ...doc,
@@ -627,6 +787,10 @@ export function DevelopManagedInputs({
     }
     const oldAsset = inventory.find(item => item.hardware_id === row.hardware_id);
     if (!oldAsset) return;
+    if (oldAsset.in_use) {
+      setFeedback({ text: '仍有检测配置引用此设备，请先解除绑定再切换采样率。', error: true });
+      return;
+    }
     const status = bindings[oldAsset.hardware_id];
     const binding = status && !status.pending && 'result' in status ? status.result.binding : null;
     if (!binding) {
@@ -639,114 +803,145 @@ export function DevelopManagedInputs({
       return;
     }
     const maxCh = maxChannelsFor(endpoint, nextRate);
-    const affectedRows = workbench.rows.filter(item => item.hardware_id === oldAsset.hardware_id);
+    const affectedRows = prevDoc.rows.filter(item => item.hardware_id === oldAsset.hardware_id);
     if (affectedRows.some(item => item.physical_channel > maxCh)) {
       setFeedback({ text: `当前设备在 ${nextRate} Hz 下仅支持 ${maxCh} 通道。`, error: true });
       return;
     }
     setMutating(true);
     setFeedback(null);
-    let tempId: string | null = null;
-    let tempRev = '1';
-    try {
-      const tempAlias = suggestUniqueAlias(`${oldAsset.alias}-${nextRate}`, inventory);
-      const regReply = await invoke<{ managed_input: ManagedInput }>('devices.register_managed_input', {
-        host: binding.host,
-        device_id: endpoint.id,
-        alias: tempAlias,
-        sample_rate: nextRate,
-        channels: maxCh,
-      });
-      let replacement = regReply.managed_input;
-      tempId = replacement.hardware_id;
-      tempRev = replacement.hardware_revision;
-      await bindHardwareToEndpoint(replacement, binding.host, endpoint, null);
-      for (const ch of oldAsset.calibration?.channels ?? []) {
-        if (ch.trusted && ch.correction_db != null && ch.channel_index < maxCh) {
-          const calReply = await invoke<{ managed_input: ManagedInput }>('devices.save_managed_calibration', {
-            hardware_id: replacement.hardware_id,
-            expected_hardware_revision: replacement.hardware_revision,
-            expected_calibration_revision: replacement.calibration_revision,
-            channel_index: ch.channel_index,
-            correction_db: ch.correction_db,
-          });
-          replacement = calReply.managed_input;
-          tempRev = replacement.hardware_revision;
-        }
-      }
-      await invoke('devices.remove_managed_input', {
-        hardware_id: oldAsset.hardware_id,
-        expected_hardware_revision: oldAsset.hardware_revision,
-      });
-      const renamedReply = await invoke<{ managed_input: ManagedInput }>('devices.rename_managed_input', {
-        hardware_id: replacement.hardware_id,
-        expected_hardware_revision: replacement.hardware_revision,
-        expected_alias: replacement.alias,
-        alias: oldAsset.alias,
-      });
-      replacement = renamedReply.managed_input;
-      tempId = null;
-      const newBinding = await invoke<BindingState>('devices.bind_native_input', {
-        hardware_id: replacement.hardware_id,
-        expected_hardware_revision: replacement.hardware_revision,
-        expected_binding_revision: '1',
-        host: binding.host,
-        device_id: endpoint.id,
-      });
-      setInventory(prev => prev?.map(item => item.hardware_id === oldAsset.hardware_id ? replacement : item) ?? null);
-      setBindings(prev => {
-        const next = { ...prev };
-        delete next[oldAsset.hardware_id];
-        next[replacement.hardware_id] = { pending: false, result: readBinding(newBinding, replacement) };
-        return next;
-      });
-      updateWorkbench(doc => ({
-        version: 1,
-        known_hardware_ids: [...doc.known_hardware_ids.filter(id => id !== oldAsset.hardware_id), replacement.hardware_id],
-        rows: doc.rows.map(item => item.hardware_id === oldAsset.hardware_id
-          ? { ...item, hardware_id: replacement.hardware_id, sample_rate: nextRate }
-          : item),
-      }));
-    } catch (error) {
-      if (tempId) {
+    let replacement: ManagedInput | undefined;
+    let backup: ManagedInput | undefined;
+    let switched = false;
+    let uncertain = false;
+    const readBindingRevision = async (asset: ManagedInput) => {
+      const state = readBinding(await invokeManagedHardware<BindingState>('devices.native_binding', { hardware_id: asset.hardware_id }), asset);
+      return state.binding_revision;
+    };
+    const restoreOriginal = async () => {
+      uncertain = true; // The outer catch must not retry a partial rollback.
+      // Never delete the replacement while a verified workbench still points to it.
+      if (switched) {
         try {
-          await invoke('devices.remove_managed_input', { hardware_id: tempId, expected_hardware_revision: tempRev });
-        } catch {
-          /* Best-effort rollback cleanup */
+          await saveWorkbench(prevDoc);
+        } catch (error) {
+          if (!isAmbiguousWriteError(error)) throw error;
+          const diskDoc = await loadStoredWorkbenchStrict();
+          adoptVerifiedWorkbench(diskDoc);
+          if (!sameWorkbench(diskDoc, prevDoc)) throw new Error('磁盘通道配置未恢复为切换前的状态');
         }
       }
-      if (mountedRef.current) {
-        setFeedback({ text: `切换采样率失败：${sanitizeDeviceText(errorMessage(error))}`, error: true });
+      if (replacement) await removeAsset(replacement);
+      if (backup) {
+        const original = await renameAsset(backup, oldAsset.alias);
+        const revision = await readBindingRevision(original);
+        await bindHardwareToEndpoint(original, binding.host, endpoint, revision);
       }
+      await refreshInventoryAndBindings();
+      uncertain = false;
+    };
+    try {
+      // Prefixes keep the staging aliases distinct even for 80-character aliases.
+      const tempAlias = suggestUniqueAlias(`暂存-${nextRate}-${oldAsset.alias}`, inventory);
+      const backupAlias = suggestUniqueAlias(`备份-${oldAsset.hardware_id}-${oldAsset.alias}`, inventory);
+      const registered = await invokeManagedHardware<{ managed_input: ManagedInput }>('devices.register_managed_input', {
+        host: binding.host, device_id: endpoint.id, alias: tempAlias, sample_rate: nextRate, channels: maxCh,
+      });
+      if (!validAsset(registered?.managed_input)) throw new Error('登记输入设备回执不完整');
+      replacement = registered.managed_input;
+      adoptAsset(replacement);
+      await bindHardwareToEndpoint(replacement, binding.host, endpoint, null);
+      for (const ch of oldAsset.dyblue_channel_ranges ?? oldAsset.calibration.channels) {
+        if (ch.channel_index >= maxCh) continue;
+        const vPeak = authoritativeRangeVForAssetChannel(oldAsset, ch.channel_index);
+        if (!ch.trusted && (binding.host !== 'Dyblue' || vPeak === DYBLUE_DEFAULT_RANGE_V)) continue;
+        replacement = await writeCalibration(replacement, ch.channel_index, vPeak, ch.trusted, ch.correction_db);
+      }
+      const replacementRevision = await readBindingRevision(replacement);
+      backup = await renameAsset(oldAsset, backupAlias);
+      replacement = await renameAsset(replacement, oldAsset.alias);
+      await bindHardwareToEndpoint(replacement, binding.host, endpoint, replacementRevision);
+
+      const replacementId = replacement.hardware_id;
+      const nextDoc = {
+        ...prevDoc,
+        known_hardware_ids: [...prevDoc.known_hardware_ids.filter(id => id !== oldAsset.hardware_id), replacementId],
+        rows: prevDoc.rows.map(item => item.hardware_id === oldAsset.hardware_id
+          ? { ...item, hardware_id: replacementId, sample_rate: nextRate }
+          : item),
+      };
+      try {
+        await saveWorkbench(nextDoc);
+        switched = true;
+      } catch (error) {
+        if (!isAmbiguousWriteError(error)) throw error;
+        uncertain = true;
+        const diskDoc = await loadStoredWorkbenchStrict();
+        adoptVerifiedWorkbench(diskDoc);
+        const movedTo = (id: string, other: string) => affectedRows.every(row =>
+          diskDoc.rows.some(item => item.id === row.id && item.hardware_id === id))
+          && !diskDoc.rows.some(item => item.hardware_id === other);
+        if (movedTo(replacementId, oldAsset.hardware_id)) switched = true;
+        else if (movedTo(oldAsset.hardware_id, replacementId)) {
+          await restoreOriginal();
+          setFeedback({ text: '切换采样率失败：已保留原设备。', error: true });
+          return;
+        } else throw new Error('磁盘通道映射与切换前后的配置均不一致');
+        uncertain = false;
+      }
+
+      try {
+        await removeAsset(backup);
+      } catch (error) {
+        let retainedOriginal = true;
+        if (isAmbiguousWriteError(error)) {
+          uncertain = true;
+          const inputs = await loadInventory();
+          retainedOriginal = inputs.some(item => item.hardware_id === oldAsset.hardware_id);
+          if (!inputs.some(item => item.hardware_id === replacementId)) throw new Error('未找到替换设备');
+          setInventory(inputs);
+          uncertain = false;
+        }
+        if (retainedOriginal) {
+          await restoreOriginal();
+          setFeedback({ text: `切换采样率失败，已恢复原设备：${sanitizeDeviceText(errorMessage(error))}`, error: true });
+          return;
+        }
+        forgetAsset(oldAsset);
+      }
+      setFeedback({ text: `采样率已切换至 ${nextRate} Hz。`, error: false });
+    } catch (error) {
+      // An ambiguous staging mutation, workbench save or deletion must not trigger destructive cleanup.
+      if (!switched && !uncertain && !isAmbiguousWriteError(error)) {
+        try { await restoreOriginal(); }
+        catch { uncertain = true; }
+      } else uncertain = true;
+      const message = sanitizeDeviceText(errorMessage(error));
+      if (uncertain) setLoadError('切换采样率结果未确认，请重新读取后核对设备和通道配置。');
+      setFeedback({ text: uncertain ? `切换采样率结果未确认：${message}` : `切换采样率失败：${message}`, error: true });
     } finally {
       if (mountedRef.current) setMutating(false);
     }
-  }, [canWrite, editsBlocked, workbench, inventory, bindings, scannedByHost, bindHardwareToEndpoint, updateWorkbench]);
+  }, [canWrite, editsBlocked, inventory, bindings, scannedByHost, bindHardwareToEndpoint, updateWorkbench,
+    adoptAsset, saveWorkbench, adoptVerifiedWorkbench, writeCalibration, renameAsset, removeAsset, forgetAsset, refreshInventoryAndBindings]);
 
   const handleDeleteRow = useCallback(async (row: ChannelRow) => {
-    if (!workbench || !inventory || editsBlocked) return;
+    if (!canWrite || !workbench || !inventory || editsBlocked) return;
     setFeedback(null);
     const siblingCount = row.hardware_id
       ? workbench.rows.filter(item => item.id !== row.id && item.hardware_id === row.hardware_id).length
       : 0;
     const asset = row.hardware_id ? inventory.find(item => item.hardware_id === row.hardware_id) : undefined;
-    if (asset && siblingCount === 0) {
+    if (asset && !asset.in_use && siblingCount === 0) {
       if (!canRemove) {
         setFeedback({ text: '当前无移除底层输入设备权限。', error: true });
         return;
       }
       setRowBusy(prev => ({ ...prev, [row.id]: true }));
       try {
-        const reply = await invoke<{ hardware_id: string; hardware_revision: string; removed: boolean }>('devices.remove_managed_input', {
-          hardware_id: asset.hardware_id,
-          expected_hardware_revision: asset.hardware_revision,
-        });
-        if (reply?.removed !== true || reply.hardware_id !== asset.hardware_id) {
-          throw new Error('移除设备回执与当前选择不一致');
-        }
-        setInventory(prev => prev?.filter(item => item.hardware_id !== asset.hardware_id) ?? null);
-        updateWorkbench(doc => ({
-          version: 1,
+        await removeAsset(asset);
+        await updateWorkbench(doc => ({
+          ...doc,
           known_hardware_ids: doc.known_hardware_ids.filter(id => id !== asset.hardware_id),
           rows: doc.rows.filter(item => item.id !== row.id),
         }));
@@ -759,11 +954,11 @@ export function DevelopManagedInputs({
       }
       return;
     }
-    updateWorkbench(doc => ({
+    await updateWorkbench(doc => ({
       ...doc,
       rows: doc.rows.filter(item => item.id !== row.id),
     }));
-  }, [workbench, inventory, editsBlocked, canRemove, updateWorkbench]);
+  }, [canWrite, workbench, inventory, editsBlocked, canRemove, updateWorkbench, removeAsset]);
 
   const openCalibration = useCallback((row: ChannelRow) => {
     if (editsBlocked) return;
@@ -788,17 +983,20 @@ export function DevelopManagedInputs({
   }, []);
 
   const handleAppliedCapture = useCallback(async (rowId: string, candidateMvPa: number) => {
-    updateWorkbench(doc => ({
+    const doc = verifiedWorkbenchRef.current;
+    const row = doc?.rows.find(item => item.id === rowId);
+    if (!doc || !row) throw new Error('通道行已不存在');
+    await saveWorkbench({
       ...doc,
-      rows: doc.rows.map(item => item.id === rowId ? {
+      rows: doc.rows.map(item => item.hardware_id === row.hardware_id && item.physical_channel === row.physical_channel ? {
         ...item,
         sensitivity_mv_pa: candidateMvPa,
         calibration_source: 'acoustic_capture',
         last_calibrated_at_ms: Date.now(),
       } : item),
-    }));
+    });
     await refreshInventoryAndBindings();
-  }, [updateWorkbench, refreshInventoryAndBindings]);
+  }, [saveWorkbench, refreshInventoryAndBindings]);
 
   const noteRow = workbench?.rows.find(item => item.id === noteRowId) ?? null;
 
@@ -823,7 +1021,8 @@ export function DevelopManagedInputs({
         onSelect: () => openCalibration(target),
       },
     ];
-    if (canRemove) {
+    const asset = inventory?.find(item => item.hardware_id === target.hardware_id);
+    if (canWrite && (canRemove || !asset || asset.in_use || workbench?.rows.some(row => row.id !== target.id && row.hardware_id === asset.hardware_id))) {
       actions.push({
         id: 'delete',
         label: '删除',
@@ -833,12 +1032,13 @@ export function DevelopManagedInputs({
       });
     }
     return actions;
-  }, [rowMenu.anchor, canWrite, canRemove, editsBlocked, workbench?.rows, handleAddRow, openCalibration, handleDeleteRow]);
+  }, [rowMenu.anchor, canWrite, canRemove, editsBlocked, workbench?.rows, inventory, handleAddRow, openCalibration, handleDeleteRow]);
 
   const ready = supported && permitted && inventory !== null && workbench !== null;
   const scanErrorSummary = [
     scanErrors.Wasapi ? `WASAPI: ${scanErrors.Wasapi}` : '',
     scanErrors.Asio ? `ASIO: ${scanErrors.Asio}` : '',
+    scanErrors.Dyblue ? `dyblue: ${scanErrors.Dyblue}` : '',
   ].filter(Boolean).join('；');
 
   return (
@@ -849,16 +1049,19 @@ export function DevelopManagedInputs({
           {permitted && supported && (
             <>
               <span className="audio-hardware-count">
-                {ready ? `输入 ${workbench.rows.length}` : '正在读取…'}
+                {ready ? `输入 ${workbench.rows.length}` : cachedWorkbench ? `上次读取：输入 ${cachedWorkbench.rows.length}` : '正在读取…'}
               </span>
               <button
                 type="button"
                 className="secondary compact"
-                disabled={editsBlocked || scanBusy}
+                disabled={blocked || scanBusy || mutating || anyRowBusy || showEndpoints}
                 onClick={() => void scanAllHosts(true)}
               >
                 {scanBusy ? '刷新中…' : '刷新设备'}
               </button>
+              <button type="button" className="secondary compact"
+                disabled={blocked || scanBusy || mutating || anyRowBusy || showEndpoints}
+                onClick={() => setShowEndpoints(true)}>网口设备</button>
               {canWrite && (
                 <button
                   type="button"
@@ -901,6 +1104,13 @@ export function DevelopManagedInputs({
             <div className="error-banner" role="alert">
               读取采集硬件失败：{loadError}{' '}
               <button className="secondary compact" type="button" onClick={onRetry}>重新读取</button>
+            </div>
+          )}
+
+          {hasConflict && (
+            <div className="error-banner" role="alert">
+              网口设备量程冲突：磁盘记录与硬件量程不一致，未自动覆盖。请核对量程后再录制。{' '}
+              <button type="button" className="secondary compact" disabled={loading || mutating || anyRowBusy || !!calibrationRowId} onClick={onRetry}>重新读取</button>
             </div>
           )}
 
@@ -971,9 +1181,10 @@ export function DevelopManagedInputs({
                     const activeBinding = currentBinding && !currentBinding.pending && 'result' in currentBinding
                       && currentBinding.result.state === 'bound' ? currentBinding.result.binding : null;
                     const activeEndpoint = endpoints.find(item => item.id === (activeBinding?.device_id ?? row.device_id));
+                    const asset = inventory.find(i => i.hardware_id === row.hardware_id);
                     const maxChannel = Math.max(
                       activeEndpoint ? maxChannelsFor(activeEndpoint, row.sample_rate) : 0,
-                      row.hardware_id ? (inventory.find(i => i.hardware_id === row.hardware_id)?.descriptor.input_channels ?? 0) : 0,
+                      asset?.descriptor.input_channels ?? 0,
                     );
                     const rates = activeEndpoint ? supportedRatesForDevice(activeEndpoint, row.physical_channel)
                       : (row.sample_rate ? [row.sample_rate] : []);
@@ -991,7 +1202,7 @@ export function DevelopManagedInputs({
                     const rangeDraftKey = `${row.id}:range`;
                     const rangeValue = Object.hasOwn(cellDrafts, rangeDraftKey)
                       ? cellDrafts[rangeDraftKey]
-                      : cleanNumericText(row.full_scale_v_peak ?? DEFAULT_CARD_V_PEAK);
+                      : cleanNumericText(row.full_scale_v_peak ?? (row.protocol === 'Dyblue' ? DYBLUE_DEFAULT_RANGE_V : DEFAULT_CARD_V_PEAK));
 
                     const cells: Record<AudioColumnId, ReactNode> = {
                       enabled: (
@@ -1131,7 +1342,18 @@ export function DevelopManagedInputs({
                           data-column="card-range"
                           title="采集卡峰值电压（Vpeak）；正数幅值"
                         >
-                          <div className="audio-number-unit">
+                          {row.protocol === 'Dyblue' ? (
+                            <select aria-label={`${row.name}量程`} value={row.full_scale_v_peak ?? ''} disabled={rowDisabled}
+                              onChange={event => {
+                                const latest = verifiedWorkbenchRef.current?.rows.find(item => item.id === row.id);
+                                if (latest) void commitPhysicalValues(row.id, Number(event.target.value), latest.sensitivity_mv_pa ?? DEFAULT_SENSITIVITY_MV_PA);
+                              }}>
+                              {!DYBLUE_RANGE_OPTIONS_V.some(range => range === row.full_scale_v_peak) && (
+                                <option value={row.full_scale_v_peak ?? ''} disabled>{row.full_scale_v_peak == null ? '未配置' : dyblueRangeLabel(row.full_scale_v_peak)}</option>
+                              )}
+                              {DYBLUE_RANGE_OPTIONS_V.map(range => <option key={range} value={range}>{dyblueRangeLabel(range)}</option>)}
+                            </select>
+                          ) : <div className="audio-number-unit">
                             <span>±</span>
                             <input
                               type="number"
@@ -1156,7 +1378,7 @@ export function DevelopManagedInputs({
                               }}
                             />
                             <span>V</span>
-                          </div>
+                          </div>}
                         </td>
                       ),
                       calibration: (
@@ -1192,12 +1414,14 @@ export function DevelopManagedInputs({
                                   device_name: null,
                                   sample_rate: null,
                                   physical_channel: 1,
+                                  full_scale_v_peak: nextProtocol === 'Dyblue' ? DYBLUE_DEFAULT_RANGE_V : DEFAULT_CARD_V_PEAK,
                                 } : item),
                               }));
                             }}
                           >
                             <option value="Wasapi">WASAPI</option>
                             <option value="Asio">ASIO</option>
+                            <option value="Dyblue">dyblue</option>
                           </select>
                         </td>
                       ),
@@ -1252,7 +1476,8 @@ export function DevelopManagedInputs({
                             type="button"
                             className="secondary develop-remove-input"
                             aria-label={`删除${row.name}`}
-                            disabled={rowDisabled || (!canRemove && !!row.hardware_id && workbench.rows.filter(i => i.hardware_id === row.hardware_id).length <= 1)}
+                            disabled={rowDisabled || (!canRemove && !!asset && !asset.in_use
+                              && workbench.rows.filter(i => i.hardware_id === row.hardware_id).length <= 1)}
                             onClick={() => void handleDeleteRow(row)}
                           >
                             删除
@@ -1312,6 +1537,13 @@ export function DevelopManagedInputs({
         </>
       )}
 
+      {showEndpoints && permitted && supported && (
+        <DyblueEndpointsModal canWrite={canWrite && !blocked} onClose={() => setShowEndpoints(false)} onSaved={() => {
+          setShowEndpoints(false);
+          void scanAllHosts(true);
+        }} />
+      )}
+
       {noteRow && (
         <ChannelNoteModal
           rowId={noteRow.id}
@@ -1338,12 +1570,8 @@ export function DevelopManagedInputs({
           initialRowId={calibrationRowId}
           blocked={blocked}
           canWrite={canWrite}
-          captureEnabled={calibrationCaptureEnabled}
-          onSavePhysicalParams={async (rowId, vPeak, sensitivityMvPa) => {
-            const target = workbench.rows.find(item => item.id === rowId);
-            if (!target) throw new Error('通道行已不存在');
-            await commitPhysicalValues(target, vPeak, sensitivityMvPa);
-          }}
+          captureEnabled={calibrationCaptureEnabled && !hasConflict && !loading && !repairDeferred && !loadError}
+          onSavePhysicalParams={commitPhysicalValues}
           onAppliedCapture={handleAppliedCapture}
           onQuickRebind={quickRebindHardware}
           onClose={closeCalibration}

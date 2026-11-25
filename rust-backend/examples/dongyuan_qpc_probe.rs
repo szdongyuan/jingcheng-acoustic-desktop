@@ -13,7 +13,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let device = candidates.next().ok_or("Dongyuan WASAPI input not found")?;
     if candidates.next().is_some() { return Err("multiple Dongyuan inputs require explicit selection".into()); }
     let config = InputConfig { host:HostKind::Wasapi, device_id:device.id, sample_rate:48_000,
-        channels:6, max_callback_frames:8192, queue_capacity:128 };
+        channels:6, max_callback_frames:8192, queue_capacity:128, dyblue:None };
     let mut input = InputStream::open(&config)?;
     let clock = QpcClock::new()?;
     input.start()?;
