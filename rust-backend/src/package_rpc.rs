@@ -18,6 +18,7 @@ use jingchen_backend::config_package_io::{
 use jingchen_backend::export::ExportControl;
 use jingchen_backend::golden_assets::{PackagedGolden, PublishedPackagedGolden};
 use jingchen_backend::record_analysis::golden_frame_options;
+use rusqlite::Connection;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use windows_sys::Win32::Storage::FileSystem::{
@@ -228,11 +229,49 @@ impl PackageEditor {
     }
 }
 
+fn open_package_database(db_path: &Path, read_only: bool) -> Result<Connection, String> {
+    let probe = database::open_device_settings(db_path, true)?;
+    if !database::uses_managed_audio_input(&probe)? {
+        drop(probe);
+        return if read_only {
+            database::open_config_check(db_path)
+        } else {
+            database::open_writable(db_path)
+        };
+    }
+    let conn = if read_only {
+        probe
+    } else {
+        drop(probe);
+        database::open_device_settings(db_path, false)?
+    };
+    let schema_error = |error| format!("无法读取数据库结构：{error}");
+    let mut tables = conn
+        .prepare("SELECT EXISTS(SELECT 1 FROM main.sqlite_schema WHERE type='table' AND name=?1)")
+        .map_err(schema_error)?;
+    for table in [
+        "test_config_table",
+        "channel_config_table",
+        "test_config_ai_binding_table",
+        "ai_toolchain_table",
+        "managed_audio_input_table",
+    ] {
+        let exists: bool = tables
+            .query_row([table], |row| row.get(0))
+            .map_err(schema_error)?;
+        if !exists {
+            return Err(format!("配置库结构不完整：{table}"));
+        }
+    }
+    drop(tables);
+    Ok(conn)
+}
+
 impl Loaded {
     fn preview(&self, db_path: &Path, resources: &Arc<RuntimeResources>) -> Result<Value, Error> {
         let inspected = {
             let _lease = resources.begin(Work::DatabaseRead)?;
-            let db = database::open_config_check(db_path).map_err(database_error)?;
+            let db = open_package_database(db_path, true).map_err(database_error)?;
             config_import_store::inspect(&db, &self.config, &self.ai_binding)?
         };
         let mut preview = json!(inspected);
@@ -431,7 +470,7 @@ impl Draft {
             ));
         }
         let _lease = resources.begin(Work::Storage)?;
-        let mut db = database::open_writable(db_path).map_err(database_error)?;
+        let mut db = open_package_database(db_path, false).map_err(database_error)?;
         let attempted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             config_import_store::apply(
                 &mut db,
@@ -599,7 +638,7 @@ pub(crate) fn export(
         let _lease = resources
             .begin(Work::DatabaseRead)
             .map_err(|(_, detail)| detail)?;
-        let conn = database::open_config_check(db_path)?;
+        let conn = open_package_database(db_path, true)?;
         let (snapshot, recipe) = read_config_export(&conn, config_id, |conn, binding| {
             if !options.include_ai_toolchain {
                 return Ok(None);
@@ -705,4 +744,85 @@ fn capture_busy() -> Error {
         "CAPTURE_BUSY",
         "录音正在占用设备和存储，请在录音保存后重试".into(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn develop_database(path: &Path) -> Connection {
+        let conn = Connection::open(path).unwrap();
+        conn.execute_batch(include_str!("../tests/fixtures/develop_package_config.sql"))
+            .unwrap();
+        conn
+    }
+
+    #[test]
+    fn develop_package_export_preview_and_apply_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let source_dir = dir.path().join("source");
+        std::fs::create_dir(&source_dir).unwrap();
+        let source = source_dir.join("jingchen.db");
+        drop(develop_database(&source));
+        let destination = dir.path().join("jingchen.db");
+        let dest = develop_database(&destination);
+        dest.execute("UPDATE test_config_table SET config_name='Local config'", [])
+            .unwrap();
+
+        let package = dir.path().join("config.dy");
+        let resources = Arc::new(RuntimeResources::default());
+        let gate = Mutex::new(DeviceWriteGate::new().unwrap());
+        export(
+            &source,
+            1,
+            &package,
+            ConfigExportOptions::default(),
+            &ExportControl::new(),
+            &resources,
+            &gate,
+            0,
+        )
+        .unwrap();
+
+        let editor = PackageEditor::default();
+        let mut discard = PackageAssets::default();
+        let open = json!({"source_path":package});
+        let preview = editor
+            .prepare(0, "config.package_open_import", open.clone(), &destination, &resources)
+            .unwrap()
+            .finish(&editor, 0, &destination, &resources, &mut discard)
+            .unwrap();
+        assert_eq!(preview["config_name"], "Develop package");
+        assert_eq!(preview["config_id"], Value::Null);
+        let apply = json!({
+            "token": preview["token"],
+            "revision": preview["revision"],
+            "action": "create",
+            "ai_action": "clear",
+        });
+        let applied = editor
+            .prepare(0, "config.package_apply", apply, &destination, &resources)
+            .unwrap()
+            .finish(&editor, 0, &destination, &resources, &mut discard)
+            .unwrap();
+        assert_eq!(applied["status"], "created");
+        let id = applied["config_id"].as_str().unwrap().parse().unwrap();
+        let imported = jingchen_backend::config_read::get_config(&dest, id).unwrap();
+        assert_eq!(imported["config"]["config_name"], "Develop package");
+        assert_eq!(imported["config"]["selected_channels"], "[2]");
+        assert_eq!(imported["config"]["input_hardware_device_id"], Value::Null);
+        assert_eq!(imported["channels"][0]["channel_index"], 2);
+        assert_eq!(imported["channels"][0]["spl_weighting"], "C");
+        assert_eq!(imported["ai_binding"]["enabled"], 0);
+
+        // The registry is required even when this particular package has no AI data.
+        dest.execute("DROP TABLE ai_toolchain_table", []).unwrap();
+        let Err((code, error)) =
+            editor.prepare(0, "config.package_open_import", open, &destination, &resources)
+        else {
+            panic!("preview accepted a develop database without the AI registry");
+        };
+        assert_eq!(code, "DATABASE_ERROR");
+        assert!(error.contains("ai_toolchain_table"), "{error}");
+    }
 }

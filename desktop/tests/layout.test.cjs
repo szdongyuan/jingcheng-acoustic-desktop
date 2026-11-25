@@ -2695,6 +2695,45 @@ test('develop configuration package toolbar exports the selected config with opt
   });
 });
 
+test('develop export rechecks factory and recording locks while the dialog is open', async () => {
+  const backend = developPackageBackend();
+  const calls = [];
+  backend.invokeConfigPackage = async (method, params) => {
+    calls.push([method, params]);
+    return goldenSuccess({ cancelled: false });
+  };
+  const idle = developPackagePage();
+  await withMountedPage(idle, backend, async (document, window, root) => {
+    await clickConfigPackage(configToolbar(document), '导出');
+    const dialog = packageDialog(document);
+    const button = audioImportButton(dialog, '选择保存位置');
+    const golden = inputControl(dialog, '包含黄金样本');
+    const submit = () => dialog.querySelector('form').dispatchEvent(new window.Event('submit', { bubbles: true, cancelable: true }));
+    assert.equal(button.disabled, false);
+
+    // Block even a config-only export, without relying on the optional asset guards.
+    for (const blocked of [developPackagePage({ factoryLocked: true }), developPackagePage({ recording: { phase: 'idle', resources_busy: true } })]) {
+      await React.act(async () => { root.render(blocked); });
+      assert.equal(button.disabled, true);
+      await React.act(async () => { submit(); });
+      assert.deepEqual(calls, []);
+      assert.equal(packageDialog(document), dialog);
+      await React.act(async () => { root.render(idle); });
+      assert.equal(button.disabled, false);
+    }
+
+    await React.act(async () => golden.click());
+    await React.act(async () => { root.render(developPackagePage({ recording: { phase: 'recording', resources_busy: true } })); });
+    assert.equal(packageDialog(document), dialog);
+    assert.equal(button.disabled, true);
+    assert.equal(golden.checked, true);
+    await React.act(async () => { root.render(idle); });
+    assert.equal(golden.checked, true);
+    await clickConfigPackage(dialog, '选择保存位置');
+    assert.deepEqual(calls, [['config.export', { config_id: '7', include_golden_samples: true }]]);
+  });
+});
+
 test('develop configuration package export resolves unsaved edits before opening', async () => {
   let savedConfig = developPackageConfig;
   const backend = developPackageBackend({ detail: () => packageDetail(savedConfig) });

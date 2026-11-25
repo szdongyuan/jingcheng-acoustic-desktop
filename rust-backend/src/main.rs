@@ -720,6 +720,9 @@ fn system_status(
         status["capabilities"]["develop_scan_trigger"] = json!(cfg!(all(windows, feature = "production-audio")));
         status["capabilities"]["develop_live_preview"] = json!(cfg!(all(windows, feature = "production-audio")));
         status["capabilities"]["golden_config"] = json!(cfg!(windows));
+        status["capabilities"]["config_package_import"] = json!(cfg!(windows));
+        status["capabilities"]["config_package_golden_export"] = json!(cfg!(windows));
+        status["capabilities"]["config_package_ai"] = json!(cfg!(windows));
         status["capabilities"]["config_dashboard_layout_edit"] = json!(cfg!(windows));
         status["capabilities"]["config_channel_metrics_edit"] = json!(cfg!(windows));
         status["capabilities"]["config_current_meter_edit"] = json!(cfg!(windows));
