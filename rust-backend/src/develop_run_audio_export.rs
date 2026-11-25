@@ -1092,6 +1092,7 @@ pub(crate) mod tests {
                 expected_frames: 3,
             },
             source_channels: channel_order.to_vec(),
+            calibration_trailer: Vec::new(),
             context: json!({"config":config,"hardware":managed,"binding":binding,
                 "calibration":calibration,"frame_origin":"fresh_stream"}),
         };

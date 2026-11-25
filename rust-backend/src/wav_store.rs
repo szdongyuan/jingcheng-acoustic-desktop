@@ -15,6 +15,7 @@
 //! repair/sync the header. A synced file still depends on the filesystem and
 //! storage hardware honoring their flush guarantees.
 
+use crate::wav_calibration_metadata::riff_size_for_total_file;
 use sha2::{Digest, Sha256};
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
@@ -253,6 +254,7 @@ pub struct WavStore<W: WavFile = File> {
     path: PathBuf,
     spec: WavSpec,
     format: PayloadFormat,
+    trailer: Vec<u8>,
     received_frames: u64,
     written_bytes: u64,
     durable_frames: u64,
@@ -344,7 +346,7 @@ impl WavStore<crate::anchored_wav::AnchoredWav> {
         file: crate::anchored_wav::AnchoredWav,
         spec: WavSpec,
     ) -> Result<Self, WavError> {
-        Self::from_anchored_with_format(file, spec, PayloadFormat::Float32)
+        Self::from_anchored_with_format(file, spec, PayloadFormat::Float32, Vec::new())
     }
 
     /// Initialize an already-exclusively-created file as signed PCM16 WAV.
@@ -352,13 +354,23 @@ impl WavStore<crate::anchored_wav::AnchoredWav> {
         file: crate::anchored_wav::AnchoredWav,
         spec: WavSpec,
     ) -> Result<Self, WavError> {
-        Self::from_anchored_with_format(file, spec, PayloadFormat::Pcm16)
+        Self::from_anchored_pcm16_with_trailer(file, spec, Vec::new())
+    }
+
+    /// Append pre-encoded, even-aligned RIFF chunks only on complete finalization.
+    pub fn from_anchored_pcm16_with_trailer(
+        file: crate::anchored_wav::AnchoredWav,
+        spec: WavSpec,
+        trailer: Vec<u8>,
+    ) -> Result<Self, WavError> {
+        Self::from_anchored_with_format(file, spec, PayloadFormat::Pcm16, trailer)
     }
 
     fn from_anchored_with_format(
         mut file: crate::anchored_wav::AnchoredWav,
         spec: WavSpec,
         format: PayloadFormat,
+        trailer: Vec<u8>,
     ) -> Result<Self, WavError> {
         let path = file.resolved_guid_path().to_owned();
         let length = file.seek(SeekFrom::End(0)).map_err(|error| WavError {
@@ -375,13 +387,13 @@ impl WavStore<crate::anchored_wav::AnchoredWav> {
             path: Some(path.clone()),
             message: format!("cannot seek anchored WAV: {error}"),
         })?;
-        Self::from_file_with_format(path, file, spec, format)
+        Self::from_file_with_format(path, file, spec, format, trailer)
     }
 }
 
 impl<W: WavFile> WavStore<W> {
     fn from_file(path: PathBuf, file: W, spec: WavSpec) -> Result<Self, WavError> {
-        Self::from_file_with_format(path, file, spec, PayloadFormat::Float32)
+        Self::from_file_with_format(path, file, spec, PayloadFormat::Float32, Vec::new())
     }
 
     fn from_file_with_format(
@@ -389,11 +401,24 @@ impl<W: WavFile> WavStore<W> {
         mut file: W,
         spec: WavSpec,
         format: PayloadFormat,
+        trailer: Vec<u8>,
     ) -> Result<Self, WavError> {
-        spec.validate_format(format).map_err(|message| WavError {
-            path: Some(path.clone()),
-            message,
-        })?;
+        spec.validate_format(format)
+            .and_then(|()| {
+                if !trailer.is_empty() {
+                    let data_bytes = spec.expected_frames * spec.bytes_per_frame(format);
+                    checked_riff_size(
+                        spec.encoded_header_len(format),
+                        data_bytes,
+                        trailer.len() as u64,
+                    )?;
+                }
+                Ok(())
+            })
+            .map_err(|message| WavError {
+                path: Some(path.clone()),
+                message,
+            })?;
         if let Err(error) = file
             .write_all(&header(spec, 0, format))
             .and_then(|_| file.sync_all())
@@ -419,6 +444,7 @@ impl<W: WavFile> WavStore<W> {
             path,
             spec,
             format,
+            trailer,
             received_frames: 0,
             written_bytes: 0,
             durable_frames: 0,
@@ -547,7 +573,12 @@ impl<W: WavFile> WavStore<W> {
             && self.received_frames == self.spec.expected_frames
             && self.written_frames() == self.spec.expected_frames
             && self.durable_frames == self.spec.expected_frames;
-        self.outcome = if complete {
+        if complete && !self.trailer.is_empty() {
+            if let Err(error) = self.finish_trailer() {
+                self.note_fault(format!("cannot finalize WAV trailer: {error}"));
+            }
+        }
+        self.outcome = if complete && self.fault.is_none() {
             WavOutcome::Complete
         } else {
             WavOutcome::Partial
@@ -611,6 +642,32 @@ impl<W: WavFile> WavStore<W> {
         Ok(())
     }
 
+    fn finish_trailer(&mut self) -> io::Result<()> {
+        let header_bytes = self.spec.encoded_header_len(self.format);
+        let riff_size = checked_riff_size(header_bytes, self.written_bytes, self.trailer.len() as u64)
+            .map_err(io::Error::other)?;
+        let data_end = header_bytes + self.written_bytes;
+        self.header_durable = false;
+        let result = (|| {
+            self.file.seek(SeekFrom::Start(data_end))?;
+            self.file.write_all(&self.trailer)?;
+            patch_riff_size(&mut self.file, riff_size)
+        })();
+        if result.is_err() {
+            // Best-effort rollback to the synced PCM-only WAV. Even if storage
+            // remains unavailable, we only touched bytes beyond PCM and the
+            // RIFF size field. Journal recovery does not trust that field.
+            self.header_durable = self
+                .file
+                .set_len(data_end)
+                .and_then(|()| patch_riff_size(&mut self.file, (data_end - 8) as u32))
+                .is_ok();
+        } else {
+            self.header_durable = true;
+        }
+        result
+    }
+
     fn error(&self, message: impl Into<String>) -> WavError {
         WavError {
             path: Some(self.path.clone()),
@@ -641,6 +698,28 @@ impl<W: WavFile> Drop for WavStore<W> {
             let _ = self.finish(FinishMode::Partial);
         }
     }
+}
+
+fn patch_riff_size(file: &mut impl WavFile, riff_size: u32) -> io::Result<()> {
+    file.seek(SeekFrom::Start(4))?;
+    file.write_all(&riff_size.to_le_bytes())?;
+    file.flush()?;
+    file.sync_all()
+}
+
+pub(crate) fn checked_riff_size(
+    header_bytes: u64,
+    data_bytes: u64,
+    trailer_bytes: u64,
+) -> Result<u32, String> {
+    if trailer_bytes % 2 != 0 {
+        return Err("WAV trailer must be even-aligned".into());
+    }
+    let total = header_bytes
+        .checked_add(data_bytes)
+        .and_then(|end| end.checked_add(trailer_bytes))
+        .ok_or("WAV length overflow")?;
+    riff_size_for_total_file(total).map_err(|error| error.to_string())
 }
 
 /// Rebuild a header for an independently verified prefix. Container choice is
@@ -722,11 +801,20 @@ mod tests {
         write_budget: Option<usize>,
         fail_sync_on: Option<usize>,
         fail_sync_always: bool,
+        fail_sync_above_len: Option<usize>,
+        short_write_at: Option<(usize, usize)>,
+        synced_bytes: Vec<u8>,
         syncs: usize,
     }
 
     impl Write for MemoryFile {
         fn write(&mut self, source: &[u8]) -> io::Result<usize> {
+            if let Some((offset, budget)) = self.short_write_at {
+                if offset == self.position {
+                    self.short_write_at = None;
+                    self.write_budget = Some(budget);
+                }
+            }
             if self.write_budget == Some(0) {
                 self.write_budget = None; // one injected failure; finalization can recover
                 return Err(io::Error::other("simulated disk write failure"));
@@ -772,9 +860,15 @@ mod tests {
         }
         fn sync_all(&mut self) -> io::Result<()> {
             self.syncs += 1;
-            if self.fail_sync_always || self.fail_sync_on == Some(self.syncs) {
+            if self.fail_sync_always
+                || self.fail_sync_on == Some(self.syncs)
+                || self
+                    .fail_sync_above_len
+                    .is_some_and(|len| self.bytes.len() > len)
+            {
                 return Err(io::Error::other("simulated disk sync failure"));
             }
+            self.synced_bytes.clone_from(&self.bytes);
             Ok(())
         }
     }
@@ -802,8 +896,79 @@ mod tests {
             MemoryFile::default(),
             spec(frames),
             PayloadFormat::Pcm16,
+            Vec::new(),
         )
         .unwrap()
+    }
+
+    const TRAILER: &[u8] = b"LIST\x04\0\0\0INFO";
+
+    fn with_trailer(frames: u64, trailer: &[u8]) -> Result<WavStore<MemoryFile>, WavError> {
+        WavStore::from_file_with_format(
+            PathBuf::from("pcm16.wav"),
+            MemoryFile::default(),
+            spec(frames),
+            PayloadFormat::Pcm16,
+            trailer.to_vec(),
+        )
+    }
+
+    #[test]
+    fn complete_syncs_trailer_and_riff_size_but_hashes_only_pcm() {
+        let mut store = with_trailer(1, TRAILER).unwrap();
+        store.append(&[0.5, -0.5]).unwrap();
+        store.sync().unwrap();
+        assert_eq!(store.file.synced_bytes.len(), 48);
+        let checkpoint = store.durable_payload_digest().unwrap();
+
+        assert_eq!(
+            store.finish(FinishMode::Complete).outcome,
+            WavOutcome::Complete
+        );
+        let bytes = &store.file.synced_bytes;
+        assert_eq!(bytes, &store.file.bytes);
+        assert_eq!(&bytes[48..], TRAILER);
+        assert_eq!(read_u32(bytes, 4), bytes.len() as u32 - 8);
+        assert_eq!(read_u32(bytes, 40), 4);
+        assert_eq!(store.durable_payload_digest(), Some(checkpoint));
+        assert_eq!(
+            checkpoint.sha256,
+            <[u8; 32]>::from(Sha256::digest(&bytes[44..48]))
+        );
+    }
+
+    #[test]
+    fn trailer_write_patch_or_sync_failure_leaves_checkpoint_recoverable() {
+        for failed_write in [Some(48), Some(4), None] {
+            let mut store = with_trailer(1, TRAILER).unwrap();
+            store.append(&[0.5, -0.5]).unwrap();
+            store.sync().unwrap();
+            let checkpoint = store.file.synced_bytes.clone();
+            if let Some(offset) = failed_write {
+                store.file.short_write_at = Some((offset, 2));
+            } else {
+                store.file.fail_sync_above_len = Some(checkpoint.len());
+            }
+            let report = store.finish(FinishMode::Complete);
+            assert_eq!(
+                report.outcome,
+                WavOutcome::Partial,
+                "short write at {failed_write:?}"
+            );
+            assert!(report.error.unwrap().contains("trailer"));
+            assert_eq!(report.durable_frames, 1);
+            assert_eq!(store.file.synced_bytes, checkpoint);
+            assert_eq!(store.file.bytes, checkpoint);
+            assert!(store.durable_payload_digest().is_none());
+        }
+    }
+
+    #[test]
+    fn trailer_must_be_even_and_fit_the_projected_riff() {
+        let boundary = (u64::from(u32::MAX) - 36) / 4;
+        assert!(with_trailer(1, b"odd").is_err());
+        assert!(with_trailer(boundary, TRAILER).is_err());
+        assert!(with_trailer(boundary - 3, TRAILER).is_ok());
     }
 
     #[test]

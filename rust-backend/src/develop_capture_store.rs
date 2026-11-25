@@ -7,7 +7,7 @@
 use std::{
     collections::BTreeSet,
     fs,
-    io::{Read, Seek, SeekFrom},
+    io::{Read, Seek},
     marker::PhantomData,
     num::NonZeroU64,
     path::{Component, Path, PathBuf},
@@ -15,6 +15,7 @@ use std::{
 };
 
 use jingchen_backend::{
+    develop_capture_audio::verify_capture_wav_trailer,
     plc_trigger::{DetectedTrigger, TriggerId},
     qpc_alignment::TriggerQpc,
     wall_clock::timestamp_parts,
@@ -192,6 +193,7 @@ impl<'held> VerifiedCaptureAudio<'held> {
     pub(crate) fn verify_held(
         reader: &'held mut (impl Read + Seek),
         seal: CaptureWavSeal,
+        expected_trailer: &[u8],
     ) -> Result<Self> {
         if !develop_uuid(&seal.run_id)
             || !develop_uuid(&seal.audio_id)
@@ -235,14 +237,21 @@ impl<'held> VerifiedCaptureAudio<'held> {
         {
             return Err(evidence_error("WAV 与原录音终态证据不一致"));
         }
-        let initial = reader
-            .stream_position()
-            .map_err(|error| evidence_error(error.to_string()))?;
-        let length = reader.seek(SeekFrom::End(0));
-        reader
-            .seek(SeekFrom::Start(initial))
-            .map_err(|error| evidence_error(error.to_string()))?;
-        let length = length.map_err(|error| evidence_error(error.to_string()))?;
+        let header_bytes = identity["header_bytes"]
+            .as_u64()
+            .ok_or_else(|| evidence_error("已保存的 WAV 文件头长度无效"))?;
+        let trailer_bytes = match identity.get("trailer_bytes") {
+            None => 0,
+            Some(bytes) => bytes
+                .as_u64()
+                .ok_or_else(|| evidence_error("已保存的 WAV 尾块长度无效"))?,
+        };
+        if trailer_bytes != expected_trailer.len() as u64 || trailer_bytes % 2 != 0 {
+            return Err(evidence_error("WAV 尾块长度与冻结校准证据不一致"));
+        }
+        let length =
+            verify_capture_wav_trailer(reader, header_bytes, info.data_bytes, expected_trailer)
+                .map_err(evidence_error)?;
         let byte_size = i64::try_from(length)
             .ok()
             .filter(|size| *size > 0)
@@ -866,7 +875,7 @@ fn db_error(error: impl std::fmt::Display) -> StoreError {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use serde_json::json;
     use sha2::{Digest, Sha256};
@@ -879,7 +888,7 @@ mod tests {
     const SAVE_A: &str = "12345678-1234-4321-8234-123456783001";
     const SAVE_B: &str = "12345678-1234-4321-8234-123456783002";
 
-    fn fixture(version: i64) -> (tempfile::TempDir, PathBuf, Connection) {
+    pub(crate) fn fixture(version: i64) -> (tempfile::TempDir, PathBuf, Connection) {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("run_v2.db");
         let conn = Connection::open(&path).unwrap();
@@ -1024,12 +1033,58 @@ mod tests {
     }
 
     #[test]
+    fn held_wav_requires_the_exact_frozen_trailer_without_hashing_it_as_pcm() {
+        use jingchen_backend::wav_calibration_metadata::build_capture_metadata;
+        let (directory, _, _) = fixture(3);
+        let mut run = accepted(directory.path(), RUN_A, WavEncoding::Pcm);
+        run.calibration_snapshot = json!({"hardware_id":42,"calibration_revision":3,
+            "channels":[[4,true,1,94.0]],"channel_standard_spls":[[4,94.0]]});
+        let metadata = build_capture_metadata(&[4], &run.calibration_snapshot).unwrap();
+        let trailer = metadata.encode_info_list_chunk().unwrap();
+        let mut substitute = metadata;
+        substitute.recorded_channels[0].v2pa_factor = Some(2.0023744672545722);
+        let substitute = substitute.encode_info_list_chunk().unwrap();
+        assert_ne!(trailer, substitute);
+        assert_eq!(trailer.len(), substitute.len());
+
+        // Omitted trailer_bytes keeps plain legacy files valid.
+        let (mut legacy, seal) = sealed_wav(directory.path(), &run, AUDIO_A, SAVE_A);
+        assert!(seal.artifact_identity.get("trailer_bytes").is_none());
+        assert!(VerifiedCaptureAudio::verify_held(&mut legacy, seal, &[]).is_ok());
+
+        run.hardware_snapshot["capture_artifacts"]["trailer_bytes"] = json!(trailer.len());
+        for (tail, matches) in [(&trailer, true), (&substitute, false)] {
+            let (reader, seal) = sealed_wav(directory.path(), &run, AUDIO_A, SAVE_A);
+            let mut bytes = reader.into_inner();
+            let pcm_digest: [u8; 32] = Sha256::digest(&bytes[44..]).into();
+            assert_eq!(seal.payload_sha256, pcm_digest);
+            bytes.extend_from_slice(tail);
+            let riff_size = (bytes.len() as u32 - 8).to_le_bytes();
+            bytes[4..8].copy_from_slice(&riff_size);
+            let mut reader = Cursor::new(bytes);
+            assert_eq!(
+                validate_wav_and_hash(&mut reader, 2000).unwrap().1,
+                pcm_digest
+            );
+            let length = reader.get_ref().len() as i64;
+            match VerifiedCaptureAudio::verify_held(&mut reader, seal, &trailer) {
+                Ok(proof) if matches => {
+                    assert_eq!(proof.seal.payload_sha256, pcm_digest);
+                    assert_eq!(proof.byte_size, length);
+                }
+                Err(error) if !matches => assert_eq!(error.0, "CAPTURE_STORE_WAV"),
+                _ => panic!("held verification disagreed with byte-exact trailer comparison"),
+            }
+        }
+    }
+
+    #[test]
     fn acceptance_and_float_audio_are_idempotent_without_claiming_analysis() {
         let (directory, path, conn) = fixture(3);
         let store = CaptureStore::new(&path);
         let run = accepted(directory.path(), RUN_A, WavEncoding::IeeeFloat);
         let (mut reader, seal) = sealed_wav(directory.path(), &run, AUDIO_A, SAVE_A);
-        let proof = VerifiedCaptureAudio::verify_held(&mut reader, seal).unwrap();
+        let proof = VerifiedCaptureAudio::verify_held(&mut reader, seal, &[]).unwrap();
         assert_eq!(
             store.publish_audio(&run, 0, &proof).unwrap_err().0,
             "CAPTURE_STORE_CONFLICT"
@@ -1125,7 +1180,7 @@ mod tests {
         store.check_encoding(run.wav_encoding).unwrap();
         store.accept(&run).unwrap();
         let (mut reader, seal) = sealed_wav(directory.path(), &run, AUDIO_A, SAVE_A);
-        let proof = VerifiedCaptureAudio::verify_held(&mut reader, seal).unwrap();
+        let proof = VerifiedCaptureAudio::verify_held(&mut reader, seal, &[]).unwrap();
         store.publish_audio(&run, 0, &proof).unwrap();
         let format: String = conn
             .query_row("SELECT container_format FROM audio", [], |row| row.get(0))
@@ -1141,7 +1196,7 @@ mod tests {
         let (mut reader, seal) = sealed_wav(directory.path(), &run, AUDIO_A, SAVE_A);
         reader.get_mut()[47] ^= 1;
         assert!(matches!(
-            VerifiedCaptureAudio::verify_held(&mut reader, seal),
+            VerifiedCaptureAudio::verify_held(&mut reader, seal, &[]),
             Err(("CAPTURE_STORE_WAV", _))
         ));
         store.accept(&run).unwrap();
@@ -1151,7 +1206,7 @@ mod tests {
             sealed_wav(directory.path(), &run, AUDIO_A, SAVE_A);
         replacement_seal.artifact_identity["wav_file_identity"]["file_id"][0] = json!(3);
         let replacement_proof =
-            VerifiedCaptureAudio::verify_held(&mut replacement, replacement_seal).unwrap();
+            VerifiedCaptureAudio::verify_held(&mut replacement, replacement_seal, &[]).unwrap();
         assert_eq!(
             store
                 .publish_audio(&run, 0, &replacement_proof)
@@ -1161,7 +1216,7 @@ mod tests {
         );
         assert_eq!(count(&conn, "audio"), 0);
         let (mut reader, seal) = sealed_wav(directory.path(), &run, AUDIO_A, SAVE_A);
-        let proof = VerifiedCaptureAudio::verify_held(&mut reader, seal).unwrap();
+        let proof = VerifiedCaptureAudio::verify_held(&mut reader, seal, &[]).unwrap();
         store.publish_audio(&run, 0, &proof).unwrap();
 
         let mut other = accepted(directory.path(), RUN_B, WavEncoding::IeeeFloat);
@@ -1171,7 +1226,7 @@ mod tests {
         let (mut other_reader, mut other_seal) =
             sealed_wav(directory.path(), &other, AUDIO_B, SAVE_B);
         other_seal.final_path.set_file_name("RECORD.wav");
-        let other_proof = VerifiedCaptureAudio::verify_held(&mut other_reader, other_seal).unwrap();
+        let other_proof = VerifiedCaptureAudio::verify_held(&mut other_reader, other_seal, &[]).unwrap();
         assert_eq!(
             store.publish_audio(&other, 0, &other_proof).unwrap_err().0,
             "CAPTURE_STORE_CONFLICT"
@@ -1196,7 +1251,7 @@ mod tests {
         };
         store.accept(&run).unwrap();
         let (mut reader, seal) = sealed_wav(directory.path(), &run, AUDIO_A, SAVE_A);
-        let proof = VerifiedCaptureAudio::verify_held(&mut reader, seal).unwrap();
+        let proof = VerifiedCaptureAudio::verify_held(&mut reader, seal, &[]).unwrap();
         store.publish_audio(&run, 0, &proof).unwrap();
         conn.execute("UPDATE run SET causal_revision=2 WHERE run_id=?1", [RUN_A])
             .unwrap();
@@ -1227,7 +1282,7 @@ mod tests {
         );
         let (mut reader, mut seal) = sealed_wav(directory.path(), &other, AUDIO_B, SAVE_B);
         seal.final_path.set_file_name("other.wav");
-        let proof = VerifiedCaptureAudio::verify_held(&mut reader, seal).unwrap();
+        let proof = VerifiedCaptureAudio::verify_held(&mut reader, seal, &[]).unwrap();
         assert_eq!(
             store.publish_audio(&other, 0, &proof).unwrap_err().0,
             "CAPTURE_STORE_CONFLICT"

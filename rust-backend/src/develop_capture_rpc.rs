@@ -28,6 +28,7 @@ use jingchen_backend::develop_capture_audio::{
 use jingchen_backend::develop_capture_source::{ProjectedBlock, SourceOutcome};
 use jingchen_backend::develop_resident_input::{ResidentTicketObservation, ResidentTriggerTicket, ResidentUnprocessedTail};
 use jingchen_backend::plc_trigger::DetectedTrigger;
+use jingchen_backend::wav_calibration_metadata::build_capture_metadata;
 use jingchen_backend::wav_store::DurablePayloadDigest;
 use jingchen_backend::wav_validation::WavEncoding;
 use serde_json::{json, Value};
@@ -1789,6 +1790,7 @@ pub(crate) enum RunWriterSettlement {
 pub(crate) struct DevelopRunWriter {
     run_path: PathBuf,
     accepted: AcceptedCapture,
+    calibration_trailer: Vec<u8>,
     origin: CaptureOrigin,
     writer: DevelopAudioWriter,
 }
@@ -1848,6 +1850,11 @@ impl DevelopRunWriter {
             }
             let config_snapshot = context["config"].clone();
             let golden_references = context.get(GOLDEN_REFERENCES).cloned();
+            let channel_order = plan.physical_columns.clone();
+            let metadata = build_capture_metadata(&channel_order, &plan.calibration_snapshot)
+                .map_err(|error| ("CAPTURE_STORE_WAV", error))?;
+            let calibration_trailer = metadata.encode_info_list_chunk()
+                .map_err(|error| ("CAPTURE_STORE_WAV", error.to_string()))?;
             let audio_spec = DevelopAudioSpec {
                 run_id: run_id.clone(),
                 audio_id: new_uuid()?,
@@ -1855,7 +1862,8 @@ impl DevelopRunWriter {
                 source_identity,
                 source_generation,
                 wav: plan.spec,
-                source_channels: plan.physical_columns.clone(),
+                source_channels: channel_order,
+                calibration_trailer: calibration_trailer.clone(),
                 context,
             };
             let leaf = generate_wav_name().map_err(internal)?;
@@ -1900,6 +1908,7 @@ impl DevelopRunWriter {
             Ok(Self {
                 run_path,
                 accepted,
+                calibration_trailer,
                 origin,
                 writer: writer_slot.take().expect("writer retained until handoff"),
             })
@@ -1985,7 +1994,11 @@ impl DevelopRunWriter {
         let publish = self
             .writer
             .with_held_completed_wav(&|| false, |mut reader, _| {
-                let verified = VerifiedCaptureAudio::verify_held(&mut reader, publication)?;
+                let verified = VerifiedCaptureAudio::verify_held(
+                    &mut reader,
+                    publication,
+                    &self.calibration_trailer,
+                )?;
                 retry_store(|| store.publish_audio(&self.accepted, 0, &verified))
             })
             .map_err(|detail| ("CAPTURE_STORE_WAV", detail))
@@ -2421,14 +2434,14 @@ mod tests {
                  plc_db_number INTEGER,plc_poll_interval_ms INTEGER,plc_reconnect_interval_ms INTEGER);
              CREATE TABLE plc_field_offset_table(plc_id INTEGER,start_signal_offset TEXT,sn_code_offset TEXT,
                  product_model_offset TEXT,rotation_speed_offset TEXT);
-             INSERT INTO test_config_table VALUES(7,'Fixture',11,31,48000,'[0]',1,1,0,'[]',1);
-             INSERT INTO channel_config_table VALUES(1,7,0);
+             INSERT INTO test_config_table VALUES(7,'Fixture',11,31,48000,'[0,2]',1,1,0,'[]',1);
+             INSERT INTO channel_config_table VALUES(1,7,0),(2,7,2);
              INSERT INTO plc_table VALUES(11,'PLC A','127.0.0.1:1102',0,1,7,50,3000);
              INSERT INTO plc_field_offset_table VALUES(11,'0.2','8.0','40.0',NULL);",
         ).unwrap();
-        let calibration = r#"{"version":1,"channels":[{"channel_index":0,"trusted":true,"channel_calibration_revision":1,"correction_db":0.0}]}"#;
+        let calibration = r#"{"version":1,"channels":[{"channel_index":0,"trusted":true,"channel_calibration_revision":1,"correction_db":94.0,"standard_spl":94.0},{"channel_index":1,"trusted":false,"channel_calibration_revision":0,"correction_db":null},{"channel_index":2,"trusted":true,"channel_calibration_revision":1,"correction_db":94.0,"standard_spl":114.0}]}"#;
         conn.execute(
-            "INSERT INTO managed_audio_input_table VALUES(31,'Fixture',1,NULL,'Input','Windows WASAPI',48000,1,1,?1,'2026','2026')",
+            "INSERT INTO managed_audio_input_table VALUES(31,'Fixture',1,NULL,'Input','Windows WASAPI',48000,3,1,?1,'2026','2026')",
             [calibration],
         ).unwrap();
         let plc = FrozenPlcInput::load(&conn, 7, None).unwrap();
@@ -2445,7 +2458,7 @@ mod tests {
             device_id: "fixture".into(),
             device_name: "Input".into(),
             sample_rate_hz: 48_000,
-            channel_count: 1,
+            channel_count: 3,
             sample_formats: vec!["F32".into()],
         };
         let workorder = ObservedWorkorder {
@@ -2464,6 +2477,82 @@ mod tests {
             torque_status: None,
         };
         StationRunPlan { plc, capture, binding, workorder, observed_at: Instant::now(), output: None }
+    }
+
+    #[test]
+    fn live_capture_publishes_calibration_from_the_frozen_plan() {
+        use crate::develop_analysis_store::AnalysisStore;
+        use crate::develop_capture_recovery_rpc::open_analysis_capture;
+        use jingchen_backend::{
+            playback_wav::WavStream, wav_calibration_metadata::read_from_reader,
+            wav_validation::validate_wav_and_hash,
+        };
+        use std::io::Cursor;
+
+        let (directory, db_path, _) = crate::develop_capture_store::tests::fixture(3);
+        let StationRunPlan { capture, binding, .. } = plc_run_plan();
+        let run_id = new_uuid().unwrap();
+        let mut writer = DevelopRunWriter::prepare(
+            directory.path(),
+            &capture,
+            &binding,
+            run_id.clone(),
+            42,
+            CaptureOrigin::FreshStream,
+            None,
+        )
+        .unwrap();
+        let identity = writer.identity().clone();
+        writer.bind_window(0).unwrap();
+        let samples = [0.5, -0.5].repeat(identity.expected_frames as usize).into();
+        writer
+            .writer_mut()
+            .append_projected(
+                ProjectedChunk {
+                    source_generation: 42,
+                    first_source_frame: 0,
+                    samples,
+                },
+                &|| false,
+            )
+            .unwrap();
+        let settlement = writer.finish(RunWriterConclusion::Complete).unwrap();
+        assert!(
+            matches!(settlement, RunWriterSettlement::Saved { journal_warning: None, .. }),
+            "{settlement:?}"
+        );
+        drop(writer);
+
+        let bytes = std::fs::read(&identity.logical_wav_path).unwrap();
+        let mut reader = Cursor::new(&bytes);
+        let metadata = read_from_reader(&mut reader)
+            .unwrap()
+            .expect("capture must write calibration");
+        assert_eq!(metadata.recorded_channels.len(), 2);
+        for (index, (physical, spl)) in [(0, 94.0), (2, 114.0)].into_iter().enumerate() {
+            let channel = &metadata.recorded_channels[index];
+            assert_eq!(
+                (channel.wav_channel_index, channel.physical_input_channel),
+                (index, Some(physical))
+            );
+            assert!(channel.calibrated);
+            assert_eq!(channel.v2pa_factor, Some(20e-6 * 10.0_f64.powf(94.0 / 20.0)));
+            assert_eq!(channel.standard_spl, Some(spl));
+        }
+        let (info, digest) = validate_wav_and_hash(&mut reader, 48_000).unwrap();
+        assert_eq!((info.channels, info.frames), (2, identity.expected_frames));
+        let pcm = [0x00, 0x40, 0x00, 0xc0].repeat(info.frames as usize);
+        assert_eq!(digest, <[u8; 32]>::from(Sha256::digest(pcm)));
+        let mut wav = WavStream::open(reader).unwrap();
+        assert_eq!((wav.info().channels, wav.info().frames), (2, info.frames));
+        let mut decoded = [0.0; 2];
+        assert_eq!(wav.read_frames(&mut decoded).unwrap(), 1);
+        assert_eq!(decoded, [0.5, -0.5]);
+        let registered = AnalysisStore::new(&db_path)
+            .registered_audio(&run_id, &identity.audio_id)
+            .unwrap();
+        assert_eq!(registered.byte_size, bytes.len() as u64);
+        assert!(open_analysis_capture(&db_path, &registered, || false).is_ok());
     }
 
     #[test]

@@ -29,8 +29,9 @@ use crate::anchored_wav::{
     AnchoredDirectory, AnchoredFileIdentity, AnchoredReadRecovery, AnchoredReadWav,
     AnchoredRecovery, AnchoredWav, DirectoryIdentity,
 };
+use crate::wav_calibration_metadata::build_capture_metadata;
 use crate::wav_store::{
-    DurablePayloadDigest, FinishMode, WavOutcome, WavReport, WavSpec, WavStore,
+    checked_riff_size, DurablePayloadDigest, FinishMode, WavOutcome, WavReport, WavSpec, WavStore,
 };
 
 const MAGIC: &[u8; 8] = b"JCDV0001";
@@ -54,6 +55,8 @@ pub struct DevelopAudioSpec {
     pub wav: WavSpec,
     /// Physical source indices, in the order written to the WAV.
     pub source_channels: Vec<u16>,
+    /// Encoded RIFF calibration metadata from the same frozen context, or empty for legacy WAVs.
+    pub calibration_trailer: Vec<u8>,
     pub context: Value,
 }
 
@@ -79,11 +82,17 @@ pub struct DevelopArtifactIdentity {
     pub source_channels: Vec<u16>,
     pub expected_frames: u64,
     pub header_bytes: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub trailer_bytes: u64,
     pub container: String,
     pub sample_format: String,
     /// Digest of the exact bounded JSON context that was journaled at prepare.
     /// The caller must independently compare that context to run_v2.
     pub context_sha256: [u8; 32],
+}
+
+fn is_zero(value: &u64) -> bool {
+    *value == 0
 }
 
 /// Whole, already-projected interleaved frames. A caller may submit the same
@@ -321,7 +330,6 @@ fn validate_spec(spec: &DevelopAudioSpec, max_pending_bytes: usize) -> Result<()
     {
         return Err("invalid run, audio, source identity or generation".into());
     }
-    spec.wav.pcm16_header_len()?;
     if spec.source_channels.is_empty()
         || spec.source_channels.len() != usize::from(spec.wav.channels)
         || spec.source_channels.len() > 508
@@ -395,6 +403,9 @@ impl DevelopAudioWriter {
             .ok_or_else(|| fail("WAV leaf must use the uppercase 8.3 format".into()))?;
         let journal_leaf = format!("{stem}.JCR");
         let header_bytes = spec.wav.pcm16_header_len().map_err(fail)?;
+        let trailer_bytes = spec.calibration_trailer.len() as u64;
+        let pcm_bytes = prefix_bytes(spec.wav.channels, spec.wav.expected_frames).map_err(fail)?;
+        checked_riff_size(header_bytes, pcm_bytes, trailer_bytes).map_err(fail)?;
         let container = spec
             .wav
             .pcm16_container()
@@ -418,8 +429,8 @@ impl DevelopAudioWriter {
         let logical_wav_path = wav.path().to_owned();
         let wav_guid_path = wav.resolved_guid_path().to_owned();
         let wav_file_identity = wav.file_identity().clone();
-        let wav =
-            WavStore::from_anchored_pcm16(wav, spec.wav).map_err(|error| DevelopCreateFailure {
+        let wav = WavStore::from_anchored_pcm16_with_trailer(wav, spec.wav, spec.calibration_trailer)
+            .map_err(|error| DevelopCreateFailure {
                 reason: error.message,
                 wav_path: error.path,
                 journal_path: None,
@@ -487,6 +498,7 @@ impl DevelopAudioWriter {
             source_channels: spec.source_channels,
             expected_frames: spec.wav.expected_frames,
             header_bytes,
+            trailer_bytes,
             container,
             sample_format: "PCM_S16LE".into(),
             context_sha256,
@@ -972,6 +984,9 @@ fn check_recovery_identity(identity: &DevelopArtifactIdentity) -> Result<(), Str
     {
         return Err("persisted audio identity is invalid".into());
     }
+    // The actual WAV can be a shorter checkpoint with no trailer yet.
+    let pcm_bytes = prefix_bytes(identity.channels, identity.expected_frames)?;
+    checked_riff_size(identity.header_bytes, pcm_bytes, identity.trailer_bytes)?;
     Ok(())
 }
 
@@ -1238,25 +1253,13 @@ impl DevelopRecovery {
         {
             return Err("a clean complete RIFF PCM16 seal is required".into());
         }
-        let expected_bytes = identity
-            .expected_frames
-            .checked_mul(u64::from(identity.channels))
-            .and_then(|value| value.checked_mul(2))
-            .ok_or("complete PCM payload size overflow")?;
-        let expected_length = identity
-            .header_bytes
-            .checked_add(expected_bytes)
-            .ok_or("complete WAV file size overflow")?;
+        let expected_bytes = prefix_bytes(identity.channels, identity.expected_frames)?;
+        let trailer = self.rebuild_calibration_trailer()?;
         let mut reader = CancellableReader {
             inner: &mut self.wav,
             cancelled,
         };
-        let actual_length = reader
-            .seek(SeekFrom::End(0))
-            .map_err(|error| error.to_string())?;
-        if actual_length != expected_length {
-            return Err("complete WAV length differs from its saved identity".into());
-        }
+        verify_capture_wav_trailer(&mut reader, identity.header_bytes, expected_bytes, &trailer)?;
         let (info, sha256) =
             crate::wav_validation::validate_wav_and_hash(&mut reader, identity.sample_rate)
                 .map_err(|error| error.to_string())?;
@@ -1325,11 +1328,14 @@ impl DevelopRecovery {
             channels: source_identity.channels,
             expected_frames: prefix.digest.frames,
         };
-        let header = spec.pcm16_finished_header()?;
+        let mut header = spec.pcm16_finished_header()?;
         let pcm_bytes = prefix_bytes(spec.channels, prefix.digest.frames)?;
-        let expected_bytes = (header.len() as u64)
-            .checked_add(pcm_bytes)
-            .ok_or("copy size overflow")?;
+        let trailer = self.rebuild_calibration_trailer()?;
+        let header_bytes = header.len() as u64;
+        if !trailer.is_empty() {
+            let riff_size = checked_riff_size(header_bytes, pcm_bytes, trailer.len() as u64)?;
+            header[4..8].copy_from_slice(&riff_size.to_le_bytes());
+        }
         check_copy_cancellation(cancelled)?;
         let source = AnchoredDirectory::open(run_audio_dir).map_err(|error| error.to_string())?;
         if source.identity() != &source_identity.directory_identity
@@ -1421,22 +1427,18 @@ impl DevelopRecovery {
                 .map_err(|error| error.to_string())?;
             self.transfer_confirmed_prefix(&report.prefix, staged.as_file_mut(), cancelled)?;
             staged
+                .write_all(&trailer)
+                .map_err(|error| error.to_string())?;
+            staged
                 .as_file()
                 .sync_all()
                 .map_err(|error| error.to_string())?;
-            if staged
-                .as_file()
-                .metadata()
-                .map_err(|error| error.to_string())?
-                .len()
-                != expected_bytes
-            {
-                return Err("recovery copy length differs from its expected PCM16 geometry".into());
-            }
             let mut reader = CancellableReader {
                 inner: staged.as_file_mut(),
                 cancelled,
             };
+            let expected_bytes =
+                verify_capture_wav_trailer(&mut reader, header_bytes, pcm_bytes, &trailer)?;
             let (wav, hash) =
                 crate::wav_validation::validate_wav_and_hash(&mut reader, spec.sample_rate)
                     .map_err(|error| error.to_string())?;
@@ -1491,6 +1493,24 @@ impl DevelopRecovery {
             )
         })?;
         Ok(report)
+    }
+
+    fn rebuild_calibration_trailer(&self) -> Result<Vec<u8>, String> {
+        let identity = &self.snapshot.identity;
+        if identity.trailer_bytes == 0 {
+            return Ok(Vec::new());
+        }
+        // scan_journal authenticated Prepared.context against the accepted identity.
+        let trailer = build_capture_metadata(
+            &identity.source_channels,
+            &self.snapshot.context["calibration"],
+        )?
+        .encode_info_list_chunk()
+        .map_err(|error| error.to_string())?;
+        if trailer.len() as u64 != identity.trailer_bytes {
+            return Err("rebuilt calibration trailer length differs from its saved identity".into());
+        }
+        Ok(trailer)
     }
 
     fn confirmed_prefix(&self) -> Result<DevelopConfirmedPrefix, String> {
@@ -1548,6 +1568,46 @@ impl DevelopRecovery {
         }
         check_copy_cancellation(cancelled)
     }
+}
+
+/// Verify the exact file length and the bytes after the PCM payload on the held WAV.
+/// Pair this with structural validation and PCM digest verification.
+pub fn verify_capture_wav_trailer(
+    reader: &mut (impl Read + Seek),
+    header_bytes: u64,
+    data_bytes: u64,
+    expected: &[u8],
+) -> Result<u64, String> {
+    let data_end = header_bytes
+        .checked_add(data_bytes)
+        .ok_or("WAV payload end overflow")?;
+    let file_size = data_end
+        .checked_add(expected.len() as u64)
+        .ok_or("WAV file size overflow")?;
+    let initial = reader.stream_position().map_err(|error| error.to_string())?;
+    let result = (|| {
+        if reader.seek(SeekFrom::End(0))? != file_size {
+            return Err(io::Error::other("WAV length differs from its saved identity"));
+        }
+        if !expected.is_empty() {
+            reader.seek(SeekFrom::Start(data_end))?;
+            let mut buffer = [0; 8192];
+            for chunk in expected.chunks(buffer.len()) {
+                let actual = &mut buffer[..chunk.len()];
+                reader.read_exact(actual)?;
+                if actual != chunk {
+                    return Err(io::Error::other(
+                        "WAV calibration trailer differs from frozen capture evidence",
+                    ));
+                }
+            }
+        }
+        Ok(file_size)
+    })();
+    reader
+        .seek(SeekFrom::Start(initial))
+        .map_err(|error| error.to_string())?;
+    result.map_err(|error| error.to_string())
 }
 
 #[derive(Debug)]
@@ -1616,6 +1676,7 @@ mod tests {
                 expected_frames: 6,
             },
             source_channels: vec![4, 0],
+            calibration_trailer: Vec::new(),
             context: json!({"config":{"id":run},"workorder":{"id":"w"}}),
         }
     }
@@ -1635,13 +1696,179 @@ mod tests {
     }
 
     fn bound_writer(path: &Path, leaf: &str, run: &str, first: u64) -> DevelopAudioWriter {
-        let mut writer = DevelopAudioWriter::create(path, leaf, spec(run), 4096).unwrap();
+        bound_writer_with_spec(path, leaf, spec(run), first)
+    }
+
+    fn bound_writer_with_spec(
+        path: &Path,
+        leaf: &str,
+        spec: DevelopAudioSpec,
+        first: u64,
+    ) -> DevelopAudioWriter {
+        let mut writer = DevelopAudioWriter::create(path, leaf, spec, 4096).unwrap();
         let identity = writer.identity().clone();
         writer.activate(&identity).unwrap();
         writer
             .bind_window(first, json!({"clock":"diagnostic"}))
             .unwrap();
         writer
+    }
+
+    fn calibrated_spec() -> DevelopAudioSpec {
+        let mut spec = spec("run-calibrated");
+        spec.context["calibration"] = json!({
+            "hardware_id": 3, "calibration_revision": 4,
+            "channels": [[0, false, 0, null], [4, true, 1, 94.0]],
+            "channel_standard_spls": [[4, 94.0]],
+        });
+        let metadata =
+            build_capture_metadata(&spec.source_channels, &spec.context["calibration"]).unwrap();
+        spec.calibration_trailer = metadata.encode_info_list_chunk().unwrap();
+        spec
+    }
+
+    fn assert_calibrated_wav(bytes: &[u8], frames: u64, expected_trailer: &[u8]) -> [u8; 32] {
+        use crate::{
+            playback_wav::WavStream, wav_calibration_metadata::read_from_reader,
+            wav_validation::validate_wav_and_hash,
+        };
+        let end = 44 + frames as usize * 4;
+        assert_eq!(&bytes[end..], expected_trailer);
+        assert_eq!(
+            u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize + 8,
+            bytes.len()
+        );
+        let channels = read_from_reader(&mut Cursor::new(bytes))
+            .unwrap()
+            .unwrap()
+            .recorded_channels;
+        assert_eq!(channels.len(), 2);
+        let (first, second) = (&channels[0], &channels[1]);
+        assert_eq!(
+            (first.wav_channel_index, first.physical_input_channel),
+            (0, Some(4))
+        );
+        assert!(first.calibrated);
+        assert_eq!(first.v2pa_factor, Some(20e-6 * 10.0_f64.powf(94.0 / 20.0)));
+        assert_eq!(first.standard_spl, Some(94.0));
+        assert_eq!(
+            (second.wav_channel_index, second.physical_input_channel),
+            (1, Some(0))
+        );
+        assert!(!second.calibrated);
+        assert_eq!((second.v2pa_factor, second.standard_spl), (None, None));
+        let (info, digest) = validate_wav_and_hash(&mut Cursor::new(bytes), 48_000).unwrap();
+        assert_eq!(info.frames, frames);
+        assert_eq!(
+            WavStream::open(Cursor::new(bytes)).unwrap().info().frames,
+            frames
+        );
+        assert_eq!(digest, <[u8; 32]>::from(Sha256::digest(&bytes[44..end])));
+        digest
+    }
+
+    #[test]
+    fn restart_rebuilds_calibration_for_a_checkpoint_with_no_trailer_on_disk() {
+        let (_temp, directory) = directory();
+        let spec = calibrated_spec();
+        let expected_trailer = spec.calibration_trailer.clone();
+        let mut writer = bound_writer_with_spec(&directory, "CAL00001.WAV", spec, 99);
+        let identity = writer.identity().clone();
+        writer
+            .append_projected(chunk(99, &[0.5, -0.5, 1.0, -1.0]), &|| false)
+            .unwrap();
+        writer.checkpoint().unwrap();
+        drop(writer);
+
+        let original = fs::read(&identity.logical_wav_path).unwrap();
+        assert_eq!(original.len(), 52);
+        let identity = serde_json::from_slice(&serde_json::to_vec(&identity).unwrap()).unwrap();
+        let mut recovery = DevelopRecovery::open(&identity, &|| false).unwrap();
+        assert!(!recovery.snapshot().sealed);
+        let report = recovery
+            .export_confirmed_prefix(&directory, &|| false, || Ok(()))
+            .unwrap();
+        assert_ne!(report.path, identity.logical_wav_path);
+        assert_eq!(fs::read(&identity.logical_wav_path).unwrap(), original);
+        let copied = fs::read(&report.path).unwrap();
+        assert_eq!(&copied[44..52], &original[44..]);
+        assert_eq!(report.prefix.digest.frames, 2);
+        assert_eq!(
+            assert_calibrated_wav(&copied, 2, &expected_trailer),
+            report.prefix.digest.sha256
+        );
+    }
+
+    #[test]
+    fn sealed_calibration_is_verified_byte_for_byte_after_restart() {
+        let (_temp, directory) = directory();
+        let spec = calibrated_spec();
+        let expected_trailer = spec.calibration_trailer.clone();
+        let mut writer = bound_writer_with_spec(&directory, "CAL00002.WAV", spec, 0);
+        let identity = writer.identity().clone();
+        writer
+            .append_projected(chunk(0, &[0.5, -0.5].repeat(6)), &|| false)
+            .unwrap();
+        let seal = writer.seal_complete().unwrap();
+        assert_eq!(seal.identity.trailer_bytes, expected_trailer.len() as u64);
+        drop(writer);
+
+        let bytes = fs::read(&identity.logical_wav_path).unwrap();
+        assert_eq!(
+            assert_calibrated_wav(&bytes, 6, &expected_trailer),
+            seal.digest.sha256
+        );
+        let mut recovery = DevelopRecovery::open(&identity, &|| false).unwrap();
+        assert_eq!(
+            recovery.verify_complete_wav(&|| false).unwrap(),
+            seal.digest
+        );
+        drop(recovery);
+
+        let field = b"\"standard_spl\":94.0";
+        let offset = bytes
+            .windows(field.len())
+            .position(|window| window == field)
+            .unwrap();
+        let mut file = OpenOptions::new()
+            .write(true)
+            .open(&identity.logical_wav_path)
+            .unwrap();
+        file.seek(SeekFrom::Start((offset + field.len() - 4) as u64))
+            .unwrap();
+        file.write_all(b"84.0").unwrap();
+        file.sync_all().unwrap();
+        drop(file);
+        let mut recovery = DevelopRecovery::open(&identity, &|| false).unwrap();
+        assert_eq!(
+            recovery.verify_confirmed_prefix(&|| false).unwrap().digest,
+            seal.digest
+        );
+        assert!(recovery
+            .verify_complete_wav(&|| false)
+            .unwrap_err()
+            .contains("trailer"));
+    }
+
+    #[test]
+    fn writer_and_recovery_check_projected_riff_size_and_alignment() {
+        let (_temp, directory) = directory();
+        for (frames, trailer) in [
+            (1, vec![0; 1]),
+            ((u64::from(u32::MAX) - 36) / 4, vec![0; 12]),
+        ] {
+            let mut spec = spec("run-invalid");
+            spec.wav.expected_frames = frames;
+            spec.calibration_trailer = trailer;
+            assert!(DevelopAudioWriter::create(&directory, "CAL00003.WAV", spec, 4096).is_err());
+            assert!(!directory.join("CAL00003.WAV").exists());
+        }
+        let writer = bound_writer(&directory, "CAL00004.WAV", "run-geometry", 0);
+        for size in [1, u64::from(u32::MAX) + 1, u64::MAX - 1] {
+            let mut identity = writer.identity().clone();
+            identity.trailer_bytes = size;
+            assert!(check_recovery_identity(&identity).is_err());
+        }
     }
 
     #[test]
@@ -1652,7 +1879,11 @@ mod tests {
             .append_projected(chunk(99, &[-1.0, 1.0, 0.5, -0.5]), &|| false)
             .unwrap();
         writer.checkpoint().unwrap();
-        let identity = writer.identity().clone();
+        let legacy_identity = serde_json::to_string(writer.identity()).unwrap();
+        assert!(!legacy_identity.contains("\"trailer_bytes\""));
+        let identity: DevelopArtifactIdentity = serde_json::from_str(&legacy_identity).unwrap();
+        assert_eq!(identity.trailer_bytes, 0);
+        assert_eq!(serde_json::to_string(&identity).unwrap(), legacy_identity);
         drop(writer);
 
         // Reject an output root carrying a different physical identity.
