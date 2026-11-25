@@ -744,11 +744,24 @@ fn summary_row(metric: Metric, lanes: &[Lane<'_>], checks: &Checks<'_>) -> Value
             })
         });
     let measured = preferred.map(|lane| lane.measured);
-    let actual = measured.and_then(|channel| scalar_for(metric.kind, channel));
+    let actual = measured
+        .and_then(|channel| scalar_for(metric.kind, channel))
+        .filter(|(value, _)| value.is_finite());
+    let scalar = matches!(
+        metric.kind,
+        JudgmentMetric::Spl
+            | JudgmentMetric::SplAverage
+            | JudgmentMetric::Loudness
+            | JudgmentMetric::LoudnessAverage
+    );
+    // A check still determines the outcome, even when it has no displayable scalar.
+    let channel_index = measured
+        .filter(|_| !scalar || actual.is_some())
+        .map(|channel| channel.source_channel);
     row(
         metric.key,
         metric.label,
-        measured.map(|channel| channel.source_channel),
+        channel_index,
         actual,
         preferred.and_then(matching),
     )
@@ -901,12 +914,26 @@ mod tests {
         })
     }
 
+    const CALIBRATION: &str = r#"{"hardware_id":7,"calibration_revision":1,"channels":[[1,true,1,94.0],[3,true,1,94.0]]}"#;
+
     fn measure(envelope: &Value) -> RecordAnalysis {
-        let calibration = r#"{"hardware_id":7,"calibration_revision":1,"channels":[[1,true,1,94.0],[3,true,1,94.0]]}"#;
-        measure_with_calibration(envelope, calibration)
+        measure_with_calibration(envelope, CALIBRATION)
     }
 
     fn measure_with_calibration(envelope: &Value, calibration: &str) -> RecordAnalysis {
+        measure_pcm(envelope, calibration, (0..FRAMES).map(|index| {
+            let phase = TAU * (index % 64) as f64 / 64.0;
+            let vibration = (phase.sin() * 3000.0).round() as i16;
+            let sound = ((3.0 * phase).sin() * 8000.0).round() as i16;
+            [vibration, sound]
+        }))
+    }
+
+    fn measure_pcm(
+        envelope: &Value,
+        calibration: &str,
+        frames: impl Iterator<Item = [i16; 2]>,
+    ) -> RecordAnalysis {
         let facts = RegisteredPcmFacts {
             audio_id: "c00d1400-7c99-42d6-8cf3-7ee579d9377e",
             config_id: CONFIG_ID,
@@ -930,10 +957,7 @@ mod tests {
         wav.extend(16_u16.to_le_bytes());
         wav.extend(b"data");
         wav.extend(bytes.to_le_bytes());
-        for index in 0..FRAMES {
-            let phase = TAU * (index % 64) as f64 / 64.0;
-            let vibration = (phase.sin() * 3000.0).round() as i16;
-            let sound = ((3.0 * phase).sin() * 8000.0).round() as i16;
+        for [vibration, sound] in frames {
             wav.extend(vibration.to_le_bytes());
             wav.extend(sound.to_le_bytes());
         }
@@ -1004,6 +1028,30 @@ mod tests {
             .as_array()
             .is_some_and(|values| !values.is_empty()));
         assert!(vibration.get("spl").is_none());
+    }
+
+    #[test]
+    fn checked_silence_preserves_the_ng_judgment_without_a_scalar_channel_label() {
+        let envelope = envelope();
+        let analysis = measure_pcm(
+            &envelope,
+            CALIBRATION,
+            std::iter::repeat_n([0; 2], FRAMES as usize),
+        );
+        let sound = &analysis.channels[1];
+        assert!(sound.calibrated);
+        assert!(sound.spl_leq_db.is_none_or(|level| level == f64::NEG_INFINITY));
+
+        let projected = project(&analysis, CONFIG_ID, &envelope, DURATION).unwrap().unwrap();
+        assert_eq!(projected.judgment, "FAIL");
+        let row = &projected.result["summary_payload"]["rows"][1];
+        assert_eq!(row["item_key"], "spl_average");
+        assert_eq!(row["status"], "NG");
+        assert_eq!(row["constrained"], true);
+        assert_eq!(row["actual_value"], Value::Null);
+        assert_eq!(row["actual_display"], "--");
+        assert_eq!(row["channel_index"], Value::Null);
+        assert_eq!(row["channel_label"], "--");
     }
 
     #[test]
