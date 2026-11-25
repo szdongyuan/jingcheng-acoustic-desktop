@@ -15,6 +15,32 @@ struct JobPause {
     resume: mpsc::Receiver<()>,
 }
 
+impl JobPause {
+    fn hold(self) {
+        let _ = self.entered.send(());
+        assert!(
+            !matches!(self.resume.recv_timeout(DEADLINE), Err(mpsc::RecvTimeoutError::Timeout)),
+            "test never released the worker"
+        );
+    }
+}
+
+static AFTER_FIRST_ARCHIVE_COMMIT: Mutex<Option<(PathBuf, JobPause)>> = Mutex::new(None);
+
+pub(super) fn hold_after_first_archive_commit(db_path: &Path) {
+    let pause = {
+        let mut barrier = AFTER_FIRST_ARCHIVE_COMMIT.lock().unwrap();
+        if barrier.as_ref().is_some_and(|(path, _)| path == db_path) {
+            barrier.take()
+        } else {
+            None
+        }
+    };
+    if let Some((_, pause)) = pause {
+        pause.hold();
+    }
+}
+
 type PendingPauses = Arc<Mutex<VecDeque<JobPause>>>;
 thread_local! {
     static PAUSES: RefCell<Option<PendingPauses>> = const { RefCell::new(None) };
@@ -31,14 +57,7 @@ pub(super) fn hold_scheduled_work<P>(run: impl FnOnce(P) + Send) -> impl FnOnce(
     });
     move |permit| {
         if let Some(pause) = pause {
-            let _ = pause.entered.send(());
-            assert!(
-                !matches!(
-                    pause.resume.recv_timeout(DEADLINE),
-                    Err(mpsc::RecvTimeoutError::Timeout)
-                ),
-                "test never released the worker"
-            );
+            pause.hold();
         }
         run(permit);
     }
@@ -106,10 +125,7 @@ impl RpcHarness {
         let worker_pauses = Arc::clone(&pauses);
         let resources = Arc::new(RuntimeResources::default());
         let server_resources = Arc::clone(&resources);
-        let backend = Backend {
-            db_path: db_path.to_owned(),
-            user: None,
-        };
+        let backend = Backend::new(db_path.to_owned());
         let server = thread::spawn(move || {
             PAUSES.with(|p| *p.borrow_mut() = Some(worker_pauses));
             let output = shared_output(ReplyWriter {
@@ -1974,6 +1990,88 @@ fn armed_archive_delete_rejects_active_capture_and_yields_to_a_new_capture() {
     assert_eq!(rpc.finish(job)["unattempted_run_ids"], ids);
     drop(capture);
     assert_eq!(rpc.ok("runs.archive_delete", request)["not_found_run_ids"], ids);
+}
+
+fn seed_completed_archive_run(db: &Path, index: u32) -> (String, [PathBuf; 2]) {
+    use jingchen_backend::wav_store::{FinishMode, WavSpec, WavStore};
+    use rusqlite::params;
+
+    let uuid = |suffix| format!("12345678-1234-4321-8234-{suffix:012}");
+    let run_id = uuid(index);
+    let audio_id = uuid(100 + index);
+    let attempt_id = uuid(200 + index);
+    let data = db.parent().unwrap();
+    let audio_dir = data.join("run_audio");
+    std::fs::create_dir_all(&audio_dir).unwrap();
+    let wav_path = audio_dir.join(format!("{run_id}.wav"));
+    let mut wav = WavStore::create_new(&wav_path, WavSpec {
+        sample_rate: 8000, channels: 1, expected_frames: 8,
+    }).unwrap();
+    wav.append(&[index as f32 / 10.0; 8]).unwrap();
+    assert!(wav.finish(FinishMode::Complete).error.is_none());
+    drop(wav);
+    let byte_size = std::fs::metadata(&wav_path).unwrap().len();
+
+    let artifact = develop_analysis_artifacts::publish(db, &attempt_id, "PASS", &json!({
+        "displayed_config_id": 1, "analysis_window": [0.0, 0.001],
+        "summary_payload": {"overall_status":"pass"}, "chart_payload": {},
+    }), &|| false).unwrap();
+    let reference = artifact.reference_json().to_owned();
+    let file = serde_json::from_str::<Value>(&reference).unwrap();
+    let result_path = data.join("run_results").join(file["artifact_file"].as_str().unwrap());
+    drop(artifact);
+
+    let conn = Connection::open(db).unwrap();
+    conn.execute_batch("PRAGMA foreign_keys = ON").unwrap();
+    let time = "2026-01-01T01:00:00.000000Z";
+    conn.execute("INSERT INTO run(run_id,ingress_kind,trigger_source,config_id,hardware_id,
+        causal_revision,config_snapshot_json,hardware_snapshot_json,calibration_snapshot_json,
+        state,judgment,judgment_source,judged_at,terminal_code,accepted_at,terminal_at,updated_at)
+        VALUES (?1,'CAPTURED','MANUAL',1,1,3,'{}','{}','{}','SUCCEEDED','PASS','AUTOMATIC',?2,'COMPLETED',?2,?2,?2)",
+        params![run_id, time]).unwrap();
+    conn.execute("INSERT INTO audio VALUES (?1,?2,?3,'CAPTURED_AUDIO',?3,1,?4,'WAV_IEEE_FLOAT',8000,1,8,1,?5,?6,?6)",
+        params![audio_id, uuid(300 + index), run_id, wav_path.to_str().unwrap(), byte_size, time]).unwrap();
+    conn.execute("INSERT INTO analysis_attempt VALUES (?1,?2,?3,'INITIAL','SUCCEEDED','PASS',?4,NULL,NULL,?5,?5,?5,?5)",
+        params![attempt_id, run_id, audio_id, reference, time]).unwrap();
+    (run_id, [wav_path, result_path])
+}
+
+#[test]
+fn archive_delete_stops_between_committed_runs_when_resident_capture_starts() {
+    let fixture = Fixture::new(true);
+    let db_path = fixture.data_dir.join("run_v2.db");
+    develop_capture_store::ensure_initialized(&db_path).unwrap();
+    let (first, first_files) = seed_completed_archive_run(&db_path, 1);
+    let (second, second_files) = seed_completed_archive_run(&db_path, 2);
+    let second_bytes = second_files.each_ref().map(|path| std::fs::read(path).unwrap());
+    let mut rpc = fixture.rpc();
+    #[cfg(feature = "production-audio")]
+    let _arm = rpc.resources.begin(Work::DevelopArm).unwrap();
+    let (entered, at_commit) = mpsc::channel();
+    let (resume, wait) = mpsc::channel();
+    assert!(AFTER_FIRST_ARCHIVE_COMMIT.lock().unwrap().replace((
+        db_path.clone(), JobPause { entered, resume: wait },
+    )).is_none());
+    let id = rpc.dispatch("runs.archive_delete", json!({"run_ids":[first, second]}));
+    at_commit.recv_timeout(DEADLINE).expect("first archive item did not commit");
+    let capture = rpc.resources.begin(Work::ResidentCapture).unwrap();
+    drop(resume);
+    let report = rpc.result(id);
+    assert_eq!(report["deleted_run_ids"], json!([first]));
+    assert_eq!(report["unattempted_run_ids"], json!([second]));
+    assert_eq!(report["items"].as_array().unwrap().len(), 1);
+    assert_eq!(report["items"][0]["database_committed"], true);
+    drop(capture);
+
+    let db = Connection::open(&db_path).unwrap();
+    for table in ["run", "audio", "analysis_attempt"] {
+        let run_ids = db.prepare(&format!("SELECT run_id FROM {table}"))
+            .unwrap().query_map([], |row| row.get::<_, String>(0))
+            .unwrap().collect::<Result<Vec<_>, _>>().unwrap();
+        assert_eq!(run_ids, [second.as_str()], "{table}");
+    }
+    assert!(first_files.iter().all(|path| !path.exists()));
+    assert_eq!(second_files.each_ref().map(|path| std::fs::read(path).unwrap()), second_bytes);
 }
 
 #[cfg(feature = "production-audio")]

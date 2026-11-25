@@ -415,15 +415,16 @@ fn call_with_session_gate(backend: &mut Backend, gate: &Mutex<DeviceWriteGate>, 
     if !matches!(method, "auth.login" | "auth.logout") { return backend.call(method, params); }
     let mut guard = match gate.lock() {
         Ok(guard) => guard,
-        Err(_) => { backend.user = None; return Err(("SESSION_ERROR", "硬件写入门禁异常".into())); }
+        Err(_) => { backend.clear_session(); return Err(("SESSION_ERROR", "硬件写入门禁异常".into())); }
     };
-    if let Err(error) = guard.revoke_session() { backend.user = None; return Err(error); }
+    if let Err(error) = guard.revoke_session() { backend.clear_session(); return Err(error); }
     backend.call(method, params)
 }
 
 struct Backend {
     db_path: PathBuf,
     user: Option<(String, String)>,
+    direct_operator: bool,
 }
 
 fn detect_develop_configuration(db_path: &Path) -> Result<bool, String> {
@@ -432,6 +433,15 @@ fn detect_develop_configuration(db_path: &Path) -> Result<bool, String> {
 }
 
 impl Backend {
+    fn new(db_path: PathBuf) -> Self {
+        Self { db_path, user: None, direct_operator: false }
+    }
+
+    fn clear_session(&mut self) {
+        self.user = None;
+        self.direct_operator = false;
+    }
+
     fn database_status(&self) -> Value {
         match detect_develop_configuration(&self.db_path) {
             Ok(true) => json!({"path":self.db_path.to_string_lossy(),"ready":true,"schema":"develop"}),
@@ -443,7 +453,7 @@ impl Backend {
     fn call(&mut self, method: &str, params: &Value) -> Result<Value, (&'static str, String)> {
         match method {
             "system.shutdown" => Ok(json!({"ok":true})),
-            "auth.logout" => { self.user = None; Ok(json!({"ok":true})) }
+            "auth.logout" => { self.clear_session(); Ok(json!({"ok":true})) }
             "auth.login" => self.login(params),
             "test.config_choices" | "test.restore_config_selection" => {
                 match self.user.as_ref().map(|(_, role)| role.as_str()) {
@@ -518,18 +528,7 @@ impl Backend {
                 hardware_assets::binding_snapshot(&mut db, id, &machine)
             }
             "users.list" | "users.add" | "users.delete" | "auth.change_password" => {
-                let (username, role) = self.user.as_ref().ok_or(("UNAUTHENTICATED", "请先登录".into()))?;
-                if method.starts_with("users.") && role != "管理员" {
-                    return Err(("FORBIDDEN", "当前用户没有管理用户的权限".into()));
-                }
-                let mut db = database::open_configuration(&self.db_path, method == "users.list")
-                    .map_err(|e| ("DATABASE_ERROR", e))?;
-                let mac = if matches!(method, "users.add" | "auth.change_password") {
-                    auth::mac_address().map_err(|e| ("AUTH_DEVICE_ERROR", e))?
-                } else {
-                    String::new()
-                };
-                users::call(&mut db, username, role, method, params, &mac)
+                self.call_user_operation(method, params, auth::mac_address)
             }
             "devices.rename" | "devices.delete" | "devices.set_channel_enabled" | "devices.set_calibration" => {
                 match self.user.as_ref().map(|(_, role)| role.as_str()) {
@@ -597,9 +596,32 @@ impl Backend {
         }
     }
 
+    fn call_user_operation(
+        &self,
+        method: &str,
+        params: &Value,
+        mac_address: impl FnOnce() -> Result<String, String>,
+    ) -> Result<Value, (&'static str, String)> {
+        let (username, role) = self.user.as_ref().ok_or(("UNAUTHENTICATED", "请先登录".into()))?;
+        if method == "auth.change_password" && self.direct_operator {
+            return Err(("FORBIDDEN", "当前操作员会话未绑定数据库账号，不能修改密码".into()));
+        }
+        if method.starts_with("users.") && role != "管理员" {
+            return Err(("FORBIDDEN", "当前用户没有管理用户的权限".into()));
+        }
+        let mut db = database::open_configuration(&self.db_path, method == "users.list")
+            .map_err(|e| ("DATABASE_ERROR", e))?;
+        let mac = if matches!(method, "users.add" | "auth.change_password") {
+            mac_address().map_err(|e| ("AUTH_DEVICE_ERROR", e))?
+        } else {
+            String::new()
+        };
+        users::call(&mut db, username, role, method, params, &mac)
+    }
+
     fn login(&mut self, params: &Value) -> Result<Value, (&'static str, String)> {
         // A failed login must never leave a previous session active.
-        self.user = None;
+        self.clear_session();
         let username = params.get("username").and_then(Value::as_str).unwrap_or("").trim();
         let password = params.get("password").and_then(Value::as_str).unwrap_or("").trim();
         let requested_role = params.get("role").and_then(Value::as_str).unwrap_or("");
@@ -612,6 +634,7 @@ impl Backend {
         if stored_role == "Operator" && username.is_empty() && password.is_empty() {
             let _db = database::open_configuration(&self.db_path, true).map_err(|e| ("DATABASE_ERROR", e))?;
             self.user = Some(("操作员".to_string(), "操作员".to_string()));
+            self.direct_operator = true;
             return Ok(json!({"username":"操作员","role":"操作员"}));
         }
         if username.is_empty() || password.is_empty() {
@@ -787,7 +810,7 @@ mod tests {
             CREATE TABLE channel_config_table(channel_config_id INTEGER,config_id INTEGER,channel_index INTEGER);
             CREATE TABLE test_config_ai_binding_table(config_id INTEGER);
             CREATE TABLE users_table(user_name TEXT,access_level TEXT,password TEXT);").unwrap();
-        (temp, Backend { db_path, user: None }, db)
+        (temp, Backend::new(db_path), db)
     }
 
     #[test]
@@ -814,10 +837,50 @@ mod tests {
     }
 
     #[test]
+    fn direct_operator_password_change_is_forbidden_even_for_a_matching_database_user() {
+        let (temp, mut backend, db) = login_fixture();
+        let request = json!({"old_password":"old","new_password":"new"});
+        let forbidden = ("FORBIDDEN", "当前操作员会话未绑定数据库账号，不能修改密码".into());
+        for account_exists in [false, true] {
+            if account_exists {
+                db.execute("INSERT INTO users_table VALUES('操作员','Operator','unchanged')", []).unwrap();
+            }
+            backend.call("auth.login", &json!({"role":"Operator"})).unwrap();
+            assert_eq!(backend.call("auth.change_password", &request), Err(forbidden.clone()));
+        }
+        let saved_hash: String = db.query_row("SELECT password FROM users_table", [], |row| row.get(0)).unwrap();
+        assert_eq!(saved_hash, "unchanged");
+
+        let configured_path = std::mem::replace(&mut backend.db_path, temp.path().join("unavailable.db"));
+        assert_eq!(backend.call("auth.change_password", &request), Err(forbidden));
+        backend.call("auth.logout", &json!({})).unwrap();
+        assert!(!backend.direct_operator);
+        assert_eq!(backend.call("auth.change_password", &request).unwrap_err().0, "UNAUTHENTICATED");
+
+        backend.db_path = configured_path;
+        backend.call("auth.login", &json!({"role":"Operator"})).unwrap();
+        assert!(backend.call("auth.login", &json!({"role":"invalid"})).is_err());
+        assert!(!backend.direct_operator);
+        assert!(backend.user.is_none());
+    }
+
+    #[test]
+    fn direct_operator_password_change_does_not_depend_on_mac_lookup() {
+        let (_temp, mut backend, _) = login_fixture();
+        backend.call("auth.login", &json!({"role":"操作员"})).unwrap();
+        let request = json!({"old_password":"old","new_password":"new"});
+        let mac = || Err("no eligible adapters".to_owned());
+        assert_eq!(
+            backend.call_user_operation("auth.change_password", &request, mac).unwrap_err().0,
+            "FORBIDDEN"
+        );
+    }
+
+    #[test]
     fn direct_operator_login_still_requires_a_readable_configuration_database() {
         let temp = tempfile::tempdir().unwrap();
         let db_path = temp.path().join("settings.db");
-        let mut backend = Backend { db_path: db_path.clone(), user: None };
+        let mut backend = Backend::new(db_path.clone());
         for corrupt in [false, true] {
             if corrupt {
                 std::fs::write(&db_path, b"not a SQLite database").unwrap();
@@ -862,6 +925,23 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn credentialed_operator_password_change_remains_available_after_direct_login() {
+        let (_temp, mut backend, db) = login_fixture();
+        db.execute_batch("ALTER TABLE users_table ADD COLUMN user_updated_time TEXT").unwrap();
+        let mac = auth::mac_address().unwrap();
+        let old_hash = auth::legacy_hash(&mac, "操作员", "old");
+        db.execute("INSERT INTO users_table (user_name,access_level,password) VALUES('操作员','Operator',?1)", [old_hash]).unwrap();
+        let request = json!({"old_password":"old","new_password":"new"});
+        backend.call("auth.login", &json!({"role":"Operator"})).unwrap();
+        assert_eq!(backend.call("auth.change_password", &request).unwrap_err().0, "FORBIDDEN");
+        backend.call("auth.login", &json!({"role":"Operator","username":"操作员","password":"old"})).unwrap();
+        assert_eq!(backend.call("auth.change_password", &request).unwrap(), json!({"updated":true}));
+        let saved_hash: String = db.query_row("SELECT password FROM users_table", [], |row| row.get(0)).unwrap();
+        assert_eq!(saved_hash, auth::legacy_hash(&mac, "操作员", "new"));
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn a_short_response_lock_does_not_cancel_a_history_read() {
         let gate = Mutex::new(DeviceWriteGate::new().unwrap());
         let mut response_guard = gate.lock().unwrap();
@@ -876,8 +956,8 @@ mod tests {
     #[test]
     fn factory_arm_waits_for_review_output_before_acquiring_capture_resources() {
         let backend = Backend {
-            db_path: "unused.sqlite".into(),
             user: Some(("fixture".into(), "操作员".into())),
+            ..Backend::new("unused.sqlite".into())
         };
         let resources = Arc::new(RuntimeResources::default());
         let mut factory = factory_rpc::FactoryController::default();
@@ -1112,7 +1192,7 @@ mod tests {
 
     #[test]
     fn business_methods_require_authentication_and_enforce_operator_permissions() {
-        let mut backend = Backend { db_path: PathBuf::from("missing.db"), user: None };
+        let mut backend = Backend::new("missing.db".into());
         assert_eq!(backend.call("records.list", &json!({})).unwrap_err().0, "UNAUTHENTICATED");
         backend.user = Some(("operator".into(), "操作员".into()));
         for method in ["records.list", "records.models", "config.list", "config.get", "devices.list"] {
@@ -1125,7 +1205,7 @@ mod tests {
     #[test]
     fn test_config_choices_allow_only_logged_in_test_roles() {
         for method in ["test.config_choices", "test.restore_config_selection"] {
-            let mut backend = Backend { db_path: PathBuf::from("missing.db"), user: None };
+            let mut backend = Backend::new("missing.db".into());
             assert_eq!(backend.call(method, &json!({})).unwrap_err().0, "UNAUTHENTICATED");
             for role in ["管理员", "工程师", "操作员"] {
                 backend.user = Some(("user".into(), role.into()));
@@ -1140,7 +1220,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn config_check_accepts_the_exact_selection_id_for_test_roles() {
-        let mut backend = Backend { db_path: PathBuf::new(), user: None };
+        let mut backend = Backend::new(PathBuf::new());
         let params = json!({"config_id":"9007199254740993"});
         assert_eq!(config_check_request(&backend, &params).unwrap_err().0, "UNAUTHENTICATED");
         backend.user = Some(("test".into(), "操作员".into()));
@@ -1150,7 +1230,7 @@ mod tests {
 
     #[test]
     fn config_writes_require_an_engineer_or_administrator_before_accessing_the_database() {
-        let mut backend = Backend { db_path: PathBuf::from("missing.db"), user: None };
+        let mut backend = Backend::new("missing.db".into());
         for method in ["config.create", "config.rename", "config.update_timing"] {
             assert_eq!(backend.call(method, &json!({"config_id":1,"config_name":"test"})).unwrap_err().0, "UNAUTHENTICATED");
         }
@@ -1173,7 +1253,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let target = dir.path().join("config.DY");
         let params = json!({"config_id":7,"target_path":target});
-        let mut backend = Backend { db_path: PathBuf::from("missing.db"), user: None };
+        let mut backend = Backend::new("missing.db".into());
         assert_eq!(config_export_request(&backend, &params).unwrap_err().0, "UNAUTHENTICATED");
         for role in ["操作员", "unexpected"] {
             backend.user = Some(("user".into(), role.into()));
@@ -1190,7 +1270,7 @@ mod tests {
 
     #[test]
     fn deletion_requires_an_engineer_or_administrator() {
-        let mut backend = Backend { db_path: PathBuf::from("missing.db"), user: None };
+        let mut backend = Backend::new("missing.db".into());
         assert_eq!(authorize_record_maintenance(&backend).unwrap_err().0, "UNAUTHENTICATED");
         for role in ["操作员", "unexpected"] {
             backend.user = Some(("user".into(), role.into()));
@@ -1234,7 +1314,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn hardware_scan_requires_engineer_or_administrator_and_an_allowed_host() {
-        let mut backend = Backend { db_path: PathBuf::from("missing.db"), user: None };
+        let mut backend = Backend::new("missing.db".into());
         assert_eq!(device_request(&backend, &json!({"host":"Wasapi"})).unwrap_err().0, "UNAUTHENTICATED");
         backend.user = Some(("operator".into(), "操作员".into()));
         assert_eq!(device_request(&backend, &json!({"host":"Wasapi"})).unwrap_err().0, "FORBIDDEN");
@@ -1248,7 +1328,8 @@ mod tests {
     #[test]
     fn logout_failed_login_and_shutdown_revoke_pending_device_writes() {
         let gate = Mutex::new(DeviceWriteGate::new().unwrap());
-        let mut backend = Backend { db_path: PathBuf::from("missing.db"), user: Some(("engineer".into(), "工程师".into())) };
+        let mut backend = Backend::new("missing.db".into());
+        backend.user = Some(("engineer".into(), "工程师".into()));
         let before_logout = device_write_epoch(&gate).unwrap();
         call_with_session_gate(&mut backend, &gate, "auth.logout", &json!({})).unwrap();
         assert_eq!(device_write_guard(&gate, before_logout).unwrap_err().0, "AUTH_SESSION_CHANGED");
@@ -1267,7 +1348,8 @@ mod tests {
     fn a_golden_file_picker_cannot_cross_a_login_epoch() {
         let gate = Mutex::new(DeviceWriteGate::new().unwrap());
         let replacement = Mutex::new(DeviceWriteGate::new().unwrap());
-        let mut backend = Backend { db_path: PathBuf::from("missing.db"), user: Some(("engineer".into(), "工程师".into())) };
+        let mut backend = Backend::new("missing.db".into());
+        backend.user = Some(("engineer".into(), "工程师".into()));
         assert!(golden_rpc::authorize(&backend).is_ok());
         let (_, previous) = config_picker_ticket(&gate).unwrap();
         {
@@ -1303,7 +1385,8 @@ mod tests {
         let (logout_tx, logout_rx) = mpsc::channel();
         let logout_gate = gate.clone();
         let logout = thread::spawn(move || {
-            let mut backend = Backend { db_path: PathBuf::from("missing.db"), user: Some(("engineer".into(), "工程师".into())) };
+            let mut backend = Backend::new("missing.db".into());
+            backend.user = Some(("engineer".into(), "工程师".into()));
             let result = call_with_session_gate(&mut backend, &logout_gate, "auth.logout", &json!({}));
             logout_tx.send(result.is_ok()).unwrap();
         });
@@ -1324,7 +1407,8 @@ mod tests {
         assert_eq!(validate_binding_revision(&gate, &token).unwrap(), (0, revision));
         let next_process = Mutex::new(DeviceWriteGate::new().unwrap());
         assert_eq!(validate_binding_revision(&next_process, &token).unwrap_err().0, "STALE_BINDING_CONFIRMATION");
-        let mut backend = Backend { db_path: PathBuf::from("missing.db"), user: Some(("engineer".into(), "工程师".into())) };
+        let mut backend = Backend::new("missing.db".into());
+        backend.user = Some(("engineer".into(), "工程师".into()));
         call_with_session_gate(&mut backend, &gate, "auth.logout", &json!({})).unwrap();
         assert_eq!(validate_binding_revision(&gate, &token).unwrap_err().0, "STALE_BINDING_CONFIRMATION");
     }
@@ -2633,7 +2717,7 @@ impl WindowsRpcContext {
 fn main() {
     #[cfg(windows)]
     jingchen_backend::offline_dsp::enter_child_mode_if_requested();
-    let backend = Backend { db_path: database::configured_path(), user: None };
+    let backend = Backend::new(database::configured_path());
     let output = shared_output(io::stdout());
     let resources = Arc::new(RuntimeResources::default());
     #[cfg(windows)]

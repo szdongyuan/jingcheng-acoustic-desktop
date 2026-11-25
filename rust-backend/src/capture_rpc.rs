@@ -3752,8 +3752,8 @@ mod tests {
             .execute_batch("CREATE TABLE test_config_table(config_id INTEGER PRIMARY KEY)")
             .unwrap();
         let backend = Backend {
-            db_path: database.path().to_path_buf(),
             user: Some(("fixture".into(), "操作员".into())),
+            ..Backend::new(database.path().to_path_buf())
         };
         let resources = Arc::new(RuntimeResources::default());
         let query = |recording: &mut RecordingController, scan_id: &str| {
@@ -3879,8 +3879,8 @@ mod tests {
     fn live_current_updates_without_an_audio_snapshot_and_ends_with_capture() {
         let resources = Arc::new(RuntimeResources::default());
         let backend = Backend {
-            db_path: "unused.sqlite".into(),
             user: Some(("fixture".into(), "操作员".into())),
+            ..Backend::new("unused.sqlite".into())
         };
         let job = Arc::new(Job::new("3".into(), 1, CaptureStart::Manual));
         job.state().phase = "capturing";
@@ -3926,8 +3926,8 @@ mod tests {
     fn a_committed_job_exposes_current_while_analysis_is_queued() {
         let resources = Arc::new(RuntimeResources::default());
         let backend = Backend {
-            db_path: "unused.sqlite".into(),
             user: Some(("fixture".into(), "操作员".into())),
+            ..Backend::new("unused.sqlite".into())
         };
         let job = Arc::new(Job::new("3".into(), 1, CaptureStart::Manual));
         assert!(!job.current.start(Err("电流表未连接".into()), None));
@@ -3961,8 +3961,8 @@ mod tests {
         let resources = Arc::new(RuntimeResources::default());
         let before_capture = || panic!("query must not prepare to acquire the audio device");
         let backend = Backend {
-            db_path: "unused.sqlite".into(),
             user: Some(("fixture".into(), "操作员".into())),
+            ..Backend::new("unused.sqlite".into())
         };
         let job = Arc::new(Job::new(
             "3".into(),
@@ -4105,8 +4105,8 @@ mod tests {
     fn partial_analysis_status_requires_the_exact_request_and_retires_on_login_change() {
         let resources = Arc::new(RuntimeResources::default());
         let backend = Backend {
-            db_path: "unused.sqlite".into(),
             user: Some(("fixture".into(), "操作员".into())),
+            ..Backend::new("unused.sqlite".into())
         };
         let job = Arc::new(Job::new(
             "55".into(),
@@ -4178,8 +4178,8 @@ mod tests {
     fn manual_start_validates_the_workorder_before_requesting_audio_ownership() {
         let resources = Arc::new(RuntimeResources::default());
         let backend = Backend {
-            db_path: "unused.sqlite".into(),
             user: Some(("fixture".into(), "操作员".into())),
+            ..Backend::new("unused.sqlite".into())
         };
         let mut controller = RecordingController::default();
         let audio_releasing = || Err(("PLAYBACK_STOPPING", "output stream is closing".into()));

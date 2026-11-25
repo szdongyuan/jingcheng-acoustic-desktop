@@ -160,6 +160,10 @@ pub(crate) fn delete_runs(
                         message: "已删除运行记录及关联文件".into(),
                         residual_paths: Vec::new(),
                     });
+                    #[cfg(test)]
+                    if index == 0 {
+                        crate::rpc_dispatch_tests::hold_after_first_archive_commit(db_path);
+                    }
                 } else {
                     report.partial_run_ids.push(run_id.clone());
                     report.items.push(DeleteItemOutcome {

@@ -575,8 +575,8 @@ impl Drop for RunDeleteLease<'_> {
 }
 
 impl Lease {
-    /// Drain idle native owners off the dispatcher before opening a host,
-    /// except for develop review sharing the armed station's driver.
+    /// Retire conflicting native owners off the dispatcher. Develop review
+    /// preserves attached residents and leaves all armed sources in place.
     #[cfg(windows)]
     pub(crate) fn prepare_driver(&self) -> Result<(), RpcError> {
         debug_assert!(matches!(
@@ -584,8 +584,10 @@ impl Lease {
             Work::DeviceScan | Work::DeviceChange | Work::Playback | Work::DevelopPlayback
         ));
         #[cfg(feature = "production-audio")]
-        if self.work != Work::DevelopPlayback || !self.resources.is_develop_armed() {
-            self.resources.resident_sources.retire_idle()?;
+        match self.work {
+            Work::DevelopPlayback if self.resources.is_develop_armed() => {}
+            Work::DevelopPlayback => self.resources.resident_sources.retire_unused_bounded()?,
+            _ => self.resources.resident_sources.retire_idle()?,
         }
         Ok(())
     }
