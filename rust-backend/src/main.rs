@@ -663,6 +663,27 @@ fn save_config_name(db_path: &std::path::Path, method: &str, params: &Value)
     }
 }
 
+fn pin_database_status_schema(database: &mut Value, develop_configuration: bool) {
+    let Some(database) = database.as_object_mut() else { return; };
+    // A cached status may have been pinned to an earlier session already.
+    let live_is_develop = database.get("live_schema").or_else(|| database.get("schema"))
+        .and_then(Value::as_str) == Some("develop");
+    if develop_configuration {
+        database.insert("schema".into(), json!("develop"));
+    } else {
+        database.remove("schema");
+    }
+    if database.get("ready").and_then(Value::as_bool) == Some(true)
+        && live_is_develop != develop_configuration
+    {
+        database.insert("schema_mismatch".into(), json!(true));
+        database.insert("live_schema".into(), json!(if live_is_develop { "develop" } else { "legacy" }));
+    } else {
+        database.remove("schema_mismatch");
+        database.remove("live_schema");
+    }
+}
+
 fn system_status(
     database: Value,
     capture_holds_resources: bool,
@@ -5421,6 +5442,9 @@ fn serve(
                         Err(("CAPTURE_BUSY", _)) if method == "system.status" => {
                             let mut database = last_database_status.clone().unwrap_or_else(|| json!({"ready":false}));
                             database["cached"] = json!(true);
+                            if backend.user.is_some() {
+                                pin_database_status_schema(&mut database, develop_configuration);
+                            }
                             return Ok(system_status(
                                 database,
                                 true,
@@ -5444,8 +5468,12 @@ fn serve(
                 _ => None,
             };
             if method == "system.status" {
+                let mut database = backend.database_status();
+                if backend.user.is_some() {
+                    pin_database_status_schema(&mut database, develop_configuration);
+                }
                 return Ok(system_status(
-                    backend.database_status(),
+                    database,
                     false,
                     #[cfg(all(windows, feature = "production-audio"))]
                     &develop_data_dir,

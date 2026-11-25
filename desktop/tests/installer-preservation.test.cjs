@@ -54,7 +54,8 @@ test('NSIS leaves running processes and recording data intact', { skip: process.
   const installer = path.join(root, 'probe.exe');
   const uninstaller = path.join(root, 'probe-uninstall.exe');
   const machineRoot = path.join(root, 'machine');
-  const include = path.resolve(__dirname, '..', 'installer', 'installer.nsh');
+  const installerSources = path.resolve(__dirname, '..', 'installer');
+  const include = path.join(root, 'installer.nsh');
   t.after(() => {
     const resolved = fs.realpathSync(root);
     assert.equal(path.dirname(resolved), temp);
@@ -82,6 +83,27 @@ test('NSIS leaves running processes and recording data intact', { skip: process.
     await writeUninstallFiles({
       appOutDir: packagedRoot, outDir: root, electronPlatformName: 'win32', targets: [{ name: 'nsis' }],
     });
+    // Exercise a deterministic swap after the path checks in a test-only copy.
+    // The release installer has no hooks that let a caller alter those checks.
+    fs.copyFileSync(path.join(installerSources, 'installer.nsh'), include);
+    const dataScript = fs.readFileSync(path.join(installerSources, 'uninstall-data.nsh'), 'utf8').replaceAll('\r\n', '\n');
+    const beforeGrant = '  ${EndIf}\n  ${If} $installMode == "all"\n';
+    const prepareStart = dataScript.indexOf('!macro jcPrepareDataDirectory\n');
+    const grantBranch = dataScript.indexOf(beforeGrant, prepareStart);
+    assert.ok(prepareStart >= 0 && grantBranch > prepareStart && grantBranch < dataScript.indexOf('!macroend', prepareStart));
+    const injection = grantBranch + beforeGrant.length;
+    const controlledSwap = [
+      '    ReadEnvStr $0 "JINGCHEN_TEST_SWAP_DATA"',
+      '    ${If} $0 == "1"',
+      '      ClearErrors',
+      '      Rename "$INSTDIR\\data" "$INSTDIR\\data-before-swap"',
+      '      IfErrors jc_data_dir_failed',
+      '      Rename "$INSTDIR\\data-junction" "$INSTDIR\\data"',
+      '      IfErrors jc_data_dir_failed',
+      '    ${EndIf}', '',
+    ].join('\n');
+    fs.writeFileSync(path.join(root, 'uninstall-data.nsh'), dataScript.slice(0, injection) + controlledSwap + dataScript.slice(injection));
+
     // Use the production macros without the installer template's registry or shortcut operations.
     fs.writeFileSync(configure, [
       'Unicode true', 'RequestExecutionLevel user', 'SilentInstall silent', 'SilentUnInstall silent',
@@ -118,7 +140,9 @@ test('NSIS leaves running processes and recording data intact', { skip: process.
       '    SetErrorLevel 0', '    Quit', '  ${EndIf}',
       'FunctionEnd',
       'Function NeverCalledCompileOnly', '  !insertmacro customInstall', 'FunctionEnd',
-      'Section', `  StrCpy $INSTDIR ${nsisPath(installRoot)}`, '  !insertmacro customCheckAppRunning',
+      'Section', `  StrCpy $INSTDIR ${nsisPath(installRoot)}`,
+      '  FileOpen $0 "$INSTDIR\\probe-payload-ran" w', '  FileClose $0',
+      '  !insertmacro customCheckAppRunning',
       `  WriteUninstaller ${nsisPath(uninstaller)}`, 'SectionEnd',
       '!define BUILD_UNINSTALLER', 'Section "un.Probe"', `  StrCpy $INSTDIR ${nsisPath(installRoot)}`,
       '  !insertmacro customCheckAppRunning',
@@ -134,8 +158,8 @@ test('NSIS leaves running processes and recording data intact', { skip: process.
   const install = () => run(installer, ['/S']).status;
   const uninstall = (...args) => run(uninstaller, ['/S', ...args, `_?=${root}`], { windowsVerbatimArguments: true }).status;
 
-  const prepareData = (target, mode = 'CurrentUser') => run(installer, ['/S', '--prepare-data'], {
-    env: { ...process.env, JINGCHEN_TEST_ROOT: target, JINGCHEN_TEST_INSTALL_MODE: mode },
+  const prepareData = (target, mode = 'CurrentUser', swapData = false) => run(installer, ['/S', '--prepare-data'], {
+    env: { ...process.env, JINGCHEN_TEST_ROOT: target, JINGCHEN_TEST_INSTALL_MODE: mode, JINGCHEN_TEST_SWAP_DATA: swapData ? '1' : '0' },
   }).status;
   const icacls = path.join(process.env.SystemRoot, 'System32', 'icacls.exe');
   const acl = target => {
@@ -167,10 +191,31 @@ test('NSIS leaves running processes and recording data intact', { skip: process.
   } finally {
     fs.unlinkSync(freshData);
   }
+  writeFiles(freshRoot, ['data/existing.db']);
+  const child = path.join(freshData, 'existing.db');
   const parentAcl = acl(freshRoot);
+  const childContent = fs.readFileSync(child);
+  const inheritedModify = /\(A;ID;0x1301bf;;;(?:BU|S-1-5-32-545)\)/i;
+  assert.doesNotMatch(acl(child), inheritedModify);
   assert.equal(prepareData(freshRoot, 'all'), 0, 'machine install grants access to its data directory');
   assert.match(acl(freshData), /\(A;OICI;0x1301bf;;;(?:BU|S-1-5-32-545)\)/i, 'inheritable Users Modify ACE');
+  assert.match(acl(child), inheritedModify, 'existing file inherits Users Modify');
+  assert.deepEqual(fs.readFileSync(child), childContent);
   assert.equal(acl(freshRoot), parentAcl, 'permission grant is scoped to data');
+
+  await t.test('machine ACL refuses a junction swapped in after the path checks', () => {
+    const externalAcl = acl(externalRoot);
+    fs.symlinkSync(externalRoot, path.join(freshRoot, 'data-junction'), 'junction');
+    const result = prepareData(freshRoot, 'all', true);
+    try {
+      assert.ok(fs.lstatSync(freshData).isSymbolicLink(), 'probe installed its junction before the grant');
+      assert.equal(acl(externalRoot), externalAcl, 'the junction target ACL did not change');
+      assert.equal(result, 2, 'only the checked directory handle may receive the grant');
+      checkBusinessFiles();
+    } finally {
+      if (fs.lstatSync(freshData, { throwIfNoEntry: false })?.isSymbolicLink()) fs.unlinkSync(freshData);
+    }
+  });
 
   const command = `"${path.join(installRoot, uninstallFilename)}" /currentuser`;
   const recordedDigest = hashes(installRoot, [uninstallFilename])[0].toUpperCase();
@@ -193,6 +238,30 @@ test('NSIS leaves running processes and recording data intact', { skip: process.
   assert.equal(verifyBinding({}), 2, 'changed uninstaller bytes');
   assert.equal(verifyNewBinding(), 2, 'unexpected installed bytes cannot be marked safe');
   fs.writeFileSync(path.join(installRoot, uninstallFilename), originalUninstaller);
+
+  await t.test('install preflight refuses a data file or junction before payload work', () => {
+    const data = path.join(installRoot, 'data');
+    const heldData = path.join(root, 'original data');
+    const before = hashes(installRoot, owned);
+    fs.renameSync(data, heldData);
+    try {
+      for (const kind of ['file', 'junction']) {
+        if (kind === 'file') fs.writeFileSync(data, 'not a directory');
+        else fs.symlinkSync(externalRoot, data, 'junction');
+        try {
+          const result = install();
+          assert.equal(fs.existsSync(path.join(installRoot, 'probe-payload-ran')), false, kind);
+          assert.equal(result, 2, kind);
+          assert.deepEqual(hashes(installRoot, owned), before);
+        } finally {
+          fs.unlinkSync(data);
+        }
+      }
+    } finally {
+      fs.renameSync(heldData, data);
+    }
+    checkBusinessFiles();
+  });
 
   assert.equal(install(), 0, 'Close any running recording application before starting the installer test');
   assert.equal(uninstall('--guard-only'), 0);

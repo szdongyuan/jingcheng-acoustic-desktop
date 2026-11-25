@@ -386,12 +386,68 @@ fn status_does_not_switch_database_modes_during_a_session() {
         .unwrap();
 
     let runs = fixture.data_dir.join("run_v2.db");
-    assert_eq!(rpc.ok("system.status", json!({}))["database"]["schema"], "develop");
+    let status = rpc.ok("system.status", json!({}));
+    assert!(status["database"].get("schema").is_none());
+    assert!(!status["capabilities"]["develop_channel_workbench"].as_bool().unwrap_or(false));
+    assert_eq!(status["database"]["ready"], true);
+    assert_eq!(status["database"]["schema_mismatch"], true);
+    assert_eq!(status["database"]["live_schema"], "develop");
     assert!(!runs.exists());
     rpc.error("devices.channel_workbench_get", json!({}), "METHOD_NOT_FOUND");
     rpc.ok("auth.logout", json!({}));
-    rpc.ok("system.status", json!({}));
+    let status = rpc.ok("system.status", json!({}));
+    assert_eq!(status["database"]["schema"], "develop");
+    assert_eq!(status["capabilities"]["develop_channel_workbench"], true);
+    assert!(status["database"].get("schema_mismatch").is_none());
     assert!(runs.is_file());
+}
+
+#[test]
+fn develop_session_status_stays_develop_with_legacy_or_unavailable_database() {
+    let fixture = Fixture::new(false);
+    let db = Connection::open(&fixture.db_path).unwrap();
+    db.execute_batch("CREATE TABLE managed_audio_input_table(hardware_id INTEGER PRIMARY KEY);").unwrap();
+    let mut rpc = fixture.rpc();
+    db.execute_batch("DROP TABLE managed_audio_input_table;").unwrap();
+    let status = rpc.ok("system.status", json!({}));
+    assert_eq!(status["database"]["schema"], "develop");
+    assert_eq!(status["capabilities"]["develop_channel_workbench"], true);
+    #[cfg(feature = "production-audio")]
+    assert_eq!(status["recording"]["phase"], "idle");
+    assert_eq!(status["database"]["ready"], true);
+    assert_eq!(status["database"]["schema_mismatch"], true);
+    assert_eq!(status["database"]["live_schema"], "legacy");
+    assert!(rpc.ok("devices.channel_workbench_get", json!({})).is_object());
+    let capture = Arc::clone(&rpc.resources).begin(Work::Capture).unwrap();
+    let cached = rpc.ok("system.status", json!({}));
+    assert_eq!(cached["database"]["cached"], true);
+    assert_eq!(cached["database"]["schema"], "develop");
+    assert_eq!(cached["database"]["live_schema"], "legacy");
+    drop(capture);
+
+    drop(db);
+    std::fs::remove_file(&fixture.db_path).unwrap();
+    let status = rpc.ok("system.status", json!({}));
+    assert_eq!(status["database"]["schema"], "develop");
+    assert_eq!(status["database"]["ready"], false);
+    assert!(status["database"]["error"].is_string());
+    assert!(status["database"].get("schema_mismatch").is_none());
+}
+
+#[test]
+fn cached_status_uses_the_new_session_mode_before_the_first_authenticated_probe() {
+    let fixture = Fixture::new(false);
+    let mut rpc = RpcHarness::start(&fixture.db_path, &fixture.data_dir);
+    assert!(rpc.ok("system.status", json!({}))["database"].get("schema").is_none());
+    Connection::open(&fixture.db_path).unwrap()
+        .execute_batch("CREATE TABLE managed_audio_input_table(hardware_id INTEGER PRIMARY KEY);")
+        .unwrap();
+    rpc.login();
+    let _capture = Arc::clone(&rpc.resources).begin(Work::Capture).unwrap();
+    let status = rpc.ok("system.status", json!({}));
+    assert_eq!(status["database"]["cached"], true);
+    assert_eq!(status["database"]["schema"], "develop");
+    assert_eq!(status["capabilities"]["develop_channel_workbench"], true);
 }
 
 #[test]

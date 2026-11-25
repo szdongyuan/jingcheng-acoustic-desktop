@@ -404,39 +404,20 @@ impl<'a> EncodedAcceptance<'a> {
     }
 }
 
-/// Bootstrap only a missing run database. Existing entries belong to the
-/// operator; the store's normal open paths validate them without replacing them.
+/// Bootstrap only a missing run database, without following links or
+/// replacing an existing regular file.
 pub(crate) fn ensure_initialized(db_path: &Path) -> Result<()> {
     use std::io::ErrorKind;
 
     if !is_absolute_file_path(db_path) {
         return Err(invalid("运行数据库需要绝对路径"));
     }
-    match fs::symlink_metadata(db_path) {
-        Ok(_) => return Ok(()),
-        Err(error) if error.kind() == ErrorKind::NotFound => {}
-        Err(error) => return Err(db_error(error)),
-    }
-
     let parent = db_path.parent().ok_or_else(|| invalid("运行数据库需要绝对路径"))?;
-    let metadata = match fs::symlink_metadata(parent) {
-        Err(error) if error.kind() == ErrorKind::NotFound => {
-            fs::create_dir_all(parent).map_err(db_error)?;
-            fs::symlink_metadata(parent)
-        }
-        result => result,
-    }.map_err(db_error)?;
-    if !metadata.is_dir() || metadata.file_type().is_symlink() {
-        return Err(db_error("运行数据库父路径并非普通目录"));
+    check_database_ancestors(parent)?;
+    if database_file_exists(db_path)? {
+        return Ok(());
     }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
-        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return Err(db_error("运行数据库父路径并非普通目录"));
-        }
-    }
+    fs::create_dir_all(parent).map_err(db_error)?;
 
     let staging = tempfile::Builder::new()
         .prefix("run_v2.db.")
@@ -460,9 +441,45 @@ pub(crate) fn ensure_initialized(db_path: &Path) -> Result<()> {
     let staging = staging.into_temp_path();
     match publish_new_database(&staging, db_path) {
         Ok(()) => Ok(()),
-        Err(error) if error.kind() == ErrorKind::AlreadyExists => Ok(()),
+        Err(error) if error.kind() == ErrorKind::AlreadyExists && database_file_exists(db_path)? => Ok(()),
         Err(error) => Err(db_error(error)),
     }
+}
+
+fn check_database_ancestors(parent: &Path) -> Result<()> {
+    // Walk from the root toward the file so we never inspect a descendant of
+    // an existing reparse point, even when intermediate directories are absent.
+    let ancestors: Vec<_> = parent.ancestors().take_while(|path| path.parent().is_some()).collect();
+    for ancestor in ancestors.into_iter().rev() {
+        match fs::symlink_metadata(ancestor) {
+            Ok(meta) if meta.is_dir() && !is_link_or_reparse_point(&meta) => {}
+            Ok(_) => return Err(db_error("运行数据库路径包含重解析点或非普通目录")),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(db_error(error)),
+        }
+    }
+    Ok(())
+}
+
+fn database_file_exists(path: &Path) -> Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() && !is_link_or_reparse_point(&meta) => Ok(true),
+        Ok(_) => Err(db_error("运行数据库路径并非普通文件")),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(db_error(error)),
+    }
+}
+
+fn is_link_or_reparse_point(metadata: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return true;
+        }
+    }
+    metadata.file_type().is_symlink()
 }
 
 #[cfg(windows)]
@@ -993,7 +1010,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn bootstrap_preserves_existing_runs_and_other_existing_targets() {
+    fn bootstrap_preserves_existing_regular_files_and_rejects_directory_targets() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("run_v2.db");
         ensure_initialized(&path).unwrap();
@@ -1004,7 +1021,9 @@ pub(crate) mod tests {
 
         let existing_dir = dir.path().join("directory");
         fs::create_dir(&existing_dir).unwrap();
-        ensure_initialized(&existing_dir).unwrap();
+        let error = ensure_initialized(&existing_dir).unwrap_err();
+        assert_eq!(error.0, "CAPTURE_STORE_DATABASE");
+        assert!(error.1.contains("运行数据库路径并非普通文件"));
         assert!(existing_dir.is_dir());
         let unknown_file = dir.path().join("unknown.db");
         fs::write(&unknown_file, b"existing unknown format").unwrap();
@@ -1042,10 +1061,37 @@ pub(crate) mod tests {
             }
             panic!("cannot create fixture symlink: {error}");
         }
-        ensure_initialized(&link).unwrap();
+        assert_eq!(ensure_initialized(&link).unwrap_err().0, "CAPTURE_STORE_DATABASE");
         assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
         assert_eq!(ensure_initialized(&link.join("run_v2.db")).unwrap_err().0, "CAPTURE_STORE_DATABASE");
         assert!(!real.join("run_v2.db").exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn bootstrap_rejects_junctions_at_or_above_the_data_directory() {
+        use std::os::windows::process::CommandExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        fs::create_dir(&real).unwrap();
+        let link = dir.path().join("junction");
+        let output = std::process::Command::new(std::env::var_os("ComSpec").unwrap())
+            .args(["/d", "/c"])
+            .raw_arg(format!("mklink /J \"{}\" \"{}\"", link.display(), real.display()))
+            .output().unwrap();
+        assert!(output.status.success(), "mklink failed: {output:?}");
+
+        for path in [link.join("missing/data/run_v2.db"), link.join("run_v2.db")] {
+            let error = ensure_initialized(&path).unwrap_err();
+            assert_eq!(error.0, "CAPTURE_STORE_DATABASE");
+            assert!(error.1.contains("运行数据库路径包含重解析点或非普通目录"), "{path:?}: {error:?}");
+        }
+        assert_eq!(fs::read_dir(&real).unwrap().count(), 0);
+        let real_db = real.join("run_v2.db");
+        fs::write(&real_db, b"existing file").unwrap();
+        assert_eq!(ensure_initialized(&link.join("run_v2.db")).unwrap_err().0, "CAPTURE_STORE_DATABASE");
+        assert_eq!(fs::read(real_db).unwrap(), b"existing file");
     }
 
     pub(crate) fn fixture(version: i64) -> (tempfile::TempDir, PathBuf, Connection) {
