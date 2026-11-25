@@ -501,8 +501,13 @@ fn migrate_legacy_rules(tx: &Transaction<'_>) -> Result<()> {
             let rule_type: String = row.get(1).map_err(|_| legacy_rule_conflict())?;
             let key: String = row.get(2).map_err(|_| legacy_rule_conflict())?;
             let torque: f64 = row.get(3).map_err(|_| legacy_rule_conflict())?;
-            if id <= 0 || !matches!(rule_type.as_str(), "model" | "sn") || key.trim().is_empty()
-                || !torque.is_finite() || torque <= 0.0 || !keys.insert((rule_type, key))
+            // Validate the same key and REAL value used by the runtime lookup,
+            // but keep the stored key and value unchanged when copying rows.
+            let lookup_key = key.trim();
+            let value_f32 = torque as f32;
+            if id <= 0 || !matches!(rule_type.as_str(), "model" | "sn") || lookup_key.is_empty()
+                || !value_f32.is_finite() || value_f32 <= 0.0
+                || !keys.insert((rule_type, lookup_key.to_owned()))
             {
                 return Err(legacy_rule_conflict());
             }
@@ -806,33 +811,38 @@ mod tests {
 
     #[test]
     fn invalid_legacy_rules_abort_migration_and_leave_both_tables_unchanged() {
+        let mut failures = Vec::new();
         for (id, rule_type, key, torque) in [
-            (30, "model", "M-100", 30.0), // exact duplicate of id 25
+            (30, "model", " M-100 ", 30.0), // exact duplicate of id 17
+            (25, "model", "M-100", 99.0), // same effective lookup key as id 17
             (30, "other", "Model", 1.0),
             (30, "sn", " \t", 2.0),
             (30, "sn", "Negative", -1.0),
             (30, "sn", "Zero", 0.0),
             (30, "sn", "Infinite", f64::INFINITY),
+            (30, "sn", "Overflow", 1e40),
+            (30, "sn", "Underflow", 1e-50),
             (0, "sn", "Invalid ID", 1.0),
         ] {
             let (_dir, path, db) = legacy_torque_fixture();
-            db.execute_batch("INSERT INTO torque_rule_table VALUES (25,'model','M-100',99);").unwrap();
             db.execute("INSERT INTO torque_rule_table VALUES (?1,?2,?3,?4)",
                 params![id, rule_type, key, torque]).unwrap();
             let before = std::fs::read(&path).unwrap();
 
             let attempted = rule_save(&path, &json!({"rule_type":"sn","match_value":"new","torque_value":4}));
-            assert_eq!(attempted.expect_err(&format!("migrated {id}: {rule_type:?} {key:?} {torque}")).0,
-                "TORQUE_RULE_CONFLICT");
-            assert_eq!(std::fs::read(&path).unwrap(), before);
+            let unchanged = std::fs::read(&path).unwrap() == before;
+            if !matches!(&attempted, Err(("TORQUE_RULE_CONFLICT", _))) || !unchanged {
+                failures.push((id, rule_type, key, torque, attempted, unchanged));
+            }
         }
+        assert!(failures.is_empty(), "expected conflict and byte-identical rollback: {failures:?}");
     }
 
     #[test]
     fn each_torque_write_can_upgrade_legacy_tables_without_losing_valid_rules() {
         for first_write in ["config_save", "rule_save", "rule_delete"] {
             let (_dir, path, db) = legacy_torque_fixture();
-            db.execute_batch("INSERT INTO torque_rule_table VALUES (25,'model','M-100',99);").unwrap();
+            db.execute_batch("INSERT INTO torque_rule_table VALUES (25,'model','M-200',99);").unwrap();
             let config = json!({"enabled":true,"torque_offset":"120"});
             let new_rule = json!({"rule_type":"sn","match_value":"SN-new","torque_value":11.25});
             match first_write {
@@ -845,7 +855,7 @@ mod tests {
                 "id":17,"rule_type":"model","match_value":" M-100 ","torque_value":18.5,"updated_time":""
             }));
             assert_eq!(rules["rules"][1], json!({
-                "id":25,"rule_type":"model","match_value":"M-100","torque_value":99.0,"updated_time":""
+                "id":25,"rule_type":"model","match_value":"M-200","torque_value":99.0,"updated_time":""
             }));
             assert_eq!(rules["rules"].as_array().unwrap().len(), match first_write {
                 "config_save" => 3, "rule_save" => 4, _ => 2,
@@ -856,7 +866,10 @@ mod tests {
             let saved = config_save(&path, 5, &config, None).unwrap();
             assert!(saved["updated_time"].as_str().is_some_and(|time| !time.is_empty()));
             assert_eq!(enabled_offset(&db, 5).unwrap(), Some(120));
-            assert_eq!(rule_save(&path, &json!({"rule_type":"model","match_value":"M-100","torque_value":12})).unwrap_err().0,
+            let frozen = FrozenTorqueConfig::load(&db, 5).unwrap();
+            assert_eq!(lookup_rule(&frozen.rules, "model", Some("M-100")), Some(18.5));
+            assert_eq!(lookup_rule(&frozen.rules, "model", Some("M-200")), Some(99.0));
+            assert_eq!(rule_save(&path, &json!({"rule_type":"model","match_value":"M-200","torque_value":12})).unwrap_err().0,
                 "TORQUE_RULE_CONFLICT");
         }
     }
