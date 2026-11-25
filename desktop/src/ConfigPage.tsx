@@ -802,8 +802,8 @@ export function ConfigsPage({ status = null, role, factoryLocked = false, develo
               disabled={!canDelete || busy || saving || !current} onClick={() => navigateAfterGlobalEdit(openDeletion)}>删除</button>}
             {importAvailable && <button type="button" className="secondary compact" disabled={!canImport || busy || saving}
               onClick={() => navigateAfterGlobalEdit(openImport)}>导入</button>}
-            {!develop && <button type="button" className="secondary compact" disabled={!canEditGlobal || saving}
-              onClick={() => navigateAfterGlobalEdit(openExport)}>导出</button>}
+            <button type="button" className="secondary compact" disabled={!canEditGlobal || saving || !!dialog}
+              onClick={() => navigateAfterGlobalEdit(openExport)}>导出</button>
           </div>
           {productionSelection && <button type="button" className="secondary" disabled={!productionSelection.available || saving}
             onClick={() => navigateAfterGlobalEdit(openProductionSelection)}>选择使用配置</button>}
