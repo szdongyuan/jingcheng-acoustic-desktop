@@ -47,7 +47,7 @@ export type LiveRun = {
   stage: LiveStage;
   label: string;
 };
-type Lifecycle = LiveRun & { captureObserved?: boolean; settledAtEpoch?: number };
+type Lifecycle = LiveRun & { captureObserved?: boolean; settledAtEpoch?: number; analysisAttemptId?: string };
 type ExactHistoryState = 'missing' | 'active' | 'settled';
 const liveLabels = {
   pending: '正在提交录音', preparing: phases.preparing, capturing: phases.capturing, saving: phases.saving,
@@ -193,7 +193,8 @@ export function useDevelopCaptureSession({
   const snapshotRef = useRef<RecordingSnapshot | null>(null);
   const [liveRuns, setLiveRuns] = useState<LiveRun[]>([]);
   const lifecycleByRunId = useRef(new Map<string, Lifecycle>());
-  const closedRuns = useRef(new Set<string>());
+  // Suppress stale capture/station snapshots. Retain metadata only if a new analysis may re-enter.
+  const closedRuns = useRef(new Map<string, Lifecycle | null>());
   const historyChecks = useRef(new Set<Lifecycle>());
   const startSeq = useRef(0);
   const settings = useRef({ pinnedRunId, onPendingRunResolved, historyEpoch, analysisSupported, factoryStations });
@@ -201,11 +202,11 @@ export function useDevelopCaptureSession({
   const [focusedRun, setFocusedRun] = useState<string | null>(null);
   const [sending, setSending] = useState(false);
   const [error, setError] = useState('');
-  const [analysis, setAnalysis] = useState<AnalysisStatus | null>(null);
+  const [analysisJobs, setAnalysisJobs] = useState<AnalysisStatus[]>([]);
   const version = useRef(0);
   const captureRequest = useRef(false);
   const latestAnalysisJobs = useRef<AnalysisStatus[]>([]);
-  const observedAnalysisTerminals = useRef(new Set<string>());
+  const observedAttempts = useRef(new Map<string, 'active' | 'terminal'>());
   const wakeCaptureRef = useRef<(delayMs?: number) => void>(() => {});
   const wakeAnalysisRef = useRef<() => void>(() => {});
   const onLiveRunRef = useRef(onLiveRun);
@@ -231,7 +232,6 @@ export function useDevelopCaptureSession({
     && (status.phase === 'preparing' || status.phase === 'capturing')
     && (pinnedRunId == null || pinnedStage === 'preparing' || pinnedStage === 'capturing');
   const savedRun = analysisSupported && status?.phase === 'saved' && status.audio_id ? status : null;
-  const analysisJobs = analysis?.jobs?.length ? analysis.jobs : analysis ? [analysis] : [];
   const currentAnalysis = savedRun
     ? analysisJobs.find(item => item.run_id === savedRun.run_id && item.audio_id === savedRun.audio_id) ?? null
     : null;
@@ -259,15 +259,16 @@ export function useDevelopCaptureSession({
     return { ...run, stage, label: liveLabels[stage], settledAtEpoch: settings.current.historyEpoch + 1 };
   }
 
-  function observeAnalysis(run: Lifecycle, job: AnalysisStatus): Lifecycle {
-    if (run.stage === 'awaiting_history' || job.phase === 'idle') return run;
-    if (terminalAnalysis.has(job.phase)) {
-      return settle({ ...run, audioId: job.audio_id ?? run.audioId }, 'awaiting_history', job.phase);
-    }
+  function observeAnalysis(run: Lifecycle, job: AnalysisStatus, freshAttempt = false): Lifecycle {
+    if ((run.stage === 'awaiting_history' && !freshAttempt) || job.phase === 'idle') return run;
     const audioId = job.audio_id ?? run.audioId;
+    const analysisAttemptId = job.attempt_id ?? run.analysisAttemptId;
+    if (terminalAnalysis.has(job.phase)) {
+      return settle({ ...run, audioId, analysisAttemptId }, 'awaiting_history', job.phase);
+    }
     const label = analysisPhases[job.phase];
-    if (run.stage === 'analyzing' && run.label === label && run.audioId === audioId) return run;
-    return { ...run, stage: 'analyzing', label, audioId, settledAtEpoch: undefined };
+    if (run.stage === 'analyzing' && run.label === label && run.audioId === audioId && run.analysisAttemptId === analysisAttemptId) return run;
+    return { ...run, stage: 'analyzing', label, audioId, analysisAttemptId, settledAtEpoch: undefined };
   }
 
   function observeDisappearance(run: Lifecycle): Lifecycle {
@@ -419,24 +420,25 @@ export function useDevelopCaptureSession({
     lookup: (run: LiveRun, isActive: () => boolean) => Promise<ExactHistoryState | undefined>) {
     const ledger = lifecycleByRunId.current;
     const states = new Map(rows.map(row => [row.runId, row.state]));
-    const close = (runId: string) => {
-      closedRuns.current.add(runId);
-      if (closedRuns.current.size > 256) closedRuns.current.delete(closedRuns.current.values().next().value!);
-      return ledger.delete(runId);
+    const close = (run: Lifecycle, settled: boolean) => {
+      closedRuns.current.set(run.runId, settled ? null : run);
+      if (closedRuns.current.size > 256) closedRuns.current.delete(closedRuns.current.keys().next().value!);
+      if (!settled) settings.current.onPendingRunResolved?.(run.runId, null);
+      return ledger.delete(run.runId);
     };
     let changed = false;
     for (const run of ledger.values()) {
       const state = states.get(run.runId);
       if (run.settledAtEpoch !== undefined && epoch < run.settledAtEpoch) continue;
       if (state && state !== 'ACTIVE') {
-        changed = close(run.runId) || changed;
-      } else if (run.stage === 'awaiting_history' && !state && configIds.includes(run.configId)) {
-        changed = close(run.runId) || changed;
+        changed = close(run, true) || changed;
+      } else if (run.stage === 'awaiting_history' && configIds.includes(run.configId)) {
+        changed = close(run, false) || changed;
       } else if (run.stage === 'reconciling_disappeared' && !state && !historyChecks.current.has(run)) {
         const isActive = () => ledger.get(run.runId) === run;
         historyChecks.current.add(run);
         void lookup(run, isActive).then(result => {
-          if (isActive() && (result === 'missing' || result === 'settled') && close(run.runId)) publishRuns();
+          if (isActive() && (result === 'missing' || result === 'settled') && close(run, result === 'settled')) publishRuns();
         }).catch(() => { /* An unavailable read is not evidence of absence. */ })
           .finally(() => historyChecks.current.delete(run));
       }
@@ -451,13 +453,13 @@ export function useDevelopCaptureSession({
       lifecycleByRunId.current.clear();
       closedRuns.current.clear();
       latestAnalysisJobs.current = [];
-      observedAnalysisTerminals.current.clear();
+      observedAttempts.current.clear();
       publishRuns();
       publishSnapshot(null);
       setFocusedRun(null);
       setSending(false);
       setError('');
-      setAnalysis(null);
+      setAnalysisJobs([]);
     }
   }, [enabled]);
 
@@ -571,26 +573,42 @@ export function useDevelopCaptureSession({
       try {
         const result = await invoke<AnalysisStatus>('develop.analysis_status');
         if (live && result && Object.hasOwn(analysisPhases, result.phase)) {
-          setAnalysis(result);
           const jobs = Array.isArray(result.jobs) && result.jobs.length ? result.jobs : [result];
-          latestAnalysisJobs.current = jobs.filter(job => job?.run_id && Object.hasOwn(analysisPhases, job.phase));
           const ledger = lifecycleByRunId.current;
-          const seen = new Set<string>();
+          const currentJobs = new Map<string, AnalysisStatus>();
+          for (const job of jobs) {
+            const runId = job?.run_id;
+            if (!runId || job.phase === 'idle' || !Object.hasOwn(analysisPhases, job.phase)) continue;
+            const tracked = ledger.get(runId) ?? closedRuns.current.get(runId);
+            const active = activeAnalysis.has(job.phase);
+            // The status list can contain archived attempts alongside a retry.
+            if (job.attempt_id && observedAttempts.current.get(job.attempt_id) === 'terminal'
+              && (active || (tracked?.analysisAttemptId && tracked.analysisAttemptId !== job.attempt_id))) continue;
+            const current = currentJobs.get(runId);
+            if (!current || (active && !activeAnalysis.has(current.phase))) currentJobs.set(runId, job);
+          }
+          latestAnalysisJobs.current = [...currentJobs.values()];
+          setAnalysisJobs(latestAnalysisJobs.current);
           let changed = false;
-          for (const job of latestAnalysisJobs.current) {
-            const runId = job.run_id!;
-            if (seen.has(runId)) continue;
-            seen.add(runId);
-            const run = ledger.get(runId);
-            if (activeAnalysis.has(job.phase)) nextDelay = 120;
-            const terminalKey = terminalAnalysis.has(job.phase) ? JSON.stringify([runId, job.attempt_id, job.phase]) : null;
+          for (const [runId, job] of currentJobs) {
+            const attemptId = job.attempt_id;
+            const previous = attemptId ? observedAttempts.current.get(attemptId) : undefined;
+            const active = activeAnalysis.has(job.phase);
+            const terminal = terminalAnalysis.has(job.phase);
+            const freshAttempt = active && !!attemptId && previous === undefined;
+            const run = ledger.get(runId) ?? (freshAttempt ? closedRuns.current.get(runId) : null);
+            if (active) nextDelay = 120;
             if (run) {
-              const next = observeAnalysis(run, job);
-              if (run !== next) { ledger.set(runId, next); changed = true; }
-            } else if (terminalKey && job.attempt_id && !observedAnalysisTerminals.current.has(terminalKey)) {
+              const next = observeAnalysis(run, job, freshAttempt);
+              if (run !== next) {
+                closedRuns.current.delete(runId);
+                ledger.set(runId, next);
+                changed = true;
+              }
+            } else if (terminal && attemptId && previous !== 'terminal') {
               onTerminalObservationRef.current?.({ runId, phase: job.phase });
             }
-            if (terminalKey) observedAnalysisTerminals.current.add(terminalKey);
+            if (attemptId && (active || terminal)) observedAttempts.current.set(attemptId, terminal ? 'terminal' : 'active');
           }
           if (changed) publishRuns();
           if ([...ledger.values()].some(run => run.stage === 'awaiting_analysis' || run.stage === 'reconciling_disappeared')) nextDelay = 120;

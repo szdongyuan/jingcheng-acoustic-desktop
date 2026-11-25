@@ -255,7 +255,8 @@ async function lookupRunHistory(run: LiveRun, isActive: () => boolean) {
   }), { isActive });
   if (!isActive()) return;
   const page = readPage(value, configIds, null);
-  if (!page.available || page.next || page.entries.some(entry => entry.runId !== run.runId)) return;
+  if (!page.available) return page.reason === 'database_missing' ? 'missing' : undefined;
+  if (page.next || page.entries.some(entry => entry.runId !== run.runId)) return;
   const entry = page.entries[0];
   return !entry ? 'missing' : entry.state === 'ACTIVE' ? 'active' : 'settled';
 }
@@ -499,9 +500,9 @@ export function DevelopRunHistory({ configIds, configNames, supported, available
         historyRetryCount.current = 0;
         const nextPage = readPage(value, requestedConfigs, cursor);
         setPage(nextPage);
-        if (nextPage.available) {
-          setNeedsReadback(false);
-          if (cursor === null) historyObservation.current.onHistorySettled?.(startedAtEpoch, nextPage.entries, requestedConfigs, lookupRunHistory);
+        if (nextPage.available) setNeedsReadback(false);
+        if (cursor === null && (nextPage.available || nextPage.reason === 'database_missing')) {
+          historyObservation.current.onHistorySettled?.(startedAtEpoch, nextPage.entries, requestedConfigs, lookupRunHistory);
         }
         const first = nextPage.entries[0] ?? null;
         const headId = first?.runId ?? null;

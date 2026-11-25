@@ -339,29 +339,34 @@ for (const outcome of ['receipt', 'rejection']) {
   });
 }
 
-test('run cards do not settle on a history response that started before a preflight failure', async t => {
-  useClock(t);
-  const beforeFailure = Promise.withResolvers();
-  const afterFailure = Promise.withResolvers();
-  let reads = 0;
-  const failure = live(1, { phase: 'failed', live_metrics: null });
-  await mount(h(App), { invoke: appBackend({ ...runCardCapabilities, develop_record_analysis: false }, method => {
-    if (method === 'develop.capture_status') return captureList();
-    if (method === 'develop.capture_start') return captureList(failure);
-    if (method === 'runs.history') return ++reads === 1 ? beforeFailure.promise : afterFailure.promise;
-    return fail(method);
-  }) }, async doc => {
-    await login(doc);
-    await click(button(doc, '▷ 开始测试'));
-    assert.deepEqual(runIds(doc), [uuid(1)]);
-    await resolve(beforeFailure, history([]));
-    assert.equal(reads, 2, 'the queued page-1 read starts only after the stale read finishes');
-    assert.deepEqual(runIds(doc), [uuid(1)]);
-    await resolve(afterFailure, history([]));
-    assert.deepEqual(runIds(doc), []);
-    assert.match(doc.querySelector('.develop-run-history').textContent, /本批没有运行记录/);
+for (const [label, reply, message] of [
+  ['empty history', history([]), /本批没有运行记录/],
+  ['database_missing', missing, /未找到运行数据库/],
+]) {
+  test(`run cards do not settle on ${label} read before a preflight failure`, async t => {
+    useClock(t);
+    const beforeFailure = Promise.withResolvers();
+    const afterFailure = Promise.withResolvers();
+    let reads = 0;
+    const failure = live(1, { phase: 'failed', live_metrics: null });
+    await mount(h(App), { invoke: appBackend({ ...runCardCapabilities, develop_record_analysis: false }, method => {
+      if (method === 'develop.capture_status') return captureList();
+      if (method === 'develop.capture_start') return captureList(failure);
+      if (method === 'runs.history') return ++reads === 1 ? beforeFailure.promise : afterFailure.promise;
+      return fail(method);
+    }) }, async doc => {
+      await login(doc);
+      await click(button(doc, '▷ 开始测试'));
+      assert.deepEqual(runIds(doc), [uuid(1)]);
+      await resolve(beforeFailure, reply);
+      assert.equal(reads, 2, 'the queued page-1 read starts only after the stale read finishes');
+      assert.deepEqual(runIds(doc), [uuid(1)]);
+      await resolve(afterFailure, reply);
+      assert.deepEqual(runIds(doc), []);
+      assert.match(doc.querySelector('.develop-run-history').textContent, message);
+    });
   });
-});
+}
 
 test('run cards keep insertion order for three PLC runs while the factory reports only the newest station run', async t => {
   const advance = useClock(t);
@@ -523,6 +528,142 @@ test('run cards reconcile vanished pre-terminal runs only after exact history ve
     analysis = { phase: 'running', run_id: uuid(2), audio_id: uuid(102), attempt_id: uuid(202) };
     await advance(500);
     assert.match(card(doc, uuid(2)).textContent, /分析中/);
+  });
+});
+
+test('run cards reconcile a vanished run on database_missing but not other unavailable history', async t => {
+  const advance = useClock(t);
+  const exactCalls = [];
+  const unavailable = { ...missing, reason: 'temporary_unavailable' };
+  let page = history([]);
+  let exact = unavailable;
+  let capture = captureList(live(1, { phase: 'preparing' }));
+  await mount(h(App), { invoke: appBackend({ ...runCardCapabilities, develop_record_analysis: false }, (method, params) => {
+    if (method === 'develop.capture_status') return capture;
+    if (method === 'runs.history') {
+      if (!params.run_id) return page;
+      exactCalls.push(params);
+      return exact;
+    }
+    return fail(method);
+  }) }, async doc => {
+    await login(doc);
+    page = unavailable;
+    capture = captureList();
+    await advance(150);
+    assert.ok(card(doc, uuid(1)), 'an unavailable page is not evidence of absence');
+    assert.deepEqual(exactCalls, []);
+    page = missing;
+    const refresh = () => click(button(doc.querySelector('.develop-run-history'), '刷新'));
+    await refresh();
+    assert.deepEqual(exactCalls, [{ config_ids: ['7'], run_id: uuid(1), limit: 1 }]);
+    assert.ok(card(doc, uuid(1)), 'an unavailable exact lookup is not evidence of absence either');
+    exact = missing;
+    await refresh();
+    assert.equal(exactCalls.length, 2);
+    assert.equal(card(doc, uuid(1)), undefined);
+    assert.match(doc.querySelector('.develop-run-history').textContent, /未找到运行数据库/);
+  });
+});
+
+test('run cards hand failed analysis to the ACTIVE row and reopen only for a fresh analysis attempt', async t => {
+  const advance = useClock(t);
+  const failed = { phase: 'failed', run_id: uuid(1), audio_id: uuid(101), attempt_id: uuid(201) };
+  const retry = { ...failed, phase: 'queued', attempt_id: uuid(202) };
+  const failedReadback = Promise.withResolvers();
+  const active = entry(1, { state: 'ACTIVE', latest_successful_attempt: null, audio: null });
+  const saved = live(1, { phase: 'saved', audio_id: uuid(101), live_metrics: null });
+  let capture = captureList(live(1), live(2));
+  let analysis = { phase: 'idle' };
+  let db = history([active]);
+  await mount(h(App), { invoke: appBackend(runCardCapabilities, (method, params) => {
+    if (method === 'develop.capture_status') return capture;
+    if (method === 'develop.analysis_status') return analysis;
+    if (method === 'runs.history') return db;
+    if (method === 'develop.live_preview') return { phase: 'ended', run_id: params.run_id, config_id: '7' };
+    return fail(method);
+  }) }, async doc => {
+    await login(doc);
+    await choose(doc, active);
+    capture = captureList(saved, live(2));
+    await advance(150);
+    capture = captureList(live(2));
+    await advance(150);
+    db = failedReadback.promise;
+    analysis = failed;
+    await advance(500);
+    assert.match(card(doc, uuid(1)).textContent, /等待历史结果/);
+    db = history([active]);
+    await resolve(failedReadback, db);
+    assert.match(card(doc, uuid(1)).textContent, /在途记录 · 状态待核对/);
+    assert.equal(stop(doc).disabled, false, 'an ACTIVE row cannot inherit the dead live pin');
+    assert.equal(follow(doc).getAttribute('aria-pressed'), 'false');
+    capture = captureList(saved, live(2));
+    await advance(500);
+    assert.match(card(doc, uuid(1)).textContent, /在途记录 · 状态待核对/, 'old capture and terminal job do not reopen the placeholder');
+    capture = captureList(live(2));
+    analysis = { ...failed, phase: 'running' };
+    await advance(500);
+    assert.match(card(doc, uuid(1)).textContent, /在途记录 · 状态待核对/, 'a replay of the same attempt does not reopen it');
+    analysis = { ...retry, jobs: [failed, retry] };
+    await advance(500);
+    assert.deepEqual(runIds(doc), [uuid(2), uuid(1)], 'a retry restores the run at its original position without duplicating the DB row');
+    assert.match(card(doc, uuid(1)).textContent, /等待分析.*72\.40 dB SPL/);
+    db = history([entry(1, { state: 'FAILED' })]);
+    analysis = { ...retry, phase: 'failed', jobs: [failed, { ...retry, phase: 'failed' }] };
+    await advance(120);
+    assert.match(card(doc, uuid(1)).textContent, /运行失败/);
+    analysis = { phase: 'running', run_id: uuid(1), audio_id: uuid(101), attempt_id: uuid(203) };
+    await advance(500);
+    // A settled result must not re-create a placeholder in the session. Switch
+    // to an empty history page to make any incorrectly restored live card visible.
+    db = history([]);
+    await click(button(doc.querySelector('.develop-run-history'), '刷新'));
+    assert.deepEqual(runIds(doc), [uuid(2)]);
+  });
+});
+
+test('run cards release only the confirmed-missing pin and let the recorder stop a different selected task', async t => {
+  const advance = useClock(t);
+  const exactPinned = Promise.withResolvers();
+  const exactOther = Promise.withResolvers();
+  const stops = [];
+  const a = live(1, { phase: 'preparing' });
+  const b = live(2);
+  const c = live(3);
+  const other = live(4, { phase: 'preparing' });
+  let capture = captureList(a, b, c, other);
+  await mount(h(App), { invoke: appBackend({ ...runCardCapabilities, develop_record_analysis: false }, (method, params) => {
+    if (method === 'develop.capture_status') return capture;
+    if (method === 'runs.history') {
+      if (!params.run_id) return history([]);
+      if (params.run_id === a.run_id) return exactPinned.promise;
+      if (params.run_id === other.run_id) return exactOther.promise;
+    }
+    if (method === 'develop.live_preview') return { phase: 'ended', run_id: params.run_id, config_id: '7' };
+    if (method === 'develop.capture_stop') {
+      stops.push(params.run_id);
+      return { ...b, runs: capture.runs };
+    }
+    return fail(method);
+  }) }, async doc => {
+    await login(doc);
+    await choose(doc, a);
+    capture = captureList(b, c);
+    await advance(150);
+    assert.equal(stop(doc).disabled, true, 'a pending exact lookup still protects the pinned run');
+    await resolve(exactOther, history([]));
+    assert.equal(card(doc, other.run_id), undefined);
+    assert.equal(card(doc, a.run_id).querySelector('button').getAttribute('aria-pressed'), 'true');
+    assert.equal(stop(doc).disabled, true, 'closing another run does not release the pin');
+    await resolve(exactPinned, history([]));
+    assert.equal(card(doc, a.run_id), undefined);
+    assert.equal(follow(doc).getAttribute('aria-pressed'), 'false');
+    const tasks = doc.querySelector('[aria-label="当前录音任务"]');
+    await field(tasks, b.run_id);
+    assert.equal(stop(doc).disabled, false, 'the exact missing run no longer pins the recorder');
+    await click(stop(doc));
+    assert.deepEqual(stops, [b.run_id]);
   });
 });
 
