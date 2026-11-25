@@ -302,7 +302,29 @@ struct PendingRecovery {
     audio: VolatileRecovery,
 }
 
+#[derive(Default)]
+struct WorkorderSummary {
+    sn: Option<String>,
+    model: Option<String>,
+}
+
+impl WorkorderSummary {
+    fn from_json(workorder: &Value) -> Self {
+        let text = |keys: [&str; 2]| {
+            keys.into_iter()
+                .find_map(|key| workorder[key].as_str().map(str::trim).filter(|value| !value.is_empty()))
+                .map(str::to_owned)
+        };
+        Self {
+            sn: text(["sn", "barcode"]),
+            model: text(["model", "product_model"]),
+        }
+    }
+}
+
 struct Status {
+    sn: Option<String>,
+    model: Option<String>,
     phase: &'static str,
     frame_origin: &'static str,
     target: u64,
@@ -321,6 +343,13 @@ struct Status {
     code: Option<&'static str>,
 }
 
+impl Status {
+    fn set_workorder(&mut self, workorder: WorkorderSummary) {
+        self.sn = workorder.sn;
+        self.model = workorder.model;
+    }
+}
+
 impl Control {
     fn new(saved_notify: Arc<AtomicBool>) -> Self {
         Self::with_wake(saved_notify, crate::WakeHandle::default())
@@ -333,6 +362,8 @@ impl Control {
             saved_notify,
             wake,
             status: Mutex::new(Status {
+                sn: None,
+                model: None,
                 phase: "preparing",
                 frame_origin: "resident_cursor",
                 target: 0,
@@ -540,6 +571,7 @@ impl ManualRecorder {
             session,
             CaptureTrigger::Manual,
             resources,
+            WorkorderSummary::from_json(&workorder),
             move |run_id, control, fleet| {
                 capture(
                     data,
@@ -575,19 +607,26 @@ impl ManualRecorder {
         }
         let live_monitor = Arc::clone(&self.live_monitor);
         let data = self.data.clone();
-        let outcome = self.enqueue(config_id, session, CaptureTrigger::Scanner, resources, move |run_id, control, fleet| {
-            capture(
-                data,
-                config_path,
-                config_id,
-                workorder,
-                Some(request),
-                run_id,
-                control,
-                fleet,
-                &live_monitor,
-            )
-        });
+        let outcome = self.enqueue(
+            config_id,
+            session,
+            CaptureTrigger::Scanner,
+            resources,
+            WorkorderSummary::from_json(&workorder),
+            move |run_id, control, fleet| {
+                capture(
+                    data,
+                    config_path,
+                    config_id,
+                    workorder,
+                    Some(request),
+                    run_id,
+                    control,
+                    fleet,
+                    &live_monitor,
+                )
+            },
+        );
         if let Ok(value) = &outcome {
             if let Some(run_id) = value["run_id"].as_str() {
                 self.scans.mark_started(session, &scan_id, run_id);
@@ -627,6 +666,7 @@ impl ManualRecorder {
             session,
             CaptureTrigger::Plc,
             lease,
+            WorkorderSummary::default(),
             move |run_id, control, _| capture_plc(&data, request, run_id, control, &live_monitor),
         )
         .map_err(|error| (None, error))
@@ -668,10 +708,11 @@ impl ManualRecorder {
         session: u64,
         trigger: CaptureTrigger,
         resources: &Arc<RuntimeResources>,
+        workorder: WorkorderSummary,
         perform: impl FnOnce(String, &Control, &ResidentFleet) -> Result<()> + Send + 'static,
     ) -> Result<Value> {
         let lease = self.reserve_enqueue(config_id, resources)?;
-        self.spawn_with_lease(config_id, session, trigger, lease, perform)
+        self.spawn_with_lease(config_id, session, trigger, lease, workorder, perform)
     }
 
     fn spawn_with_lease(
@@ -680,6 +721,7 @@ impl ManualRecorder {
         session: u64,
         trigger: CaptureTrigger,
         lease: crate::runtime_resources::Lease,
+        workorder: WorkorderSummary,
         perform: impl FnOnce(String, &Control, &ResidentFleet) -> Result<()> + Send + 'static,
     ) -> Result<Value> {
         let run_id = new_uuid()?;
@@ -687,6 +729,7 @@ impl ManualRecorder {
             Arc::clone(&self.saved_notify),
             self.wake_handle.clone(),
         ));
+        control.update(|status| status.set_workorder(workorder));
         if let Some(preview) = &self.preview { preview.register(&control.preview); }
         let job_control = Arc::clone(&control);
         let job_run = run_id.clone();
@@ -910,7 +953,7 @@ impl Job {
             .as_ref()
             .map_or(0, |pending| pending.audio.block_count());
         let preparation_retained = self.control.preparation_custody.lock().map_err(internal)?.is_some();
-        Ok(json!({
+        let mut snapshot = json!({
             "config_id": self.config_id.to_string(), "run_id": self.run_id, "phase": status.phase,
             "trigger_source": self.trigger.text(),
             "target_frames": status.target, "received_frames": status.received, "durable_frames": status.durable,
@@ -924,7 +967,16 @@ impl Job {
             "stop_requested": self.control.canceled.load(Ordering::Acquire),
             "frame_origin": status.frame_origin, "source_generation": status.source_generation,
             "source_start_frame": status.source_start,
-        }))
+        });
+        if status.sn.is_some() || status.model.is_some() {
+            snapshot["workorder"] = json!({"sn": status.sn, "model": status.model});
+        }
+        if !self.worker.is_finished() && matches!(status.phase, "preparing" | "capturing" | "saving") {
+            if let Some(metrics) = self.control.preview.read_live_summary(true) {
+                snapshot["live_metrics"] = metrics;
+            }
+        }
+        Ok(snapshot)
     }
 }
 
@@ -1134,15 +1186,19 @@ fn capture_plc(
             }
         });
     match order {
-        Ok(order) => write_window(
-            CaptureWrite {
-                plan: &order.capture,
-                ..base
-            },
-            &window,
-            control,
-            buffered,
-        ),
+        Ok(order) => {
+            let workorder = WorkorderSummary::from_json(&order.capture.config_snapshot["workorder"]);
+            control.update(|status| status.set_workorder(workorder));
+            write_window(
+                CaptureWrite {
+                    plan: &order.capture,
+                    ..base
+                },
+                &window,
+                control,
+                buffered,
+            )
+        }
         Err(error) => {
             preserve_failed_window(
                 control,
@@ -2236,6 +2292,39 @@ mod tests {
     use std::sync::mpsc::sync_channel;
 
     #[test]
+    fn start_and_scan_snapshots_include_only_nonempty_workorders() {
+        let resources = Arc::new(RuntimeResources::default());
+        let data = tempfile::tempdir().unwrap();
+        let mut recorder = ManualRecorder {
+            data: data.path().to_owned(),
+            ..ManualRecorder::default()
+        };
+        let missing_config = data.path().join("missing-capture-config.db");
+        let manual = recorder.start(
+            missing_config.clone(), 7, json!({"barcode":" SN-01 ","product_model":" M-100 "}), 1, &resources,
+        ).unwrap();
+        assert_eq!(manual["workorder"], json!({"sn":"SN-01","model":"M-100"}));
+        assert_eq!(manual["runs"][0]["workorder"], manual["workorder"]);
+
+        let empty = recorder.start(
+            missing_config.clone(), 8, json!({"barcode":"  ","product_model":""}), 1, &resources,
+        ).unwrap();
+        assert!(empty.get("workorder").is_none());
+
+        let scan = recorder.start_scan(
+            missing_config,
+            &json!({
+                "config_id":"9","config_generation":null,"scan_id":"scan-1",
+                "workorder":{"sn":" SCAN-09 ","product_model":"   "}
+            }),
+            1,
+            &resources,
+        ).unwrap();
+        assert_eq!(scan["workorder"], json!({"sn":"SCAN-09","model":null}));
+        recorder.shutdown();
+    }
+
+    #[test]
     fn resident_writer_starts_without_waiting_for_an_existing_analysis_commit() {
         let resources = Arc::new(RuntimeResources::default());
         let commit = resources.begin(Work::AnalysisCommit).unwrap();
@@ -2243,7 +2332,7 @@ mod tests {
         let (entered, observed) = sync_channel(1);
         let (release, resume) = sync_channel(1);
         recorder
-            .enqueue(7, 1, CaptureTrigger::Manual, &resources, move |_, _, _| {
+            .enqueue(7, 1, CaptureTrigger::Manual, &resources, WorkorderSummary::default(), move |_, _, _| {
                 entered.send(()).unwrap();
                 resume.recv_timeout(Duration::from_secs(2)).unwrap();
                 Ok(())
@@ -2285,7 +2374,7 @@ mod tests {
         };
         let (entered, observed) = sync_channel(1);
         let (release, resume) = sync_channel(1);
-        recorder.enqueue(7, 1, CaptureTrigger::Manual, &resources, move |_, _, _| {
+        recorder.enqueue(7, 1, CaptureTrigger::Manual, &resources, WorkorderSummary::default(), move |_, _, _| {
             entered.send(()).unwrap();
             resume.recv_timeout(Duration::from_secs(2)).unwrap();
             Ok(())
@@ -2308,7 +2397,7 @@ mod tests {
             let (release_tx, release_rx) = sync_channel(1);
             let entered = entered_tx.clone();
             releases.push(release_tx);
-            recorder.enqueue(7, 1, CaptureTrigger::Manual, &resources, move |_, _, _| {
+            recorder.enqueue(7, 1, CaptureTrigger::Manual, &resources, WorkorderSummary::default(), move |_, _, _| {
                 let _ = entered.send(());
                 let _ = release_rx.recv_timeout(Duration::from_secs(2));
                 Ok(())
@@ -2317,7 +2406,7 @@ mod tests {
         for _ in 0..MAX_RECORDINGS {
             entered_rx.recv_timeout(Duration::from_secs(1)).unwrap();
         }
-        let err = recorder.enqueue(7, 1, CaptureTrigger::Manual, &resources, |_, _, _| Ok(()))
+        let err = recorder.enqueue(7, 1, CaptureTrigger::Manual, &resources, WorkorderSummary::default(), |_, _, _| Ok(()))
             .unwrap_err();
         assert_eq!(err.0, "CAPTURE_BUSY");
         for release in releases {
