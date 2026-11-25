@@ -713,19 +713,10 @@ mod tests {
         std::fs::write(&path, b"changed").unwrap();
     }
 
-    #[test]
-    fn replace_installed_requires_existing_protocol_and_clean_effect_journal() {
+    fn protocol_fixture(data: &Path, stations: &[(i64, i64, u16)]) -> rusqlite::Connection {
         use crate::develop_native_binding::{BindNativeInput, NativeBindingStore};
-        use crate::develop_plc_effects::{
-            feedback_request_sha256, ClaimResult, EffectKind, PlcEffectIntent, PlcEndpoint,
-        };
         use jingchen_backend::cpal_input::{HostKind, InputDevice, InputFormat};
-        use jingchen_backend::plc_trigger::{DetectedTrigger, TriggerId};
-        use jingchen_backend::qpc_alignment::TriggerQpc;
         use rusqlite::{params, Connection};
-
-        let tmp = tempfile::tempdir().unwrap();
-        let data = tmp.path();
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(
             "CREATE TABLE test_config_table(config_id INTEGER, config_name TEXT, plc_id INTEGER,
@@ -747,15 +738,33 @@ mod tests {
                  res_loudness_offset TEXT, res_vibrate_data_offset TEXT, res_ai_score_offset TEXT,
                  res_product_model_offset TEXT, res_spl_limit_up_offset TEXT, res_spl_limit_down_offset TEXT,
                  res_loudness_limit_up_offset TEXT, res_loudness_limit_down_offset TEXT,
-                 res_vibrate_limit_up_offset TEXT, res_vibrate_limit_down_offset TEXT, res_ai_score_limit_down_offset TEXT);
-             INSERT INTO test_config_table VALUES (1, '工位 A', 11, 31, 48000, '[0,1]', 1.0, 1.0, 0, '[]', 1);
-             INSERT INTO channel_config_table VALUES (1,1,0),(2,1,1);
-             INSERT INTO plc_table VALUES (11, 'PLC A', '127.0.0.1:1102', 0, 1, 7, 50, 3000);
-             INSERT INTO plc_field_offset_table(plc_id, start_signal_offset, sn_code_offset, product_model_offset, rotation_speed_offset,
-                 res_testing_signal_offset, res_finish_signal_offset, res_error_code_offset, res_sn_code_offset, res_result_offset, res_score_offset)
-                 VALUES (11, '0.2', '8.0', '40.0', '90.0', '0.3', '0.4', '104.0', '112.0', '0.5', '132.0');",
+                 res_vibrate_limit_up_offset TEXT, res_vibrate_limit_down_offset TEXT, res_ai_score_limit_down_offset TEXT);",
         )
         .unwrap();
+        for &(config_id, plc_id, db) in stations {
+            conn.execute(
+                "INSERT INTO test_config_table VALUES (?1, '工位', ?2, 31, 48000, '[0,1]', 1.0, 1.0, 0, '[]', 1)",
+                params![config_id, plc_id],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO channel_config_table VALUES (?1 * 2 - 1, ?1, 0), (?1 * 2, ?1, 1)",
+                [config_id],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO plc_table VALUES (?1, 'PLC', '127.0.0.1:1102', 0, 1, ?2, 50, 3000)",
+                params![plc_id, db],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO plc_field_offset_table(plc_id, start_signal_offset, sn_code_offset, product_model_offset, rotation_speed_offset,
+                     res_testing_signal_offset, res_finish_signal_offset, res_error_code_offset, res_sn_code_offset, res_result_offset, res_score_offset)
+                     VALUES (?1, '0.2', '8.0', '40.0', '90.0', '0.3', '0.4', '104.0', '112.0', '0.5', '132.0')",
+                [plc_id],
+            )
+            .unwrap();
+        }
         let cal = r#"{"version":1,"channels":[{"channel_index":0,"trusted":true,"channel_calibration_revision":1,"correction_db":0.0},{"channel_index":1,"trusted":true,"channel_calibration_revision":1,"correction_db":0.0}]}"#;
         conn.execute(
             "INSERT INTO managed_audio_input_table VALUES (31, '输入', 2, NULL, '合成输入', 'Windows WASAPI', 48000, 2, 3, ?1, '2026', '2026')",
@@ -787,7 +796,79 @@ mod tests {
                 &catalog,
             )
             .unwrap();
+        conn
+    }
 
+    #[test]
+    fn shared_plc_endpoint_preserves_distinct_db_contracts_through_install_and_load() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path();
+        let conn = protocol_fixture(data, &[(1, 1, 1002), (2, 2, 1003)]);
+        let mut stations = [declaration("1", "1"), declaration("2", "2")];
+        for station in &mut stations {
+            station.as_object_mut().unwrap().remove("layout_sha256");
+        }
+        stations[1]["revision"] = json!("8");
+        stations[1]["error_encoding"] = json!({"kind":"s7_string","capacity":6});
+        let document = draft(
+            &conn,
+            data,
+            json!({"schema":"develop-plc-protocols/v1","stations":stations}),
+        )
+        .expect("draft must accept separate DB blocks at the same endpoint");
+        assert_eq!(install_first(&conn, data, &document).unwrap()["stations"], 2);
+        let registry = ProtocolRegistry::load(data, &request(&[1, 2])).unwrap();
+        let [first, second] = registry.expected_stations() else {
+            panic!("expected both installed stations");
+        };
+        assert_eq!((first.config_id(), first.plc_id()), (1, 1));
+        assert_eq!((second.config_id(), second.plc_id()), (2, 2));
+        let declared = DeclaredOutputContract {
+            error_encoding: ErrorEncoding::Int16,
+            input_sn_capacity: Some(15),
+            input_model_capacity: Some(36),
+            output_sn_capacity: Some(15),
+            output_model_capacity: None,
+        };
+        assert_eq!(first.contract.declared, declared);
+        assert_eq!(first.revision().get(), 7);
+        assert_eq!(
+            second.contract.declared,
+            DeclaredOutputContract {
+                error_encoding: ErrorEncoding::S7String { capacity: 6 },
+                ..declared
+            }
+        );
+        assert_eq!(second.revision().get(), 8);
+        assert_ne!(first.layout_sha256(), second.layout_sha256());
+        for (index, station) in registry.expected_stations().iter().enumerate() {
+            assert_eq!(
+                document["stations"][index]["layout_sha256"],
+                hex_sha256(station.layout_sha256())
+            );
+        }
+        let plans = StationPlanSet::load(
+            &conn,
+            &data.join("develop_cpal_bindings.db"),
+            registry.selections(),
+        )
+        .unwrap();
+        assert_eq!(plans.stations()[0].plc().db, 1002);
+        assert_eq!(plans.stations()[1].plc().db, 1003);
+        registry.compare_plan(&plans).unwrap();
+    }
+
+    #[test]
+    fn replace_installed_requires_existing_protocol_and_clean_effect_journal() {
+        use crate::develop_plc_effects::{
+            feedback_request_sha256, ClaimResult, EffectKind, PlcEffectIntent, PlcEndpoint,
+        };
+        use jingchen_backend::plc_trigger::{DetectedTrigger, TriggerId};
+        use jingchen_backend::qpc_alignment::TriggerQpc;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path();
+        let conn = protocol_fixture(data, &[(1, 11, 7)]);
         let make_doc = |rev: &str, reference: &str| {
             let mut s = declaration("1", "11");
             s["revision"] = json!(rev);
