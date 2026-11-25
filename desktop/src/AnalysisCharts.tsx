@@ -4,6 +4,7 @@ import type { ImportedFrameRange } from './importedAudioData';
 import type { ColorScaleDb } from './analysisData';
 import { currentAxisLabel, type CurrentPoint, type CurrentTrace } from './currentTrace';
 import { chartCsv, readSpectrumCsv, visibleFrequencyHz, writeChartImage, writeChartOutput, type NativeSpectrumCsv } from './chartOutput';
+import { formatTickLabel, linearTicks, logTicks } from './chartTicks';
 import {
   boxChartViewport, chartFraction, chartPointFraction, chartPointInside, chartValue, chartWheelScale, clampChartPoint,
   equalChartViewport, panChartViewport, reconcileChartViewport, zoomChartViewport,
@@ -352,12 +353,6 @@ function extent(series: Iterable<readonly AnalysisSample[]>): Span {
   return { min, max };
 }
 
-function tickLabel(value: number) {
-  if (!Number.isFinite(value)) return '—';
-  if (Math.abs(value) >= 1000) return `${+(value / 1000).toFixed(1)}k`;
-  return `${+value.toPrecision(3)}`;
-}
-
 const plotInset = { left: 45, top: 9, bottom: 40 };
 const colorScaleInset = 48;
 const currentScaleInset = 56;
@@ -373,63 +368,85 @@ function clipPlot(ctx: CanvasRenderingContext2D, plot: PlotArea) {
   ctx.beginPath(); ctx.rect(plot.left, plot.top, plot.width, plot.height); ctx.clip();
 }
 
-type Axis = { span: Span; label: string; ticks?: (value: number) => number };
+type Axis = { span: Span; label: string; scale?: number; log?: boolean };
 
-function drawAxes(ctx: CanvasRenderingContext2D, plot: ReturnType<typeof plotArea>, x: Axis, y: Axis, grid: boolean) {
+const axisColor = '#94a3b8';
+const verticalLabelSpacing = 10 + 4;
+
+function forEachVerticalTick(values: readonly number[], positionOf: (value: number) => number, draw: (value: number, position: number) => void) {
+  let previous = Infinity;
+  for (const value of values) {
+    const position = positionOf(value);
+    if (previous - position < verticalLabelSpacing) continue;
+    draw(value, position);
+    previous = position;
+  }
+}
+
+function drawAxes(ctx: CanvasRenderingContext2D, plot: PlotArea, x: Axis, y: Axis, grid: boolean) {
+  const xTarget = Math.max(2, Math.min(7, Math.floor(plot.width / 58)));
+  const xScale = x.scale ?? 1;
+  const xTicks = x.log ? logTicks(x.span.min, x.span.max, xTarget)
+    : linearTicks(x.span.min / xScale, x.span.max / xScale, xTarget);
+  const xCoords = 'logPositions' in xTicks ? xTicks.logPositions : xTicks.values.map(value => value * xScale);
+  const xPositions = xCoords.map(coord => plot.left + chartFraction(x.span, coord) * plot.width);
+  const yTarget = Math.max(3, Math.min(7, Math.floor(plot.height / 42)));
+  const yTicks = linearTicks(y.span.min, y.span.max, yTarget);
+  const yPosition = (value: number) => plot.bottom - chartFraction(y.span, value) * plot.height;
+
   ctx.font = '10px system-ui, sans-serif';
   ctx.fillStyle = labelColor;
-  ctx.strokeStyle = gridColor;
   ctx.lineWidth = 1;
-  const divisions = plot.width < 156 ? 2 : 4;
-  const xLabels = Array.from({ length: divisions + 1 }, (_, index) => {
-    const value = x.span.min + (index / divisions) * (x.span.max - x.span.min);
-    return tickLabel(x.ticks ? x.ticks(value) : value);
-  });
-  const endpointWidth = Math.max(1, (plot.width - 8) / 2);
-  const finalLabelLeft = plot.right - Math.min(endpointWidth, ctx.measureText(xLabels[divisions]).width);
-  let previousRight = plot.left;
-  for (let i = 0; i <= divisions; i++) {
-    const ratio = i / divisions;
-    const position = plot.left + ratio * plot.width;
-    if (grid) {
+  if (grid) {
+    ctx.strokeStyle = gridColor;
+    ctx.beginPath();
+    for (const position of xPositions) {
       const snapped = Math.round(position) + 0.5;
-      ctx.beginPath(); ctx.moveTo(snapped, plot.top); ctx.lineTo(snapped, plot.bottom); ctx.stroke();
+      ctx.moveTo(snapped, plot.top); ctx.lineTo(snapped, plot.bottom);
     }
-    const atEdge = i === 0 || i === divisions;
-    const measured = ctx.measureText(xLabels[i]).width;
-    const width = atEdge ? Math.min(measured, endpointWidth) : measured;
-    const left = i === 0 ? position : i === divisions ? position - width : position - width / 2;
-    if (!atEdge && (left < previousRight + 5 || left + width > finalLabelLeft - 5)) continue;
-    ctx.textAlign = i === 0 ? 'left' : i === divisions ? 'right' : 'center';
-    ctx.textBaseline = 'top';
-    if (atEdge) ctx.fillText(xLabels[i], position, plot.bottom + 5, endpointWidth);
-    else ctx.fillText(xLabels[i], position, plot.bottom + 5);
+    for (const value of yTicks.values) {
+      const snapped = Math.round(yPosition(value)) + 0.5;
+      ctx.moveTo(plot.left, snapped); ctx.lineTo(plot.right, snapped);
+    }
+    ctx.stroke();
+  }
+
+  ctx.strokeStyle = axisColor;
+  const leftSpine = Math.round(plot.left) + 0.5;
+  const bottomSpine = Math.round(plot.bottom) + 0.5;
+  ctx.beginPath();
+  ctx.moveTo(leftSpine, plot.top); ctx.lineTo(leftSpine, bottomSpine); ctx.lineTo(plot.right, bottomSpine);
+  ctx.textBaseline = 'top';
+  let previousRight = -Infinity;
+  for (const [index, position] of xPositions.entries()) {
+    const label = formatTickLabel(xTicks.values[index], xTicks.step);
+    const width = ctx.measureText(label).width;
+    if (width > plot.width) continue;
+    const centeredLeft = position - width / 2;
+    const left = Math.max(plot.left, Math.min(plot.right - width, centeredLeft));
+    if (left < previousRight + 6) continue;
+    ctx.textAlign = centeredLeft < plot.left ? 'left' : centeredLeft + width > plot.right ? 'right' : 'center';
+    const anchor = ctx.textAlign === 'left' ? plot.left : ctx.textAlign === 'right' ? plot.right : position;
+    ctx.fillText(label, anchor, plot.bottom + 6);
+    ctx.moveTo(position, plot.bottom); ctx.lineTo(position, plot.bottom + 4);
     previousRight = left + width;
   }
+
+  ctx.textAlign = 'right';
+  ctx.textBaseline = 'middle';
   let maxTickWidth = 0;
-  for (let i = 0; i <= 4; i++) {
-    const ratio = i / 4;
-    const position = plot.bottom - ratio * plot.height;
-    if (grid) {
-      const snapped = Math.round(position) + 0.5;
-      ctx.beginPath(); ctx.moveTo(plot.left, snapped); ctx.lineTo(plot.right, snapped); ctx.stroke();
-    }
-    ctx.textAlign = 'right';
-    ctx.textBaseline = 'middle';
-    const label = tickLabel(y.span.min + ratio * (y.span.max - y.span.min));
+  forEachVerticalTick(yTicks.values, yPosition, (value, position) => {
+    const label = formatTickLabel(value, yTicks.step);
     maxTickWidth = Math.max(maxTickWidth, ctx.measureText(label).width);
-    ctx.fillText(label, plot.left - 5, position);
-  }
-  ctx.strokeStyle = '#94a3b8';
-  if (grid) {
-    const left = Math.round(plot.left) + 0.5;
-    const bottom = Math.round(plot.bottom) + 0.5;
-    ctx.beginPath(); ctx.moveTo(left, plot.top); ctx.lineTo(left, bottom); ctx.lineTo(plot.right, bottom); ctx.stroke();
-  }
+    ctx.fillText(label, plot.left - 6, position);
+    ctx.moveTo(plot.left - 4, position); ctx.lineTo(plot.left, position);
+  });
+  ctx.stroke();
+
   ctx.textAlign = 'center';
   ctx.textBaseline = 'top';
   ctx.fillText(x.label, plot.left + plot.width / 2, plot.bottom + 20);
-  if (plot.height >= 160 && plot.left - 8 - maxTickWidth >= 10) {
+  if (plot.height >= 160 && plot.left - 9 - maxTickWidth >= 10) {
     ctx.save();
     ctx.translate(8, plot.top + plot.height / 2);
     ctx.rotate(-Math.PI / 2);
@@ -473,7 +490,6 @@ export function AnalysisLines({ label, x, series, xUnit, yUnit, yBounds, logFreq
   const draw: Drawing = useCallback((ctx, { plot, visible }) => {
     const toX = (value: number) => plot.left + chartFraction(visible.x, value) * plot.width;
     const toY = (value: number) => plot.bottom - chartFraction(visible.y, value) * plot.height;
-    const ticks = log ? (value: number) => 10 ** value : undefined;
     if (start !== undefined && end !== undefined && end > visible.x.min && start < visible.x.max) {
       const left = toX(start);
       const right = toX(end);
@@ -485,7 +501,7 @@ export function AnalysisLines({ label, x, series, xUnit, yUnit, yBounds, logFreq
       ctx.strokeRect(left, plot.top, right - left, plot.height);
       ctx.restore();
     }
-    drawAxes(ctx, plot, { span: visible.x, label: xUnit, ticks }, { span: visible.y, label: yUnit }, true);
+    drawAxes(ctx, plot, { span: visible.x, label: xUnit, log }, { span: visible.y, label: yUnit }, true);
     ctx.save();
     clipPlot(ctx, plot);
     for (const [index, line] of series.entries()) {
@@ -613,13 +629,12 @@ function drawCurrentOverlay(ctx: CanvasRenderingContext2D, plot: PlotArea, time:
   ctx.strokeStyle = '#8a4a0e'; ctx.fillStyle = '#8a4a0e'; ctx.lineWidth = 1;
   ctx.font = '10px system-ui, sans-serif'; ctx.textAlign = 'left'; ctx.textBaseline = 'middle';
   ctx.beginPath(); ctx.moveTo(plot.right, plot.top); ctx.lineTo(plot.right, plot.bottom);
-  for (let tick = 0; tick <= 4; tick++) {
-    const fraction = tick / 4;
-    const y = plot.bottom - fraction * plot.height;
+  const target = Math.max(3, Math.min(5, Math.floor(plot.height / 48)));
+  const { values: ticks, step } = linearTicks(current.min * magnitude, current.max * magnitude, target);
+  forEachVerticalTick(ticks, value => yAt(value / magnitude), (value, y) => {
     ctx.moveTo(plot.right, y); ctx.lineTo(plot.right + 3, y);
-    const value = (current.min + fraction * (current.max - current.min)) * magnitude;
-    if (Number.isFinite(value)) ctx.fillText(tickLabel(value), plot.right + 5, y, 31);
-  }
+    ctx.fillText(formatTickLabel(value, step), plot.right + 5, y, 31);
+  });
   ctx.stroke();
   ctx.translate(plot.right + 43, plot.top + plot.height / 2);
   ctx.rotate(-Math.PI / 2); ctx.textAlign = 'center';
@@ -770,7 +785,7 @@ export function AnalysisHeatmap({ times, frequencies, levels, levelUnit, colorSc
       }
       ctx.restore();
     }
-    drawAxes(ctx, plot, { span: visible.x, label: '时间 (s)', ticks: value => value / timeScale }, { span: visible.y, label: '频率 (Hz)' }, false);
+    drawAxes(ctx, plot, { span: visible.x, label: '时间 (s)', scale: timeScale }, { span: visible.y, label: '频率 (Hz)' }, false);
     if (overlay) drawCurrentOverlay(ctx, plot, visible.x, overlay, timeScale);
     const colorX = plot.right + extraRight;
     const bar = ctx.createLinearGradient(0, plot.bottom, 0, plot.top);
@@ -780,9 +795,22 @@ export function AnalysisHeatmap({ times, frequencies, levels, levelUnit, colorSc
     ctx.fillStyle = labelColor;
     ctx.textAlign = 'left';
     ctx.textBaseline = 'middle';
-    const levelLabel = colorScaleDb ? String : tickLabel;
-    ctx.fillText(levelLabel(levelSpan.max), colorX + 17, plot.top + 3, 30);
-    ctx.fillText(levelLabel(levelSpan.min), colorX + 17, plot.bottom - 3, 30);
+    const target = Math.max(3, Math.min(6, Math.floor(plot.height / 52)));
+    const { values: niceLevels, step } = linearTicks(levelSpan.min, levelSpan.max, target);
+    const yAt = (level: number) => plot.bottom - chartFraction(levelSpan, level) * plot.height;
+    // Reserve space for fixed endpoints, even if a nice tick lies very close to one.
+    const ticks = colorScaleDb ? [levelSpan.min, ...niceLevels.filter(level => {
+      const y = yAt(level);
+      return y - plot.top >= verticalLabelSpacing && plot.bottom - y >= verticalLabelSpacing;
+    }), levelSpan.max] : niceLevels;
+    ctx.strokeStyle = axisColor;
+    ctx.beginPath();
+    forEachVerticalTick(ticks, yAt, (level, y) => {
+      const fixedEndpoint = colorScaleDb && (level === levelSpan.min || level === levelSpan.max);
+      ctx.moveTo(colorX + 14, y); ctx.lineTo(colorX + 17, y);
+      ctx.fillText(fixedEndpoint ? String(level) : formatTickLabel(level, step), colorX + 19, y, 28);
+    });
+    ctx.stroke();
   }, [raster, levels, colorScaleDb, xBins, yBins, levelSpan, timeScale, extraRight, overlay]);
   const chartLabel = `${label}，横轴时间 (s)，纵轴频率 (Hz)，颜色表示${levelUnit}${overlay ? `，右轴${currentAxisLabel(overlay.unit)}` : ''}`;
   const identity = JSON.stringify([viewportKey, label, levelUnit, frameCount, timeScale]);

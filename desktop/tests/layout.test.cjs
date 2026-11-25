@@ -6117,7 +6117,7 @@ test('saved recording analysis polls until complete and switches charts by physi
     const context = { fillRect() { painted.push(this.fillStyle); }, fillText(label) { labels.push(label); },
       measureText(value) { return { width: String(value).length * 6 }; },
       createLinearGradient() { return { addColorStop() {} }; } };
-    for (const method of ['setTransform', 'clearRect', 'save', 'restore', 'translate', 'rotate', 'beginPath', 'rect', 'clip']) context[method] = () => {};
+    for (const method of ['setTransform', 'clearRect', 'save', 'restore', 'translate', 'rotate', 'beginPath', 'rect', 'clip', 'moveTo', 'lineTo', 'stroke']) context[method] = () => {};
     timeFrequency.getBoundingClientRect = () => ({ width: 440, height: 170 });
     timeFrequency.getContext = () => context;
     await React.act(async () => window.dispatchEvent(new window.Event('resize')));
@@ -6269,9 +6269,9 @@ test('recorded logarithmic FFT uses positive frequencies and excludes DC from bo
       save: noop, restore: noop, translate: noop, rotate: noop,
     });
     window.dispatchEvent(new window.Event('resize'));
-    assert.deepEqual(labels.slice(0, 5), ['10', '31.6', '100', '316', '1k']);
-    assert.equal(labels[5], '35');
-    assert.equal(labels[9], '42');
+    assert.deepEqual(labels.slice(0, 5), ['10', '50', '100', '500', '1k']);
+    assert.deepEqual(labels.slice(5, 7), ['35', '40']);
+    assert.ok(!labels.includes('31.6') && !labels.includes('316'));
   });
 });
 
@@ -8999,6 +8999,7 @@ test('AnalysisLines and AnalysisHeatmap reuse the same canvas DOM node across vi
       series: [{ label: '幅值', values: [-30, -10, -25] }],
       xUnit: '频率 (Hz)',
       yUnit: 'dB',
+      logFrequency: true, // Both bounds are decade ticks, so endpoint labels still verify the reset.
       viewportKey: 'run-1',
     }),
     backend,
@@ -9025,6 +9026,7 @@ test('AnalysisLines and AnalysisHeatmap reuse the same canvas DOM node across vi
           series: [{ label: '幅值', values: [-20, -15, -28] }],
           xUnit: '频率 (Hz)',
           yUnit: 'dB',
+          logFrequency: true,
           viewportKey: 'run-2',
         }));
       });

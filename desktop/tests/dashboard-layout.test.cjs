@@ -282,9 +282,17 @@ async function withMountedChart(run) {
   for (const [name, value] of Object.entries(globals)) Object.defineProperty(globalThis, name, { value, configurable: true });
   let width = 400;
   const labels = [];
+  const xLabels = [];
+  const xAnchors = new Map();
   const context = {
-    clearRect() { labels.length = 0; },
-    fillText(text) { labels.push(text); },
+    clearRect() { labels.length = 0; xLabels.length = 0; xAnchors.clear(); },
+    fillText(text, x, y) {
+      labels.push(text);
+      if (y === 206 && this.textBaseline === 'top') {
+        xLabels.push(text);
+        xAnchors.set(text, x);
+      }
+    },
     measureText(text) { return { width: String(text).length * 6 }; },
     createLinearGradient: () => ({ addColorStop() {} }),
   };
@@ -305,7 +313,7 @@ async function withMountedChart(run) {
     return event;
   };
   try {
-    await run({ canvas, render, labels, document: window.document, dispatch, resize(value) { width = value; } });
+    await run({ canvas, render, labels, xLabels, xAnchors, document: window.document, dispatch, resize(value) { width = value; } });
   } finally {
     await React.act(async () => root.unmount());
     dom.window.close();
@@ -317,31 +325,38 @@ async function withMountedChart(run) {
 }
 
 test('chart viewport supports anchored wheel, middle pan, box reset and changes of data identity', async () => {
-  await withMountedChart(async ({ canvas, render, labels, document, dispatch }) => {
+  await withMountedChart(async ({ canvas, render, xLabels, xAnchors, document, dispatch }) => {
     const settings = { label: '波形', x: [0, 50, 100], series: [{ label: '幅值', values: [-1, 5, 1] }],
       xUnit: '秒', yUnit: '幅值', viewportKey: 'live-lane' };
-    const ticks = () => [labels[0], labels[4]];
+    const fullTicks = ['0', '20', '40', '60', '80', '100'];
+    const wheelTicks = ['20', '40', '60', '80'];
+    const assertTick40Position = (min, width) => {
+      assert.ok(Math.abs(xAnchors.get('40') - (45 + 343 * (40 - min) / width)) < 1e-9);
+    };
     await render('AnalysisLines', settings);
-    assert.deepEqual(ticks(), ['0', '100']);
+    assert.deepEqual(xLabels, fullTicks);
     const gutterWheel = await dispatch(canvas(), 'wheel', { clientX: 20, clientY: 100, deltaY: -120 });
     assert.equal(gutterWheel.defaultPrevented, false);
-    assert.deepEqual(ticks(), ['0', '100']);
+    assert.deepEqual(xLabels, fullTicks);
 
     const centerWheel = await dispatch(canvas(), 'wheel', { clientX: 216.5, clientY: 100, deltaY: -120 });
     assert.equal(centerWheel.defaultPrevented, true);
-    assert.deepEqual(ticks(), ['7.5', '92.5']);
+    assert.deepEqual(xLabels, wheelTicks);
+    assertTick40Position(7.5, 85);
     await dispatch(canvas(), 'pointerdown', { button: 1, clientX: 200, clientY: 100 });
     await dispatch(canvas(), 'pointermove', { clientX: 245, clientY: 110 });
     assert.ok(canvas().classList.contains('analysis-chart-panning'));
     await dispatch(canvas(), 'pointerup', { button: 1, clientX: 245, clientY: 110 });
-    const panned = ticks().map(Number);
-    assert.ok(panned[0] < 7.5 && panned[1] < 92.5);
+    const pannedMin = 7.5 - 85 * 45 / 343;
+    assert.deepEqual(xLabels, ['0', '20', '40', '60', '80']);
+    assertTick40Position(pannedMin, 85);
     await dispatch(canvas(), 'pointerdown', { clientX: 130, clientY: 50 });
     await dispatch(canvas(), 'pointermove', { clientX: 300, clientY: 140 });
     assert.ok(document.querySelector('.analysis-chart-rubber-band'));
     await dispatch(canvas(), 'pointerup', { clientX: 300, clientY: 140 });
     assert.equal(document.querySelector('.analysis-chart-rubber-band'), null);
-    assert.ok(Number(ticks()[0]) > panned[0] && Number(ticks()[1]) < panned[1]);
+    assert.deepEqual(xLabels, ['20', '30', '40', '50']);
+    assertTick40Position(pannedMin + 85 * (130 - 45) / 343, 85 * (300 - 130) / 343);
 
     canvas().focus();
     await dispatch(canvas(), 'keydown', { key: 'F10', shiftKey: true });
@@ -349,24 +364,27 @@ test('chart viewport supports anchored wheel, middle pan, box reset and changes 
     assert.equal(action.textContent, '重置视图');
     assert.equal(document.activeElement, action);
     await React.act(async () => action.click());
-    assert.deepEqual(ticks(), ['0', '100']);
+    assert.deepEqual(xLabels, fullTicks);
+    assertTick40Position(0, 100);
     assert.equal(document.activeElement, canvas());
 
     await dispatch(canvas(), 'wheel', { clientX: 216.5, clientY: 100, deltaY: -120 });
     await render('AnalysisLines', { ...settings, x: [10, 60, 110] });
-    assert.deepEqual(ticks(), ['7.5', '92.5']);
+    assert.deepEqual(xLabels, wheelTicks);
+    assertTick40Position(7.5, 85);
     await render('AnalysisLines', { ...settings, x: [180, 230, 280] });
-    assert.deepEqual(ticks(), ['180', '280']);
+    const relocatedTicks = ['180', '200', '220', '240', '260', '280'];
+    assert.deepEqual(xLabels, relocatedTicks);
     await render('AnalysisLines', { ...settings, x: [190, 240, 290] });
-    assert.deepEqual(ticks(), ['190', '290']);
+    assert.deepEqual(xLabels, ['200', '220', '240', '260', '280']);
     await dispatch(canvas(), 'wheel', { clientX: 216.5, clientY: 100, deltaY: -120 });
     await render('AnalysisLines', { ...settings, x: [180, 230, 280], viewportKey: 'another-lane' });
-    assert.deepEqual(ticks(), ['180', '280']);
+    assert.deepEqual(xLabels, relocatedTicks);
   });
 });
 
 test('zoomed heatmap keeps current axis and the distinct exact frame brushes', async () => {
-  await withMountedChart(async ({ canvas, render, labels, document, dispatch, resize }) => {
+  await withMountedChart(async ({ canvas, render, labels, xLabels, document, dispatch, resize }) => {
     const selections = [];
     const settings = { times: [1, 3, 6, 9], frequencies: [0, 50], levels: [[1, 2, 3, 4], [4, 3, 2, 1]], levelUnit: 'dB',
       current: { unit: 'A', points: [{ time: 1, value: 1 }, { time: 8, value: 4 }] },
@@ -375,8 +393,7 @@ test('zoomed heatmap keeps current axis and the distinct exact frame brushes', a
     await render('AnalysisHeatmap', settings);
     assert.ok(labels.includes('电流 (A)'));
     await dispatch(canvas(), 'wheel', { clientX: 296, clientY: 100, deltaY: -120 });
-    assert.equal(labels[0], '1.5');
-    assert.equal(labels[4], '10');
+    assert.deepEqual(xLabels, ['2', '4', '6', '8', '10']);
     assert.ok(labels.includes('电流 (A)'));
     assert.ok(Math.abs(parseFloat(document.querySelector('.analysis-heatmap-selected').style.left) - 50 / 850 * 100) < 0.001);
 
@@ -399,12 +416,11 @@ test('zoomed heatmap keeps current axis and the distinct exact frame brushes', a
 });
 
 test('logarithmic viewport and Golden move use their plotted coordinates', async () => {
-  await withMountedChart(async ({ canvas, render, labels, dispatch }) => {
+  await withMountedChart(async ({ canvas, render, xLabels, dispatch }) => {
     await render('AnalysisLines', { label: '频谱', x: [1, 10, 100, 1000, 10000],
       series: [{ label: '声压', values: [0, 10, 20, 10, 0] }], xUnit: 'Hz', yUnit: 'dB', logFrequency: true });
     await dispatch(canvas(), 'wheel', { clientX: 130.75, clientY: 100, deltaY: -120 });
-    assert.equal(labels[0], '1.41');
-    assert.equal(labels[4], '3.5k');
+    assert.deepEqual(xLabels, ['2', '5', '10', '20', '50', '100', '200', '500', '1k', '2k']);
 
     const starts = [];
     await render('AnalysisLines', { label: '源波形概览', x: [0, 5, 10], series: [{ label: '幅值', values: [-1, 1, 0] }],
@@ -416,7 +432,7 @@ test('logarithmic viewport and Golden move use their plotted coordinates', async
     await dispatch(canvas(), 'pointerup', { clientX: 250, clientY: 100 });
     assert.equal(starts[0], 4);
     assert.ok(Math.abs(starts.at(-1) - (4 + 8.5 * 33.5 / 343)) < 1e-9);
-    assert.deepEqual([labels[0], labels[4]], ['0.75', '9.25']);
+    assert.deepEqual(xLabels, ['2', '4', '6', '8']);
   });
 });
 
