@@ -6260,10 +6260,15 @@ test('recorded logarithmic FFT uses positive frequencies and excludes DC from bo
     const canvas = document.querySelector('.legacy-dashboard-grid canvas[aria-label*="频谱"]');
     assert.match(canvas.getAttribute('aria-label'), /横轴频率 \(Hz，对数\)/);
     const labels = [];
+    const textCalls = [];
     const noop = () => {};
     canvas.getBoundingClientRect = () => ({ width: 260, height: 180 });
     canvas.getContext = () => ({
-      setTransform: noop, clearRect: noop, fillText: label => labels.push(label),
+      setTransform: noop, clearRect: noop,
+      fillText(text, x, y, maxWidth) {
+        labels.push(text);
+        textCalls.push({ text, x, y, maxWidth });
+      },
       measureText(label) { return { width: String(label).length * 6 }; },
       beginPath: noop, moveTo: noop, lineTo: noop, stroke: noop, fillRect: noop, rect: noop, clip: noop,
       save: noop, restore: noop, translate: noop, rotate: noop,
@@ -6271,6 +6276,11 @@ test('recorded logarithmic FFT uses positive frequencies and excludes DC from bo
     window.dispatchEvent(new window.Event('resize'));
     assert.deepEqual(labels.slice(0, 5), ['10', '50', '100', '500', '1k']);
     assert.deepEqual(labels.slice(5, 7), ['35', '40']);
+    const yTicks = textCalls.slice(5, 7);
+    assert.deepEqual(yTicks.map(({ x, y }) => [x, y]), [
+      [39, 140],
+      [39, 140 - (40 - 35) / (42 - 35) * 131],
+    ]);
     assert.ok(!labels.includes('31.6') && !labels.includes('316'));
   });
 });

@@ -80,11 +80,51 @@ test('tick labels honor step precision, compact magnitudes and never print negat
     [5000, 5000, '5k'], [2500, 500, '2.5k'], [1250, undefined, '1.25k'], [1250, 50, '1.25k'],
     [-1500000, 500000, '-1.5M'], [2000000, undefined, '2M'],
     [1, 1, '1'], [0.1 + 0.2, 0.1, '0.3'], [-120, 10, '-120'], [0.0907, undefined, '0.091'],
-    [0.00000125, 1e-8, '0.000001'],
+    [0.00000125, 1e-8, '1.25e-6'],
   ]) assert.equal(formatTickLabel(value, step), label, `${value} at step ${step}`);
 });
 
-async function renderChart(Component, props, { width = 360, height = 320, charWidth = 6 } = {}) {
+test('fine-scale labels distinguish small linear ticks and 24-bit PCM counts', () => {
+  const fine = linearTicks(1e-7, 5e-7, 5);
+  assert.deepEqual(fine, { values: [1e-7, 2e-7, 3e-7, 4e-7, 5e-7], step: 1e-7 });
+  assert.deepEqual(fine.values.map(value => formatTickLabel(value, fine.step)), ['1e-7', '2e-7', '3e-7', '4e-7', '5e-7']);
+
+  const count = 2 ** -23;
+  const pcm = linearTicks(-count, 4 * count, 11);
+  assert.deepEqual(pcm.values.map(value => formatTickLabel(value, pcm.step)),
+    ['-1e-7', '-5e-8', '0', '5e-8', '1e-7', '1.5e-7', '2e-7', '2.5e-7', '3e-7', '3.5e-7', '4e-7', '4.5e-7']);
+  assert.equal(formatTickLabel(-3e-8), '-3e-8');
+  assert.equal(formatTickLabel(2.5e-7), '2.5e-7');
+});
+
+test('fine-scale precision preserves distinct ticks near offsets and below the usual zero threshold', () => {
+  for (const [min, max, expected] of [
+    [0.00010001, 0.00010005, ['0.00010001', '0.00010002', '0.00010003', '0.00010004', '0.00010005']],
+    [0.00100000001, 0.00100000005, ['1.00000001e-3', '1.00000002e-3', '1.00000003e-3', '1.00000004e-3', '1.00000005e-3']],
+    [1e-13, 5e-13, ['1e-13', '2e-13', '3e-13', '4e-13', '5e-13']],
+    [1000.0000001, 1000.0000005, ['1.0000000001k', '1.0000000002k', '1.0000000003k', '1.0000000004k', '1.0000000005k']],
+    [1000000.0000001, 1000000.0000005,
+      ['1.0000000000001M', '1.0000000000002M', '1.0000000000003M', '1.0000000000004M', '1.0000000000005M']],
+  ]) {
+    const { values, step } = linearTicks(min, max, 5);
+    assert.deepEqual(values.map(value => formatTickLabel(value, step)), expected);
+  }
+});
+
+test('compact unit scaling does not merge distinct ticks near floating-point resolution', () => {
+  for (const [min, max, suffix] of [
+    [1000.0000000000005, 1000.0000000000014, 'k'],
+    [1000000.0000000002, 1000000.0000000012, 'M'],
+  ]) {
+    const { values, step } = linearTicks(min, max, 5);
+    assert.ok(values.length >= 5);
+    const labels = values.map(value => formatTickLabel(value, step));
+    assert.ok(labels.every(label => label.endsWith(suffix)));
+    assert.equal(new Set(labels).size, values.length, labels.join(', '));
+  }
+});
+
+async function renderChart(Component, props, { width = 360, height = 320, charWidth = 6, boxes = [] } = {}) {
   const dom = new JSDOM('<div id="root"></div>', { url: 'http://localhost/' });
   const { window } = dom;
   const globals = { window, document: window.document, IS_REACT_ACT_ENVIRONMENT: true };
@@ -96,7 +136,7 @@ async function renderChart(Component, props, { width = 360, height = 320, charWi
   let segments;
   const context = {
     clearRect() { labels.length = 0; strokes.length = 0; },
-    fillText(text, x, y) { labels.push({ text, x, y, align: this.textAlign, baseline: this.textBaseline }); },
+    fillText(text, x, y, maxWidth) { labels.push({ text, x, y, maxWidth, align: this.textAlign, baseline: this.textBaseline }); },
     measureText(text) { return { width: text.length * charWidth }; },
     createLinearGradient: () => ({ addColorStop() {} }),
     beginPath() { segments = []; },
@@ -111,6 +151,14 @@ async function renderChart(Component, props, { width = 360, height = 320, charWi
   const root = createRoot(window.document.getElementById('root'));
   try {
     await React.act(async () => root.render(React.createElement(Component, props)));
+    const canvas = window.document.querySelector('canvas');
+    for (const [[left, top], [right, bottom]] of boxes) {
+      for (const [type, clientX, clientY] of [['pointerdown', left, top], ['pointermove', right, bottom], ['pointerup', right, bottom]]) {
+        const event = new window.MouseEvent(type, { button: 0, clientX, clientY, bubbles: true, cancelable: true });
+        Object.defineProperty(event, 'pointerId', { value: 1 });
+        await React.act(async () => canvas.dispatchEvent(event));
+      }
+    }
     return { labels: labels.slice(), segments: color => strokes.filter(stroke => stroke.color === color).flatMap(stroke => stroke.segments) };
   } finally {
     await React.act(async () => root.unmount());
@@ -149,6 +197,7 @@ test('a short fixed color scale keeps exact endpoints ahead of nearby interior t
   const { labels, segments } = await renderChart(chart.AnalysisHeatmap, { ...heatmap, colorScaleDb: [24.95, 35.05] }, { height: 100 });
   const colorLabels = labels.filter(label => label.x === 331);
   assert.deepEqual(texts(colorLabels), ['24.95', '30', '35.05']);
+  assert.ok(colorLabels.every(({ maxWidth }) => maxWidth >= 27 && maxWidth <= 29));
   assert.ok(colorLabels.every(({ y }, i) => i === 0 || colorLabels[i - 1].y - y >= 14));
   assert.deepEqual(segments('#94a3b8').filter(([[x1], [x2]]) => x1 === 326 && x2 === 329),
     colorLabels.map(({ y }) => [[326, y], [329, y]]));
@@ -159,8 +208,9 @@ test('the right current scale uses nice ticks in the original current units', as
   const { labels, segments } = await renderChart(chart.AnalysisHeatmap, { ...heatmap, current });
   const currentLabels = labels.filter(label => label.x === 261);
   assert.deepEqual(texts(currentLabels), ['1', '2', '3', '4', '5']);
-  for (const { text, y, align } of currentLabels) {
+  for (const { text, y, maxWidth, align } of currentLabels) {
     assert.equal(align, 'left');
+    assert.equal(maxWidth, 31);
     assert.ok(Math.abs(y - (280 - 271 * (Number(text) - 0.0907) / (5.98 - 0.0907))) < 1e-9);
   }
   assert.deepEqual(segments('#8a4a0e').filter(([[x1], [x2]]) => x1 === 256 && x2 === 259),
@@ -179,6 +229,26 @@ test('log spectrum draws clean labels at logarithmic positions with snapped grid
   const grid = segments('#e2e8f0');
   assert.ok(grid.some(([[x1, y1], [x2, y2]]) => x1 === 161.5 && x2 === 161.5 && y1 === 9 && y2 === 280));
   assert.ok(grid.some(([[x1, y1], [x2, y2]]) => x1 === 45 && x2 === 508 && y1 === y2 && y1 % 1 === 0.5));
+});
+
+test('two box zooms fit wide y labels in the gutter without moving their plotted coordinates', async () => {
+  const { labels } = await renderChart(chart.AnalysisLines,
+    { ...spectrum, yBounds: { min: -121, max: -92.6 } },
+    { width: 520, height: 480, boxes: [[[100, 119], [450, 124]], [[100, 247], [450, 252]]] });
+  const yTicks = labels.filter(({ x, align }) => x === 39 && align === 'right');
+  assert.deepEqual(texts(yTicks), ['-100.034', '-100.0335', '-100.033', '-100.0325', '-100.032', '-100.0315', '-100.031', '-100.0305']);
+
+  const valueAt = (y, min, max) => min + (440 - y) / 431 * (max - min);
+  const firstMin = valueAt(124, -121, -92.6);
+  const firstMax = valueAt(119, -121, -92.6);
+  const min = valueAt(252, firstMin, firstMax);
+  const max = valueAt(247, firstMin, firstMax);
+  for (const { text, y, maxWidth } of yTicks) {
+    assert.ok(text.length * 6 > 39, `${text} must need gutter fitting`);
+    assert.equal(maxWidth, 37, `${text} must fit with a 2 px left margin`);
+    const expectedY = 440 - (Number(text) - min) / (max - min) * 431;
+    assert.ok(Math.abs(y - expectedY) < 1e-9, `${text}: ${y} vs ${expectedY}`);
+  }
 });
 
 test('crowded x labels stay inside the plot with at least six pixels between their boxes', async () => {

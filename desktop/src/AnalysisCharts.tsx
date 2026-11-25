@@ -438,7 +438,7 @@ function drawAxes(ctx: CanvasRenderingContext2D, plot: PlotArea, x: Axis, y: Axi
   forEachVerticalTick(yTicks.values, yPosition, (value, position) => {
     const label = formatTickLabel(value, yTicks.step);
     maxTickWidth = Math.max(maxTickWidth, ctx.measureText(label).width);
-    ctx.fillText(label, plot.left - 6, position);
+    ctx.fillText(label, plot.left - 6, position, Math.max(1, plot.left - 8));
     ctx.moveTo(plot.left - 4, position); ctx.lineTo(plot.left, position);
   });
   ctx.stroke();

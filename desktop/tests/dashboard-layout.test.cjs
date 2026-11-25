@@ -283,15 +283,13 @@ async function withMountedChart(run) {
   let width = 400;
   const labels = [];
   const xLabels = [];
-  const xAnchors = new Map();
+  const textCalls = [];
   const context = {
-    clearRect() { labels.length = 0; xLabels.length = 0; xAnchors.clear(); },
-    fillText(text, x, y) {
+    clearRect() { labels.length = 0; xLabels.length = 0; textCalls.length = 0; },
+    fillText(text, x, y, maxWidth) {
       labels.push(text);
-      if (y === 206 && this.textBaseline === 'top') {
-        xLabels.push(text);
-        xAnchors.set(text, x);
-      }
+      textCalls.push({ text, x, y, maxWidth });
+      if (y === 206 && this.textBaseline === 'top') xLabels.push(text);
     },
     measureText(text) { return { width: String(text).length * 6 }; },
     createLinearGradient: () => ({ addColorStop() {} }),
@@ -313,7 +311,7 @@ async function withMountedChart(run) {
     return event;
   };
   try {
-    await run({ canvas, render, labels, xLabels, xAnchors, document: window.document, dispatch, resize(value) { width = value; } });
+    await run({ canvas, render, labels, xLabels, textCalls, document: window.document, dispatch, resize(value) { width = value; } });
   } finally {
     await React.act(async () => root.unmount());
     dom.window.close();
@@ -325,13 +323,14 @@ async function withMountedChart(run) {
 }
 
 test('chart viewport supports anchored wheel, middle pan, box reset and changes of data identity', async () => {
-  await withMountedChart(async ({ canvas, render, xLabels, xAnchors, document, dispatch }) => {
+  await withMountedChart(async ({ canvas, render, xLabels, textCalls, document, dispatch }) => {
     const settings = { label: '波形', x: [0, 50, 100], series: [{ label: '幅值', values: [-1, 5, 1] }],
       xUnit: '秒', yUnit: '幅值', viewportKey: 'live-lane' };
     const fullTicks = ['0', '20', '40', '60', '80', '100'];
     const wheelTicks = ['20', '40', '60', '80'];
     const assertTick40Position = (min, width) => {
-      assert.ok(Math.abs(xAnchors.get('40') - (45 + 343 * (40 - min) / width)) < 1e-9);
+      const tick = textCalls.find(call => call.text === '40' && call.y === 206);
+      assert.ok(Math.abs(tick.x - (45 + 343 * (40 - min) / width)) < 1e-9);
     };
     await render('AnalysisLines', settings);
     assert.deepEqual(xLabels, fullTicks);
@@ -416,11 +415,16 @@ test('zoomed heatmap keeps current axis and the distinct exact frame brushes', a
 });
 
 test('logarithmic viewport and Golden move use their plotted coordinates', async () => {
-  await withMountedChart(async ({ canvas, render, xLabels, dispatch }) => {
+  await withMountedChart(async ({ canvas, render, xLabels, textCalls, dispatch }) => {
     await render('AnalysisLines', { label: '频谱', x: [1, 10, 100, 1000, 10000],
       series: [{ label: '声压', values: [0, 10, 20, 10, 0] }], xUnit: 'Hz', yUnit: 'dB', logFrequency: true });
     await dispatch(canvas(), 'wheel', { clientX: 130.75, clientY: 100, deltaY: -120 });
     assert.deepEqual(xLabels, ['2', '5', '10', '20', '50', '100', '200', '500', '1k', '2k']);
+    for (const [text, logHz] of [['10', 1], ['100', 2]]) {
+      const tick = textCalls.find(call => call.text === text && call.y === 206);
+      const expectedX = 45 + (logHz - 0.15) / (3.55 - 0.15) * 343;
+      assert.ok(Math.abs(tick.x - expectedX) < 1e-9, `${text} Hz: ${tick.x} vs ${expectedX}`);
+    }
 
     const starts = [];
     await render('AnalysisLines', { label: '源波形概览', x: [0, 5, 10], series: [{ label: '幅值', values: [-1, 1, 0] }],

@@ -77,14 +77,36 @@ export function logTicks(logMin: number, logMax: number, maxTicks: number): { va
   return { values, logPositions: values.map(Math.log10) };
 }
 
+function trimFraction(rounded: string) {
+  return rounded.replace(/(\.\d*?[1-9])0+$|\.0+$/, '$1');
+}
+
 export function formatTickLabel(value: number, step?: number): string {
   if (!Number.isFinite(value)) return '—';
-  if (Math.abs(value) < 1e-12 * Math.max(1, step ?? 1)) return '0';
   const magnitude = Math.abs(value);
+  const zeroThreshold = 1e-12 * Math.max(1, step ?? 1);
+  const halfStep = step !== undefined && step > 0 ? step / 2 : Infinity;
+  // Keep the usual zero tolerance without hiding genuine ticks on a very fine axis.
+  if (value === 0 || magnitude < Math.min(zeroThreshold, halfStep)) return '0';
   const unit = magnitude >= 1_000_000 ? 1_000_000 : magnitude >= 1000 ? 1000 : 1;
   const scaledStep = step === undefined ? 0 : step / unit;
-  const decimals = scaledStep > 0 ? Math.min(6, Math.max(0, -Math.floor(Math.log10(scaledStep) + 1e-9))) : 3;
-  const rounded = (value / unit).toFixed(decimals);
-  const label = Number(rounded) === 0 ? '0' : rounded.replace(/(\.\d*?[1-9])0+$|\.0+$/, '$1');
-  return label + (unit === 1_000_000 ? 'M' : unit === 1000 ? 'k' : '');
+  const stepExponent = scaledStep > 0 ? Math.floor(Math.log10(scaledStep) + 1e-9) : undefined;
+  const rawDecimals = stepExponent === undefined ? 3 : Math.max(0, -stepExponent);
+  if (unit === 1 && (magnitude < 1e-6 || rawDecimals > (magnitude >= 1e-4 ? 9 : 6))) {
+    const exponent = Math.floor(Math.log10(magnitude) + 1e-9);
+    // An offset axis can need more mantissa digits than a span near zero.
+    const digits = Math.min(16, Math.max(0, stepExponent === undefined ? 2 : exponent - stepExponent));
+    const [mantissa, power] = value.toExponential(digits).split('e');
+    return `${trimFraction(mantissa)}e${power}`;
+  }
+  const suffix = unit === 1_000_000 ? 'M' : unit === 1000 ? 'k' : '';
+  if (unit > 1 && rawDecimals > 6 && magnitude < 1e21) {
+    // Shift the decimal in the text: floating-point division can merge nearby ticks.
+    const places = unit === 1_000_000 ? 6 : 3;
+    const [whole, fraction = ''] = value.toFixed(Math.min(16, rawDecimals - places)).split('.');
+    const point = whole.length - places;
+    return trimFraction(`${whole.slice(0, point)}.${whole.slice(point)}${fraction}`) + suffix;
+  }
+  const rounded = (value / unit).toFixed(unit === 1 ? rawDecimals : Math.min(6, rawDecimals));
+  return Number(rounded) === 0 ? '0' : trimFraction(rounded) + suffix;
 }
