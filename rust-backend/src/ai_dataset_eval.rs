@@ -60,6 +60,9 @@ pub(crate) struct EvalError {
     pub message: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub scan_summary: Option<Box<ScanSummary>>,
+    // Scan status stays compact; the worker can page these diagnostics separately.
+    #[serde(skip)]
+    pub scan_warnings: Vec<ScanWarning>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
@@ -275,6 +278,7 @@ impl EvalError {
             code,
             message: message.to_string(),
             scan_summary: None,
+            scan_warnings: Vec::new(),
         }
     }
 }
@@ -426,25 +430,29 @@ impl ScanFiles {
     fn walk(
         &mut self,
         logical: &Path,
-        anchor: &AnchoredDirectory,
+        directory: &LockedDirectory,
         is_root: bool,
         label: Option<Label>,
         cancelled: &impl Fn() -> bool,
     ) -> Result<()> {
-        for entry in fs::read_dir(anchor.resolved_guid_directory()).map_err(io_error)? {
+        // read_dir takes a path. Keep the validated directory and its write-denying
+        // lock alive through enumeration and recursion so the path cannot pivot.
+        for entry in fs::read_dir(directory.path()).map_err(io_error)? {
             check_cancel(cancelled)?;
             let entry = entry.map_err(io_error)?;
             // DirEntry::metadata does not follow the entry's reparse point.
             let meta = entry.metadata().map_err(io_error)?;
-            let name = entry.file_name();
-            if is_reparse(&meta)
-                || name.to_string_lossy().starts_with("~$")
-                || has_extension(Path::new(&name), "tmp")
-            {
+            if is_reparse(&meta) {
                 continue;
             }
+            let name = entry.file_name();
+            let temporary =
+                name.to_string_lossy().starts_with("~$") || has_extension(Path::new(&name), "tmp");
             let hidden = meta.file_attributes() & FILE_ATTRIBUTE_HIDDEN != 0;
             if meta.is_dir() {
+                if temporary {
+                    continue;
+                }
                 let label = if hidden {
                     None
                 } else if is_root {
@@ -453,12 +461,11 @@ impl ScanFiles {
                     label
                 };
                 let path = logical.join(name);
-                let child = AnchoredDirectory::open(&path).map_err(io_error)?;
+                let child = LockedDirectory::open(&path).map_err(io_error)?;
                 self.walk(&path, &child, false, label, cancelled)?;
             } else if meta.is_file() {
-                if let Some(label) =
-                    label.filter(|_| !hidden && has_extension(Path::new(&name), "wav"))
-                {
+                let wav = has_extension(Path::new(&name), "wav");
+                if let Some(label) = label.filter(|_| wav && !hidden && !temporary) {
                     self.wav_count += 1;
                     if self.wav_count > MAX_WAV_FILES {
                         return Err(EvalError::new(
@@ -470,7 +477,7 @@ impl ScanFiles {
                         .entry((logical.to_owned(), label))
                         .or_default()
                         .push(name);
-                } else {
+                } else if !temporary || (label.is_some() && !wav) {
                     self.ignored_files += 1;
                 }
             }
@@ -492,9 +499,9 @@ pub(crate) fn scan_dataset(
     cancelled: &impl Fn() -> bool,
 ) -> Result<DatasetScan> {
     check_cancel(cancelled)?;
-    let anchor = AnchoredDirectory::open(dataset_dir).map_err(invalid)?;
+    let directory = LockedDirectory::open(dataset_dir).map_err(invalid)?;
     let mut found = ScanFiles::default();
-    found.walk(dataset_dir, &anchor, true, None, cancelled)?;
+    found.walk(dataset_dir, &directory, true, None, cancelled)?;
     let mut summary = ScanSummary {
         ignored_files: found.ignored_files,
         ..Default::default()
@@ -599,6 +606,7 @@ pub(crate) fn scan_dataset(
     if samples.is_empty() {
         let mut error = invalid("所选测试集目录中没有可推理的有效 WAV 样本");
         error.scan_summary = Some(Box::new(summary));
+        error.scan_warnings = warnings;
         return Err(error);
     }
     Ok(DatasetScan {
@@ -775,21 +783,35 @@ pub(crate) fn analysis_window(
     audio_frames: u64,
 ) -> Result<AnalysisWindow> {
     let rate = f64::from(sample_rate_hz);
-    let offset_sec = config.analysis_window_offset_ms as f64 / 1_000.0;
-    let start_frame = u64::try_from(
-        u128::from(config.analysis_window_offset_ms) * u128::from(sample_rate_hz) / 1_000,
-    )
-    .map_err(|_| invalid("检测配置分析窗起点超出帧范围"))?;
-    let end_sec = offset_sec + config.analysis_duration;
-    let end = (end_sec * rate).floor();
-    if !end.is_finite() || end >= u64::MAX as f64 || end <= start_frame as f64 {
-        return Err(invalid("检测配置分析窗未包含有效帧范围"));
-    }
-    let end_frame = end as u64;
+    let start_milliframes =
+        u128::from(config.analysis_window_offset_ms) * u128::from(sample_rate_hz);
+    let start_frame = u64::try_from(start_milliframes / 1_000)
+        .map_err(|_| invalid("检测配置分析窗起点超出帧范围"))?;
+
+    // Interpret the saved float as its shortest decimal, as the timing validator
+    // does. Project onto milliframes (so the integer-ms offset adds exactly).
+    // The fractional digits are multiplied right to left; sub-milliframe
+    // digits cannot affect the final whole-frame floor.
+    let invalid_end = || invalid("检测配置分析窗未包含有效帧范围");
+    let duration = config.analysis_duration.to_string();
+    let (seconds, fraction) = duration.split_once('.').unwrap_or((&duration, ""));
+    let seconds: u64 = seconds.parse().map_err(|_| invalid_end())?;
+    let milliframes_per_second = u64::from(sample_rate_hz) * 1_000;
+    let fractional_milliframes = fraction.bytes().rev().fold(0, |carry, digit| {
+        (u64::from(digit - b'0') * milliframes_per_second + carry) / 10
+    });
+    let end_milliframes = start_milliframes
+        + u128::from(seconds) * u128::from(milliframes_per_second)
+        + u128::from(fractional_milliframes);
+    let end_frame = u64::try_from(end_milliframes / 1_000)
+        .ok()
+        .filter(|&end| end > start_frame)
+        .ok_or_else(invalid_end)?;
     if audio_frames <= start_frame {
         return Err(invalid("音频结束位置不晚于分析窗起点"));
     }
     if audio_frames < end_frame && !config.allow_incomplete_recording_analysis {
+        let end_sec = config.analysis_window_offset_ms as f64 / 1_000.0 + config.analysis_duration;
         return Err(invalid(format!(
             "音频实际时长 {:.1}s 短于分析窗截止 {:.1}s（配置拒绝不完整录音）",
             audio_frames as f64 / rate,
@@ -1822,6 +1844,96 @@ mod tests {
     }
 
     #[test]
+    fn scan_denies_writes_to_every_walked_directory_during_nested_enumeration() {
+        let f = Fixture::new();
+        f.pcm("OK/nested/a.wav", 1, 8_000, &[1]);
+        let recognized = f.dataset.join("OK");
+        let nested = recognized.join("nested");
+        let directories = [&f.dataset, &recognized, &nested];
+        // Junction conversion needs a writable directory handle. Probe real
+        // Windows sharing at the traversal's existing cancellation boundary.
+        let open_for_write = |path: &Path| {
+            OpenOptions::new()
+                .write(true)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(path)
+        };
+        for directory in directories {
+            assert!(open_for_write(directory).is_ok());
+        }
+        let observed_locked_walk = Cell::new(false);
+        let scan = scan_dataset(&f.dataset, false, &|| {
+            if directories.iter().all(|directory| {
+                open_for_write(directory)
+                    .err()
+                    .and_then(|error| error.raw_os_error())
+                    == Some(windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION as i32)
+            }) {
+                observed_locked_walk.set(true);
+            }
+            false
+        })
+        .unwrap();
+        assert_eq!(scan.samples.len(), 1);
+        assert!(
+            observed_locked_walk.get(),
+            "walk never denied writes to the whole traversed chain"
+        );
+        for directory in directories {
+            assert!(open_for_write(directory).is_ok());
+        }
+    }
+
+    #[test]
+    fn scan_preserves_all_corrupt_file_warnings_on_empty_result() {
+        let f = Fixture::new();
+        let corrupt = [f.path("OK/bad.wav"), f.path("NG/nested/empty.wav")];
+        fs::write(&corrupt[0], b"not a WAV header").unwrap();
+        fs::write(&corrupt[1], []).unwrap();
+        let error = scan_dataset(&f.dataset, false, &|| false).unwrap_err();
+        assert_eq!(error.code, "INVALID_ARGUMENT");
+        let summary = error.scan_summary.as_ref().unwrap();
+        assert_eq!(summary.total_samples, 0);
+        assert_eq!(summary.corrupt_files, corrupt.len());
+        assert_eq!(error.scan_warnings.len(), corrupt.len());
+        for path in corrupt {
+            assert!(error
+                .scan_warnings
+                .iter()
+                .any(|warning| warning.path == path && !warning.message.is_empty()));
+        }
+        assert!(serde_json::to_value(&error)
+            .unwrap()
+            .get("scan_warnings")
+            .is_none());
+    }
+
+    #[test]
+    fn scan_counts_temp_non_wavs_only_in_recognized_subtrees() {
+        let f = Fixture::new();
+        f.pcm("OK/a.wav", 1, 8_000, &[1]);
+        fs::write(f.path("OK/scratch.tmp"), []).unwrap();
+        let scan = f.scan(false);
+        assert_eq!(scan.summary.ignored_files, 1);
+        assert_eq!(scan.samples.len(), 1);
+        assert_eq!(scan.samples[0].name, "a.wav");
+
+        for path in [
+            "OK/nested/~$pending.txt",
+            "notes/scratch.tmp",
+            "notes/~$pending.txt",
+        ] {
+            fs::write(f.path(path), []).unwrap();
+        }
+        f.pcm("OK/~$pending.wav", 1, 8_000, &[1]);
+        let scan = f.scan(false);
+        assert_eq!(scan.summary.ignored_files, 2);
+        assert_eq!(scan.summary.corrupt_files, 0);
+        assert_eq!(scan.samples.len(), 1);
+        assert_eq!(scan.samples[0].name, "a.wav");
+    }
+
+    #[test]
     fn scan_limits_recognized_wavs_including_excluded_and_corrupt() {
         let f = Fixture::new();
         let only = f.pcm("OK/one.wav", 1, 8_000, &[1]);
@@ -2026,6 +2138,35 @@ mod tests {
         assert_eq!(read(1, "free").unwrap_err().code, "INVALID_ARGUMENT");
         db.execute_batch("UPDATE test_config_table SET analysis_window_offset_ms=0; UPDATE ai_toolchain_table SET enabled=0;").unwrap();
         assert_eq!(read(1, "free").unwrap_err().code, "TOOLCHAIN_DISABLED");
+    }
+
+    #[test]
+    fn analysis_window_uses_exact_decimal_endpoints() {
+        let mut config = config(&[0]);
+        config.analysis_duration = 0.29;
+        let window = analysis_window(&config, 48_000, 13_920).unwrap();
+        assert_eq!(
+            (window.window_start_frame, window.window_end_frame_exclusive),
+            (0, 13_920)
+        );
+        let error = analysis_window(&config, 48_000, 13_919).err().unwrap();
+        assert_eq!(error.code, "INVALID_ARGUMENT");
+        assert!(error.message.contains("配置拒绝不完整录音"));
+
+        config.analysis_window_offset_ms = 10;
+        let window = analysis_window(&config, 48_000, 14_401).unwrap();
+        assert_eq!(
+            (window.window_start_frame, window.window_end_frame_exclusive),
+            (480, 14_400)
+        );
+
+        config.analysis_window_offset_ms = 1;
+        config.analysis_duration = 0.106;
+        let window = analysis_window(&config, 44_100, 4_720).unwrap();
+        assert_eq!(
+            (window.window_start_frame, window.window_end_frame_exclusive),
+            (44, 4_718)
+        );
     }
 
     #[test]
