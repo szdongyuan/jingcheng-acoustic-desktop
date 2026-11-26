@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { errorMessage } from './backend';
 import {
   buildExportTreePreview, count, diagnosticRow, errorRow, exportCategories, formatThreshold, isId, readEvalPage, record,
@@ -14,7 +14,8 @@ type ExportProblem = { error: EvalError } & (
   | { unconfirmed?: false; resume?: Run }
 );
 type ExportEntry = { target: string; problem?: ExportProblem; receipt?: Receipt };
-const emptyExportSession: { run: Run | null; byJob: ReadonlyMap<string, ExportEntry> } = { run: null, byJob: new Map() };
+type ExportSessionState = { run: Run | null; byJob: ReadonlyMap<string, ExportEntry> };
+const emptyExportSession: ExportSessionState = { run: null, byJob: new Map() };
 type PagePosition = { offset: number; previous: number[] };
 const categoryLabels: Record<ExportCategory, string> = {
   NG_to_OK: '漏检样本（NG 判为 OK）', OK_to_NG: '误杀样本（OK 判为 NG）',
@@ -31,14 +32,24 @@ function readReceipt(status: Record<string, unknown>, id: string, exportDir: str
   return { export_id: id, export_dir: exportDir, phase: 'completed', fatal_error: null, exported_samples, copied_files, summary_csv_path, error_count, category_counts };
 }
 
-// The AI page owns the worker across its workspaces. Rust has one export slot per session.
-export function useDatasetExportSession(canEval: boolean, { rpc, poll }: DatasetEvalTransport) {
-  const [session, setSession] = useState(emptyExportSession);
+// The session owner outlives navigation. Rust has one export slot per session.
+export function useDatasetExportSession(canEval: boolean, { rpc, poll }: DatasetEvalTransport, scope?: object) {
+  const [saved, setSaved] = useState(() => ({ scope, session: emptyExportSession }));
+  const session = canEval && saved.scope === scope ? saved.session : emptyExportSession;
   const { run } = session;
 
+  const setSession = useCallback((update: (previous: ExportSessionState) => ExportSessionState) => {
+    setSaved(previous => {
+      if (previous.scope !== scope) return previous;
+      const session = update(previous.session);
+      return session === previous.session ? previous : { scope, session };
+    });
+  }, [scope]);
+
   useEffect(() => {
-    if (!canEval) setSession(emptyExportSession);
-  }, [canEval]);
+    setSaved(previous => previous.scope === scope && (canEval || previous.session === emptyExportSession)
+      ? previous : { scope, session: emptyExportSession });
+  }, [canEval, scope]);
 
   useEffect(() => {
     if (!canEval || !run) return;
@@ -78,7 +89,7 @@ export function useDatasetExportSession(canEval: boolean, { rpc, poll }: Dataset
       }
       return false;
     });
-  }, [canEval, run, rpc, poll]);
+  }, [canEval, run, rpc, poll, setSession]);
 
   function begin(attempt: Run) {
     if (!canEval) return;

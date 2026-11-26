@@ -3,6 +3,8 @@ import { errorMessage, invoke, invokeDashboardLayout, invokeHistoricalReport, re
 import UserDialog, { type UserDialogKind } from './UserDialog';
 import { DevicesPage } from './HardwarePage';
 import { AiPage } from './AiPage';
+import { datasetEvalTransport } from './AiDatasetEvalTab';
+import { useDatasetExportSession } from './AiDatasetExportView';
 import { ConfigsPage, type ConfigLeaveGuard } from './ConfigPage';
 import { TestConfigSelector, type SelectionPersistence, type TestConfigChoice } from './TestConfigSelector';
 import { useTestConfigSelection } from './useTestConfigSelection';
@@ -169,6 +171,7 @@ function App() {
   const runHistoryStateCache = useRef<DevelopRunHistoryCache | null>(null);
   const statisticsCache = useRef<{ total: number; ok: number; ng: number; abnormal?: number } | null>(null);
   const plcLimitReceipts = useMemo(() => new Map<string, string>(), [user]);
+  const datasetExportScope = useMemo(() => ({}), [user]);
   const playback = usePlayback();
   const developPlaybackAvailable = develop && status?.capabilities?.develop_playback === true;
   const developPlayback = useDevelopPlayback(user, developPlaybackAvailable);
@@ -315,6 +318,9 @@ function App() {
     revalidateConfigSelection();
   };
   const maintenanceRole = user?.role === '管理员' || user?.role === '工程师';
+  const datasetEvalSupported = status?.capabilities?.ai_dataset_eval === true;
+  const canDatasetEval = maintenanceRole && !loggingOut && status?.database?.ready === true;
+  const datasetExportSession = useDatasetExportSession(datasetEvalSupported && canDatasetEval, datasetEvalTransport, datasetExportScope);
   const recoveredSupported = maintenanceRole && status?.capabilities?.recording_recovery_lookup === true
     && status?.capabilities?.record_review === true;
   const recoveredAvailable = recoveredSupported && canReadSelection;
@@ -599,8 +605,7 @@ function App() {
           onBindingDialogChange={onBindingDialogChange} onCalibrationSettled={refreshStatus} processPlc={processPlc} />}
         {page === 'ai' && <AiPage canManage={maintenanceRole && !loggingOut && status?.database?.ready === true && status?.capabilities?.ai_registry_edit === true}
           canWrite={recordingIdle(operationalStatus) && !factoryLocked} leaveGuard={aiLeaveGuard} onDialogChange={onConfigDialogChange} onUncertain={warnAboutAiRegistry}
-          datasetEvalSupported={status?.capabilities?.ai_dataset_eval === true}
-          canDatasetEval={maintenanceRole && !loggingOut && status?.database?.ready === true}
+          datasetEvalSupported={datasetEvalSupported} canDatasetEval={canDatasetEval} exportSession={datasetExportSession}
           captureActive={developPlcCaptureActive || developCaptureSession.anyActive || !recordingIdle(operationalStatus) || factoryLocked} />}
       </main>
       {develop

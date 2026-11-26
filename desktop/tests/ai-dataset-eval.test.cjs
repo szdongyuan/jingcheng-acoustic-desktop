@@ -1257,6 +1257,87 @@ test('a fresh ready scan survives failed initial and later preview pages, with p
   } });
 });
 
+for (const acknowledged of [true, false]) {
+  test(`App preserves ${acknowledged ? 'a known export ID' : 'an unconfirmed export lock'} across AI管理 → 测试 → AI管理`, async () => {
+    const settled = deferred();
+    const exportId = 'app-export';
+    let statusReads = 0;
+    await mount(async ({ doc, open, click, button, field, input, waitFor, calls }) => {
+      async function login() {
+        const form = doc.querySelector('.login-card');
+        await input(form.querySelector('select'), '管理员');
+        const [username, password] = form.querySelectorAll('input');
+        await input(username, 'admin');
+        await input(password, 'test-password');
+        await click(/登\s*录/, form);
+        await waitFor(() => doc.querySelector('.legacy-nav'));
+      }
+      async function openExport() {
+        await click('AI管理', doc.querySelector('.legacy-nav'));
+        await open();
+        await waitFor(() => doc.querySelector('#evalPopulated'));
+        await click('导出错误音频');
+        return doc.querySelector('#evalExport');
+      }
+      const starts = () => calls.filter(([method]) => method === 'export_errors');
+      await login();
+      const original = await openExport();
+      await input(field('导出目标文件夹'), exportDir);
+      await click('开始导出错误音频', original);
+      assert.equal(starts().length, 1);
+      if (acknowledged) {
+        assert.equal(statusReads, 1);
+        assert.match(original.textContent, /正在导出错误音频/);
+      } else {
+        assert.match(original.querySelector('[role="alert"]').textContent, /导出启动未确认/);
+      }
+
+      await click('测试', doc.querySelector('.legacy-nav'));
+      assert.equal(original.isConnected, false);
+      if (acknowledged) await waitFor(() => statusReads === 2);
+      const returned = await openExport();
+      assert.equal(field('导出目标文件夹').value, exportDir);
+      assert.equal(button('开始导出错误音频', returned).disabled, true);
+      await click('开始导出错误音频', returned);
+      assert.equal(starts().length, 1);
+      if (acknowledged) {
+        assert.match(returned.textContent, /正在导出错误音频/);
+        await React.act(async () => settled.resolve(exportDone(exportId)));
+        assert.match(returned.textContent, /导出完成/);
+        assert.deepEqual(calls.filter(([method]) => method === 'export_status').map(([, params]) => params), [{ export_id: exportId }, { export_id: exportId }]);
+      } else {
+        const warning = returned.querySelector('[role="alert"]');
+        assert.match(warning.textContent, /启动回执丢失.*请先检查原目标目录/);
+        assert.ok(warning.textContent.includes(exportDir));
+        assert.equal([...returned.querySelectorAll('button')].some(el => el.textContent === '重试导出'), false);
+        assert.equal(statusReads, 0);
+      }
+
+      await click('用户 ▾');
+      await click('切换用户');
+      await waitFor(() => doc.querySelector('.login-card'));
+      await login(); // Even the same credentials and a reused job ID must not inherit UI export state.
+      const fresh = await openExport();
+      assert.equal(field('导出目标文件夹').value, '');
+      assert.doesNotMatch(fresh.textContent, /导出完成|导出启动未确认/);
+      await input(field('导出目标文件夹'), exportDir);
+      assert.equal(button('开始导出错误音频', fresh).disabled, false);
+      assert.equal(starts().length, 1);
+    }, { app: true, job: status(), invoke(method, params, fallback) {
+      if (method === 'system.status') return { database: { ready: true, schema: 'develop' }, recording: { phase: 'idle' }, capabilities: { ai_dataset_eval: true } };
+      if (method === 'auth.login') return { username: 'admin', role: '管理员' };
+      if (method === 'auth.logout') return {};
+      return fallback(method, params);
+    }, rpc(method, params, fallback) {
+      if (method === 'export_errors') return acknowledged ? { export_id: exportId, phase: 'running' }
+        : failure('BRIDGE_UNCERTAIN', '启动回执丢失', true);
+      if (method === 'export_status') return ++statusReads === 1
+        ? { export_id: exportId, export_dir: exportDir, phase: 'running', fatal_error: null } : settled.promise;
+      return fallback(method, params);
+    } });
+  });
+}
+
 test('App disables dataset Start and Play for an armed but idle PLC and unlocks them after disarm', async () => {
   let armed = true;
   await mount(async ({ doc, open, click, button, input, waitFor, calls }) => {
