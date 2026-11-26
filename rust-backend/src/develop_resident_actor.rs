@@ -33,7 +33,8 @@ const RESIDENT_BYTES: usize = 256 * 1024 * 1024;
 const QUEUE_BLOCKS: usize = 256;
 const QUEUE_BYTES: usize = 16 * 1024 * 1024;
 const RETAIN_IDLE: Duration = Duration::from_secs(20);
-const INPUT_START_TIMEOUT: Duration = Duration::from_secs(5);
+// Allow for the dyblue probe, 5s hardware setup, 1.2s start, and first packet.
+const INPUT_START_TIMEOUT: Duration = Duration::from_secs(8);
 const TICK: Duration = Duration::from_millis(1);
 
 pub(crate) struct ResidentFleet {
@@ -1372,6 +1373,25 @@ mod tests {
             stop: None,
             history: None,
         }
+    }
+
+    #[test]
+    fn resident_input_waits_for_readiness_beyond_five_seconds() {
+        let (commands, _receiver) = mpsc::sync_channel(1);
+        let state = Arc::new(SourceState::default());
+        let handle = SourceHandle {
+            state: Arc::clone(&state),
+            commands,
+        };
+        let source = ResidentSource::retain(&handle).unwrap();
+        let producer = thread::spawn(move || {
+            thread::sleep(Duration::from_secs(6));
+            *state.ready.lock().unwrap() = Some(Ok((42, 1.0)));
+            state.changed.notify_all();
+        });
+        let ready = source.wait_ready_with_full_scale(&AtomicBool::new(false));
+        producer.join().unwrap();
+        assert_eq!(ready.unwrap(), (42, 1.0));
     }
 
     #[test]
