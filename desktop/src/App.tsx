@@ -406,7 +406,7 @@ function App() {
     onTerminalObservation: handleDevelopTerminal,
     onPhaseChange: setDevelopPhase,
   });
-  const canConnectPlc = canReadSelection && !selectionPersistence.restoring && !exportActive && !bindingActive && !configDialogActive && !developCaptureSession.anyActive;
+  const canConnectPlc = canReadSelection && !selectionPersistence.restoring && !exportActive && !bindingActive && !configDialogActive && !userDialog && !developCaptureSession.anyActive;
   const appHistoryConfigIds = useMemo(() => selectedConfigs.map(config => config.config_id), [selectedConfigs]);
   const appShownHistory = developHistoricalDashboard && historicalSelection && appHistoryConfigIds.includes(historicalSelection.configId)
     ? historicalSelection : null;
@@ -652,7 +652,8 @@ export function LegacyTopbar({ user, page, status, factory, developFactory, plcC
   const recordsAllowed = develop && status.capabilities?.develop_run_archive === true;
   const [hardwareMenuOpen, setHardwareMenuOpen] = useState(false);
   const hardwareMenuRef = useRef<HTMLDivElement | null>(null);
-  const hardwareDisabled = exportActive || user.role === '操作员';
+  const isOperator = user.role === '操作员';
+  const hardwareDisabled = exportActive || isOperator;
   const hardwareActive = page === 'devices' || page === 'plc';
   const hasPlcStatus = Boolean(developFactory || factory?.available || factory?.snapshot?.arm_id);
   const factoryControls = develop && page !== 'plc' ? developFactory : undefined;
@@ -661,11 +662,16 @@ export function LegacyTopbar({ user, page, status, factory, developFactory, plcC
   const waitingForFinish = isWaitingForPlcFinish(snapshot?.stations ?? []);
   const canRecheck = factoryView && !factoryView.confirmed && !factoryView.command && Boolean(factoryView.statusError);
   const showFinishNote = factoryView?.confirmed && waitingForFinish;
-  const showPendingNote = Boolean(factoryView?.confirmed && snapshot?.armId === null && snapshot.pendingReceipts.length > 0);
+  const confirmedSnapshot = factoryView?.confirmed ? snapshot : null;
+  const showPendingNote = confirmedSnapshot?.armId === null && confirmedSnapshot.pendingReceipts.length > 0;
+  const showFaultNote = confirmedSnapshot?.phase === 'faulted' && Boolean(confirmedSnapshot.detail?.trim());
+  const pendingNote = isOperator
+    ? '存在待核对的 PLC 写入，请联系工程师或管理员核对处理'
+    : '存在待核对的 PLC 写入，请前往 PLC硬件 处理';
   const plcNote = showFinishNote
     ? '等待 PLC 复位完成位'
     : factoryView?.commandError || factoryView?.statusError
-      || (showPendingNote ? (snapshot?.detail || '存在待核对的 PLC 写入，请前往 PLC硬件 处理') : '');
+      || (showPendingNote ? confirmedSnapshot.detail || pendingNote : showFaultNote ? confirmedSnapshot.detail : '');
 
   let connectButton = null;
   if (factoryControls && factoryView && snapshot?.armId === null) {
@@ -677,7 +683,7 @@ export function LegacyTopbar({ user, page, status, factory, developFactory, plcC
     const controlsReady = controlsEnabled && factoryView.confirmed && !factoryView.command;
     const canStartPlc = Boolean(plcConnect?.canConnect && controlsReady && pendingReceipts.length === 0
       && standbyVerified && connectStations.length > 0 && connectStations.length <= 6);
-    const connectTitle = pendingReceipts.length > 0 ? '存在待核对的 PLC 写入，请先前往 PLC硬件 核对处理。'
+    const connectTitle = pendingReceipts.length > 0 ? (isOperator ? `${pendingNote}。` : '存在待核对的 PLC 写入，请先前往 PLC硬件 核对处理。')
       : !controlsReady ? '正在核对或切换 PLC 连接状态。'
       : !plcConnect?.canConnect ? '当前正在录音、导出或窗口忙碌，结束后可连接 PLC。'
       : connectConfigs.length === 0 ? '请先在配置中启用检测配置。'
@@ -745,7 +751,7 @@ export function LegacyTopbar({ user, page, status, factory, developFactory, plcC
         {connectButton}
         {canRecheck && <button type="button" className="secondary compact" data-testid="topbar-factory-recheck"
           disabled={!controlsEnabled} onClick={() => void factoryControls.refresh()}>核对 PLC 状态</button>}
-        {plcNote && <span className="topbar-plc-note" role={!showFinishNote && (factoryView.commandError || showPendingNote) ? 'alert' : 'status'} title={plcNote}>{plcNote}</span>}
+        {plcNote && <span className="topbar-plc-note" role={!showFinishNote && (factoryView.commandError || showPendingNote || showFaultNote) ? 'alert' : 'status'} title={plcNote}>{plcNote}</span>}
       </>}
       <span className="topbar-led"><span className={`dot ${status?.capabilities?.process_plc === true && processPlcLink?.phase === 'connected' ? 'green' : 'amber'}`} /><span role="status" aria-label="工艺 PLC 状态" data-testid="process-plc-topbar">工艺：{status?.capabilities?.process_plc === true
         ? processPlcLink ? processLinkLabels[processPlcLink.phase] : '状态待核对' : '未接入'}</span></span>

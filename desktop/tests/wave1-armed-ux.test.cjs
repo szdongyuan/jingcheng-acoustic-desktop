@@ -207,6 +207,48 @@ test('operator topbar PLC connect round-trips through disarm and reconnect', asy
   });
 });
 
+test('topbar PLC connect shows a confirmed preparing-to-faulted transition and allows a retry', async () => {
+  const preparing = { ...armed, phase: 'preparing', can_disarm: false,
+    stations: [{ ...armed.stations[0], phase: 'preparing' }] };
+  const faultDetail = '工位 1 连接超时，请检查网线后重试。';
+  const faulted = { ...stopped, phase: 'faulted', pending_receipts: [], detail: faultDetail };
+  let snapshot = stopped;
+  const arms = [];
+  await mountPlcApp((method, params) => {
+    switch (method) {
+      case 'develop.factory_status': return snapshot;
+      case 'develop.plc_standby': return plcObservation(params.selections);
+      case 'develop.factory_arm':
+        arms.push(params);
+        snapshot = arms.length === 1 ? preparing : armed;
+        return snapshot;
+      default: return unexpected(method);
+    }
+  }, async (doc, tick) => {
+    await login(doc, '操作员');
+    const plcStatus = () => doc.querySelector('.legacy-topbar [aria-label="PLC 监听状态"]').textContent;
+    const note = () => doc.querySelector('.topbar-plc-note');
+    assert.equal(topbarArm(doc)?.disabled, false);
+    await click(topbarArm(doc));
+    assert.equal(plcStatus(), 'PLC：连接中');
+    assert.equal(topbarArm(doc), null);
+    assert.equal(note(), null);
+
+    snapshot = faulted;
+    await tick();
+    assert.equal(plcStatus(), 'PLC：连接异常');
+    assert.equal(topbarArm(doc)?.disabled, false);
+    assert.equal(note()?.textContent, faultDetail);
+    assert.equal(note().getAttribute('role'), 'alert');
+    assert.equal(note().title, faultDetail);
+    await click(topbarArm(doc));
+    const request = { selections: [{ config_id: '7', plc_id: '8' }] };
+    assert.deepEqual(arms, [request, request]);
+    assert.equal(plcStatus(), 'PLC：已连接');
+    assert.equal(note(), null);
+  });
+});
+
 for (const { name, title, count = 1, observation, standbySupported = true, standbyError } of [
   { name: 'no enabled configs', count: 0, title: '请先在配置中启用检测配置。' },
   { name: 'more than 16 enabled configs', count: 17, title: '启用的检测配置过多，请减少后再连接 PLC。' },
@@ -238,36 +280,48 @@ for (const { name, title, count = 1, observation, standbySupported = true, stand
   });
 }
 
-test('topbar PLC connect blocks pending writes and gives the operator a recovery alert', async () => {
-  const pending = { ...stopped, pending_receipts: [{ plc_id: '8', route: 'PLC-8', kind: 'result_commit', run_id: 'run-7' }] };
-  const pendingDetail = 'PLC 8 的结果待核对。';
-  let snapshot = { ...pending, detail: pendingDetail };
-  let arms = 0;
-  await mountPlcApp((method, params) => {
-    if (method === 'develop.factory_status') return snapshot;
-    if (method === 'develop.plc_standby') return plcObservation(params.selections);
-    if (method === 'develop.factory_arm') { arms++; return armed; }
-    return unexpected(method);
-  }, async (doc, tick) => {
-    await login(doc, '操作员');
-    const arm = topbarArm(doc);
-    assert.equal(arm?.disabled, true);
-    assert.equal(arm.title, '存在待核对的 PLC 写入，请先前往 PLC硬件 核对处理。');
-    const note = () => doc.querySelector('.topbar-plc-note');
-    assert.equal(note().getAttribute('role'), 'alert');
-    assert.equal(note().textContent, pendingDetail);
-    await click(arm);
-    assert.equal(arms, 0);
-    snapshot = pending;
-    await tick();
-    assert.equal(note().getAttribute('role'), 'alert');
-    assert.equal(note().textContent, '存在待核对的 PLC 写入，请前往 PLC硬件 处理');
-    snapshot = stopped;
-    await tick();
-    assert.equal(note(), null);
-    assert.equal(topbarArm(doc).disabled, false);
+for (const [role, pendingTooltip, pendingNote] of [
+  ['操作员', '存在待核对的 PLC 写入，请联系工程师或管理员核对处理。', '存在待核对的 PLC 写入，请联系工程师或管理员核对处理'],
+  ['工程师', '存在待核对的 PLC 写入，请先前往 PLC硬件 核对处理。', '存在待核对的 PLC 写入，请前往 PLC硬件 处理'],
+]) {
+  test(`topbar PLC connect blocks pending writes and gives ${role} a recovery alert`, async () => {
+    const pending = { ...stopped, pending_receipts: [{ plc_id: '8', route: 'PLC-8', kind: 'result_commit', run_id: 'run-7' }] };
+    const pendingDetail = 'PLC 8 的结果待核对。';
+    let snapshot = { ...pending, detail: pendingDetail };
+    let arms = 0;
+    await mountPlcApp((method, params) => {
+      if (method === 'develop.factory_status') return snapshot;
+      if (method === 'develop.plc_standby') return plcObservation(params.selections);
+      if (method === 'develop.factory_arm') { arms++; return armed; }
+      return unexpected(method);
+    }, async (doc, tick) => {
+      await login(doc, role);
+      const arm = topbarArm(doc);
+      assert.equal(arm?.disabled, true);
+      assert.equal(arm.title, pendingTooltip);
+      const note = () => doc.querySelector('.topbar-plc-note');
+      assert.equal(note().getAttribute('role'), 'alert');
+      assert.equal(note().textContent, pendingDetail);
+      await click(arm);
+      assert.equal(arms, 0);
+      for (const [phase, detail, expectedNote] of [
+        ['idle', null, pendingNote],
+        ['faulted', pendingDetail, pendingDetail],
+        ['faulted', '', pendingNote],
+      ]) {
+        snapshot = { ...pending, phase, detail };
+        await tick();
+        assert.equal(note().getAttribute('role'), 'alert');
+        assert.equal(note().textContent, expectedNote);
+        assert.equal(arm.title, pendingTooltip);
+      }
+      snapshot = stopped;
+      await tick();
+      assert.equal(note(), null);
+      assert.equal(topbarArm(doc).disabled, false);
+    });
   });
-});
+}
 
 test('topbar PLC connect waits for an idle status poll failure to be rechecked', async () => {
   let statusFailed = false;
@@ -298,6 +352,33 @@ test('topbar PLC connect waits for an idle status poll failure to be rechecked',
     await click(recheck);
     assert.equal(topbarArm(doc).disabled, false);
     assert.equal(byId(doc, 'topbar-factory-recheck'), null);
+  });
+});
+
+test('password dialog blocks both PLC connect controls until cancelled', async () => {
+  let arms = 0;
+  await mountPlcApp((method, params) => {
+    if (method === 'develop.factory_status') return stopped;
+    if (method === 'develop.plc_standby') return plcObservation(params.selections);
+    if (method === 'develop.factory_arm') { arms++; return armed; }
+    return unexpected(method);
+  }, async doc => {
+    await login(doc, '工程师');
+    async function checkDialog(getArm) {
+      assert.equal(getArm()?.disabled, false);
+      await click(control(doc, '用户 ▾'));
+      await click(control(doc.querySelector('.user-menu-panel'), '修改密码'));
+      assert.equal(dialog(doc)?.querySelector('h2').textContent, '修改密码');
+      assert.equal(getArm().disabled, true);
+      await click(getArm());
+      assert.equal(arms, 0);
+      await click(control(dialog(doc), '取消'));
+      assert.equal(dialog(doc), null);
+      assert.equal(getArm().disabled, false);
+    }
+    await checkDialog(() => topbarArm(doc));
+    await openPlcHardware(doc);
+    await checkDialog(() => control(doc.querySelector('.develop-plc-production'), '连接 PLC'));
   });
 });
 
