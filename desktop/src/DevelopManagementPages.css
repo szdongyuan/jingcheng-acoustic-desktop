@@ -349,5 +349,32 @@ button.ai-eval-card:hover { border-color: var(--ind-accent); }
 .ai-eval-path { display: block; max-width: 250px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font: 11px Consolas, monospace; }
 .ai-eval-pills button { border-radius: 999px; }
 .ai-eval-pager { justify-content: flex-end; }
+.ai-eval-stft-layout, .ai-eval-export-layout { display: grid; gap: 10px; align-items: start; min-width: 0; }
+.ai-eval-stft-layout { grid-template-columns: minmax(210px, 270px) minmax(0, 1fr); }
+.ai-eval-stft-sidebar, .ai-eval-stft-main { align-content: start; }
+.ai-eval-stft-queue { max-height: 420px; overflow: auto; display: grid; align-content: start; gap: 4px; }
+.ai-eval-workspace .ai-eval-stft-queue button {
+  display: grid; gap: 4px; text-align: start; white-space: normal; overflow-wrap: anywhere; padding: 6px 8px;
+  background: var(--ind-surface-subtle); border: 1px solid var(--ind-border); border-radius: var(--ind-radius); color: var(--ind-ink);
+}
+.ai-eval-workspace .ai-eval-stft-queue button[aria-current='true'] {
+  background: var(--ind-accent-soft); border-color: var(--ind-accent); box-shadow: inset 3px 0 var(--ind-accent);
+}
+.ai-eval-stft-paths { font: 11px Consolas, monospace; overflow-wrap: anywhere; }
+.ai-eval-stft-score { font-size: 16px; font-variant-numeric: tabular-nums; }
+.ai-eval-stft-controls { border-block: 1px solid var(--ind-border); padding-block: 6px; }
+.ai-eval-stft-chart { border: 1px solid var(--ind-border); border-radius: var(--ind-radius); overflow: hidden; }
+.ai-eval-stft-plot { position: relative; overflow: hidden; }
+.ai-eval-stft-plot canvas { display: block; width: 100%; height: auto; cursor: crosshair; background: #10141d; }
+.ai-eval-stft-playhead { position: absolute; inset-block: 0; width: 2px; background: #49dcff; box-shadow: 0 0 2px #000; pointer-events: none; }
+.ai-eval-stft-axis, .ai-eval-stft-readout { padding: 4px 8px; font: 11px Consolas, monospace; background: var(--ind-surface-subtle); }
+.ai-eval-stft-readout { border-top: 1px solid var(--ind-border); min-height: 28px; }
+.ai-eval-export-layout { grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: stretch; }
+.ai-eval-export-category, .ai-eval-export-preview pre {
+  border: 1px solid var(--ind-border); border-radius: var(--ind-radius); padding: 6px 8px; background: var(--ind-surface-subtle);
+}
+.ai-eval-export-layout input:is([type='checkbox'], [type='radio']) { width: auto; accent-color: var(--ind-accent); }
+.ai-eval-export-preview { grid-template-rows: auto minmax(120px, 1fr) auto; }
+.ai-eval-export-preview pre { overflow: auto; font: 12px/1.6 Consolas, monospace; }
 @media (max-width: 1150px) { .ai-eval-setup-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); } .ai-eval-folder { flex-wrap: wrap; } }
-@media (max-width: 820px) { .ai-eval-setup-grid, .ai-eval-analytics { grid-template-columns: minmax(0, 1fr); } }
+@media (max-width: 820px) { .ai-eval-setup-grid, .ai-eval-analytics, .ai-eval-stft-layout, .ai-eval-export-layout { grid-template-columns: minmax(0, 1fr); } .ai-eval-stft-queue { max-height: 220px; } }

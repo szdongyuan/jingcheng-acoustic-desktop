@@ -4,12 +4,13 @@ const path = require('node:path');
 const React = require('react');
 const { JSDOM } = require('jsdom');
 
-let server, data, AiPage, App;
+let server, data, AiPage, AiDatasetEvalTab, App;
 before(async () => {
   const { createServer } = await import('vite');
   server = await createServer({ root: path.resolve(__dirname, '..'), server: { middlewareMode: true }, appType: 'custom', logLevel: 'silent' });
   data = await server.ssrLoadModule('/src/aiDatasetEvalData.ts');
   ({ AiPage } = await server.ssrLoadModule('/src/AiPage.tsx'));
+  ({ AiDatasetEvalTab } = await server.ssrLoadModule('/src/AiDatasetEvalTab.tsx'));
   ({ default: App } = await server.ssrLoadModule('/src/App.tsx'));
 });
 after(async () => { await server?.close(); });
@@ -102,7 +103,12 @@ async function mount(run, options = {}) {
   const previous = Object.keys(globals).map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]);
   for (const [key, value] of Object.entries(globals)) Object.defineProperty(globalThis, key, { value, configurable: true, writable: true });
   const calls = [], draws = [];
-  window.HTMLCanvasElement.prototype.getContext = () => new Proxy({}, { get: (_target, name) => (...args) => draws.push([name, ...args]) });
+  window.HTMLCanvasElement.prototype.getContext = function () {
+    return new Proxy({}, {
+      get: (target, name) => target[name] ?? ((...args) => draws.push([name, ...args, this.getAttribute('aria-label')])),
+      set: (target, name, value) => { target[name] = value; draws.push([name, value, this.getAttribute('aria-label')]); return true; },
+    });
+  };
   const configRow = { ...config, config_id: 9007199254740992, config_id_exact: configId, config_name: '双通道配置', selected_channels: '[1,3]', allow_incomplete_recording_analysis: 0 };
   const defaultRpc = (method, params) => {
     if (method === 'status') return options.job || { job_id: null, phase: 'idle' };
@@ -123,7 +129,7 @@ async function mount(run, options = {}) {
   window.backend = {
     invoke: async (method, params) => options.invoke ? options.invoke(method, params, listRpc) : listRpc(method),
     onEvent: () => () => {},
-    invokeAiRegistry: async () => ok({ toolchain_id: 'tool-1', toolchain: { ...tool, enabled: true }, revision: 'rev-1', linked_count: 0 }),
+    invokeAiRegistry: options.registry ?? (async () => ok({ toolchain_id: 'tool-1', toolchain: { ...tool, enabled: true }, revision: 'rev-1', linked_count: 0 })),
     invokeAiDatasetEval: async (method, params) => {
       assert.match(method, /^ai\.dataset_eval_/);
       const name = method.slice('ai.dataset_eval_'.length);
@@ -153,7 +159,7 @@ async function mount(run, options = {}) {
     for (let i = 0; i < 65 && !predicate(); i++) await React.act(async () => { await new Promise(r => setTimeout(r, 20)); });
     assert.ok(predicate(), `UI did not reach expected state: ${[...doc.querySelectorAll('[role="alert"]')].map(alert => alert.textContent).join(' / ')}`);
   };
-  const render = (props = {}) => React.act(async () => root.render(React.createElement(options.app ? App : AiPage, {
+  const render = (props = {}) => React.act(async () => root.render(React.createElement(options.app ? App : options.tab ? AiDatasetEvalTab : AiPage, {
     datasetEvalSupported: true, canDatasetEval: true, ...options.props, ...props,
   })));
   try {
@@ -384,6 +390,354 @@ test('terminal dashboard updates verdicts, KPI and canvas locally; failure detai
     if (method === 'stop_playback') { playback = { ...playback, phase: 'stopped' }; return { stopped: true }; }
     if (method === 'save_csv') return { canceled: false, target_path: 'D:\\export\\detail.csv' };
     return fallback(method, params);
+  } });
+});
+
+const stftCanvas = 'STFT 时频图';
+const stftGrid = { sample_rate_hz: 8000, duration_sec: 10, times: [2.5, 7.5], frequencies: [0, 2000], levels_db: [[-90, -60], [-40, -20]] };
+const windowInfo = { window_start_frame: 4000, window_end_frame_exclusive: 68000, window_start_sec: .5, window_end_sec: 8.5, effective_window_duration_ms: 8000 };
+const pairedRows = rows.map(row => row.sample_id === 3 ? { ...row, morphology: 'split_channels', window: windowInfo, source_file_count: 2,
+  source_files: [`${dir}\\NG\\motor-3_CH2.wav`, `${dir}\\NG\\motor-3_CH4.wav`],
+  channels: [...row.channels, { number: 4, file_index: 1, wav_channel_index: 0 }] } : row);
+const stftDone = (id, selection, stft = stftGrid) => ({ stft_id: id, ...selection, phase: 'completed', fatal_error: null, stft });
+const exportDir = 'D:\\Review';
+const exportDone = (export_id, export_dir = exportDir, attrs = {}) => ({ export_id, export_dir, phase: 'completed', fatal_error: null,
+  exported_samples: 1, copied_files: 1, category_counts: { OK_to_NG: 1 }, summary_csv_path: null, error_count: 0, ...attrs });
+
+test('normal STFT state steps through the trial-threshold queue, authorizes CH4 and renders hover, palette and window', async () => {
+  const tasks = new Map();
+  const cleanRows = pairedRows.map(row => row.status === 'failed' ? { ...row, status: 'ok', raw_passed: true } : row);
+  let playback = idlePlayback;
+  await mount(async ({ doc, window, open, click, button, field, input, draws, calls }) => {
+    await open();
+    assert.ok(doc.querySelector('#evalPopulated'));
+    assert.equal(doc.querySelector('[role="alert"]'), null);
+    assert.equal(calls.some(([m]) => m === 'stft_start'), false);
+    await click('STFT', doc.querySelector('tr[data-outcome="NG_to_OK"]'));
+    const stft = doc.querySelector('#evalStft');
+    assert.match(stft.textContent, /待排查样本队列.*真实 NG.*AI 判为 OK.*漏检/);
+    assert.match(stft.textContent, /分数：0\.80 \/ 阈值 0\.65/);
+    assert.match(stft.textContent, /0\.500.*8\.500.*8,000 Hz/);
+    assert.match(stft.textContent, /motor-3_CH2\.wav.*motor-3_CH4\.wav/);
+    assert.equal(stft.querySelector('[aria-current="true"]').querySelector('strong').textContent, 'motor-3.wav');
+    assert.equal(button('← 上一条', stft).disabled, true);
+    assert.match(field('显示与试听通道').options[0].textContent, /CH2.*已送入 AI/);
+    assert.match(field('显示与试听通道').options[1].textContent, /CH4.*未送入 AI/);
+    assert.equal(draws.filter(([op, dash, target]) => op === 'setLineDash' && dash.length && target === stftCanvas).length, 1);
+    const canvas = stft.querySelector('canvas');
+    canvas.getBoundingClientRect = () => ({ left: 0, top: 0, width: canvas.width, height: canvas.height });
+    await React.act(async () => canvas.dispatchEvent(new window.MouseEvent('mousemove', { bubbles: true, clientX: canvas.width * .75, clientY: canvas.height * .25 })));
+    assert.match(stft.textContent, /7\.5 s.*2000 Hz.*-20 dB/);
+    const cellColors = () => draws.filter(([op, value, target]) => op === 'fillStyle' && target === stftCanvas && value.startsWith('rgb('));
+    const priorColor = cellColors().at(-1);
+    assert.ok(priorColor);
+    await input(field('色阶'), 'inferno');
+    assert.notDeepEqual(cellColors().at(-1), priorColor);
+    assert.equal(tasks.size, 1);
+    await input(field('显示与试听通道'), '1');
+    assert.deepEqual([...tasks.values()].at(-1), { job_id: 'job-1', sample_id: 3, channel_index: 1 });
+    await click('▶ 试听当前通道', stft);
+    assert.deepEqual(calls.find(([m]) => m === 'play_sample')[1], { job_id: 'job-1', sample_id: 3, channel_index: 1 });
+    await click('■ 停止试听', stft);
+    assert.deepEqual(calls.find(([m]) => m === 'stop_playback')[1], { playback_id: 'inspect' });
+    await click('下一条 →', stft);
+    assert.equal(stft.dataset.sampleId, '2');
+    assert.equal(button('下一条 →', stft).disabled, true);
+    await click('← 上一条', stft);
+    assert.equal(stft.dataset.sampleId, '3');
+    await input(field('显示与试听通道'), '1');
+    assert.equal(tasks.size, 3, 'revisiting cached channels does not start new work');
+    await input(field('样本队列筛选'), 'all');
+    assert.equal(stft.querySelectorAll('.ai-eval-stft-queue button').length, 8);
+    await click('评估分析与错判清单');
+    await input(field('试算合格阈值数值'), '0.85');
+    await click('STFT 时频排查');
+    const updated = doc.querySelector('#evalStft');
+    assert.match(updated.querySelector('header').textContent, /真实 NG.*AI 判为 NG.*一致.*阈值 0\.85/);
+    assert.equal(tasks.size, 3, 'trial threshold changes the verdict but does not regenerate audio data');
+    await click('将该批错判导出音频 →', updated);
+    assert.ok(doc.querySelector('#evalExport'));
+  }, { job: status({ succeeded_samples: 7, failed_samples: 0 }), rpc(method, params, fallback) {
+    if (method === 'results') return paged(cleanRows, params.offset);
+    if (method === 'stft_start') { const stft_id = String(tasks.size + 1); tasks.set(stft_id, params); return { stft_id, phase: 'running' }; }
+    if (method === 'stft_status') return stftDone(params.stft_id, tasks.get(params.stft_id));
+    if (method === 'play_sample') { playback = { playback_id: 'inspect', ...params, phase: 'playing', message: null, timing: null }; return playback; }
+    if (method === 'stop_playback') { playback = { ...playback, phase: 'stopped' }; return { stopped: true }; }
+    if (method === 'playback_status') return playback;
+    return fallback(method, params);
+  } });
+});
+
+test('STFT serializes the single backend worker, hides stale replies, and retries decode and invalid-grid failures', async () => {
+  const stale = deferred(), latest = deferred();
+  const requests = [];
+  let oldReads = 0;
+  await mount(async ({ doc, calls, open, click, field, input, waitFor }) => {
+    await open();
+    await click('STFT 时频排查');
+    const stft = doc.querySelector('#evalStft');
+    assert.match(stft.textContent, /正在加载 STFT/);
+    await input(field('显示与试听通道'), '1');
+    await click('下一条 →', stft);
+    assert.equal(requests.length, 1);
+    await waitFor(() => oldReads === 2);
+    await React.act(async () => stale.resolve(stftDone('1', requests[0])));
+    assert.equal(stft.dataset.sampleId, '2');
+    assert.equal(stft.querySelector('canvas'), null);
+    assert.match(stft.textContent, /正在加载 STFT/);
+    assert.deepEqual(requests.map(({ sample_id, channel_index }) => [sample_id, channel_index]), [[3, 0], [2, 0]]);
+    await React.act(async () => latest.resolve({ stft_id: '2', ...requests[1], phase: 'failed', fatal_error: { code: 'IO_ERROR', message: 'WAV 解码失败' } }));
+    assert.match(stft.querySelector('[role="alert"]').textContent, /WAV 解码失败/);
+    await click('重试加载', stft);
+    assert.match(stft.querySelector('[role="alert"]').textContent, /回执无效/);
+    await click('重试加载', stft);
+    assert.match(stft.querySelector('[role="alert"]').textContent, /回执无效/, 'finite levels outside the f32 wire range are rejected');
+    await click('重试加载', stft);
+    assert.ok(stft.querySelector('canvas'));
+    assert.equal(calls.filter(([m]) => m === 'stft_start').length, 5);
+  }, { job: status(), rpc(method, params, fallback) {
+    if (method === 'results') return paged(pairedRows, params.offset);
+    if (method === 'stft_start') { requests.push(params); return { stft_id: String(requests.length), phase: 'running' }; }
+    if (method === 'stft_status') {
+      if (params.stft_id === '1') return ++oldReads === 1 ? { stft_id: '1', ...requests[0], fatal_error: null, phase: 'running' } : stale.promise;
+      if (params.stft_id === '2') return latest.promise;
+      if (params.stft_id === '3') return stftDone('3', requests[1], { ...stftGrid, levels_db: [[null]] });
+      if (params.stft_id === '4') return stftDone('4', requests[1], { ...stftGrid, levels_db: [[1e300, 0], [0, -1e300]] });
+      return stftDone(params.stft_id, requests[1]);
+    }
+    return fallback(method, params);
+  } });
+});
+
+test('STFT retries a network read with the known task ID instead of starting busy work again', async () => {
+  const selection = { job_id: 'job-1', sample_id: 3, channel_index: 0 };
+  let reads = 0, starts = 0;
+  await mount(async ({ doc, open, click }) => {
+    await open();
+    await click('STFT 时频排查');
+    const view = doc.querySelector('#evalStft');
+    assert.match(view.querySelector('[role="alert"]').textContent, /连接中断/);
+    await click('重试加载', view);
+    assert.ok(view.querySelector('canvas'));
+    assert.equal(starts, 1);
+  }, { job: status(), rpc(method, params, fallback) {
+    if (method === 'stft_start') return ++starts === 1 ? { stft_id: 'known', phase: 'running' } : failure('DATASET_EVAL_BUSY', '任务仍在运行');
+    if (method === 'stft_status') return ++reads === 1 ? failure('BRIDGE_UNCERTAIN', '连接中断') : stftDone('known', selection);
+    return fallback(method, params);
+  } });
+});
+
+test('STFT playhead requires a matching job, sample and channel, an active phase and valid timing', async () => {
+  const selection = { job_id: 'job-1', sample_id: 3, channel_index: 0 };
+  const timing = { source_sample_rate: 8000, device_sample_rate: 48000, source_frames: '80000', device_frames: '480000', copied_device_frames: '120000' };
+  const playing = { playback_id: 'playing', ...selection, phase: 'playing', message: null, timing };
+  let playback = { ...playing, job_id: 'other' };
+  await mount(async ({ doc, open, click, calls, waitFor, field, input }) => {
+    await open();
+    await click('STFT 时频排查');
+    const cursor = () => doc.querySelector('.ai-eval-stft-playhead');
+    assert.equal(cursor(), null);
+    const changePlayback = async next => {
+      const before = calls.filter(([m]) => m === 'playback_status').length;
+      playback = next;
+      await waitFor(() => calls.filter(([m]) => m === 'playback_status').length > before);
+    };
+    for (const next of [{ ...playing, sample_id: 2 }, { ...playing, channel_index: 1 }, { ...playing, timing: null },
+      { ...playing, timing: { ...timing, copied_device_frames: '480001' } }]) {
+      await changePlayback(next);
+      assert.equal(cursor(), null);
+    }
+    for (const phase of ['starting', 'playing', 'stopping']) {
+      await changePlayback({ ...playing, phase });
+      assert.match(cursor().getAttribute('aria-label'), /2\.5 s/);
+    }
+    await input(field('显示与试听通道'), '1');
+    assert.equal(cursor(), null);
+    await input(field('显示与试听通道'), '0');
+    assert.ok(cursor());
+    await changePlayback({ ...playing, phase: 'completed' });
+    assert.equal(cursor(), null);
+  }, { job: status(), rpc(method, params, fallback) {
+    if (method === 'results') return paged(pairedRows, params.offset);
+    if (method === 'playback_status') return playback;
+    if (method === 'stft_start') return { stft_id: String(params.channel_index), phase: 'running' };
+    if (method === 'stft_status') return stftDone(params.stft_id, { ...selection, channel_index: Number(params.stft_id) });
+    return fallback(method, params);
+  } });
+});
+
+test('error export stays in sync with threshold, selected files and summary, then shows a byte-paged partial receipt', async () => {
+  const errors = [{ path: 'one.wav', message: '无法打开' }, { path: 'two.wav', message: '磁盘写入失败' }];
+  let reads = 0;
+  await mount(async ({ doc, calls, open, click, field, input, button, waitFor }) => {
+    await open();
+    await click('导出错误音频');
+    const tree = () => doc.querySelector('#evalExport pre').textContent;
+    assert.match(tree(), /NG_to_OK.*1 样本 · 2 个 WAV 文件/);
+    assert.match(tree(), /summary\.csv/);
+    assert.equal(button('开始导出错误音频').disabled, true);
+    await click('浏览目录');
+    assert.equal(field('导出目标文件夹').value, exportDir);
+    assert.ok(tree().startsWith(exportDir));
+    await React.act(async () => field('仅复制送入 AI').click());
+    assert.match(tree(), /NG_to_OK.*1 样本 · 1 个 WAV 文件/);
+    await React.act(async () => field('漏检样本').click());
+    assert.doesNotMatch(tree(), /NG_to_OK/);
+    await React.act(async () => field('误杀样本').click());
+    assert.equal(button('开始导出错误音频').disabled, true);
+    await React.act(async () => field('推理失败样本').click());
+    assert.match(tree(), /FAILED.*1 样本/);
+    await React.act(async () => field('NOTLABEL 预测为 NG').click());
+    assert.match(tree(), /NOTLABEL_as_NG.*1 样本/);
+    await React.act(async () => field('误杀样本').click());
+    await React.act(async () => field('同时在导出根目录生成').click());
+    assert.doesNotMatch(tree(), /summary\.csv/);
+    await click('返回调整阈值');
+    await input(field('试算合格阈值数值'), '.85');
+    await click('导出错误音频');
+    assert.match(doc.querySelector('#evalExport').textContent, /当前导出将依据试算阈值 0\.85/);
+    assert.match(tree(), /OK_to_NG.*2 样本 · 2 个 WAV 文件/);
+    assert.doesNotMatch(tree(), /NG_to_OK|PENDING/);
+    await React.act(async () => field('同时在导出根目录生成').click());
+    await click('开始导出错误音频');
+    assert.equal(button('开始导出错误音频').disabled, true);
+    assert.match(doc.querySelector('#evalExport').textContent, /正在导出错误音频/);
+    assert.deepEqual(calls.find(([m]) => m === 'export_errors')[1], { job_id: 'job-1', export_dir: exportDir, threshold: .85,
+      mode: 'ai_selected_only', categories: ['OK_to_NG', 'FAILED', 'NOTLABEL_as_NG'], summary_csv: true });
+    await waitFor(() => doc.querySelector('#evalExport').textContent.includes('one.wav'));
+    assert.doesNotMatch(doc.querySelector('#evalExport').textContent, /two\.wav/);
+    await click('下一页', doc.querySelector('#evalExport'));
+    assert.match(doc.querySelector('#evalExport').textContent, /two\.wav.*磁盘写入失败/);
+    await click('上一页', doc.querySelector('#evalExport'));
+    assert.match(doc.querySelector('#evalExport').textContent, /导出完成.*1 个样本.*1 个 WAV.*summary\.csv/);
+    assert.match(doc.querySelector('#evalExport').textContent, /2 条文件错误/);
+    assert.deepEqual(calls.filter(([m]) => m === 'export_error_rows').map(([, params]) => params.offset), [0, 1, 0]);
+  }, { job: status(), rpc(method, params, fallback) {
+    if (method === 'results') return paged(pairedRows, params.offset);
+    if (method === 'pick_export_dir') { assert.deepEqual(params, {}); return { canceled: false, export_dir: exportDir }; }
+    if (method === 'export_errors') return { export_id: 'exp', phase: 'running' };
+    if (method === 'export_status') return ++reads === 1 ? { export_id: 'exp', export_dir: exportDir, phase: 'running', fatal_error: null }
+      : exportDone('exp', exportDir, { summary_csv_path: `${exportDir}\\summary.csv`, error_count: errors.length });
+    if (method === 'export_error_rows') { assert.equal(params.export_id, 'exp'); assert.equal(params.limit, 100); return paged(errors, params.offset, 1); }
+    return fallback(method, params);
+  } });
+});
+
+test('export conflict recommends a new folder, and retry after lost status or error-page reads does not copy again', async () => {
+  let exports = 0, statusReads = 0, errorReads = 0;
+  await mount(async ({ doc, open, click, field, input }) => {
+    await open();
+    await click('导出错误音频');
+    const view = doc.querySelector('#evalExport');
+    await input(field('导出目标文件夹'), dir);
+    await click('开始导出错误音频');
+    assert.match(view.querySelector('[role="alert"]').textContent, /EXPORT_DIR_CONFLICT.*请选择.*其他目录/);
+    await input(field('导出目标文件夹'), exportDir);
+    await click('重试导出');
+    assert.match(view.querySelector('[role="alert"]').textContent, /连接中断/);
+    await click('重试读取导出状态');
+    assert.match(view.textContent, /导出完成/);
+    assert.match(view.querySelector('[role="alert"]').textContent, /分页回执无效/);
+    await click('重试读取错误明细');
+    assert.match(view.textContent, /lost\.wav/);
+    assert.equal(exports, 2);
+  }, { job: status(), rpc(method, params, fallback) {
+    if (method === 'export_errors') return { export_id: String(++exports), phase: 'running' };
+    if (method === 'export_status') {
+      if (params.export_id === '1') return { export_id: '1', export_dir: dir, phase: 'failed', fatal_error: { code: 'EXPORT_DIR_CONFLICT', message: '目录重叠' } };
+      return ++statusReads === 1 ? failure('IO_ERROR', '连接中断') : exportDone('2', exportDir, { error_count: 1 });
+    }
+    if (method === 'export_error_rows') return ++errorReads === 1 ? paged([], 0) : paged([{ path: 'lost.wav', message: '写入失败' }], 0);
+    return fallback(method, params);
+  } });
+});
+
+test('readonly inspection keeps loaded results but ignores a stale export picker and disables new STFT and export actions', async () => {
+  const stalePick = deferred();
+  await mount(async ({ doc, click, field, input, render, button, calls }) => {
+    await click('导出错误音频');
+    await input(field('导出目标文件夹'), exportDir);
+    await click('浏览目录');
+    await render({ canDatasetEval: false });
+    assert.equal(button('开始导出错误音频').disabled, true);
+    assert.equal(button('浏览目录').disabled, true);
+    await React.act(async () => stalePick.resolve({ canceled: false, export_dir: 'D:\\Stale' }));
+    assert.equal(field('导出目标文件夹').value, exportDir);
+    await click('STFT 时频排查');
+    assert.match(doc.querySelector('#evalStft').textContent, /motor-3\.wav/);
+    assert.equal(button('▶ 试听当前通道').disabled, true);
+    assert.equal(calls.some(([m]) => ['stft_start', 'play_sample', 'export_errors'].includes(m)), false);
+  }, { tab: true, job: status(), rpc(method, params, fallback) {
+    if (method === 'pick_export_dir') return stalePick.promise;
+    return fallback(method, params);
+  } });
+});
+
+test('export authorization loss neither consumes a stale start ACK nor replays a potentially committed export', async () => {
+  const ack = deferred();
+  let starts = 0;
+  await mount(async ({ click, field, input, render, calls, button }) => {
+    await click('导出错误音频');
+    await input(field('导出目标文件夹'), exportDir);
+    await click('开始导出错误音频');
+    assert.equal(starts, 1);
+    await render({ canDatasetEval: false });
+    await React.act(async () => ack.resolve({ export_id: 'stale', phase: 'running' }));
+    await render({ canDatasetEval: true });
+    assert.equal(starts, 1);
+    assert.equal(calls.some(([m]) => m === 'export_status'), false);
+    assert.equal(button('开始导出错误音频').disabled, false);
+  }, { tab: true, job: status(), rpc(method, params, fallback) {
+    if (method === 'export_errors') { starts++; return ack.promise; }
+    return fallback(method, params);
+  } });
+});
+
+test('工具链管理 preserves create, package browse, save and confirmed delete with the dataset workspace enabled', async () => {
+  const registryCalls = [];
+  let created;
+  await mount(async ({ doc, click, input, button, open, calls }) => {
+    assert.equal(doc.querySelector('[aria-pressed="true"]').textContent, '工具链管理');
+    await open();
+    await click('工具链管理');
+    await click('新建');
+    const field = name => doc.querySelector(`[data-testid="ai-toolchain-editor"] [name="${name}"]`);
+    const id = field('toolchain_id').value;
+    assert.match(id, /^ai-[a-f0-9]{32}$/);
+    assert.equal(field('toolchain_id').readOnly, false);
+    assert.equal(button('删除').disabled, true);
+    await input(field('display_name'), '新工具链');
+    await input(field('entrypoint'), 'local-command');
+    await click('浏览');
+    assert.equal(field('package_dir').value, 'C:\\new-package');
+    await click('保存');
+    assert.deepEqual(registryCalls.find(([m]) => m === 'ai.save_toolchain')[1], { toolchain_id: null, revision: null, toolchain: {
+      toolchain_id: id, display_name: '新工具链', version: '', entrypoint: 'local-command', package_dir: 'C:\\new-package', protocol_version: 1,
+      execution_mode: 'resident_process', default_timeout_ms: 30000, params_json: '{}', enabled: true, description: '',
+    } });
+    assert.equal(field('toolchain_id').readOnly, true);
+    assert.equal(button('保存').disabled, true);
+    await click('删除');
+    await click('取消', doc.querySelector('[role="dialog"]'));
+    assert.equal(registryCalls.some(([m]) => m === 'ai.delete_toolchain'), false);
+    await click('删除');
+    const confirmation = doc.querySelector('[role="dialog"]');
+    assert.match(confirmation.textContent, /删除 AI 工具链/);
+    await click('确认删除', confirmation);
+    assert.deepEqual(registryCalls.find(([m]) => m === 'ai.delete_toolchain')[1], { toolchain_id: id, revision: 'rev-created' });
+    assert.match(doc.body.textContent, /已删除 AI 工具链/);
+    assert.equal(calls.some(([m]) => m === 'pick_export_dir'), false);
+  }, { props: { canManage: true, canWrite: true }, invoke(method, params, fallback) {
+    if (method !== 'ai.list_toolchains' || !created) return fallback(method, params);
+    const page = fallback(method, params);
+    return { ...page, toolchains: [...page.toolchains, created], total: page.total + 1 };
+  }, registry: async (method, params) => {
+    registryCalls.push([method, params]);
+    if (method === 'ai.pick_package_dir') { assert.deepEqual(params, {}); return ok({ canceled: false, package_dir: 'C:\\new-package' }); }
+    if (method === 'ai.delete_toolchain') { created = null; return ok({ deleted: true, linked_count: 0 }); }
+    if (method === 'ai.save_toolchain') created = params.toolchain;
+    const current = created?.toolchain_id === params.toolchain_id || method === 'ai.save_toolchain' ? created : { ...tool, enabled: true };
+    return ok({ toolchain_id: current.toolchain_id, toolchain: current, revision: current === created ? 'rev-created' : 'rev-1', linked_count: 0 });
   } });
 });
 

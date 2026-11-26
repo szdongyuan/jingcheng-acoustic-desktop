@@ -1,5 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { errorMessage, invoke, invokeAiDatasetEval, type AiDatasetEvalMethod } from './backend';
+import { AiDatasetStftView } from './AiDatasetStftView';
+import { AiDatasetExportView } from './AiDatasetExportView';
 import {
   computeEvalMetrics, computeScoreHistogram, count, diagnosticRow, filterAndSortSamples, isDatasetPlaybackStatus,
   isEvalJobStatus, isEvalSampleResult, isId, isJobPhase, isPlaybackIdentity, isProbability, isScanSample, isScanSnapshot,
@@ -44,6 +46,9 @@ function poll(read: (current: () => boolean) => Promise<boolean>) {
   void tick();
   return () => { active = false; clearTimeout(timer); };
 }
+
+const transport = { rpc, poll };
+export type DatasetEvalTransport = typeof transport;
 
 function toolchainChoice(value: unknown): ToolchainChoice {
   const v = record(value);
@@ -135,6 +140,7 @@ export function AiDatasetEvalTab({ canDatasetEval, captureActive }: { canDataset
   const [override, setOverride] = useState<number | null>(null);
   const [subTab, setSubTab] = useState<SubTab>('eval');
   const [selectedSampleId, setSelectedSampleId] = useState<number | null>(null);
+  const [stftShowAll, setStftShowAll] = useState(false);
   const [filter, setFilter] = useState<EvalFilter>('misclassified');
   const busyJob = activeJob(job?.phase);
   const stopRequested = job && cancelJobId === job.job_id;
@@ -142,7 +148,7 @@ export function AiDatasetEvalTab({ canDatasetEval, captureActive }: { canDataset
   const setupLocked = !canDatasetEval || !checkedJob || busyJob || operation === 'start' || (scanning && scanRequest?.restore === true);
   const canStart = !setupLocked && !captureActive && !scanning && !operation && scan?.phase === 'ready' && !validation;
   const showPreview = !!scan && (!job || job.scan_id !== scan.scan_id);
-  const showResults = canDatasetEval && checkedJob && !!job && !busyJob && finalResults && !showPreview && !scanning;
+  const showResults = checkedJob && !!job && !busyJob && finalResults && !showPreview && !scanning;
   const defaultThreshold = job?.default_threshold ?? null;
   const threshold = override ?? defaultThreshold ?? fallbackThreshold;
   const metrics = useMemo(() => computeEvalMetrics(results, threshold), [results, threshold]);
@@ -198,7 +204,7 @@ export function AiDatasetEvalTab({ canDatasetEval, captureActive }: { canDataset
           const expectedScan = intent?.expectedScan;
           const matchesStart = expectedScan?.scan_id === raw.scan_id;
           if (intent?.kind !== 'retry' || intent.sourceJobId !== previousId || !matchesStart) setOverride(null);
-          setFilter('misclassified'); setSelectedSampleId(null); setSubTab('eval');
+          setFilter('misclassified'); setSelectedSampleId(null); setStftShowAll(false); setSubTab('eval');
           if (intent) setActionError('');
           if (matchesStart) {
             // The ready snapshot was already verified; keep the current setup and preview intact.
@@ -438,9 +444,8 @@ export function AiDatasetEvalTab({ canDatasetEval, captureActive }: { canDataset
     });
   }
 
-  function playSample(row: EvalSampleResult) {
+  function playSample(row: EvalSampleResult, channel_index = row.channel_mapping.mapped_channels[0]?.source_channel_index ?? 0) {
     if (!job || captureActive || activePlayback(playback?.phase)) return;
-    const channel_index = row.channel_mapping.mapped_channels[0]?.source_channel_index ?? 0;
     const request = { job_id: job.job_id, sample_id: row.sample_id, channel_index };
     void perform('play', async active => {
       try {
@@ -464,7 +469,10 @@ export function AiDatasetEvalTab({ canDatasetEval, captureActive }: { canDataset
 
   const selectedConfig = catalog?.configs.find(option => option.id === setup.config_id);
   const config = scan?.config ?? selectedConfig?.config;
-  const rowPlaying = (row: EvalSampleResult) => activePlayback(playback?.phase) && playback?.job_id === job?.job_id && playback?.sample_id === row.sample_id;
+  const playbackActive = activePlayback(playback?.phase);
+  const playDisabled = !canDatasetEval || !!operation || captureActive || playbackActive;
+  const stopDisabled = !canDatasetEval || !!operation || playback?.phase === 'stopping';
+  const rowPlaying = (row: EvalSampleResult) => playbackActive && playback?.job_id === job?.job_id && playback?.sample_id === row.sample_id;
   const playingRow = playback?.job_id === job?.job_id ? results.find(row => row.sample_id === playback?.sample_id) : undefined;
   const playbackChannel = playback?.channel_index != null ? playingRow?.channels[playback.channel_index]?.number : undefined;
   const timing = playback?.timing;
@@ -536,10 +544,10 @@ export function AiDatasetEvalTab({ canDatasetEval, captureActive }: { canDataset
         <button type="button" className="secondary compact" disabled={startDisabled || job.scan_id !== scan?.scan_id} onClick={() => start(true)}>重试失败项</button>
       </div>
     </div>}
-    {activePlayback(playback?.phase) && playback && <div className="ai-eval-banner ai-eval-info" role="status">
+    {playbackActive && playback && <div className="ai-eval-banner ai-eval-info" role="status">
       <span>{playback.phase === 'stopping' ? '正在停止试听' : playback.phase === 'starting' ? '正在准备播放' : '正在播放'}：{playingRow?.name ?? `样本 ${playback.sample_id}`}
         {playbackChannel !== undefined && ` · CH${playbackChannel}`}{timing && ` · ${(Number(timing.copied_device_frames) / timing.device_sample_rate).toFixed(1)}s / ${(Number(timing.device_frames) / timing.device_sample_rate).toFixed(1)}s`}</span>
-      <button type="button" className="secondary compact" disabled={!!operation || playback.phase === 'stopping'} onClick={stopPlayback}>■ 停止试听</button>
+      <button type="button" className="secondary compact" disabled={stopDisabled} onClick={stopPlayback}>■ 停止试听</button>
     </div>}
     <div className="ai-eval-sub-tabs" role="group" aria-label="测试集分析视图">
       {nav('eval', '评估分析与错判清单')}{nav('stft', 'STFT 时频排查')}{nav('export', '导出错误音频')}
@@ -553,16 +561,24 @@ export function AiDatasetEvalTab({ canDatasetEval, captureActive }: { canDataset
         <span>漏检 {metrics.ngOk} 条 · 误杀 {metrics.okNg} 条 · 失败 {job.failed_samples} 条</span></div>
       <div>{defaultThreshold === null ? (override === null ? '暂用 0.50（默认阈值未解析）' : '默认阈值未解析') : `默认阈值 ${formatThreshold(defaultThreshold)}`}
         {override !== null && ` · 试算阈值 ${formatThreshold(override)}`} · 停止后保留已完成的结果。</div>
-    </div> : showResults ? subTab === 'eval' ? <EvalDashboard key={job.job_id} results={results} metrics={metrics} threshold={threshold} defaultThreshold={defaultThreshold}
-      setOverride={setOverride} filter={filter} setFilter={setFilter} errors={errors} notlabel={jobScan?.summary?.notlabel_samples ?? metrics.nlOk + metrics.nlNg}
-      csvDisabled={!!operation || jobScan?.scan_id !== job.scan_id || defaultThreshold === null} saveCsv={saveCsv}
-      openExport={() => setSubTab('export')} openStft={row => { setSelectedSampleId(row.sample_id); setSubTab('stft'); }}
-      renderPlay={row => <button type="button" className="secondary compact" disabled={!!operation || (rowPlaying(row) ? playback?.phase === 'stopping' : captureActive || activePlayback(playback?.phase))}
-        onClick={() => rowPlaying(row) ? stopPlayback() : playSample(row)}>{rowPlaying(row) ? '■ 停止' : '▶ 试听'}</button>} />
-      // Task 4 replaces these mount points, using the controller's selected sample, trial threshold and playback state.
-      : subTab === 'stft' ? <section id="evalStft" className="ai-eval-box" aria-label="STFT 时频排查" data-sample-id={selectedSampleId ?? undefined}>STFT 时频排查</section>
-        : <section id="evalExport" className="ai-eval-box" aria-label="导出错误音频">导出错误音频</section>
-    : showPreview ? <ScanPreview scan={scan} preview={preview} start={() => start()} startDisabled={startDisabled} paging={paging} changePage={changePreviewPage} />
+    </div> : showResults ? <>
+      {subTab === 'eval' && <EvalDashboard key={job.job_id} results={results} metrics={metrics} threshold={threshold} defaultThreshold={defaultThreshold}
+        setOverride={setOverride} filter={filter} setFilter={setFilter} errors={errors} notlabel={jobScan?.summary?.notlabel_samples ?? metrics.nlOk + metrics.nlNg}
+        csvDisabled={!canDatasetEval || !!operation || jobScan?.scan_id !== job.scan_id || defaultThreshold === null} saveCsv={saveCsv}
+        openExport={() => setSubTab('export')} openStft={row => {
+          const outcome = sampleOutcome(row, threshold);
+          if (outcome !== 'NG_to_OK' && outcome !== 'OK_to_NG') setStftShowAll(true);
+          setSelectedSampleId(row.sample_id); setSubTab('stft');
+        }}
+        renderPlay={row => <button type="button" className="secondary compact" disabled={rowPlaying(row) ? stopDisabled : playDisabled}
+          onClick={() => rowPlaying(row) ? stopPlayback() : playSample(row)}>{rowPlaying(row) ? '■ 停止' : '▶ 试听'}</button>} />}
+      <AiDatasetStftView key={`stft:${job.job_id}`} active={subTab === 'stft'} canEval={canDatasetEval} jobId={job.job_id} results={results}
+        trialThreshold={threshold} sampleId={selectedSampleId} selectSample={setSelectedSampleId} showAll={stftShowAll} setShowAll={setStftShowAll}
+        playback={playback} playbackActive={playbackActive} playDisabled={playDisabled} stopDisabled={stopDisabled} play={playSample} stop={stopPlayback}
+        openExport={() => setSubTab('export')} transport={transport} />
+      <AiDatasetExportView key={`export:${job.job_id}`} active={subTab === 'export'} canEval={canDatasetEval} jobId={job.job_id} results={results}
+        trialThreshold={threshold} backToEval={() => setSubTab('eval')} backToStft={() => setSubTab('stft')} transport={transport} />
+    </> : showPreview ? <ScanPreview scan={scan} preview={preview} start={() => start()} startDisabled={startDisabled} paging={paging} changePage={changePreviewPage} />
     : job && !scanning ? <div className="ai-eval-box" role="status">正在读取推理结果…</div>
     : !scanning && <div id="evalEmpty" className="ai-eval-box ai-eval-empty">
       <h3>请选择本地测试集根目录开始批量评估</h3>
