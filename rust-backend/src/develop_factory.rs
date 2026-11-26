@@ -11,7 +11,7 @@ use crate::develop_capture_rpc::{
 };
 use crate::develop_capture_store::CaptureStore;
 use crate::develop_plc_effects::{
-    EffectKind, PlcEffectIntent, PlcEffectJournal, PlcEndpoint, WriteObservation,
+    EffectKind, PlcEffectIntent, PlcEffectJournal, PlcEndpoint, RefusalReason, WriteObservation,
 };
 use crate::develop_plc_feedback::{
     execute_feedback, feedback_fingerprints, FeedbackError, FeedbackOutcome, FeedbackProblem,
@@ -625,11 +625,15 @@ fn wait_for_finish_clear_before_reset<T: PlcTransport>(
         if stop.load(Ordering::Acquire) {
             return Ok(false);
         }
-        if !finish_still_high(awaiting_finish_clear, io)? || Instant::now() >= deadline {
+        if Instant::now() >= deadline {
+            return Err(StationError::Fault("等待 PLC 复位完成位超时，保留本次启动信号".into()));
+        }
+        if !finish_still_high(awaiting_finish_clear, io)? {
             return Ok(true);
         }
         waiting_finish_clear.store(true, Ordering::Release);
-        thread::park_timeout(Duration::from_millis(5));
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        thread::park_timeout(remaining.min(Duration::from_millis(5)));
     }
 }
 
@@ -836,9 +840,13 @@ fn send_effect<T: PlcTransport>(
     });
     match status.observation {
         WriteObservation::ConfirmedReadback(_) => Ok(()),
-        WriteObservation::ProvenUnsent(_) => Err(format!(
+        WriteObservation::ProvenUnsent(RefusalReason::PreconditionsChanged) => Err(format!(
             "PLC 写入前校验未通过（未发送写入）：{}",
             problem.as_deref().unwrap_or("日志已记录本次写入未发送")
+        )),
+        WriteObservation::ProvenUnsent(RefusalReason::TransportProvenUnsent) => Err(format!(
+            "PLC 拒绝写入（未生效）：{}",
+            problem.as_deref().unwrap_or("日志已记录本次写入未生效")
         )),
         WriteObservation::OutcomeUnknown => Err(format!(
             "PLC 写入结果待核对：{}",
@@ -1447,6 +1455,29 @@ mod tests {
     #[test]
     fn reset_accepts_stale_finish_already_low_start_and_tia_input_headers() {
         use crate::develop_plc_contracts::tests::protocol_fixture;
+        use crate::plc_transport::PlcWriteError;
+
+        struct ResetIo {
+            inner: MockOverlapIo,
+            refused: bool,
+        }
+        impl PlcTransport for ResetIo {
+            fn read_bytes(&mut self, db: u16, byte: u32, len: usize) -> std::result::Result<Vec<u8>, String> {
+                self.inner.read_bytes(db, byte, len)
+            }
+            fn write_bytes(&mut self, db: u16, byte: u32, bytes: &[u8]) -> std::result::Result<(), String> {
+                self.inner.write_bytes(db, byte, bytes)
+            }
+            fn write_bit(&mut self, db: u16, byte: u32, bit: u8, value: bool) -> std::result::Result<(), String> {
+                self.inner.write_bit(db, byte, bit, value)
+            }
+            fn write_bit_confirmed(&mut self, db: u16, byte: u32, bit: u8, value: bool) -> std::result::Result<(), PlcWriteError> {
+                if self.refused {
+                    return Err(PlcWriteError::Refused("S7 0x05".into()));
+                }
+                self.write_bit(db, byte, bit, value).map_err(PlcWriteError::Uncertain)
+            }
+        }
         use jingchen_backend::{plc_trigger::TriggerId, qpc_alignment::TriggerQpc};
 
         let data = tempfile::tempdir().unwrap();
@@ -1461,8 +1492,14 @@ mod tests {
         let testing = 1 << 3;
         let finish = 1 << 4;
         let mut journal = PlcEffectJournal::initialize(data.path()).unwrap();
-        for (sequence, before, should_stop) in [(1, start | finish, false), (2, 0, false), (3, start, true)] {
-            let mut io = MockOverlapIo { db_bytes: [(0, before), (8, 15), (40, 254), (112, 15)].into() };
+        for (sequence, before, should_stop, refused) in [
+            (1, start | finish, false, false), (2, 0, false, false),
+            (3, start, true, false), (4, start, false, true),
+        ] {
+            let mut io = ResetIo {
+                inner: MockOverlapIo { db_bytes: [(0, before), (8, 15), (40, 254), (112, 15)].into() },
+                refused,
+            };
             let trigger = DetectedTrigger {
                 id: TriggerId { generation: 1, sequence },
                 observed: TriggerQpc::new(10, 1000).unwrap(),
@@ -1472,10 +1509,15 @@ mod tests {
             let result = send_reset(&mut journal, &mut io, output, (&run_id, [13; 32]), trigger, &AtomicBool::new(should_stop));
             if should_stop {
                 assert!(result.unwrap_err().starts_with("PLC 写入前校验未通过（未发送写入）："));
-                assert_eq!(io.db_bytes[&0], before);
+                assert_eq!(io.inner.db_bytes[&0], before);
+            } else if refused {
+                let detail = result.unwrap_err();
+                assert!(detail.starts_with("PLC 拒绝写入（未生效）："), "{detail}");
+                assert!(detail.contains("S7 0x05"));
+                assert_eq!(io.inner.db_bytes[&0], before);
             } else {
                 result.unwrap();
-                assert_eq!(io.db_bytes[&0], (before & finish) | testing);
+                assert_eq!(io.inner.db_bytes[&0], (before & finish) | testing);
             }
             assert!(!journal.has_any_unresolved().unwrap());
         }
@@ -1626,6 +1668,28 @@ mod tests {
         fn write_bit(&mut self, db: u16, start: u32, bit: u8, value: bool) -> std::result::Result<(), String> {
             self.inner.write_bit(db, start, bit, value)
         }
+    }
+
+    #[test]
+    fn finish_high_at_deadline_prevents_reset_and_preserves_start() {
+        let plan = fixture_output_plan();
+        let original = [(0, 0b0000_0101)].into(); // Start=1, Testing=0, Finish=1
+        let mut io = MockOverlapIo { db_bytes: original };
+        let finish = plan.expected_after_completion()[0];
+        let mut awaiting = Some(finish);
+        let waiting = AtomicBool::new(false);
+        let result = wait_for_finish_clear_before_reset(
+            &mut awaiting, &mut io, &AtomicBool::new(false), Duration::from_millis(10), &waiting,
+        );
+        // Exercise the same readiness gate as the station reset path.
+        if matches!(result, Ok(true)) {
+            io.write_bit(7, 0, 1, true).unwrap();
+            io.write_bit(7, 0, 0, false).unwrap();
+        }
+        assert_eq!(io.db_bytes[&0], 0b0000_0101, "Start must remain high");
+        assert!(matches!(result, Err(StationError::Fault(detail)) if detail == "等待 PLC 复位完成位超时，保留本次启动信号"));
+        assert_eq!(awaiting, Some(finish));
+        assert!(!waiting.load(Ordering::Acquire));
     }
 
     #[test]

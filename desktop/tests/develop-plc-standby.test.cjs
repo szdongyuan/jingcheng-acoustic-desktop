@@ -6,6 +6,9 @@ const path = require('node:path');
 const React = require('react');
 const { JSDOM } = require('jsdom');
 
+// The npm test command lists entry points explicitly; include PLC recovery here.
+require('./develop-factory-recovery.test.cjs');
+
 let server;
 let component;
 let testPage;

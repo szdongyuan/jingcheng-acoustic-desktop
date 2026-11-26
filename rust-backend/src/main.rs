@@ -3388,13 +3388,32 @@ fn serve(
                             return Err(("FACTORY_BUSY", "请先停止当前自动检测工位".into()));
                         }
                         let _session = device_write_guard(&device_write_gate, session)?;
+                        let routes_changed = || ("PLC_RECEIPT_CHANGED", "待核对的 PLC 路由已变化，请刷新后重新核对".into());
+                        let mut expected = params["expected_routes"].as_array()
+                            .filter(|routes| !routes.is_empty())
+                            .and_then(|routes| routes.iter().map(Value::as_str).collect::<Option<Vec<_>>>())
+                            .ok_or_else(routes_changed)?;
+                        expected.sort_unstable();
+                        expected.dedup();
+                        let pending = develop_plc_effects::PlcEffectJournal::list_unresolved(&develop_data_dir)
+                            .map_err(|error| ("PLC_EFFECT_STORAGE", error.to_string()))?;
+                        if !expected.into_iter().eq(pending.iter().map(|receipt| receipt.route.as_str())) {
+                            return Err(routes_changed());
+                        }
                         develop_plc_effects::PlcEffectJournal::reconcile_unresolved(&develop_data_dir)
                             .map_err(|error| ("PLC_EFFECT_STORAGE", error.to_string()))?;
                         develop_factory.clear_failure();
                     }
                     _ => {}
                 }
+                let pending = if develop_factory.in_use() {
+                    Vec::new()
+                } else {
+                    develop_plc_effects::PlcEffectJournal::list_unresolved(&develop_data_dir)
+                        .map_err(|error| ("PLC_EFFECT_STORAGE", error.to_string()))?
+                };
                 let mut status = develop_factory.status(session);
+                status["pending_receipts"] = json!(pending);
                 status["live_monitor"] = develop_recording.live_monitor_snapshot();
                 Ok(status)
             })();

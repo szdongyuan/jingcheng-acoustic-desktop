@@ -132,6 +132,13 @@ impl ProtocolRegistry {
             Ok(_) => Self::load(data, requested)
                 .or_else(|_| Self::refresh_for_requested(configuration, data, requested)),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                if let Some(journal) = PlcEffectJournal::open_if_present(data)
+                    .map_err(|error| unavailable(error.to_string()))?
+                {
+                    if journal.has_any_unresolved().map_err(|error| unavailable(error.to_string()))? {
+                        return Err(("PLC_RECEIPT_PENDING", "尚有未核对的 PLC 写入凭据，请先核对后再连接".into()));
+                    }
+                }
                 let conn = protocol_configuration(configuration)?;
                 let document = derive_requested(&conn, requested, &[], 1)?;
                 let document = draft(&conn, data, document)?;
@@ -999,6 +1006,29 @@ pub(crate) mod tests {
         registry.compare_plan(&plans).unwrap();
         let reused = ProtocolRegistry::load_or_auto_sync(&configuration, data, &requested).unwrap();
         assert_eq!(registry.content_sha256(), reused.content_sha256());
+    }
+
+    #[test]
+    fn first_auto_install_refuses_an_unresolved_receipt_on_another_route() {
+        use crate::develop_plc_effects::{tests::intent, ClaimResult, EffectKind};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path();
+        let conn = protocol_fixture(data, &[(1, 11, 7)]);
+        let configuration = save_configuration(&conn, data);
+        let mut journal = PlcEffectJournal::initialize(data).unwrap();
+        let ClaimResult::New(claim) = journal.claim(intent(EffectKind::Reset)).unwrap() else {
+            panic!("expected a new unresolved claim on the old route");
+        };
+        drop(claim);
+        drop(journal);
+
+        let Err(error) = ProtocolRegistry::load_or_auto_sync(&configuration, data, &request(&[1])) else {
+            panic!("must not publish an automatic declaration while any route is unresolved");
+        };
+        assert_eq!(error, ("PLC_RECEIPT_PENDING", "尚有未核对的 PLC 写入凭据，请先核对后再连接".into()));
+        assert!(!data.join(FILE_NAME).exists());
+        assert!(PlcEffectJournal::open(data).unwrap().has_any_unresolved().unwrap());
     }
 
     #[test]

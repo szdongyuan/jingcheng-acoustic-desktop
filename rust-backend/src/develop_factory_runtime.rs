@@ -139,7 +139,7 @@ impl FactoryRuntime {
                     )
                 };
                 let arm = match prepare(&registry) {
-                    Err(("PLC_PROTOCOL_CHANGED", _)) => {
+                    Err(("PLC_PROTOCOL_CHANGED" | "PLC_OUTPUT_INVALID", _)) => {
                         // Release the Windows file pin before attempting replacement.
                         drop(registry);
                         registry = ProtocolRegistry::refresh_for_requested(&configuration, &data, &request.stations)?;

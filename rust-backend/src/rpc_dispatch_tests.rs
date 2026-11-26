@@ -370,6 +370,13 @@ fn factory_reconcile_pending_requires_login_and_clears_the_pending_write_fault()
     let mut journal = PlcEffectJournal::open(&data).unwrap();
     let ClaimResult::New(claim) = journal.claim(intent(EffectKind::Reset)).unwrap() else { panic!("expected a new claim") };
     drop(claim);
+    let mut other = intent(EffectKind::ResultCommit);
+    other.endpoint.plc_id = 18;
+    other.endpoint.db = 8;
+    other.run_id = "e50b6ea4-a8bb-430a-a53b-6f34f09b44b6".into();
+    let other_run = other.run_id.clone();
+    let ClaimResult::New(claim) = journal.claim(other).unwrap() else { panic!("expected a second pending route") };
+    drop(claim);
     drop(journal);
     // Require a protocol refresh, which must refuse to replace while any write is pending.
     rusqlite::Connection::open(&config_path).unwrap()
@@ -380,23 +387,30 @@ fn factory_reconcile_pending_requires_login_and_clears_the_pending_write_fault()
     rpc.error(reconcile, json!({}), "UNAUTHENTICATED");
     assert!(PlcEffectJournal::open(&data).unwrap().has_any_unresolved().unwrap());
     rpc.login();
+    // The process did not originate either write. Idle status still exposes both routes.
+    let first_route = "127.0.0.1:102/0/1/5";
+    let other_route = "127.0.0.1:102/0/1/8";
+    let pending = json!([
+        {"plc_id":"3", "route":first_route, "kind":"reset", "run_id":intent(EffectKind::Reset).run_id},
+        {"plc_id":"18", "route":other_route, "kind":"result_commit", "run_id":other_run},
+    ]);
+    let initial = rpc.ok("develop.factory_status", json!({}));
+    assert_eq!(initial["phase"], "idle");
+    assert_eq!(initial["pending_receipts"], pending);
+    for invalid in [json!({}), json!({"expected_routes": []}), json!({"expected_routes": [first_route]}),
+        json!({"expected_routes": [first_route, "stale-route"]}), json!({"expected_routes": [first_route, 8]})] {
+        assert_eq!(rpc.error(reconcile, invalid, "PLC_RECEIPT_CHANGED"), "待核对的 PLC 路由已变化，请刷新后重新核对");
+        assert_eq!(rpc.ok("develop.factory_status", json!({}))["pending_receipts"], pending);
+    }
     let params = json!({"selections":[{"config_id":"1"}]});
     assert_eq!(rpc.ok("develop.factory_arm", params)["phase"], "preparing");
-    let fault_detail = |rpc: &mut RpcHarness| {
-        let deadline = Instant::now() + DEADLINE;
-        loop {
-            let status = rpc.ok("develop.factory_status", json!({}));
-            if status["phase"] == "faulted" {
-                return status["detail"].as_str().unwrap().to_owned();
-            }
-            assert!(Instant::now() < deadline, "factory did not fault: {status}");
-            thread::sleep(Duration::from_millis(10));
-        }
-    };
-    let detail = fault_detail(&mut rpc);
-    assert!(detail.contains("写入结果待核对"), "{detail}");
+    let fault = wait_for_factory_fault(&mut rpc);
+    assert!(fault["detail"].as_str().unwrap().contains("写入结果待核对"), "{fault}");
+    assert_eq!(fault["pending_receipts"], pending);
 
-    let status = rpc.ok(reconcile, json!({}));
+    let acknowledgment = json!({"expected_routes":[other_route, first_route, other_route]});
+    let status = rpc.ok(reconcile, acknowledgment.clone());
+    assert_eq!(status["pending_receipts"], json!([]));
     assert_eq!(status["phase"], "idle");
     assert!(status["detail"].is_null());
     assert!(status.get("live_monitor").is_some());
@@ -406,18 +420,77 @@ fn factory_reconcile_pending_requires_login_and_clears_the_pending_write_fault()
         .filter(|entry| entry.file_name().to_string_lossy().starts_with("develop_plc_effects.reconciled-"))
         .count();
     assert_eq!(archives(), 1);
-    assert_eq!(rpc.ok(reconcile, json!({}))["phase"], "idle");
+    rpc.error(reconcile, acknowledgment, "PLC_RECEIPT_CHANGED");
     assert_eq!(archives(), 1);
 
     // Start again with the same stale layout and a clean journal. The retry
     // must reach the startup policy check without opening a source or PLC.
     let params = json!({"startup_only":true,"selections":[{"config_id":"1","plc_id":"3"}]});
     assert_eq!(rpc.ok("develop.factory_arm", params)["phase"], "preparing");
-    let detail = fault_detail(&mut rpc);
-    assert!(detail.contains("未启用开机连接"), "{detail}");
+    let fault = wait_for_factory_fault(&mut rpc);
+    assert!(fault["detail"].as_str().unwrap().contains("未启用开机连接"), "{fault}");
     let installed = develop_plc_contracts::installed_status(&data).unwrap();
     assert_eq!(installed["document"]["stations"][0]["revision"], "2");
     assert_ne!(installed["document"]["stations"][0]["layout_sha256"], document["stations"][0]["layout_sha256"]);
+}
+
+#[cfg(feature = "production-audio")]
+fn wait_for_factory_fault(rpc: &mut RpcHarness) -> Value {
+    let deadline = Instant::now() + DEADLINE;
+    loop {
+        let status = rpc.ok("develop.factory_status", json!({}));
+        if status["phase"] == "faulted" {
+            return status;
+        }
+        assert!(Instant::now() < deadline, "factory did not fault: {status}");
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[cfg(feature = "production-audio")]
+#[test]
+fn factory_arm_refreshes_optional_string_offsets_only_with_a_clean_journal() {
+    use crate::develop_plc_contracts::{tests::protocol_fixture, ProtocolRegistry, RequestedStation};
+    use crate::develop_plc_effects::{tests::intent, ClaimResult, EffectKind, PlcEffectJournal};
+
+    let root = tempfile::tempdir().unwrap();
+    let data = root.path().canonicalize().unwrap();
+    let config_path = data.join("settings.db");
+    let conn = protocol_fixture(&data, &[(1, 3, 5)]);
+    conn.execute_batch("CREATE TABLE users_table(user_name TEXT, access_level TEXT, password TEXT)").unwrap();
+    configure_auth(&conn);
+    conn.execute("VACUUM INTO ?1", [config_path.to_str().unwrap()]).unwrap();
+    ProtocolRegistry::load_or_auto_sync(&config_path, &data, &[RequestedStation {
+        config_id: 1, config_generation: None,
+    }]).unwrap();
+    let db = Connection::open(&config_path).unwrap();
+    let params = json!({"startup_only":true,"selections":[{"config_id":"1","plc_id":"3"}]});
+    for (offset, capacity, revision) in [(Some("160.0"), json!(36), "2"), (None, Value::Null, "3")] {
+        db.execute("UPDATE plc_field_offset_table SET res_product_model_offset=?1", [offset]).unwrap();
+        let mut rpc = RpcHarness::new(&config_path, &data);
+        assert_eq!(rpc.ok("develop.factory_arm", params.clone())["phase"], "preparing");
+        let fault = wait_for_factory_fault(&mut rpc);
+        // Preparation reached the policy check after refreshing, without opening PLC/audio.
+        assert!(fault["detail"].as_str().unwrap().contains("未启用开机连接"), "{fault}");
+        let installed = develop_plc_contracts::installed_status(&data).unwrap();
+        let station = &installed["document"]["stations"][0];
+        assert_eq!(station["revision"], revision);
+        assert_eq!(station["capacities"]["output_model"], capacity);
+    }
+
+    let mut journal = PlcEffectJournal::open(&data).unwrap();
+    let ClaimResult::New(claim) = journal.claim(intent(EffectKind::Reset)).unwrap() else {
+        panic!("expected a pending receipt");
+    };
+    drop(claim);
+    drop(journal);
+    db.execute("UPDATE plc_field_offset_table SET res_product_model_offset='160.0'", []).unwrap();
+    let mut rpc = RpcHarness::new(&config_path, &data);
+    assert_eq!(rpc.ok("develop.factory_arm", params)["phase"], "preparing");
+    let fault = wait_for_factory_fault(&mut rpc);
+    assert!(fault["detail"].as_str().unwrap().contains("写入结果待核对"), "{fault}");
+    let installed = develop_plc_contracts::installed_status(&data).unwrap();
+    assert_eq!(installed["document"]["stations"][0]["revision"], "3");
 }
 
 #[test]
