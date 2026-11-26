@@ -268,7 +268,7 @@ test('armed PLC inventory loads, selects and refreshes while writes stay disable
     await field(select, '8');
     assert.equal(rows[0].getAttribute('aria-selected'), 'true');
     assert.ok([...doc.querySelectorAll('.plc-settings [role="status"]')].some(node => node.textContent ===
-      '当前 PLC 已连接，PLC 工位列表为只读；断开连接且录音结束后可新增、编辑或删除 PLC 设置。'));
+      '当前生产检测已开启，PLC 工位列表为只读；断开连接且录音结束后可新增、编辑或删除 PLC 设置。'));
     for (const name of ['新增 PLC', '编辑 PLC', '删除 PLC', '扭矩设置', '扭矩规则', '建立待机连接', '断开待机连接', '现场 PLC 协议']) {
       assert.ok(control(doc, name).disabled, name);
     }
@@ -407,12 +407,12 @@ test('config lock banner maps transition before idle, plus busy, Finish, unconfi
     ...['preparing', 'disarming'].map(phase => [factory({ confirmed: phase === 'preparing', snapshot: { phase, armId: 'arm-7', canDisarm: true, stations: [] } }, actions),
       '当前 PLC 连接状态正在切换，测试配置已暂时锁定。', true]),
     [factory({ confirmed: false, snapshot: null }, actions), '当前 PLC 检测状态待核对，测试配置已暂时锁定。', null],
-    [factory({ commandError: '断开未确认' }, actions), '当前 PLC 已连接，测试配置已锁定为只读；断开连接后可编辑配置。', false],
+    [factory({ commandError: '断开未确认' }, actions), '当前 PLC 自动检测已开启（已连接），测试配置已锁定为只读；断开连接后可编辑配置。', false],
     [factory({ snapshot: { phase: 'armed', armId: 'arm-7', canDisarm: false, stations: [{ phase: 'pending', detail: finish }] } }, actions),
       '当前工位正在等待 PLC 复位完成位，测试配置已锁定；完成回传后可断开连接。', true],
     [factory({ snapshot: { phase: 'armed', armId: 'arm-7', canDisarm: false, stations: [] } }, actions),
       '当前工位正在执行录音、分析或结果回传，测试配置已锁定；结束后可断开连接。', true],
-    [undefined, '当前 PLC 已连接，测试配置已锁定为只读；请在 PLC硬件 中断开连接后编辑。', null],
+    [undefined, '当前 PLC 自动检测已开启，测试配置已锁定为只读；请在 PLC硬件 中断开连接后编辑。', null],
   ];
   await mount(page(), { invoke: appBackend(unexpected) }, async (doc, render) => {
     for (const [controller, copy, disarmDisabled] of cases) {
@@ -442,6 +442,23 @@ test('config lock banner maps transition before idle, plus busy, Finish, unconfi
     assert.ok(byId(byId(doc, 'config-factory-lock-banner'), 'config-factory-disarm').disabled);
     await render(page(undefined, { factoryLocked: false }));
     assert.equal(byId(doc, 'config-factory-lock-banner'), null);
+  });
+});
+
+test('config lock notice reflects reconnecting and faulted armed stations', async () => {
+  let snapshot = armed;
+  await mount(h(App), { invoke: appBackend(method =>
+    method === 'develop.factory_status' ? snapshot : unexpected(method)) }, async (doc, _render, tick) => {
+    await login(doc, '工程师');
+    await click(control(doc.querySelector('nav'), '配置'));
+    for (const [phase, label] of [['connecting', '连接中'], ['faulted', '连接异常']]) {
+      snapshot = { ...armed, stations: [{ ...armed.stations[0], phase }] };
+      await tick();
+      const banner = byId(doc, 'config-factory-lock-banner');
+      assert.equal(banner.querySelector('p').textContent,
+        `当前 PLC 自动检测已开启（${label}），测试配置已锁定为只读；断开连接后可编辑配置。`, phase);
+      assert.equal(byId(banner, 'config-factory-disarm').disabled, false);
+    }
   });
 });
 

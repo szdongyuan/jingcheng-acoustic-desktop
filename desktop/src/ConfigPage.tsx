@@ -90,7 +90,7 @@ function ConfigFactoryLockBanner({ factory, controlsEnabled, onOpenPlcHardware }
 }) {
   const view = factory?.view;
   const snapshot = view?.snapshot;
-  let message = '当前 PLC 已连接，测试配置已锁定为只读；请在 PLC硬件 中断开连接后编辑。';
+  let message = '当前 PLC 自动检测已开启，测试配置已锁定为只读；请在 PLC硬件 中断开连接后编辑。';
   let action: 'disarm' | 'recheck' | undefined;
   let canDisarm = false;
   if (view?.command || snapshot?.phase === 'preparing' || snapshot?.phase === 'disarming') {
@@ -102,7 +102,8 @@ function ConfigFactoryLockBanner({ factory, controlsEnabled, onOpenPlcHardware }
   } else if (snapshot?.armId != null) {
     action = 'disarm';
     canDisarm = snapshot.canDisarm;
-    message = canDisarm ? '当前 PLC 已连接，测试配置已锁定为只读；断开连接后可编辑配置。'
+    const connectionLabel = factory?.label ? `（${factory.label}）` : '';
+    message = canDisarm ? `当前 PLC 自动检测已开启${connectionLabel}，测试配置已锁定为只读；断开连接后可编辑配置。`
       : isWaitingForPlcFinish(snapshot.stations) ? '当前工位正在等待 PLC 复位完成位，测试配置已锁定；完成回传后可断开连接。'
         : '当前工位正在执行录音、分析或结果回传，测试配置已锁定；结束后可断开连接。';
   }

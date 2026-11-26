@@ -150,7 +150,7 @@ export function PlcSettings({ supported, linksSupported = false, torqueSupported
         <p className="disabled-hint">点击「新增 PLC」配置 IP/端口、机架/槽号、DB 号及读写地址偏移；工艺 PLC 参数请在「工艺 PLC」中配置。</p>
       )}
       {blocked && !dialogOpen && (canRead
-        ? <p className="disabled-hint" role="status">当前 PLC 已连接，PLC 工位列表为只读；断开连接且录音结束后可新增、编辑或删除 PLC 设置。</p>
+        ? <p className="disabled-hint" role="status">当前生产检测已开启，PLC 工位列表为只读；断开连接且录音结束后可新增、编辑或删除 PLC 设置。</p>
         : <p className="disabled-hint">录音和已连接的生产检测结束后可编辑 PLC 设置。</p>)}
       {listError && <p className="statistics-error" role="alert">{listError}</p>}
       {notice && <p role="status">{notice}</p>}
