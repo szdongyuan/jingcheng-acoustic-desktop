@@ -48,7 +48,7 @@ thread_local! {
 
 // Control worker scheduling, not RPC behavior. Only a job submitted by this
 // server can take a pause; it still runs its original closure with its permit.
-pub(super) fn hold_scheduled_work<P>(run: impl FnOnce(P) + Send) -> impl FnOnce(P) + Send {
+pub(super) fn hold_scheduled_work<P, R>(run: impl FnOnce(P) -> R + Send) -> impl FnOnce(P) -> R + Send {
     let pause = PAUSES.with(|pauses| {
         pauses
             .borrow()
@@ -59,7 +59,7 @@ pub(super) fn hold_scheduled_work<P>(run: impl FnOnce(P) + Send) -> impl FnOnce(
         if let Some(pause) = pause {
             pause.hold();
         }
-        run(permit);
+        run(permit)
     }
 }
 
@@ -343,6 +343,114 @@ fn assert_fresh_develop_session(rpc: &mut RpcHarness) {
     #[cfg(feature = "production-audio")]
     assert_eq!(rpc.ok("develop.analysis_status", json!({}))["phase"], "idle");
     assert!(rpc.ok("config.package_picker_ticket", json!({}))["ticket"].is_string());
+}
+
+#[cfg(feature = "production-audio")]
+fn factory_limit_fixture() -> Fixture {
+    use crate::develop_plc_contracts::tests::protocol_fixture;
+
+    let root = tempfile::tempdir().unwrap();
+    let data_dir = root.path().canonicalize().unwrap();
+    let db_path = data_dir.join("settings.db");
+    let conn = protocol_fixture(&data_dir, &[(1, 3, 5)]);
+    conn.execute_batch("CREATE TABLE users_table(user_name TEXT, access_level TEXT, password TEXT)").unwrap();
+    configure_auth(&conn);
+    conn.execute("VACUUM INTO ?1", [db_path.to_str().unwrap()]).unwrap();
+    Fixture { _root: root, db_path, data_dir }
+}
+
+#[cfg(feature = "production-audio")]
+fn factory_limit_params(rpc: &mut RpcHarness) -> Value {
+    let binding = rpc.ok("config.plc_status", json!({"config_id":"1"}));
+    assert_eq!(binding["plc_id"], "3");
+    json!({"config_id":"1","revision":binding["revision"],"request_id":"a".repeat(32)})
+}
+
+#[cfg(feature = "production-audio")]
+#[test]
+fn plc_pending_limit_blocks_factory_arm_without_publishing_protocol() {
+    let fixture = factory_limit_fixture();
+    let mut rpc = fixture.rpc();
+    let params = factory_limit_params(&mut rpc);
+    let limit = rpc.pause("plc.sync_limits", params);
+    assert_eq!(rpc.result(limit.id)["job"]["phase"], "queued");
+    assert_eq!(rpc.layout.in_flight_limit_preps.load(Ordering::Acquire), 1);
+
+    rpc.error("develop.factory_arm", json!({"startup_only":true,"selections":[{"config_id":"1","plc_id":"3"}]}), "PLC_LIMIT_BUSY");
+    assert_eq!(rpc.ok("develop.factory_status", json!({}))["phase"], "idle");
+    assert!(!fixture.data_dir.join(develop_plc_layout::FILE_NAME).exists());
+    assert!(!rpc.layout.layout_mutating());
+}
+
+#[cfg(feature = "production-audio")]
+#[test]
+fn plc_sync_limits_is_blocked_while_factory_arm_prepares() {
+    let fixture = factory_limit_fixture();
+    let mut rpc = fixture.rpc();
+    let params = factory_limit_params(&mut rpc);
+    let epoch = rpc.layout.prep_epoch().unwrap();
+    rpc.error("develop.factory_arm", json!({"selections":[]}), "INVALID_ARGUMENT");
+    assert_eq!(rpc.layout.prep_epoch(), Ok(epoch));
+
+    let arm_params = json!({"startup_only":true,"selections":[{"config_id":"1","plc_id":"3"}]});
+    let arm = rpc.pause("develop.factory_arm", arm_params.clone());
+    assert_eq!(rpc.result(arm.id)["phase"], "preparing");
+    rpc.error("plc.sync_limits", params.clone(), "PLC_LIMIT_BUSY");
+    rpc.error("develop.factory_arm", arm_params, "FACTORY_BUSY");
+    assert!(rpc.layout.layout_mutating());
+    assert!(!fixture.data_dir.join(develop_plc_layout::FILE_NAME).exists());
+    assert!(rpc.ok("plc.limit_status", params.clone())["job"].is_null());
+    drop(arm);
+
+    let fault = wait_for_factory_fault(&mut rpc);
+    assert!(fault["detail"].as_str().unwrap().contains("未启用开机连接"), "{fault}");
+    let installed = develop_plc_contracts::installed_status(&fixture.data_dir).unwrap();
+    assert_eq!(installed["document"]["stations"][0]["revision"], "1");
+    assert!(rpc.layout.prep_epoch().unwrap() > epoch);
+    let request_id = params["request_id"].clone();
+    let admitted = rpc.ok("plc.sync_limits", params);
+    assert_eq!(admitted["job"]["request_id"], request_id, "{admitted}");
+}
+
+#[cfg(feature = "production-audio")]
+#[test]
+fn develop_factory_reports_protocol_publication_when_preparation_later_fails() {
+    use crate::develop_factory_runtime::FactoryRuntime;
+    use crate::develop_plc_standby::Standby;
+
+    let fixture = factory_limit_fixture();
+    develop_capture_store::ensure_initialized(&fixture.data_dir.join("run_v2.db")).unwrap();
+    let db = Connection::open(&fixture.db_path).unwrap();
+    let resources = Arc::new(RuntimeResources::default());
+    let layout = Arc::new(LimitLayoutCoordination::default());
+    let mut factory = FactoryRuntime::default();
+    let mut standby = Standby::new(Arc::clone(&resources));
+    let params = json!({"startup_only":true,"selections":[{"config_id":"1","plc_id":"3"}]});
+    for (session, offset, changed, revision) in [
+        (1, None, true, "1"), // First installation, then startup policy rejects arm.
+        (2, None, false, "1"), // The pinned registry was reused.
+        (3, Some("140.0"), true, "2"), // A changed address triggers replacement before retry.
+        (4, Some("104.0"), false, "2"), // An overlapping address prevents publication.
+    ] {
+        if let Some(offset) = offset {
+            db.execute("UPDATE plc_field_offset_table SET res_score_offset=?1", [offset]).unwrap();
+        }
+        let (settled, received) = mpsc::channel();
+        let coordination = Arc::clone(&layout);
+        factory.start(fixture.db_path.clone(), fixture.data_dir.clone(), &params, session, &resources, move || {
+            let mutation = coordination.reserve_mutation();
+            move |published| {
+                assert!(coordination.layout_mutating());
+                mutation.settle(published, || assert!(coordination.layout_mutating()));
+                settled.send(published).unwrap();
+            }
+        }).unwrap();
+        assert_eq!(received.recv_timeout(DEADLINE).unwrap(), changed, "session {session}");
+        assert!(!layout.layout_mutating());
+        assert!(factory.try_shutdown(&mut standby, DEADLINE));
+        let installed = develop_plc_contracts::installed_status(&fixture.data_dir).unwrap();
+        assert_eq!(installed["document"]["stations"][0]["revision"], revision);
+    }
 }
 
 #[cfg(feature = "production-audio")]

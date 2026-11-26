@@ -87,14 +87,20 @@ impl FactoryRuntime {
             })
     }
 
-    pub(crate) fn start(
+    /// Reserve protocol mutation only after admission; the preparation worker
+    /// settles it with whether automatic commissioning may have changed the layout.
+    pub(crate) fn start<F>(
         &mut self,
         configuration: PathBuf,
         data: PathBuf,
         params: &Value,
         session: u64,
         resources: &Arc<RuntimeResources>,
-    ) -> Result<Value> {
+        reserve_protocol_sync: impl FnOnce() -> F,
+    ) -> Result<Value>
+    where
+        F: FnOnce(bool) + Send + 'static,
+    {
         if self.in_use() {
             return Err(("FACTORY_BUSY", "请先停止当前自动检测工位".into()));
         }
@@ -107,10 +113,13 @@ impl FactoryRuntime {
         let canceled = Arc::new(AtomicBool::new(false));
         let worker_canceled = Arc::clone(&canceled);
         let resources = Arc::clone(resources);
-        let worker = thread::Builder::new()
-            .name("develop-factory-preparation".into())
-            .spawn(move || {
-                let mut registry = ProtocolRegistry::load_or_auto_sync(&configuration, &data, &request.stations)?;
+        let settle_protocol_sync = reserve_protocol_sync();
+        let run = move |()| {
+            let mut published = false;
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let mut registry = ProtocolRegistry::load_or_auto_sync_with_status(
+                    &configuration, &data, &request.stations, &mut published,
+                )?;
                 let prepare = |registry: &ProtocolRegistry| {
                     PreparedArm::prepare_checked(
                         &configuration,
@@ -142,13 +151,25 @@ impl FactoryRuntime {
                     Err(("PLC_PROTOCOL_CHANGED" | "PLC_OUTPUT_INVALID", _)) => {
                         // Release the Windows file pin before attempting replacement.
                         drop(registry);
-                        registry = ProtocolRegistry::refresh_for_requested(&configuration, &data, &request.stations)?;
+                        registry = ProtocolRegistry::refresh_for_requested_with_status(
+                            &configuration, &data, &request.stations, &mut published,
+                        )?;
                         prepare(&registry)?
                     }
                     result => result?,
                 };
                 Ok((arm, registry))
-            })
+            }));
+            // Match explicit commissioning: an unexpected panic cannot prove
+            // that publication did not occur.
+            settle_protocol_sync(published || result.is_err());
+            result.unwrap_or_else(|_| Err(("FACTORY_WORKER", "工位准备异常结束".into())))
+        };
+        #[cfg(test)]
+        let run = crate::rpc_dispatch_tests::hold_scheduled_work(run);
+        let worker = thread::Builder::new()
+            .name("develop-factory-preparation".into())
+            .spawn(move || run(()))
             .map_err(|error| ("FACTORY_WORKER", error.to_string()))?;
         if startup_only {
             self.startup_session = Some(session);
@@ -705,17 +726,17 @@ mod tests {
         let manual = json!({"selections":[{"config_id":"1","plc_id":"2"}]});
         // Every activation is confined to a temporary directory without a
         // protocol declaration, so no code here can acquire a PLC or CPAL device.
-        assert_eq!(runtime.start(settings.clone(), data.path().into(), &startup, 11, &resources).unwrap()["phase"], "preparing");
+        assert_eq!(runtime.start(settings.clone(), data.path().into(), &startup, 11, &resources, || |_| {}).unwrap()["phase"], "preparing");
         let deadline = Instant::now() + Duration::from_secs(2);
         while runtime.in_use() && Instant::now() < deadline {
             runtime.reap(Some(11), &mut standby);
             std::thread::yield_now();
         }
         assert_eq!(runtime.status(11)["phase"], "faulted");
-        assert_eq!(runtime.start(settings.clone(), data.path().into(), &startup, 11, &resources).unwrap_err().0, "PLC_STARTUP_ALREADY_ATTEMPTED");
-        assert_eq!(runtime.start(settings.clone(), data.path().into(), &manual, 11, &resources).unwrap()["phase"], "preparing");
+        assert_eq!(runtime.start(settings.clone(), data.path().into(), &startup, 11, &resources, || |_| {}).unwrap_err().0, "PLC_STARTUP_ALREADY_ATTEMPTED");
+        assert_eq!(runtime.start(settings.clone(), data.path().into(), &manual, 11, &resources, || |_| {}).unwrap()["phase"], "preparing");
         assert!(runtime.try_shutdown(&mut standby, Duration::from_secs(2)));
-        assert_eq!(runtime.start(settings, data.path().into(), &startup, 12, &resources).unwrap()["phase"], "preparing");
+        assert_eq!(runtime.start(settings, data.path().into(), &startup, 12, &resources, || |_| {}).unwrap()["phase"], "preparing");
         assert!(runtime.try_shutdown(&mut standby, Duration::from_secs(2)));
     }
 

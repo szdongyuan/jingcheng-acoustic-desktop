@@ -133,15 +133,27 @@ impl ProtocolRegistry {
         })
     }
 
-    /// Reuse a valid declaration, or commission a local default from the saved layout.
+    #[cfg(test)]
     pub(crate) fn load_or_auto_sync(
         configuration: &Path,
         data: &Path,
         requested: &[RequestedStation],
     ) -> Result<Self> {
+        Self::load_or_auto_sync_with_status(configuration, data, requested, &mut false)
+    }
+
+    /// Reuse a valid declaration, or commission a local default from the saved layout.
+    /// Publication is reported even if a later reload or durability check fails.
+    pub(crate) fn load_or_auto_sync_with_status(
+        configuration: &Path,
+        data: &Path,
+        requested: &[RequestedStation],
+        published: &mut bool,
+    ) -> Result<Self> {
         match std::fs::symlink_metadata(data.join(FILE_NAME)) {
-            Ok(_) => Self::load(data, requested)
-                .or_else(|_| Self::refresh_for_requested(configuration, data, requested)),
+            Ok(_) => Self::load(data, requested).or_else(|_| {
+                Self::refresh_for_requested_with_status(configuration, data, requested, published)
+            }),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 if let Some(journal) = PlcEffectJournal::open_if_present(data)
                     .map_err(|error| unavailable(error.to_string()))?
@@ -153,17 +165,27 @@ impl ProtocolRegistry {
                 let conn = protocol_configuration(configuration)?;
                 let document = derive_requested(&conn, requested, &Declarations::new(), 1)?;
                 let document = draft_in_groups(&conn, data, document, MAX_STATIONS)?;
-                install_first(&conn, data, &document)?;
+                record_publication(install_first(&conn, data, &document), published)?;
                 Self::load(data, requested)
             }
             Err(error) => Err(unavailable(error.to_string())),
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn refresh_for_requested(
         configuration: &Path,
         data: &Path,
         requested: &[RequestedStation],
+    ) -> Result<Self> {
+        Self::refresh_for_requested_with_status(configuration, data, requested, &mut false)
+    }
+
+    pub(crate) fn refresh_for_requested_with_status(
+        configuration: &Path,
+        data: &Path,
+        requested: &[RequestedStation],
+        published: &mut bool,
     ) -> Result<Self> {
         let conn = protocol_configuration(configuration)?;
         let journal = PlcEffectJournal::open(data).map_err(|error| unavailable(error.to_string()))?;
@@ -224,7 +246,7 @@ impl ProtocolRegistry {
             }
             stations.push(entry);
         }
-        replace_installed(&conn, data, &drafted).map_err(|error| match error {
+        record_publication(replace_installed(&conn, data, &drafted), published).map_err(|error| match error {
             ("PLC_RECEIPT_PENDING", _) => refresh_receipt_pending(),
             error => error,
         })?;
@@ -250,6 +272,13 @@ impl ProtocolRegistry {
         }
         compare_frozen(&self.expected, plan)
     }
+}
+
+fn record_publication(result: Result<Value>, published: &mut bool) -> Result<()> {
+    // INSTALL_UNCERTAIN is returned after the declaration was renamed but
+    // flushing it failed. Never reset a change from an earlier sync attempt.
+    *published |= matches!(&result, Ok(_) | Err(("PLC_PROTOCOL_INSTALL_UNCERTAIN", _)));
+    result.map(|_| ())
 }
 
 fn refresh_receipt_pending() -> (&'static str, String) {
@@ -804,6 +833,20 @@ pub(crate) mod tests {
                 config_generation: None,
             })
             .collect()
+    }
+
+    #[test]
+    fn uncertain_protocol_publish_still_requires_layout_invalidation() {
+        let mut published = false;
+        let refused = ("PLC_RECEIPT_PENDING", "unsettled receipt".into());
+        assert_eq!(record_publication(Err(refused.clone()), &mut published), Err(refused.clone()));
+        assert!(!published);
+
+        let uncertain = ("PLC_PROTOCOL_INSTALL_UNCERTAIN", "flush failed after rename".into());
+        assert_eq!(record_publication(Err(uncertain.clone()), &mut published), Err(uncertain));
+        assert!(published);
+        assert_eq!(record_publication(Err(refused.clone()), &mut published), Err(refused));
+        assert!(published, "a later failure must not erase an earlier change");
     }
 
     #[test]

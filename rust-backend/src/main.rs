@@ -2601,7 +2601,7 @@ fn proposed_plc_connection(profile: &Value) -> Option<plc_profile::ConnectionSet
 fn mutates_plc_layout(method: &str) -> bool {
     matches!(method, "plc.save_profile" | "plc.delete_profile" | "plc.torque_config_save"
         | "config.update_plc" | "config.update_develop_global" | "config.package_apply" | "config.delete"
-        | "develop.factory_install_protocol" | "develop.factory_update_protocol")
+        | "develop.factory_arm" | "develop.factory_install_protocol" | "develop.factory_update_protocol")
 }
 
 #[cfg(windows)]
@@ -2647,13 +2647,19 @@ fn plc_pending_limit_blocks_protocol_replacement_and_unselected_torque_edit() {
     let prep = coordination.reserve_prep();
     let (attempt, _) = links.limits.manual(1, "pending").unwrap();
     let params = json!({"plc_id":"2"});
-    for method in ["plc.torque_config_save", "develop.factory_update_protocol"] {
+    for method in ["plc.torque_config_save", "develop.factory_update_protocol", "develop.factory_arm"] {
         assert_eq!(check_plc_limit_edit(&coordination, &links, method, &params).unwrap_err().0, "PLC_LIMIT_BUSY");
     }
     attempt.finish("published", "");
     assert!(check_plc_limit_edit(&coordination, &links, "plc.torque_config_save", &params).is_err());
+    assert_eq!(check_plc_limit_edit(&coordination, &links, "develop.factory_arm", &params).unwrap_err().0, "PLC_LIMIT_BUSY");
     drop(prep);
     assert!(check_plc_limit_edit(&coordination, &links, "plc.torque_config_save", &params).is_ok());
+
+    let (queued, _) = links.limits.manual(1, "queued").unwrap();
+    assert_eq!(check_plc_limit_edit(&coordination, &links, "develop.factory_arm", &params).unwrap_err().0, "PLC_LIMIT_BUSY");
+    queued.finish("published", "");
+    assert!(check_plc_limit_edit(&coordination, &links, "develop.factory_arm", &params).is_ok());
 }
 
 #[cfg(all(windows, test))]
@@ -3388,8 +3394,24 @@ fn serve(
                 let session = session_epoch.ok_or(("UNAUTHENTICATED", "请先登录".into()))?;
                 match method {
                     "develop.factory_arm" => {
+                        // An already in-use factory will reject in start() without
+                        // reserving another mutation or publishing a protocol.
+                        if !develop_factory.in_use() {
+                            let links = develop_standby.links_mut();
+                            apply_plc_changes(links, &receive_plc_change, session_epoch);
+                            check_plc_limit_edit(&limit_layout, links, method, &params)?;
+                        }
                         playback.release_develop_for_capture(CAPTURE_RELEASE_TIMEOUT)?;
-                        return develop_factory.start(backend.db_path.clone(), develop_data_dir.clone(), &params, session, &resources);
+                        return develop_factory.start(
+                            backend.db_path.clone(), develop_data_dir.clone(), &params, session, &resources,
+                            || {
+                                let mutation = limit_layout.reserve_mutation();
+                                let send_change = send_plc_change.clone();
+                                move |changed| mutation.settle(changed, || {
+                                    let _ = send_change.send((session, PlcChange::LimitLayoutChanged(None)));
+                                })
+                            },
+                        );
                     }
                     "develop.factory_disarm" => return develop_factory.disarm(&params, session),
                     "develop.factory_reconcile_pending" => {
@@ -4125,6 +4147,7 @@ fn serve(
                     let limit_links = if develop_configuration { develop_standby.links() } else { &plc_links };
                     return Ok(limit_links.limits.status(config_id, request));
                 }
+                let prep_epoch = limit_layout.prep_epoch()?;
                 if factory.armed() || develop_busy {
                     return Err(("FACTORY_ARMED", "PLC 正在监听，请先停止监听".into()));
                 }
@@ -4137,7 +4160,6 @@ fn serve(
                 if !prior["job"].is_null() {
                     return Ok(prior);
                 }
-                let prep_epoch = limit_layout.prep_epoch()?;
                 // A settling mutation sends its invalidation before releasing
                 // admission. Drain it before installing a new receipt.
                 apply_plc_changes(limit_links, &receive_plc_change, session_epoch);
