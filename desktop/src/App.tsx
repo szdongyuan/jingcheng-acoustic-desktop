@@ -319,8 +319,8 @@ function App() {
   };
   const maintenanceRole = user?.role === '管理员' || user?.role === '工程师';
   const datasetEvalSupported = status?.capabilities?.ai_dataset_eval === true;
-  const canDatasetEval = maintenanceRole && !loggingOut && status?.database?.ready === true;
-  const datasetExportSession = useDatasetExportSession(datasetEvalSupported && canDatasetEval, datasetEvalTransport, datasetExportScope);
+  const canDatasetEval = datasetEvalSupported && maintenanceRole && !loggingOut && status?.database?.ready === true;
+  const datasetExportSession = useDatasetExportSession(canDatasetEval, datasetEvalTransport, datasetExportScope);
   const recoveredSupported = maintenanceRole && status?.capabilities?.recording_recovery_lookup === true
     && status?.capabilities?.record_review === true;
   const recoveredAvailable = recoveredSupported && canReadSelection;

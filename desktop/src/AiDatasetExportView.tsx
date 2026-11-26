@@ -35,7 +35,7 @@ function readReceipt(status: Record<string, unknown>, id: string, exportDir: str
 // The session owner outlives navigation. Rust has one export slot per session.
 export function useDatasetExportSession(canEval: boolean, { rpc, poll }: DatasetEvalTransport, scope?: object) {
   const [saved, setSaved] = useState(() => ({ scope, session: emptyExportSession }));
-  const session = canEval && saved.scope === scope ? saved.session : emptyExportSession;
+  const session = saved.scope === scope ? saved.session : emptyExportSession;
   const { run } = session;
 
   const setSession = useCallback((update: (previous: ExportSessionState) => ExportSessionState) => {
@@ -47,12 +47,13 @@ export function useDatasetExportSession(canEval: boolean, { rpc, poll }: Dataset
   }, [scope]);
 
   useEffect(() => {
-    setSaved(previous => previous.scope === scope && (canEval || previous.session === emptyExportSession)
-      ? previous : { scope, session: emptyExportSession });
-  }, [canEval, scope]);
+    setSaved(previous => previous.scope === scope ? previous : { scope, session: emptyExportSession });
+  }, [scope]);
 
   useEffect(() => {
-    if (!canEval || !run) return;
+    // Once admitted, finish tracking the request even if actions are temporarily disabled.
+    // Cancelling the ACK read here would leave no ID and risk submitting the copy twice.
+    if (!run) return;
     const { job_id: jobId, export_dir: target } = run.input;
     const id = run.id;
     function finish(outcome: Omit<ExportEntry, 'target'>) {
@@ -89,7 +90,7 @@ export function useDatasetExportSession(canEval: boolean, { rpc, poll }: Dataset
       }
       return false;
     });
-  }, [canEval, run, rpc, poll, setSession]);
+  }, [run, rpc, poll, setSession]);
 
   function begin(attempt: Run) {
     if (!canEval) return;

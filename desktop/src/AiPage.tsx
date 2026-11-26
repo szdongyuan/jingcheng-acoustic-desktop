@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type FormEvent, type MutableRefObject } from 'react';
+import { useEffect, useMemo, useRef, useState, type FormEvent, type MutableRefObject } from 'react';
 import { dictionary } from './analysisData';
 import { AiDatasetEvalTab, datasetEvalTransport } from './AiDatasetEvalTab';
 import { useDatasetExportSession, type DatasetExportSession } from './AiDatasetExportView';
@@ -36,7 +36,9 @@ export function AiPage({ canManage = false, canWrite = false, datasetEvalSupport
 } = {}) {
   const [activeWorkspace, setActiveWorkspace] = useState<'toolchain' | 'dataset'>('toolchain');
   const showDataset = datasetEvalSupported && activeWorkspace === 'dataset';
-  const localExportSession = useDatasetExportSession(!exportSession && datasetEvalSupported && canDatasetEval, datasetEvalTransport);
+  const ownsExportSession = exportSession === undefined;
+  const localExportScope = useMemo(() => ({}), [ownsExportSession]);
+  const localExportSession = useDatasetExportSession(ownsExportSession && datasetEvalSupported && canDatasetEval, datasetEvalTransport, localExportScope);
   const [rows, setRows] = useState<Toolchain[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [creating, setCreating] = useState(false);
@@ -300,7 +302,7 @@ export function AiPage({ canManage = false, canWrite = false, datasetEvalSupport
           {notice && <span className="success-banner inline-banner" role="status">{notice}</span>}
         </div>}
       </div>
-      {showDataset ? <AiDatasetEvalTab key={String(canDatasetEval)} canDatasetEval={canDatasetEval} captureActive={captureActive} exportSession={exportSession ?? localExportSession} /> : <div className="develop-ai-layout">
+      {showDataset ? <AiDatasetEvalTab canDatasetEval={canDatasetEval} captureActive={captureActive} exportSession={exportSession ?? localExportSession} /> : <div className="develop-ai-layout">
       <div className="develop-ai-sidebar">
         <div className="develop-management-actions">
           <button className="primary" disabled={!writable || lockSelection || creating} onClick={create}>新建</button>

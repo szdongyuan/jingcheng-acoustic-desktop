@@ -13,7 +13,7 @@ before(async () => {
   const { AiDatasetEvalTab: Tab, datasetEvalTransport } = await server.ssrLoadModule('/src/AiDatasetEvalTab.tsx');
   const { useDatasetExportSession } = await server.ssrLoadModule('/src/AiDatasetExportView.tsx');
   AiDatasetEvalTab = function DatasetTabHarness(props) {
-    const exportSession = useDatasetExportSession(props.canDatasetEval, datasetEvalTransport);
+    const exportSession = useDatasetExportSession(props.canDatasetEval, datasetEvalTransport, props.exportScope);
     return React.createElement(Tab, { ...props, exportSession });
   };
   ({ default: App } = await server.ssrLoadModule('/src/App.tsx'));
@@ -808,7 +808,10 @@ test('a pending export keeps its worker and receipt across workspace remounts wi
     await click('导出错误音频');
     assert.match(doc.querySelector('#evalExport').textContent, /正在导出错误音频/);
     assert.equal(button('开始导出错误音频').disabled, true);
+    await render({ canDatasetEval: false });
+    assert.equal(button('开始导出错误音频').disabled, true);
     await React.act(async () => ack.resolve({ export_id: 'known', phase: 'running' }));
+    await render({ canDatasetEval: true });
     assert.equal(statusReads, 1);
     await click('工具链管理');
     await waitFor(() => statusReads === 2);
@@ -822,6 +825,11 @@ test('a pending export keeps its worker and receipt across workspace remounts wi
     await click('工具链管理');
     await render({ canDatasetEval: false });
     await render({ canDatasetEval: true });
+    await open();
+    await click('导出错误音频');
+    assert.match(doc.querySelector('#evalExport').textContent, /导出完成.*summary\.csv/);
+    assert.equal(field('导出目标文件夹').value, exportDir);
+    await render({ key: 'new-standalone-session' });
     await open();
     await click('导出错误音频');
     assert.doesNotMatch(doc.querySelector('#evalExport').textContent, /导出完成/);
@@ -936,17 +944,18 @@ test('readonly inspection keeps loaded results but ignores a stale export picker
   } });
 });
 
-test('export authorization loss neither consumes a stale start ACK nor replays a potentially committed export', async () => {
+test('export session replacement neither consumes a stale start ACK nor replays a potentially committed export', async () => {
   const ack = deferred();
+  const replacement = {};
   let starts = 0;
   await mount(async ({ click, field, input, render, calls, button }) => {
     await click('导出错误音频');
     await input(field('导出目标文件夹'), exportDir);
     await click('开始导出错误音频');
     assert.equal(starts, 1);
-    await render({ canDatasetEval: false });
+    await render({ canDatasetEval: false, exportScope: replacement });
     await React.act(async () => ack.resolve({ export_id: 'stale', phase: 'running' }));
-    await render({ canDatasetEval: true });
+    await render({ canDatasetEval: true, exportScope: replacement });
     assert.equal(starts, 1);
     assert.equal(calls.some(([m]) => m === 'export_status'), false);
     assert.equal(button('开始导出错误音频').disabled, false);
@@ -1258,10 +1267,12 @@ test('a fresh ready scan survives failed initial and later preview pages, with p
 });
 
 for (const acknowledged of [true, false]) {
-  test(`App preserves ${acknowledged ? 'a known export ID' : 'an unconfirmed export lock'} across AI管理 → 测试 → AI管理`, async () => {
+  test(`App preserves ${acknowledged ? 'a known export ID across AI管理 → 测试 → AI管理' : 'an unconfirmed export lock across navigation and a failed logout'}`, async () => {
     const settled = deferred();
+    const logout = deferred();
     const exportId = 'app-export';
     let statusReads = 0;
+    let logoutAttempts = 0;
     await mount(async ({ doc, open, click, button, field, input, waitFor, calls }) => {
       async function login() {
         const form = doc.querySelector('.login-card');
@@ -1311,9 +1322,29 @@ for (const acknowledged of [true, false]) {
         assert.ok(warning.textContent.includes(exportDir));
         assert.equal([...returned.querySelectorAll('button')].some(el => el.textContent === '重试导出'), false);
         assert.equal(statusReads, 0);
+
+        const confirm = '已核对目标目录，解锁重新导出';
+        await click('用户 ▾');
+        await click('切换用户');
+        assert.equal(logoutAttempts, 1);
+        assert.equal(button('AI管理', doc.querySelector('.legacy-nav')).disabled, true);
+        assert.equal(returned.isConnected, true);
+        assert.equal(button(confirm, returned).disabled, true);
+        assert.equal(button('开始导出错误音频', returned).disabled, true);
+        await click(confirm, returned);
+        await React.act(async () => logout.resolve());
+        assert.match(doc.body.textContent, /退出失败：测试集评估仍在清理/);
+        assert.equal(button('AI管理', doc.querySelector('.legacy-nav')).disabled, false);
+        assert.equal(doc.querySelector('.login-card'), null);
+        assert.match(returned.querySelector('[role="alert"]')?.textContent ?? '', /导出启动未确认/);
+        assert.equal(field('导出目标文件夹').value, exportDir);
+        assert.equal(button(confirm, returned).disabled, false);
+        assert.equal(button('开始导出错误音频', returned).disabled, true);
+        await click('开始导出错误音频', returned);
+        assert.equal(starts().length, 1);
       }
 
-      await click('用户 ▾');
+      if (!doc.querySelector('.user-menu-panel')) await click('用户 ▾');
       await click('切换用户');
       await waitFor(() => doc.querySelector('.login-card'));
       await login(); // Even the same credentials and a reused job ID must not inherit UI export state.
@@ -1326,7 +1357,12 @@ for (const acknowledged of [true, false]) {
     }, { app: true, job: status(), invoke(method, params, fallback) {
       if (method === 'system.status') return { database: { ready: true, schema: 'develop' }, recording: { phase: 'idle' }, capabilities: { ai_dataset_eval: true } };
       if (method === 'auth.login') return { username: 'admin', role: '管理员' };
-      if (method === 'auth.logout') return {};
+      if (method === 'auth.logout') {
+        if (++logoutAttempts === 1 && !acknowledged) return logout.promise.then(() => {
+          throw Object.assign(new Error('测试集评估仍在清理，请稍后重试'), { code: 'DATASET_EVAL_SHUTDOWN_PENDING' });
+        });
+        return {};
+      }
       return fallback(method, params);
     }, rpc(method, params, fallback) {
       if (method === 'export_errors') return acknowledged ? { export_id: exportId, phase: 'running' }
