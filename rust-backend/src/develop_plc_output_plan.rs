@@ -53,6 +53,10 @@ pub(crate) enum Field {
 }
 
 impl Field {
+    fn is_input_string(self) -> bool {
+        matches!(self, Self::InputSn | Self::InputModel)
+    }
+
     // Explicit, permanent identifiers in the v1 canonical layout encoding.
     fn layout_tag(self) -> u8 {
         match self {
@@ -441,37 +445,24 @@ impl FrozenPlcOutput {
         hash.finalize().into()
     }
 
+    /// Check live input spans before operations that do not use output STRINGs.
+    pub(crate) fn check_input_string_headers(&self, io: &mut impl PlcTransport) -> Result<(), String> {
+        self.headers.iter().filter(|header| header.field.is_input_string())
+            .try_for_each(|header| self.check_string_header_entry(io, header))
+    }
+
     /// Read-only check against the same serialized station transport. It does
     /// not lock the PLC program: a later header change is still possible.
     pub(crate) fn check_string_headers(&self, io: &mut impl PlcTransport) -> Result<(), String> {
-        for header in &self.headers {
-            let bytes = io
-                .read_bytes(header.db, header.byte, 2)
-                .map_err(|error| format!("PLC {:?} STRING 头读取失败：{error}", header.field))?;
-            let [max, len] = bytes.as_slice() else {
-                return Err(format!("PLC {:?} STRING 头长度不符：需要 2 字节，实际 {} 字节", header.field, bytes.len()));
-            };
-            let is_input = matches!(header.field, Field::InputSn | Field::InputModel);
-            let valid_capacity = if is_input { (1..=254).contains(max) } else { *max == header.capacity };
-            if !valid_capacity || len > max {
-                return Err(format!("PLC {:?} STRING 容量或长度不符：实际 [{max}, {len}]，声明容量 {}", header.field, header.capacity));
-            }
-            if is_input {
-                let live_range = Address::String { byte: header.byte, capacity: *max }.bits();
-                if !fits_db(&live_range) {
-                    return Err(format!("PLC {:?} STRING 实际容量 {max} 超出 DB 范围", header.field));
-                }
-                if let Some(other) = self.mappings.iter().find(|mapping| {
-                    mapping.field != header.field && overlaps(&live_range, &mapping.address.bits())
-                }) {
-                    return Err(format!("PLC {:?} STRING 实际容量 {max} 与其他字段 {:?} 重叠", header.field, other.field));
-                }
-                if self.station.torque_offset().and_then(torque_range).is_some_and(|range| overlaps(&live_range, &range)) {
-                    return Err(format!("PLC {:?} STRING 实际容量 {max} 与扭矩字段重叠", header.field));
-                }
-            }
-        }
-        Ok(())
+        self.headers.iter().try_for_each(|header| self.check_string_header_entry(io, header))
+    }
+
+    fn check_string_header_entry(
+        &self,
+        io: &mut impl PlcTransport,
+        header: &StringHeader,
+    ) -> Result<(), String> {
+        check_mapped_string_header(io, header, &self.mappings, self.station.torque_offset())
     }
 
     /// First independent operation, conventionally sent once after admission.
@@ -666,6 +657,62 @@ impl FrozenPlcOutput {
             value,
         }
     }
+}
+
+/// A station without a result output plan can still write a torque rule value.
+/// Check its live input strings against that write's address.
+pub(crate) fn check_torque_input_string_headers(
+    station: &FrozenPlcInput,
+    io: &mut impl PlcTransport,
+) -> Result<(), String> {
+    let Some(torque) = station.torque_offset() else {
+        return Ok(());
+    };
+    let (sn, model, _) = station.workorder_offsets();
+    for (field, byte, capacity) in [
+        (Field::InputSn, sn, INPUT_SN_READ_BYTES),
+        (Field::InputModel, model, INPUT_MODEL_READ_BYTES),
+    ] {
+        if let Some(byte) = byte {
+            let header = StringHeader { field, db: station.db, byte, capacity };
+            check_mapped_string_header(io, &header, &[], Some(torque))?;
+        }
+    }
+    Ok(())
+}
+
+fn check_mapped_string_header(
+    io: &mut impl PlcTransport,
+    header: &StringHeader,
+    mappings: &[Mapping],
+    torque_offset: Option<u32>,
+) -> Result<(), String> {
+    let bytes = io
+        .read_bytes(header.db, header.byte, 2)
+        .map_err(|error| format!("PLC {:?} STRING 头读取失败：{error}", header.field))?;
+    let [max, len] = bytes.as_slice() else {
+        return Err(format!("PLC {:?} STRING 头长度不符：需要 2 字节，实际 {} 字节", header.field, bytes.len()));
+    };
+    let is_input = header.field.is_input_string();
+    let valid_capacity = if is_input { (1..=254).contains(max) } else { *max == header.capacity };
+    if !valid_capacity || len > max {
+        return Err(format!("PLC {:?} STRING 容量或长度不符：实际 [{max}, {len}]，声明容量 {}", header.field, header.capacity));
+    }
+    if is_input {
+        let live_range = Address::String { byte: header.byte, capacity: *max }.bits();
+        if !fits_db(&live_range) {
+            return Err(format!("PLC {:?} STRING 实际容量 {max} 超出 DB 范围", header.field));
+        }
+        if let Some(other) = mappings.iter().find(|mapping| {
+            mapping.field != header.field && overlaps(&live_range, &mapping.address.bits())
+        }) {
+            return Err(format!("PLC {:?} STRING 实际容量 {max} 与其他字段 {:?} 重叠", header.field, other.field));
+        }
+        if torque_offset.and_then(torque_range).is_some_and(|range| overlaps(&live_range, &range)) {
+            return Err(format!("PLC {:?} STRING 实际容量 {max} 与扭矩字段重叠", header.field));
+        }
+    }
+    Ok(())
 }
 
 fn db_error(error: rusqlite::Error) -> String {

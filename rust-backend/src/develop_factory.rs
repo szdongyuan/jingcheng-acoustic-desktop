@@ -17,10 +17,10 @@ use crate::develop_plc_feedback::{
     execute_feedback, feedback_fingerprints, FeedbackError, FeedbackOutcome, FeedbackProblem,
     FeedbackWitness, VerificationPoint,
 };
-use crate::develop_plc_output_plan::{ExpectedBit, S7Write};
+use crate::develop_plc_output_plan::{check_torque_input_string_headers, ExpectedBit, S7Write};
 use crate::develop_plc_result;
 use crate::develop_plc_standby::Standby;
-use crate::develop_plc_trigger_input::ObservedWorkorder;
+use crate::develop_plc_trigger_input::{ObservedWorkorder, TriggerReader};
 use crate::develop_resident_actor::{ResidentSource, MAX_RECORDINGS};
 use crate::develop_station_plan::{
     StationOutput, StationPlan, StationPlanSet, StationRunPlan, StationSelection,
@@ -33,7 +33,7 @@ use crate::plc_transport::PlcTransport;
 use crate::runtime_resources::{Lease, RuntimeResources, Work};
 use jingchen_backend::develop_goldens::DevelopGoldens;
 use jingchen_backend::plc_trigger::{
-    DetectedTrigger, Observation, ResetOutcome, Resolution, Submission,
+    DetectedTrigger, Observation, ResetOutcome, Resolution, Submission, TriggerId,
 };
 use jingchen_backend::wav_validation::WavEncoding;
 use serde_json::Value;
@@ -310,6 +310,7 @@ impl PreparedArm {
                 closing,
                 Arc::clone(&start),
                 initial_limits,
+                plan.output().map(|output| Arc::new(output.plan().clone())),
                 waiting_finish_clear,
                 move |io, reader, start, stop| {
                     let _devices = &devices;
@@ -363,8 +364,7 @@ impl PreparedArm {
                             "录音请求未获明确接纳，保留原 PLC 触发".into(),
                         ));
                     }
-                    let observed = reader
-                        .read_workorder(io, trigger.id)
+                    let observed = read_trigger_workorder(reader, io, &trigger_plan, trigger.id)
                         .map_err(|detail| ("CAPTURE_PLC_WORKORDER", detail));
                     let resolved = observed.and_then(|observed| {
                         trigger_plan
@@ -500,6 +500,21 @@ impl PreparedArm {
             _devices: self._devices,
         })
     }
+}
+
+fn read_trigger_workorder(
+    reader: &mut TriggerReader,
+    io: &mut impl PlcTransport,
+    plan: &StationPlan,
+    trigger: TriggerId,
+) -> std::result::Result<ObservedWorkorder, String> {
+    // Workorder resolution can write a matching torque rule before reset.
+    if let Some(output) = plan.output() {
+        output.plan().check_input_string_headers(io)?;
+    } else {
+        check_torque_input_string_headers(plan.plc(), io)?;
+    }
+    reader.read_workorder(io, trigger)
 }
 
 fn wait_for_checkpoint<'a>(
@@ -1424,6 +1439,76 @@ mod tests {
                 *entry &= !(1 << bit);
             }
             Ok(())
+        }
+    }
+
+    #[test]
+    fn trigger_workorder_blocks_torque_writeback_when_live_model_overlaps_torque() {
+        use crate::develop_plc_contracts::tests::protocol_fixture;
+        use jingchen_backend::{audio_generation::ActiveAudioGeneration, qpc_alignment::QpcClock};
+
+        struct WorkorderIo {
+            memory: MockOverlapIo,
+            writes: Vec<(u32, Vec<u8>)>,
+        }
+
+        impl PlcTransport for WorkorderIo {
+            fn read_bytes(&mut self, db: u16, start: u32, len: usize) -> std::result::Result<Vec<u8>, String> {
+                assert_eq!(db, 7);
+                self.memory.read_bytes(db, start, len)
+            }
+            fn write_bytes(&mut self, db: u16, start: u32, data: &[u8]) -> std::result::Result<(), String> {
+                self.writes.push((start, data.to_vec()));
+                self.memory.write_bytes(db, start, data)
+            }
+            fn write_bit(&mut self, _: u16, _: u32, _: u8, _: bool) -> std::result::Result<(), String> {
+                panic!("workorder must not write handshake bits");
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let conn = protocol_fixture(dir.path(), &[(1, 11, 7)]);
+        conn.execute_batch(
+            "UPDATE plc_field_offset_table SET product_model_offset='160.0' WHERE plc_id=11;
+             CREATE TABLE plc_torque_config_table(plc_id INTEGER, torque_offset TEXT, enabled INTEGER);
+             INSERT INTO plc_torque_config_table VALUES(11,'200',1);
+             CREATE TABLE torque_rule_table(id INTEGER PRIMARY KEY, rule_type TEXT, match_value TEXT, torque_value REAL);
+             INSERT INTO torque_rule_table VALUES(1,'model','M-100',18.5);",
+        ).unwrap();
+        let clock = QpcClock::new().unwrap();
+        let audio = ActiveAudioGeneration::new(0);
+        audio.publish(NonZeroU64::new(1).unwrap()).unwrap();
+
+        for output_contract in [Some(loopback_output_contract()), None] {
+            let plans = StationPlanSet::load(&conn, &dir.path().join("develop_cpal_bindings.db"), &[StationSelection {
+                config_id: 1, expected_generation: Some(None), output_contract,
+            }]).unwrap();
+            let station = &plans.stations()[0];
+            assert_eq!(station.plc().torque_offset(), Some(200));
+            for (model_capacity, overlaps) in [(254, true), (37, false)] {
+                let mut reader = TriggerReader::new(station.plc().clone(), 1).unwrap();
+                let mut io = WorkorderIo {
+                    memory: MockOverlapIo { db_bytes: [(8, 15), (160, model_capacity), (161, 5)].into() },
+                    writes: Vec::new(),
+                };
+                for (index, byte) in b"M-100".iter().enumerate() {
+                    io.memory.db_bytes.insert(162 + index as u32, *byte);
+                }
+                reader.poll_start(&mut io, &audio, &clock).unwrap();
+                io.memory.db_bytes.insert(0, 1 << 2);
+                let Observation::Detected(trigger) = reader.poll_start(&mut io, &audio, &clock).unwrap().observation else {
+                    panic!("expected a rising PLC Start edge");
+                };
+                let order = read_trigger_workorder(&mut reader, &mut io, station, trigger.id);
+                if overlaps {
+                    assert!(io.writes.is_empty(), "must not write torque into any live input string");
+                    let detail = order.unwrap_err();
+                    assert!(detail.contains("InputModel") && detail.contains("扭矩"), "{detail}");
+                } else {
+                    assert_eq!(order.unwrap().torque, Some(18.5));
+                    assert_eq!(io.writes, [(200, 18.5_f32.to_be_bytes().to_vec())]);
+                }
+            }
         }
     }
 
