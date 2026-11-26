@@ -240,7 +240,7 @@ const runPhases: Record<string, string> = {
 };
 
 export function isWaitingForPlcFinish(stations: readonly DevelopFactoryStation[]) {
-  return stations.some(station => station.detail?.includes('等待 PLC 复位完成位'));
+  return stations.some(station => station.phase !== 'faulted' && station.detail === '等待 PLC 复位完成位');
 }
 
 export function DevelopFactoryStatus({ factory, configs, canDisconnect = false }: {

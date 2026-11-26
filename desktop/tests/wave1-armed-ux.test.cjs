@@ -9,14 +9,14 @@ const React = require(react);
 const { JSDOM } = require('jsdom');
 
 const { act, createElement: h } = React;
-let server, App, ConfigsPage, DevicesPage, DevelopPlcProductionControls, DevelopArchive, DevelopOfflineImport, DevelopPlcCommissioning, DevelopFactoryStatus, useDevelopPlayback;
+let server, App, ConfigsPage, DevicesPage, DevelopPlcProductionControls, DevelopArchive, DevelopOfflineImport, DevelopPlcCommissioning, DevelopFactoryStatus, isWaitingForPlcFinish, useDevelopPlayback;
 
 before(async () => {
   const { createServer } = await import('vite');
   server = await createServer({ root: path.resolve(__dirname, '..'), server: { middlewareMode: true }, appType: 'custom', logLevel: 'silent' });
   ({ default: App, ConfigsPage, DevicesPage } = await server.ssrLoadModule('/src/App.tsx'));
   ({ DevelopPlcProductionControls } = await server.ssrLoadModule('/src/DevelopPlcProductionControls.tsx'));
-  ({ DevelopFactoryStatus } = await server.ssrLoadModule('/src/developFactory.tsx'));
+  ({ DevelopFactoryStatus, isWaitingForPlcFinish } = await server.ssrLoadModule('/src/developFactory.tsx'));
   ({ DevelopArchive } = await server.ssrLoadModule('/src/DevelopArchive.tsx'));
   ({ useDevelopPlayback } = await server.ssrLoadModule('/src/developPlayback.tsx'));
   ({ DevelopOfflineImport } = await server.ssrLoadModule('/src/DevelopOfflineImport.tsx'));
@@ -192,16 +192,27 @@ test('PLC hardware explains the group connection on the connect button', async (
   });
 });
 
+test('PLC finish wait only matches the exact non-faulted wait status', () => {
+  assert.equal(isWaitingForPlcFinish([{ phase: 'faulted', detail: `${finish}超时` }]), false);
+  assert.equal(isWaitingForPlcFinish([{ phase: 'faulted', detail: finish }]), false);
+  assert.equal(isWaitingForPlcFinish([{ phase: 'pending', detail: `${finish}超时` }]), false);
+  assert.equal(isWaitingForPlcFinish([{ phase: 'pending', detail: finish }]), true);
+});
+
 test('factory status explains when a busy PLC can be disconnected', async () => {
-  const factoryStatus = detail => h(DevelopFactoryStatus, { canDisconnect: true, configs: [config],
+  const factoryStatus = (detail, phase = 'pending') => h(DevelopFactoryStatus, { canDisconnect: true, configs: [config],
     factory: factory({ snapshot: { phase: 'armed', armId: 'arm-7', canDisarm: false,
-      stations: [{ configId: '7', phase: 'pending', detail }] } }) });
+      stations: [{ configId: '7', phase, detail }] } }) });
   await mount(factoryStatus(finish), {}, async (doc, render) => {
     const status = doc.querySelector('.factory-controls');
     assert.equal(control(status, '断开连接').disabled, true);
     assert.equal(status.querySelector('.disabled-hint').textContent, '等待 PLC 复位完成位，完成后可断开连接。');
     await render(factoryStatus(null));
     assert.equal(status.querySelector('.disabled-hint').textContent, '录音、分析或结果回传结束后可断开连接。');
+    const fault = `${finish}超时，保留本次启动信号`;
+    await render(factoryStatus(fault, 'faulted'));
+    assert.equal(status.querySelector('.disabled-hint').textContent, '录音、分析或结果回传结束后可断开连接。');
+    assert.ok(status.querySelector('.factory-stations').textContent.includes(fault));
   });
 });
 
@@ -365,7 +376,7 @@ test('config lock banner maps transition before idle, plus busy, Finish, unconfi
       '当前 PLC 连接状态正在切换，测试配置已暂时锁定。', true]),
     [factory({ confirmed: false, snapshot: null }, actions), '当前 PLC 检测状态待核对，测试配置已暂时锁定。', null],
     [factory({ commandError: '断开未确认' }, actions), '当前 PLC 已连接，测试配置已锁定为只读；断开连接后可编辑配置。', false],
-    [factory({ snapshot: { phase: 'armed', armId: 'arm-7', canDisarm: false, stations: [{ detail: `工位甲：${finish}` }] } }, actions),
+    [factory({ snapshot: { phase: 'armed', armId: 'arm-7', canDisarm: false, stations: [{ phase: 'pending', detail: finish }] } }, actions),
       '当前工位正在等待 PLC 复位完成位，测试配置已锁定；完成回传后可断开连接。', true],
     [factory({ snapshot: { phase: 'armed', armId: 'arm-7', canDisarm: false, stations: [] } }, actions),
       '当前工位正在执行录音、分析或结果回传，测试配置已锁定；结束后可断开连接。', true],

@@ -2335,10 +2335,69 @@ fn internal(error: impl std::fmt::Display) -> (&'static str, String) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use jingchen_backend::{plc_trigger::TriggerId, qpc_alignment::TriggerQpc};
     use std::sync::mpsc::sync_channel;
+
+    pub(crate) fn plc_capture_fixture(
+        data: &Path,
+        station: &StationRunPlan,
+        run_id: String,
+        first_frame: u64,
+    ) -> (DevelopRunWriter, PlcCaptureCheckpoint) {
+        let trigger = station.workorder.trigger;
+        let generation = trigger.audio_generation.unwrap().get();
+        let origin = CaptureOrigin::plc_observed_cursor(station.plc.plc_id, trigger, first_frame)
+            .unwrap();
+        let CaptureOrigin::PlcObservedCursor(observation) = origin else {
+            unreachable!();
+        };
+        let mut run = DevelopRunWriter::prepare(
+            data,
+            &station.capture,
+            &station.binding,
+            run_id,
+            generation,
+            origin,
+            None,
+        )
+        .unwrap();
+        assert!(run.can_ack_plc_start(&station.capture));
+        run.bind_window(first_frame).unwrap();
+        let spec = station.capture.spec;
+        let halfway = spec.expected_frames / 2;
+        let append = |run: &mut DevelopRunWriter, offset, frames| {
+            // At the fixture's 48 kHz sample rate, this 1 kHz tone exercises SPL.
+            let channels = u64::from(spec.channels);
+            let samples: Vec<_> = (0..frames * channels)
+                .map(|index| {
+                    let frame = index / channels;
+                    0.125 * (std::f32::consts::TAU * (frame % 48) as f32 / 48.0).sin()
+                })
+                .collect();
+            run.writer_mut()
+                .append_projected(
+                    ProjectedChunk {
+                        source_generation: generation,
+                        first_source_frame: first_frame + offset,
+                        samples: samples.into(),
+                    },
+                    &|| false,
+                )
+                .unwrap();
+        };
+        append(&mut run, 0, halfway);
+        run.writer_mut().checkpoint().unwrap();
+        let checkpoint = PlcCaptureCheckpoint {
+            identity: run.identity().clone(),
+            observation,
+            prefix: run.writer.durable_payload().unwrap(),
+        };
+        assert_eq!(checkpoint.frames(), halfway);
+        append(&mut run, halfway, spec.expected_frames - halfway);
+        (run, checkpoint)
+    }
 
     #[test]
     fn start_and_scan_snapshots_include_only_nonempty_workorders() {
