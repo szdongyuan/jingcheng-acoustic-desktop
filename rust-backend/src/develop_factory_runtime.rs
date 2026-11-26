@@ -76,6 +76,10 @@ impl FactoryRuntime {
         self.pending.is_some() || self.active.is_some()
     }
 
+    pub(crate) fn clear_failure(&mut self) {
+        self.failure = None;
+    }
+
     pub(crate) fn permits_local_capture(&self, session: u64) -> bool {
         self.pending.is_none()
             && self.active.as_ref().is_some_and(|active| {
@@ -106,39 +110,50 @@ impl FactoryRuntime {
         let worker = thread::Builder::new()
             .name("develop-factory-preparation".into())
             .spawn(move || {
-                let registry = ProtocolRegistry::load(&data, &request.stations)?;
-                for (station, expected) in registry.expected_stations().iter().zip(request.expected_plcs) {
-                    if expected.is_some_and(|id| id != station.plc_id()) {
-                        return Err((
-                            "PLC_BINDING_CHANGED",
-                            format!("配置 {} 绑定的 PLC 已变化，请重新核对工位", station.config_id()),
-                        ));
-                    }
-                }
-                let arm = PreparedArm::prepare_checked(
-                    &configuration,
-                    &data,
-                    registry.selections(),
-                    session,
-                    &resources,
-                    &worker_canceled,
-                    |plans| {
-                        registry.compare_plan(plans)?;
-                        if startup_only {
-                            if let Some(station) = plans.stations().iter().find(|station| !station.plc().connect_on_startup) {
-                                return Err(("PLC_STARTUP_DISABLED", format!("PLC {} 未启用开机连接", station.plc().plc_id)));
+                let mut registry = ProtocolRegistry::load_or_auto_sync(&configuration, &data, &request.stations)?;
+                let prepare = |registry: &ProtocolRegistry| {
+                    PreparedArm::prepare_checked(
+                        &configuration,
+                        &data,
+                        registry.selections(),
+                        session,
+                        &resources,
+                        &worker_canceled,
+                        |plans| {
+                            registry.compare_plan(plans)?;
+                            for (station, expected) in registry.expected_stations().iter().zip(&request.expected_plcs) {
+                                if expected.is_some_and(|id| id != station.plc_id()) {
+                                    return Err((
+                                        "PLC_BINDING_CHANGED",
+                                        format!("配置 {} 绑定的 PLC 已变化，请重新核对工位", station.config_id()),
+                                    ));
+                                }
                             }
-                        }
-                        Ok(())
-                    },
-                )?;
+                            if startup_only {
+                                if let Some(station) = plans.stations().iter().find(|station| !station.plc().connect_on_startup) {
+                                    return Err(("PLC_STARTUP_DISABLED", format!("PLC {} 未启用开机连接", station.plc().plc_id)));
+                                }
+                            }
+                            Ok(())
+                        },
+                    )
+                };
+                let arm = match prepare(&registry) {
+                    Err(("PLC_PROTOCOL_CHANGED", _)) => {
+                        // Release the Windows file pin before attempting replacement.
+                        drop(registry);
+                        registry = ProtocolRegistry::refresh_for_requested(&configuration, &data, &request.stations)?;
+                        prepare(&registry)?
+                    }
+                    result => result?,
+                };
                 Ok((arm, registry))
             })
             .map_err(|error| ("FACTORY_WORKER", error.to_string()))?;
         if startup_only {
             self.startup_session = Some(session);
         }
-        self.failure = None;
+        self.clear_failure();
         self.pending = Some(Preparation {
             id,
             session,

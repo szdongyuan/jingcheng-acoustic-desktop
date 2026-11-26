@@ -13,6 +13,9 @@ export function DevelopPlcProductionControls({ factory, configs, canConnect, can
 }) {
   const { view, arm, disarm, refresh } = factory;
   const connected = view.snapshot?.armId != null;
+  const canReconcile = !connected && !view.command && canConnect
+    && ((view.snapshot?.phase === 'faulted' && view.snapshot.detail?.includes('写入结果待核对'))
+      || view.commandError?.includes('写入结果待核对'));
   const mayCheck = canConnect && view.confirmed && !view.command && !connected;
   const local = useDevelopPlcStandby(configs, true, mayCheck && observation === undefined);
   const standby = observation === undefined ? local : observation;
@@ -96,7 +99,10 @@ export function DevelopPlcProductionControls({ factory, configs, canConnect, can
         disabled={!mayCheck || syncing} onClick={() => void syncAllLimits()}>{syncing ? '正在下发限值…' : '下发限值'}</button>}
       {!view.confirmed && !view.command && view.statusError && <button type="button" className="secondary compact"
         disabled={!canConnect && !canDisconnect} onClick={() => void refresh()}>核对 PLC 状态</button>}
+      {canReconcile && <button type="button" className="secondary compact" onClick={factory.reconcilePending}>
+        确认现场正常并重置待核对状态</button>}
     </div>
+    {canReconcile && <p className="disabled-hint">请确认现场 PLC 已处于待机状态后重置；原待核对日志会自动归档备份。</p>}
     {syncNotice && <p role="status" className="inline-pill-hint" title={syncNotice}>{syncNotice}</p>}
     <DevelopFactoryStatus factory={factory} configs={configs} />
     {connected && view.confirmed && !view.snapshot?.canDisarm && !view.command &&

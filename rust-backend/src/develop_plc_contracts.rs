@@ -1,4 +1,4 @@
-//! Operator-provided local develop PLC protocol declarations.
+//! Local develop PLC protocol declarations, commissioned or derived from saved configuration.
 //!
 //! This is not attestation of the PLC program, the site document, trigger
 //! timing, or operator identity. A protected, monotonic authority would be
@@ -19,6 +19,7 @@ use std::{
 
 use jingchen_backend::{anchored_wav::AnchoredDirectory, config_id_history::is_generation};
 use serde_json::{json, Value};
+use rusqlite::{Connection, Transaction};
 use sha2::{Digest, Sha256};
 use windows_sys::Win32::Storage::FileSystem::{
     FileRenameInfo, SetFileInformationByHandle, DELETE, FILE_FLAG_OPEN_REPARSE_POINT,
@@ -30,7 +31,9 @@ use crate::{
     develop_plc_layout::{
         changed, inspect_file, invalid, open_installed, parse_document, positive_i64,
         read_document, unavailable, Declarations, DeclaredOutputContract, FILE_NAME,
+        INPUT_MODEL_READ_BYTES, INPUT_SN_READ_BYTES,
     },
+    develop_plc_trigger_input::FrozenPlcInput,
     develop_station_plan::{
         StationPlanSet, StationSelection, VersionedOutputContract, MAX_STATIONS,
     },
@@ -119,6 +122,88 @@ impl ProtocolRegistry {
         })
     }
 
+    /// Reuse a valid declaration, or commission a local default from the saved layout.
+    pub(crate) fn load_or_auto_sync(
+        configuration: &Path,
+        data: &Path,
+        requested: &[RequestedStation],
+    ) -> Result<Self> {
+        match std::fs::symlink_metadata(data.join(FILE_NAME)) {
+            Ok(_) => Self::load(data, requested)
+                .or_else(|_| Self::refresh_for_requested(configuration, data, requested)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let conn = protocol_configuration(configuration)?;
+                let document = derive_requested(&conn, requested, &[], 1)?;
+                let document = draft(&conn, data, document)?;
+                install_first(&conn, data, &document)?;
+                Self::load(data, requested)
+            }
+            Err(error) => Err(unavailable(error.to_string())),
+        }
+    }
+
+    pub(crate) fn refresh_for_requested(
+        configuration: &Path,
+        data: &Path,
+        requested: &[RequestedStation],
+    ) -> Result<Self> {
+        let conn = protocol_configuration(configuration)?;
+        let journal = PlcEffectJournal::open(data).map_err(|error| unavailable(error.to_string()))?;
+        if journal.has_any_unresolved().map_err(|error| unavailable(error.to_string()))? {
+            return Err(refresh_receipt_pending());
+        }
+        drop(journal);
+
+        let bytes = {
+            let directory =
+                AnchoredDirectory::open(data).map_err(|error| unavailable(error.to_string()))?;
+            let mut file = open_installed(&directory)?
+                .ok_or(("PLC_PROTOCOL_MISSING", "尚未登记现场 PLC 协议声明".into()))?;
+            read_document(&mut file)?
+        };
+        let existing = parse_document(&bytes, false)?;
+        let revision = existing.values()
+            .map(|station| station.commissioning.revision.get())
+            .max()
+            .unwrap_or(0)
+            .checked_add(1)
+            .ok_or_else(|| invalid("PLC 协议版本已达上限"))?;
+        let installed: Value =
+            serde_json::from_slice(&bytes).map_err(|error| invalid(error.to_string()))?;
+        let previous = installed["stations"].as_array().ok_or_else(|| invalid("PLC 工位列表无效"))?;
+        let mut merged = derive_requested(&conn, requested, previous, revision)?;
+        let mut drafted = draft(&conn, data, merged.clone())?;
+        let stations = merged["stations"].as_array_mut().expect("derived station list");
+        for old in previous {
+            if stations.len() == MAX_STATIONS {
+                break;
+            }
+            if stations.iter().any(|station| station["config_id"] == old["config_id"]) {
+                continue;
+            }
+            let mut retained = old.clone();
+            retained.as_object_mut().expect("validated station").remove("layout_sha256");
+            stations.push(retained);
+            // Keep only unchanged declarations which still validate together with
+            // the requested stations (including their route and input bindings).
+            let candidate = draft(
+                &conn, data, json!({"schema":"develop-plc-protocols/v1", "stations":stations}),
+            );
+            if let Ok(candidate) = candidate {
+                if candidate["stations"][stations.len() - 1]["layout_sha256"] == old["layout_sha256"] {
+                    drafted = candidate;
+                    continue;
+                }
+            }
+            stations.pop();
+        }
+        replace_installed(&conn, data, &drafted).map_err(|error| match error {
+            ("PLC_RECEIPT_PENDING", _) => refresh_receipt_pending(),
+            error => error,
+        })?;
+        Self::load(data, requested)
+    }
+
     pub(crate) fn selections(&self) -> &[StationSelection] {
         &self.selections
     }
@@ -138,6 +223,83 @@ impl ProtocolRegistry {
         }
         compare_frozen(&self.expected, plan)
     }
+}
+
+fn refresh_receipt_pending() -> (&'static str, String) {
+    ("PLC_RECEIPT_PENDING", "尚有 PLC 写入结果待核对，请先核对后再更新协议".into())
+}
+
+fn protocol_configuration(configuration: &Path) -> Result<Connection> {
+    let conn = crate::database::open_configuration(configuration, true)
+        .map_err(|detail| ("CONFIG_SNAPSHOT_ERROR", detail))?;
+    let table_exists: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM main.sqlite_schema WHERE type='table' AND name='plc_field_offset_table' COLLATE NOCASE)",
+        [], |row| row.get(0),
+    ).map_err(|error| unavailable(error.to_string()))?;
+    if !table_exists {
+        return Err(unavailable("配置库缺少 PLC 地址映射表"));
+    }
+    Ok(conn)
+}
+
+fn derive_requested(
+    conn: &Connection,
+    requested: &[RequestedStation],
+    previous: &[Value],
+    revision: u64,
+) -> Result<Value> {
+    if !(1..=MAX_STATIONS).contains(&requested.len()) {
+        return Err(invalid("请选择一至六个工位"));
+    }
+    let tx = conn.unchecked_transaction().map_err(|error| unavailable(error.to_string()))?;
+    let stations = requested.iter()
+        .map(|station| derive_station(&tx, station, previous, revision))
+        .collect::<Result<Vec<_>>>()?;
+    tx.commit().map_err(|error| unavailable(error.to_string()))?;
+    Ok(json!({"schema":"develop-plc-protocols/v1", "stations":stations}))
+}
+
+fn derive_station(
+    tx: &Transaction<'_>,
+    requested: &RequestedStation,
+    previous: &[Value],
+    revision: u64,
+) -> Result<Value> {
+    let input = FrozenPlcInput::load_in_transaction(tx, requested.config_id, None)
+        .map_err(|detail| ("PLC_CONFIG_INVALID", detail))?;
+    if input.config_generation != requested.config_generation {
+        return Err(changed());
+    }
+    let (sn, model, _) = input.workorder_offsets();
+    let (out_sn, out_model): (bool, bool) = tx.query_row(
+        "SELECT coalesce(res_sn_code_offset <> '', 0), coalesce(res_product_model_offset <> '', 0)
+         FROM main.plc_field_offset_table WHERE plc_id=?1",
+        [input.plc_id], |row| Ok((row.get(0)?, row.get(1)?)),
+    ).map_err(|error| unavailable(error.to_string()))?;
+    let config_id = input.config_id.to_string();
+    let plc_id = input.plc_id.to_string();
+    let prior = previous.iter()
+        .find(|station| station["config_id"] == config_id && station["plc_id"] == plc_id);
+    let previous_or = |key, default| prior.map(|station| station[key].clone()).unwrap_or(default);
+    let capacity = |configured: bool, key, default: u8, minimum: u8| {
+        configured.then(|| {
+            prior.and_then(|station| station["capacities"][key].as_u64())
+                .filter(|capacity| *capacity >= u64::from(minimum))
+                .unwrap_or(u64::from(default))
+        })
+    };
+    Ok(json!({
+        "config_id":config_id, "config_generation":input.config_generation, "plc_id":plc_id,
+        "revision":revision.to_string(),
+        "protocol_reference":previous_or("protocol_reference", json!("自动推导现场 PLC 配置")),
+        "handshake":"held_request_until_reset_and_finish", "timing_authority":"host_observed_cursor",
+        "error_encoding":previous_or("error_encoding", json!({"kind":"int16"})),
+        "capacities":{
+            "input_sn":sn.map(|_| INPUT_SN_READ_BYTES), "input_model":model.map(|_| INPUT_MODEL_READ_BYTES),
+            "output_sn":capacity(out_sn, "output_sn", INPUT_SN_READ_BYTES, INPUT_SN_READ_BYTES),
+            "output_model":capacity(out_model, "output_model", INPUT_MODEL_READ_BYTES, 1),
+        }
+    }))
 }
 
 /// Read back the local declaration without opening a PLC, input or journal.
@@ -528,7 +690,7 @@ fn matches_expected(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::develop_plc_layout::{ErrorEncoding, MAX_BYTES};
     use serde_json::{json, Value};
@@ -713,7 +875,7 @@ mod tests {
         std::fs::write(&path, b"changed").unwrap();
     }
 
-    fn protocol_fixture(data: &Path, stations: &[(i64, i64, u16)]) -> rusqlite::Connection {
+    pub(crate) fn protocol_fixture(data: &Path, stations: &[(i64, i64, u16)]) -> rusqlite::Connection {
         use crate::develop_native_binding::{BindNativeInput, NativeBindingStore};
         use jingchen_backend::cpal_input::{HostKind, InputDevice, InputFormat};
         use rusqlite::{params, Connection};
@@ -797,6 +959,107 @@ mod tests {
             )
             .unwrap();
         conn
+    }
+
+    fn save_configuration(conn: &rusqlite::Connection, data: &Path) -> std::path::PathBuf {
+        let path = data.join("configuration.sqlite");
+        conn.execute_batch("CREATE TABLE users_table(user_name TEXT, access_level TEXT, password TEXT)").unwrap();
+        conn.execute("VACUUM INTO ?1", [path.to_str().unwrap()]).unwrap();
+        path
+    }
+
+    #[test]
+    fn missing_declarations_are_derived_installed_and_load_cleanly() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path();
+        let conn = protocol_fixture(data, &[(1, 11, 7), (2, 12, 8)]);
+        conn.execute_batch("UPDATE plc_field_offset_table SET res_product_model_offset='160.0' WHERE plc_id=11;
+            UPDATE plc_field_offset_table SET sn_code_offset=NULL, product_model_offset='', res_sn_code_offset=NULL WHERE plc_id=12;").unwrap();
+        let configuration = save_configuration(&conn, data);
+        let requested = request(&[2, 1]);
+        assert!(!data.join(FILE_NAME).exists());
+        assert!(!data.join("develop_plc_effects.db").exists());
+        let registry = ProtocolRegistry::load_or_auto_sync(&configuration, data, &requested).unwrap();
+        let [second, first] = registry.expected_stations() else { panic!("expected both stations") };
+        assert_eq!((first.config_id(), first.plc_id()), (1, 11));
+        assert_eq!(first.revision().get(), 1);
+        assert_eq!(first.protocol_reference(), "自动推导现场 PLC 配置");
+        assert_eq!(first.contract.declared, DeclaredOutputContract {
+            error_encoding: ErrorEncoding::Int16, input_sn_capacity: Some(15),
+            input_model_capacity: Some(36), output_sn_capacity: Some(15), output_model_capacity: Some(36),
+        });
+        assert_eq!(second.contract.declared, DeclaredOutputContract {
+            error_encoding: ErrorEncoding::Int16, input_sn_capacity: None,
+            input_model_capacity: None, output_sn_capacity: None, output_model_capacity: None,
+        });
+        let loaded = ProtocolRegistry::load(data, &requested).unwrap();
+        assert_eq!(registry.content_sha256(), loaded.content_sha256());
+        assert!(!PlcEffectJournal::open(data).unwrap().has_any_unresolved().unwrap());
+        let plans = StationPlanSet::load(&conn, &data.join("develop_cpal_bindings.db"), registry.selections()).unwrap();
+        registry.compare_plan(&plans).unwrap();
+        let reused = ProtocolRegistry::load_or_auto_sync(&configuration, data, &requested).unwrap();
+        assert_eq!(registry.content_sha256(), reused.content_sha256());
+    }
+
+    #[test]
+    fn refresh_updates_changed_layout_preserves_custom_fields_and_refuses_pending_receipts() {
+        use crate::develop_plc_effects::{tests::intent, ClaimResult, EffectKind};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path();
+        let conn = protocol_fixture(data, &[(1, 11, 7), (2, 12, 8), (3, 13, 9), (4, 14, 10)]);
+        conn.execute("UPDATE plc_field_offset_table SET res_product_model_offset='160.0' WHERE plc_id=11", []).unwrap();
+        let configuration = save_configuration(&conn, data);
+        let mut stations = [declaration("1", "11"), declaration("2", "12"), declaration("3", "13")];
+        for station in &mut stations {
+            station.as_object_mut().unwrap().remove("layout_sha256");
+        }
+        stations[0]["error_encoding"] = json!({"kind":"s7_string","capacity":6});
+        stations[0]["capacities"]["output_sn"] = json!(16);
+        stations[0]["capacities"]["output_model"] = json!(40);
+        stations[1]["revision"] = json!("8");
+        let document = draft(&conn, data, json!({"schema":"develop-plc-protocols/v1","stations":stations})).unwrap();
+        install_first(&conn, data, &document).unwrap();
+        let before = ProtocolRegistry::load(data, &request(&[1])).unwrap();
+        let old_hash = before.expected_stations()[0].layout_sha256();
+        let db = rusqlite::Connection::open(&configuration).unwrap();
+        db.execute_batch("UPDATE plc_field_offset_table SET res_score_offset='144.0' WHERE plc_id=11;
+            DELETE FROM test_config_table WHERE config_id=2;").unwrap();
+        let plans = StationPlanSet::load(&db, &data.join("develop_cpal_bindings.db"), before.selections()).unwrap();
+        assert_eq!(before.compare_plan(&plans).unwrap_err().0, "PLC_PROTOCOL_CHANGED");
+        drop(before);
+
+        // A missing selection triggers the same refresh path automatically.
+        let refreshed = ProtocolRegistry::load_or_auto_sync(&configuration, data, &request(&[1, 4])).unwrap();
+        let first = &refreshed.expected_stations()[0];
+        assert_eq!(first.revision().get(), 9);
+        assert_eq!(first.contract.declared.error_encoding, ErrorEncoding::S7String { capacity: 6 });
+        assert_eq!(first.contract.declared.output_sn_capacity, Some(16));
+        assert_eq!(first.contract.declared.output_model_capacity, Some(40));
+        assert_ne!(first.layout_sha256(), old_hash);
+        let plans = StationPlanSet::load(&db, &data.join("develop_cpal_bindings.db"), refreshed.selections()).unwrap();
+        refreshed.compare_plan(&plans).unwrap();
+        drop(refreshed);
+        let installed = installed_status(data).unwrap();
+        let installed = installed["document"]["stations"].as_array().unwrap();
+        assert_eq!(installed.len(), 3);
+        assert!(installed.contains(&document["stations"][2]));
+
+        db.execute("UPDATE plc_field_offset_table SET res_score_offset='148.0' WHERE plc_id=11", []).unwrap();
+        let refreshed = ProtocolRegistry::refresh_for_requested(&configuration, data, &request(&[1])).unwrap();
+        assert_eq!(refreshed.expected_stations()[0].revision().get(), 10);
+        let plans = StationPlanSet::load(&db, &data.join("develop_cpal_bindings.db"), refreshed.selections()).unwrap();
+        refreshed.compare_plan(&plans).unwrap();
+        drop(refreshed);
+
+        let on_disk = std::fs::read(data.join(FILE_NAME)).unwrap();
+        let mut journal = PlcEffectJournal::open(data).unwrap();
+        let ClaimResult::New(claim) = journal.claim(intent(EffectKind::Reset)).unwrap() else { panic!("expected a new unresolved claim") };
+        drop(claim);
+        db.execute("UPDATE plc_field_offset_table SET res_score_offset='152.0' WHERE plc_id=11", []).unwrap();
+        let Err((code, _)) = ProtocolRegistry::refresh_for_requested(&configuration, data, &request(&[1])) else { panic!("refresh must not bypass pending receipts") };
+        assert_eq!(code, "PLC_RECEIPT_PENDING");
+        assert_eq!(std::fs::read(data.join(FILE_NAME)).unwrap(), on_disk);
     }
 
     #[test]

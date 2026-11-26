@@ -11,11 +11,11 @@ use crate::develop_capture_rpc::{
 };
 use crate::develop_capture_store::CaptureStore;
 use crate::develop_plc_effects::{
-    AttemptStatus, EffectKind, PlcEffectIntent, PlcEffectJournal, PlcEndpoint, WriteObservation,
+    EffectKind, PlcEffectIntent, PlcEffectJournal, PlcEndpoint, WriteObservation,
 };
 use crate::develop_plc_feedback::{
-    execute_feedback, feedback_fingerprints, FeedbackError, FeedbackOutcome, FeedbackWitness,
-    VerificationPoint,
+    execute_feedback, feedback_fingerprints, FeedbackError, FeedbackOutcome, FeedbackProblem,
+    FeedbackWitness, VerificationPoint,
 };
 use crate::develop_plc_output_plan::{ExpectedBit, S7Write};
 use crate::develop_plc_result;
@@ -418,7 +418,11 @@ impl PreparedArm {
                         let reset = reader
                             .tracker_mut()
                             .try_reset(trigger.id, || {
-                                match send_reset(journal, io, output, checkpoint, trigger, stop) {
+                                match send_reset(
+                                    journal, io, output,
+                                    (checkpoint.run_id(), checkpoint.source_evidence()),
+                                    trigger, stop,
+                                ) {
                                     Ok(()) => ResetOutcome::Confirmed,
                                     Err(error) => {
                                         detail = Some(error);
@@ -732,8 +736,8 @@ fn confirm_result<T: PlcTransport>(
                     .revalidate(canceled.clone())
                     .map_err(|(_, detail)| detail)
             }
-            // Finish=true was already read back immediately after writing it; a fast PLC
-            // may acknowledge and clear Finish=false right away, so verify Testing=false remains low.
+            // The Finish write was acknowledged; a fast PLC may already have
+            // cleared it. Verify that Testing remains low.
             VerificationPoint::AfterReadback => {
                 verify_bits(io, &plan.expected_after_completion()[1..])
             }
@@ -759,21 +763,22 @@ fn send_reset<T: PlcTransport>(
     journal: &mut PlcEffectJournal,
     io: &mut T,
     output: &StationOutput,
-    checkpoint: &PlcCaptureCheckpoint,
+    source: (&str, [u8; 32]),
     trigger: DetectedTrigger,
     stop: &AtomicBool,
 ) -> std::result::Result<(), String> {
     let plan = output.plan();
     let writes = plan.reset_writes();
-    let intent = reset_intent(output, checkpoint, trigger, &writes)?;
+    let intent = reset_intent(output, source, trigger, &writes)?;
+    let (run_id, source_evidence_sha256) = source;
     let regenerated = plan.reset_writes();
     let witness = FeedbackWitness {
         endpoint: plc_endpoint(output),
         kind: EffectKind::Reset,
         trigger,
-        run_id: checkpoint.run_id(),
+        run_id,
         protocol_revision: output.revision(),
-        source_evidence_sha256: checkpoint.source_evidence(),
+        source_evidence_sha256,
         layout_sha256: output.layout_fingerprint(),
         regenerated_writes: &regenerated,
     };
@@ -788,10 +793,9 @@ fn send_reset<T: PlcTransport>(
                 if stop.load(Ordering::Acquire) {
                     return Err("工位已停止".into());
                 }
-                plan.check_string_headers(io)?;
-                verify_bits(io, &plan.expected_before_reset())
+                plan.check_string_headers(io)
             }
-            VerificationPoint::AfterReadback => verify_bits(io, &plan.expected_after_reset()),
+            VerificationPoint::AfterReadback => verify_bits(io, &plan.expected_after_reset()[..2]),
         },
     )
 }
@@ -805,45 +809,56 @@ fn send_effect<T: PlcTransport>(
     verify: impl FnMut(VerificationPoint, &mut T) -> std::result::Result<(), String>,
 ) -> std::result::Result<(), String> {
     let result = execute_feedback(journal, io, intent, writes, witness, verify);
-    let AttemptStatus { observation, .. } = match result {
-        Ok(
-            FeedbackOutcome::Existing(status)
-            | FeedbackOutcome::Attempted {
-                status,
-                problem: None,
-            },
-        ) => status,
-        Ok(FeedbackOutcome::Attempted {
-            problem: Some(problem),
-            ..
-        }) => return Err(format!("PLC 写入结果待核对 ({problem:?})")),
-        Err(FeedbackError::ReceiptPending { completed, error }) => {
+    let (status, problem) = match result {
+        Ok(FeedbackOutcome::Existing(status)) => (status, None),
+        Ok(FeedbackOutcome::Attempted { status, problem }) => (status, problem),
+        Err(FeedbackError::ReceiptPending { completed, error }) => (
             journal.record(&completed).map_err(|retry| {
-                format!("PLC 写入已结束，持久回执待核对。原登记 {error}，再次核对 {retry}")
-            })?
-        }
+                format!("PLC 写入结果待核对：无法保存持久回执。原登记 {error}，再次核对 {retry}")
+            })?,
+            None,
+        ),
         Err(FeedbackError::Journal(error)) => return Err(error.to_string()),
         Err(error) => return Err(format!("PLC 写入凭据未确认 ({error:?})")),
     };
-    if matches!(observation, WriteObservation::ConfirmedReadback(_)) {
-        Ok(())
-    } else {
-        Err("PLC 写入没有完整读回确认".into())
+    let problem = problem.map(|problem| match problem {
+        FeedbackProblem::HeldCycle { point, detail } => match point {
+            VerificationPoint::BeforeWrites => format!("写入前工位状态核验失败：{detail}"),
+            VerificationPoint::AfterReadback => format!("读回后工位状态核验失败：{detail}"),
+        },
+        FeedbackProblem::StringHeader { field, detail } => {
+            format!("字段 {field:?} 的字符串头核验失败：{detail}")
+        }
+        FeedbackProblem::Write { field, detail } => format!("字段 {field:?} 写入失败：{detail}"),
+        FeedbackProblem::Readback { field, detail } => {
+            format!("字段 {field:?} 读回核验失败：{detail}")
+        }
+    });
+    match status.observation {
+        WriteObservation::ConfirmedReadback(_) => Ok(()),
+        WriteObservation::ProvenUnsent(_) => Err(format!(
+            "PLC 写入前校验未通过（未发送写入）：{}",
+            problem.as_deref().unwrap_or("日志已记录本次写入未发送")
+        )),
+        WriteObservation::OutcomeUnknown => Err(format!(
+            "PLC 写入结果待核对：{}",
+            problem.as_deref().unwrap_or("PLC 写入没有完整确认")
+        )),
     }
 }
 
 fn reset_intent(
     output: &StationOutput,
-    checkpoint: &PlcCaptureCheckpoint,
+    (run_id, source_evidence_sha256): (&str, [u8; 32]),
     trigger: DetectedTrigger,
     writes: &[S7Write],
 ) -> std::result::Result<PlcEffectIntent, String> {
     effect_intent(
         output,
         EffectKind::Reset,
-        checkpoint.run_id(),
+        run_id,
         trigger,
-        checkpoint.source_evidence(),
+        source_evidence_sha256,
         writes,
     )
 }
@@ -1219,7 +1234,7 @@ mod tests {
                 assert!(checkpoint.frames() < target);
                 let output = &outputs[&selection.config_id];
                 let intent =
-                    reset_intent(output, checkpoint, *event, &output.plan().reset_writes())
+                    reset_intent(output, (checkpoint.run_id(), checkpoint.source_evidence()), *event, &output.plan().reset_writes())
                         .unwrap();
                 let reset = journal
                     .inspect(&intent)
@@ -1427,6 +1442,43 @@ mod tests {
         ).unwrap();
         tx.commit().unwrap();
         output_plan
+    }
+
+    #[test]
+    fn reset_accepts_stale_finish_already_low_start_and_tia_input_headers() {
+        use crate::develop_plc_contracts::tests::protocol_fixture;
+        use jingchen_backend::{plc_trigger::TriggerId, qpc_alignment::TriggerQpc};
+
+        let data = tempfile::tempdir().unwrap();
+        let conn = protocol_fixture(data.path(), &[(1, 11, 7)]);
+        let mut contract = loopback_output_contract();
+        contract.declared.input_sn_capacity = Some(16);
+        let stations = StationPlanSet::load(&conn, &data.path().join("develop_cpal_bindings.db"), &[StationSelection {
+            config_id: 1, expected_generation: Some(None), output_contract: Some(contract),
+        }]).unwrap();
+        let output = stations.stations()[0].output().unwrap();
+        let start = 1 << 2;
+        let testing = 1 << 3;
+        let finish = 1 << 4;
+        let mut journal = PlcEffectJournal::initialize(data.path()).unwrap();
+        for (sequence, before, should_stop) in [(1, start | finish, false), (2, 0, false), (3, start, true)] {
+            let mut io = MockOverlapIo { db_bytes: [(0, before), (8, 15), (40, 254), (112, 15)].into() };
+            let trigger = DetectedTrigger {
+                id: TriggerId { generation: 1, sequence },
+                observed: TriggerQpc::new(10, 1000).unwrap(),
+                audio_generation: NonZeroU64::new(1),
+            };
+            let run_id = format!("b319cbd8-29a0-485b-a184-{sequence:012}");
+            let result = send_reset(&mut journal, &mut io, output, (&run_id, [13; 32]), trigger, &AtomicBool::new(should_stop));
+            if should_stop {
+                assert!(result.unwrap_err().starts_with("PLC 写入前校验未通过（未发送写入）："));
+                assert_eq!(io.db_bytes[&0], before);
+            } else {
+                result.unwrap();
+                assert_eq!(io.db_bytes[&0], (before & finish) | testing);
+            }
+            assert!(!journal.has_any_unresolved().unwrap());
+        }
     }
 
     #[test]

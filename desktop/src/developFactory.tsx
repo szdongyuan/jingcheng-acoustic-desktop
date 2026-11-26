@@ -26,7 +26,8 @@ type Snapshot = {
   stations: DevelopFactoryStation[]; liveMonitor: LiveMonitorTelemetry | null;
 };
 type Request = { method: 'develop.factory_arm'; params: { selections: Selection[]; startup_only?: true } }
-  | { method: 'develop.factory_disarm'; params: { arm_id: string } };
+  | { method: 'develop.factory_disarm'; params: { arm_id: string } }
+  | { method: 'develop.factory_reconcile_pending'; params?: undefined };
 type Selection = Pick<TestConfigChoice, 'config_id' | 'config_generation'> & { plc_id?: string };
 type FactoryConfig = TestConfigChoice & { plc_id?: string };
 type View = { snapshot: Snapshot | null; command: boolean; confirmed: boolean; statusError: string; commandError: string };
@@ -159,7 +160,8 @@ export function useDevelopFactory(owner: object | null, enabled: boolean) {
       const validArm = snapshot && snapshot.phase !== 'idle' && matchesSelection(snapshot, scope.selections);
       const validDisarm = request.method === 'develop.factory_disarm' && snapshot
         && (free(snapshot) || snapshot.armId === request.params.arm_id);
-      if (!snapshot || (request.method === 'develop.factory_arm' ? !validArm : !validDisarm)) {
+      const validReconciliation = request.method === 'develop.factory_reconcile_pending' && snapshot?.phase === 'idle';
+      if (!snapshot || !(request.method === 'develop.factory_arm' ? validArm : validDisarm || validReconciliation)) {
         throw new Error('工厂指令回执与提交的任务不一致。');
       }
       if (free(snapshot)) scope.selections = null;
@@ -189,10 +191,16 @@ export function useDevelopFactory(owner: object | null, enabled: boolean) {
     void issue(scope, { method: 'develop.factory_disarm', params: { arm_id: snapshot.armId } });
   }, [issue]);
 
+  const reconcilePending = useCallback(() => {
+    const scope = session.current;
+    if (!scope || scope.view.command || scope.view.snapshot?.armId) return;
+    void issue(scope, { method: 'develop.factory_reconcile_pending' });
+  }, [issue]);
+
   const locked = enabled && (!view.confirmed || view.command || !free(view.snapshot));
   const permitsLocalCapture = enabled && view.confirmed && !view.command && view.snapshot?.canLocalCapture === true;
   const label = view.command ? '等待确认工厂指令' : view.confirmed && view.snapshot ? labels[view.snapshot.phase] : '工厂状态待核对';
-  return { view, label, locked, permitsLocalCapture, refresh, arm, armStartup, disarm };
+  return { view, label, locked, permitsLocalCapture, refresh, arm, armStartup, disarm, reconcilePending };
 }
 
 export type DevelopFactory = ReturnType<typeof useDevelopFactory>;

@@ -1714,7 +1714,7 @@ fn develop_method_available(method: &str) -> bool {
         | "develop.capture_start" | "develop.capture_scan" | "develop.capture_stop" | "develop.capture_status" | "develop.live_preview"
         | "develop.analysis_start" | "develop.analysis_stop" | "develop.analysis_status"
         | "develop.playback_start" | "develop.playback_stop" | "develop.playback_status"
-        | "develop.factory_arm" | "develop.factory_disarm" | "develop.factory_status"
+        | "develop.factory_arm" | "develop.factory_disarm" | "develop.factory_status" | "develop.factory_reconcile_pending"
         | "develop.factory_protocol_status" | "develop.factory_protocol_draft" | "develop.factory_install_protocol"
         | "develop.factory_update_protocol"
         | "devices.register_managed_input" | "devices.rename_managed_input" | "devices.remove_managed_input" | "devices.save_managed_calibration"
@@ -3373,22 +3373,30 @@ fn serve(
             continue;
         }
         #[cfg(all(windows, feature = "production-audio"))]
-        if develop_configuration && matches!(method, "develop.factory_arm" | "develop.factory_disarm" | "develop.factory_status") {
+        if develop_configuration && matches!(method, "develop.factory_arm" | "develop.factory_disarm" | "develop.factory_status" | "develop.factory_reconcile_pending") {
             let result = (|| {
                 authorize_test_configuration(&backend)?;
                 let session = session_epoch.ok_or(("UNAUTHENTICATED", "请先登录".into()))?;
                 match method {
                     "develop.factory_arm" => {
                         playback.release_develop_for_capture(CAPTURE_RELEASE_TIMEOUT)?;
-                        develop_factory.start(backend.db_path.clone(), develop_data_dir.clone(), &params, session, &resources)
+                        return develop_factory.start(backend.db_path.clone(), develop_data_dir.clone(), &params, session, &resources);
                     }
-                    "develop.factory_disarm" => develop_factory.disarm(&params, session),
-                    _ => {
-                        let mut status = develop_factory.status(session);
-                        status["live_monitor"] = develop_recording.live_monitor_snapshot();
-                        Ok(status)
+                    "develop.factory_disarm" => return develop_factory.disarm(&params, session),
+                    "develop.factory_reconcile_pending" => {
+                        if develop_factory.in_use() {
+                            return Err(("FACTORY_BUSY", "请先停止当前自动检测工位".into()));
+                        }
+                        let _session = device_write_guard(&device_write_gate, session)?;
+                        develop_plc_effects::PlcEffectJournal::reconcile_unresolved(&develop_data_dir)
+                            .map_err(|error| ("PLC_EFFECT_STORAGE", error.to_string()))?;
+                        develop_factory.clear_failure();
                     }
+                    _ => {}
                 }
+                let mut status = develop_factory.status(session);
+                status["live_monitor"] = develop_recording.live_monitor_snapshot();
+                Ok(status)
             })();
             let response = match result {
                 Ok(value) => json!({"id":id,"result":value}),

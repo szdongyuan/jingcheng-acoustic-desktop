@@ -448,8 +448,15 @@ impl FrozenPlcOutput {
             let bytes = io
                 .read_bytes(header.db, header.byte, 2)
                 .map_err(|error| format!("PLC {:?} STRING 头读取失败：{error}", header.field))?;
-            if !matches!(bytes.as_slice(), [max, len] if *max == header.capacity && len <= max) {
-                return Err(format!("PLC {:?} STRING 容量或长度不符", header.field));
+            let [max, len] = bytes.as_slice() else {
+                return Err(format!("PLC {:?} STRING 头长度不符：需要 2 字节，实际 {} 字节", header.field, bytes.len()));
+            };
+            let valid_capacity = match header.field {
+                Field::InputSn | Field::InputModel => (1..=254).contains(max),
+                _ => *max == header.capacity,
+            };
+            if !valid_capacity || len > max {
+                return Err(format!("PLC {:?} STRING 容量或长度不符：实际 [{max}, {len}]，声明容量 {}", header.field, header.capacity));
             }
         }
         Ok(())
@@ -1293,17 +1300,38 @@ mod tests {
 
     #[test]
     fn headers_require_exact_declared_capacities_without_any_write() {
-        let plan = load(&fixture(), contract()).unwrap();
-        let mut io = Memory {
-            headers: BTreeMap::from([(4, vec![15, 0]), (32, vec![36, 3]), (84, vec![15, 0])]),
-        };
+        let db = fixture();
+        db.execute("UPDATE plc_field_offset_table SET res_product_model_offset='160.0'", []).unwrap();
+        let mut declared = contract();
+        declared.input_sn_capacity = Some(16);
+        declared.output_model_capacity = Some(36);
+        declared.error_encoding = ErrorEncoding::S7String { capacity: 6 };
+        let plan = load(&db, declared).unwrap();
+        let valid = BTreeMap::from([
+            (4, vec![15, 0]), (32, vec![254, 3]), (72, vec![6, 0]),
+            (84, vec![15, 0]), (160, vec![36, 0]),
+        ]);
+        let mut io = Memory { headers: valid.clone() };
         plan.check_string_headers(&mut io).unwrap();
-        io.headers.insert(32, vec![35, 3]);
-        assert!(plan.check_string_headers(&mut io).is_err());
-        io.headers.insert(32, vec![36, 37]);
-        assert!(plan.check_string_headers(&mut io).is_err());
-        io.headers.insert(32, vec![36]);
-        assert!(plan.check_string_headers(&mut io).is_err());
+        for (address, field, capacity, actual) in [
+            (4, "InputSn", 16, vec![0, 0]),
+            (32, "InputModel", 36, vec![255, 1]),
+            (32, "InputModel", 36, vec![36, 37]),
+            (32, "InputModel", 36, vec![36]),
+            (72, "Error", 6, vec![7, 0]),
+            (84, "OutputSn", 15, vec![16, 0]),
+            (84, "OutputSn", 15, vec![15, 16]),
+            (160, "OutputModel", 36, vec![254, 0]),
+        ] {
+            io.headers = valid.clone();
+            io.headers.insert(address, actual.clone());
+            let error = plan.check_string_headers(&mut io).unwrap_err();
+            assert!(error.contains(field), "{error}");
+            if actual.len() == 2 {
+                assert!(error.contains(&format!("{actual:?}")), "{error}");
+                assert!(error.contains(&format!("声明容量 {capacity}")), "{error}");
+            }
+        }
     }
 
     #[test]

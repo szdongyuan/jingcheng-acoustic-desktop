@@ -345,6 +345,81 @@ fn assert_fresh_develop_session(rpc: &mut RpcHarness) {
     assert!(rpc.ok("config.package_picker_ticket", json!({}))["ticket"].is_string());
 }
 
+#[cfg(feature = "production-audio")]
+#[test]
+fn factory_reconcile_pending_requires_login_and_clears_the_pending_write_fault() {
+    use crate::develop_plc_contracts::tests::protocol_fixture;
+    use crate::develop_plc_effects::{tests::intent, ClaimResult, EffectKind, PlcEffectJournal};
+
+    let root = tempfile::tempdir().unwrap();
+    let data = root.path().canonicalize().unwrap();
+    let config_path = data.join("settings.db");
+    let conn = protocol_fixture(&data, &[(1, 3, 5)]);
+    conn.execute_batch("CREATE TABLE users_table(user_name TEXT, access_level TEXT, password TEXT)").unwrap();
+    configure_auth(&conn);
+    conn.execute("VACUUM INTO ?1", [config_path.to_str().unwrap()]).unwrap();
+    let document = develop_plc_contracts::draft(&conn, &data, json!({
+        "schema":"develop-plc-protocols/v1", "stations":[{
+            "config_id":"1", "config_generation":null, "plc_id":"3", "revision":"1",
+            "protocol_reference":"Dispatcher test", "handshake":"held_request_until_reset_and_finish",
+            "timing_authority":"host_observed_cursor", "error_encoding":{"kind":"int16"},
+            "capacities":{"input_sn":15,"input_model":36,"output_sn":15,"output_model":null}
+        }]
+    })).unwrap();
+    develop_plc_contracts::install_first(&conn, &data, &document).unwrap();
+    let mut journal = PlcEffectJournal::open(&data).unwrap();
+    let ClaimResult::New(claim) = journal.claim(intent(EffectKind::Reset)).unwrap() else { panic!("expected a new claim") };
+    drop(claim);
+    drop(journal);
+    // Require a protocol refresh, which must refuse to replace while any write is pending.
+    rusqlite::Connection::open(&config_path).unwrap()
+        .execute("UPDATE plc_field_offset_table SET res_score_offset='140.0'", []).unwrap();
+
+    let mut rpc = RpcHarness::start(&config_path, &data);
+    let reconcile = "develop.factory_reconcile_pending";
+    rpc.error(reconcile, json!({}), "UNAUTHENTICATED");
+    assert!(PlcEffectJournal::open(&data).unwrap().has_any_unresolved().unwrap());
+    rpc.login();
+    let params = json!({"selections":[{"config_id":"1"}]});
+    assert_eq!(rpc.ok("develop.factory_arm", params)["phase"], "preparing");
+    let fault_detail = |rpc: &mut RpcHarness| {
+        let deadline = Instant::now() + DEADLINE;
+        loop {
+            let status = rpc.ok("develop.factory_status", json!({}));
+            if status["phase"] == "faulted" {
+                return status["detail"].as_str().unwrap().to_owned();
+            }
+            assert!(Instant::now() < deadline, "factory did not fault: {status}");
+            thread::sleep(Duration::from_millis(10));
+        }
+    };
+    let detail = fault_detail(&mut rpc);
+    assert!(detail.contains("写入结果待核对"), "{detail}");
+
+    let status = rpc.ok(reconcile, json!({}));
+    assert_eq!(status["phase"], "idle");
+    assert!(status["detail"].is_null());
+    assert!(status.get("live_monitor").is_some());
+    assert_eq!(rpc.ok("develop.factory_status", json!({})), status);
+    assert!(!PlcEffectJournal::open(&data).unwrap().has_any_unresolved().unwrap());
+    let archives = || std::fs::read_dir(&data).unwrap().flatten()
+        .filter(|entry| entry.file_name().to_string_lossy().starts_with("develop_plc_effects.reconciled-"))
+        .count();
+    assert_eq!(archives(), 1);
+    assert_eq!(rpc.ok(reconcile, json!({}))["phase"], "idle");
+    assert_eq!(archives(), 1);
+
+    // Start again with the same stale layout and a clean journal. The retry
+    // must reach the startup policy check without opening a source or PLC.
+    let params = json!({"startup_only":true,"selections":[{"config_id":"1","plc_id":"3"}]});
+    assert_eq!(rpc.ok("develop.factory_arm", params)["phase"], "preparing");
+    let detail = fault_detail(&mut rpc);
+    assert!(detail.contains("未启用开机连接"), "{detail}");
+    let installed = develop_plc_contracts::installed_status(&data).unwrap();
+    assert_eq!(installed["document"]["stations"][0]["revision"], "2");
+    assert_ne!(installed["document"]["stations"][0]["layout_sha256"], document["stations"][0]["layout_sha256"]);
+}
+
 #[test]
 fn status_detects_a_develop_database_installed_after_startup() {
     let fixture = Fixture::new(true);

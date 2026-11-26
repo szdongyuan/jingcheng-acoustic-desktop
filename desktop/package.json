@@ -13,7 +13,8 @@
     "dev": "npm run build:backend:dev && concurrently -k \"npm:dev:renderer\" \"npm:dev:electron\"",
     "typecheck": "tsc -p tsconfig.app.json --noEmit && tsc -p tsconfig.electron.json --noEmit",
     "build": "npm run typecheck && npm run build:electron && vite build",
-    "test": "npm run build:electron && node --test tests/backend.test.cjs tests/layout.test.cjs tests/window-icon.test.cjs tests/dashboard-layout.test.cjs tests/chart-ticks.test.cjs tests/historical-report.test.cjs tests/data-directory.test.cjs tests/develop-historical-dashboard.test.cjs tests/develop-plc-standby.test.cjs tests/develop-s7-standby-fixture.test.cjs tests/wave1-armed-ux.test.cjs tests/wave1b-read-retry.test.cjs tests/wave1b-ui-stability.test.cjs tests/wave1b-video-preview.test.cjs tests/dyblue-hardware.test.cjs",
+    "test": "npm run build:electron && node --test tests/backend.test.cjs tests/layout.test.cjs tests/window-icon.test.cjs tests/dashboard-layout.test.cjs tests/chart-ticks.test.cjs tests/historical-report.test.cjs tests/data-directory.test.cjs tests/develop-historical-dashboard.test.cjs tests/develop-plc-standby.test.cjs tests/develop-s7-standby-fixture.test.cjs tests/wave1-armed-ux.test.cjs tests/wave1b-read-retry.test.cjs tests/wave1b-ui-stability.test.cjs tests/wave1b-video-preview.test.cjs tests/dyblue-hardware.test.cjs && npm run test:vitest",
+    "test:vitest": "vitest run tests/develop-factory-recovery.test.tsx",
     "test:integration": "npm run build:backend:dev && npm run build && node tests/electron-smoke.cjs && node --test tests/data-directory.integration.cjs",
     "test:playwright": "npm run build:backend:dev && npm run build && playwright test tests/manual-electron.spec.cjs --workers=1 --reporter=line",
     "test:packaged": "playwright test tests/packaged-electron.spec.cjs --workers=1 --reporter=line",
@@ -36,6 +37,7 @@
     "jsdom": "^31.0.1",
     "typescript": "^5.9.0",
     "vite": "^7.2.0",
+    "vitest": "^4.1.12",
     "wait-on": "^9.0.0"
   },
   "build": {
