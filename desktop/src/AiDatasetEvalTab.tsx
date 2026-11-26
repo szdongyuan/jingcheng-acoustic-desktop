@@ -17,6 +17,9 @@ type Catalog = { tools: ToolchainChoice[]; configs: ConfigChoice[] };
 type ScanRequest = { id: string; generation: number; restore: boolean };
 type ScanRows<T> = { page: EvalPage<T>; previous: number[] };
 type Preview = { samples: ScanRows<ScanSample>; warnings: ScanRows<DiagnosticRow> };
+type PreviewWarning = { message: string; page?: { kind: keyof Preview; next: boolean } };
+type StartIntent = { kind: 'fresh' | 'retry'; sourceJobId: string | null; scanId: string };
+type JobRequest = { id?: string; restore: boolean; start?: StartIntent };
 type SubTab = 'eval' | 'stft' | 'export';
 const initialSetup: Setup = { toolchain_id: '', config_id: '', first_channel_only: false, exclude_notlabel: false, dataset_dir: '' };
 const pollDelay = 450;
@@ -105,6 +108,8 @@ export function AiDatasetEvalTab({ canDatasetEval, captureActive }: { canDataset
   const [catalogRevision, setCatalogRevision] = useState(0);
   const [scan, setScan] = useState<ScanSnapshot | null>(null);
   const [preview, setPreview] = useState<Preview | null>(null);
+  const [previewWarning, setPreviewWarning] = useState<PreviewWarning | null>(null);
+  const [previewRevision, setPreviewRevision] = useState(0);
   const [scanRequest, setScanRequest] = useState<ScanRequest | null>(null);
   const [scanning, setScanning] = useState(false);
   const [paging, setPaging] = useState(false);
@@ -116,7 +121,8 @@ export function AiDatasetEvalTab({ canDatasetEval, captureActive }: { canDataset
   const operationLock = useRef(false);
   const lifetime = useRef(0);
   const [job, setJob] = useState<EvalJobStatus | null>(null);
-  const [jobRequest, setJobRequest] = useState<{ id?: string; restore: boolean }>({ restore: true });
+  const observedJobId = useRef<string | null>(null);
+  const [jobRequest, setJobRequest] = useState<JobRequest>({ restore: true });
   const [jobScan, setJobScan] = useState<ScanSnapshot | null>(null);
   const [checkedJob, setCheckedJob] = useState(false);
   const [jobError, setJobError] = useState('');
@@ -135,8 +141,8 @@ export function AiDatasetEvalTab({ canDatasetEval, captureActive }: { canDataset
   const cancelling = job?.phase === 'cancelling' || (busyJob && stopRequested);
   const setupLocked = !canDatasetEval || !checkedJob || busyJob || operation === 'start' || (scanning && scanRequest?.restore === true);
   const canStart = !setupLocked && !captureActive && !scanning && !operation && scan?.phase === 'ready' && !validation;
-  const showPreview = !!preview && !!scan && (!job || job.scan_id !== scan.scan_id);
-  const showResults = canDatasetEval && !!job && !busyJob && finalResults && !showPreview && !scanning;
+  const showPreview = !!scan && (!job || job.scan_id !== scan.scan_id);
+  const showResults = canDatasetEval && checkedJob && !!job && !busyJob && finalResults && !showPreview && !scanning;
   const defaultThreshold = job?.default_threshold ?? null;
   const threshold = override ?? defaultThreshold ?? fallbackThreshold;
   const metrics = useMemo(() => computeEvalMetrics(results, threshold), [results, threshold]);
@@ -162,7 +168,8 @@ export function AiDatasetEvalTab({ canDatasetEval, captureActive }: { canDataset
   useEffect(() => {
     if (!canDatasetEval) return;
     let id = jobRequest.id;
-    let attach = jobRequest.restore;
+    const attach = jobRequest.restore;
+    let start = jobRequest.start;
     let lastCompleted = 0;
     // Rows are immutable once finished within a job, including the successes carried into a retry.
     // Skip the finished prefix on later polls; a retry may still have pending holes beyond it.
@@ -173,17 +180,30 @@ export function AiDatasetEvalTab({ canDatasetEval, captureActive }: { canDataset
         if (!current()) return false;
         const idle = record(raw);
         if (!id && idle?.phase === 'idle' && idle.job_id === null) {
+          observedJobId.current = null;
+          setJob(null); setJobScan(null); setOverride(null);
           setCheckedJob(true); setJobError('');
           return false;
         }
         if (!isEvalJobStatus(raw) || (id && raw.job_id !== id)) throw invalidReply();
         id = raw.job_id;
-        setJob(raw); setCheckedJob(true);
-        if (attach) {
-          attach = false;
-          const generation = ++scanGeneration.current;
-          setScanning(true); setScanRequest({ id: raw.scan_id, generation, restore: true });
+        const previousId = observedJobId.current;
+        const intent = start;
+        start = undefined;
+        if (previousId !== id) {
+          observedJobId.current = id;
+          finishedPrefix = [];
+          lastCompleted = 0;
+          setResults([]); setFinalResults(false); setCancelJobId(null);
+          if (intent?.kind !== 'retry' || intent.sourceJobId !== previousId || intent.scanId !== raw.scan_id) setOverride(null);
+          setFilter('misclassified'); setSelectedSampleId(null); setSubTab('eval');
+          if (intent) setActionError('');
+          if (attach) {
+            const generation = invalidateScan();
+            setJobScan(null); setScanning(true); setScanRequest({ id: raw.scan_id, generation, restore: true });
+          }
         }
+        setJob(raw); setCheckedJob(true);
         const running = activeJob(raw.phase);
         if (!running || lastCompleted !== raw.completed_samples) {
           const loaded = [...finishedPrefix];
@@ -231,19 +251,33 @@ export function AiDatasetEvalTab({ canDatasetEval, captureActive }: { canDataset
           if (problem) setValidation(problem);
           else setActionError(raw.error.message);
         }
-        const [samples, warnings] = await Promise.all([scanPage(id, 'samples', isScanSample, 0), scanPage(id, 'warnings', diagnosticRow, 0)]);
-        if (!fresh()) return false;
-        if (samples.total !== (raw.summary?.total_samples ?? 0) || warnings.total !== raw.warning_count) throw invalidReply();
         setScan(raw);
-        setPreview({ samples: { page: samples, previous: [] }, warnings: { page: warnings, previous: [] } });
         if (restore) { setSetup(jobSetup(raw)); setJobScan(raw); }
       } catch (error) {
-        if (fresh()) setActionError(`${restore ? '恢复扫描预览失败' : '读取扫描预览失败'}：${errorMessage(error)}`);
+        if (fresh()) setActionError(`${restore ? '恢复扫描状态失败' : '读取扫描状态失败'}：${errorMessage(error)}`);
       }
       if (fresh()) { setScanning(false); setScanRequest(null); }
       return false;
     });
   }, [scanRequest]);
+
+  useEffect(() => {
+    if (!scan) return;
+    const generation = scanGeneration.current;
+    let active = true;
+    const fresh = () => active && generation === scanGeneration.current;
+    setPaging(true); setPreviewWarning(null);
+    void Promise.all([
+      scanPage(scan.scan_id, 'samples', isScanSample, 0), scanPage(scan.scan_id, 'warnings', diagnosticRow, 0),
+    ]).then(([samples, warnings]) => {
+      if (!fresh()) return;
+      if (samples.total !== (scan.summary?.total_samples ?? 0) || warnings.total !== scan.warning_count) throw invalidReply();
+      setPreview({ samples: { page: samples, previous: [] }, warnings: { page: warnings, previous: [] } });
+    }).catch(error => {
+      if (fresh()) setPreviewWarning({ message: errorMessage(error) });
+    }).finally(() => { if (fresh()) setPaging(false); });
+    return () => { active = false; };
+  }, [scan, previewRevision]);
 
   useEffect(() => {
     if (!canDatasetEval) return;
@@ -264,7 +298,7 @@ export function AiDatasetEvalTab({ canDatasetEval, captureActive }: { canDataset
 
   function invalidateScan() {
     const generation = ++scanGeneration.current;
-    setScan(null); setPreview(null); setScanning(false); setPaging(false); setScanRequest(null);
+    setScan(null); setPreview(null); setPreviewWarning(null); setScanning(false); setPaging(false); setScanRequest(null);
     setValidation(null); setActionError(''); setNotice('');
     return generation;
   }
@@ -329,7 +363,7 @@ export function AiDatasetEvalTab({ canDatasetEval, captureActive }: { canDataset
     const { page, previous } = preview[kind];
     const offset = next ? page.next_offset : previous.at(-1);
     if (offset === undefined) return;
-    setPaging(true); setActionError('');
+    setPaging(true); setPreviewWarning(null);
     try {
       const loaded = kind === 'samples' ? await scanPage(scan.scan_id, kind, isScanSample, offset)
         : await scanPage(scan.scan_id, kind, diagnosticRow, offset);
@@ -337,33 +371,40 @@ export function AiDatasetEvalTab({ canDatasetEval, captureActive }: { canDataset
       if (loaded.total !== page.total) throw invalidReply();
       setPreview({ ...preview, [kind]: { page: loaded, previous: next ? [...previous, page.offset] : previous.slice(0, -1) } });
     } catch (error) {
-      if (generation === scanGeneration.current) setActionError(`读取扫描分页失败：${errorMessage(error)}`);
+      if (generation === scanGeneration.current) setPreviewWarning({ message: errorMessage(error), page: { kind, next } });
     } finally {
       if (generation === scanGeneration.current) setPaging(false);
     }
   }
 
+  function checkStart(request: JobRequest) {
+    setResults([]); setFinalResults(false); setCheckedJob(false);
+    setJobRequest(request);
+  }
+
   function start(retry = false) {
     if (!canStart || !scan || (retry && job?.scan_id !== scan.scan_id)) return;
     void perform('start', async active => {
-      const params = retry ? { scan_id: scan.scan_id, retry_failed_from_job_id: job!.job_id } : { scan_id: scan.scan_id };
+      // Bind the intent to the readback started by this request, not to the previous job's poller.
+      const intent: StartIntent = { kind: retry ? 'retry' : 'fresh', sourceJobId: job?.job_id ?? null, scanId: scan.scan_id };
+      const params = retry ? { scan_id: scan.scan_id, retry_failed_from_job_id: intent.sourceJobId } : { scan_id: scan.scan_id };
       try {
         const reply = record(await rpc('ai.dataset_eval_start', params));
         if (!active()) return;
-        if (!isId(reply?.job_id) || reply.phase !== 'running' || (reply.default_threshold !== null && !isProbability(reply.default_threshold))) {
+        if (!isId(reply?.job_id) || reply.job_id === intent.sourceJobId || reply.phase !== 'running' || (reply.default_threshold !== null && !isProbability(reply.default_threshold))) {
           throw Object.assign(invalidReply(), { requestMayHaveBeenSent: true });
         }
-        setJobScan(scan); setJob(null); setResults([]); setFinalResults(false); setCheckedJob(false); setCancelJobId(null);
-        setJobRequest({ id: reply.job_id, restore: false });
-        if (!retry) setOverride(null);
-        setFilter('misclassified'); setSelectedSampleId(null); setSubTab('eval');
+        setJobScan(scan);
+        checkStart({ id: reply.job_id, restore: false, start: intent });
       } catch (error) {
         if (!active()) return;
-        const problem = validationFromBackend(record(error)?.code, errorMessage(error), 'config_id');
-        if (problem) { invalidateScan(); setValidation(problem); return; }
-        if (record(error)?.requestMayHaveBeenSent === true) {
-          setCheckedJob(false); setFinalResults(false); setJobRequest({ restore: true });
+        const details = record(error);
+        if (details?.requestMayHaveBeenSent === true) {
+          checkStart({ restore: true, start: intent });
+          throw error;
         }
+        const problem = validationFromBackend(details?.code, errorMessage(error), 'config_id');
+        if (problem) { invalidateScan(); setValidation(problem); return; }
         throw error;
       }
     });
@@ -477,6 +518,11 @@ export function AiDatasetEvalTab({ canDatasetEval, captureActive }: { canDataset
     {jobError && <div className="ai-eval-banner ai-eval-error" role="alert">读取推理任务失败，将自动重试：{jobError}</div>}
     {job?.fatal_error && !busyJob && <div className="ai-eval-banner ai-eval-error" role="alert">{job.phase === 'cancelled' ? '任务取消：' : '推理中断：'}{job.fatal_error.message}</div>}
     {actionError && <div className="ai-eval-banner ai-eval-error" role="alert">{actionError}</div>}
+    {previewWarning && <div className="ai-eval-banner ai-eval-warning" role="alert">读取扫描预览失败：{previewWarning.message}
+      <button type="button" className="secondary compact" disabled={!canDatasetEval || paging} onClick={() => {
+        if (previewWarning.page) void changePreviewPage(previewWarning.page.kind, previewWarning.page.next);
+        else setPreviewRevision(n => n + 1);
+      }}>重试加载预览</button></div>}
     {playbackError && <div className="ai-eval-banner ai-eval-error" role="alert">播放状态：{playbackError}</div>}
     {notice && <div className="ai-eval-banner ai-eval-info" role="status">{notice}</div>}
     {showResults && job.failed_samples > 0 && <div className="ai-eval-banner ai-eval-error" role="alert">
@@ -530,12 +576,11 @@ function mappingText(row: ScanSample) {
 }
 
 function ScanPreview({ scan, preview, start, startDisabled, paging, changePage }: {
-  scan: ScanSnapshot; preview: Preview; start: () => void; startDisabled: boolean; paging: boolean;
+  scan: ScanSnapshot; preview: Preview | null; start: () => void; startDisabled: boolean; paging: boolean;
   changePage: (kind: 'samples' | 'warnings', next: boolean) => void;
 }) {
   const s = scan.summary;
-  function pageControls(kind: 'samples' | 'warnings') {
-    const { page, previous } = preview[kind];
+  function pageControls({ page, previous }: ScanRows<unknown>, kind: keyof Preview) {
     return <div className="ai-eval-pager">
       <button type="button" className="secondary compact" disabled={paging || !previous.length} onClick={() => changePage(kind, false)}>上一页</button>
       <span>{page.total ? page.offset + 1 : 0}–{page.next_offset} / {page.total}</span>
@@ -552,7 +597,8 @@ function ScanPreview({ scan, preview, start, startDisabled, paging, changePage }
       <StatCard label="通道匹配形态" value={`${s.split_channels_samples} 配对 · ${s.multi_channel_samples} 多声道`}>{s.single_channel_samples} 单声道</StatCard>
       <StatCard label="跳过异常文件" value={s.corrupt_files} tone="warning">另忽略 {s.ignored_files} 个文件</StatCard>
     </div>}
-    <section className="ai-eval-box">
+    {!preview && paging && <span role="status">正在加载扫描明细…</span>}
+    {preview && <><section className="ai-eval-box">
       <h3>通道配对明细预览</h3>
       <div className="ai-eval-table-wrap"><table className="ai-eval-table"><thead><tr><th>样本名称</th><th>目录标签</th><th>存放形态</th><th>原始通道 → 送入 AI</th><th>状态</th></tr></thead>
         <tbody>{preview.samples.page.items.map(row => <tr key={row.sample_id}>
@@ -560,15 +606,15 @@ function ScanPreview({ scan, preview, start, startDisabled, paging, changePage }
           <td>{row.channels.map(ch => `CH${ch.number}`).join(', ')} · {mappingText(row) || '—'}</td>
           <td>{row.unready_reason ? `未就绪：${row.unready_reason}` : '就绪'}</td>
         </tr>)}</tbody></table></div>
-      {pageControls('samples')}
+      {pageControls(preview.samples, 'samples')}
     </section>
     {preview.warnings.page.total > 0 && <section className="ai-eval-box">
       <h3>扫描警告与跳过文件</h3>
       <div className="ai-eval-table-wrap"><table className="ai-eval-table"><thead><tr><th>文件路径</th><th>状态 / 诊断</th></tr></thead>
         <tbody>{preview.warnings.page.items.map((row, i) => <tr key={preview.warnings.page.offset + i}><td>{row.path}</td><td>警告：{row.message}</td></tr>)}</tbody>
       </table></div>
-      {pageControls('warnings')}
-    </section>}
+      {pageControls(preview.warnings, 'warnings')}
+    </section>}</>}
   </div>;
 }
 

@@ -4,12 +4,13 @@ const path = require('node:path');
 const React = require('react');
 const { JSDOM } = require('jsdom');
 
-let server, data, AiPage;
+let server, data, AiPage, App;
 before(async () => {
   const { createServer } = await import('vite');
   server = await createServer({ root: path.resolve(__dirname, '..'), server: { middlewareMode: true }, appType: 'custom', logLevel: 'silent' });
   data = await server.ssrLoadModule('/src/aiDatasetEvalData.ts');
   ({ AiPage } = await server.ssrLoadModule('/src/AiPage.tsx'));
+  ({ default: App } = await server.ssrLoadModule('/src/App.tsx'));
 });
 after(async () => { await server?.close(); });
 
@@ -37,7 +38,7 @@ const paged = (items, offset, count = 4) => {
 };
 const idlePlayback = { phase: 'idle', playback_id: null, job_id: null, sample_id: null, channel_index: null, message: null, timing: null };
 const ok = value => ({ ok: true, value });
-const failure = (code, message) => ({ ok: false, error: { code, message, requestMayHaveBeenSent: false } });
+const failure = (code, message, requestMayHaveBeenSent = false) => ({ ok: false, error: { code, message, requestMayHaveBeenSent } });
 const deferred = () => { let resolve; const promise = new Promise(r => { resolve = r; }); return { promise, resolve }; };
 
 test('score-first verdicts match Rust, including equality, bad scores, no label, and pending vs failed', () => {
@@ -113,13 +114,15 @@ async function mount(run, options = {}) {
     if (method === 'scan') return { scan_id: 'scan-1', phase: 'scanning' };
     throw new Error(`Unexpected dataset RPC: ${method}`);
   };
+  const listRpc = method => {
+    if (method === 'ai.list_toolchains') return { toolchains: [tool, { ...tool, toolchain_id: 'tool-2', display_name: '备用模型' },
+      { ...tool, toolchain_id: 'disabled', display_name: '旧模型', enabled: 0 }], page: 1, page_size: 50, total: 3 };
+    assert.equal(method, 'config.list');
+    return { configs: [configRow, { ...configRow, config_id_exact: '2', config_name: '无通道配置', selected_channels: '[]' }], page: 1, page_size: 50, total: 2 };
+  };
   window.backend = {
-    invoke: async (method, params) => {
-      if (method === 'ai.list_toolchains') return { toolchains: [tool, { ...tool, toolchain_id: 'tool-2', display_name: '备用模型' },
-        { ...tool, toolchain_id: 'disabled', display_name: '旧模型', enabled: 0 }], page: 1, page_size: 50, total: 3 };
-      assert.equal(method, 'config.list');
-      return { configs: [configRow, { ...configRow, config_id_exact: '2', config_name: '无通道配置', selected_channels: '[]' }], page: 1, page_size: 50, total: 2 };
-    },
+    invoke: async (method, params) => options.invoke ? options.invoke(method, params, listRpc) : listRpc(method),
+    onEvent: () => () => {},
     invokeAiRegistry: async () => ok({ toolchain_id: 'tool-1', toolchain: { ...tool, enabled: true }, revision: 'rev-1', linked_count: 0 }),
     invokeAiDatasetEval: async (method, params) => {
       assert.match(method, /^ai\.dataset_eval_/);
@@ -150,7 +153,7 @@ async function mount(run, options = {}) {
     for (let i = 0; i < 65 && !predicate(); i++) await React.act(async () => { await new Promise(r => setTimeout(r, 20)); });
     assert.ok(predicate(), `UI did not reach expected state: ${[...doc.querySelectorAll('[role="alert"]')].map(alert => alert.textContent).join(' / ')}`);
   };
-  const render = (props = {}) => React.act(async () => root.render(React.createElement(AiPage, {
+  const render = (props = {}) => React.act(async () => root.render(React.createElement(options.app ? App : AiPage, {
     datasetEvalSupported: true, canDatasetEval: true, ...options.props, ...props,
   })));
   try {
@@ -470,5 +473,161 @@ test('live polling reads through finished rows and defers the unrun suffix until
     if (method === 'status') return status({ phase: 'running', completed_samples: completed, succeeded_samples: completed, failed_samples: 0, pending_samples: 8 - completed });
     if (method === 'results') return paged(rows.map((row, i) => i < completed ? row : { ...row, status: 'pending', score: null, raw_passed: null, message: null }), params.offset, 2);
     return fallback(method, params);
+  } });
+});
+
+for (const retry of [false, true]) {
+  test(`lost ${retry ? 'retry' : 'fresh start'} ACK reattaches without counting old rows and ${retry ? 'keeps' : 'resets'} the trial threshold`, async () => {
+    let newJob = false;
+    let phase = 'running';
+    const firstPage = deferred();
+    const scanId = retry ? 'scan-1' : 'scan-b';
+    const freshDir = 'D:\\datasets\\motor-b';
+    const nextRows = rows.map(row => retry
+      ? row.status === 'failed' ? { ...row, status: 'ok', score: .7, message: null } : row
+      : { ...row, name: `job-b-${row.sample_id}.wav`, source_files: [`${freshDir}\\${row.true_label}\\job-b-${row.sample_id}.wav`] });
+    const currentSample = retry ? 'motor-7.wav' : 'job-b-8.wav';
+    await mount(async ({ doc, open, click, field, input, calls, waitFor }) => {
+      await open();
+      await input(field('试算合格阈值数值'), '0.80');
+      assert.ok(names(doc).includes('motor-3.wav'));
+      if (!retry) {
+        await input(field(folderLabel), freshDir);
+        await click(scanButton);
+      }
+      await click(retry ? '重试失败项' : startLabel);
+      await waitFor(() => doc.querySelector('#evalRunning')?.textContent.includes(currentSample));
+      assert.deepEqual(calls.find(([m]) => m === 'start')[1], retry ? { scan_id: scanId, retry_failed_from_job_id: 'job-1' } : { scan_id: scanId });
+      assert.equal(calls.filter(([m, p]) => m === 'status' && !p.job_id).length, 2);
+      assert.ok(calls.some(([m, p]) => m === 'results' && p.job_id === 'job_b'));
+      assert.equal(doc.querySelector('#evalPopulated'), null);
+      assert.match(doc.querySelector('#evalRunning').textContent, /漏检 0 条 · 误杀 0 条/);
+      assert.equal(doc.querySelector('#evalRunning').textContent.includes('试算阈值 0.80'), retry);
+      phase = 'completed';
+      await React.act(async () => firstPage.resolve(paged(nextRows, 0)));
+      await waitFor(() => doc.querySelector('#evalPopulated'));
+      assert.equal(field('试算合格阈值数值').value, retry ? '0.80' : '0.72');
+      if (retry) {
+        assert.ok(names(doc).includes('motor-7.wav'));
+        assert.doesNotMatch(doc.body.textContent, /进程超时|部分样本推理失败/);
+      } else {
+        assert.ok(names(doc).includes('job-b-3.wav'));
+        assert.ok(names(doc).every(name => name.startsWith('job-b-')));
+      }
+    }, { job: status(), rpc(method, params, fallback) {
+      if (method === 'scan') return { scan_id: scanId, phase: 'scanning' };
+      if (method === 'scan_status' && params.scan_id === 'scan-b') return snapshot(scanId, { dataset_dir: freshDir });
+      if (method === 'start') { newJob = true; return failure('TIMEOUT', '启动回执超时', true); }
+      if (method === 'status' && newJob) return status({ job_id: 'job_b', scan_id: scanId, phase, default_threshold: .72,
+        current_sample_name: phase === 'running' ? currentSample : null,
+        ...(retry && phase === 'running' ? { completed_samples: 6, failed_samples: 0, pending_samples: 2 }
+          : retry ? { succeeded_samples: 7, failed_samples: 0 } : {}) });
+      if (method === 'results' && params.job_id === 'job_b') return params.offset === 0 ? firstPage.promise : paged(nextRows, params.offset);
+      return fallback(method, params);
+    } });
+  });
+}
+
+test('lost start ACK with no new job keeps the earlier results and its manual threshold', async () => {
+  await mount(async ({ doc, open, click, field, input, calls, waitFor }) => {
+    await open();
+    await input(field('试算合格阈值数值'), '0.80');
+    await click(startLabel);
+    await waitFor(() => doc.querySelector('#evalPopulated'));
+    assert.equal(calls.filter(([m, p]) => m === 'status' && !p.job_id).length, 2);
+    assert.equal(field('试算合格阈值数值').value, '0.80');
+    assert.ok(names(doc).includes('motor-3.wav'));
+    assert.match(doc.body.textContent, /启动回执超时/);
+  }, { job: status(), rpc(method, params, fallback) {
+    if (method === 'start') return failure('TIMEOUT', '启动回执超时', true);
+    return fallback(method, params);
+  } });
+});
+
+test('restoring a scan keeps CSV and Retry Failed usable when preview paging fails', async () => {
+  const warningPage = deferred();
+  let attempts = 0;
+  await mount(async ({ doc, open, click, button, field, calls, waitFor }) => {
+    await open();
+    await waitFor(() => doc.querySelector('#evalPopulated'));
+    assert.equal(field(folderLabel).value, dir);
+    assert.equal(button('⬇ 导出明细 CSV').disabled, false);
+    assert.equal(button('重试失败项').disabled, false);
+    await React.act(async () => warningPage.resolve(failure('BACKEND_BUSY', '预览暂不可用')));
+    assert.match(doc.querySelector('[role="alert"]')?.textContent ?? '', /预览暂不可用/);
+    assert.equal(button('重试失败项').disabled, false);
+    await click('⬇ 导出明细 CSV');
+    assert.deepEqual(calls.find(([m]) => m === 'save_csv')[1], { job_id: 'job-1', threshold: .65, exclude_notlabel: true });
+    assert.equal(button('重试加载预览').disabled, false);
+    await click('重试加载预览');
+    assert.doesNotMatch(doc.body.textContent, /预览暂不可用/);
+    assert.equal(attempts, 2);
+    assert.equal(calls.filter(([m]) => m === 'scan_status').length, 1);
+    assert.equal(calls.filter(([m]) => m === 'scan').length, 0);
+  }, { job: status(), rpc(method, params, fallback) {
+    if (method === 'scan_status') return snapshot(params.scan_id, { exclude_notlabel: true });
+    if (method === 'scan_rows' && params.kind === 'warnings' && ++attempts === 1) return warningPage.promise;
+    if (method === 'save_csv') return { canceled: true };
+    return fallback(method, params);
+  } });
+});
+
+test('a fresh ready scan survives failed initial and later preview pages, with page-only retries', async () => {
+  const failedOffsets = new Set();
+  await mount(async ({ doc, open, click, button, calls }) => {
+    await open();
+    await click('选择测试集目录并扫描');
+    assert.match(doc.querySelector('#evalPreview')?.textContent ?? '', /OK 标注样本/);
+    assert.match(doc.body.textContent, /预览暂不可用/);
+    assert.equal(button(startLabel).disabled, false);
+    await click('重试加载预览');
+    const pairing = doc.querySelector('#evalPreview table');
+    assert.match(pairing.textContent, /motor-1/);
+    await click('下一页', pairing.parentElement.parentElement);
+    assert.match(pairing.textContent, /motor-1/);
+    assert.match(doc.body.textContent, /预览暂不可用/);
+    await click('重试加载预览');
+    assert.match(pairing.textContent, /motor-5/);
+    assert.doesNotMatch(doc.body.textContent, /预览暂不可用/);
+    assert.equal(button(startLabel).disabled, false);
+    assert.equal(calls.filter(([m]) => m === 'scan_status').length, 1);
+    assert.deepEqual(calls.filter(([m, p]) => m === 'scan_rows' && p.kind === 'samples').map(([, p]) => p.offset), [0, 0, 4, 4]);
+  }, { rpc(method, params, fallback) {
+    if (method === 'scan_rows' && params.kind === 'samples' && !failedOffsets.has(params.offset)) {
+      failedOffsets.add(params.offset);
+      return failure('BACKEND_BUSY', '预览暂不可用');
+    }
+    return fallback(method, params);
+  } });
+});
+
+test('App disables dataset Start and Play for an armed but idle PLC and unlocks them after disarm', async () => {
+  let armed = true;
+  await mount(async ({ doc, open, click, button, input, waitFor, calls }) => {
+    const form = doc.querySelector('.login-card');
+    await input(form.querySelector('select'), '管理员');
+    const [username, password] = form.querySelectorAll('input');
+    await input(username, 'admin');
+    await input(password, 'test-password');
+    await click(/登\s*录/, form);
+    await waitFor(() => doc.querySelector('[aria-label="PLC 监听状态"]')?.textContent.includes('已连接'));
+    await click('AI管理', doc.querySelector('.legacy-nav'));
+    await open();
+    await waitFor(() => doc.querySelector('#evalPopulated'));
+    assert.equal(button(startLabel).disabled, true);
+    assert.equal(button('▶ 试听').disabled, true);
+    assert.equal(calls.some(([m]) => m === 'start' || m === 'play_sample'), false);
+    await click('断开连接');
+    await waitFor(() => !button(startLabel).disabled);
+    assert.equal(button('▶ 试听').disabled, false);
+  }, { app: true, job: status(), invoke(method, params, fallback) {
+    if (method === 'system.status') return { database: { ready: true, schema: 'develop' }, recording: { phase: 'idle' },
+      capabilities: { ai_dataset_eval: true, develop_factory: true } };
+    if (method === 'auth.login') return { username: 'admin', role: '管理员' };
+    if (method === 'develop.factory_disarm') { assert.deepEqual(params, { arm_id: 'arm-1' }); armed = false; }
+    if (method === 'develop.factory_status' || method === 'develop.factory_disarm') return armed
+      ? { phase: 'armed', arm_id: 'arm-1', can_disarm: true, stations: [{ config_id: configId, plc_id: '4', phase: 'ready', run_phase: null }] }
+      : { phase: 'idle', arm_id: null, can_disarm: false, stations: [] };
+    return fallback(method);
   } });
 });

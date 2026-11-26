@@ -601,7 +601,7 @@ function App() {
           canWrite={recordingIdle(operationalStatus) && !factoryLocked} leaveGuard={aiLeaveGuard} onDialogChange={onConfigDialogChange} onUncertain={warnAboutAiRegistry}
           datasetEvalSupported={status?.capabilities?.ai_dataset_eval === true}
           canDatasetEval={maintenanceRole && !loggingOut && status?.database?.ready === true}
-          captureActive={developPlcCaptureActive || developCaptureSession.anyActive || !recordingIdle(operationalStatus)} />}
+          captureActive={developPlcCaptureActive || developCaptureSession.anyActive || !recordingIdle(operationalStatus) || factoryLocked} />}
       </main>
       {develop
         ? <footer className="industrial-statusbar" aria-label="系统状态栏">
