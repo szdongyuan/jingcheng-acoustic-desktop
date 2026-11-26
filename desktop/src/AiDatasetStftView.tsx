@@ -1,7 +1,7 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { errorMessage } from './backend';
 import {
-  count, errorRow, filterAndSortSamples, isId, predictSample, record, sampleOutcome,
+  count, errorRow, filterAndSortSamples, formatThreshold, isId, predictSample, record, sampleOutcome,
   type AnalysisWindow, type DatasetPlaybackStatus, type EvalSampleResult, type Outcome, type PlaybackTiming, type StftPayload,
 } from './aiDatasetEvalData';
 import type { DatasetEvalTransport } from './AiDatasetEvalTab';
@@ -11,13 +11,14 @@ type StftRequest = Selection & { retryId?: string };
 type GridResult = { data: StftPayload } | { error: string; retryId?: string };
 type Palette = 'viridis' | 'inferno';
 const maxCachedGrids = 32;
+const queuePageSize = 40;
 const selectionKey = ({ sample_id, channel_index }: Selection) => `${sample_id}:${channel_index}`;
 const verdict: Record<Outcome, [string, string]> = {
   NG_to_OK: ['漏检 NG→OK', 'ng'], OK_to_NG: ['误杀 OK→NG', 'warning'], FAILED: ['失败', 'ng'], PENDING: ['待运行', 'neutral'],
   TP_OK: ['一致', 'ok'], TN_NG: ['一致', 'ok'], NOTLABEL_as_OK: ['未标注', 'neutral'], NOTLABEL_as_NG: ['未标注 · 待复核', 'info'],
 };
 const labelTone = (label: string) => label === 'OK' ? 'ok' : label === 'NG' || label === 'FAILED' ? 'ng' : 'neutral';
-const scoreText = ({ score }: EvalSampleResult) => score === null ? '—' : score.toFixed(2);
+const scoreText = ({ score }: EvalSampleResult) => score === null ? '—' : formatThreshold(score);
 const finite = (value: unknown): value is number => typeof value === 'number' && Number.isFinite(value);
 const invalidStft = () => new Error('STFT 后端回执无效。');
 
@@ -43,6 +44,46 @@ function SampleBadges({ row, threshold }: { row: EvalSampleResult; threshold: nu
   </>;
 }
 
+const StftQueue = memo(function StftQueue({ queue, index, threshold, showAll, setShowAll, pick }: {
+  queue: EvalSampleResult[]; index: number; threshold: number; showAll: boolean; setShowAll: (value: boolean) => void; pick: (id: number) => void;
+}) {
+  const list = useRef<HTMLDivElement>(null);
+  const current = useRef<HTMLButtonElement>(null);
+  const page = Math.floor(index / queuePageSize);
+  const offset = page * queuePageSize;
+  const pageCount = Math.ceil(queue.length / queuePageSize);
+
+  useLayoutEffect(() => {
+    if (!list.current || !current.current) return;
+    const viewport = list.current.getBoundingClientRect(), row = current.current.getBoundingClientRect();
+    // Scroll only the sidebar, not the workspace, when the selection moves outside its viewport.
+    if (row.top < viewport.top) list.current.scrollTop += row.top - viewport.top;
+    else if (row.bottom > viewport.bottom) list.current.scrollTop += row.bottom - viewport.bottom;
+  }, [queue, index]);
+
+  return <aside className="ai-eval-box ai-eval-stft-sidebar">
+    <h3>待排查样本队列 ({queue.length})</h3>
+    <select aria-label="样本队列筛选" value={showAll ? 'all' : 'misclassified'} onChange={e => setShowAll(e.target.value === 'all')}>
+      <option value="misclassified">只看错判</option><option value="all">全部样本</option>
+    </select>
+    <div className="ai-eval-inline">
+      <button type="button" className="secondary compact" disabled={index === 0} onClick={() => pick(queue[index - 1].sample_id)}>← 上一条</button>
+      <button type="button" className="secondary compact" disabled={index + 1 >= queue.length} onClick={() => pick(queue[index + 1].sample_id)}>下一条 →</button>
+    </div>
+    <div className="ai-eval-stft-queue" ref={list}>{queue.slice(offset, offset + queuePageSize).map((row, i) => {
+      const selected = i + offset === index;
+      return <button key={row.sample_id} type="button" aria-current={selected || undefined} ref={selected ? current : undefined}
+        onClick={() => pick(row.sample_id)}><strong>{row.name}</strong><span className="ai-eval-inline"><SampleBadges row={row} threshold={threshold} />
+          <span>{scoreText(row)}</span></span></button>;
+    })}</div>
+    {pageCount > 1 && <div className="ai-eval-pager" role="group" aria-label="样本队列分页">
+      <button type="button" className="secondary compact" disabled={page === 0} onClick={() => pick(queue[offset - queuePageSize].sample_id)}>‹ 上页</button>
+      <span>第 {page + 1} / {pageCount} 页</span>
+      <button type="button" className="secondary compact" disabled={page + 1 >= pageCount} onClick={() => pick(queue[offset + queuePageSize].sample_id)}>下页 ›</button>
+    </div>}
+  </aside>;
+});
+
 export function AiDatasetStftView({ active, canEval, jobId, results, trialThreshold, sampleId, selectSample, showAll, setShowAll,
   playback, playbackActive, playDisabled, stopDisabled, play, stop, openExport, transport: { rpc, poll } }: {
   active: boolean; canEval: boolean; jobId: string; results: EvalSampleResult[]; trialThreshold: number;
@@ -55,7 +96,7 @@ export function AiDatasetStftView({ active, canEval, jobId, results, trialThresh
   const [cache, setCache] = useState(() => new Map<string, GridResult>());
   const [request, setRequest] = useState<StftRequest | null>(null);
   const queue = useMemo(() => filterAndSortSamples(results, trialThreshold, showAll ? 'all' : 'misclassified', 'severity'), [results, trialThreshold, showAll]);
-  const index = Math.max(0, queue.findIndex(row => row.sample_id === sampleId));
+  const index = useMemo(() => Math.max(0, queue.findIndex(row => row.sample_id === sampleId)), [queue, sampleId]);
   const sample = queue[index];
   const selectedId = sample?.sample_id;
   const channelIndex = channel && channel.sample_id === selectedId ? channel.channel_index : sample?.channel_mapping.mapped_channels[0]?.source_channel_index ?? 0;
@@ -110,28 +151,16 @@ export function AiDatasetStftView({ active, canEval, jobId, results, trialThresh
     });
   }, [canEval, jobId, request, rpc, poll]);
 
+  const pick = useCallback((id: number) => { selectSample(id); setChannel(null); }, [selectSample]);
   if (!active) return null;
-  const pick = (id: number) => { selectSample(id); setChannel(null); };
   const window = sample?.window;
   return <section id="evalStft" className="ai-eval-stft-layout" aria-label="STFT 时频排查" data-sample-id={selectedId}>
-    <aside className="ai-eval-box ai-eval-stft-sidebar">
-      <h3>待排查样本队列 ({queue.length})</h3>
-      <select aria-label="样本队列筛选" value={showAll ? 'all' : 'misclassified'} onChange={e => setShowAll(e.target.value === 'all')}>
-        <option value="misclassified">只看错判</option><option value="all">全部样本</option>
-      </select>
-      <div className="ai-eval-inline">
-        <button type="button" className="secondary compact" disabled={index === 0} onClick={() => pick(queue[index - 1].sample_id)}>← 上一条</button>
-        <button type="button" className="secondary compact" disabled={index + 1 >= queue.length} onClick={() => pick(queue[index + 1].sample_id)}>下一条 →</button>
-      </div>
-      <div className="ai-eval-stft-queue">{queue.map(row => <button key={row.sample_id} type="button" aria-current={row === sample || undefined}
-        onClick={() => pick(row.sample_id)}><strong>{row.name}</strong><span className="ai-eval-inline"><SampleBadges row={row} threshold={trialThreshold} />
-          <span>{scoreText(row)}</span></span></button>)}</div>
-    </aside>
+    <StftQueue queue={queue} index={index} threshold={trialThreshold} showAll={showAll} setShowAll={setShowAll} pick={pick} />
     <div className="ai-eval-box ai-eval-stft-main">
       {sample ? <>
         <header className="ai-eval-stack">
           <div className="ai-eval-line"><div className="ai-eval-inline"><h3>{sample.name}</h3><SampleBadges row={sample} threshold={trialThreshold} /></div>
-            <strong className="ai-eval-stft-score">分数：{scoreText(sample)} / 阈值 {trialThreshold.toFixed(2)}</strong></div>
+            <strong className="ai-eval-stft-score">分数：{scoreText(sample)} / 阈值 {formatThreshold(trialThreshold)}</strong></div>
           <div className="ai-eval-stft-paths">来源：{sample.source_files.join(' · ')}{sample.source_files_truncated && `（仅显示 ${sample.source_files.length} / ${sample.source_file_count} 条）`}</div>
           <div>分析窗：{window ? `${window.window_start_sec.toFixed(3)} s – ${window.window_end_sec.toFixed(3)} s（${(window.effective_window_duration_ms / 1000).toFixed(3)} s）` : '—'} · 采样率 {sample.sample_rate_hz.toLocaleString('en-US')} Hz</div>
         </header>
@@ -152,7 +181,7 @@ export function AiDatasetStftView({ active, canEval, jobId, results, trialThresh
           </div>
         </div>
         {loaded && 'data' in loaded ? <Spectrogram key={key} grid={loaded.data} palette={palette} window={window ?? null}
-          playhead={playingHere ? playbackSeconds(playback.timing) : null} /> : loaded ? <div className="ai-eval-banner ai-eval-error" role="alert">
+          playhead={playingHere && playback?.phase === 'playing' ? playbackSeconds(playback.timing) : null} /> : loaded ? <div className="ai-eval-banner ai-eval-error" role="alert">
             <span>STFT 加载失败：{loaded.error}</span><button type="button" className="secondary compact" disabled={!canEval || !!request} onClick={() => {
               setCache(prev => { const next = new Map(prev); next.delete(key!); return next; });
               setRequest({ sample_id: sample.sample_id, channel_index: channelIndex, retryId: loaded.retryId });
@@ -180,7 +209,9 @@ const palettes = {
 };
 const edges = (centers: number[], end: number) => [0, ...centers.slice(1).map((n, i) => centers[i] + (n - centers[i]) / 2), end];
 
-function Spectrogram({ grid, palette, window, playhead }: { grid: StftPayload; palette: Palette; window: AnalysisWindow | null; playhead: number | null }) {
+const Spectrogram = memo(function Spectrogram({ grid, palette, window, playhead }: {
+  grid: StftPayload; palette: Palette; window: AnalysisWindow | null; playhead: number | null;
+}) {
   const canvas = useRef<HTMLCanvasElement>(null);
   const [hover, setHover] = useState<{ t: number; f: number } | null>(null);
   const { times, frequencies, levels_db, duration_sec } = grid;
@@ -214,14 +245,15 @@ function Spectrogram({ grid, palette, window, playhead }: { grid: StftPayload; p
       ctx.stroke(); ctx.setLineDash([]);
     }
   }, [levels_db, x, y, window, duration_sec, minDb, maxDb, palette]);
+  const surface = useMemo(() => <canvas ref={canvas} width={width} height={height} role="img" aria-label="STFT 时频图" onMouseMove={e => {
+    const bounds = e.currentTarget.getBoundingClientRect();
+    const px = width * (e.clientX - bounds.left) / bounds.width, py = height * (e.clientY - bounds.top) / bounds.height;
+    const t = x.findIndex(edge => edge > px) - 1, f = y.findIndex(edge => edge < py) - 1;
+    setHover(t >= 0 && f >= 0 ? { t, f } : null);
+  }} onMouseLeave={() => setHover(null)} />, [x, y]);
   return <div className="ai-eval-stft-chart">
     <div className="ai-eval-stft-plot">
-      <canvas ref={canvas} width={width} height={height} role="img" aria-label="STFT 时频图" onMouseMove={e => {
-        const bounds = e.currentTarget.getBoundingClientRect();
-        const px = width * (e.clientX - bounds.left) / bounds.width, py = height * (e.clientY - bounds.top) / bounds.height;
-        const t = x.findIndex(edge => edge > px) - 1, f = y.findIndex(edge => edge < py) - 1;
-        setHover(t >= 0 && f >= 0 ? { t, f } : null);
-      }} onMouseLeave={() => setHover(null)} />
+      {surface}
       {playhead !== null && <span className="ai-eval-stft-playhead" role="img" aria-label={`播放位置 ${Number(playhead.toFixed(3))} s`}
         style={{ left: `min(${100 * Math.min(playhead / duration_sec, 1)}%, calc(100% - 2px))` }} />}
     </div>
@@ -231,4 +263,4 @@ function Spectrogram({ grid, palette, window, playhead }: { grid: StftPayload; p
       <span>频率 0 – {nyquist} Hz · 色阶 {minDb} – {maxDb} dB</span>
     </div>
   </div>;
-}
+});

@@ -3,7 +3,7 @@ import { errorMessage, invoke, invokeAiDatasetEval, type AiDatasetEvalMethod } f
 import { AiDatasetStftView } from './AiDatasetStftView';
 import { AiDatasetExportView } from './AiDatasetExportView';
 import {
-  computeEvalMetrics, computeScoreHistogram, count, diagnosticRow, filterAndSortSamples, isDatasetPlaybackStatus,
+  computeEvalMetrics, computeScoreHistogram, count, diagnosticRow, filterAndSortSamples, formatThreshold, isDatasetPlaybackStatus,
   isEvalJobStatus, isEvalSampleResult, isId, isJobPhase, isPlaybackIdentity, isProbability, isScanSample, isScanSnapshot,
   isText, predictSample, readEvalPage, record, sampleOutcome,
   type DatasetPlaybackStatus, type DiagnosticRow, type EvalConfig, type EvalFilter, type EvalJobStatus, type EvalPage,
@@ -577,7 +577,8 @@ export function AiDatasetEvalTab({ canDatasetEval, captureActive }: { canDataset
         playback={playback} playbackActive={playbackActive} playDisabled={playDisabled} stopDisabled={stopDisabled} play={playSample} stop={stopPlayback}
         openExport={() => setSubTab('export')} transport={transport} />
       <AiDatasetExportView key={`export:${job.job_id}`} active={subTab === 'export'} canEval={canDatasetEval} jobId={job.job_id} results={results}
-        trialThreshold={threshold} backToEval={() => setSubTab('eval')} backToStft={() => setSubTab('stft')} transport={transport} />
+        trialThreshold={threshold} excludeNotlabel={jobScan?.exclude_notlabel ?? false}
+        backToEval={() => setSubTab('eval')} backToStft={() => setSubTab('stft')} transport={transport} />
     </> : showPreview ? <ScanPreview scan={scan} preview={preview} start={() => start()} startDisabled={startDisabled} paging={paging} changePage={changePreviewPage} />
     : job && !scanning ? <div className="ai-eval-box" role="status">正在读取推理结果…</div>
     : !scanning && <div id="evalEmpty" className="ai-eval-box ai-eval-empty">
@@ -642,7 +643,6 @@ function formatTime(ms: number) {
   const seconds = Math.floor(ms / 1000);
   return `${String(Math.floor(seconds / 60)).padStart(2, '0')}:${String(seconds % 60).padStart(2, '0')}`;
 }
-const formatThreshold = (n: number) => Number(n.toFixed(2)) === n ? n.toFixed(2) : String(n);
 const percent = (n: number | null) => n === null ? '—' : `${(n * 100).toFixed(1)}%`;
 
 function StatCard({ label, value, children, tone, onClick }: { label: string; value: ReactNode; children: ReactNode; tone?: string; onClick?: () => void }) {

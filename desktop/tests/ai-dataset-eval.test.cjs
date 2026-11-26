@@ -527,15 +527,16 @@ test('STFT retries a network read with the known task ID instead of starting bus
   } });
 });
 
-test('STFT playhead requires a matching job, sample and channel, an active phase and valid timing', async () => {
+test('STFT playhead requires a matching job, sample and channel, the playing phase and valid timing', async () => {
   const selection = { job_id: 'job-1', sample_id: 3, channel_index: 0 };
   const timing = { source_sample_rate: 8000, device_sample_rate: 48000, source_frames: '80000', device_frames: '480000', copied_device_frames: '120000' };
   const playing = { playback_id: 'playing', ...selection, phase: 'playing', message: null, timing };
   let playback = { ...playing, job_id: 'other' };
-  await mount(async ({ doc, open, click, calls, waitFor, field, input }) => {
+  await mount(async ({ doc, open, click, calls, waitFor, field, input, draws, button }) => {
     await open();
     await click('STFT 时频排查');
-    const cursor = () => doc.querySelector('.ai-eval-stft-playhead');
+    const view = doc.querySelector('#evalStft');
+    const cursor = () => view.querySelector('.ai-eval-stft-playhead');
     assert.equal(cursor(), null);
     const changePlayback = async next => {
       const before = calls.filter(([m]) => m === 'playback_status').length;
@@ -547,14 +548,23 @@ test('STFT playhead requires a matching job, sample and channel, an active phase
       await changePlayback(next);
       assert.equal(cursor(), null);
     }
-    for (const phase of ['starting', 'playing', 'stopping']) {
-      await changePlayback({ ...playing, phase });
-      assert.match(cursor().getAttribute('aria-label'), /2\.5 s/);
-    }
+    await changePlayback({ ...playing, phase: 'starting' });
+    assert.ok(!cursor(), 'starting with timing does not display a playhead');
+    assert.equal(button('■ 停止试听', view).disabled, false, 'starting is still stoppable');
+    await changePlayback(playing);
+    assert.match(cursor().getAttribute('aria-label'), /2\.5 s/);
+    const cellsDrawn = () => draws.filter(([op, ...args]) => op === 'fillRect' && args.at(-1) === stftCanvas).length;
+    const before = cellsDrawn();
+    await changePlayback({ ...playing, timing: { ...timing, copied_device_frames: '144000' } });
+    assert.match(cursor().getAttribute('aria-label'), /3 s/);
+    assert.equal(cellsDrawn(), before, 'playback ticks do not repaint the spectrogram');
     await input(field('显示与试听通道'), '1');
     assert.equal(cursor(), null);
     await input(field('显示与试听通道'), '0');
     assert.ok(cursor());
+    await changePlayback({ ...playing, phase: 'stopping' });
+    assert.ok(!cursor(), 'stopping with timing does not display a playhead');
+    assert.equal(button('■ 停止试听', view).disabled, true);
     await changePlayback({ ...playing, phase: 'completed' });
     assert.equal(cursor(), null);
   }, { job: status(), rpc(method, params, fallback) {
@@ -562,6 +572,71 @@ test('STFT playhead requires a matching job, sample and channel, an active phase
     if (method === 'playback_status') return playback;
     if (method === 'stft_start') return { stft_id: String(params.channel_index), phase: 'running' };
     if (method === 'stft_status') return stftDone(params.stft_id, { ...selection, channel_index: Number(params.stft_id) });
+    return fallback(method, params);
+  } });
+});
+
+test('STFT queue renders at most 40 items and follows the selected sample across page boundaries', async () => {
+  const largeRows = Array.from({ length: 125 }, (_, i) => sample(i + 1, 'OK', .1, { name: `motor-${String(i + 1).padStart(3, '0')}.wav` }));
+  const largeSummary = { ...summary, total_samples: 125, ok_samples: 125, ng_samples: 0, notlabel_samples: 0, single_channel_samples: 125 };
+  let selection;
+  await mount(async ({ doc, open, click, button }) => {
+    await open();
+    await click('STFT 时频排查');
+    const view = doc.querySelector('#evalStft');
+    const queue = view.querySelector('.ai-eval-stft-queue');
+    const active = () => queue.querySelector('[aria-current="true"] strong')?.textContent;
+    assert.ok(queue.querySelectorAll('button').length <= 40, 'the full 125-row queue must not be rendered');
+    assert.match(view.textContent, /第 1 \/ 4 页/);
+    await click(/^motor-040\.wav/, queue);
+    assert.equal(active(), 'motor-040.wav');
+    await click('下一条 →', view);
+    assert.match(view.textContent, /第 2 \/ 4 页/);
+    assert.equal(active(), 'motor-041.wav');
+    assert.equal(view.querySelector('header h3').textContent, active());
+    assert.ok(queue.querySelectorAll('button').length <= 40);
+    await click('← 上一条', view);
+    assert.match(view.textContent, /第 1 \/ 4 页/);
+    assert.equal(active(), 'motor-040.wav');
+    assert.equal(button('‹ 上页', view).disabled, true);
+    await click('下页 ›', view);
+    assert.equal(active(), 'motor-041.wav');
+    await click('‹ 上页', view);
+    assert.equal(active(), 'motor-001.wav');
+  }, { job: status({ total_samples: 125, completed_samples: 125, succeeded_samples: 125, failed_samples: 0, pending_samples: 0 }), rpc(method, params, fallback) {
+    if (method === 'results' || (method === 'scan_rows' && params.kind === 'samples')) return paged(largeRows, params.offset, 100);
+    if (method === 'scan_status') return snapshot(params.scan_id, { summary: largeSummary });
+    if (method === 'stft_start') { selection = params; return { stft_id: String(params.sample_id), phase: 'running' }; }
+    if (method === 'stft_status') return stftDone(params.stft_id, selection);
+    return fallback(method, params);
+  } });
+});
+
+test('STFT and export display the exact trial threshold used for a borderline verdict', async () => {
+  const borderlineRows = rows.map(row => row.sample_id === 2 ? { ...row, score: .652 } : row);
+  const selection = { job_id: 'job-1', sample_id: 2, channel_index: 0 };
+  await mount(async ({ doc, open, click, field, input, calls }) => {
+    await open();
+    assert.equal(doc.querySelector('tr[data-outcome="OK_to_NG"]'), null);
+    await input(field('试算合格阈值数值'), '0.654');
+    const borderline = [...doc.querySelectorAll('tr[data-outcome="OK_to_NG"]')].find(row => row.textContent.includes('motor-2.wav'));
+    assert.match(borderline.textContent, /0\.652.*预测 NG/);
+    await click('STFT', borderline);
+    const view = doc.querySelector('#evalStft');
+    assert.match(view.querySelector('header').textContent, /AI 判为 NG/);
+    assert.equal(view.querySelector('.ai-eval-stft-score').textContent, '分数：0.652 / 阈值 0.654');
+    await click('将该批错判导出音频 →', view);
+    assert.match(doc.querySelector('#evalExport').textContent, /当前导出将依据试算阈值 0\.654 自动筛选/);
+    assert.match(doc.querySelector('#evalExport pre').textContent, /OK_to_NG.*2 样本/);
+    await input(field('导出目标文件夹'), exportDir);
+    await click('开始导出错误音频');
+    assert.equal(calls.find(([m]) => m === 'export_errors')[1].threshold, .654);
+  }, { job: status(), rpc(method, params, fallback) {
+    if (method === 'results') return paged(borderlineRows, params.offset);
+    if (method === 'stft_start') return { stft_id: 'borderline', phase: 'running' };
+    if (method === 'stft_status') return stftDone(params.stft_id, selection);
+    if (method === 'export_errors') return { export_id: 'precise', phase: 'running' };
+    if (method === 'export_status') return exportDone('precise');
     return fallback(method, params);
   } });
 });
@@ -648,6 +723,80 @@ test('export conflict recommends a new folder, and retry after lost status or er
       return ++statusReads === 1 ? failure('IO_ERROR', '连接中断') : exportDone('2', exportDir, { error_count: 1 });
     }
     if (method === 'export_error_rows') return ++errorReads === 1 ? paged([], 0) : paged([{ path: 'lost.wav', message: '写入失败' }], 0);
+    return fallback(method, params);
+  } });
+});
+
+test('a lost export start ACK blocks a second copy until the target directory has been acknowledged', async () => {
+  let starts = 0;
+  await mount(async ({ doc, open, click, field, input, button, calls }) => {
+    await open();
+    await click('导出错误音频');
+    await input(field('导出目标文件夹'), exportDir);
+    await click('开始导出错误音频');
+    const view = doc.querySelector('#evalExport');
+    const warning = view.querySelector('[role="alert"]');
+    assert.match(warning.textContent, /无法确认导出是否已启动.*请先检查.*目标目录/);
+    assert.ok(warning.textContent.includes(exportDir));
+    await click('返回调整阈值');
+    await click('导出错误音频');
+    assert.equal([...doc.querySelectorAll('#evalExport button')].some(el => el.textContent === '重试导出'), false);
+    assert.equal(button('开始导出错误音频').disabled, true);
+    await click('开始导出错误音频');
+    assert.equal(starts, 1);
+    assert.equal(calls.some(([m]) => m === 'export_status'), false);
+    await click('已核对目标目录，解锁重新导出');
+    assert.equal(button('开始导出错误音频').disabled, false);
+    assert.equal(starts, 1, 'acknowledgement alone does not trigger a copy');
+    await click('开始导出错误音频');
+    assert.equal(starts, 2);
+    assert.match(doc.querySelector('#evalExport').textContent, /导出完成/);
+  }, { job: status(), rpc(method, params, fallback) {
+    if (method === 'export_errors') return ++starts === 1 ? failure('BRIDGE_UNCERTAIN', '启动回执丢失', true) : { export_id: 'confirmed', phase: 'running' };
+    if (method === 'export_status') return exportDone('confirmed');
+    return fallback(method, params);
+  } });
+});
+
+test('export labels an excluded NOTLABEL cohort as unrun and omits it from the request', async () => {
+  const labeledRows = rows.filter(row => row.true_label !== 'NOTLABEL').map((row, i) => ({ ...row, sample_id: i + 1 }));
+  const labeledSummary = { ...summary, total_samples: 6, notlabel_samples: 0, single_channel_samples: 6, excluded_notlabel_samples: 2, excluded_notlabel_files: 2 };
+  await mount(async ({ doc, open, click, field, input, calls }) => {
+    await open();
+    await click('导出错误音频');
+    const view = doc.querySelector('#evalExport');
+    const notlabel = field('NOTLABEL 预测为 NG');
+    assert.equal(notlabel.disabled, true);
+    assert.equal(notlabel.checked, false);
+    assert.match(notlabel.labels[0].textContent, /已排除（未推理）/);
+    assert.doesNotMatch(view.querySelector('pre').textContent, /NOTLABEL_as_NG/);
+    await React.act(async () => notlabel.click());
+    await input(field('导出目标文件夹'), exportDir);
+    await click('开始导出错误音频');
+    assert.deepEqual(calls.find(([m]) => m === 'export_errors')[1].categories, ['NG_to_OK', 'OK_to_NG']);
+  }, { job: status({ total_samples: 6, completed_samples: 5, succeeded_samples: 4 }), rpc(method, params, fallback) {
+    if (method === 'results' || (method === 'scan_rows' && params.kind === 'samples')) return paged(labeledRows, params.offset);
+    if (method === 'scan_status') return snapshot(params.scan_id, { exclude_notlabel: true, summary: labeledSummary });
+    if (method === 'export_errors') return { export_id: 'labeled', phase: 'running' };
+    if (method === 'export_status') return exportDone('labeled');
+    return fallback(method, params);
+  } });
+});
+
+test('export keeps a zero-count NOTLABEL category selectable when it was not excluded', async () => {
+  const allPredictOkRows = rows.map(row => row.true_label === 'NOTLABEL' ? { ...row, score: .9 } : row);
+  await mount(async ({ doc, open, click, field }) => {
+    await open();
+    await click('导出错误音频');
+    const notlabel = field('NOTLABEL 预测为 NG');
+    assert.equal(notlabel.disabled, false);
+    assert.match(notlabel.labels[0].textContent, /0 样本 \/ 0 文件/);
+    assert.doesNotMatch(notlabel.labels[0].textContent, /已排除/);
+    await React.act(async () => notlabel.click());
+    assert.equal(notlabel.checked, true);
+    assert.doesNotMatch(doc.querySelector('#evalExport pre').textContent, /NOTLABEL_as_NG/);
+  }, { job: status(), rpc(method, params, fallback) {
+    if (method === 'results') return paged(allPredictOkRows, params.offset);
     return fallback(method, params);
   } });
 });

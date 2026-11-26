@@ -66,6 +66,11 @@ export type DatasetPlaybackStatus = (PlaybackIdentity & {
   phase: 'starting' | 'playing' | 'stopping' | 'completed' | 'stopped' | 'failed'; message: string | null; timing: PlaybackTiming | null;
 }) | { phase: 'idle'; playback_id: null; job_id: null; sample_id: null; channel_index: null; message: null; timing: null };
 
+export function formatThreshold(value: number): string {
+  const fixed = value.toFixed(2);
+  return Number(fixed) === value ? fixed : String(value);
+}
+
 export function isProbability(value: unknown): value is number {
   return typeof value === 'number' && value >= 0 && value <= 1;
 }
