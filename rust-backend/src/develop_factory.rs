@@ -1492,6 +1492,8 @@ mod tests {
 
         let data = tempfile::tempdir().unwrap();
         let conn = protocol_fixture(data.path(), &[(1, 11, 7)]);
+        // The TIA Portal model string has room for its entire live capacity.
+        conn.execute("UPDATE plc_field_offset_table SET product_model_offset='160.0'", []).unwrap();
         let mut contract = loopback_output_contract();
         contract.declared.input_sn_capacity = Some(16);
         let stations = StationPlanSet::load(&conn, &data.path().join("develop_cpal_bindings.db"), &[StationSelection {
@@ -1507,7 +1509,7 @@ mod tests {
             (3, start, true, false), (4, start, false, true),
         ] {
             let mut io = ResetIo {
-                inner: MockOverlapIo { db_bytes: [(0, before), (8, 15), (40, 254), (112, 15)].into() },
+                inner: MockOverlapIo { db_bytes: [(0, before), (8, 15), (160, 254), (112, 15)].into() },
                 refused,
             };
             let trigger = DetectedTrigger {

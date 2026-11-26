@@ -934,9 +934,16 @@ test('commissioning displays and edits a stored registry larger than the arm gro
   const [station] = document.stations;
   document.stations = Array.from({ length: 256 }, (_, index) => ({
     ...station, config_id: String(index + 1), plc_id: String(index + 10 + (index < 7 ? 1 : 0)),
-    protocol_reference: 'Site protocol '.repeat(5).trim(),
+    config_generation: (index + 1).toString(16).padStart(32, '0'),
+    protocol_reference: 'Site protocol '.repeat(6) + 'v5 rev',
+    error_encoding: { kind: 's7_string', capacity: 8 },
   }));
-  await mount(commissioning(), { invoke: async method => {
+  let draft;
+  await mount(commissioning(), { invoke: async (method, params) => {
+    if (method === 'develop.factory_protocol_draft') {
+      draft = params.document;
+      throw new Error('fixture ends after draft submission');
+    }
     assert.equal(method, 'develop.factory_protocol_status');
     return { installed: true, path: 'develop_plc_protocols.json', sha256: 'a'.repeat(64), document };
   } }, async doc => {
@@ -947,10 +954,15 @@ test('commissioning displays and edits a stored registry larger than the arm gro
     assert.match(registered.textContent, /配置 8 · PLC 17/);
     assert.match(registered.textContent, /配置 256 · PLC 265/);
     await click(control(modal, '更新现场协议'));
-    const source = modal.querySelector('textarea').value;
-    assert.ok(Buffer.byteLength(source) <= 128 * 1024, 'the prefilled document must fit the draft input');
+    const editor = modal.querySelector('textarea');
+    const source = editor.value;
+    assert.equal(editor.maxLength, 512 * 1024);
+    assert.ok(Buffer.byteLength(source) > 128 * 1024 && Buffer.byteLength(source) <= 512 * 1024,
+      'the full pretty-printed document must fit the draft input');
     const editable = JSON.parse(source);
     assert.deepEqual(editable.stations, document.stations.map(({ layout_sha256, ...wire }) => wire));
+    await click(control(modal, '生成只读预览'));
+    assert.deepEqual(draft, editable);
   });
 });
 

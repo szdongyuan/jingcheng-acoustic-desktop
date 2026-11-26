@@ -17,7 +17,7 @@ use crate::develop_plc_trigger_input::FrozenPlcInput;
 use crate::plc_transport::PlcTransport;
 
 use crate::develop_plc_layout::{
-    check_torque_overlap, fits_db, overlaps, start_bit_range, INPUT_MODEL_READ_BYTES,
+    check_torque_overlap, fits_db, overlaps, start_bit_range, torque_range, INPUT_MODEL_READ_BYTES,
     INPUT_SN_READ_BYTES, MAX_DB_BYTE, OUTPUT_SN_NEEDS_INPUT,
 };
 pub(crate) use crate::develop_plc_layout::{DeclaredOutputContract, ErrorEncoding};
@@ -451,12 +451,24 @@ impl FrozenPlcOutput {
             let [max, len] = bytes.as_slice() else {
                 return Err(format!("PLC {:?} STRING 头长度不符：需要 2 字节，实际 {} 字节", header.field, bytes.len()));
             };
-            let valid_capacity = match header.field {
-                Field::InputSn | Field::InputModel => (1..=254).contains(max),
-                _ => *max == header.capacity,
-            };
+            let is_input = matches!(header.field, Field::InputSn | Field::InputModel);
+            let valid_capacity = if is_input { (1..=254).contains(max) } else { *max == header.capacity };
             if !valid_capacity || len > max {
                 return Err(format!("PLC {:?} STRING 容量或长度不符：实际 [{max}, {len}]，声明容量 {}", header.field, header.capacity));
+            }
+            if is_input {
+                let live_range = Address::String { byte: header.byte, capacity: *max }.bits();
+                if !fits_db(&live_range) {
+                    return Err(format!("PLC {:?} STRING 实际容量 {max} 超出 DB 范围", header.field));
+                }
+                if let Some(other) = self.mappings.iter().find(|mapping| {
+                    mapping.field != header.field && overlaps(&live_range, &mapping.address.bits())
+                }) {
+                    return Err(format!("PLC {:?} STRING 实际容量 {max} 与其他字段 {:?} 重叠", header.field, other.field));
+                }
+                if self.station.torque_offset().and_then(torque_range).is_some_and(|range| overlaps(&live_range, &range)) {
+                    return Err(format!("PLC {:?} STRING 实际容量 {max} 与扭矩字段重叠", header.field));
+                }
             }
         }
         Ok(())
@@ -1299,25 +1311,52 @@ mod tests {
     }
 
     #[test]
+    fn live_input_string_capacity_rejects_mapped_overlaps_torque_and_db_overflow() {
+        for (byte, torque, conflict) in [
+            (32, false, "Error"),
+            (160, true, "扭矩"),
+            (MAX_DB_BYTE - 37, false, "超出 DB 范围"),
+        ] {
+            let db = fixture();
+            db.execute(
+                "UPDATE plc_field_offset_table SET product_model_offset=?1, current_value_offset=NULL",
+                [byte.to_string()],
+            ).unwrap();
+            if torque {
+                db.execute_batch("CREATE TABLE plc_torque_config_table(plc_id INTEGER, torque_offset TEXT, enabled INTEGER);
+                    INSERT INTO plc_torque_config_table VALUES(11,'200',1);").unwrap();
+            }
+            let plan = load(&db, contract()).unwrap();
+            let mut io = Memory { headers: BTreeMap::from([
+                (4, vec![16, 0]), (byte, vec![254, 3]), (84, vec![15, 0]),
+            ]) };
+            let error = plan.check_string_headers(&mut io).unwrap_err();
+            assert!(error.contains("InputModel") && error.contains("254") && error.contains(conflict), "{error}");
+        }
+    }
+
+    #[test]
     fn headers_require_exact_declared_capacities_without_any_write() {
         let db = fixture();
-        db.execute("UPDATE plc_field_offset_table SET res_product_model_offset='160.0'", []).unwrap();
+        db.execute("UPDATE plc_field_offset_table SET res_product_model_offset='160.0', product_model_offset='208.0'", []).unwrap();
         let mut declared = contract();
         declared.input_sn_capacity = Some(16);
         declared.output_model_capacity = Some(36);
         declared.error_encoding = ErrorEncoding::S7String { capacity: 6 };
         let plan = load(&db, declared).unwrap();
         let valid = BTreeMap::from([
-            (4, vec![15, 0]), (32, vec![254, 3]), (72, vec![6, 0]),
+            (4, vec![15, 0]), (208, vec![254, 3]), (72, vec![6, 0]),
             (84, vec![15, 0]), (160, vec![36, 0]),
         ]);
         let mut io = Memory { headers: valid.clone() };
         plan.check_string_headers(&mut io).unwrap();
+        io.headers.insert(4, vec![17, 0]);
+        plan.check_string_headers(&mut io).unwrap();
         for (address, field, capacity, actual) in [
             (4, "InputSn", 16, vec![0, 0]),
-            (32, "InputModel", 36, vec![255, 1]),
-            (32, "InputModel", 36, vec![36, 37]),
-            (32, "InputModel", 36, vec![36]),
+            (208, "InputModel", 36, vec![255, 1]),
+            (208, "InputModel", 36, vec![36, 37]),
+            (208, "InputModel", 36, vec![36]),
             (72, "Error", 6, vec![7, 0]),
             (84, "OutputSn", 15, vec![16, 0]),
             (84, "OutputSn", 15, vec![15, 16]),

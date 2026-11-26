@@ -17,7 +17,10 @@ use std::{
     path::Path,
 };
 
-use jingchen_backend::{anchored_wav::AnchoredDirectory, config_id_history::is_generation};
+use jingchen_backend::{
+    anchored_wav::AnchoredDirectory,
+    config_id_history::{is_generation, ConfigIdHistory},
+};
 use serde_json::{json, Value};
 use rusqlite::{Connection, Transaction};
 use sha2::{Digest, Sha256};
@@ -204,12 +207,22 @@ impl ProtocolRegistry {
             // the group currently arming. Preserve the original digest and revision.
             let unchanged = load_protocol_group(&conn, &binding_path, &existing, std::slice::from_ref(old))
                 .and_then(|(plans, expected)| compare_frozen(&expected, &plans));
-            if unchanged.is_ok() {
-                if stations.len() == MAX_ENTRIES {
-                    return Err(invalid(format!("PLC 协议最多可登记 {MAX_ENTRIES} 个工位，请先核对已登记的工位")));
-                }
-                stations.push(installed["stations"][index].clone());
+            let entry = if unchanged.is_ok() {
+                installed["stations"][index].clone()
+            } else {
+                // Drop only deleted configurations. A stale layout or generation
+                // must not erase the commissioned contract of a saved station.
+                let Some(saved) = current_saved_station(&conn, old.config_id)? else {
+                    continue;
+                };
+                let document = derive_requested(&conn, &[saved], &existing, revision)?;
+                let mut updated = draft(&conn, data, document)?;
+                updated["stations"][0].take()
+            };
+            if stations.len() == MAX_ENTRIES {
+                return Err(invalid(format!("PLC 协议最多可登记 {MAX_ENTRIES} 个工位，请先核对已登记的工位")));
             }
+            stations.push(entry);
         }
         replace_installed(&conn, data, &drafted).map_err(|error| match error {
             ("PLC_RECEIPT_PENDING", _) => refresh_receipt_pending(),
@@ -254,6 +267,25 @@ fn protocol_configuration(configuration: &Path) -> Result<Connection> {
         return Err(unavailable("配置库缺少 PLC 地址映射表"));
     }
     Ok(conn)
+}
+
+fn current_saved_station(conn: &Connection, config_id: i64) -> Result<Option<RequestedStation>> {
+    let tx = conn.unchecked_transaction().map_err(|error| unavailable(error.to_string()))?;
+    let exists: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM main.test_config_table WHERE config_id=?1)",
+        [config_id],
+        |row| row.get(0),
+    ).map_err(|error| unavailable(error.to_string()))?;
+    let station = if exists {
+        let config_generation = ConfigIdHistory::read(&tx)
+            .and_then(|history| history.generation(config_id))
+            .map_err(|detail| ("PLC_CONFIG_INVALID", detail))?;
+        Some(RequestedStation { config_id, config_generation })
+    } else {
+        None
+    };
+    tx.commit().map_err(|error| unavailable(error.to_string()))?;
+    Ok(station)
 }
 
 fn derive_requested(
@@ -1192,6 +1224,21 @@ pub(crate) mod tests {
         assert_eq!(stored.len(), 7);
         assert!(stored.contains(&commissioned["stations"][6]));
 
+        let db = Connection::open(&configuration).unwrap();
+        db.execute("UPDATE plc_field_offset_table SET res_score_offset='144.0' WHERE plc_id=17", []).unwrap();
+        drop(ProtocolRegistry::refresh_for_requested(&configuration, data, &request(&[1, 2, 3, 4, 5, 6])).unwrap());
+        let status = installed_status(data).unwrap();
+        let stored = status["document"]["stations"].as_array().unwrap();
+        assert_eq!(stored.len(), 7, "an unselected station with a changed layout is not deleted");
+        let updated = stored.iter().find(|entry| entry["config_id"] == "7").unwrap();
+        assert_eq!(updated["error_encoding"], commissioned["stations"][6]["error_encoding"]);
+        assert_ne!(updated["layout_sha256"], commissioned["stations"][6]["layout_sha256"]);
+        assert_eq!(updated["revision"], "9");
+        let seventh = ProtocolRegistry::load(data, &request(&[7])).unwrap();
+        let plans = StationPlanSet::load(&db, &data.join("develop_cpal_bindings.db"), seventh.selections()).unwrap();
+        seventh.compare_plan(&plans).unwrap();
+        drop(seventh);
+
         let switched = ProtocolRegistry::load_or_auto_sync(&configuration, data, &request(&[8])).unwrap();
         let station = &switched.expected_stations()[0];
         assert_eq!((station.config_id(), station.plc_id()), (8, 17));
@@ -1200,8 +1247,46 @@ pub(crate) mod tests {
         let status = installed_status(data).unwrap();
         let stored = status["document"]["stations"].as_array().unwrap();
         assert_eq!(stored.len(), 8);
-        assert!(stored.contains(&commissioned["stations"][6]));
+        assert!(stored.contains(updated));
         assert!(ProtocolRegistry::load(data, &request(&[7, 8])).is_err(), "one PLC cannot arm twice");
+    }
+
+    #[test]
+    fn refreshing_another_station_preserves_the_registry_when_redraft_fails() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path();
+        let conn = protocol_fixture(data, &[(1, 11, 7), (2, 12, 8)]);
+        let configuration = save_configuration(&conn, data);
+        drop(ProtocolRegistry::load_or_auto_sync(&configuration, data, &request(&[1, 2])).unwrap());
+        let original = std::fs::read(data.join(FILE_NAME)).unwrap();
+        let db = Connection::open(&configuration).unwrap();
+        db.execute("UPDATE plc_field_offset_table SET res_score_offset='104.0' WHERE plc_id=12", []).unwrap();
+
+        let Err((code, _)) = ProtocolRegistry::refresh_for_requested(&configuration, data, &request(&[1])) else {
+            panic!("must not drop an existing station with an invalid edited layout")
+        };
+        assert_eq!(code, "PLC_OUTPUT_INVALID");
+        assert_eq!(std::fs::read(data.join(FILE_NAME)).unwrap(), original);
+    }
+
+    #[test]
+    fn refreshing_another_station_rederives_the_current_saved_generation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path();
+        let conn = protocol_fixture(data, &[(1, 11, 7), (2, 12, 8)]);
+        let configuration = save_configuration(&conn, data);
+        drop(ProtocolRegistry::load_or_auto_sync(&configuration, data, &request(&[1, 2])).unwrap());
+        let db = Connection::open(&configuration).unwrap();
+        let generation = "a".repeat(32);
+        db.execute_batch("CREATE TABLE jingchen_config_id_history_v1(config_id INTEGER PRIMARY KEY, generation TEXT NOT NULL)").unwrap();
+        db.execute("INSERT INTO jingchen_config_id_history_v1 VALUES(2,?1)", [&generation]).unwrap();
+
+        drop(ProtocolRegistry::refresh_for_requested(&configuration, data, &request(&[1])).unwrap());
+        let current = RequestedStation { config_id: 2, config_generation: Some(generation) };
+        let second = ProtocolRegistry::load(data, &[current]).unwrap();
+        let plans = StationPlanSet::load(&db, &data.join("develop_cpal_bindings.db"), second.selections()).unwrap();
+        second.compare_plan(&plans).unwrap();
+        assert!(ProtocolRegistry::load(data, &request(&[2])).is_err());
     }
 
     #[test]
@@ -1210,14 +1295,31 @@ pub(crate) mod tests {
         let data = tmp.path();
         let rows: Vec<_> = (1..=257).map(|id| (id, id, id as u16)).collect();
         let conn = protocol_fixture(data, &rows);
+        conn.execute_batch(
+            "CREATE TABLE jingchen_config_id_history_v1(config_id INTEGER PRIMARY KEY, generation TEXT NOT NULL);
+             INSERT INTO jingchen_config_id_history_v1 SELECT config_id,printf('%032x',config_id) FROM test_config_table WHERE config_id<=256;
+             UPDATE plc_field_offset_table SET res_error_code_offset='100.0';",
+        ).unwrap();
         let stations: Vec<_> = (1..=256).map(|id| {
             let mut station = declaration(&id.to_string(), &id.to_string());
             station.as_object_mut().unwrap().remove("layout_sha256");
+            station["config_generation"] = json!(format!("{id:032x}"));
+            station["protocol_reference"] = json!("Site protocol ".repeat(6) + "v5 rev");
+            station["error_encoding"] = json!({"kind":"s7_string", "capacity":8});
             station
         }).collect();
         let commissioned = draft(&conn, data, json!({"schema":"develop-plc-protocols/v1", "stations":stations})).unwrap();
+        let compact = serde_json::to_vec(&commissioned).unwrap();
+        let pretty = serde_json::to_vec_pretty(&commissioned).unwrap();
+        assert!(compact.len() > 128 * 1024 && pretty.len() > compact.len());
+        assert_eq!(parse_document(&compact, true).unwrap().len(), 256);
+        assert_eq!(parse_document(&pretty, true).unwrap().len(), 256);
+        let mut over_limit = compact;
+        over_limit.resize(512 * 1024 + 1, b' ');
+        assert_eq!(parse_document(&over_limit, true).unwrap_err().0, "PLC_PROTOCOL_INVALID");
         assert_eq!(install_first(&conn, data, &commissioned).unwrap()["stations"], 256);
         let original = std::fs::read(data.join(FILE_NAME)).unwrap();
+        assert_eq!(original, pretty);
         let configuration = save_configuration(&conn, data);
 
         let Err((code, _)) = ProtocolRegistry::load_or_auto_sync(&configuration, data, &request(&[257])) else {
@@ -1225,7 +1327,8 @@ pub(crate) mod tests {
         };
         assert_eq!(code, "PLC_PROTOCOL_INVALID");
         assert_eq!(std::fs::read(data.join(FILE_NAME)).unwrap(), original);
-        assert!(ProtocolRegistry::load(data, &request(&[256])).is_ok());
+        let last = RequestedStation { config_id: 256, config_generation: Some(format!("{:032x}", 256)) };
+        assert!(ProtocolRegistry::load(data, &[last]).is_ok());
     }
 
     #[test]

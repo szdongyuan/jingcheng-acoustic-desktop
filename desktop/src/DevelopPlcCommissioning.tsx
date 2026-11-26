@@ -15,7 +15,7 @@ const capacityFields = [
   ['output_sn', 'res_sn_code_offset', '结果 SN', inputSnReadBytes],
   ['output_model', 'res_product_model_offset', '结果型号', 1],
 ] as const;
-const maxDocumentBytes = 128 * 1024;
+const maxDocumentBytes = 512 * 1024;
 const maxDocumentEntries = 256;
 
 type Declaration = {
@@ -205,7 +205,7 @@ export function DevelopPlcCommissioning({ blocked, onDialogChange }: {
     const generation = guard.current.generation;
     const valid = () => mounted.current && guard.current.generation === generation;
     void run('draft', async () => {
-      if (new TextEncoder().encode(source).length > maxDocumentBytes) throw new Error('声明大小须在 128 KiB 以内。');
+      if (new TextEncoder().encode(source).length > maxDocumentBytes) throw new Error('声明大小须在 512 KiB 以内。');
       let raw: unknown;
       try { raw = JSON.parse(source); }
       catch { throw new Error('请输入完整、有效的 JSON 声明。'); }
