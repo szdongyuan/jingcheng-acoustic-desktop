@@ -31,7 +31,7 @@ use crate::{
     develop_plc_layout::{
         changed, inspect_file, invalid, open_installed, parse_document, positive_i64,
         read_document, unavailable, Declarations, DeclaredOutputContract, ErrorEncoding, FILE_NAME,
-        INPUT_MODEL_READ_BYTES, INPUT_SN_READ_BYTES,
+        INPUT_MODEL_READ_BYTES, INPUT_SN_READ_BYTES, MAX_BYTES, MAX_ENTRIES,
     },
     develop_plc_trigger_input::FrozenPlcInput,
     develop_station_plan::{
@@ -40,6 +40,14 @@ use crate::{
 };
 
 type Result<T> = std::result::Result<T, (&'static str, String)>;
+
+// (PLC offset column, declaration field, default capacity).
+const STRING_FIELDS: [(&str, &str, u8); 4] = [
+    ("sn_code_offset", "input_sn", INPUT_SN_READ_BYTES),
+    ("product_model_offset", "input_model", INPUT_MODEL_READ_BYTES),
+    ("res_sn_code_offset", "output_sn", INPUT_SN_READ_BYTES),
+    ("res_product_model_offset", "output_model", INPUT_MODEL_READ_BYTES),
+];
 
 pub(crate) fn site_protocol_present(data: &std::path::Path) -> bool {
     data.join(FILE_NAME).is_file()
@@ -141,7 +149,7 @@ impl ProtocolRegistry {
                 }
                 let conn = protocol_configuration(configuration)?;
                 let document = derive_requested(&conn, requested, &Declarations::new(), 1)?;
-                let document = draft(&conn, data, document)?;
+                let document = draft_in_groups(&conn, data, document, MAX_STATIONS)?;
                 install_first(&conn, data, &document)?;
                 Self::load(data, requested)
             }
@@ -169,6 +177,12 @@ impl ProtocolRegistry {
             read_document(&mut file)?
         };
         let existing = parse_document(&bytes, false)?;
+        // Do not turn an ambiguous commissioned contract into an apparently
+        // safe one by pruning a conflicting entry during automatic refresh.
+        let plc_ids: BTreeSet<_> = existing.values().map(|station| station.plc_id).collect();
+        for plc_id in plc_ids {
+            commissioned_wire(&existing, plc_id)?;
+        }
         let revision = existing.values()
             .map(|station| station.commissioning.revision.get())
             .max()
@@ -177,32 +191,25 @@ impl ProtocolRegistry {
             .ok_or_else(|| invalid("PLC 协议版本已达上限"))?;
         let installed: Value =
             serde_json::from_slice(&bytes).map_err(|error| invalid(error.to_string()))?;
-        let previous = installed["stations"].as_array().ok_or_else(|| invalid("PLC 工位列表无效"))?;
-        let mut merged = derive_requested(&conn, requested, &existing, revision)?;
-        let mut drafted = draft(&conn, data, merged.clone())?;
-        let stations = merged["stations"].as_array_mut().expect("derived station list");
-        for old in previous {
-            if stations.len() == MAX_STATIONS {
-                break;
-            }
-            if stations.iter().any(|station| station["config_id"] == old["config_id"]) {
+        let previous = requested_document(&installed)?;
+        let current = derive_requested(&conn, requested, &existing, revision)?;
+        let mut drafted = draft_in_groups(&conn, data, current, MAX_STATIONS)?;
+        let stations = drafted["stations"].as_array_mut().expect("drafted station list");
+        let binding_path = data.join("develop_cpal_bindings.db");
+        for (index, old) in previous.iter().enumerate() {
+            if requested.iter().any(|station| station.config_id == old.config_id) {
                 continue;
             }
-            let mut retained = old.clone();
-            retained.as_object_mut().expect("validated station").remove("layout_sha256");
-            stations.push(retained);
-            // Keep only unchanged declarations which still validate together with
-            // the requested stations (including their route and input bindings).
-            let candidate = draft(
-                &conn, data, json!({"schema":"develop-plc-protocols/v1", "stations":stations}),
-            );
-            if let Ok(candidate) = candidate {
-                if candidate["stations"][stations.len() - 1]["layout_sha256"] == old["layout_sha256"] {
-                    drafted = candidate;
-                    continue;
+            // Stored stations need to validate on their own, not as part of
+            // the group currently arming. Preserve the original digest and revision.
+            let unchanged = load_protocol_group(&conn, &binding_path, &existing, std::slice::from_ref(old))
+                .and_then(|(plans, expected)| compare_frozen(&expected, &plans));
+            if unchanged.is_ok() {
+                if stations.len() == MAX_ENTRIES {
+                    return Err(invalid(format!("PLC 协议最多可登记 {MAX_ENTRIES} 个工位，请先核对已登记的工位")));
                 }
+                stations.push(installed["stations"][index].clone());
             }
-            stations.pop();
         }
         replace_installed(&conn, data, &drafted).map_err(|error| match error {
             ("PLC_RECEIPT_PENDING", _) => refresh_receipt_pending(),
@@ -285,42 +292,20 @@ fn derive_station(
     ).map_err(|error| unavailable(error.to_string()))?;
     let plc_id = input.plc_id;
     let exact = previous.get(&input.config_id).filter(|station| station.plc_id == plc_id);
-    // Without an exact station declaration, inherit the wire settings from
-    // the physical PLC. A different configuration does not change its wire format.
-    let candidates = previous.values().filter(|station| {
-        station.plc_id == plc_id && exact.is_none_or(|selected| station.config_id == selected.config_id)
-    });
-    let encoding = candidates.clone().next()
-        .map_or(ErrorEncoding::Int16, |station| station.declared.error_encoding);
-    if candidates.clone().any(|station| station.declared.error_encoding != encoding) {
-        return Err(invalid(format!("PLC {plc_id} 的错误码编码冲突，请重新登记现场 PLC 协议")));
-    }
+    // Wire settings belong to the PLC, even when an exact config is present.
+    let (encoding, commissioned) = commissioned_wire(previous, plc_id)?;
     let error_encoding = match encoding {
         ErrorEncoding::Int16 => json!({"kind":"int16"}),
         ErrorEncoding::S7String { capacity } => json!({"kind":"s7_string", "capacity":capacity}),
     };
 
-    let mut capacities = serde_json::Map::new();
-    for (column, key, configured, default) in [
-        ("sn_code_offset", "input_sn", sn.is_some(), INPUT_SN_READ_BYTES),
-        ("product_model_offset", "input_model", model.is_some(), INPUT_MODEL_READ_BYTES),
-        ("res_sn_code_offset", "output_sn", out_sn, INPUT_SN_READ_BYTES),
-        ("res_product_model_offset", "output_model", out_model, INPUT_MODEL_READ_BYTES),
-    ] {
-        let capacity = if configured {
-            // A declaration predating this offset contributes no capacity.
-            // Two explicit capacities for the same live offset must agree.
-            let mut declared = candidates.clone().filter_map(|station| station.declared.capacity(column));
-            let first = declared.next();
-            if declared.any(|other| Some(other) != first) {
-                return Err(invalid(format!("PLC {plc_id} 的 {key} STRING 容量冲突，请重新登记现场 PLC 协议")));
-            }
-            Some(first.unwrap_or(default))
-        } else {
-            None
-        };
-        capacities.insert(key.into(), json!(capacity));
-    }
+    let capacities: serde_json::Map<_, _> = STRING_FIELDS.into_iter()
+        .zip(commissioned)
+        .zip([sn.is_some(), model.is_some(), out_sn, out_model])
+        .map(|(((_, key, default), capacity), configured)| {
+            (key.to_owned(), json!(configured.then(|| capacity.unwrap_or(default))))
+        })
+        .collect();
     let protocol_reference = exact.map_or("自动推导现场 PLC 配置", |station| station.commissioning.protocol_reference.as_str());
     Ok(json!({
         "config_id":input.config_id.to_string(), "config_generation":input.config_generation, "plc_id":plc_id.to_string(),
@@ -328,6 +313,30 @@ fn derive_station(
         "handshake":"held_request_until_reset_and_finish", "timing_authority":"host_observed_cursor",
         "error_encoding":error_encoding, "capacities":capacities,
     }))
+}
+
+fn commissioned_wire(
+    declarations: &Declarations,
+    plc_id: i64,
+) -> Result<(ErrorEncoding, [Option<u8>; STRING_FIELDS.len()])> {
+    let mut encoding = None;
+    let mut capacities = [None; STRING_FIELDS.len()];
+    for station in declarations.values().filter(|station| station.plc_id == plc_id) {
+        let declared = station.declared;
+        if encoding.replace(declared.error_encoding).is_some_and(|old| old != declared.error_encoding) {
+            return Err(invalid(format!("PLC {plc_id} 的错误码编码冲突，请重新登记现场 PLC 协议")));
+        }
+        for ((column, key, _), capacity) in STRING_FIELDS.into_iter().zip(&mut capacities) {
+            // A missing declaration contributes no capacity. Overlapping
+            // declarations must agree on the capacity they commission.
+            if let Some(value) = declared.capacity(column) {
+                if capacity.replace(value).is_some_and(|old| old != value) {
+                    return Err(invalid(format!("PLC {plc_id} 的 {key} STRING 容量冲突，请重新登记现场 PLC 协议")));
+                }
+            }
+        }
+    }
+    Ok((encoding.unwrap_or(ErrorEncoding::Int16), capacities))
 }
 
 /// Read back the local declaration without opening a PLC, input or journal.
@@ -347,13 +356,11 @@ pub(crate) fn installed_status(data: &Path) -> Result<Value> {
     let bytes = read_document(&mut file)?;
     let document: Value =
         serde_json::from_slice(&bytes).map_err(|error| invalid(error.to_string()))?;
-    let (_, expected) = select_declarations(
-        parse_document(&bytes, false)?,
-        &requested_document(&document)?,
-    )?;
-    let sn_warning = expected
-        .iter()
-        .any(|station| station.contract.declared.sn_warning().is_some());
+    let declarations = parse_document(&bytes, false)?;
+    if declarations.is_empty() {
+        return Err(invalid("PLC 工位列表无效"));
+    }
+    let sn_warning = declarations.values().any(|station| station.declared.sn_warning().is_some());
     Ok(json!({
         "installed":true, "path":data.join(FILE_NAME), "sn_warning":sn_warning,
         "sha256":hex_sha256(Sha256::digest(&bytes).into()), "document":document,
@@ -386,10 +393,16 @@ fn compare_frozen(expected: &[ExpectedStation], plan: &StationPlanSet) -> Result
 
 /// Calculate the exact current address-layout digest for an operator-authored
 /// draft. All wire declarations are supplied by the operator. No device is opened.
-pub(crate) fn draft(
-    configuration: &rusqlite::Connection,
+pub(crate) fn draft(configuration: &Connection, data: &Path, document: Value) -> Result<Value> {
+    // Commissioning a registry does not arm its entries together.
+    draft_in_groups(configuration, data, document, 1)
+}
+
+fn draft_in_groups(
+    configuration: &Connection,
     data: &Path,
     mut document: Value,
+    group_size: usize,
 ) -> Result<Value> {
     let requested = requested_document(&document)?;
     let stations = document["stations"]
@@ -408,23 +421,18 @@ pub(crate) fn draft(
         }
     }
     let encoded = serde_json::to_vec(&document).map_err(|error| invalid(error.to_string()))?;
-    let (selection, mut expected) = parse_declarations(&encoded, &requested)?;
-    let plans = StationPlanSet::load(
-        configuration,
-        &data.join("develop_cpal_bindings.db"),
-        &selection,
-    )?;
-    for (station, expected) in plans.stations().iter().zip(&mut expected) {
-        expected.layout_sha256 = station.output().ok_or_else(changed)?.layout_fingerprint();
-    }
-    compare_frozen(&expected, &plans)?;
-    for (declared, expected) in document["stations"]
-        .as_array_mut()
-        .ok_or_else(changed)?
-        .iter_mut()
-        .zip(&expected)
-    {
-        declared["layout_sha256"] = json!(hex_sha256(expected.layout_sha256));
+    let declarations = parse_document(&encoded, true)?;
+    let binding_path = data.join("develop_cpal_bindings.db");
+    let stations = document["stations"].as_array_mut().ok_or_else(changed)?;
+    for (group, entries) in requested.chunks(group_size).zip(stations.chunks_mut(group_size)) {
+        let (plans, mut expected) = load_protocol_group(configuration, &binding_path, &declarations, group)?;
+        for (station, expected) in plans.stations().iter().zip(&mut expected) {
+            expected.layout_sha256 = station.output().ok_or_else(changed)?.layout_fingerprint();
+        }
+        compare_frozen(&expected, &plans)?;
+        for (entry, expected) in entries.iter_mut().zip(expected) {
+            entry["layout_sha256"] = json!(hex_sha256(expected.layout_sha256));
+        }
     }
     Ok(document)
 }
@@ -434,19 +442,36 @@ fn validate_declaration(
     data: &Path,
     document: &Value,
 ) -> Result<(AnchoredDirectory, std::path::PathBuf, Vec<u8>, usize)> {
-    let bytes = serde_json::to_vec_pretty(document).map_err(|error| invalid(error.to_string()))?;
     let requested = requested_document(document)?;
-    let (selection, expected) = parse_declarations(&bytes, &requested)?;
-    let plans = StationPlanSet::load(
-        configuration,
-        &data.join("develop_cpal_bindings.db"),
-        &selection,
-    )?;
-    compare_frozen(&expected, &plans)?;
+    let mut bytes = serde_json::to_vec_pretty(document).map_err(|error| invalid(error.to_string()))?;
+    if bytes.len() as u64 > MAX_BYTES {
+        // Keep the existing on-disk byte bound without letting indentation
+        // alone prevent installation of a large registry.
+        bytes = serde_json::to_vec(document).map_err(|error| invalid(error.to_string()))?;
+    }
+    let declarations = parse_document(&bytes, true)?;
+    let binding_path = data.join("develop_cpal_bindings.db");
+    for station in &requested {
+        let (plans, expected) = load_protocol_group(
+            configuration, &binding_path, &declarations, std::slice::from_ref(station),
+        )?;
+        compare_frozen(&expected, &plans)?;
+    }
     let directory =
         AnchoredDirectory::open(data).map_err(|error| unavailable(error.to_string()))?;
     let path = directory.resolved_guid_directory().join(FILE_NAME);
-    Ok((directory, path, bytes, expected.len()))
+    Ok((directory, path, bytes, requested.len()))
+}
+
+fn load_protocol_group(
+    configuration: &Connection,
+    binding_path: &Path,
+    declarations: &Declarations,
+    requested: &[RequestedStation],
+) -> Result<(StationPlanSet, Vec<ExpectedStation>)> {
+    let (selection, expected) = select_declarations(declarations, requested)?;
+    let plans = StationPlanSet::load(configuration, binding_path, &selection)?;
+    Ok((plans, expected))
 }
 
 fn write_and_verify(file: &mut File, bytes: &[u8]) -> Result<()> {
@@ -617,8 +642,8 @@ pub(crate) fn replace_installed(
 fn requested_document(document: &Value) -> Result<Vec<RequestedStation>> {
     document["stations"]
         .as_array()
-        .filter(|stations| (1..=MAX_STATIONS).contains(&stations.len()))
-        .ok_or_else(|| invalid("请选择一至六个工位"))?
+        .filter(|stations| (1..=MAX_ENTRIES).contains(&stations.len()))
+        .ok_or_else(|| invalid(format!("PLC 协议须登记 1 至 {MAX_ENTRIES} 个工位")))?
         .iter()
         .map(|station| {
             let config_id = station["config_id"]
@@ -646,11 +671,11 @@ fn parse_declarations(
     bytes: &[u8],
     requested: &[RequestedStation],
 ) -> Result<(Vec<StationSelection>, Vec<ExpectedStation>)> {
-    select_declarations(parse_document(bytes, true)?, requested)
+    select_declarations(&parse_document(bytes, true)?, requested)
 }
 
 fn select_declarations(
-    mut declarations: Declarations,
+    declarations: &Declarations,
     requested: &[RequestedStation],
 ) -> Result<(Vec<StationSelection>, Vec<ExpectedStation>)> {
     if requested.is_empty() || requested.len() > MAX_STATIONS {
@@ -670,12 +695,13 @@ fn select_declarations(
         {
             return Err(invalid("所选配置或代数无效、重复"));
         }
-        let station = declarations.remove(&selection.config_id).ok_or_else(|| {
+        let station = declarations.get(&selection.config_id).ok_or_else(|| {
             unavailable(format!(
                 "配置 {} 缺少现场 PLC 协议声明",
                 selection.config_id
             ))
         })?;
+        commissioned_wire(declarations, station.plc_id)?;
         if selection.config_generation != station.generation || !plc_ids.insert(station.plc_id) {
             return Err(changed());
         }
@@ -690,11 +716,11 @@ fn select_declarations(
         });
         expected.push(ExpectedStation {
             config_id: station.config_id,
-            generation: station.generation,
+            generation: station.generation.clone(),
             plc_id: station.plc_id,
             contract,
             layout_sha256: station.commissioning.layout_sha256,
-            protocol_reference: station.commissioning.protocol_reference,
+            protocol_reference: station.commissioning.protocol_reference.clone(),
         });
     }
     Ok((selections, expected))
@@ -1083,30 +1109,123 @@ pub(crate) mod tests {
         registry.compare_plan(&plans).unwrap();
     }
 
+    fn conflicting_commissioned_documents() -> [Vec<u8>; 2] {
+        let mut first = declaration("1", "11");
+        first["error_encoding"] = json!({"kind":"s7_string", "capacity":8});
+        [
+            ("error_encoding", json!({"kind":"int16"})),
+            ("capacities", json!({"input_sn":15, "input_model":36, "output_sn":16, "output_model":null})),
+        ].map(|(field, conflict)| {
+            let mut second = first.clone();
+            second["config_id"] = json!("2");
+            second[field] = conflict;
+            bytes(vec![first.clone(), second])
+        })
+    }
+
     #[test]
     fn refresh_refuses_conflicting_commissioned_settings_for_the_same_plc() {
         let tmp = tempfile::tempdir().unwrap();
         let data = tmp.path();
-        let conn = protocol_fixture(data, &[(3, 11, 7)]);
+        let conn = protocol_fixture(data, &[(1, 11, 7), (3, 13, 9)]);
+        conn.execute_batch("UPDATE test_config_table SET plc_id=11 WHERE config_id=3;
+            UPDATE plc_field_offset_table SET res_error_code_offset='100.0' WHERE plc_id=11;").unwrap();
         let configuration = save_configuration(&conn, data);
         drop(PlcEffectJournal::initialize(data).unwrap());
         let path = data.join(FILE_NAME);
-        let mut first = declaration("1", "11");
-        first["error_encoding"] = json!({"kind":"s7_string", "capacity":8});
-        for (field, conflict) in [("error_encoding", json!({"kind":"int16"})),
-            ("capacities", json!({"input_sn":15, "input_model":36, "output_sn":16, "output_model":null}))] {
-            let mut second = first.clone();
-            second["config_id"] = json!("2");
-            second[field] = conflict;
-            let original = bytes(vec![first.clone(), second]);
+        for original in conflicting_commissioned_documents() {
             std::fs::write(&path, &original).unwrap();
-            let Err((code, detail)) = ProtocolRegistry::refresh_for_requested(&configuration, data, &request(&[3])) else {
-                panic!("must not replace a conflicting commissioned PLC contract")
-            };
-            assert_eq!(code, "PLC_PROTOCOL_INVALID");
-            assert!(detail.contains("PLC 11") && detail.contains("重新登记"), "{detail}");
-            assert_eq!(std::fs::read(&path).unwrap(), original);
+            for config in [3, 1] {
+                let Err((code, detail)) = ProtocolRegistry::refresh_for_requested(&configuration, data, &request(&[config])) else {
+                    panic!("must not replace conflicting declarations when refreshing config {config}")
+                };
+                assert_eq!(code, "PLC_PROTOCOL_INVALID");
+                assert!(detail.contains("PLC 11") && detail.contains("重新登记"), "{detail}");
+                assert_eq!(std::fs::read(&path).unwrap(), original);
+            }
         }
+    }
+
+    #[test]
+    fn exact_load_refuses_conflicting_commissioned_settings_for_the_same_plc() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path();
+        let path = data.join(FILE_NAME);
+        for original in conflicting_commissioned_documents() {
+            std::fs::write(&path, &original).unwrap();
+            for config in [1, 2] {
+                let Err((code, detail)) = ProtocolRegistry::load(data, &request(&[config])) else {
+                    panic!("must not load a conflicting declaration for config {config}")
+                };
+                assert_eq!(code, "PLC_PROTOCOL_INVALID");
+                assert!(detail.contains("PLC 11") && detail.contains("重新登记"), "{detail}");
+                assert_eq!(std::fs::read(&path).unwrap(), original);
+            }
+        }
+    }
+
+    #[test]
+    fn refreshing_six_stations_keeps_the_seventh_plc_commissioned() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path();
+        let rows: Vec<_> = (1..=8).map(|id| (id, id + 10, id as u16)).collect();
+        let conn = protocol_fixture(data, &rows);
+        conn.execute_batch("UPDATE test_config_table SET plc_id=17 WHERE config_id=8;
+            UPDATE plc_field_offset_table SET res_error_code_offset='100.0' WHERE plc_id=17;").unwrap();
+        let mut stations: Vec<_> = (1..=7).map(|id| {
+            let mut station = declaration(&id.to_string(), &(id + 10).to_string());
+            station.as_object_mut().unwrap().remove("layout_sha256");
+            station
+        }).collect();
+        stations[6]["error_encoding"] = json!({"kind":"s7_string", "capacity":8});
+        let commissioned = draft(&conn, data, json!({"schema":"develop-plc-protocols/v1", "stations":stations})).unwrap();
+        assert_eq!(install_first(&conn, data, &commissioned).unwrap()["stations"], 7);
+        let Err((code, _)) = ProtocolRegistry::load(data, &request(&[1, 2, 3, 4, 5, 6, 7])) else {
+            panic!("seven stored stations must not allow a seven-station arm");
+        };
+        assert_eq!(code, "PLC_PROTOCOL_INVALID");
+
+        let configuration = save_configuration(&conn, data);
+        drop(ProtocolRegistry::refresh_for_requested(&configuration, data, &request(&[1, 2, 3, 4, 5, 6])).unwrap());
+        let refreshed = installed_status(data).unwrap();
+        let stored = refreshed["document"]["stations"].as_array().unwrap();
+        assert_eq!(stored.len(), 7);
+        assert!(stored.contains(&commissioned["stations"][6]));
+
+        let switched = ProtocolRegistry::load_or_auto_sync(&configuration, data, &request(&[8])).unwrap();
+        let station = &switched.expected_stations()[0];
+        assert_eq!((station.config_id(), station.plc_id()), (8, 17));
+        assert_eq!(station.contract.declared.error_encoding, ErrorEncoding::S7String { capacity: 8 });
+        drop(switched);
+        let status = installed_status(data).unwrap();
+        let stored = status["document"]["stations"].as_array().unwrap();
+        assert_eq!(stored.len(), 8);
+        assert!(stored.contains(&commissioned["stations"][6]));
+        assert!(ProtocolRegistry::load(data, &request(&[7, 8])).is_err(), "one PLC cannot arm twice");
+    }
+
+    #[test]
+    fn full_protocol_registry_refuses_to_evict_a_valid_station_during_refresh() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path();
+        let rows: Vec<_> = (1..=257).map(|id| (id, id, id as u16)).collect();
+        let conn = protocol_fixture(data, &rows);
+        let stations: Vec<_> = (1..=256).map(|id| {
+            let mut station = declaration(&id.to_string(), &id.to_string());
+            station.as_object_mut().unwrap().remove("layout_sha256");
+            station
+        }).collect();
+        let commissioned = draft(&conn, data, json!({"schema":"develop-plc-protocols/v1", "stations":stations})).unwrap();
+        assert_eq!(install_first(&conn, data, &commissioned).unwrap()["stations"], 256);
+        let original = std::fs::read(data.join(FILE_NAME)).unwrap();
+        let configuration = save_configuration(&conn, data);
+
+        let Err((code, _)) = ProtocolRegistry::load_or_auto_sync(&configuration, data, &request(&[257])) else {
+            panic!("must not evict a valid declaration to make room")
+        };
+        assert_eq!(code, "PLC_PROTOCOL_INVALID");
+        assert_eq!(std::fs::read(data.join(FILE_NAME)).unwrap(), original);
+        assert!(ProtocolRegistry::load(data, &request(&[256])).is_ok());
     }
 
     #[test]

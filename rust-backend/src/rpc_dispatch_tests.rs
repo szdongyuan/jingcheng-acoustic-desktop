@@ -386,7 +386,8 @@ fn factory_reconcile_pending_requires_login_and_clears_the_pending_write_fault()
     let reconcile = "develop.factory_reconcile_pending";
     rpc.error(reconcile, json!({}), "UNAUTHENTICATED");
     assert!(PlcEffectJournal::open(&data).unwrap().has_any_unresolved().unwrap());
-    rpc.login();
+    let operator = rpc.ok("auth.login", json!({"username":"operator","password":"fixture-pass","role":"Operator"}));
+    assert_eq!(operator["role"], "操作员");
     // The process did not originate either write. Idle status still exposes both routes.
     let first_route = "127.0.0.1:102/0/1/5";
     let other_route = "127.0.0.1:102/0/1/8";
@@ -397,6 +398,12 @@ fn factory_reconcile_pending_requires_login_and_clears_the_pending_write_fault()
     let initial = rpc.ok("develop.factory_status", json!({}));
     assert_eq!(initial["phase"], "idle");
     assert_eq!(initial["pending_receipts"], pending);
+    let acknowledgment = json!({"expected_routes":[other_route, first_route, other_route]});
+    assert_eq!(rpc.error(reconcile, acknowledgment.clone(), "FORBIDDEN"), "当前用户没有核对重置 PLC 写入状态的权限");
+    assert_eq!(rpc.ok("develop.factory_status", json!({}))["pending_receipts"], pending);
+    rpc.ok("auth.logout", json!({}));
+    rpc.login();
+
     for invalid in [json!({}), json!({"expected_routes": []}), json!({"expected_routes": [first_route]}),
         json!({"expected_routes": [first_route, "stale-route"]}), json!({"expected_routes": [first_route, 8]})] {
         assert_eq!(rpc.error(reconcile, invalid, "PLC_RECEIPT_CHANGED"), "待核对的 PLC 路由已变化，请刷新后重新核对");
@@ -408,7 +415,6 @@ fn factory_reconcile_pending_requires_login_and_clears_the_pending_write_fault()
     assert!(fault["detail"].as_str().unwrap().contains("写入结果待核对"), "{fault}");
     assert_eq!(fault["pending_receipts"], pending);
 
-    let acknowledgment = json!({"expected_routes":[other_route, first_route, other_route]});
     let status = rpc.ok(reconcile, acknowledgment.clone());
     assert_eq!(status["pending_receipts"], json!([]));
     assert_eq!(status["phase"], "idle");

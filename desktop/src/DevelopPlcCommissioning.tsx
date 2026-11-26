@@ -16,6 +16,7 @@ const capacityFields = [
   ['output_model', 'res_product_model_offset', '结果型号', 1],
 ] as const;
 const maxDocumentBytes = 128 * 1024;
+const maxDocumentEntries = 256;
 
 type Declaration = {
   schema: typeof schema;
@@ -47,18 +48,17 @@ function isCapacity(value: unknown, minimum: number): value is number {
 function readDeclaration(raw: unknown, sealed: boolean): Declaration {
   const document = dictionary(raw);
   if (!document || document.schema !== schema || Object.keys(document).length !== 2
-    || !Array.isArray(document.stations) || document.stations.length < 1 || document.stations.length > 6) {
-    throw new Error(`声明须包含 schema（${schema}）和 1 至 6 个 stations。`);
+    || !Array.isArray(document.stations) || document.stations.length < 1 || document.stations.length > maxDocumentEntries) {
+    throw new Error(`声明须包含 schema（${schema}）和 1 至 ${maxDocumentEntries} 个 stations。`);
   }
   const seenConfigs = new Set<string>();
-  const seenPlcs = new Set<string>();
   const stations = document.stations.map((entry, index): Declaration['stations'][number] => {
     const fail = (field: string): never => { throw new Error(`第 ${index + 1} 个工位的 ${field} 无效。`); };
     const station = dictionary(entry) ?? fail('结构');
     const { config_id, config_generation, plc_id, revision, protocol_reference, layout_sha256 } = station;
     if (!isPlcId(config_id) || seenConfigs.has(config_id)) return fail('config_id');
     if (config_generation !== null && (typeof config_generation !== 'string' || !/^[0-9a-f]{32}$/.test(config_generation))) return fail('config_generation');
-    if (!isPlcId(plc_id) || seenPlcs.has(plc_id)) return fail('plc_id');
+    if (!isPlcId(plc_id)) return fail('plc_id');
     if (!positiveRevision(revision)) return fail('revision');
     if (typeof protocol_reference !== 'string' || !protocol_reference || protocol_reference.trim() !== protocol_reference
       || /\p{Cc}/u.test(protocol_reference) || new TextEncoder().encode(protocol_reference).length > 512) return fail('protocol_reference');
@@ -88,7 +88,6 @@ function readDeclaration(raw: unknown, sealed: boolean): Declaration {
       throw new Error('配置结果 SN 容量时必须同时配置输入 SN 容量');
     }
     seenConfigs.add(config_id);
-    seenPlcs.add(plc_id);
     return { config_id, config_generation, plc_id, revision, protocol_reference, handshake, timing_authority: timingAuthority,
       error_encoding, capacities: values, ...(sealed ? { layout_sha256: layout_sha256 as string } : {}) };
   });
@@ -175,7 +174,9 @@ export function DevelopPlcCommissioning({ blocked, onDialogChange }: {
 
   function beginUpdate() {
     if (blocked || operation || registration?.installed !== true) return;
-    setSource(JSON.stringify(submittedFields(registration.document), null, 2));
+    const fields = submittedFields(registration.document);
+    const formatted = JSON.stringify(fields, null, 2);
+    setSource(new TextEncoder().encode(formatted).length <= maxDocumentBytes ? formatted : JSON.stringify(fields));
     setUpdating(true);
     setPreview(null);
     setProfiles({});
@@ -298,7 +299,7 @@ export function DevelopPlcCommissioning({ blocked, onDialogChange }: {
       {stored && <p style={{ overflowWrap: 'anywhere' }}>登记文件 {stored.path}<br />文件 SHA-256 <code>{stored.sha256}</code></p>}
       {(registration?.installed === false || updating) && !submission && <>
         <details><summary>现场声明字段</summary>
-          <p><code>schema</code> 填 <code>{schema}</code>。<code>stations</code> 列出一至六个工位。</p>
+          <p><code>schema</code> 填 <code>{schema}</code>。<code>stations</code> 可登记 1 至 {maxDocumentEntries} 个工位，每组最多连接 6 个。</p>
           <p><code>config_id</code>、<code>plc_id</code>、<code>revision</code> 用正整数字符串。<code>config_generation</code> 填实际配置代数，旧记录无代数时填 <code>null</code>。<code>protocol_reference</code> 填现场程序或协议的可追溯编号。</p>
           <p><code>handshake</code> 填 <code>{handshake}</code>。PLC 保持 <code>start_signal_offset</code> 启动位，直至应用复位。PLC 确认完成并清除 <code>res_finish_signal_offset</code> 完成位后，工位才能开始下一笔请求。<code>timing_authority</code> 填 <code>{timingAuthority}</code>，录音定界以应用观测的采样位置为依据。</p>
           <p>异常代码地址 <code>res_error_code_offset</code> 的 <code>error_encoding</code> 填 <code>{'{"kind":"int16"}'}</code>，或者填 <code>kind</code> 为 <code>s7_string</code> 及现场 <code>capacity</code>（1–254）。</p>

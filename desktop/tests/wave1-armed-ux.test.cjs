@@ -929,6 +929,31 @@ test('editable PLC protocol requires result SN capacity of at least 15 and an in
   });
 });
 
+test('commissioning displays and edits a stored registry larger than the arm group', async () => {
+  const document = protocol(15, 15, true);
+  const [station] = document.stations;
+  document.stations = Array.from({ length: 256 }, (_, index) => ({
+    ...station, config_id: String(index + 1), plc_id: String(index + 10 + (index < 7 ? 1 : 0)),
+    protocol_reference: 'Site protocol '.repeat(5).trim(),
+  }));
+  await mount(commissioning(), { invoke: async method => {
+    assert.equal(method, 'develop.factory_protocol_status');
+    return { installed: true, path: 'develop_plc_protocols.json', sha256: 'a'.repeat(64), document };
+  } }, async doc => {
+    await click(control(doc, '现场 PLC 协议'));
+    const modal = dialog(doc);
+    const registered = modal.querySelector('[aria-label="已登记的工位"]');
+    assert.ok(registered);
+    assert.match(registered.textContent, /配置 8 · PLC 17/);
+    assert.match(registered.textContent, /配置 256 · PLC 265/);
+    await click(control(modal, '更新现场协议'));
+    const source = modal.querySelector('textarea').value;
+    assert.ok(Buffer.byteLength(source) <= 128 * 1024, 'the prefilled document must fit the draft input');
+    const editable = JSON.parse(source);
+    assert.deepEqual(editable.stations, document.stations.map(({ layout_sha256, ...wire }) => wire));
+  });
+});
+
 for (const [input, output] of [[15, 10], [null, 16]]) {
   test(`installed protocol remains readable and repairable with input SN ${input} and result SN ${output}`, async () => {
     const document = protocol(input, output, true);

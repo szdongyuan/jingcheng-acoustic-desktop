@@ -7,9 +7,9 @@ import type { TestConfigChoice } from './TestConfigSelector';
 
 const maxProductionStations = 6;
 
-export function DevelopPlcProductionControls({ factory, configs, canConnect, canDisconnect, canSyncLimits = false, observation }: {
+export function DevelopPlcProductionControls({ factory, configs, canConnect, canDisconnect, canReconcile = false, canSyncLimits = false, observation }: {
   factory: DevelopFactory; configs: readonly TestConfigChoice[]; canConnect: boolean; canDisconnect: boolean;
-  canSyncLimits?: boolean; observation?: StandbyView | null;
+  canReconcile?: boolean; canSyncLimits?: boolean; observation?: StandbyView | null;
 }) {
   const { view, arm, disarm, refresh } = factory;
   const connected = view.snapshot?.armId != null;
@@ -101,10 +101,12 @@ export function DevelopPlcProductionControls({ factory, configs, canConnect, can
     </div>
     {showRecovery && <section aria-label="待核对的 PLC 写入">
       <ul>{pendingReceipts.map(receipt => <li key={receipt.route}>PLC {receipt.plcId} ({receipt.route})</li>)}</ul>
-      <p className="disabled-hint">请确认以上所有现场 PLC 已处于待机状态后重置；原待核对日志会自动归档备份。</p>
-      {canConnect && <button type="button" className="secondary compact"
-        onClick={() => factory.reconcilePending(pendingReceipts.map(receipt => receipt.route))}>
-        确认现场正常并重置待核对状态</button>}
+      {canConnect && (canReconcile ? <>
+        <p className="disabled-hint">请确认以上所有现场 PLC 已处于待机状态后重置；原待核对日志会自动归档备份。</p>
+        <button type="button" className="secondary compact"
+          onClick={() => factory.reconcilePending(pendingReceipts.map(receipt => receipt.route))}>
+          确认现场正常并重置待核对状态</button>
+      </> : <p className="disabled-hint">请联系工程师或管理员核对现场 PLC 并重置待核对状态。</p>)}
     </section>}
     {syncNotice && <p role="status" className="inline-pill-hint" title={syncNotice}>{syncNotice}</p>}
     <DevelopFactoryStatus factory={factory} configs={configs} />

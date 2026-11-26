@@ -43,13 +43,13 @@ async function withControls(invoke, run) {
   const root = createRoot(container);
   const owner = {};
   let factory;
-  function ConnectedControls({ canConnect }) {
+  function ConnectedControls({ canConnect, canReconcile }) {
     factory = useDevelopFactory(owner, true);
-    return React.createElement(Controls, { factory, configs: [], observation: null, canConnect, canDisconnect: true });
+    return React.createElement(Controls, { factory, configs: [], observation: null, canConnect, canReconcile, canDisconnect: true });
   }
   try {
     await run({
-      render: canConnect => React.act(async () => root.render(React.createElement(ConnectedControls, { canConnect }))),
+      render: (canConnect, canReconcile) => React.act(async () => root.render(React.createElement(ConnectedControls, { canConnect, canReconcile }))),
       refresh: () => React.act(async () => factory.refresh()),
       reconcile: () => React.act(async () => factory.reconcilePending([])),
       button: text => [...container.querySelectorAll('button')].find(button => button.textContent === text),
@@ -77,12 +77,19 @@ for (const initial of [fault, idle]) {
       }
       throw new Error(`unexpected RPC: ${method}`);
     }, async ({ render, button, text, reconcile }) => {
-      await render(false);
+      await render(false, true);
       if (initial.detail) assert.ok(text().includes(initial.detail));
       for (const row of pending) assert.ok(text().includes(`PLC ${row.plc_id} (${row.route})`));
       assert.equal(button(recovery), undefined);
 
-      await render(true);
+      for (const permission of [undefined, false]) {
+        await render(true, permission);
+        assert.ok(!button(recovery), 'recovery must be hidden without maintenance permission');
+        assert.ok(text().includes('请联系工程师或管理员核对现场 PLC 并重置待核对状态。'));
+        for (const row of pending) assert.ok(text().includes(`PLC ${row.plc_id} (${row.route})`));
+      }
+
+      await render(true, true);
       assert.ok(text().includes(hint));
       const confirm = button(recovery);
       assert.ok(confirm);
@@ -111,7 +118,7 @@ test('a stale route acknowledgment refreshes the list without replaying reconcil
     }
     throw new Error(`unexpected RPC: ${method}`);
   }, async ({ render, button, text }) => {
-    await render(true);
+    await render(true, true);
     assert.ok(button(recovery));
     assert.ok(!text().includes(pending[1].route));
     status = { ...idle, pending_receipts: pending };
@@ -134,7 +141,7 @@ test('pending PLC routes become visible on status after disarm', async () => {
     }
     throw new Error(`unexpected RPC: ${method}`);
   }, async ({ render, refresh, button, text }) => {
-    await render(true);
+    await render(true, true);
     assert.equal(button(recovery), undefined);
     const disarm = button('断开检测连接');
     assert.ok(disarm);

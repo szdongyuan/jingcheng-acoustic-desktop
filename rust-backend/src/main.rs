@@ -1629,6 +1629,15 @@ fn authorize_test_configuration(backend: &Backend) -> Result<(), (&'static str, 
     }
 }
 
+#[cfg(all(windows, feature = "production-audio"))]
+fn authorize_plc_reconciliation(backend: &Backend) -> Result<(), (&'static str, String)> {
+    match backend.user.as_ref().map(|(_, role)| role.as_str()) {
+        None => Err(("UNAUTHENTICATED", "请先登录".into())),
+        Some("管理员" | "工程师") => Ok(()),
+        _ => Err(("FORBIDDEN", "当前用户没有核对重置 PLC 写入状态的权限".into())),
+    }
+}
+
 #[cfg(windows)]
 fn config_check_request(backend: &Backend, params: &Value) -> Result<i64, (&'static str, String)> {
     authorize_test_configuration(backend)?;
@@ -3384,6 +3393,7 @@ fn serve(
                     }
                     "develop.factory_disarm" => return develop_factory.disarm(&params, session),
                     "develop.factory_reconcile_pending" => {
+                        authorize_plc_reconciliation(&backend)?;
                         if develop_factory.in_use() {
                             return Err(("FACTORY_BUSY", "请先停止当前自动检测工位".into()));
                         }
