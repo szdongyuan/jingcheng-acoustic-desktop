@@ -13,6 +13,8 @@ type ExportProblem = { error: EvalError } & (
   | { unconfirmed: true; target: string; resume?: never }
   | { unconfirmed?: false; resume?: Run }
 );
+type ExportEntry = { target: string; problem?: ExportProblem; receipt?: Receipt };
+const emptyExportSession: { run: Run | null; byJob: ReadonlyMap<string, ExportEntry> } = { run: null, byJob: new Map() };
 type PagePosition = { offset: number; previous: number[] };
 const categoryLabels: Record<ExportCategory, string> = {
   NG_to_OK: '漏检样本（NG 判为 OK）', OK_to_NG: '误杀样本（OK 判为 NG）',
@@ -29,29 +31,109 @@ function readReceipt(status: Record<string, unknown>, id: string, exportDir: str
   return { export_id: id, export_dir: exportDir, phase: 'completed', fatal_error: null, exported_samples, copied_files, summary_csv_path, error_count, category_counts };
 }
 
-export function AiDatasetExportView({ active, canEval, jobId, results, trialThreshold, excludeNotlabel, backToEval, backToStft, transport: { rpc, poll } }: {
-  active: boolean; canEval: boolean; jobId: string; results: EvalSampleResult[]; trialThreshold: number; excludeNotlabel: boolean;
-  backToEval: () => void; backToStft: () => void; transport: DatasetEvalTransport;
+// The AI page owns the worker across its workspaces. Rust has one export slot per session.
+export function useDatasetExportSession(canEval: boolean, { rpc, poll }: DatasetEvalTransport) {
+  const [session, setSession] = useState(emptyExportSession);
+  const { run } = session;
+
+  useEffect(() => {
+    if (!canEval) setSession(emptyExportSession);
+  }, [canEval]);
+
+  useEffect(() => {
+    if (!canEval || !run) return;
+    const { job_id: jobId, export_dir: target } = run.input;
+    const id = run.id;
+    function finish(outcome: Omit<ExportEntry, 'target'>) {
+      setSession(previous => ({ run: null, byJob: new Map(previous.byJob).set(jobId, { target, ...outcome }) }));
+    }
+    return poll(async current => {
+      try {
+        if (!id) {
+          const ack = record(await rpc('ai.dataset_eval_export_errors', run.input));
+          if (!current()) return false;
+          if (!isId(ack?.export_id) || ack.phase !== 'running') throw Object.assign(invalidExport(), { requestMayHaveBeenSent: true });
+          const identified = { ...run, id: ack.export_id };
+          setSession(previous => ({ ...previous, run: identified }));
+          return false;
+        }
+        const status = record(await rpc('ai.dataset_eval_export_status', { export_id: id }));
+        if (!current()) return false;
+        if (!status || status.export_id !== id || status.export_dir !== target) throw invalidExport();
+        if (status.phase === 'running' && status.fatal_error === null) return true;
+        if (status.phase === 'completed' && status.fatal_error === null) {
+          finish({ receipt: readReceipt(status, id, target) });
+        } else if ((status.phase === 'failed' || status.phase === 'cancelled') && errorRow(status.fatal_error)) {
+          finish({ problem: { error: status.fatal_error } });
+        } else throw invalidExport();
+      } catch (error) {
+        if (!current()) return false;
+        const details = record(error);
+        const code = isId(details?.code) ? details.code : '';
+        const issue = { code, message: errorMessage(error) };
+        // A lost start receipt cannot be read back without an ID. A lost status receipt can.
+        finish({ problem: !id && details?.requestMayHaveBeenSent === true
+          ? { error: issue, unconfirmed: true, target }
+          : { error: issue, resume: id && code !== 'DATASET_EVAL_NOT_FOUND' ? { ...run, id } : undefined } });
+      }
+      return false;
+    });
+  }, [canEval, run, rpc, poll]);
+
+  function begin(attempt: Run) {
+    if (!canEval) return;
+    const { job_id: jobId, export_dir: target } = attempt.input;
+    setSession(previous => {
+      const entry = previous.byJob.get(jobId);
+      if (previous.run || entry?.problem?.unconfirmed) return previous;
+      const byJob = new Map(previous.byJob);
+      if (!attempt.id && !absolutePath(target)) {
+        const problem = { error: { code: '', message: '请选择有效的导出目标绝对路径。' } };
+        return { ...previous, byJob: byJob.set(jobId, { ...entry, target, problem }) };
+      }
+      return { run: attempt, byJob: byJob.set(jobId, { target }) };
+    });
+  }
+
+  function acknowledge(jobId: string) {
+    if (!canEval) return;
+    setSession(previous => {
+      const entry = previous.byJob.get(jobId);
+      if (!entry?.problem?.unconfirmed) return previous;
+      return { ...previous, byJob: new Map(previous.byJob).set(jobId, { target: entry.target }) };
+    });
+  }
+
+  return { ...session, begin, acknowledge };
+}
+
+export type DatasetExportSession = ReturnType<typeof useDatasetExportSession>;
+
+export function AiDatasetExportView({ active, canEval, jobId, results, trialThreshold, excludeNotlabel, backToEval, backToStft,
+  transport: { rpc }, exportSession }: {
+  active: boolean; canEval: boolean; jobId: string; results: EvalSampleResult[]; trialThreshold: number; excludeNotlabel: boolean | null;
+  backToEval: () => void; backToStft: () => void; transport: DatasetEvalTransport; exportSession: DatasetExportSession;
 }) {
+  const { run, byJob, begin, acknowledge } = exportSession;
+  const entry = byJob.get(jobId);
+  const { receipt, problem } = entry ?? {};
+  const resume = problem?.resume;
   const [categories, setCategories] = useState<ExportCategory[]>(['NG_to_OK', 'OK_to_NG']);
-  const [directory, setDirectory] = useState('');
+  const [directory, setDirectory] = useState(entry?.target ?? '');
   const [mode, setMode] = useState<ExportMode>('raw_all_channels');
   const [summaryCsv, setSummaryCsv] = useState(true);
   const [picking, setPicking] = useState(false);
   const [pickerError, setPickerError] = useState('');
-  const [run, setRun] = useState<Run | null>(null);
-  const [problem, setProblem] = useState<ExportProblem | null>(null);
-  const [receipt, setReceipt] = useState<Receipt | null>(null);
   const [pageRequest, setPageRequest] = useState<PagePosition | null>(null);
   const [errorPage, setErrorPage] = useState<{ page: EvalPage<DiagnosticRow>; previous: number[] } | null>(null);
   const [pageError, setPageError] = useState('');
   const target = directory.trim();
-  const selectedCategories = useMemo(() => excludeNotlabel ? categories.filter(category => category !== 'NOTLABEL_as_NG') : categories,
+  const selectedCategories = useMemo(() => excludeNotlabel === false ? categories : categories.filter(category => category !== 'NOTLABEL_as_NG'),
     [categories, excludeNotlabel]);
   const preview = useMemo(() => buildExportTreePreview(results, trialThreshold, selectedCategories, mode, target, summaryCsv),
     [results, trialThreshold, selectedCategories, mode, target, summaryCsv]);
   const locked = !canEval || !!run;
-  const canRun = !locked && !picking && !!target && preview.totalSamples > 0 && !problem?.resume && !problem?.unconfirmed;
+  const canRun = !locked && !picking && !!target && preview.totalSamples > 0 && !resume && !problem?.unconfirmed;
 
   useEffect(() => {
     if (!active || !canEval) { setPicking(false); return; }
@@ -69,46 +151,10 @@ export function AiDatasetExportView({ active, canEval, jobId, results, trialThre
   }, [active, canEval, picking, rpc]);
 
   useEffect(() => {
-    if (!run) return;
-    if (!canEval) {
-      setRun(null);
-      setProblem({ error: { code: 'AUTH_SESSION_CHANGED', message: '当前导出结果未确认，请先检查目标目录。' } });
-      return;
-    }
-    let id = run.id;
-    return poll(async current => {
-      try {
-        if (!id) {
-          const ack = record(await rpc('ai.dataset_eval_export_errors', run.input));
-          if (!current()) return false;
-          if (!isId(ack?.export_id) || ack.phase !== 'running') throw Object.assign(invalidExport(), { requestMayHaveBeenSent: true });
-          id = ack.export_id;
-        }
-        const status = record(await rpc('ai.dataset_eval_export_status', { export_id: id }));
-        if (!current()) return false;
-        if (!status || status.export_id !== id || status.export_dir !== run.input.export_dir) throw invalidExport();
-        if (status.phase === 'running' && status.fatal_error === null) return true;
-        if (status.phase === 'completed' && status.fatal_error === null) {
-          const report = readReceipt(status, id, run.input.export_dir);
-          setReceipt(report);
-          if (report.error_count) setPageRequest({ offset: 0, previous: [] });
-        } else if ((status.phase === 'failed' || status.phase === 'cancelled') && errorRow(status.fatal_error)) {
-          setProblem({ error: status.fatal_error });
-        } else throw invalidExport();
-      } catch (error) {
-        if (!current()) return false;
-        const details = record(error);
-        const code = isId(details?.code) ? details.code : '';
-        const issue = { code, message: errorMessage(error) };
-        // A lost start receipt cannot be read back without an ID. A lost status receipt can.
-        setProblem(!id && details?.requestMayHaveBeenSent === true
-          ? { error: issue, unconfirmed: true, target: run.input.export_dir }
-          : { error: issue, resume: id && code !== 'DATASET_EVAL_NOT_FOUND' ? { ...run, id } : undefined });
-      }
-      setRun(null);
-      return false;
-    });
-  }, [canEval, run, rpc, poll]);
+    setErrorPage(null);
+    setPageError('');
+    setPageRequest(receipt?.error_count ? { offset: 0, previous: [] } : null);
+  }, [receipt]);
 
   useEffect(() => {
     if (!canEval || !receipt || !pageRequest) return;
@@ -127,9 +173,8 @@ export function AiDatasetExportView({ active, canEval, jobId, results, trialThre
 
   function start() {
     if (!canRun) return;
-    if (!absolutePath(target)) { setProblem({ error: { code: '', message: '请选择有效的导出目标绝对路径。' } }); return; }
-    setProblem(null); setPickerError(''); setReceipt(null); setErrorPage(null); setPageRequest(null); setPageError('');
-    setRun({ input: { job_id: jobId, threshold: trialThreshold, categories: selectedCategories, mode, export_dir: target, summary_csv: summaryCsv } });
+    setPickerError('');
+    begin({ input: { job_id: jobId, threshold: trialThreshold, categories: selectedCategories, mode, export_dir: target, summary_csv: summaryCsv } });
   }
 
   if (!active) return null;
@@ -145,10 +190,9 @@ export function AiDatasetExportView({ active, canEval, jobId, results, trialThre
         {problem.unconfirmed ? <>。无法确认导出是否已启动。请先检查原目标目录 <strong>{problem.target}</strong>，确认后再重新导出。</>
           : !problem.resume && (problem.error.code === 'EXPORT_DIR_CONFLICT' ? '。请选择测试集之外的其他目录。'
             : problem.error.code === 'IO_ERROR' ? '。请检查目标目录是否存在且可写。' : '')}</span>
-      {problem.unconfirmed ? <button type="button" className="secondary compact" disabled={!canEval} onClick={() => setProblem(null)}>已核对目标目录，解锁重新导出</button>
-        : problem.resume ? <button type="button" className="secondary compact" disabled={!canEval} onClick={() => {
-          setRun(problem.resume ?? null); setProblem(null);
-        }}>重试读取导出状态</button> : <button type="button" className="secondary compact" disabled={!canRun} onClick={start}>重试导出</button>}
+      {problem.unconfirmed ? <button type="button" className="secondary compact" disabled={!canEval} onClick={() => acknowledge(jobId)}>已核对目标目录，解锁重新导出</button>
+        : resume ? <button type="button" className="secondary compact" disabled={locked} onClick={() => begin(resume)}>重试读取导出状态</button>
+          : <button type="button" className="secondary compact" disabled={!canRun} onClick={start}>重试导出</button>}
     </div>}
     {receipt && <div className="ai-eval-banner ai-eval-ok" role="status">
       <span>导出完成：{receipt.exported_samples} 个样本 · {receipt.copied_files} 个 WAV 文件 · {receipt.export_dir}
@@ -176,11 +220,12 @@ export function AiDatasetExportView({ active, canEval, jobId, results, trialThre
         <div className="ai-eval-line"><h3>1. 选择要导出的错误 / 异常类别</h3><span className="ai-eval-badge">共 {preview.totalSamples} 个样本 · {preview.totalFiles} 个文件</span></div>
         <div className="ai-eval-stack">{exportCategories.map(category => {
           const { samples, files } = preview.categoryCounts[category];
-          const excluded = excludeNotlabel && category === 'NOTLABEL_as_NG';
+          const unavailable = excludeNotlabel !== false && category === 'NOTLABEL_as_NG';
           return <label className="ai-eval-line ai-eval-export-category" key={category}>
-            <span className="ai-eval-inline"><input type="checkbox" checked={selectedCategories.includes(category)} disabled={locked || excluded} onChange={e => {
+            <span className="ai-eval-inline"><input type="checkbox" checked={selectedCategories.includes(category)} disabled={locked || unavailable} onChange={e => {
               setCategories(exportCategories.filter(item => item === category ? e.target.checked : selectedCategories.includes(item)));
-            }} />{categoryLabels[category]}</span><span className="ai-eval-badge">{excluded ? '已排除（未推理）' : `${samples} 样本 / ${files} 文件`}</span>
+            }} />{categoryLabels[category]}</span><span className="ai-eval-badge">{unavailable
+              ? (excludeNotlabel === null ? '待恢复（暂不包含）' : '已排除（未推理）') : `${samples} 样本 / ${files} 文件`}</span>
           </label>;
         })}</div>
         <div className="ai-eval-field">

@@ -10,7 +10,12 @@ before(async () => {
   server = await createServer({ root: path.resolve(__dirname, '..'), server: { middlewareMode: true }, appType: 'custom', logLevel: 'silent' });
   data = await server.ssrLoadModule('/src/aiDatasetEvalData.ts');
   ({ AiPage } = await server.ssrLoadModule('/src/AiPage.tsx'));
-  ({ AiDatasetEvalTab } = await server.ssrLoadModule('/src/AiDatasetEvalTab.tsx'));
+  const { AiDatasetEvalTab: Tab, datasetEvalTransport } = await server.ssrLoadModule('/src/AiDatasetEvalTab.tsx');
+  const { useDatasetExportSession } = await server.ssrLoadModule('/src/AiDatasetExportView.tsx');
+  AiDatasetEvalTab = function DatasetTabHarness(props) {
+    const exportSession = useDatasetExportSession(props.canDatasetEval, datasetEvalTransport);
+    return React.createElement(Tab, { ...props, exportSession });
+  };
   ({ default: App } = await server.ssrLoadModule('/src/App.tsx'));
 });
 after(async () => { await server?.close(); });
@@ -754,6 +759,115 @@ test('a lost export start ACK blocks a second copy until the target directory ha
   }, { job: status(), rpc(method, params, fallback) {
     if (method === 'export_errors') return ++starts === 1 ? failure('BRIDGE_UNCERTAIN', '启动回执丢失', true) : { export_id: 'confirmed', phase: 'running' };
     if (method === 'export_status') return exportDone('confirmed');
+    return fallback(method, params);
+  } });
+});
+
+test('an unconfirmed export stays locked for the same job and directory across a workspace remount', async () => {
+  let starts = 0;
+  await mount(async ({ doc, open, click, field, input, button, calls }) => {
+    await open();
+    await click('导出错误音频');
+    await input(field('导出目标文件夹'), exportDir);
+    await click('开始导出错误音频');
+    assert.match(doc.querySelector('#evalExport [role="alert"]').textContent, /导出启动未确认/);
+    const workspace = doc.querySelector('.ai-eval-workspace');
+    await click('工具链管理');
+    assert.equal(workspace.isConnected, false);
+    await open();
+    await click('导出错误音频');
+    const view = doc.querySelector('#evalExport');
+    assert.equal(field('导出目标文件夹').value, exportDir);
+    assert.match(view.querySelector('[role="alert"]').textContent, /启动回执丢失/);
+    assert.ok(view.querySelector('[role="alert"]').textContent.includes(exportDir));
+    assert.equal(button('开始导出错误音频', view).disabled, true);
+    assert.equal([...view.querySelectorAll('button')].some(el => el.textContent === '重试导出'), false);
+    await click('开始导出错误音频', view);
+    assert.equal(starts, 1);
+    assert.equal(calls.some(([m]) => m === 'export_status'), false);
+    await click('已核对目标目录，解锁重新导出', view);
+    assert.equal(starts, 1);
+    assert.equal(button('开始导出错误音频', view).disabled, false);
+  }, { job: status(), rpc(method, params, fallback) {
+    if (method === 'export_errors') { starts++; return failure('BRIDGE_UNCERTAIN', '启动回执丢失', true); }
+    return fallback(method, params);
+  } });
+});
+
+test('a pending export keeps its worker and receipt across workspace remounts without reissuing start', async () => {
+  const ack = deferred();
+  const settled = deferred();
+  let statusReads = 0;
+  await mount(async ({ doc, open, click, field, input, button, calls, waitFor, render }) => {
+    await open();
+    await click('导出错误音频');
+    await input(field('导出目标文件夹'), exportDir);
+    await click('开始导出错误音频');
+    await click('工具链管理');
+    await open();
+    await click('导出错误音频');
+    assert.match(doc.querySelector('#evalExport').textContent, /正在导出错误音频/);
+    assert.equal(button('开始导出错误音频').disabled, true);
+    await React.act(async () => ack.resolve({ export_id: 'known', phase: 'running' }));
+    assert.equal(statusReads, 1);
+    await click('工具链管理');
+    await waitFor(() => statusReads === 2);
+    await React.act(async () => settled.resolve(exportDone('known', exportDir, { summary_csv_path: `${exportDir}\\summary.csv` })));
+    await open();
+    await click('导出错误音频');
+    assert.match(doc.querySelector('#evalExport').textContent, /导出完成.*summary\.csv/);
+    assert.equal(field('导出目标文件夹').value, exportDir);
+    assert.equal(calls.filter(([method]) => method === 'export_errors').length, 1);
+    assert.deepEqual(calls.filter(([method]) => method === 'export_status').map(([, params]) => params), [{ export_id: 'known' }, { export_id: 'known' }]);
+    await click('工具链管理');
+    await render({ canDatasetEval: false });
+    await render({ canDatasetEval: true });
+    await open();
+    await click('导出错误音频');
+    assert.doesNotMatch(doc.querySelector('#evalExport').textContent, /导出完成/);
+    assert.equal(field('导出目标文件夹').value, '');
+  }, { job: status(), rpc(method, params, fallback) {
+    if (method === 'export_errors') return ack.promise;
+    if (method === 'export_status') return ++statusReads === 1
+      ? { export_id: 'known', export_dir: exportDir, phase: 'running', fatal_error: null } : settled.promise;
+    return fallback(method, params);
+  } });
+});
+
+test('failed job metadata restore excludes NOTLABEL from exports until the frozen config is recovered', async () => {
+  const retry = deferred();
+  let reads = 0;
+  let exports = 0;
+  await mount(async ({ doc, open, click, field, input, button, calls }) => {
+    await open();
+    assert.ok(doc.querySelector('#evalPopulated'), 'metadata failure must not hide the completed job');
+    assert.match(doc.body.textContent, /扫描快照暂不可读/);
+    await click('导出错误音频');
+    const notlabel = () => field('NOTLABEL 预测为 NG');
+    assert.equal(notlabel().disabled, true);
+    assert.match(notlabel().labels[0].textContent, /待恢复（暂不包含）/);
+    await React.act(async () => notlabel().click());
+    await input(field('导出目标文件夹'), exportDir);
+    await click('开始导出错误音频');
+    const payloads = () => calls.filter(([method]) => method === 'export_errors').map(([, params]) => params.categories);
+    assert.deepEqual(payloads(), [['NG_to_OK', 'OK_to_NG']]);
+    await click('重试读取配置');
+    assert.equal(button('重试读取配置').disabled, true);
+    assert.equal(notlabel().disabled, true);
+    assert.equal(field('导出目标文件夹').value, exportDir);
+    assert.deepEqual(calls.filter(([method]) => method === 'scan_status').map(([, params]) => params), [{ scan_id: 'scan-1' }, { scan_id: 'scan-1' }]);
+    await React.act(async () => retry.resolve(snapshot('scan-1', { exclude_notlabel: false })));
+    assert.equal(notlabel().disabled, false);
+    assert.match(notlabel().labels[0].textContent, /1 样本 \/ 1 文件/);
+    assert.doesNotMatch(doc.body.textContent, /扫描快照暂不可读/);
+    await React.act(async () => notlabel().click());
+    assert.match(doc.querySelector('#evalExport pre').textContent, /NOTLABEL_as_NG/);
+    await click('开始导出错误音频');
+    assert.deepEqual(payloads(), [['NG_to_OK', 'OK_to_NG'], ['NG_to_OK', 'OK_to_NG', 'NOTLABEL_as_NG']]);
+  }, { job: status(), rpc(method, params, fallback) {
+    if (method === 'scan_status') return ++reads === 1 ? failure('IO_ERROR', '扫描快照暂不可读') : retry.promise;
+    if (method === 'export_errors') return { export_id: String(++exports), phase: 'running' };
+    if (method === 'export_status') return exportDone(params.export_id);
     return fallback(method, params);
   } });
 });

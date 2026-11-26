@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type FormEvent, type MutableRefObject } from 'react';
 import { dictionary } from './analysisData';
-import { AiDatasetEvalTab } from './AiDatasetEvalTab';
+import { AiDatasetEvalTab, datasetEvalTransport } from './AiDatasetEvalTab';
+import { useDatasetExportSession } from './AiDatasetExportView';
 import { newToolchainDraft, readToolchainStatus, toolchainRecipe, type ToolchainDraft, type ToolchainStatus } from './aiRegistryData';
 import { errorMessage, invoke, invokeAiRegistry } from './backend';
 import './DevelopManagementPages.css';
@@ -34,6 +35,7 @@ export function AiPage({ canManage = false, canWrite = false, datasetEvalSupport
 } = {}) {
   const [activeWorkspace, setActiveWorkspace] = useState<'toolchain' | 'dataset'>('toolchain');
   const showDataset = datasetEvalSupported && activeWorkspace === 'dataset';
+  const exportSession = useDatasetExportSession(datasetEvalSupported && canDatasetEval, datasetEvalTransport);
   const [rows, setRows] = useState<Toolchain[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [creating, setCreating] = useState(false);
@@ -297,7 +299,7 @@ export function AiPage({ canManage = false, canWrite = false, datasetEvalSupport
           {notice && <span className="success-banner inline-banner" role="status">{notice}</span>}
         </div>}
       </div>
-      {showDataset ? <AiDatasetEvalTab key={String(canDatasetEval)} canDatasetEval={canDatasetEval} captureActive={captureActive} /> : <div className="develop-ai-layout">
+      {showDataset ? <AiDatasetEvalTab key={String(canDatasetEval)} canDatasetEval={canDatasetEval} captureActive={captureActive} exportSession={exportSession} /> : <div className="develop-ai-layout">
       <div className="develop-ai-sidebar">
         <div className="develop-management-actions">
           <button className="primary" disabled={!writable || lockSelection || creating} onClick={create}>新建</button>

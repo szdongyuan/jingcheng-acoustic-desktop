@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { errorMessage, invoke, invokeAiDatasetEval, type AiDatasetEvalMethod } from './backend';
 import { AiDatasetStftView } from './AiDatasetStftView';
-import { AiDatasetExportView } from './AiDatasetExportView';
+import { AiDatasetExportView, type DatasetExportSession } from './AiDatasetExportView';
 import {
   computeEvalMetrics, computeScoreHistogram, count, diagnosticRow, filterAndSortSamples, formatThreshold, isDatasetPlaybackStatus,
   isEvalJobStatus, isEvalSampleResult, isId, isJobPhase, isPlaybackIdentity, isProbability, isScanSample, isScanSnapshot,
@@ -47,8 +47,8 @@ function poll(read: (current: () => boolean) => Promise<boolean>) {
   return () => { active = false; clearTimeout(timer); };
 }
 
-const transport = { rpc, poll };
-export type DatasetEvalTransport = typeof transport;
+export const datasetEvalTransport = { rpc, poll };
+export type DatasetEvalTransport = typeof datasetEvalTransport;
 
 function toolchainChoice(value: unknown): ToolchainChoice {
   const v = record(value);
@@ -106,7 +106,9 @@ function validationFromBackend(code: unknown, message: string, field: SetupField
   return null;
 }
 
-export function AiDatasetEvalTab({ canDatasetEval, captureActive }: { canDatasetEval: boolean; captureActive: boolean }) {
+export function AiDatasetEvalTab({ canDatasetEval, captureActive, exportSession }: {
+  canDatasetEval: boolean; captureActive: boolean; exportSession: DatasetExportSession;
+}) {
   const [setup, setSetup] = useState(initialSetup);
   const [catalog, setCatalog] = useState<Catalog | null>(null);
   const [catalogError, setCatalogError] = useState('');
@@ -145,9 +147,12 @@ export function AiDatasetEvalTab({ canDatasetEval, captureActive }: { canDataset
   const busyJob = activeJob(job?.phase);
   const stopRequested = job && cancelJobId === job.job_id;
   const cancelling = job?.phase === 'cancelling' || (busyJob && stopRequested);
-  const setupLocked = !canDatasetEval || !checkedJob || busyJob || operation === 'start' || (scanning && scanRequest?.restore === true);
+  const restoringJobScan = scanRequest?.restore === true;
+  const setupLocked = !canDatasetEval || !checkedJob || busyJob || operation === 'start' || restoringJobScan;
   const canStart = !setupLocked && !captureActive && !scanning && !operation && scan?.phase === 'ready' && !validation;
   const showPreview = !!scan && (!job || job.scan_id !== scan.scan_id);
+  const needsJobScan = !!job && jobScan?.scan_id !== job.scan_id;
+  const canRestoreJobScan = canDatasetEval && needsJobScan && !showPreview && !scanRequest && !scanning && !operation;
   const showResults = checkedJob && !!job && !busyJob && finalResults && !showPreview && !scanning;
   const defaultThreshold = job?.default_threshold ?? null;
   const threshold = override ?? defaultThreshold ?? fallbackThreshold;
@@ -312,6 +317,12 @@ export function AiDatasetEvalTab({ canDatasetEval, captureActive }: { canDataset
     setScan(null); setPreview(null); setPreviewWarning(null); setScanning(false); setPaging(false); setScanRequest(null);
     setValidation(null); setActionError(''); setNotice('');
     return generation;
+  }
+
+  function retryJobScan() {
+    if (!job || !canRestoreJobScan) return;
+    setActionError('');
+    setScanRequest({ id: job.scan_id, generation: ++scanGeneration.current, restore: true });
   }
 
   function editSetup(changes: Partial<Setup>) {
@@ -530,6 +541,10 @@ export function AiDatasetEvalTab({ canDatasetEval, captureActive }: { canDataset
     {jobError && <div className="ai-eval-banner ai-eval-error" role="alert">读取推理任务失败，将自动重试：{jobError}</div>}
     {job?.fatal_error && !busyJob && <div className="ai-eval-banner ai-eval-error" role="alert">{job.phase === 'cancelled' ? '任务取消：' : '推理中断：'}{job.fatal_error.message}</div>}
     {actionError && <div className="ai-eval-banner ai-eval-error" role="alert">{actionError}</div>}
+    {needsJobScan && !showPreview && <div className="ai-eval-banner ai-eval-warning" role="status">
+      <span>{restoringJobScan ? '正在读取本次推理的配置…' : '未读取到本次推理的配置。'}</span>
+      <button type="button" className="secondary compact" disabled={!canRestoreJobScan} onClick={retryJobScan}>重试读取配置</button>
+    </div>}
     {previewWarning && <div className="ai-eval-banner ai-eval-warning" role="alert">读取扫描预览失败：{previewWarning.message}
       <button type="button" className="secondary compact" disabled={!canDatasetEval || paging} onClick={() => {
         if (previewWarning.page) void changePreviewPage(previewWarning.page.kind, previewWarning.page.next);
@@ -575,10 +590,10 @@ export function AiDatasetEvalTab({ canDatasetEval, captureActive }: { canDataset
       <AiDatasetStftView key={`stft:${job.job_id}`} active={subTab === 'stft'} canEval={canDatasetEval} jobId={job.job_id} results={results}
         trialThreshold={threshold} sampleId={selectedSampleId} selectSample={setSelectedSampleId} showAll={stftShowAll} setShowAll={setStftShowAll}
         playback={playback} playbackActive={playbackActive} playDisabled={playDisabled} stopDisabled={stopDisabled} play={playSample} stop={stopPlayback}
-        openExport={() => setSubTab('export')} transport={transport} />
+        openExport={() => setSubTab('export')} transport={datasetEvalTransport} />
       <AiDatasetExportView key={`export:${job.job_id}`} active={subTab === 'export'} canEval={canDatasetEval} jobId={job.job_id} results={results}
-        trialThreshold={threshold} excludeNotlabel={jobScan?.exclude_notlabel ?? false}
-        backToEval={() => setSubTab('eval')} backToStft={() => setSubTab('stft')} transport={transport} />
+        trialThreshold={threshold} excludeNotlabel={jobScan?.scan_id === job.scan_id ? jobScan.exclude_notlabel : null}
+        backToEval={() => setSubTab('eval')} backToStft={() => setSubTab('stft')} transport={datasetEvalTransport} exportSession={exportSession} />
     </> : showPreview ? <ScanPreview scan={scan} preview={preview} start={() => start()} startDisabled={startDisabled} paging={paging} changePage={changePreviewPage} />
     : job && !scanning ? <div className="ai-eval-box" role="status">正在读取推理结果…</div>
     : !scanning && <div id="evalEmpty" className="ai-eval-box ai-eval-empty">
