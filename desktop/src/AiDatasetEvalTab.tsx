@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { errorMessage, invoke, invokeAiDatasetEval, type AiDatasetEvalMethod } from './backend';
 import { AiDatasetStftView } from './AiDatasetStftView';
 import { AiDatasetExportView, type DatasetExportSession } from './AiDatasetExportView';
@@ -121,6 +121,8 @@ export function AiDatasetEvalTab({ canDatasetEval, captureActive, exportSession 
   const [scanning, setScanning] = useState(false);
   const [paging, setPaging] = useState(false);
   const scanGeneration = useRef(0);
+  const canDatasetEvalRef = useRef(canDatasetEval);
+  const pickerGeneration = useRef(0);
   const [validation, setValidation] = useState<Validation | null>(null);
   const [notice, setNotice] = useState('');
   const [actionError, setActionError] = useState('');
@@ -160,6 +162,14 @@ export function AiDatasetEvalTab({ canDatasetEval, captureActive, exportSession 
   const errors = metrics.ngOk + metrics.okNg + metrics.failedCount + metrics.nlNg;
 
   useEffect(() => () => { lifetime.current++; scanGeneration.current++; }, []);
+
+  useLayoutEffect(() => {
+    canDatasetEvalRef.current = canDatasetEval;
+    return () => {
+      canDatasetEvalRef.current = false;
+      pickerGeneration.current++;
+    };
+  }, [canDatasetEval]);
 
   useEffect(() => {
     if (!canDatasetEval) return;
@@ -368,10 +378,17 @@ export function AiDatasetEvalTab({ canDatasetEval, captureActive, exportSession 
   }
 
   function pickDirectory(thenScan: boolean) {
-    const generation = scanGeneration.current;
+    const scanAtOpen = scanGeneration.current;
+    const pickerAtOpen = pickerGeneration.current;
     void perform('pick', async active => {
-      const reply = record(await rpc('ai.dataset_eval_pick_dataset_dir'));
-      if (!active() || generation !== scanGeneration.current || reply?.canceled === true) return;
+      const current = () => active() && canDatasetEvalRef.current && pickerAtOpen === pickerGeneration.current
+        && scanAtOpen === scanGeneration.current;
+      const value = await rpc('ai.dataset_eval_pick_dataset_dir').catch(error => {
+        if (current()) throw error;
+      });
+      if (!current()) return;
+      const reply = record(value);
+      if (reply?.canceled === true) return;
       if (reply?.canceled !== false || !isId(reply.dataset_dir)) throw invalidReply();
       const dataset_dir = reply.dataset_dir;
       if (thenScan) { setSetup({ ...setup, dataset_dir }); await scanDataset({ ...setup, dataset_dir }); }

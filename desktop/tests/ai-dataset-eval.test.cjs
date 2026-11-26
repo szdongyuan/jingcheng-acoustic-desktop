@@ -285,6 +285,40 @@ test('readonly workspace disables setup and does not query evaluation or expose 
   }, { props: { canDatasetEval: false } });
 });
 
+for (const [scenario, restoredBeforePick, reply] of [
+  ['while disabled', false, { canceled: false, dataset_dir: 'D:\\stale-dataset' }],
+  ['after re-enabling', true, { canceled: false, dataset_dir: 'D:\\stale-dataset' }],
+  ['when the old request fails', true, failure('AUTH_SESSION_CHANGED', '上一次目录选择已失效')],
+]) {
+  test(`dataset picker ignores a stale reply ${scenario}`, async () => {
+    const stale = deferred();
+    let picks = 0;
+    await mount(async ({ doc, open, click, field, calls, render, waitFor }) => {
+      await open();
+      await click('选择测试集目录并扫描');
+      assert.equal(picks, 1);
+      await render({ canDatasetEval: false });
+      assert.equal(field(folderLabel).disabled, true);
+      if (restoredBeforePick) await render({ canDatasetEval: true });
+      await React.act(async () => stale.resolve(reply));
+      const scanCalls = () => calls.filter(([method]) => method === 'scan');
+      assert.deepEqual(scanCalls(), []);
+      assert.equal(field(folderLabel).value, '');
+      assert.equal(doc.querySelector('#evalPreview'), null);
+      assert.doesNotMatch(doc.body.textContent, /上一次目录选择已失效/);
+
+      if (!restoredBeforePick) await render({ canDatasetEval: true });
+      await click('选择测试集目录并扫描');
+      await waitFor(() => doc.querySelector('#evalPreview'));
+      assert.equal(picks, 2);
+      assert.deepEqual(scanCalls().map(([, params]) => params.dataset_dir), [dir]);
+    }, { rpc(method, params, fallback) {
+      if (method === 'pick_dataset_dir' && ++picks === 1) return stale.promise;
+      return fallback(method, params);
+    } });
+  });
+}
+
 test('start respects capture state, uses scan ID, and displays and resolves a null default during polling', async () => {
   let phase = 'running';
   await mount(async ({ doc, open, click, button, calls, waitFor, render, field }) => {
@@ -938,6 +972,24 @@ test('readonly inspection keeps loaded results but ignores a stale export picker
     assert.match(doc.querySelector('#evalStft').textContent, /motor-3\.wav/);
     assert.equal(button('▶ 试听当前通道').disabled, true);
     assert.equal(calls.some(([m]) => ['stft_start', 'play_sample', 'export_errors'].includes(m)), false);
+  }, { tab: true, job: status(), rpc(method, params, fallback) {
+    if (method === 'pick_export_dir') return stalePick.promise;
+    return fallback(method, params);
+  } });
+});
+
+test('an export folder picked before disablement cannot overwrite the destination after re-enabling evaluation', async () => {
+  const stalePick = deferred();
+  await mount(async ({ click, field, input, render, button }) => {
+    await click('导出错误音频');
+    await input(field('导出目标文件夹'), exportDir);
+    await click('浏览目录');
+    assert.equal(button('浏览目录').disabled, true);
+    await render({ canDatasetEval: false });
+    await render({ canDatasetEval: true });
+    await React.act(async () => stalePick.resolve({ canceled: false, export_dir: 'D:\\Stale' }));
+    assert.equal(field('导出目标文件夹').value, exportDir);
+    assert.equal(button('浏览目录').disabled, false);
   }, { tab: true, job: status(), rpc(method, params, fallback) {
     if (method === 'pick_export_dir') return stalePick.promise;
     return fallback(method, params);
