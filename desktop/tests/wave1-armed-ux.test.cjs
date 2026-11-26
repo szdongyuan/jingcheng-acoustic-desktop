@@ -110,6 +110,246 @@ function appBackend(handle, capabilities) {
   };
 }
 
+const topbarArm = doc => byId(doc, 'topbar-factory-arm');
+const plcBusyTitle = '当前正在录音、导出或窗口忙碌，结束后可连接 PLC。';
+const plcStatusTitle = '正在核对或切换 PLC 连接状态。';
+const plcReadyTitle = '连接当前启用配置绑定的 PLC 工位，收到启动信号后自动录音、分析并回传结果。';
+
+function plcObservation(selections, { bound = true, validated = true } = {}) {
+  return { observation: 'current', binding_evidence: { state: validated ? 'validated' : 'pending' },
+    rows: selections.map(({ config_id }, index) => ({ config_id, plc_id: bound ? String(8 + index) : null,
+      station: bound ? `工位 ${index + 1}` : null, phase: bound ? 'disconnected' : 'unbound' })) };
+}
+
+function mountPlcApp(handle, check, { choices = [config], capabilities, ...bridge } = {}) {
+  const databasePath = 'test-plc.db';
+  const configIds = choices.map(choice => choice.config_id);
+  const invoke = appBackend((method, params) => {
+    if (method === 'test.restore_config_selection') {
+      assert.deepEqual(params.config_ids, configIds);
+      return { choices, missing: [] };
+    }
+    return handle(method, params);
+  }, { develop_plc_standby: true, ...capabilities });
+  return mount(h(App), { ...bridge, invoke: async (method, params) => {
+    const reply = await invoke(method, params);
+    return method === 'system.status' ? { ...reply, database: { ...reply.database, path: databasePath } } : reply;
+  } }, async (doc, _render, tick) => {
+    window.localStorage.setItem(`jingchen.workorder.config-ids.v1:${databasePath}`, JSON.stringify(configIds));
+    await check(doc, tick);
+  });
+}
+
+async function openPlcHardware(doc) {
+  const nav = doc.querySelector('nav');
+  await click(control(nav, '硬件'));
+  await click(control(nav, 'PLC硬件'));
+}
+
+test('operator topbar PLC connect round-trips through disarm and reconnect', async () => {
+  const firstStatus = Promise.withResolvers();
+  const firstArm = Promise.withResolvers();
+  let snapshot = stopped;
+  let statusReads = 0;
+  let standbyReads = 0;
+  const arms = [], disarms = [];
+  await mountPlcApp((method, params) => {
+    switch (method) {
+      case 'develop.factory_status': return ++statusReads === 1 ? firstStatus.promise : snapshot;
+      case 'develop.plc_standby':
+        if (params.selections.length) standbyReads++;
+        return plcObservation(params.selections);
+      case 'develop.factory_arm':
+        arms.push(params);
+        snapshot = armed;
+        return arms.length === 1 ? firstArm.promise : snapshot;
+      case 'develop.factory_disarm': disarms.push(params); return (snapshot = stopped);
+      default: return unexpected(method);
+    }
+  }, async doc => {
+    await login(doc, '操作员');
+    const arm = () => topbarArm(doc);
+    const disarm = () => byId(doc, 'topbar-factory-disarm');
+    const plcStatus = () => doc.querySelector('.legacy-topbar [aria-label="PLC 监听状态"]').textContent;
+    assert.equal(plcStatus(), 'PLC：状态待核对');
+    assert.equal(arm(), null, 'no connect button before the first status snapshot');
+    await act(async () => firstStatus.resolve(snapshot));
+    assert.equal(plcStatus(), 'PLC：未连接');
+    assert.equal(disarm(), null);
+    assert.equal(arm()?.textContent, '连接 PLC');
+    assert.equal(arm().className, 'primary compact');
+    assert.equal(arm().disabled, false);
+    assert.equal(arm().title, plcReadyTitle);
+    await click(arm());
+    const request = { selections: [{ config_id: '7', plc_id: '8' }] };
+    assert.deepEqual(arms, [request]);
+    assert.equal(arm().disabled, true);
+    assert.equal(arm().title, plcStatusTitle);
+    await click(arm());
+    assert.deepEqual(arms, [request]);
+    await act(async () => firstArm.resolve(snapshot));
+    assert.equal(plcStatus(), 'PLC：已连接');
+    assert.equal(arm(), null);
+    assert.equal(disarm().textContent, '断开连接');
+    assert.equal(disarm().disabled, false);
+    const beforeDisarm = standbyReads;
+    await click(disarm());
+    assert.deepEqual(disarms, [{ arm_id: 'arm-7' }]);
+    assert.equal(plcStatus(), 'PLC：未连接');
+    assert.equal(disarm(), null);
+    assert.ok(standbyReads > beforeDisarm, 'standby binding is read again after disarm');
+    assert.equal(arm().disabled, false);
+    await click(arm());
+    assert.deepEqual(arms, [request, request]);
+    assert.equal(plcStatus(), 'PLC：已连接');
+    assert.equal(arm(), null);
+    assert.equal(disarm().disabled, false);
+  });
+});
+
+for (const { name, title, count = 1, observation, standbySupported = true, standbyError } of [
+  { name: 'no enabled configs', count: 0, title: '请先在配置中启用检测配置。' },
+  { name: 'more than 16 enabled configs', count: 17, title: '启用的检测配置过多，请减少后再连接 PLC。' },
+  { name: 'unsupported standby', standbySupported: false, title: '当前模式暂不支持一键连接 PLC。' },
+  { name: 'a standby read error', standbyError: '工位核对失败', title: '工位核对失败' },
+  { name: 'unvalidated PLC binding', observation: { validated: false }, title: '正在核对 PLC 工位绑定…' },
+  { name: 'an unbound config', observation: { bound: false }, title: '当前启用的检测配置未绑定 PLC 工位。' },
+  { name: 'more than six stations', count: 7, title: '每组最多连接 6 个 PLC 工位。' },
+]) {
+  test(`topbar PLC connect is disabled for ${name}`, async () => {
+    const choices = Array.from({ length: count }, (_, index) => ({ ...config, config_id: String(7 + index) }));
+    let arms = 0;
+    await mountPlcApp((method, params) => {
+      if (method === 'develop.factory_status') return stopped;
+      if (method === 'develop.plc_standby') {
+        if (standbyError) throw new Error(standbyError);
+        return plcObservation(params.selections, observation);
+      }
+      if (method === 'develop.factory_arm') { arms++; return armed; }
+      return unexpected(method);
+    }, async doc => {
+      await login(doc, '操作员');
+      const arm = topbarArm(doc);
+      assert.equal(arm?.disabled, true);
+      assert.equal(arm.title, title);
+      await click(arm);
+      assert.equal(arms, 0);
+    }, { choices, capabilities: { develop_plc_standby: standbySupported } });
+  });
+}
+
+test('topbar PLC connect blocks pending writes and gives the operator a recovery alert', async () => {
+  const pending = { ...stopped, pending_receipts: [{ plc_id: '8', route: 'PLC-8', kind: 'result_commit', run_id: 'run-7' }] };
+  const pendingDetail = 'PLC 8 的结果待核对。';
+  let snapshot = { ...pending, detail: pendingDetail };
+  let arms = 0;
+  await mountPlcApp((method, params) => {
+    if (method === 'develop.factory_status') return snapshot;
+    if (method === 'develop.plc_standby') return plcObservation(params.selections);
+    if (method === 'develop.factory_arm') { arms++; return armed; }
+    return unexpected(method);
+  }, async (doc, tick) => {
+    await login(doc, '操作员');
+    const arm = topbarArm(doc);
+    assert.equal(arm?.disabled, true);
+    assert.equal(arm.title, '存在待核对的 PLC 写入，请先前往 PLC硬件 核对处理。');
+    const note = () => doc.querySelector('.topbar-plc-note');
+    assert.equal(note().getAttribute('role'), 'alert');
+    assert.equal(note().textContent, pendingDetail);
+    await click(arm);
+    assert.equal(arms, 0);
+    snapshot = pending;
+    await tick();
+    assert.equal(note().getAttribute('role'), 'alert');
+    assert.equal(note().textContent, '存在待核对的 PLC 写入，请前往 PLC硬件 处理');
+    snapshot = stopped;
+    await tick();
+    assert.equal(note(), null);
+    assert.equal(topbarArm(doc).disabled, false);
+  });
+});
+
+test('topbar PLC connect waits for an idle status poll failure to be rechecked', async () => {
+  let statusFailed = false;
+  let arms = 0;
+  await mountPlcApp((method, params) => {
+    if (method === 'develop.factory_status') {
+      if (statusFailed) throw new Error('连接状态读取失败');
+      return stopped;
+    }
+    if (method === 'develop.plc_standby') return plcObservation(params.selections);
+    if (method === 'develop.factory_arm') { arms++; return armed; }
+    return unexpected(method);
+  }, async (doc, tick) => {
+    await login(doc, '操作员');
+    assert.equal(topbarArm(doc)?.disabled, false);
+    statusFailed = true;
+    await tick();
+    const arm = topbarArm(doc);
+    assert.equal(arm.disabled, true);
+    assert.equal(arm.title, plcStatusTitle);
+    await click(arm);
+    assert.equal(arms, 0);
+    const recheck = byId(doc, 'topbar-factory-recheck');
+    assert.equal(recheck.textContent, '核对 PLC 状态');
+    assert.equal(recheck.disabled, false);
+    assert.equal(doc.querySelector('.topbar-plc-note').getAttribute('role'), 'status');
+    statusFailed = false;
+    await click(recheck);
+    assert.equal(topbarArm(doc).disabled, false);
+    assert.equal(byId(doc, 'topbar-factory-recheck'), null);
+  });
+});
+
+test('manual capture blocks both PLC connect controls while system status stays idle', async () => {
+  let capture = { phase: 'idle', runs: [] };
+  let arms = 0;
+  await mountPlcApp((method, params) => {
+    switch (method) {
+      case 'develop.factory_status': return stopped;
+      case 'develop.plc_standby': return plcObservation(params.selections);
+      case 'develop.capture_status': return capture;
+      case 'develop.capture_start': {
+        const run = { phase: 'capturing', config_id: '7', run_id: 'local-run-7', trigger_source: 'MANUAL' };
+        capture = { ...run, runs: [run] };
+        return capture;
+      }
+      case 'develop.factory_arm': arms++; return armed;
+      default: return unexpected(method);
+    }
+  }, async doc => {
+    await login(doc, '工程师');
+    assert.equal(topbarArm(doc)?.disabled, false);
+    await click(control(doc, '▷ 开始测试'));
+    assert.equal(capture.phase, 'capturing');
+    assert.equal(topbarArm(doc).disabled, true);
+    assert.equal(topbarArm(doc).title, plcBusyTitle);
+    await click(topbarArm(doc));
+    await openPlcHardware(doc);
+    const hardwareArm = control(doc.querySelector('.develop-plc-production'), '连接 PLC');
+    assert.equal(hardwareArm.disabled, true);
+    await click(hardwareArm);
+    assert.equal(arms, 0);
+  }, { capabilities: { develop_manual_recording: true } });
+});
+
+test('PLC hardware shows only its canonical connect button when disconnected', async () => {
+  await mountPlcApp((method, params) => {
+    if (method === 'develop.factory_status') return stopped;
+    if (method === 'develop.plc_standby') return plcObservation(params.selections);
+    return unexpected(method);
+  }, async doc => {
+    await login(doc, '工程师');
+    assert.equal(topbarArm(doc)?.disabled, false);
+    await openPlcHardware(doc);
+    assert.equal(topbarArm(doc), null);
+    const buttons = [...doc.querySelectorAll('button')].filter(button => button.textContent === '连接 PLC');
+    assert.equal(buttons.length, 1);
+    assert.ok(buttons[0].closest('.develop-plc-production'));
+    assert.equal(buttons[0].disabled, false);
+  });
+});
+
 test('测试 topbar exposes disarm and recheck to the operator without hardware or config access', async () => {
   let snapshot = blockedFactory(finish);
   let reads = 0;
@@ -486,6 +726,34 @@ const row = index => ({ run_id: uuid(index), config_id: '7', sn: `样品-${index
   state: 'SUCCEEDED', judgment: 'PASS', judgment_source: 'AUTOMATIC', fault_label: null, fault_type: null, ingress_kind: 'CAPTURED',
   causal_revision: '2', manual_judgment_revision: null, latest_successful_attempt: null,
   audio: { audio_id: uuid(100 + index), source_kind: 'CAPTURED_AUDIO', container_format: 'WAV_PCM', sample_rate_hz: 48000, channel_count: 2 } });
+test('archive audio export disables topbar PLC connect until export finishes', async () => {
+  const run = row(1);
+  const exporting = Promise.withResolvers();
+  const exports = [];
+  let arms = 0;
+  await mountPlcApp((method, params) => {
+    if (method === 'develop.factory_status') return stopped;
+    if (method === 'develop.plc_standby') return plcObservation(params.selections);
+    if (method === 'runs.archive') return { available: true, entries: [run], next_cursor: null };
+    if (method === 'develop.factory_arm') { arms++; return armed; }
+    return unexpected(method);
+  }, async doc => {
+    await login(doc, '操作员');
+    await click(control(doc.querySelector('nav'), '数据管理'));
+    assert.equal(topbarArm(doc)?.disabled, false);
+    await click(control(doc, '选当前页'));
+    await click(control(doc, '导出'));
+    assert.deepEqual(exports, [{ run_id: run.run_id, audio_id: run.audio.audio_id }]);
+    assert.equal(topbarArm(doc).disabled, true);
+    assert.equal(topbarArm(doc).title, plcBusyTitle);
+    await click(topbarArm(doc));
+    assert.equal(arms, 0);
+    await act(async () => exporting.resolve(ok({ cancelled: false })));
+    assert.equal(topbarArm(doc).disabled, false);
+  }, { capabilities: { develop_run_archive: true, develop_run_audio_export: true },
+    exportDevelopRunAudio: params => { exports.push(params); return exporting.promise; } });
+});
+
 const importTitle = 'PLC 已连接，请先断开连接后再导入音频';
 const noop = () => {};
 const playback = { state: { target: null, phase: 'idle' }, play: () => assert.fail('unexpected playback start'), release: noop };
