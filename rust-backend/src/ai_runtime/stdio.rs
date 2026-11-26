@@ -192,7 +192,13 @@ impl Process {
         let started = Instant::now();
         loop {
             let empty = self.tree.is_empty().unwrap_or(false);
-            if empty && self.workers.iter().all(JoinHandle::is_finished) {
+            // Job accounting can reach zero before Windows signals the root
+            // process handle. A caller may publish terminal teardown as soon
+            // as this returns, so also confirm the exact root has exited.
+            if empty
+                && self.workers.iter().all(JoinHandle::is_finished)
+                && self.tree.try_exit().is_ok_and(|exit| exit.is_some())
+            {
                 for worker in self.workers.drain(..) {
                     let _ = worker.join();
                 }

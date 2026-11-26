@@ -42,6 +42,14 @@ const configScanMethods = new Set(["config.scan_status", "config.update_scan"]);
 const dashboardLayoutMethods = new Set(["test.dashboard_layout", "config.dashboard_layout_status", "config.update_dashboard_layout"]);
 const aiBindingMethods = new Set(["config.ai_status", "config.update_ai"]);
 const aiRegistryMethods = new Set(["ai.toolchain_status", "ai.save_toolchain", "ai.delete_toolchain", "ai.pick_package_dir"]);
+const aiDatasetEvalMethods = new Set([
+  "ai.dataset_eval_pick_dataset_dir", "ai.dataset_eval_pick_export_dir", "ai.dataset_eval_save_csv",
+  "ai.dataset_eval_scan", "ai.dataset_eval_scan_status", "ai.dataset_eval_scan_rows",
+  "ai.dataset_eval_start", "ai.dataset_eval_status", "ai.dataset_eval_results", "ai.dataset_eval_cancel",
+  "ai.dataset_eval_stft_start", "ai.dataset_eval_stft_status",
+  "ai.dataset_eval_export_errors", "ai.dataset_eval_export_status", "ai.dataset_eval_export_error_rows",
+  "ai.dataset_eval_play_sample", "ai.dataset_eval_stop_playback", "ai.dataset_eval_playback_status",
+]);
 const currentMeterConfigMethods = new Set(["config.current_meter_status", "config.update_current_meter"]);
 const channelMetricsMethods = new Set(["config.channel_metrics_status", "config.update_channel_metrics"]);
 const importedAudioMethods = new Set([
@@ -59,6 +67,12 @@ contextBridge.exposeInMainWorld("backend", {
   },
   async writeChartOutput(request: unknown): Promise<Reply> {
     return ipcRenderer.invoke("chart:output", request);
+  },
+  async invokeAiDatasetEval(method: string, params: unknown = {}): Promise<Reply> {
+    if (!aiDatasetEvalMethods.has(method)) {
+      return { ok: false, error: { code: "INVALID_REQUEST", message: "无效的测试集评估操作", requestMayHaveBeenSent: false } };
+    }
+    return ipcRenderer.invoke("backend:ai-dataset-eval", method, params);
   },
   async invokeSpectrumCsv(method: string, params: unknown = {}): Promise<Reply> {
     if (method !== "test.analysis_spectrum_csv" && method !== "test.import_audio_spectrum_csv") {

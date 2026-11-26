@@ -52,7 +52,23 @@ const sourceFilePickers = new Map<string, SourceFilePicker>([
     title: "选择要导入的 WAV", filter: wavFilter, resultField: "source", needsConfig: true, needsConfigGeneration: true,
   }],
 ]);
+const aiDatasetEvalPickerScope = "ai.dataset_eval_picker_scope";
+const aiDatasetEvalCsvWrite = "ai.dataset_eval_export_csv_file";
+const aiDatasetEvalCsvStatus = "ai.dataset_eval_csv_status";
+const aiDatasetEvalDirectories = new Map([
+  ["ai.dataset_eval_pick_dataset_dir", { title: "选择测试集目录", field: "dataset_dir" }],
+  ["ai.dataset_eval_pick_export_dir", { title: "选择错误音频导出目录", field: "export_dir" }],
+]);
+const aiDatasetEvalMethods = new Set([
+  ...aiDatasetEvalDirectories.keys(), "ai.dataset_eval_save_csv",
+  "ai.dataset_eval_scan", "ai.dataset_eval_scan_status", "ai.dataset_eval_scan_rows",
+  "ai.dataset_eval_start", "ai.dataset_eval_status", "ai.dataset_eval_results", "ai.dataset_eval_cancel",
+  "ai.dataset_eval_stft_start", "ai.dataset_eval_stft_status",
+  "ai.dataset_eval_export_errors", "ai.dataset_eval_export_status", "ai.dataset_eval_export_error_rows",
+  "ai.dataset_eval_play_sample", "ai.dataset_eval_stop_playback", "ai.dataset_eval_playback_status",
+]);
 const privateFileMethods = new Set([
+  aiDatasetEvalPickerScope, aiDatasetEvalCsvWrite, aiDatasetEvalCsvStatus,
   ...Array.from(sourceFilePickers.values(), picker => [picker.authorize, picker.open]).flat(),
   "capture.prefix_export_ticket", "capture.prefix_publish",
   developRunAudioExportMethod, developRunAudioExportTicket,
@@ -280,12 +296,107 @@ function installIpc(): void {
       return { ok: false, error: { code, message, requestMayHaveBeenSent } };
     }
   });
+  ipcMain.handle("backend:ai-dataset-eval", async (event, method: unknown, params: unknown) => {
+    const owner = mainWindow;
+    if (!owner || !trustedSender(event) || typeof method !== "string" || !aiDatasetEvalMethods.has(method)) {
+      return { ok: false, error: { code: "FORBIDDEN", message: "不允许此操作", requestMayHaveBeenSent: false } };
+    }
+    const directory = aiDatasetEvalDirectories.get(method);
+    const saveCsv = method === "ai.dataset_eval_save_csv";
+    let rpcAttempted = false;
+    let csvRunning = false;
+    try {
+      const activeBackend = backend;
+      if (!activeBackend) throw new BackendError("BACKEND_UNAVAILABLE", "后端尚未启动");
+      if (!directory && !saveCsv) {
+        rpcAttempted = true;
+        return { ok: true, value: await activeBackend.invoke(method, params) };
+      }
+      if (choosingSourceFile) throw new BackendError("BACKEND_BUSY", "正在选择文件或目录");
+      const request = params as { job_id?: unknown; threshold?: unknown; exclude_notlabel?: unknown } | undefined;
+      const jobId = request?.job_id;
+      const threshold = request?.threshold;
+      const excludeNotlabel = request?.exclude_notlabel;
+      if (saveCsv && (typeof jobId !== "string" || !jobId || typeof threshold !== "number"
+        || !Number.isFinite(threshold) || threshold < 0 || threshold > 1 || typeof excludeNotlabel !== "boolean")) {
+        throw new BackendError("INVALID_REQUEST", "测试集评估 CSV 参数无效");
+      }
+      let scope: string;
+      let target: string | undefined;
+      choosingSourceFile = true;
+      try {
+        const authorization = await activeBackend.invoke(aiDatasetEvalPickerScope, {}) as { session?: unknown } | null;
+        if (typeof authorization?.session !== "string" || !authorization.session) {
+          throw new BackendError("INVALID_REPLY", "无法确认测试集选择会话");
+        }
+        scope = authorization.session;
+        const ensureSender = () => {
+          if (activeBackend !== backend || !trustedSender(event)) {
+            throw new BackendError("AUTH_SESSION_CHANGED", "测试集选择会话已变化，请重新选择");
+          }
+        };
+        ensureSender();
+        if (directory) {
+          const selection = await dialog.showOpenDialog(owner, { title: directory.title, properties: ["openDirectory"] });
+          if (selection.canceled) return { ok: true, value: { canceled: true } };
+          target = selection.filePaths[0];
+        } else {
+          const selection = await dialog.showSaveDialog(owner, {
+            title: "导出测试集评估明细", defaultPath: "AI测试集评估明细.csv",
+            filters: [{ name: "CSV 文件", extensions: ["csv"] }],
+          });
+          if (selection.canceled) return { ok: true, value: { canceled: true } };
+          target = selection.filePath;
+        }
+        if (!target || !path.isAbsolute(target) || (saveCsv && path.extname(target).toLowerCase() !== ".csv")) {
+          throw new BackendError("INVALID_TARGET", saveCsv ? "请选择有效的 .csv 文件路径" : "请选择有效的目录");
+        }
+        ensureSender();
+        const current = await activeBackend.invoke(aiDatasetEvalPickerScope, {}) as { session?: unknown } | null;
+        ensureSender();
+        if (current?.session !== scope) throw new BackendError("AUTH_SESSION_CHANGED", "测试集选择会话已变化，请重新选择");
+        if (directory) return { ok: true, value: { canceled: false, [directory.field]: target } };
+      } finally {
+        choosingSourceFile = false;
+      }
+      rpcAttempted = true;
+      const ack = await activeBackend.invoke(aiDatasetEvalCsvWrite, {
+        job_id: jobId, target_path: target, threshold, exclude_notlabel: excludeNotlabel, session: scope,
+      }) as { csv_id?: unknown; phase?: unknown } | null;
+      csvRunning = true;
+      if (typeof ack?.csv_id !== "string" || ack.phase !== "running") {
+        throw new BackendError("INVALID_REPLY", "无法确认 CSV 导出任务");
+      }
+      for (;;) {
+        const status = await activeBackend.invoke(aiDatasetEvalCsvStatus, { csv_id: ack.csv_id }) as {
+          phase?: unknown; target_path?: unknown; fatal_error?: { code?: unknown; message?: unknown };
+        } | null;
+        if (status?.phase === "completed" && status.target_path === target) {
+          return { ok: true, value: { canceled: false, target_path: target } };
+        }
+        if (status?.phase === "failed" || status?.phase === "cancelled") {
+          csvRunning = false;
+          const error = status.fatal_error;
+          throw new BackendError(typeof error?.code === "string" ? error.code : "CSV_EXPORT_FAILED",
+            typeof error?.message === "string" ? error.message : "CSV 导出未完成");
+        }
+        if (status?.phase !== "running") throw new BackendError("INVALID_REPLY", "CSV 导出状态无效");
+        await new Promise(resolve => setTimeout(resolve, 100));
+      }
+    } catch (error) {
+      return { ok: false, error: {
+        code: error instanceof BackendError ? error.code : "BACKEND_ERROR",
+        message: error instanceof Error ? error.message : "测试集评估请求失败",
+        requestMayHaveBeenSent: csvRunning || (rpcAttempted && (!(error instanceof BackendError) || error.requestMayHaveBeenSent)),
+      } };
+    }
+  });
   ipcMain.handle("backend:invoke", async (event, method: unknown, params: unknown) => {
     if (!trustedSender(event)) {
       return { ok: false, error: { code: "FORBIDDEN", message: "不允许此窗口访问后端" } };
     }
     if (typeof method !== "string" || method === "system.shutdown" || method === "records.report_publish"
-      || method === aiPickerScopeMethod || aiRegistryMethods.has(method) || privateFileMethods.has(method)) {
+      || method === aiPickerScopeMethod || aiRegistryMethods.has(method) || aiDatasetEvalMethods.has(method) || privateFileMethods.has(method)) {
       return { ok: false, error: { code: "FORBIDDEN", message: "不允许此操作" } };
     }
     try {

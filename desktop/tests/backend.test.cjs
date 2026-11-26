@@ -85,6 +85,118 @@ test("audio preload preserves structured uncertainty and restricts operation nam
   const deniedAi = await exposed.invokeAiRegistry("ai.package_dir_picker_scope");
   assert.equal(deniedAi.error.requestMayHaveBeenSent, false);
   assert.equal(calls.length, 9);
+  const scan = { dataset_dir: "C:\\chosen", config_id: "1", toolchain_id: "installed-tool" };
+  const dataset = await exposed.invokeAiDatasetEval("ai.dataset_eval_scan", scan);
+  assert.equal(dataset.error.requestMayHaveBeenSent, true);
+  assert.deepEqual(calls[9], ["backend:ai-dataset-eval", "ai.dataset_eval_scan", scan]);
+  for (const method of ["ai.dataset_eval_picker_scope", "ai.dataset_eval_export_csv_file", "ai.dataset_eval_csv_status", "auth.logout"]) {
+    const result = await exposed.invokeAiDatasetEval(method);
+    assert.equal(result.error.code, "INVALID_REQUEST");
+    assert.equal(result.error.requestMayHaveBeenSent, false);
+  }
+  assert.equal(calls.length, 10);
+});
+
+test("dataset renderer bridge preserves denial and delivery uncertainty", async () => {
+  const ts = require("typescript");
+  const source = fs.readFileSync(path.join(__dirname, "../src/backend.ts"), "utf8");
+  const exports = {};
+  const window = { backend: {} };
+  vm.runInNewContext(ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS } }).outputText, { exports, window });
+  const invoke = () => exports.invokeAiDatasetEval("ai.dataset_eval_start", { scan_id: "s" });
+  assert.equal((await invoke()).error.code, "BACKEND_UNAVAILABLE");
+  window.backend.invokeAiDatasetEval = async (method, params) => {
+    assert.equal(method, "ai.dataset_eval_start");
+    assert.equal(params.scan_id, "s");
+    return { ok: false, error: { code: "FORBIDDEN", message: "denied", requestMayHaveBeenSent: false } };
+  };
+  assert.equal((await invoke()).error.code, "FORBIDDEN");
+  assert.equal((await invoke()).error.requestMayHaveBeenSent, false);
+  window.backend.invokeAiDatasetEval = async () => { throw new Error("disconnected"); };
+  assert.equal((await invoke()).error.code, "BRIDGE_UNCERTAIN");
+  assert.equal((await invoke()).error.requestMayHaveBeenSent, true);
+});
+
+test("dataset pickers fence the native selection and CSV writes use only the host path", async () => {
+  const handlers = new Map();
+  const calls = [];
+  const frame = { url: "app://desktop/index.html" };
+  const sender = { mainFrame: frame, setWindowOpenHandler() {}, on() {} };
+  const event = { sender, senderFrame: frame };
+  let session = "1", changeSession = false, deny = false, cancelSave = false, csvFails = false, dialogs = 0, polls = 0;
+  const directory = path.resolve("chosen");
+  let target = path.join(directory, "detail.wav");
+  const electron = {
+    app: { isPackaged: false, enableSandbox() {}, requestSingleInstanceLock: () => true, on() {},
+      whenReady: () => Promise.resolve(), getAppPath: () => __dirname, setAppUserModelId() {} },
+    session: { defaultSession: { webRequest: { onHeadersReceived() {} }, setPermissionRequestHandler() {}, setPermissionCheckHandler() {} } },
+    protocol: { registerSchemesAsPrivileged() {}, handle() {} }, Menu: { setApplicationMenu() {} },
+    ipcMain: { handle(name, fn) { handlers.set(name, fn); } },
+    BrowserWindow: class { webContents = sender; isDestroyed() { return false; } removeMenu() {} once() {} on() {} loadURL() {} },
+    dialog: {
+      async showOpenDialog(_owner, options) {
+        dialogs++; assert.equal(options.properties[0], "openDirectory");
+        if (changeSession) session = "2";
+        return { canceled: false, filePaths: [directory] };
+      },
+      async showSaveDialog(_owner, options) {
+        dialogs++; assert.equal(options.defaultPath, "AI测试集评估明细.csv");
+        return cancelSave ? { canceled: true } : { canceled: false, filePath: target };
+      },
+    },
+  };
+  const source = fs.readFileSync(path.join(__dirname, "../dist-electron/main.js"), "utf8");
+  const requireMain = require("node:module").createRequire(path.join(__dirname, "../dist-electron/main.js"));
+  vm.runInNewContext(source, { exports: {}, __dirname, process: { ...process, env: {} }, URL, setTimeout,
+    require(name) {
+      if (name === "electron") return electron;
+      if (name === "./data-directory") return { sidecarEnvironment: () => ({}) };
+      if (name === "./backend") return { BackendError, RustBackend: class {
+        async invoke(method, params) {
+          calls.push([method, params]);
+          if (method === "ai.dataset_eval_picker_scope") {
+            if (deny) throw new BackendError("FORBIDDEN", "denied");
+            return { session };
+          }
+          if (method === "ai.dataset_eval_export_csv_file") return { csv_id: "csv", phase: "running" };
+          if (method === "ai.dataset_eval_csv_status") return csvFails
+            ? { phase: "failed", fatal_error: { code: "EXPORT_DIR_CONFLICT", message: "do not overwrite the dataset" } }
+            : { phase: ++polls === 1 ? "running" : "completed", target_path: target };
+          throw new Error(`unexpected RPC: ${method}`);
+        }
+      } };
+      return requireMain(name);
+    },
+  });
+  await Promise.resolve();
+  const invoke = handlers.get("backend:ai-dataset-eval");
+  const generic = handlers.get("backend:invoke");
+  for (const method of ["scan", "save_csv", "picker_scope", "export_csv_file", "csv_status"]) {
+    assert.equal((await generic(event, `ai.dataset_eval_${method}`, {})).error.code, "FORBIDDEN");
+  }
+  assert.equal((await invoke({}, "ai.dataset_eval_scan")).error.code, "FORBIDDEN");
+  deny = true;
+  assert.equal((await invoke(event, "ai.dataset_eval_pick_dataset_dir")).error.code, "FORBIDDEN");
+  assert.equal(dialogs, 0);
+  deny = false;
+  assert.equal((await invoke(event, "ai.dataset_eval_pick_dataset_dir")).value.dataset_dir, directory);
+  changeSession = true;
+  assert.equal((await invoke(event, "ai.dataset_eval_pick_export_dir")).error.code, "AUTH_SESSION_CHANGED");
+  const request = { job_id: "job", target_path: "untrusted.csv", threshold: 0.6, exclude_notlabel: true };
+  cancelSave = true;
+  assert.equal((await invoke(event, "ai.dataset_eval_save_csv", request)).value.canceled, true);
+  cancelSave = false;
+  assert.equal((await invoke(event, "ai.dataset_eval_save_csv", request)).error.code, "INVALID_TARGET");
+  assert.equal(calls.some(([method]) => method === "ai.dataset_eval_export_csv_file"), false);
+  target = path.join(directory, "detail.CSV");
+  assert.equal((await invoke(event, "ai.dataset_eval_save_csv", request)).value.target_path, target);
+  assert.equal(polls, 2);
+  const [, write] = calls.find(([method]) => method === "ai.dataset_eval_export_csv_file");
+  assert.deepEqual({ ...write }, { ...request, target_path: target, session: "2" });
+  csvFails = true;
+  const failure = await invoke(event, "ai.dataset_eval_save_csv", request);
+  assert.equal(failure.error.code, "EXPORT_DIR_CONFLICT");
+  assert.equal(failure.error.requestMayHaveBeenSent, false);
 });
 
 test("routes interleaved events and responses, including split UTF-8", async () => {

@@ -13,6 +13,8 @@ mod ai_inference;
 #[cfg(windows)]
 mod ai_dataset_eval;
 #[cfg(windows)]
+mod ai_dataset_eval_rpc;
+#[cfg(windows)]
 mod capture_rpc;
 mod database;
 #[cfg(windows)]
@@ -802,6 +804,7 @@ fn system_status(
         status["capabilities"]["config_dashboard_layout_read"] = json!(cfg!(windows));
         status["capabilities"]["config_delete"] = json!(cfg!(windows));
     }
+    status["capabilities"]["ai_dataset_eval"] = json!(cfg!(windows));
     status["capabilities"]["fault_type_config"] = json!(cfg!(windows));
     status
 }
@@ -1703,6 +1706,12 @@ fn develop_method_available(method: &str) -> bool {
         | "config.golden_status" | "config.golden_picker_ticket" | "config.golden_open_source"
         | "config.golden_source_preview" | "config.golden_apply" | "config.golden_release_source"
         | "ai.toolchain_status" | "ai.save_toolchain" | "ai.delete_toolchain" | "ai.package_dir_picker_scope"
+        | "ai.dataset_eval_picker_scope" | "ai.dataset_eval_scan" | "ai.dataset_eval_scan_status" | "ai.dataset_eval_scan_rows"
+        | "ai.dataset_eval_start" | "ai.dataset_eval_status" | "ai.dataset_eval_results" | "ai.dataset_eval_cancel"
+        | "ai.dataset_eval_stft_start" | "ai.dataset_eval_stft_status" | "ai.dataset_eval_play_sample"
+        | "ai.dataset_eval_stop_playback" | "ai.dataset_eval_playback_status"
+        | "ai.dataset_eval_export_errors" | "ai.dataset_eval_export_status" | "ai.dataset_eval_export_error_rows"
+        | "ai.dataset_eval_export_csv_file" | "ai.dataset_eval_csv_status"
         | "plc.profiles" | "plc.profile_status" | "plc.save_profile" | "plc.delete_profile"
         | "plc.limit_status" | "plc.sync_limits"
         | "plc.process_status" | "plc.process_settings" | "plc.process_save"
@@ -2816,6 +2825,8 @@ fn serve(
     #[cfg(windows)]
     let mut playback = playback_rpc::PlaybackJobs::default();
     #[cfg(windows)]
+    let mut dataset_eval = ai_dataset_eval_rpc::AiDatasetEvalManager::default();
+    #[cfg(windows)]
     let mut recording = capture_rpc::RecordingController::default();
     #[cfg(windows)]
     let mut calibration = mic_calibration_rpc::CalibrationJobs::default();
@@ -3013,6 +3024,43 @@ fn serve(
             if send_response(&output, &error_response(id, "FEATURE_UNAVAILABLE",
                 "此操作尚未适配 develop 的运行或配置协议。")).is_err() { break; }
             continue;
+        }
+        #[cfg(windows)]
+        if method.starts_with("ai.dataset_eval_") {
+            let result = (|| {
+                ai_dataset_eval_rpc::authorize(backend.user.as_ref().map(|(_, role)| role.as_str()))?;
+                let epoch = session_epoch.ok_or(("UNAUTHENTICATED", "请先登录".into()))?;
+                match method {
+                    "ai.dataset_eval_play_sample" | "ai.dataset_eval_stop_playback" | "ai.dataset_eval_playback_status" => {
+                        let sample = if method == "ai.dataset_eval_play_sample" { Some(dataset_eval.playback(&params)?) } else { None };
+                        playback.call_dataset_sample(method, epoch, &params, sample, &resources, &output)
+                    }
+                    _ => dataset_eval.call(method, &params, &backend.db_path, epoch,
+                        resources.capture_active() || resources.is_develop_armed() || develop_arming || factory.armed()),
+                }
+            })();
+            let response = match result {
+                Ok(value) => json!({"id":id,"result":value}),
+                Err((code, message)) => error_response(id, code, message),
+            };
+            if send_response(&output, &response).is_err() { break; }
+            continue;
+        }
+        #[cfg(windows)]
+        if matches!(method, "auth.login" | "auth.logout" | "system.shutdown") {
+            let timeout = std::time::Duration::from_secs(2);
+            let playback_done = playback.release_dataset_for_auth(std::time::Duration::ZERO);
+            let workers_done = dataset_eval.try_shutdown(timeout);
+            let playback_done = playback_done || playback.release_dataset_for_auth(timeout);
+            let pending = if !workers_done {
+                Some(("DATASET_EVAL_SHUTDOWN_PENDING", "测试集评估仍在清理，请稍后重试"))
+            } else if !playback_done {
+                Some(("PLAYBACK_SHUTDOWN_PENDING", "测试集播放设备仍在释放，请稍后重试"))
+            } else { None };
+            if let Some((code, message)) = pending {
+                if send_response(&output, &error_response(id, code, message)).is_err() { break; }
+                continue;
+            }
         }
         #[cfg(all(windows, feature = "production-audio"))]
         if develop_configuration && matches!(method, "develop.import_audio_picker_ticket" | "develop.import_audio_open_source"
@@ -3403,6 +3451,7 @@ fn serve(
                             apply_plc_changes(links, &receive_plc_change, session_epoch);
                             check_plc_limit_edit(&limit_layout, links, method, &params)?;
                         }
+                        playback.release_dataset_for_capture(CAPTURE_RELEASE_TIMEOUT)?;
                         playback.release_develop_for_capture(CAPTURE_RELEASE_TIMEOUT)?;
                         return develop_factory.start(
                             backend.db_path.clone(), develop_data_dir.clone(), &params, session, &resources,
@@ -3539,6 +3588,7 @@ fn serve(
                 }
                 match method {
                     "develop.capture_start" => {
+                        playback.release_dataset_for_capture(CAPTURE_RELEASE_TIMEOUT)?;
                         let config_id = positive_config_id(&params["config_id"])?;
                         playback.release_develop_for_capture(CAPTURE_RELEASE_TIMEOUT)?;
                         let capture = develop_recording.start(backend.db_path.clone(), config_id,
@@ -3547,6 +3597,7 @@ fn serve(
                         Ok(capture)
                     }
                     "develop.capture_scan" => {
+                        playback.release_dataset_for_capture(CAPTURE_RELEASE_TIMEOUT)?;
                         playback.release_develop_for_capture(CAPTURE_RELEASE_TIMEOUT)?;
                         let capture = develop_recording.start_scan(backend.db_path.clone(), &params, session, &resources)?;
                         develop_initial_analysis.schedule_lookup(session);
@@ -4039,6 +4090,7 @@ fn serve(
                     }
                 }
                 factory.call(method, &backend, &params, &resources, &input_closed, &mut plc_links, || {
+                    playback.release_dataset_for_capture(CAPTURE_RELEASE_TIMEOUT)?;
                     reports.yield_for_capture(CAPTURE_RELEASE_TIMEOUT)?;
                     deletion.yield_for_capture(CAPTURE_RELEASE_TIMEOUT)?;
                     playback.release_clip_for_capture(CAPTURE_RELEASE_TIMEOUT)?;
@@ -4426,6 +4478,9 @@ fn serve(
             | "test.start_manual" | "test.start_scan" | "test.stop_manual" | "test.capture_status" | "test.analysis_status" | "test.live_preview") {
             let result = (|| {
                 let before_capture = || {
+                    if matches!(method, "test.start_manual" | "test.start_scan") {
+                        playback.release_dataset_for_capture(CAPTURE_RELEASE_TIMEOUT)?;
+                    }
                     reports.yield_for_capture(CAPTURE_RELEASE_TIMEOUT)?;
                     deletion.yield_for_capture(CAPTURE_RELEASE_TIMEOUT)?;
                     playback.release_clip_for_capture(CAPTURE_RELEASE_TIMEOUT)?;
@@ -4540,6 +4595,7 @@ fn serve(
                 if send_response(&output, &error_response(id, code, message)).is_err() { break; }
                 continue;
             }
+            dataset_eval.revoke_session();
             playback.revoke_session();
             #[cfg(all(windows, feature = "production-audio"))]
             develop_recording.stop_session();
@@ -5821,6 +5877,10 @@ fn serve(
     #[cfg(windows)]
     input_closed.store(true, Ordering::Release);
     #[cfg(windows)]
+    dataset_eval.revoke_session();
+    #[cfg(windows)]
+    playback.revoke_session();
+    #[cfg(windows)]
     recording.request_stop_on_disconnect();
     #[cfg(all(windows, feature = "production-audio"))]
     develop_recording.stop_session();
@@ -5852,6 +5912,8 @@ fn serve(
     }
     #[cfg(windows)]
     playback.shutdown();
+    #[cfg(windows)]
+    dataset_eval.shutdown();
     #[cfg(windows)]
     recording.drain_on_disconnect();
     #[cfg(all(windows, feature = "production-audio"))]
