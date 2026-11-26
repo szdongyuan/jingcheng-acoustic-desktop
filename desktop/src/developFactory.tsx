@@ -132,6 +132,15 @@ function free(snapshot: Snapshot | null): boolean {
   return !!snapshot && snapshot.armId === null && (snapshot.phase === 'idle' || snapshot.phase === 'faulted');
 }
 
+function factoryLabel({ phase, stations }: Snapshot) {
+  if (phase !== 'armed') return labels[phase];
+  if (stations.some(station => station.phase === 'faulted' || station.phase === 'stopped')) return labels.faulted;
+  if (stations.some(station => station.phase === 'preparing' || station.phase === 'handoff' || station.phase === 'connecting')) {
+    return labels.preparing;
+  }
+  return labels.armed;
+}
+
 export function useDevelopFactory(owner: object | null, enabled: boolean) {
   const session = useRef<Session | null>(null);
   const [rendered, setRendered] = useState<{ owner: object; view: View } | null>(null);
@@ -222,7 +231,7 @@ export function useDevelopFactory(owner: object | null, enabled: boolean) {
 
   const locked = enabled && (!view.confirmed || view.command || !free(view.snapshot));
   const permitsLocalCapture = enabled && view.confirmed && !view.command && view.snapshot?.canLocalCapture === true;
-  const label = view.command ? '处理中' : view.confirmed && view.snapshot ? labels[view.snapshot.phase] : '状态待核对';
+  const label = view.command ? '处理中' : view.confirmed && view.snapshot ? factoryLabel(view.snapshot) : '状态待核对';
   return { view, label, locked, permitsLocalCapture, refresh, arm, armStartup, disarm, reconcilePending };
 }
 

@@ -171,6 +171,38 @@ test('测试 topbar exposes disarm and recheck to the operator without hardware 
   });
 });
 
+test('armed PLC topbar follows station health without losing disarm access', async () => {
+  let snapshot = armed;
+  await mount(h(App), { invoke: appBackend(method => {
+    if (method === 'develop.factory_status') return snapshot;
+    return unexpected(method);
+  }) }, async (doc, _render, tick) => {
+    await login(doc, '操作员');
+    const topbar = doc.querySelector('.legacy-topbar');
+    const plcStatus = () => topbar.querySelector('[aria-label="PLC 监听状态"]').textContent;
+    assert.equal(plcStatus(), 'PLC：已连接');
+
+    for (const [phases, label] of [
+      [['connecting'], '连接中'],
+      [['faulted'], '连接异常'],
+      [['stopped'], '连接异常'],
+      [['preparing'], '连接中'],
+      [['handoff'], '连接中'],
+      [['connecting', 'faulted'], '连接异常'],
+      [['stopped', 'connecting'], '连接异常'],
+      [['waiting_low', 'waiting_for_low', 'pending'], '已连接'],
+      [[], '已连接'],
+    ]) {
+      snapshot = { ...armed, stations: phases.map((phase, index) => ({
+        config_id: String(7 + index), plc_id: String(8 + index), phase,
+      })) };
+      await tick();
+      assert.equal(plcStatus(), `PLC：${label}`, `station phases: ${phases.join(', ') || 'none'}`);
+      assert.equal(byId(topbar, 'topbar-factory-disarm')?.disabled, false);
+    }
+  });
+});
+
 function factory(view = {}, actions = {}) {
   return { view: { snapshot: { phase: 'armed', armId: 'arm-7', canDisarm: true, stations: [] }, confirmed: true,
     command: false, statusError: '', commandError: '', ...view }, label: '已连接', locked: true, ...actions };
