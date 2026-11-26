@@ -137,6 +137,7 @@ async function withFixture(dongyuan, run, fixtureMode = null, {
         });
         expect(fs.realpathSync(status.database.path).toLowerCase()).toBe(fs.realpathSync(database).toLowerCase());
       }
+      await page.getByLabel('权限').selectOption('管理员');
       await page.getByLabel('账号').fill('fixture_admin');
       await page.getByLabel('密码').fill(dongyuan ? 'disposable-dongyuan-password' : 'fixture-password');
       const login = page.getByRole('button', { name: '登 录' });
@@ -469,10 +470,7 @@ test('Electron 从隔离归档单条和批量删除，文件替换及权限复�
 
     await page.getByRole('button', { name: /用户/ }).click();
     await page.getByRole('button', { name: '切换用户', exact: true }).click();
-    await page.getByLabel('权限').selectOption('操作员');
-    await page.getByLabel('账号').fill('fixture_operator');
-    await page.getByLabel('密码').fill('fixture-password');
-    await page.getByRole('button', { name: '登 录' }).click();
+    await page.getByRole('button', { name: '直接登录' }).click();
     await expect(page.getByRole('button', { name: '数据管理', exact: true })).toBeDisabled();
     const denied = await page.evaluate(() => window.backend.invokeRecordDeletion('records.delete_prepare', {
       request_id: 'a'.repeat(32), records: [],
@@ -2861,10 +2859,7 @@ finally:
     await expect(reselected.locator('.test-config-selected').last()).toContainText('旧端复用的编号');
     await reselected.getByRole('button', { name: /用户/ }).click();
     await reselected.getByRole('button', { name: '切换用户', exact: true }).click();
-    await reselected.getByLabel('权限').selectOption('操作员');
-    await reselected.getByLabel('账号').fill('fixture_operator');
-    await reselected.getByLabel('密码').fill('fixture-password');
-    await reselected.getByRole('button', { name: '登 录' }).click();
+    await reselected.getByRole('button', { name: '直接登录' }).click();
     await expect(reselected.getByRole('navigation', { name: '主导航' })).toBeVisible();
     expect(await reselected.evaluate(config_id => window.backend.invokeConfigDeletion('config.delete_prepare', { config_id }), adjacent))
       .toMatchObject({ ok: false, error: { code: 'FORBIDDEN' } });
@@ -3370,10 +3365,7 @@ test('Electron 操作员导入 WAV，映射通道并重新分析临时结果', a
     }, wav);
     await page.getByRole('button', { name: /用户/ }).click();
     await page.getByRole('button', { name: '切换用户', exact: true }).click();
-    await page.getByLabel('权限').selectOption('操作员');
-    await page.getByLabel('账号').fill('fixture_operator');
-    await page.getByLabel('密码').fill('fixture-password');
-    await page.getByRole('button', { name: '登 录' }).click();
+    await page.getByRole('button', { name: '直接登录' }).click();
     await expect(page.getByRole('button', { name: '配置', exact: true })).toBeDisabled();
     await page.getByRole('checkbox', { name: /离线判定配置/ }).check();
     await page.getByRole('checkbox', { name: /备用离线配置/ }).check();
@@ -4327,7 +4319,7 @@ test('Electron 登录按 PLC 开机偏好建立被动连接且不访问 DB', asy
       await expect(linkStatus).toHaveText('已连接');
       await reopened.getByRole('button', { name: /用户/ }).click();
       await reopened.getByRole('button', { name: '切换用户', exact: true }).click();
-      await expect(reopened.getByLabel('账号')).toBeVisible();
+      await expect(reopened.getByRole('button', { name: '直接登录' })).toBeVisible();
       await expect.poll(() => manual.activeConnections).toBe(0);
       const loggedOut = await reopened.evaluate(() => window.backend.invokePlcSettings('plc.link_status'));
       expect(loggedOut).toMatchObject({ ok: false, error: { code: 'UNAUTHENTICATED' } });
@@ -4459,10 +4451,7 @@ test('Electron 使用首个启用扫码的配置完整录音，并保留工单�
 
     await page.getByRole('button', { name: /用户/ }).click();
     await page.getByRole('button', { name: '切换用户', exact: true }).click();
-    await page.getByLabel('权限').selectOption('操作员');
-    await page.getByLabel('账号').fill('fixture_operator');
-    await page.getByLabel('密码').fill('disposable-dongyuan-password');
-    await page.getByRole('button', { name: '登 录' }).click();
+    await page.getByRole('button', { name: '直接登录' }).click();
     const denied = await page.evaluate(config_id => window.backend.invokeConfigScan('config.scan_status', { config_id }), target);
     expect(denied).toMatchObject({ ok: false, error: { code: 'FORBIDDEN' } });
     await page.getByRole('button', { name: '测试', exact: true }).click();
@@ -4708,10 +4697,7 @@ test('Electron 从空表配置 PLC，界面暂停时仍录音并回写', async (
 
       await page.getByRole('button', { name: /用户/ }).click();
       await page.getByRole('button', { name: '切换用户', exact: true }).click();
-      await page.getByLabel('权限').selectOption('操作员');
-      await page.getByLabel('账号').fill('fixture_operator');
-      await page.getByLabel('密码').fill('disposable-dongyuan-password');
-      await page.getByRole('button', { name: '登 录' }).click();
+      await page.getByRole('button', { name: '直接登录' }).click();
       await expect(hardware).toBeDisabled();
       const denied = await page.evaluate(() => window.backend.invokePlcSettings('plc.profiles'));
       expect(denied).toMatchObject({ ok: false, error: { code: 'FORBIDDEN' } });
@@ -5513,7 +5499,7 @@ test('Electron 视频预览显示连续画面，切页与切换用户释放视�
 
     await page.getByRole('button', { name: /用户/ }).click();
     await page.getByRole('button', { name: '切换用户', exact: true }).click();
-    await expect(page.getByLabel('账号')).toBeVisible();
+    await expect(page.getByRole('button', { name: '直接登录' })).toBeVisible();
     await expect(video).toHaveCount(0);
     await expect.poll(() => page.evaluate(() => window.fixtureVideoTrack.readyState)).toBe('ended');
   });
@@ -5743,10 +5729,7 @@ test('Electron 工艺 PLC 独立保存、读 REAL、切换配置和登录恢复'
       await reopened.getByRole('button', { name: /用户/ }).click();
       await reopened.getByRole('button', { name: '切换用户', exact: true }).click();
       await expect.poll(() => replacement.activeConnections).toBe(0);
-      await reopened.getByLabel('权限').selectOption('操作员');
-      await reopened.getByLabel('账号').fill('fixture_operator');
-      await reopened.getByLabel('密码').fill('fixture-password');
-      await reopened.getByRole('button', { name: '登 录' }).click();
+      await reopened.getByRole('button', { name: '直接登录' }).click();
       await expect(reopened.getByTestId('process-plc-topbar')).toContainText('工艺：已连接', { timeout: 10_000 });
       expect(await settings(reopened)).toMatchObject({ ok: false, error: { code: 'FORBIDDEN' } });
       expect(initial.writes).toEqual([]);

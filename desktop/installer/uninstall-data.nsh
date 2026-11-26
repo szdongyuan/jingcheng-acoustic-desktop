@@ -84,6 +84,131 @@
   ${EndIf}
 !macroend
 
+; $0 is scratch; return failure in $1. Inspect and grant on the same
+; handle, never resolving a potentially replaced data path for the grant.
+!macro jcGrantDataDirectoryAccess
+  Push $2
+  Push $3
+  Push $4
+  Push $5
+  Push $6
+  Push $7
+  Push $8
+  StrCpy $1 1
+  StrCpy $2 0 ; BY_HANDLE_FILE_INFORMATION (System::Free)
+  StrCpy $4 0 ; Users SID (LocalFree)
+  StrCpy $5 0 ; old DACL, owned by $6
+  StrCpy $6 0 ; security descriptor (LocalFree)
+  StrCpy $7 0 ; EXPLICIT_ACCESSW (System::Free)
+  StrCpy $8 0 ; new DACL (LocalFree)
+
+  ; READ_CONTROL | WRITE_DAC, share read/write/delete, OPEN_EXISTING,
+  ; FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT.
+  System::Call 'kernel32::CreateFileW(w "$INSTDIR\data", i 0x00060000, i 7, p 0, i 3, i 0x02200000, p 0)p.r0'
+  StrCmp $0 0 jc_data_acl_cleanup
+  StrCmp $0 -1 jc_data_acl_cleanup
+  System::Alloc 52
+  Pop $2
+  ${If} $2 == "error"
+    StrCpy $2 0
+  ${EndIf}
+  StrCmp $2 0 jc_data_acl_cleanup
+  System::Call 'kernel32::GetFileInformationByHandle(p r0, p r2)i.r3'
+  StrCmp $3 0 jc_data_acl_cleanup
+  System::Call '*$2(i.r3)'
+  IntOp $3 $3 & 0x410 ; DIRECTORY | REPARSE_POINT
+  ${If} $3 <> 0x10
+    Goto jc_data_acl_cleanup
+  ${EndIf}
+
+  System::Call 'advapi32::ConvertStringSidToSidW(w "S-1-5-32-545", *p .r4)i.r3'
+  StrCmp $3 0 jc_data_acl_cleanup
+  ; SE_FILE_OBJECT = 1, DACL_SECURITY_INFORMATION = 4.
+  System::Call 'advapi32::GetSecurityInfo(p r0, i 1, i 4, p 0, p 0, *p .r5, p 0, *p .r6)i.r3'
+  StrCmp $3 0 0 jc_data_acl_cleanup
+  System::Alloc 32
+  Pop $7
+  ${If} $7 == "error"
+    StrCpy $7 0
+  ${EndIf}
+  StrCmp $7 0 jc_data_acl_cleanup
+  ; x86 EXPLICIT_ACCESSW = access mask, GRANT_ACCESS, (OI)(CI), then
+  ; TRUSTEE_W (no multiple trustee, TRUSTEE_IS_SID, well-known group, SID).
+  System::Call '*$7(i 0x001301BF, i 1, i 3, p 0, i 0, i 0, i 5, p r4)'
+  System::Call 'advapi32::SetEntriesInAclW(i 1, p r7, p r5, *p .r8)i.r3'
+  StrCmp $3 0 0 jc_data_acl_cleanup
+  System::Call 'advapi32::SetSecurityInfo(p r0, i 1, i 4, p 0, p 0, p r8, p 0)i.r3'
+  StrCmp $3 0 0 jc_data_acl_cleanup
+  StrCpy $1 0
+
+  jc_data_acl_cleanup:
+    StrCmp $8 0 +2
+      System::Call 'kernel32::LocalFree(p r8)p'
+    StrCmp $7 0 +2
+      System::Free $7
+    StrCmp $6 0 +2
+      System::Call 'kernel32::LocalFree(p r6)p'
+    StrCmp $4 0 +2
+      System::Call 'kernel32::LocalFree(p r4)p'
+    StrCmp $2 0 +2
+      System::Free $2
+    StrCmp $0 -1 +3
+      StrCmp $0 0 +2
+        System::Call 'kernel32::CloseHandle(p r0)i'
+    Pop $8
+    Pop $7
+    Pop $6
+    Pop $5
+    Pop $4
+    Pop $3
+    Pop $2
+!macroend
+
+; Inline in the install hook: only grant access to the app's mutable data.
+!macro jcPrepareDataDirectory
+  Push $0
+  Push $1
+  System::Call 'kernel32::GetFileAttributesW(w "$INSTDIR\data")i.r0?e'
+  Pop $1
+  ${If} $0 = -1
+    ${If} $1 <> 2
+    ${AndIf} $1 <> 3
+      Goto jc_data_dir_failed
+    ${EndIf}
+  ${Else}
+    IntOp $1 $0 & 0x410 ; DIRECTORY | REPARSE_POINT
+    ${If} $1 <> 0x10
+      Goto jc_data_dir_failed
+    ${EndIf}
+  ${EndIf}
+
+  ClearErrors
+  CreateDirectory "$INSTDIR\data"
+  IfErrors jc_data_dir_failed
+  System::Call 'kernel32::GetFileAttributesW(w "$INSTDIR\data")i.r0?e'
+  Pop $1
+  IntOp $1 $0 & 0x410
+  ${If} $1 <> 0x10
+    Goto jc_data_dir_failed
+  ${EndIf}
+  ${If} $installMode == "all"
+    !insertmacro jcGrantDataDirectoryAccess
+    ${If} $1 != "0"
+      Goto jc_data_dir_failed
+    ${EndIf}
+  ${EndIf}
+  Goto jc_data_dir_ok
+  jc_data_dir_failed:
+    Pop $1
+    Pop $0
+    MessageBox MB_OK|MB_ICONSTOP "无法设置数据目录写入权限。请检查安装目录中的 data 权限后重试。" /SD IDOK
+    SetErrorLevel 2
+    Quit
+  jc_data_dir_ok:
+    Pop $1
+    Pop $0
+!macroend
+
 ; The payload's uninstaller and builder registration already exist here.
 ; Publish the marker last, only after both binding values were stored.
 !macro customInstall
@@ -115,6 +240,7 @@
   IfErrors jc_record_binding_failed
   WriteRegStr SHELL_CONTEXT "${UNINSTALL_REGISTRY_KEY}" "JingchenPreservesRecordingData" "1"
   IfErrors jc_record_binding_failed
+  !insertmacro jcPrepareDataDirectory
   Pop $3
   Pop $2
   Pop $1
@@ -146,6 +272,7 @@
   Push $0
   Push $1
   !insertmacro jcCheckOwnedDirectories
+  !insertmacro jcRequirePlainDirectory "$INSTDIR\data"
   Goto jc_directory_checked
   jc_unsafe_directory:
     MessageBox MB_OK|MB_ICONSTOP "无法确认安装目录的结构。请检查安装目录后重试。" /SD IDOK

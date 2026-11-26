@@ -15,6 +15,32 @@ struct JobPause {
     resume: mpsc::Receiver<()>,
 }
 
+impl JobPause {
+    fn hold(self) {
+        let _ = self.entered.send(());
+        assert!(
+            !matches!(self.resume.recv_timeout(DEADLINE), Err(mpsc::RecvTimeoutError::Timeout)),
+            "test never released the worker"
+        );
+    }
+}
+
+static AFTER_FIRST_ARCHIVE_COMMIT: Mutex<Option<(PathBuf, JobPause)>> = Mutex::new(None);
+
+pub(super) fn hold_after_first_archive_commit(db_path: &Path) {
+    let pause = {
+        let mut barrier = AFTER_FIRST_ARCHIVE_COMMIT.lock().unwrap();
+        if barrier.as_ref().is_some_and(|(path, _)| path == db_path) {
+            barrier.take()
+        } else {
+            None
+        }
+    };
+    if let Some((_, pause)) = pause {
+        pause.hold();
+    }
+}
+
 type PendingPauses = Arc<Mutex<VecDeque<JobPause>>>;
 thread_local! {
     static PAUSES: RefCell<Option<PendingPauses>> = const { RefCell::new(None) };
@@ -22,7 +48,7 @@ thread_local! {
 
 // Control worker scheduling, not RPC behavior. Only a job submitted by this
 // server can take a pause; it still runs its original closure with its permit.
-pub(super) fn hold_scheduled_work<P>(run: impl FnOnce(P) + Send) -> impl FnOnce(P) + Send {
+pub(super) fn hold_scheduled_work<P, R>(run: impl FnOnce(P) -> R + Send) -> impl FnOnce(P) -> R + Send {
     let pause = PAUSES.with(|pauses| {
         pauses
             .borrow()
@@ -31,16 +57,9 @@ pub(super) fn hold_scheduled_work<P>(run: impl FnOnce(P) + Send) -> impl FnOnce(
     });
     move |permit| {
         if let Some(pause) = pause {
-            let _ = pause.entered.send(());
-            assert!(
-                !matches!(
-                    pause.resume.recv_timeout(DEADLINE),
-                    Err(mpsc::RecvTimeoutError::Timeout)
-                ),
-                "test never released the worker"
-            );
+            pause.hold();
         }
-        run(permit);
+        run(permit)
     }
 }
 
@@ -82,6 +101,12 @@ struct RpcHarness {
 
 impl RpcHarness {
     fn new(db_path: &Path, data_dir: &Path) -> Self {
+        let mut rpc = Self::start(db_path, data_dir);
+        rpc.login();
+        rpc
+    }
+
+    fn start(db_path: &Path, data_dir: &Path) -> Self {
         let (send, receiver) = mpsc::channel();
         let (reply, replies) = mpsc::channel();
         let (finished, done) = mpsc::channel();
@@ -100,10 +125,7 @@ impl RpcHarness {
         let worker_pauses = Arc::clone(&pauses);
         let resources = Arc::new(RuntimeResources::default());
         let server_resources = Arc::clone(&resources);
-        let backend = Backend {
-            db_path: db_path.to_owned(),
-            user: None,
-        };
+        let backend = Backend::new(db_path.to_owned());
         let server = thread::spawn(move || {
             PAUSES.with(|p| *p.borrow_mut() = Some(worker_pauses));
             let output = shared_output(ReplyWriter {
@@ -113,7 +135,7 @@ impl RpcHarness {
             serve(backend, output, server_resources, windows);
             let _ = finished.send(());
         });
-        let mut rpc = Self {
+        Self {
             send,
             replies,
             server: Some(server),
@@ -123,13 +145,15 @@ impl RpcHarness {
             resources,
             gate,
             layout,
-        };
-        let auth = rpc.ok(
+        }
+    }
+
+    fn login(&mut self) {
+        let auth = self.ok(
             "auth.login",
             json!({"username":"fixture","password":"fixture-pass","role":"Engineer"}),
         );
         assert_eq!(auth["role"], "工程师");
-        rpc
     }
 
     fn dispatch(&mut self, method: &str, params: Value) -> u64 {
@@ -312,8 +336,400 @@ impl Fixture {
     }
 }
 
+fn assert_fresh_develop_session(rpc: &mut RpcHarness) {
+    assert_eq!(rpc.ok("test.today_statistics", json!({}))["total"], 0);
+    assert_eq!(rpc.ok("runs.history", json!({"config_ids":[CONFIG]}))["available"], true);
+    assert!(rpc.ok("devices.channel_workbench_get", json!({})).is_object());
+    #[cfg(feature = "production-audio")]
+    assert_eq!(rpc.ok("develop.analysis_status", json!({}))["phase"], "idle");
+    assert!(rpc.ok("config.package_picker_ticket", json!({}))["ticket"].is_string());
+}
+
+#[cfg(feature = "production-audio")]
+fn factory_limit_fixture() -> Fixture {
+    use crate::develop_plc_contracts::tests::protocol_fixture;
+
+    let root = tempfile::tempdir().unwrap();
+    let data_dir = root.path().canonicalize().unwrap();
+    let db_path = data_dir.join("settings.db");
+    let conn = protocol_fixture(&data_dir, &[(1, 3, 5)]);
+    conn.execute_batch("CREATE TABLE users_table(user_name TEXT, access_level TEXT, password TEXT)").unwrap();
+    configure_auth(&conn);
+    conn.execute("VACUUM INTO ?1", [db_path.to_str().unwrap()]).unwrap();
+    Fixture { _root: root, db_path, data_dir }
+}
+
+#[cfg(feature = "production-audio")]
+fn factory_limit_params(rpc: &mut RpcHarness) -> Value {
+    let binding = rpc.ok("config.plc_status", json!({"config_id":"1"}));
+    assert_eq!(binding["plc_id"], "3");
+    json!({"config_id":"1","revision":binding["revision"],"request_id":"a".repeat(32)})
+}
+
+#[cfg(feature = "production-audio")]
 #[test]
-fn develop_system_status_advertises_configuration_packages() {
+fn plc_pending_limit_blocks_factory_arm_without_publishing_protocol() {
+    let fixture = factory_limit_fixture();
+    let mut rpc = fixture.rpc();
+    let params = factory_limit_params(&mut rpc);
+    let limit = rpc.pause("plc.sync_limits", params);
+    assert_eq!(rpc.result(limit.id)["job"]["phase"], "queued");
+    assert_eq!(rpc.layout.in_flight_limit_preps.load(Ordering::Acquire), 1);
+
+    rpc.error("develop.factory_arm", json!({"startup_only":true,"selections":[{"config_id":"1","plc_id":"3"}]}), "PLC_LIMIT_BUSY");
+    assert_eq!(rpc.ok("develop.factory_status", json!({}))["phase"], "idle");
+    assert!(!fixture.data_dir.join(develop_plc_layout::FILE_NAME).exists());
+    assert!(!rpc.layout.layout_mutating());
+}
+
+#[cfg(feature = "production-audio")]
+#[test]
+fn plc_sync_limits_is_blocked_while_factory_arm_prepares() {
+    let fixture = factory_limit_fixture();
+    let mut rpc = fixture.rpc();
+    let params = factory_limit_params(&mut rpc);
+    let epoch = rpc.layout.prep_epoch().unwrap();
+    rpc.error("develop.factory_arm", json!({"selections":[]}), "INVALID_ARGUMENT");
+    assert_eq!(rpc.layout.prep_epoch(), Ok(epoch));
+
+    let arm_params = json!({"startup_only":true,"selections":[{"config_id":"1","plc_id":"3"}]});
+    let arm = rpc.pause("develop.factory_arm", arm_params.clone());
+    assert_eq!(rpc.result(arm.id)["phase"], "preparing");
+    rpc.error("plc.sync_limits", params.clone(), "PLC_LIMIT_BUSY");
+    rpc.error("develop.factory_arm", arm_params, "FACTORY_BUSY");
+    assert!(rpc.layout.layout_mutating());
+    assert!(!fixture.data_dir.join(develop_plc_layout::FILE_NAME).exists());
+    assert!(rpc.ok("plc.limit_status", params.clone())["job"].is_null());
+    drop(arm);
+
+    let fault = wait_for_factory_fault(&mut rpc);
+    assert!(fault["detail"].as_str().unwrap().contains("未启用开机连接"), "{fault}");
+    let installed = develop_plc_contracts::installed_status(&fixture.data_dir).unwrap();
+    assert_eq!(installed["document"]["stations"][0]["revision"], "1");
+    assert!(rpc.layout.prep_epoch().unwrap() > epoch);
+    let request_id = params["request_id"].clone();
+    let admitted = rpc.ok("plc.sync_limits", params);
+    assert_eq!(admitted["job"]["request_id"], request_id, "{admitted}");
+}
+
+#[cfg(feature = "production-audio")]
+#[test]
+fn develop_factory_reports_protocol_publication_when_preparation_later_fails() {
+    use crate::develop_factory_runtime::FactoryRuntime;
+    use crate::develop_plc_standby::Standby;
+
+    let fixture = factory_limit_fixture();
+    develop_capture_store::ensure_initialized(&fixture.data_dir.join("run_v2.db")).unwrap();
+    let db = Connection::open(&fixture.db_path).unwrap();
+    let resources = Arc::new(RuntimeResources::default());
+    let layout = Arc::new(LimitLayoutCoordination::default());
+    let mut factory = FactoryRuntime::default();
+    let mut standby = Standby::new(Arc::clone(&resources));
+    let params = json!({"startup_only":true,"selections":[{"config_id":"1","plc_id":"3"}]});
+    for (session, offset, changed, revision) in [
+        (1, None, true, "1"), // First installation, then startup policy rejects arm.
+        (2, None, false, "1"), // The pinned registry was reused.
+        (3, Some("140.0"), true, "2"), // A changed address triggers replacement before retry.
+        (4, Some("104.0"), false, "2"), // An overlapping address prevents publication.
+    ] {
+        if let Some(offset) = offset {
+            db.execute("UPDATE plc_field_offset_table SET res_score_offset=?1", [offset]).unwrap();
+        }
+        let (settled, received) = mpsc::channel();
+        let coordination = Arc::clone(&layout);
+        factory.start(fixture.db_path.clone(), fixture.data_dir.clone(), &params, session, &resources, move || {
+            let mutation = coordination.reserve_mutation();
+            move |published| {
+                assert!(coordination.layout_mutating());
+                mutation.settle(published, || assert!(coordination.layout_mutating()));
+                settled.send(published).unwrap();
+            }
+        }).unwrap();
+        assert_eq!(received.recv_timeout(DEADLINE).unwrap(), changed, "session {session}");
+        assert!(!layout.layout_mutating());
+        assert!(factory.try_shutdown(&mut standby, DEADLINE));
+        let installed = develop_plc_contracts::installed_status(&fixture.data_dir).unwrap();
+        assert_eq!(installed["document"]["stations"][0]["revision"], revision);
+    }
+}
+
+#[cfg(feature = "production-audio")]
+#[test]
+fn factory_reconcile_pending_requires_login_and_clears_the_pending_write_fault() {
+    use crate::develop_plc_contracts::tests::protocol_fixture;
+    use crate::develop_plc_effects::{tests::intent, ClaimResult, EffectKind, PlcEffectJournal};
+
+    let root = tempfile::tempdir().unwrap();
+    let data = root.path().canonicalize().unwrap();
+    let config_path = data.join("settings.db");
+    let conn = protocol_fixture(&data, &[(1, 3, 5)]);
+    conn.execute_batch("CREATE TABLE users_table(user_name TEXT, access_level TEXT, password TEXT)").unwrap();
+    configure_auth(&conn);
+    conn.execute("VACUUM INTO ?1", [config_path.to_str().unwrap()]).unwrap();
+    let document = develop_plc_contracts::draft(&conn, &data, json!({
+        "schema":"develop-plc-protocols/v1", "stations":[{
+            "config_id":"1", "config_generation":null, "plc_id":"3", "revision":"1",
+            "protocol_reference":"Dispatcher test", "handshake":"held_request_until_reset_and_finish",
+            "timing_authority":"host_observed_cursor", "error_encoding":{"kind":"int16"},
+            "capacities":{"input_sn":15,"input_model":36,"output_sn":15,"output_model":null}
+        }]
+    })).unwrap();
+    develop_plc_contracts::install_first(&conn, &data, &document).unwrap();
+    let mut journal = PlcEffectJournal::open(&data).unwrap();
+    let ClaimResult::New(claim) = journal.claim(intent(EffectKind::Reset)).unwrap() else { panic!("expected a new claim") };
+    drop(claim);
+    let mut other = intent(EffectKind::ResultCommit);
+    other.endpoint.plc_id = 18;
+    other.endpoint.db = 8;
+    other.run_id = "e50b6ea4-a8bb-430a-a53b-6f34f09b44b6".into();
+    let other_run = other.run_id.clone();
+    let ClaimResult::New(claim) = journal.claim(other).unwrap() else { panic!("expected a second pending route") };
+    drop(claim);
+    drop(journal);
+    // Require a protocol refresh, which must refuse to replace while any write is pending.
+    rusqlite::Connection::open(&config_path).unwrap()
+        .execute("UPDATE plc_field_offset_table SET res_score_offset='140.0'", []).unwrap();
+
+    let mut rpc = RpcHarness::start(&config_path, &data);
+    let reconcile = "develop.factory_reconcile_pending";
+    rpc.error(reconcile, json!({}), "UNAUTHENTICATED");
+    assert!(PlcEffectJournal::open(&data).unwrap().has_any_unresolved().unwrap());
+    let operator = rpc.ok("auth.login", json!({"username":"operator","password":"fixture-pass","role":"Operator"}));
+    assert_eq!(operator["role"], "操作员");
+    // The process did not originate either write. Idle status still exposes both routes.
+    let first_route = "127.0.0.1:102/0/1/5";
+    let other_route = "127.0.0.1:102/0/1/8";
+    let pending = json!([
+        {"plc_id":"3", "route":first_route, "kind":"reset", "run_id":intent(EffectKind::Reset).run_id},
+        {"plc_id":"18", "route":other_route, "kind":"result_commit", "run_id":other_run},
+    ]);
+    let initial = rpc.ok("develop.factory_status", json!({}));
+    assert_eq!(initial["phase"], "idle");
+    assert_eq!(initial["pending_receipts"], pending);
+    let acknowledgment = json!({"expected_routes":[other_route, first_route, other_route]});
+    assert_eq!(rpc.error(reconcile, acknowledgment.clone(), "FORBIDDEN"), "当前用户没有核对重置 PLC 写入状态的权限");
+    assert_eq!(rpc.ok("develop.factory_status", json!({}))["pending_receipts"], pending);
+    rpc.ok("auth.logout", json!({}));
+    rpc.login();
+
+    for invalid in [json!({}), json!({"expected_routes": []}), json!({"expected_routes": [first_route]}),
+        json!({"expected_routes": [first_route, "stale-route"]}), json!({"expected_routes": [first_route, 8]})] {
+        assert_eq!(rpc.error(reconcile, invalid, "PLC_RECEIPT_CHANGED"), "待核对的 PLC 路由已变化，请刷新后重新核对");
+        assert_eq!(rpc.ok("develop.factory_status", json!({}))["pending_receipts"], pending);
+    }
+    let params = json!({"selections":[{"config_id":"1"}]});
+    assert_eq!(rpc.ok("develop.factory_arm", params)["phase"], "preparing");
+    let fault = wait_for_factory_fault(&mut rpc);
+    assert!(fault["detail"].as_str().unwrap().contains("写入结果待核对"), "{fault}");
+    assert_eq!(fault["pending_receipts"], pending);
+
+    let status = rpc.ok(reconcile, acknowledgment.clone());
+    assert_eq!(status["pending_receipts"], json!([]));
+    assert_eq!(status["phase"], "idle");
+    assert!(status["detail"].is_null());
+    assert!(status.get("live_monitor").is_some());
+    assert_eq!(rpc.ok("develop.factory_status", json!({})), status);
+    assert!(!PlcEffectJournal::open(&data).unwrap().has_any_unresolved().unwrap());
+    let archives = || std::fs::read_dir(&data).unwrap().flatten()
+        .filter(|entry| entry.file_name().to_string_lossy().starts_with("develop_plc_effects.reconciled-"))
+        .count();
+    assert_eq!(archives(), 1);
+    rpc.error(reconcile, acknowledgment, "PLC_RECEIPT_CHANGED");
+    assert_eq!(archives(), 1);
+
+    // Start again with the same stale layout and a clean journal. The retry
+    // must reach the startup policy check without opening a source or PLC.
+    let params = json!({"startup_only":true,"selections":[{"config_id":"1","plc_id":"3"}]});
+    assert_eq!(rpc.ok("develop.factory_arm", params)["phase"], "preparing");
+    let fault = wait_for_factory_fault(&mut rpc);
+    assert!(fault["detail"].as_str().unwrap().contains("未启用开机连接"), "{fault}");
+    let installed = develop_plc_contracts::installed_status(&data).unwrap();
+    assert_eq!(installed["document"]["stations"][0]["revision"], "2");
+    assert_ne!(installed["document"]["stations"][0]["layout_sha256"], document["stations"][0]["layout_sha256"]);
+}
+
+#[cfg(feature = "production-audio")]
+fn wait_for_factory_fault(rpc: &mut RpcHarness) -> Value {
+    let deadline = Instant::now() + DEADLINE;
+    loop {
+        let status = rpc.ok("develop.factory_status", json!({}));
+        if status["phase"] == "faulted" {
+            return status;
+        }
+        assert!(Instant::now() < deadline, "factory did not fault: {status}");
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[cfg(feature = "production-audio")]
+#[test]
+fn factory_arm_refreshes_optional_string_offsets_only_with_a_clean_journal() {
+    use crate::develop_plc_contracts::{tests::protocol_fixture, ProtocolRegistry, RequestedStation};
+    use crate::develop_plc_effects::{tests::intent, ClaimResult, EffectKind, PlcEffectJournal};
+
+    let root = tempfile::tempdir().unwrap();
+    let data = root.path().canonicalize().unwrap();
+    let config_path = data.join("settings.db");
+    let conn = protocol_fixture(&data, &[(1, 3, 5)]);
+    conn.execute_batch("CREATE TABLE users_table(user_name TEXT, access_level TEXT, password TEXT)").unwrap();
+    configure_auth(&conn);
+    conn.execute("VACUUM INTO ?1", [config_path.to_str().unwrap()]).unwrap();
+    ProtocolRegistry::load_or_auto_sync(&config_path, &data, &[RequestedStation {
+        config_id: 1, config_generation: None,
+    }]).unwrap();
+    let db = Connection::open(&config_path).unwrap();
+    let params = json!({"startup_only":true,"selections":[{"config_id":"1","plc_id":"3"}]});
+    for (offset, capacity, revision) in [(Some("160.0"), json!(36), "2"), (None, Value::Null, "3")] {
+        db.execute("UPDATE plc_field_offset_table SET res_product_model_offset=?1", [offset]).unwrap();
+        let mut rpc = RpcHarness::new(&config_path, &data);
+        assert_eq!(rpc.ok("develop.factory_arm", params.clone())["phase"], "preparing");
+        let fault = wait_for_factory_fault(&mut rpc);
+        // Preparation reached the policy check after refreshing, without opening PLC/audio.
+        assert!(fault["detail"].as_str().unwrap().contains("未启用开机连接"), "{fault}");
+        let installed = develop_plc_contracts::installed_status(&data).unwrap();
+        let station = &installed["document"]["stations"][0];
+        assert_eq!(station["revision"], revision);
+        assert_eq!(station["capacities"]["output_model"], capacity);
+    }
+
+    let mut journal = PlcEffectJournal::open(&data).unwrap();
+    let ClaimResult::New(claim) = journal.claim(intent(EffectKind::Reset)).unwrap() else {
+        panic!("expected a pending receipt");
+    };
+    drop(claim);
+    drop(journal);
+    db.execute("UPDATE plc_field_offset_table SET res_product_model_offset='160.0'", []).unwrap();
+    let mut rpc = RpcHarness::new(&config_path, &data);
+    assert_eq!(rpc.ok("develop.factory_arm", params)["phase"], "preparing");
+    let fault = wait_for_factory_fault(&mut rpc);
+    assert!(fault["detail"].as_str().unwrap().contains("写入结果待核对"), "{fault}");
+    let installed = develop_plc_contracts::installed_status(&data).unwrap();
+    assert_eq!(installed["document"]["stations"][0]["revision"], "3");
+}
+
+#[test]
+fn status_detects_a_develop_database_installed_after_startup() {
+    let fixture = Fixture::new(true);
+    let installed = fixture.data_dir.join("jingchen.db");
+    let runs = fixture.data_dir.join("run_v2.db");
+    let mut rpc = RpcHarness::start(&installed, &fixture.data_dir);
+    assert_eq!(rpc.ok("system.status", json!({}))["database"]["ready"], false);
+    assert!(!runs.exists());
+    std::fs::rename(&fixture.db_path, &installed).unwrap();
+
+    let status = rpc.ok("system.status", json!({}));
+    assert_eq!(status["database"]["schema"], "develop");
+    #[cfg(feature = "production-audio")]
+    assert_eq!(status["recording"]["phase"], "idle");
+    assert!(runs.is_file());
+    rpc.login();
+    assert_fresh_develop_session(&mut rpc);
+}
+
+#[test]
+fn login_detects_a_develop_database_installed_after_startup_without_status() {
+    let fixture = Fixture::new(true);
+    let installed = fixture.data_dir.join("jingchen.db");
+    let runs = fixture.data_dir.join("run_v2.db");
+    let mut rpc = RpcHarness::start(&installed, &fixture.data_dir);
+    // Synchronize with serve's entry without refreshing database status.
+    rpc.ok("auth.logout", json!({}));
+    assert!(!runs.exists());
+    std::fs::rename(&fixture.db_path, &installed).unwrap();
+
+    rpc.login();
+    assert_fresh_develop_session(&mut rpc);
+    assert!(runs.is_file());
+}
+
+#[test]
+fn status_retries_develop_bootstrap_after_a_transient_storage_error() {
+    let fixture = Fixture::new(true);
+    let data = fixture.data_dir.join("separate-data");
+    std::fs::write(&data, b"temporary obstruction").unwrap();
+    let mut rpc = RpcHarness::start(&fixture.db_path, &data);
+    let status = rpc.ok("system.status", json!({}));
+    assert_eq!(status["database"]["schema"], "develop");
+    std::fs::remove_file(&data).unwrap();
+    rpc.ok("system.status", json!({}));
+    assert!(data.join("run_v2.db").is_file());
+}
+
+#[test]
+fn status_does_not_switch_database_modes_during_a_session() {
+    let fixture = Fixture::new(false);
+    let mut rpc = fixture.rpc();
+    Connection::open(&fixture.db_path).unwrap()
+        .execute_batch("CREATE TABLE managed_audio_input_table(hardware_id INTEGER PRIMARY KEY);")
+        .unwrap();
+
+    let runs = fixture.data_dir.join("run_v2.db");
+    let status = rpc.ok("system.status", json!({}));
+    assert!(status["database"].get("schema").is_none());
+    assert!(!status["capabilities"]["develop_channel_workbench"].as_bool().unwrap_or(false));
+    assert_eq!(status["database"]["ready"], true);
+    assert_eq!(status["database"]["schema_mismatch"], true);
+    assert_eq!(status["database"]["live_schema"], "develop");
+    assert!(!runs.exists());
+    rpc.error("devices.channel_workbench_get", json!({}), "METHOD_NOT_FOUND");
+    rpc.ok("auth.logout", json!({}));
+    let status = rpc.ok("system.status", json!({}));
+    assert_eq!(status["database"]["schema"], "develop");
+    assert_eq!(status["capabilities"]["develop_channel_workbench"], true);
+    assert!(status["database"].get("schema_mismatch").is_none());
+    assert!(runs.is_file());
+}
+
+#[test]
+fn develop_session_status_stays_develop_with_legacy_or_unavailable_database() {
+    let fixture = Fixture::new(false);
+    let db = Connection::open(&fixture.db_path).unwrap();
+    db.execute_batch("CREATE TABLE managed_audio_input_table(hardware_id INTEGER PRIMARY KEY);").unwrap();
+    let mut rpc = fixture.rpc();
+    db.execute_batch("DROP TABLE managed_audio_input_table;").unwrap();
+    let status = rpc.ok("system.status", json!({}));
+    assert_eq!(status["database"]["schema"], "develop");
+    assert_eq!(status["capabilities"]["develop_channel_workbench"], true);
+    #[cfg(feature = "production-audio")]
+    assert_eq!(status["recording"]["phase"], "idle");
+    assert_eq!(status["database"]["ready"], true);
+    assert_eq!(status["database"]["schema_mismatch"], true);
+    assert_eq!(status["database"]["live_schema"], "legacy");
+    assert!(rpc.ok("devices.channel_workbench_get", json!({})).is_object());
+    let capture = Arc::clone(&rpc.resources).begin(Work::Capture).unwrap();
+    let cached = rpc.ok("system.status", json!({}));
+    assert_eq!(cached["database"]["cached"], true);
+    assert_eq!(cached["database"]["schema"], "develop");
+    assert_eq!(cached["database"]["live_schema"], "legacy");
+    drop(capture);
+
+    drop(db);
+    std::fs::remove_file(&fixture.db_path).unwrap();
+    let status = rpc.ok("system.status", json!({}));
+    assert_eq!(status["database"]["schema"], "develop");
+    assert_eq!(status["database"]["ready"], false);
+    assert!(status["database"]["error"].is_string());
+    assert!(status["database"].get("schema_mismatch").is_none());
+}
+
+#[test]
+fn cached_status_uses_the_new_session_mode_before_the_first_authenticated_probe() {
+    let fixture = Fixture::new(false);
+    let mut rpc = RpcHarness::start(&fixture.db_path, &fixture.data_dir);
+    assert!(rpc.ok("system.status", json!({}))["database"].get("schema").is_none());
+    Connection::open(&fixture.db_path).unwrap()
+        .execute_batch("CREATE TABLE managed_audio_input_table(hardware_id INTEGER PRIMARY KEY);")
+        .unwrap();
+    rpc.login();
+    let _capture = Arc::clone(&rpc.resources).begin(Work::Capture).unwrap();
+    let status = rpc.ok("system.status", json!({}));
+    assert_eq!(status["database"]["cached"], true);
+    assert_eq!(status["database"]["schema"], "develop");
+    assert_eq!(status["capabilities"]["develop_channel_workbench"], true);
+}
+
+#[test]
+fn develop_configuration_packages_round_trip_through_rpc() {
     let dir = tempfile::tempdir().unwrap();
     let db_path = dir.path().join("jingchen.db");
     let db = Connection::open(&db_path).unwrap();
@@ -323,12 +739,28 @@ fn develop_system_status_advertises_configuration_packages() {
         .unwrap();
     configure_auth(&db);
     drop(db);
-    let status = RpcHarness::new(&db_path, dir.path()).ok("system.status", json!({}));
+    let data_dir = dir.path().canonicalize().unwrap();
+    let mut rpc = RpcHarness::new(&db_path, &data_dir);
+    let status = rpc.ok("system.status", json!({}));
     assert_eq!(status["database"]["schema"], "develop");
     assert_eq!(status["database"]["ready"], true);
     for capability in ["config_package_import", "config_package_golden_export", "config_package_ai"] {
         assert_eq!(status["capabilities"][capability], true, "{capability}");
     }
+    let ticket = rpc.ok("config.package_picker_ticket", json!({}))["ticket"].clone();
+    let package = data_dir.join("config.dy");
+    assert_eq!(rpc.ok("config.export", json!({"config_id":"1","target_path":package,"ticket":ticket}))["cancelled"], false);
+    Connection::open(&db_path).unwrap()
+        .execute("UPDATE test_config_table SET config_name='Local config'", []).unwrap();
+    let preview = rpc.ok("config.package_open_import", json!({"source_path":package,"ticket":ticket}));
+    assert_eq!(preview["config_id"], Value::Null);
+    let current = rpc.ok("config.package_status", json!({"token":preview["token"]}));
+    assert_eq!(current["revision"], preview["revision"]);
+    let result = rpc.ok("config.package_apply", json!({
+        "token":preview["token"], "revision":current["revision"], "action":"create", "ai_action":"clear"
+    }));
+    assert_eq!(result["status"], "created");
+    rpc.ok("config.package_release", json!({"token":preview["token"]}));
 }
 
 #[cfg(feature = "production-audio")]
@@ -1075,22 +1507,7 @@ fn init_capture_fixture(fixture: &Fixture, hardware_id: &Value, record_seconds: 
         ALTER TABLE test_config_ai_binding_table ADD COLUMN timeout_ms INTEGER;",
     )
     .unwrap();
-    let runs = Connection::open(fixture.data_dir.join("run_v2.db")).unwrap();
-    runs.execute_batch("PRAGMA application_id=1245924688; PRAGMA user_version=3;
-        CREATE TABLE run (run_id TEXT PRIMARY KEY, ingress_kind TEXT, trigger_source TEXT, config_id INTEGER,
-            hardware_id INTEGER, imported_expected_frame_count INTEGER, imported_source_identity TEXT, imported_source_path TEXT,
-            causal_revision INTEGER, config_snapshot_json TEXT, hardware_snapshot_json TEXT,
-            calibration_snapshot_json TEXT, current_trace_json TEXT, state TEXT, judgment TEXT, judgment_source TEXT,
-            fault_type TEXT, manual_judgment_revision INTEGER, judged_at TEXT, terminal_code TEXT,
-            terminal_summary TEXT, accepted_at TEXT, terminal_at TEXT, updated_at TEXT);
-        CREATE TABLE audio (audio_id TEXT PRIMARY KEY,save_job_id TEXT UNIQUE,run_id TEXT UNIQUE,
-            source_kind TEXT,source_identity TEXT,content_revision INTEGER,final_path TEXT COLLATE NOCASE UNIQUE,
-            container_format TEXT CHECK(container_format IN ('WAV_PCM','WAV_IEEE_FLOAT')), sample_rate_hz INTEGER,
-            channel_count INTEGER,frame_count INTEGER,duration_ms INTEGER,byte_size INTEGER,closed_verified_at TEXT,created_at TEXT);
-        CREATE TABLE analysis_attempt(attempt_id TEXT PRIMARY KEY,run_id TEXT,audio_id TEXT,attempt_kind TEXT,
-            state TEXT,judgment TEXT,result_payload_json TEXT,error_code TEXT,error_summary TEXT,queued_at TEXT,
-            started_at TEXT,terminal_at TEXT,updated_at TEXT);
-        CREATE UNIQUE INDEX uq_attempt_initial_per_run ON analysis_attempt(run_id) WHERE attempt_kind='INITIAL';").unwrap();
+    develop_capture_store::ensure_initialized(&fixture.data_dir.join("run_v2.db")).unwrap();
 }
 
 #[cfg(feature = "production-audio")]
@@ -1819,6 +2236,304 @@ fn plc_four_config_workers_leave_other_read_lanes_free_and_reject_the_fifth_read
 
 #[cfg(feature = "production-audio")]
 #[test]
+fn armed_archive_delete_rejects_active_capture_and_yields_to_a_new_capture() {
+    let fixture = Fixture::new(true);
+    develop_capture_store::ensure_initialized(&fixture.data_dir.join("run_v2.db")).unwrap();
+    let mut rpc = fixture.rpc();
+    let _arm = rpc.resources.begin(Work::DevelopArm).unwrap();
+    let ids = json!(["00000000-0000-4000-8000-000000000001"]);
+    let request = json!({"run_ids":ids});
+    let capture = rpc.resources.begin(Work::ResidentCapture).unwrap();
+    assert_eq!(rpc.error("runs.archive_delete", request.clone(), "CAPTURE_BUSY"),
+        "当前正在录音，请等待录音结束后再删除记录");
+    drop(capture);
+    let job = rpc.pause("runs.archive_delete", request.clone());
+    let capture = rpc.resources.begin(Work::ResidentCapture).unwrap();
+    assert_eq!(rpc.finish(job)["unattempted_run_ids"], ids);
+    drop(capture);
+    assert_eq!(rpc.ok("runs.archive_delete", request)["not_found_run_ids"], ids);
+}
+
+fn seed_completed_archive_run(db: &Path, index: u32) -> (String, [PathBuf; 2]) {
+    use jingchen_backend::wav_store::{FinishMode, WavSpec, WavStore};
+    use rusqlite::params;
+
+    let uuid = |suffix| format!("12345678-1234-4321-8234-{suffix:012}");
+    let run_id = uuid(index);
+    let audio_id = uuid(100 + index);
+    let attempt_id = uuid(200 + index);
+    let data = db.parent().unwrap();
+    let audio_dir = data.join("run_audio");
+    std::fs::create_dir_all(&audio_dir).unwrap();
+    let wav_path = audio_dir.join(format!("{run_id}.wav"));
+    let mut wav = WavStore::create_new(&wav_path, WavSpec {
+        sample_rate: 8000, channels: 1, expected_frames: 8,
+    }).unwrap();
+    wav.append(&[index as f32 / 10.0; 8]).unwrap();
+    assert!(wav.finish(FinishMode::Complete).error.is_none());
+    drop(wav);
+    let byte_size = std::fs::metadata(&wav_path).unwrap().len();
+
+    let artifact = develop_analysis_artifacts::publish(db, &attempt_id, "PASS", &json!({
+        "displayed_config_id": 1, "analysis_window": [0.0, 0.001],
+        "summary_payload": {"overall_status":"pass"}, "chart_payload": {},
+    }), &|| false).unwrap();
+    let reference = artifact.reference_json().to_owned();
+    let file = serde_json::from_str::<Value>(&reference).unwrap();
+    let result_path = data.join("run_results").join(file["artifact_file"].as_str().unwrap());
+    drop(artifact);
+
+    let conn = Connection::open(db).unwrap();
+    conn.execute_batch("PRAGMA foreign_keys = ON").unwrap();
+    let time = "2026-01-01T01:00:00.000000Z";
+    conn.execute("INSERT INTO run(run_id,ingress_kind,trigger_source,config_id,hardware_id,
+        causal_revision,config_snapshot_json,hardware_snapshot_json,calibration_snapshot_json,
+        state,judgment,judgment_source,judged_at,terminal_code,accepted_at,terminal_at,updated_at)
+        VALUES (?1,'CAPTURED','MANUAL',1,1,3,'{}','{}','{}','SUCCEEDED','PASS','AUTOMATIC',?2,'COMPLETED',?2,?2,?2)",
+        params![run_id, time]).unwrap();
+    conn.execute("INSERT INTO audio VALUES (?1,?2,?3,'CAPTURED_AUDIO',?3,1,?4,'WAV_IEEE_FLOAT',8000,1,8,1,?5,?6,?6)",
+        params![audio_id, uuid(300 + index), run_id, wav_path.to_str().unwrap(), byte_size, time]).unwrap();
+    conn.execute("INSERT INTO analysis_attempt VALUES (?1,?2,?3,'INITIAL','SUCCEEDED','PASS',?4,NULL,NULL,?5,?5,?5,?5)",
+        params![attempt_id, run_id, audio_id, reference, time]).unwrap();
+    (run_id, [wav_path, result_path])
+}
+
+#[test]
+fn archive_delete_stops_between_committed_runs_when_resident_capture_starts() {
+    let fixture = Fixture::new(true);
+    let db_path = fixture.data_dir.join("run_v2.db");
+    develop_capture_store::ensure_initialized(&db_path).unwrap();
+    let (first, first_files) = seed_completed_archive_run(&db_path, 1);
+    let (second, second_files) = seed_completed_archive_run(&db_path, 2);
+    let second_bytes = second_files.each_ref().map(|path| std::fs::read(path).unwrap());
+    let mut rpc = fixture.rpc();
+    #[cfg(feature = "production-audio")]
+    let _arm = rpc.resources.begin(Work::DevelopArm).unwrap();
+    let (entered, at_commit) = mpsc::channel();
+    let (resume, wait) = mpsc::channel();
+    assert!(AFTER_FIRST_ARCHIVE_COMMIT.lock().unwrap().replace((
+        db_path.clone(), JobPause { entered, resume: wait },
+    )).is_none());
+    let id = rpc.dispatch("runs.archive_delete", json!({"run_ids":[first, second]}));
+    at_commit.recv_timeout(DEADLINE).expect("first archive item did not commit");
+    let capture = rpc.resources.begin(Work::ResidentCapture).unwrap();
+    drop(resume);
+    let report = rpc.result(id);
+    assert_eq!(report["deleted_run_ids"], json!([first]));
+    assert_eq!(report["unattempted_run_ids"], json!([second]));
+    assert_eq!(report["items"].as_array().unwrap().len(), 1);
+    assert_eq!(report["items"][0]["database_committed"], true);
+    drop(capture);
+
+    let db = Connection::open(&db_path).unwrap();
+    for table in ["run", "audio", "analysis_attempt"] {
+        let run_ids = db.prepare(&format!("SELECT run_id FROM {table}"))
+            .unwrap().query_map([], |row| row.get::<_, String>(0))
+            .unwrap().collect::<Result<Vec<_>, _>>().unwrap();
+        assert_eq!(run_ids, [second.as_str()], "{table}");
+    }
+    assert!(first_files.iter().all(|path| !path.exists()));
+    assert_eq!(second_files.each_ref().map(|path| std::fs::read(path).unwrap()), second_bytes);
+}
+
+#[test]
+fn direct_operator_password_change_is_forbidden_before_resource_admission() {
+    let fixture = Fixture::new(true);
+    let mut rpc = RpcHarness::start(&fixture.db_path, &fixture.data_dir);
+    assert_eq!(
+        rpc.ok("auth.login", json!({"role":"操作员"})),
+        json!({"username":"操作员","role":"操作员"})
+    );
+    let request = json!({"old_password":"old","new_password":"new"});
+    for work in [Work::ResidentCapture, Work::Storage] {
+        let _busy = rpc.resources.begin(work).unwrap();
+        assert_eq!(
+            rpc.error("auth.change_password", request.clone(), "FORBIDDEN"),
+            "当前操作员会话未绑定数据库账号，不能修改密码"
+        );
+    }
+
+    rpc.login();
+    for (work, expected) in [
+        (Work::ResidentCapture, "CAPTURE_BUSY"),
+        (Work::Storage, "BACKEND_BUSY"),
+    ] {
+        let _busy = rpc.resources.begin(work).unwrap();
+        rpc.error("auth.change_password", request.clone(), expected);
+    }
+}
+
+#[cfg(feature = "production-audio")]
+#[test]
+fn develop_playback_blocks_asio_during_arm_preparation() {
+    const CHILD: &str = "JINGCHEN_TEST_ARM_PREPARATION_PLAYBACK";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "rpc_dispatch_tests::develop_playback_blocks_asio_during_arm_preparation",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    // Only this subprocess seals native admission. If the RPC reaches the
+    // ASIO lease, it fails with the shutdown error instead of the arm policy.
+    assert_eq!(
+        jingchen_backend::audio_process_lease::AudioProcessLease::seal_for_shutdown(),
+        Ok(())
+    );
+    let fixture = Fixture::new(true);
+    let (_root, run_db, conn, _) = develop_playback_input::tests::fixture();
+    conn.execute(
+        "UPDATE run SET config_snapshot_json=json_set(config_snapshot_json,
+          '$.config.output_device_name','Archived ASIO device','$.config.output_device_hostapi','ASIO')",
+        [],
+    ).unwrap();
+    drop(conn);
+    let mut rpc = RpcHarness::new(&fixture.db_path, run_db.parent().unwrap());
+    let _preparing = rpc.resources.begin(Work::DevelopArm).unwrap();
+    assert!(!rpc.resources.capture_active());
+    let request = json!({
+        "run_id":develop_playback_input::tests::RUN,
+        "audio_id":develop_playback_input::tests::AUDIO,
+    });
+    let id = rpc.dispatch("develop.playback_start", request.clone());
+    let (first, second) = (rpc.receive(), rpc.receive());
+    let (ack, event) = if first["id"] == id {
+        (first, second)
+    } else {
+        (second, first)
+    };
+    assert_eq!(ack["id"], id, "{ack}");
+    assert_eq!(ack["result"]["run_id"], request["run_id"], "{ack}");
+    assert_eq!(event["event"], "develop.playback_status", "{event}");
+    assert_eq!(
+        event["data"]["playback_id"],
+        ack["result"]["playback_id"],
+        "{event}"
+    );
+    assert_eq!(event["data"]["phase"], "failed", "{event}");
+    assert_eq!(
+        event["data"]["message"],
+        "PLC 检测连接待命或准备期间仅支持 WASAPI 输出回放，请先断开检测连接后再使用 ASIO 回放"
+    );
+}
+
+#[cfg(feature = "production-audio")]
+#[test]
+fn develop_playback_is_admitted_during_an_armed_resident_capture() {
+    let fixture = Fixture::new(true);
+    let mut rpc = fixture.rpc();
+    let _arm = rpc.resources.begin(Work::DevelopArm).unwrap();
+    let _capture = rpc.resources.begin(Work::ResidentCapture).unwrap();
+    // No native sound device is needed: admission succeeds, then the worker
+    // reports a missing recording while resolving these valid UUIDs.
+    let request = json!({"run_id":"00000000-0000-4000-8000-000000000001",
+        "audio_id":"00000000-0000-4000-8000-000000000002"});
+    let id = rpc.dispatch("develop.playback_start", request.clone());
+    let mut acknowledged = false;
+    let mut failed = false;
+    while !acknowledged || !failed {
+        let reply = rpc.receive();
+        if reply["id"] == id {
+            assert_eq!(reply["result"]["run_id"], request["run_id"], "{reply}");
+            acknowledged = true;
+        } else {
+            assert_eq!(reply["event"], "develop.playback_status", "{reply}");
+            assert_eq!(reply["data"]["phase"], "failed", "{reply}");
+            failed = true;
+        }
+    }
+}
+
+#[test]
+fn archive_delete_and_develop_playback_refuse_the_same_run_in_both_directions() {
+    let fixture = Fixture::new(true);
+    let mut rpc = fixture.rpc();
+    let run_id = "00000000-0000-4000-8000-000000000001";
+    let ids = [run_id.to_owned()];
+    let resources = Arc::clone(&rpc.resources);
+    let playing = resources.lock_run_for_playback(run_id).unwrap();
+    assert_eq!(rpc.error("runs.archive_delete", json!({"run_ids":ids}), "PLAYBACK_BUSY"),
+        "所选运行正在回放录音，请先停止回放后再删除");
+    drop(playing);
+    let deleting = resources.lock_runs_for_delete(&ids).unwrap();
+    rpc.error("develop.playback_start", json!({"run_id":run_id,
+        "audio_id":"00000000-0000-4000-8000-000000000002"}), "RUN_DELETE_BUSY");
+    drop(deleting);
+    assert_eq!(rpc.ok("runs.archive_delete", json!({"run_ids":ids}))["not_found_run_ids"], json!(ids));
+}
+
+#[cfg(feature = "production-audio")]
+#[test]
+fn imported_initial_analysis_commits_while_armed_and_capturing() {
+    let fixture = develop_import_rpc::tests::fixture();
+    let db = Connection::open(&fixture.config).unwrap();
+    add_plc(&db);
+    configure_auth(&db);
+    drop(db);
+    std::fs::remove_file(&fixture.run).unwrap();
+    develop_capture_store::ensure_initialized(&fixture.run).unwrap();
+    // Seed a real import, then keep the run DB's write slot until the
+    // dispatcher has logged in and a resident capture has started.
+    let editor = develop_import_rpc::ImportSession::default();
+    let source = editor.open(&fixture.config, 1, None, &fixture.source, 7, &|| false).unwrap();
+    let (saved, ()) = editor.save(&fixture.run, 7, &develop_import_rpc::tests::save_request(&source),
+        &|| false, || Ok(())).unwrap();
+    assert_eq!(saved["phase"], "registered");
+    drop(editor);
+
+    let mut writer = Connection::open(&fixture.run).unwrap();
+    let write = writer.transaction_with_behavior(TransactionBehavior::Immediate).unwrap();
+    let rpc_path = fixture.run.parent().unwrap();
+    let mut rpc = RpcHarness::new(&fixture.config, rpc_path);
+    let _arm = rpc.resources.begin(Work::DevelopArm).unwrap();
+    let pair = json!({"run_id":source["run_id"],"audio_id":source["audio_id"]});
+    let until = Instant::now() + DEADLINE;
+    loop {
+        let status = rpc.ok("develop.analysis_status", pair.clone());
+        if status["phase"] == "commit_pending" {
+            break;
+        }
+        assert!(matches!(status["phase"].as_str(), Some("idle" | "verifying"))
+            && Instant::now() < until, "expected the imported analysis to wait on the DB: {status}");
+        thread::sleep(Duration::from_millis(20));
+    }
+    let capture = rpc.resources.begin(Work::ResidentCapture).unwrap();
+    drop(write);
+    let until = Instant::now() + DEADLINE;
+    loop {
+        let status = rpc.ok("develop.analysis_status", pair.clone());
+        if status["phase"] == "no_result" {
+            break;
+        }
+        assert!(matches!(status["phase"].as_str(), Some("queued" | "running" | "commit_pending"))
+            && Instant::now() < until, "imported analysis did not settle during capture: {status}");
+        thread::sleep(Duration::from_millis(20));
+    }
+    let db = Connection::open(&fixture.run).unwrap();
+    let attempt: (String, String) = db.query_row(
+        "SELECT attempt_kind,state FROM analysis_attempt WHERE run_id=?1",
+        [source["run_id"].as_str().unwrap()], |row| Ok((row.get(0)?, row.get(1)?)),
+    ).unwrap();
+    assert_eq!(attempt, ("INITIAL".into(), "NO_RESULT".into()));
+    drop(db);
+    drop(capture);
+    let deleted = rpc.ok("runs.archive_delete", json!({"run_ids":[source["run_id"]]}));
+    assert_eq!(deleted["deleted_run_ids"], json!([source["run_id"]]));
+    assert!(fixture.source.is_file(), "the offline source is not owned by the archive");
+}
+
+#[cfg(feature = "production-audio")]
+#[test]
 fn plc_develop_import_open_and_status_are_queries_but_save_owns_the_write_lane() {
     let fixture = develop_import_rpc::tests::fixture();
     let db = Connection::open(&fixture.config).unwrap();
@@ -1826,6 +2541,7 @@ fn plc_develop_import_open_and_status_are_queries_but_save_owns_the_write_lane()
     configure_auth(&db);
     drop(db);
     let mut rpc = RpcHarness::new(&fixture.config, fixture.run.parent().unwrap());
+    let _arm = rpc.resources.begin(Work::DevelopArm).unwrap();
     let mut params = json!({"config_id":"1","config_generation":null,"source_path":fixture.source});
     params["ticket"] =
         rpc.ok("develop.import_audio_picker_ticket", params.clone())["ticket"].clone();
@@ -1852,4 +2568,13 @@ fn plc_develop_import_open_and_status_are_queries_but_save_owns_the_write_lane()
         "8"
     );
     assert_eq!(rpc.finish(save)["phase"], "registered");
+
+    let token = json!({"source_token":source["source_token"]});
+    let status = rpc.pause("develop.import_audio_status", token.clone());
+    let _capture = rpc.resources.begin(Work::ResidentCapture).unwrap();
+    assert_eq!(rpc.finish(status)["phase"], "registered");
+    assert_eq!(rpc.ok("develop.import_audio_status", token.clone())["phase"], "registered");
+    assert_eq!(rpc.error("develop.import_audio_picker_ticket", json!({"config_id":"1","config_generation":null}),
+        "CAPTURE_BUSY"), "当前正在录音，请等待录音结束后再导入音频");
+    assert_eq!(rpc.ok("develop.import_audio_release", token)["released"], true);
 }

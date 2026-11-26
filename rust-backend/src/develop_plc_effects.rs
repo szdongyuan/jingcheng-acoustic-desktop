@@ -10,8 +10,9 @@
 use std::fs::{self, OpenOptions};
 use std::net::SocketAddrV4;
 use std::num::NonZeroU64;
+use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use jingchen_backend::plc_trigger::DetectedTrigger;
 use rusqlite::{
@@ -19,6 +20,7 @@ use rusqlite::{
 };
 use serde_json::json;
 use sha2::{Digest, Sha256};
+use windows_sys::Win32::Storage::FileSystem::MoveFileW;
 
 use crate::develop_run_judgment::develop_uuid;
 
@@ -157,7 +159,8 @@ pub(crate) struct PlcEffectIntent {
     pub(crate) request_sha256: [u8; 32],
     /// Exact compact UTF-8 request bytes, including destination and layout.
     pub(crate) request_payload: Vec<u8>,
-    /// Digest of the full canonical readback the protocol requires.
+    /// Digest of the canonical confirmation the protocol requires (readback,
+    /// except for an acknowledged Finish notification).
     pub(crate) expected_readback_sha256: [u8; 32],
 }
 
@@ -225,7 +228,7 @@ pub(crate) enum RefusalReason {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum WriteObservation {
-    /// The transport has attributed the entire readback to this effect.
+    /// Every required readback matched, and the transport acknowledged all writes.
     ConfirmedReadback([u8; 32]),
     ProvenUnsent(RefusalReason),
     /// Includes a timeout, a partial write, or ambiguous attribution.
@@ -283,6 +286,14 @@ pub(crate) struct CompletedWrite {
     observation: WriteObservation,
 }
 
+#[derive(serde::Serialize)]
+pub(crate) struct PendingReceiptSummary {
+    plc_id: String,
+    pub(crate) route: String,
+    kind: &'static str,
+    run_id: String,
+}
+
 pub(crate) struct PlcEffectJournal {
     conn: Connection,
 }
@@ -297,7 +308,12 @@ impl PlcEffectJournal {
             .create_new(true)
             .open(&path)
             .map_err(storage)?;
-        let mut conn = connect(&path)?;
+        Self::initialize_at(&path)
+    }
+
+    // The caller must reserve a new empty file before initializing it.
+    fn initialize_at(path: &Path) -> Result<Self> {
+        let mut conn = connect(path)?;
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(storage)?;
@@ -314,6 +330,110 @@ impl PlcEffectJournal {
         let conn = connect(&journal_path(data_dir)?)?;
         check_schema(&conn)?;
         Ok(Self { conn })
+    }
+
+    pub(crate) fn open_if_present(data_dir: &Path) -> Result<Option<Self>> {
+        match fs::symlink_metadata(data_dir.join(FILE_NAME)) {
+            Ok(_) => Self::open(data_dir).map(Some),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(storage(error)),
+        }
+    }
+
+    pub(crate) fn list_unresolved(data_dir: &Path) -> Result<Vec<PendingReceiptSummary>> {
+        let Some(journal) = Self::open_if_present(data_dir)? else {
+            return Ok(Vec::new());
+        };
+        let tx = journal.conn.unchecked_transaction().map_err(storage)?;
+        check_schema(&tx)?;
+        let summaries = {
+            let mut query = tx.prepare(
+                "SELECT a.association, a.route, a.kind, a.run_id
+                 FROM main.plc_attempt a LEFT JOIN main.plc_receipt r ON r.token=a.token
+                 WHERE a.id IN (SELECT MAX(id) FROM main.plc_attempt GROUP BY route)
+                   AND r.token IS NULL ORDER BY a.route",
+            ).map_err(storage)?;
+            let mut rows = query.query([]).map_err(storage)?;
+            let mut summaries = Vec::new();
+            while let Some(row) = rows.next().map_err(storage)? {
+                let association: String = row.get(0).map_err(storage)?;
+                let association: serde_json::Value = serde_json::from_str(&association)
+                    .map_err(|_| JournalError::InvalidJournal)?;
+                let plc_id = association["plc_id"].as_str()
+                    .filter(|id| crate::develop_plc_layout::positive_i64(id).is_some())
+                    .ok_or(JournalError::InvalidJournal)?;
+                let kind = match row.get::<_, i64>(2).map_err(storage)? {
+                    1 => "reset",
+                    2 => "result_commit",
+                    _ => return Err(JournalError::InvalidJournal),
+                };
+                summaries.push(PendingReceiptSummary {
+                    plc_id: plc_id.into(),
+                    route: row.get(1).map_err(storage)?,
+                    kind,
+                    run_id: row.get(3).map_err(storage)?,
+                });
+            }
+            summaries
+        };
+        tx.commit().map_err(storage)?;
+        Ok(summaries)
+    }
+
+    /// The caller must stop all station work and confirm the PLC is safe
+    /// before retiring this ledger. This does not settle or resend any write.
+    pub(crate) fn reconcile_unresolved(data_dir: &Path) -> Result<Option<PathBuf>> {
+        Self::reconcile_with(data_dir, rename_noclobber)
+    }
+
+    fn reconcile_with(
+        data_dir: &Path,
+        mut rename: impl FnMut(&Path, &Path) -> std::io::Result<()>,
+    ) -> Result<Option<PathBuf>> {
+        let journal = Self::open(data_dir)?;
+        if !journal.has_any_unresolved()? {
+            return Ok(None);
+        }
+        journal.conn.close().map_err(|(_, error)| storage(error))?;
+        let directory = data_dir.canonicalize().map_err(storage)?;
+        let live = directory.join(FILE_NAME);
+        let stage = tempfile::Builder::new()
+            .prefix(".develop_plc_effects.staging-")
+            .suffix(".db")
+            .tempfile_in(&directory)
+            .map_err(storage)?
+            .into_temp_path();
+        Self::initialize_at(&stage)?.conn.close().map_err(|(_, error)| storage(error))?;
+
+        let unix_ms = SystemTime::now().duration_since(UNIX_EPOCH).map_err(storage)?.as_millis();
+        for n in 0..=u32::MAX {
+            let suffix = if n == 0 { String::new() } else { format!("-{n}") };
+            let name = format!("develop_plc_effects.reconciled-{unix_ms}{suffix}.db");
+            let archive = directory.join(&name);
+            match fs::symlink_metadata(&archive) {
+                Ok(_) => continue,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(storage(error)),
+            }
+            match rename(&live, &archive) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(storage(error)),
+            }
+            if let Err(error) = rename(&stage, &live) {
+                // The temporary path is removed on drop. Never clobber another
+                // ledger if restoring the original at its old path is unsafe.
+                return Err(match rename(&archive, &live) {
+                    Ok(()) => storage(error),
+                    Err(rollback) => storage(format!(
+                        "无法发布新日志：{error}；无法恢复原日志：{rollback}；原日志位于 {}",
+                        archive.display()
+                    )),
+                });
+            }
+            return Ok(Some(data_dir.join(name)));
+        }
+        Err(storage("无法为 PLC 日志分配唯一归档文件名"))
     }
 
     pub(crate) fn inspect(&self, intent: &PlcEffectIntent) -> Result<Option<AttemptStatus>> {
@@ -460,6 +580,16 @@ impl PlcEffectJournal {
             observation,
         })
     }
+}
+
+fn rename_noclobber(from: &Path, to: &Path) -> std::io::Result<()> {
+    let from: Vec<u16> = from.as_os_str().encode_wide().chain([0]).collect();
+    let to: Vec<u16> = to.as_os_str().encode_wide().chain([0]).collect();
+    // MoveFileW does not replace an existing destination on Windows.
+    if unsafe { MoveFileW(from.as_ptr(), to.as_ptr()) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 fn journal_path(dir: &Path) -> Result<PathBuf> {
@@ -614,12 +744,12 @@ fn read_exact(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use jingchen_backend::plc_trigger::TriggerId;
     use jingchen_backend::qpc_alignment::TriggerQpc;
 
-    fn intent(kind: EffectKind) -> PlcEffectIntent {
+    pub(crate) fn intent(kind: EffectKind) -> PlcEffectIntent {
         let request_payload = format!(r#"["fixture",{}]"#, kind as u8).into_bytes();
         PlcEffectIntent {
             endpoint: PlcEndpoint {
@@ -869,6 +999,106 @@ mod tests {
             claim2.handoff(|intent| WriteObservation::ConfirmedReadback(intent.expected_readback_sha256));
         journal2.record(&confirmed).unwrap();
         assert!(!journal2.has_any_unresolved().unwrap());
+    }
+
+    #[test]
+    fn list_unresolved_returns_only_pending_routes_in_route_order() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(PlcEffectJournal::list_unresolved(dir.path()).unwrap().is_empty());
+        let mut journal = PlcEffectJournal::initialize(dir.path()).unwrap();
+        let mut second = intent(EffectKind::ResultCommit);
+        second.endpoint.plc_id = 18;
+        second.endpoint.db = 8;
+        second.run_id = "b319cbd8-29a0-485b-a184-8d1831eab309".into();
+        let mut already_confirmed = intent(EffectKind::Reset);
+        already_confirmed.endpoint.db = 1;
+        already_confirmed.run_id = "e50b6ea4-a8bb-430a-a53b-6f34f09b44b6".into();
+        let confirmed = new_claim(journal.claim(already_confirmed).unwrap())
+            .handoff(|intent| WriteObservation::ConfirmedReadback(intent.expected_readback_sha256));
+        journal.record(&confirmed).unwrap();
+
+        let second_run = second.run_id.clone();
+        drop(new_claim(journal.claim(second).unwrap()));
+        drop(new_claim(journal.claim(intent(EffectKind::Reset)).unwrap()));
+        drop(journal);
+
+        let summaries = PlcEffectJournal::list_unresolved(dir.path()).unwrap();
+        assert_eq!(json!(summaries), json!([
+            {"plc_id":"3", "route":"127.0.0.1:102/0/1/5", "kind":"reset", "run_id":intent(EffectKind::Reset).run_id},
+            {"plc_id":"18", "route":"127.0.0.1:102/0/1/8", "kind":"result_commit", "run_id":second_run},
+        ]));
+    }
+
+    #[test]
+    fn failed_reconciliation_publish_restores_live_journal_and_cleans_staging() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut journal = PlcEffectJournal::initialize(dir.path()).unwrap();
+        let attempt = intent(EffectKind::Reset);
+        drop(new_claim(journal.claim(intent(EffectKind::Reset)).unwrap()));
+        let pending = journal.inspect_unresolved(attempt.endpoint).unwrap();
+        drop(journal);
+        let live = dir.path().join(FILE_NAME);
+        let original = fs::read(&live).unwrap();
+        let mut moves = 0;
+        let result = PlcEffectJournal::reconcile_with(dir.path(), |from, to| {
+            moves += 1;
+            if moves == 2 {
+                assert!(!to.exists());
+                assert_eq!(to.file_name(), Some(FILE_NAME.as_ref()));
+                let staged = PlcEffectJournal { conn: connect(from).unwrap() };
+                assert!(!staged.has_any_unresolved().unwrap());
+                return Err(std::io::Error::other("publish failed"));
+            }
+            rename_noclobber(from, to)
+        });
+        assert!(matches!(result, Err(JournalError::Storage(detail)) if detail.contains("publish failed")));
+        assert_eq!(moves, 3);
+        assert_eq!(fs::read(&live).unwrap(), original);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+        let journal = PlcEffectJournal::open(dir.path()).unwrap();
+        assert_eq!(journal.inspect_unresolved(attempt.endpoint).unwrap(), pending);
+    }
+
+    #[test]
+    fn reconcile_clean_journal_does_not_archive_or_erase_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut journal = PlcEffectJournal::initialize(dir.path()).unwrap();
+        let claim = new_claim(journal.claim(intent(EffectKind::Reset)).unwrap());
+        let confirmed = claim.handoff(|intent| WriteObservation::ConfirmedReadback(intent.expected_readback_sha256));
+        let receipt = journal.record(&confirmed).unwrap();
+        drop(journal);
+
+        assert_eq!(PlcEffectJournal::reconcile_unresolved(dir.path()).unwrap(), None);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+        let journal = PlcEffectJournal::open(dir.path()).unwrap();
+        assert_eq!(journal.inspect(&intent(EffectKind::Reset)).unwrap(), Some(receipt));
+    }
+
+    #[test]
+    fn reconcile_unresolved_archives_original_evidence_and_unblocks_route() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut journal = PlcEffectJournal::initialize(dir.path()).unwrap();
+        let attempt = intent(EffectKind::Reset);
+        drop(new_claim(journal.claim(intent(EffectKind::Reset)).unwrap()));
+        let old_pending = journal.inspect_unresolved(attempt.endpoint).unwrap().unwrap();
+        drop(journal);
+
+        let archive = PlcEffectJournal::reconcile_unresolved(dir.path()).unwrap().unwrap();
+        assert_eq!(archive.parent(), Some(dir.path()));
+        let file_name = archive.file_name().unwrap().to_str().unwrap();
+        let timestamp = file_name.strip_prefix("develop_plc_effects.reconciled-")
+            .and_then(|name| name.strip_suffix(".db")).unwrap();
+        assert!(timestamp.parse::<u128>().unwrap() > 0);
+        let archived = PlcEffectJournal { conn: connect(&archive).unwrap() };
+        assert_eq!(archived.inspect_unresolved(attempt.endpoint).unwrap(), Some(old_pending));
+        let mut current = PlcEffectJournal::open(dir.path()).unwrap();
+        assert!(!current.has_any_unresolved().unwrap());
+        assert_eq!(current.inspect_unresolved(attempt.endpoint).unwrap(), None);
+        let next = new_claim(current.claim(attempt).unwrap());
+        let confirmed = next.handoff(|intent| WriteObservation::ConfirmedReadback(intent.expected_readback_sha256));
+        current.record(&confirmed).unwrap();
+        drop(current);
+        assert_eq!(PlcEffectJournal::reconcile_unresolved(dir.path()).unwrap(), None);
     }
 
     #[test]

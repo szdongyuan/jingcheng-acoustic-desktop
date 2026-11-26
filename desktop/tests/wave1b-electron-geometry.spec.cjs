@@ -32,14 +32,21 @@ async function sizeWindow(app, page, width, height) {
   await expect.poll(() => page.evaluate(() => [innerWidth, innerHeight])).toEqual([width, height]);
 }
 
-async function login(page, classic) {
-  await page.getByLabel('账号').fill('fixture_admin');
-  await page.getByLabel('密码').fill('fixture-password');
-  await page.getByRole('button', { name: '登 录' }).click();
+async function login(page, classic, directOperator) {
+  if (directOperator) {
+    await expect(page.getByLabel('权限')).toHaveValue('操作员');
+    await expect(page.locator('.login-card input')).toHaveCount(0);
+    await page.getByRole('button', { name: '直接登录' }).click();
+  } else {
+    await page.getByLabel('权限').selectOption('管理员');
+    await page.getByLabel('账号').fill('fixture_admin');
+    await page.getByLabel('密码').fill('fixture-password');
+    await page.getByRole('button', { name: '登 录' }).click();
+  }
   await expect(page.locator(`${classic ? '.legacy-test-layout:not(.develop-test-layout)' : '.develop-test-shell'} .control-panel`)).toBeVisible();
 }
 
-async function withElectron(width, run, { classic = false, storedSize } = {}) {
+async function withElectron(width, run, { classic = false, storedSize, directOperator = false, configure } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'jingchen-geometry-'));
   const installation = path.join(root, 'installation');
   const application = path.join(installation, 'desktop');
@@ -67,8 +74,10 @@ async function withElectron(width, run, { classic = false, storedSize } = {}) {
       const [win] = BrowserWindow.getAllWindows();
       win.webContents.setBackgroundThrottling(false);
       globalThis.geometryReplies = new Map();
+      globalThis.geometryCommands = [];
       ipcMain.removeHandler('backend:invoke');
-      ipcMain.handle('backend:invoke', (_event, method) => {
+      ipcMain.handle('backend:invoke', (_event, method, params) => {
+        if (method === 'auth.login' || method === 'develop.playback_start') globalThis.geometryCommands.push({ method, params });
         if (!globalThis.geometryReplies.has(method)) throw new Error(`Unexpected geometry RPC: ${method}`);
         return globalThis.geometryReplies.get(method);
       });
@@ -76,7 +85,7 @@ async function withElectron(width, run, { classic = false, storedSize } = {}) {
     await setReplies(app,
       reply('system.status', { database: { path: db, ready: true, ...(classic ? {} : { schema: 'develop' }) }, recording: { phase: 'idle' },
         capabilities: classic ? {} : { develop_manual_recording: true, develop_record_analysis: true, develop_factory: true } }),
-      reply('auth.login', { username: 'fixture_admin', role: '管理员' }),
+      reply('auth.login', directOperator ? { username: '操作员', role: '操作员' } : { username: 'fixture_admin', role: '管理员' }),
       reply('test.restore_config_selection', { choices: [config, otherConfig], missing: [] }),
       reply('test.config_choices', { choices: [config, otherConfig], next_cursor: null, scanned: 2 }),
       reply('test.today_statistics', { total: 0, ok: 0, ng: 0 }),
@@ -91,15 +100,43 @@ async function withElectron(width, run, { classic = false, storedSize } = {}) {
       window.geometryCameraCalls = 0;
       devices.getUserMedia = (...args) => { window.geometryCameraCalls++; return getUserMedia(...args); };
     });
+    await configure?.(app, page, db);
     await page.reload();
     if (storedSize) await page.evaluate(({ storageKey, storedSize }) => localStorage.setItem(storageKey, JSON.stringify(storedSize)), { storageKey, storedSize });
-    await login(page, classic);
+    await login(page, classic, directOperator);
     await run(app, page);
   } finally {
     if (app) await app.close();
     fs.rmSync(root, { recursive: true, force: true, maxRetries: 4, retryDelay: 100 });
   }
 }
+
+test('direct operator starts Test page history playback while PLC remains armed', async () => {
+  const target = { run_id: '00000000-0000-4000-8000-000000000011', audio_id: '00000000-0000-4000-8000-000000000111' };
+  const playback = { ...target, playback_id: 'history-playback' };
+  await withElectron(1200, async (app, page) => {
+    await page.getByRole('button', { name: `选择运行 ${target.run_id}`, exact: true }).click();
+    await setReplies(app, factory({ phase: 'armed', arm_id: 'arm-7', can_disarm: true,
+      stations: [{ config_id: '7', plc_id: '11', phase: 'ready' }] }));
+    await expect(page.getByTestId('topbar-factory-disarm')).toBeEnabled();
+    const controls = page.getByRole('group', { name: '历史录音回放' });
+    await controls.getByRole('button', { name: '播放录音' }).click();
+    await expect(controls.getByRole('status')).toHaveText('播放结束');
+    expect(await app.evaluate(() => globalThis.geometryCommands)).toEqual([
+      { method: 'auth.login', params: { username: '', password: '', role: '操作员' } },
+      { method: 'develop.playback_start', params: target },
+    ]);
+  }, { directOperator: true, configure: async (app, page, db) => {
+    await page.evaluate(db => localStorage.setItem(`jingchen.workorder.config-ids.v1:${db}`, JSON.stringify(['7'])), db);
+    await setReplies(app,
+      reply('system.status', { database: { path: db, ready: true, schema: 'develop' }, recording: { phase: 'idle' },
+        capabilities: { develop_manual_recording: true, develop_factory: true, develop_run_history: true, develop_playback: true } }),
+      reply('test.restore_config_selection', { choices: [config], missing: [] }),
+      reply('runs.history', { available: true, entries: [{ run_id: target.run_id, config_id: '7', state: 'SUCCEEDED',
+        accepted_at: '2026-11-24T01:00:00Z', audio: { audio_id: target.audio_id, channel_count: 1 } }], next_cursor: null }),
+      reply('develop.playback_start', playback), reply('develop.playback_status', { ...playback, phase: 'completed' }));
+  } });
+});
 
 for (const width of [1000, 1200]) {
   test(`Develop control panel and PLC topbar heights stay constant at ${width}x680`, async () => {

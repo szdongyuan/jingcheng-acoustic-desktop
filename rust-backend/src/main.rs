@@ -415,21 +415,35 @@ fn call_with_session_gate(backend: &mut Backend, gate: &Mutex<DeviceWriteGate>, 
     if !matches!(method, "auth.login" | "auth.logout") { return backend.call(method, params); }
     let mut guard = match gate.lock() {
         Ok(guard) => guard,
-        Err(_) => { backend.user = None; return Err(("SESSION_ERROR", "硬件写入门禁异常".into())); }
+        Err(_) => { backend.clear_session(); return Err(("SESSION_ERROR", "硬件写入门禁异常".into())); }
     };
-    if let Err(error) = guard.revoke_session() { backend.user = None; return Err(error); }
+    if let Err(error) = guard.revoke_session() { backend.clear_session(); return Err(error); }
     backend.call(method, params)
 }
 
 struct Backend {
     db_path: PathBuf,
     user: Option<(String, String)>,
+    direct_operator: bool,
+}
+
+fn detect_develop_configuration(db_path: &Path) -> Result<bool, String> {
+    database::open_configuration(db_path, true)
+        .and_then(|db| database::uses_managed_audio_input(&db))
 }
 
 impl Backend {
+    fn new(db_path: PathBuf) -> Self {
+        Self { db_path, user: None, direct_operator: false }
+    }
+
+    fn clear_session(&mut self) {
+        self.user = None;
+        self.direct_operator = false;
+    }
+
     fn database_status(&self) -> Value {
-        match database::open_configuration(&self.db_path, true)
-            .and_then(|db| database::uses_managed_audio_input(&db)) {
+        match detect_develop_configuration(&self.db_path) {
             Ok(true) => json!({"path":self.db_path.to_string_lossy(),"ready":true,"schema":"develop"}),
             Ok(false) => json!({"path":self.db_path.to_string_lossy(),"ready":true}),
             Err(error) => json!({"path":self.db_path.to_string_lossy(),"ready":false,"error":error}),
@@ -439,7 +453,7 @@ impl Backend {
     fn call(&mut self, method: &str, params: &Value) -> Result<Value, (&'static str, String)> {
         match method {
             "system.shutdown" => Ok(json!({"ok":true})),
-            "auth.logout" => { self.user = None; Ok(json!({"ok":true})) }
+            "auth.logout" => { self.clear_session(); Ok(json!({"ok":true})) }
             "auth.login" => self.login(params),
             "test.config_choices" | "test.restore_config_selection" => {
                 match self.user.as_ref().map(|(_, role)| role.as_str()) {
@@ -514,18 +528,7 @@ impl Backend {
                 hardware_assets::binding_snapshot(&mut db, id, &machine)
             }
             "users.list" | "users.add" | "users.delete" | "auth.change_password" => {
-                let (username, role) = self.user.as_ref().ok_or(("UNAUTHENTICATED", "请先登录".into()))?;
-                if method.starts_with("users.") && role != "管理员" {
-                    return Err(("FORBIDDEN", "当前用户没有管理用户的权限".into()));
-                }
-                let mut db = database::open_configuration(&self.db_path, method == "users.list")
-                    .map_err(|e| ("DATABASE_ERROR", e))?;
-                let mac = if matches!(method, "users.add" | "auth.change_password") {
-                    auth::mac_address().map_err(|e| ("AUTH_DEVICE_ERROR", e))?
-                } else {
-                    String::new()
-                };
-                users::call(&mut db, username, role, method, params, &mac)
+                self.call_user_operation(method, params, auth::mac_address)
             }
             "devices.rename" | "devices.delete" | "devices.set_channel_enabled" | "devices.set_calibration" => {
                 match self.user.as_ref().map(|(_, role)| role.as_str()) {
@@ -593,9 +596,39 @@ impl Backend {
         }
     }
 
+    fn authorize_password_change(&self) -> Result<(), (&'static str, String)> {
+        if self.direct_operator {
+            return Err(("FORBIDDEN", "当前操作员会话未绑定数据库账号，不能修改密码".into()));
+        }
+        Ok(())
+    }
+
+    fn call_user_operation(
+        &self,
+        method: &str,
+        params: &Value,
+        mac_address: impl FnOnce() -> Result<String, String>,
+    ) -> Result<Value, (&'static str, String)> {
+        let (username, role) = self.user.as_ref().ok_or(("UNAUTHENTICATED", "请先登录".into()))?;
+        if method == "auth.change_password" {
+            self.authorize_password_change()?;
+        }
+        if method.starts_with("users.") && role != "管理员" {
+            return Err(("FORBIDDEN", "当前用户没有管理用户的权限".into()));
+        }
+        let mut db = database::open_configuration(&self.db_path, method == "users.list")
+            .map_err(|e| ("DATABASE_ERROR", e))?;
+        let mac = if matches!(method, "users.add" | "auth.change_password") {
+            mac_address().map_err(|e| ("AUTH_DEVICE_ERROR", e))?
+        } else {
+            String::new()
+        };
+        users::call(&mut db, username, role, method, params, &mac)
+    }
+
     fn login(&mut self, params: &Value) -> Result<Value, (&'static str, String)> {
         // A failed login must never leave a previous session active.
-        self.user = None;
+        self.clear_session();
         let username = params.get("username").and_then(Value::as_str).unwrap_or("").trim();
         let password = params.get("password").and_then(Value::as_str).unwrap_or("").trim();
         let requested_role = params.get("role").and_then(Value::as_str).unwrap_or("");
@@ -605,6 +638,12 @@ impl Backend {
             "操作员" | "Operator" => ("Operator", "操作员"),
             _ => return Err(("INVALID_ARGUMENT", "请选择有效权限".into())),
         };
+        if stored_role == "Operator" && username.is_empty() && password.is_empty() {
+            let _db = database::open_configuration(&self.db_path, true).map_err(|e| ("DATABASE_ERROR", e))?;
+            self.user = Some(("操作员".to_string(), "操作员".to_string()));
+            self.direct_operator = true;
+            return Ok(json!({"username":"操作员","role":"操作员"}));
+        }
         if username.is_empty() || password.is_empty() {
             return Err(("INVALID_ARGUMENT", "请输入账号和密码".into()));
         }
@@ -656,6 +695,27 @@ fn save_config_name(db_path: &std::path::Path, method: &str, params: &Value)
     } else {
         let id = jingchen_backend::config_create::create_config(&mut db, name)?;
         Ok(json!({"config_id":config_reply_id(id, &Value::Null)}))
+    }
+}
+
+fn pin_database_status_schema(database: &mut Value, develop_configuration: bool) {
+    let Some(database) = database.as_object_mut() else { return; };
+    // A cached status may have been pinned to an earlier session already.
+    let live_is_develop = database.get("live_schema").or_else(|| database.get("schema"))
+        .and_then(Value::as_str) == Some("develop");
+    if develop_configuration {
+        database.insert("schema".into(), json!("develop"));
+    } else {
+        database.remove("schema");
+    }
+    if database.get("ready").and_then(Value::as_bool) == Some(true)
+        && live_is_develop != develop_configuration
+    {
+        database.insert("schema_mismatch".into(), json!(true));
+        database.insert("live_schema".into(), json!(if live_is_develop { "develop" } else { "legacy" }));
+    } else {
+        database.remove("schema_mismatch");
+        database.remove("live_schema");
     }
 }
 
@@ -748,6 +808,145 @@ fn system_status(
 mod tests {
     use super::*;
 
+    fn login_fixture() -> (tempfile::TempDir, Backend, rusqlite::Connection) {
+        let temp = tempfile::tempdir().unwrap();
+        let db_path = temp.path().join("settings.db");
+        let db = rusqlite::Connection::open(&db_path).unwrap();
+        db.execute_batch("CREATE TABLE managed_audio_input_table(hardware_id INTEGER);
+            CREATE TABLE test_config_table(config_id INTEGER,config_name TEXT);
+            CREATE TABLE channel_config_table(channel_config_id INTEGER,config_id INTEGER,channel_index INTEGER);
+            CREATE TABLE test_config_ai_binding_table(config_id INTEGER);
+            CREATE TABLE users_table(user_name TEXT,access_level TEXT,password TEXT);").unwrap();
+        (temp, Backend::new(db_path), db)
+    }
+
+    #[test]
+    fn direct_operator_login_needs_no_user_row_or_credentials() {
+        let (_temp, mut backend, mut db) = login_fixture();
+        for params in [
+            json!({"role":"操作员"}),
+            json!({"username":"","password":"","role":"操作员"}),
+            json!({"role":"Operator"}),
+        ] {
+            assert_eq!(
+                backend.call("auth.login", &params).unwrap(),
+                json!({"username":"操作员","role":"操作员"})
+            );
+            assert_eq!(backend.user, Some(("操作员".into(), "操作员".into())));
+        }
+        let (username, role) = backend.user.as_ref().unwrap();
+        let error = users::call(
+            &mut db, username, role, "auth.change_password",
+            &json!({"old_password":"old","new_password":"new"}),
+            "aa:bb:cc:dd:ee:ff",
+        ).unwrap_err();
+        assert_eq!(error.0, "FORBIDDEN");
+    }
+
+    #[test]
+    fn direct_operator_password_change_is_forbidden_even_for_a_matching_database_user() {
+        let (temp, mut backend, db) = login_fixture();
+        let request = json!({"old_password":"old","new_password":"new"});
+        let forbidden = ("FORBIDDEN", "当前操作员会话未绑定数据库账号，不能修改密码".into());
+        for account_exists in [false, true] {
+            if account_exists {
+                db.execute("INSERT INTO users_table VALUES('操作员','Operator','unchanged')", []).unwrap();
+            }
+            backend.call("auth.login", &json!({"role":"Operator"})).unwrap();
+            assert_eq!(backend.call("auth.change_password", &request), Err(forbidden.clone()));
+        }
+        let saved_hash: String = db.query_row("SELECT password FROM users_table", [], |row| row.get(0)).unwrap();
+        assert_eq!(saved_hash, "unchanged");
+
+        let configured_path = std::mem::replace(&mut backend.db_path, temp.path().join("unavailable.db"));
+        assert_eq!(backend.call("auth.change_password", &request), Err(forbidden));
+        backend.call("auth.logout", &json!({})).unwrap();
+        assert!(!backend.direct_operator);
+        assert_eq!(backend.call("auth.change_password", &request).unwrap_err().0, "UNAUTHENTICATED");
+
+        backend.db_path = configured_path;
+        backend.call("auth.login", &json!({"role":"Operator"})).unwrap();
+        assert!(backend.call("auth.login", &json!({"role":"invalid"})).is_err());
+        assert!(!backend.direct_operator);
+        assert!(backend.user.is_none());
+    }
+
+    #[test]
+    fn direct_operator_password_change_does_not_depend_on_mac_lookup() {
+        let (_temp, mut backend, _) = login_fixture();
+        backend.call("auth.login", &json!({"role":"操作员"})).unwrap();
+        let request = json!({"old_password":"old","new_password":"new"});
+        let mac = || Err("no eligible adapters".to_owned());
+        assert_eq!(
+            backend.call_user_operation("auth.change_password", &request, mac).unwrap_err().0,
+            "FORBIDDEN"
+        );
+    }
+
+    #[test]
+    fn direct_operator_login_still_requires_a_readable_configuration_database() {
+        let temp = tempfile::tempdir().unwrap();
+        let db_path = temp.path().join("settings.db");
+        let mut backend = Backend::new(db_path.clone());
+        for corrupt in [false, true] {
+            if corrupt {
+                std::fs::write(&db_path, b"not a SQLite database").unwrap();
+            }
+            backend.user = Some(("prior".into(), "管理员".into()));
+            assert_eq!(
+                backend.login(&json!({"role":"操作员"})).unwrap_err().0,
+                "DATABASE_ERROR"
+            );
+            assert!(backend.user.is_none());
+            assert_eq!(db_path.exists(), corrupt);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn credentialed_operator_login_still_checks_legacy_passwords_and_rejects_partial_credentials() {
+        let (_temp, mut backend, db) = login_fixture();
+        let hash = auth::legacy_hash(&auth::mac_address().unwrap(), "legacy", "secret");
+        db.execute("INSERT INTO users_table VALUES('legacy','Operator',?1)", [hash]).unwrap();
+        assert_eq!(
+            backend.login(&json!({"username":"legacy","password":"secret","role":"Operator"})).unwrap(),
+            json!({"username":"legacy","role":"操作员"})
+        );
+        assert_eq!(
+            backend.login(&json!({"username":"legacy","password":"wrong","role":"操作员"})).unwrap_err().0,
+            "AUTH_FAILED"
+        );
+        assert!(backend.user.is_none());
+        for params in [
+            json!({"username":"legacy","role":"Operator"}),
+            json!({"password":"secret","role":"操作员"}),
+            json!({"role":"Admin"}),
+            json!({"role":"Engineer"}),
+        ] {
+            assert_eq!(
+                backend.login(&params).unwrap_err(),
+                ("INVALID_ARGUMENT", "请输入账号和密码".into())
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn credentialed_operator_password_change_remains_available_after_direct_login() {
+        let (_temp, mut backend, db) = login_fixture();
+        db.execute_batch("ALTER TABLE users_table ADD COLUMN user_updated_time TEXT").unwrap();
+        let mac = auth::mac_address().unwrap();
+        let old_hash = auth::legacy_hash(&mac, "操作员", "old");
+        db.execute("INSERT INTO users_table (user_name,access_level,password) VALUES('操作员','Operator',?1)", [old_hash]).unwrap();
+        let request = json!({"old_password":"old","new_password":"new"});
+        backend.call("auth.login", &json!({"role":"Operator"})).unwrap();
+        assert_eq!(backend.call("auth.change_password", &request).unwrap_err().0, "FORBIDDEN");
+        backend.call("auth.login", &json!({"role":"Operator","username":"操作员","password":"old"})).unwrap();
+        assert_eq!(backend.call("auth.change_password", &request).unwrap(), json!({"updated":true}));
+        let saved_hash: String = db.query_row("SELECT password FROM users_table", [], |row| row.get(0)).unwrap();
+        assert_eq!(saved_hash, auth::legacy_hash(&mac, "操作员", "new"));
+    }
+
     #[cfg(windows)]
     #[test]
     fn a_short_response_lock_does_not_cancel_a_history_read() {
@@ -764,8 +963,8 @@ mod tests {
     #[test]
     fn factory_arm_waits_for_review_output_before_acquiring_capture_resources() {
         let backend = Backend {
-            db_path: "unused.sqlite".into(),
             user: Some(("fixture".into(), "操作员".into())),
+            ..Backend::new("unused.sqlite".into())
         };
         let resources = Arc::new(RuntimeResources::default());
         let mut factory = factory_rpc::FactoryController::default();
@@ -879,6 +1078,11 @@ mod tests {
         let edit = reply();
         assert_eq!(edit["id"], 4);
         assert_eq!(edit["error"]["code"], "FACTORY_BUSY", "{edit}");
+        writeln!(input, "{}", json!({"id":5,"method":"develop.import_audio_picker_ticket",
+            "params":{"config_id":"1","config_generation":null}})).unwrap();
+        let picker = reply();
+        assert_eq!(picker["id"], 5);
+        assert!(picker["result"]["ticket"].is_string(), "{picker}");
         drop(input);
         let deadline = Instant::now() + Duration::from_secs(5);
         let status = loop {
@@ -995,7 +1199,7 @@ mod tests {
 
     #[test]
     fn business_methods_require_authentication_and_enforce_operator_permissions() {
-        let mut backend = Backend { db_path: PathBuf::from("missing.db"), user: None };
+        let mut backend = Backend::new("missing.db".into());
         assert_eq!(backend.call("records.list", &json!({})).unwrap_err().0, "UNAUTHENTICATED");
         backend.user = Some(("operator".into(), "操作员".into()));
         for method in ["records.list", "records.models", "config.list", "config.get", "devices.list"] {
@@ -1008,7 +1212,7 @@ mod tests {
     #[test]
     fn test_config_choices_allow_only_logged_in_test_roles() {
         for method in ["test.config_choices", "test.restore_config_selection"] {
-            let mut backend = Backend { db_path: PathBuf::from("missing.db"), user: None };
+            let mut backend = Backend::new("missing.db".into());
             assert_eq!(backend.call(method, &json!({})).unwrap_err().0, "UNAUTHENTICATED");
             for role in ["管理员", "工程师", "操作员"] {
                 backend.user = Some(("user".into(), role.into()));
@@ -1023,7 +1227,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn config_check_accepts_the_exact_selection_id_for_test_roles() {
-        let mut backend = Backend { db_path: PathBuf::new(), user: None };
+        let mut backend = Backend::new(PathBuf::new());
         let params = json!({"config_id":"9007199254740993"});
         assert_eq!(config_check_request(&backend, &params).unwrap_err().0, "UNAUTHENTICATED");
         backend.user = Some(("test".into(), "操作员".into()));
@@ -1033,7 +1237,7 @@ mod tests {
 
     #[test]
     fn config_writes_require_an_engineer_or_administrator_before_accessing_the_database() {
-        let mut backend = Backend { db_path: PathBuf::from("missing.db"), user: None };
+        let mut backend = Backend::new("missing.db".into());
         for method in ["config.create", "config.rename", "config.update_timing"] {
             assert_eq!(backend.call(method, &json!({"config_id":1,"config_name":"test"})).unwrap_err().0, "UNAUTHENTICATED");
         }
@@ -1056,7 +1260,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let target = dir.path().join("config.DY");
         let params = json!({"config_id":7,"target_path":target});
-        let mut backend = Backend { db_path: PathBuf::from("missing.db"), user: None };
+        let mut backend = Backend::new("missing.db".into());
         assert_eq!(config_export_request(&backend, &params).unwrap_err().0, "UNAUTHENTICATED");
         for role in ["操作员", "unexpected"] {
             backend.user = Some(("user".into(), role.into()));
@@ -1073,7 +1277,7 @@ mod tests {
 
     #[test]
     fn deletion_requires_an_engineer_or_administrator() {
-        let mut backend = Backend { db_path: PathBuf::from("missing.db"), user: None };
+        let mut backend = Backend::new("missing.db".into());
         assert_eq!(authorize_record_maintenance(&backend).unwrap_err().0, "UNAUTHENTICATED");
         for role in ["操作员", "unexpected"] {
             backend.user = Some(("user".into(), role.into()));
@@ -1117,7 +1321,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn hardware_scan_requires_engineer_or_administrator_and_an_allowed_host() {
-        let mut backend = Backend { db_path: PathBuf::from("missing.db"), user: None };
+        let mut backend = Backend::new("missing.db".into());
         assert_eq!(device_request(&backend, &json!({"host":"Wasapi"})).unwrap_err().0, "UNAUTHENTICATED");
         backend.user = Some(("operator".into(), "操作员".into()));
         assert_eq!(device_request(&backend, &json!({"host":"Wasapi"})).unwrap_err().0, "FORBIDDEN");
@@ -1131,7 +1335,8 @@ mod tests {
     #[test]
     fn logout_failed_login_and_shutdown_revoke_pending_device_writes() {
         let gate = Mutex::new(DeviceWriteGate::new().unwrap());
-        let mut backend = Backend { db_path: PathBuf::from("missing.db"), user: Some(("engineer".into(), "工程师".into())) };
+        let mut backend = Backend::new("missing.db".into());
+        backend.user = Some(("engineer".into(), "工程师".into()));
         let before_logout = device_write_epoch(&gate).unwrap();
         call_with_session_gate(&mut backend, &gate, "auth.logout", &json!({})).unwrap();
         assert_eq!(device_write_guard(&gate, before_logout).unwrap_err().0, "AUTH_SESSION_CHANGED");
@@ -1150,7 +1355,8 @@ mod tests {
     fn a_golden_file_picker_cannot_cross_a_login_epoch() {
         let gate = Mutex::new(DeviceWriteGate::new().unwrap());
         let replacement = Mutex::new(DeviceWriteGate::new().unwrap());
-        let mut backend = Backend { db_path: PathBuf::from("missing.db"), user: Some(("engineer".into(), "工程师".into())) };
+        let mut backend = Backend::new("missing.db".into());
+        backend.user = Some(("engineer".into(), "工程师".into()));
         assert!(golden_rpc::authorize(&backend).is_ok());
         let (_, previous) = config_picker_ticket(&gate).unwrap();
         {
@@ -1186,7 +1392,8 @@ mod tests {
         let (logout_tx, logout_rx) = mpsc::channel();
         let logout_gate = gate.clone();
         let logout = thread::spawn(move || {
-            let mut backend = Backend { db_path: PathBuf::from("missing.db"), user: Some(("engineer".into(), "工程师".into())) };
+            let mut backend = Backend::new("missing.db".into());
+            backend.user = Some(("engineer".into(), "工程师".into()));
             let result = call_with_session_gate(&mut backend, &logout_gate, "auth.logout", &json!({}));
             logout_tx.send(result.is_ok()).unwrap();
         });
@@ -1207,7 +1414,8 @@ mod tests {
         assert_eq!(validate_binding_revision(&gate, &token).unwrap(), (0, revision));
         let next_process = Mutex::new(DeviceWriteGate::new().unwrap());
         assert_eq!(validate_binding_revision(&next_process, &token).unwrap_err().0, "STALE_BINDING_CONFIRMATION");
-        let mut backend = Backend { db_path: PathBuf::from("missing.db"), user: Some(("engineer".into(), "工程师".into())) };
+        let mut backend = Backend::new("missing.db".into());
+        backend.user = Some(("engineer".into(), "工程师".into()));
         call_with_session_gate(&mut backend, &gate, "auth.logout", &json!({})).unwrap();
         assert_eq!(validate_binding_revision(&gate, &token).unwrap_err().0, "STALE_BINDING_CONFIRMATION");
     }
@@ -1421,6 +1629,15 @@ fn authorize_test_configuration(backend: &Backend) -> Result<(), (&'static str, 
     }
 }
 
+#[cfg(all(windows, feature = "production-audio"))]
+fn authorize_plc_reconciliation(backend: &Backend) -> Result<(), (&'static str, String)> {
+    match backend.user.as_ref().map(|(_, role)| role.as_str()) {
+        None => Err(("UNAUTHENTICATED", "请先登录".into())),
+        Some("管理员" | "工程师") => Ok(()),
+        _ => Err(("FORBIDDEN", "当前用户没有核对重置 PLC 写入状态的权限".into())),
+    }
+}
+
 #[cfg(windows)]
 fn config_check_request(backend: &Backend, params: &Value) -> Result<i64, (&'static str, String)> {
     authorize_test_configuration(backend)?;
@@ -1474,6 +1691,8 @@ fn develop_method_available(method: &str) -> bool {
         | "test.config_choices" | "test.restore_config_selection"
         | "config.list" | "config.get" | "config.create" | "config.rename" | "config.update_timing"
         | "config.delete_prepare" | "config.delete" | "config.delete_status"
+        | "config.export" | "config.package_picker_ticket" | "config.package_open_import"
+        | "config.package_status" | "config.package_apply" | "config.package_release"
         | "config.input_status" | "config.update_input" | "config.update_develop_global"
         | "config.output_status" | "config.update_output"
         | "config.plc_status" | "config.update_plc"
@@ -1504,7 +1723,7 @@ fn develop_method_available(method: &str) -> bool {
         | "develop.capture_start" | "develop.capture_scan" | "develop.capture_stop" | "develop.capture_status" | "develop.live_preview"
         | "develop.analysis_start" | "develop.analysis_stop" | "develop.analysis_status"
         | "develop.playback_start" | "develop.playback_stop" | "develop.playback_status"
-        | "develop.factory_arm" | "develop.factory_disarm" | "develop.factory_status"
+        | "develop.factory_arm" | "develop.factory_disarm" | "develop.factory_status" | "develop.factory_reconcile_pending"
         | "develop.factory_protocol_status" | "develop.factory_protocol_draft" | "develop.factory_install_protocol"
         | "develop.factory_update_protocol"
         | "devices.register_managed_input" | "devices.rename_managed_input" | "devices.remove_managed_input" | "devices.save_managed_calibration"
@@ -2382,7 +2601,7 @@ fn proposed_plc_connection(profile: &Value) -> Option<plc_profile::ConnectionSet
 fn mutates_plc_layout(method: &str) -> bool {
     matches!(method, "plc.save_profile" | "plc.delete_profile" | "plc.torque_config_save"
         | "config.update_plc" | "config.update_develop_global" | "config.package_apply" | "config.delete"
-        | "develop.factory_install_protocol" | "develop.factory_update_protocol")
+        | "develop.factory_arm" | "develop.factory_install_protocol" | "develop.factory_update_protocol")
 }
 
 #[cfg(windows)]
@@ -2428,13 +2647,19 @@ fn plc_pending_limit_blocks_protocol_replacement_and_unselected_torque_edit() {
     let prep = coordination.reserve_prep();
     let (attempt, _) = links.limits.manual(1, "pending").unwrap();
     let params = json!({"plc_id":"2"});
-    for method in ["plc.torque_config_save", "develop.factory_update_protocol"] {
+    for method in ["plc.torque_config_save", "develop.factory_update_protocol", "develop.factory_arm"] {
         assert_eq!(check_plc_limit_edit(&coordination, &links, method, &params).unwrap_err().0, "PLC_LIMIT_BUSY");
     }
     attempt.finish("published", "");
     assert!(check_plc_limit_edit(&coordination, &links, "plc.torque_config_save", &params).is_err());
+    assert_eq!(check_plc_limit_edit(&coordination, &links, "develop.factory_arm", &params).unwrap_err().0, "PLC_LIMIT_BUSY");
     drop(prep);
     assert!(check_plc_limit_edit(&coordination, &links, "plc.torque_config_save", &params).is_ok());
+
+    let (queued, _) = links.limits.manual(1, "queued").unwrap();
+    assert_eq!(check_plc_limit_edit(&coordination, &links, "develop.factory_arm", &params).unwrap_err().0, "PLC_LIMIT_BUSY");
+    queued.finish("published", "");
+    assert!(check_plc_limit_edit(&coordination, &links, "develop.factory_arm", &params).is_ok());
 }
 
 #[cfg(all(windows, test))]
@@ -2514,7 +2739,7 @@ impl WindowsRpcContext {
 fn main() {
     #[cfg(windows)]
     jingchen_backend::offline_dsp::enter_child_mode_if_requested();
-    let backend = Backend { db_path: database::configured_path(), user: None };
+    let backend = Backend::new(database::configured_path());
     let output = shared_output(io::stdout());
     let resources = Arc::new(RuntimeResources::default());
     #[cfg(windows)]
@@ -2537,30 +2762,44 @@ fn main() {
     serve(backend, output, resources, #[cfg(windows)] windows);
 }
 
+#[cfg(windows)]
+fn initialize_develop_runtime(
+    db_path: &Path,
+    data_dir: &Path,
+    run_db: &Path,
+    resources: &Arc<RuntimeResources>,
+    initialized: &mut bool,
+) {
+    if *initialized {
+        return;
+    }
+    let bootstrap = develop_capture_store::ensure_initialized(run_db);
+    let replay = resources.begin(Work::DatabaseRead).and_then(|_lease| {
+        develop_channel_workbench::replay_on_startup(db_path, data_dir)
+    });
+    *initialized = bootstrap.is_ok() && replay.is_ok();
+    for (code, message) in [bootstrap, replay].into_iter().filter_map(Result::err) {
+        eprintln!("{code}: {message}");
+    }
+}
+
 fn serve(
     mut backend: Backend,
     output: SharedOutput,
     resources: Arc<RuntimeResources>,
     #[cfg(windows)] windows: WindowsRpcContext,
 ) {
-    let develop_configuration = database::open_test_config_choices(&backend.db_path)
-        .and_then(|db| database::uses_managed_audio_input(&db))
-        .unwrap_or(false);
+    let mut develop_configuration = detect_develop_configuration(&backend.db_path).unwrap_or(false);
+    #[cfg(windows)]
+    let mut develop_initialized = false;
     #[cfg(windows)]
     let WindowsRpcContext { input, wake_handle, input_closed, develop_data_dir, device_write_gate, read_epoch, limit_layout } = windows;
     #[cfg(windows)]
-    if develop_configuration {
-        let replay = resources.begin(Work::DatabaseRead).and_then(|_lease| {
-            develop_channel_workbench::replay_on_startup(&backend.db_path, &develop_data_dir)
-        });
-        if let Err((code, message)) = replay {
-            // Preserve the recovery journal. Inventory and acquisition retry
-            // and surface the error if the underlying fault persists.
-            eprintln!("{code}: {message}");
-        }
-    }
-    #[cfg(windows)]
     let develop_run_db = develop_data_dir.join("run_v2.db");
+    #[cfg(windows)]
+    if develop_configuration {
+        initialize_develop_runtime(&backend.db_path, &develop_data_dir, &develop_run_db, &resources, &mut develop_initialized);
+    }
     let mut workers: Vec<(thread::JoinHandle<()>, Arc<ExportControl>)> = Vec::new();
     #[cfg(windows)]
     let mut device_workers: Vec<thread::JoinHandle<()>> = Vec::new();
@@ -2777,13 +3016,14 @@ fn serve(
         if develop_configuration && matches!(method, "develop.import_audio_picker_ticket" | "develop.import_audio_open_source"
             | "develop.import_audio_save" | "develop.import_audio_status" | "develop.import_audio_release") {
             let release = method == "develop.import_audio_release";
+            let track_capture = method != "develop.import_audio_status";
             let picker = matches!(method, "develop.import_audio_picker_ticket" | "develop.import_audio_open_source");
             let capture_generation = resources.capture_generation();
             let admitted = (|| {
                 authorize_test_configuration(&backend)?;
                 let (session, ticket) = config_picker_ticket(&device_write_gate)?;
-                if !release && (capture_generation & 1 != 0 || develop_factory.in_use()) {
-                    return Err(("CAPTURE_BUSY", "请在录音和 PLC 检测结束后导入音频".into()));
+                if !release && track_capture && capture_generation & 1 != 0 {
+                    return Err(("CAPTURE_BUSY", "当前正在录音，请等待录音结束后再导入音频".into()));
                 }
                 let selection = if picker {
                     let id = positive_config_id(&params["config_id"])?;
@@ -2846,7 +3086,8 @@ fn serve(
             let work = move |permit| {
                 let _background = runtime_resources::BackgroundIo::enter();
                 let canceled = || {
-                    worker_input.load(Ordering::Acquire) || worker_resources.capture_generation() != capture_generation
+                    worker_input.load(Ordering::Acquire)
+                        || (track_capture && worker_resources.capture_generation() != capture_generation)
                         || read_session_revoked(&session_gate, session)
                 };
                 let result = std::panic::catch_unwind(|| {
@@ -3147,22 +3388,66 @@ fn serve(
             continue;
         }
         #[cfg(all(windows, feature = "production-audio"))]
-        if develop_configuration && matches!(method, "develop.factory_arm" | "develop.factory_disarm" | "develop.factory_status") {
+        if develop_configuration && matches!(method, "develop.factory_arm" | "develop.factory_disarm" | "develop.factory_status" | "develop.factory_reconcile_pending") {
             let result = (|| {
                 authorize_test_configuration(&backend)?;
                 let session = session_epoch.ok_or(("UNAUTHENTICATED", "请先登录".into()))?;
                 match method {
                     "develop.factory_arm" => {
+                        // An already in-use factory will reject in start() without
+                        // reserving another mutation or publishing a protocol.
+                        if !develop_factory.in_use() {
+                            let links = develop_standby.links_mut();
+                            apply_plc_changes(links, &receive_plc_change, session_epoch);
+                            check_plc_limit_edit(&limit_layout, links, method, &params)?;
+                        }
                         playback.release_develop_for_capture(CAPTURE_RELEASE_TIMEOUT)?;
-                        develop_factory.start(backend.db_path.clone(), develop_data_dir.clone(), &params, session, &resources)
+                        return develop_factory.start(
+                            backend.db_path.clone(), develop_data_dir.clone(), &params, session, &resources,
+                            || {
+                                let mutation = limit_layout.reserve_mutation();
+                                let send_change = send_plc_change.clone();
+                                move |changed| mutation.settle(changed, || {
+                                    let _ = send_change.send((session, PlcChange::LimitLayoutChanged(None)));
+                                })
+                            },
+                        );
                     }
-                    "develop.factory_disarm" => develop_factory.disarm(&params, session),
-                    _ => {
-                        let mut status = develop_factory.status(session);
-                        status["live_monitor"] = develop_recording.live_monitor_snapshot();
-                        Ok(status)
+                    "develop.factory_disarm" => return develop_factory.disarm(&params, session),
+                    "develop.factory_reconcile_pending" => {
+                        authorize_plc_reconciliation(&backend)?;
+                        if develop_factory.in_use() {
+                            return Err(("FACTORY_BUSY", "请先停止当前自动检测工位".into()));
+                        }
+                        let _session = device_write_guard(&device_write_gate, session)?;
+                        let routes_changed = || ("PLC_RECEIPT_CHANGED", "待核对的 PLC 路由已变化，请刷新后重新核对".into());
+                        let mut expected = params["expected_routes"].as_array()
+                            .filter(|routes| !routes.is_empty())
+                            .and_then(|routes| routes.iter().map(Value::as_str).collect::<Option<Vec<_>>>())
+                            .ok_or_else(routes_changed)?;
+                        expected.sort_unstable();
+                        expected.dedup();
+                        let pending = develop_plc_effects::PlcEffectJournal::list_unresolved(&develop_data_dir)
+                            .map_err(|error| ("PLC_EFFECT_STORAGE", error.to_string()))?;
+                        if !expected.into_iter().eq(pending.iter().map(|receipt| receipt.route.as_str())) {
+                            return Err(routes_changed());
+                        }
+                        develop_plc_effects::PlcEffectJournal::reconcile_unresolved(&develop_data_dir)
+                            .map_err(|error| ("PLC_EFFECT_STORAGE", error.to_string()))?;
+                        develop_factory.clear_failure();
                     }
+                    _ => {}
                 }
+                let pending = if develop_factory.in_use() {
+                    Vec::new()
+                } else {
+                    develop_plc_effects::PlcEffectJournal::list_unresolved(&develop_data_dir)
+                        .map_err(|error| ("PLC_EFFECT_STORAGE", error.to_string()))?
+                };
+                let mut status = develop_factory.status(session);
+                status["pending_receipts"] = json!(pending);
+                status["live_monitor"] = develop_recording.live_monitor_snapshot();
+                Ok(status)
             })();
             let response = match result {
                 Ok(value) => json!({"id":id,"result":value}),
@@ -3172,9 +3457,8 @@ fn serve(
             continue;
         }
         #[cfg(all(windows, feature = "production-audio"))]
-        if develop_configuration && develop_factory.in_use() && (
-            (method == "develop.playback_start" && develop_recording.runtime_phase() != "idle")
-            || matches!(method,
+        if develop_configuration && develop_factory.in_use()
+            && matches!(method,
                 "develop.analysis_start"
                 | "config.create" | "config.rename" | "config.update_timing"
                 | "config.update_fault_types" | "config.update_input" | "config.update_output" | "config.update_develop_global" | "devices.bind_native_input"
@@ -3188,7 +3472,7 @@ fn serve(
                 | "devices.channel_workbench_save"
                 | "devices.calibration_start" | "devices.calibration_apply"
             )
-        ) {
+        {
             let response = error_response(id, "FACTORY_BUSY", "请先停止自动检测，再执行此操作");
             if send_response(&output, &response).is_err() { break; }
             continue;
@@ -3634,8 +3918,14 @@ fn serve(
                 "runs.capture_recovery" | "runs.capture_export_recovery" | "runs.archive_delete" => &mut develop_recovery_files,
                 _ => &mut develop_judgment_workers,
             };
+            let capture_generation = resources.capture_generation();
             let session = match authorize_test_configuration(&backend)
-                .and_then(|_| reader.check_available())
+                .and_then(|()| {
+                    if method == "runs.archive_delete" && capture_generation & 1 != 0 {
+                        return Err(("CAPTURE_BUSY", "当前正在录音，请等待录音结束后再删除记录".into()));
+                    }
+                    reader.check_available()
+                })
                 .and_then(|()| if method == "runs.manual_judgment_target" {
                     read_session_epoch(&read_epoch)
                 } else {
@@ -3651,7 +3941,6 @@ fn serve(
             let session_gate = Arc::clone(&device_write_gate);
             let worker_resources = Arc::clone(&resources);
             let worker_input = Arc::clone(&input_closed);
-            let capture_generation = resources.capture_generation();
             let db_path = develop_run_db.clone();
             let source_dir = develop_data_dir.join("run_audio");
             let worker_id = id.clone();
@@ -3668,10 +3957,11 @@ fn serve(
                     match operation.as_str() {
                         "runs.archive_delete" => {
                             let run_ids = develop_run_delete::parse_run_ids(&params)?;
+                            let _file_locks = worker_resources.lock_runs_for_delete(&run_ids)?;
                             let _runs = run_ids.iter()
                                 .map(|run_id| worker_resources.protect_run_result(run_id))
                                 .collect::<Result<Vec<_>, _>>()?;
-                            let _lease = worker_resources.begin(Work::DeviceChange)?;
+                            let _lease = worker_resources.begin(Work::RunJudgmentCommit)?;
                             let _session = device_write_guard(&session_gate, session)?;
                             develop_run_delete::delete_runs(&db_path, &run_ids, || {
                                 capture_cancelled() || worker_input.load(Ordering::Acquire)
@@ -3857,6 +4147,7 @@ fn serve(
                     let limit_links = if develop_configuration { develop_standby.links() } else { &plc_links };
                     return Ok(limit_links.limits.status(config_id, request));
                 }
+                let prep_epoch = limit_layout.prep_epoch()?;
                 if factory.armed() || develop_busy {
                     return Err(("FACTORY_ARMED", "PLC 正在监听，请先停止监听".into()));
                 }
@@ -3869,7 +4160,6 @@ fn serve(
                 if !prior["job"].is_null() {
                     return Ok(prior);
                 }
-                let prep_epoch = limit_layout.prep_epoch()?;
                 // A settling mutation sends its invalidation before releasing
                 // admission. Drain it before installing a new receipt.
                 apply_plc_changes(limit_links, &receive_plc_change, session_epoch);
@@ -5394,6 +5684,9 @@ fn serve(
             layout_readers.shutdown();
         }
         let mut result = (|| {
+            if method == "auth.change_password" {
+                backend.authorize_password_change()?;
+            }
             let _lease = match synchronous_work(method) {
                 Some(work) if backend.user.is_some() || matches!(method, "system.status" | "auth.login") => {
                     match resources.begin(work) {
@@ -5401,6 +5694,9 @@ fn serve(
                         Err(("CAPTURE_BUSY", _)) if method == "system.status" => {
                             let mut database = last_database_status.clone().unwrap_or_else(|| json!({"ready":false}));
                             database["cached"] = json!(true);
+                            if backend.user.is_some() {
+                                pin_database_status_schema(&mut database, develop_configuration);
+                            }
                             return Ok(system_status(
                                 database,
                                 true,
@@ -5424,8 +5720,12 @@ fn serve(
                 _ => None,
             };
             if method == "system.status" {
+                let mut database = backend.database_status();
+                if backend.user.is_some() {
+                    pin_database_status_schema(&mut database, develop_configuration);
+                }
                 return Ok(system_status(
-                    backend.database_status(),
+                    database,
                     false,
                     #[cfg(all(windows, feature = "production-audio"))]
                     &develop_data_dir,
@@ -5436,6 +5736,21 @@ fn serve(
             #[cfg(not(windows))]
             return backend.call(method, &params);
         })();
+        // The login has revoked the previous session. Choose the mode for
+        // this new one after dropping its synchronous database lease.
+        if method == "auth.login" && result.is_ok() {
+            if let Ok(is_develop) = detect_develop_configuration(&backend.db_path) {
+                if is_develop != develop_configuration {
+                    develop_configuration = is_develop;
+                    #[cfg(windows)]
+                    { develop_initialized = false; }
+                }
+                #[cfg(windows)]
+                if develop_configuration {
+                    initialize_develop_runtime(&backend.db_path, &develop_data_dir, &develop_run_db, &resources, &mut develop_initialized);
+                }
+            }
+        }
         #[cfg(windows)]
         if matches!(method, "auth.login" | "auth.logout") {
             golden_editor.clear();
@@ -5462,6 +5777,20 @@ fn serve(
         }
         if method == "system.status" {
             if let Ok(status) = &mut result {
+                // Do not change the routing of a live session or infer mode
+                // from an unavailable database or a cached status response.
+                if backend.user.is_none() && status["database"]["cached"] != true && status["database"]["ready"] == true {
+                    let is_develop = status["database"]["schema"] == "develop";
+                    if is_develop != develop_configuration {
+                        develop_configuration = is_develop;
+                        #[cfg(windows)]
+                        { develop_initialized = false; }
+                    }
+                    #[cfg(windows)]
+                    if develop_configuration {
+                        initialize_develop_runtime(&backend.db_path, &develop_data_dir, &develop_run_db, &resources, &mut develop_initialized);
+                    }
+                }
                 #[cfg(windows)]
                 {
                     let phase = recording.runtime_phase();

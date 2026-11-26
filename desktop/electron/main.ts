@@ -1,10 +1,12 @@
 import { app, BrowserWindow, dialog, ipcMain, Menu, net, protocol, session, type IpcMainInvokeEvent, type WebContents } from "electron";
+import { existsSync } from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { BackendError, RustBackend, type BackendEvent } from "./backend";
 import { writeChartOutput } from "./chart-output";
 import { sidecarEnvironment } from "./data-directory";
 import { developRunAudioExportMethod, developRunAudioExportTicket, developRunDataExportMethod, developRunDataExportTicket, exportConfig, exportDevelopRunAudio, exportDevelopRunData, exportHistoricalReport, exportRecords } from "./export";
+import { resolveWindowIconPath } from "./window-icon";
 
 protocol.registerSchemesAsPrivileged([{
   scheme: "app",
@@ -500,6 +502,12 @@ function createWindow(): void {
     show: false,
     autoHideMenuBar: true,
     title: "精诚电机声学检测系统",
+    icon: resolveWindowIconPath({
+      isPackaged: app.isPackaged,
+      resourcesPath: process.resourcesPath,
+      baseDir: __dirname,
+      exists: existsSync,
+    }),
     webPreferences: {
       preload: path.join(__dirname, "preload.js"),
       nodeIntegration: false,
@@ -594,6 +602,7 @@ if (!hasLock) {
       env,
       onEvent: sendEvent,
     });
+    if (process.platform === "win32") app.setAppUserModelId("com.jingcheng.acoustic");
     createWindow();
   });
 }

@@ -11,10 +11,11 @@ use sha2::{Digest, Sha256};
 
 use crate::develop_plc_effects::{
     feedback_request_sha256, AttemptStatus, ClaimResult, CompletedWrite, EffectKind, JournalError,
-    PlcEffectIntent, PlcEffectJournal, PlcEndpoint, WriteObservation, MAX_REQUEST_PAYLOAD_BYTES,
+    PlcEffectIntent, PlcEffectJournal, PlcEndpoint, RefusalReason, WriteObservation,
+    MAX_REQUEST_PAYLOAD_BYTES,
 };
 use crate::develop_plc_output_plan::{Field, S7Write};
-use crate::plc_transport::PlcTransport;
+use crate::plc_transport::{PlcTransport, PlcWriteError};
 
 const MAX_DB_BYTE: u32 = 0x1f_ffff;
 const MAX_LAYOUT_BYTES: usize = 64 * 1024;
@@ -182,9 +183,9 @@ pub(crate) fn execute_feedback<T: PlcTransport>(
     let completed = claim.handoff(|intent| {
         match send_and_verify(io, intent.endpoint.db, stored_writes, &mut verify) {
             Ok(()) => WriteObservation::ConfirmedReadback(fingerprints.expected_readback_sha256),
-            Err(error) => {
+            Err((observation, error)) => {
                 problem = Some(error);
-                WriteObservation::OutcomeUnknown
+                observation
             }
         }
     });
@@ -195,12 +196,18 @@ pub(crate) fn execute_feedback<T: PlcTransport>(
     Ok(FeedbackOutcome::Attempted { status, problem })
 }
 
+type WriteFailure = (WriteObservation, FeedbackProblem);
+
+fn preconditions_changed(problem: FeedbackProblem) -> WriteFailure {
+    (WriteObservation::ProvenUnsent(RefusalReason::PreconditionsChanged), problem)
+}
+
 fn send_and_verify<T: PlcTransport>(
     io: &mut T,
     db: u16,
     writes: &[S7Write],
     verify: &mut impl FnMut(VerificationPoint, &mut T) -> Result<(), String>,
-) -> Result<(), FeedbackProblem> {
+) -> Result<(), WriteFailure> {
     // Check every configured string to avoid publishing a prefix before
     // discovering a mismatched layout in a later field.
     for op in writes {
@@ -211,20 +218,31 @@ fn send_and_verify<T: PlcTransport>(
             ..
         } = op
         {
-            check_string_header(io, db, *field, *header_byte, *capacity)?;
+            check_string_header(io, db, *field, *header_byte, *capacity)
+                .map_err(preconditions_changed)?;
         }
     }
-    verify(VerificationPoint::BeforeWrites, io).map_err(|detail| FeedbackProblem::HeldCycle {
-        point: VerificationPoint::BeforeWrites,
-        detail,
+    verify(VerificationPoint::BeforeWrites, io).map_err(|detail| {
+        preconditions_changed(FeedbackProblem::HeldCycle {
+            point: VerificationPoint::BeforeWrites,
+            detail,
+        })
     })?;
-    for op in writes {
-        send_one(io, db, op)?;
-        read_back(io, db, op)?;
+    for (index, op) in writes.iter().enumerate() {
+        send_one(io, db, op).map_err(|(observation, problem)| {
+            (if index == 0 { observation } else { WriteObservation::OutcomeUnknown }, problem)
+        })?;
+        // Finish is a notification: the PLC may consume and clear it as soon
+        // as the S7 write is acknowledged. All other writes still need readback.
+        if !matches!(op, S7Write::Bit { field: Field::Finish, value: true, .. }) {
+            read_back(io, db, op).map_err(|problem| (WriteObservation::OutcomeUnknown, problem))?;
+        }
     }
-    verify(VerificationPoint::AfterReadback, io).map_err(|detail| FeedbackProblem::HeldCycle {
-        point: VerificationPoint::AfterReadback,
-        detail,
+    verify(VerificationPoint::AfterReadback, io).map_err(|detail| {
+        (WriteObservation::OutcomeUnknown, FeedbackProblem::HeldCycle {
+            point: VerificationPoint::AfterReadback,
+            detail,
+        })
     })
 }
 
@@ -247,29 +265,38 @@ fn check_string_header(
     Ok(())
 }
 
-fn send_one(io: &mut impl PlcTransport, db: u16, op: &S7Write) -> Result<(), FeedbackProblem> {
+fn send_one(io: &mut impl PlcTransport, db: u16, op: &S7Write) -> Result<(), WriteFailure> {
     let field = op_field(op);
     let effect = match op {
         S7Write::Bit {
             byte, bit, value, ..
-        } => io.write_bit(db, *byte, *bit, *value),
+        } => io.write_bit_confirmed(db, *byte, *bit, *value),
         S7Write::Int16 {
             byte, big_endian, ..
-        } => io.write_bytes(db, *byte, big_endian),
+        } => io.write_bytes_confirmed(db, *byte, big_endian),
         S7Write::Real32 {
             byte, big_endian, ..
-        } => io.write_bytes(db, *byte, big_endian),
+        } => io.write_bytes_confirmed(db, *byte, big_endian),
         S7Write::String {
             header_byte,
             capacity,
             length_and_body,
             ..
         } => {
-            check_string_header(io, db, field, *header_byte, *capacity)?;
-            io.write_bytes(db, header_byte + 1, length_and_body)
+            check_string_header(io, db, field, *header_byte, *capacity)
+                .map_err(preconditions_changed)?;
+            io.write_bytes_confirmed(db, header_byte + 1, length_and_body)
         }
     };
-    effect.map_err(|detail| FeedbackProblem::Write { field, detail })
+    effect.map_err(|error| {
+        let (observation, detail) = match error {
+            PlcWriteError::Refused(detail) => (
+                WriteObservation::ProvenUnsent(RefusalReason::TransportProvenUnsent), detail,
+            ),
+            PlcWriteError::Uncertain(detail) => (WriteObservation::OutcomeUnknown, detail),
+        };
+        (observation, FeedbackProblem::Write { field, detail })
+    })
 }
 
 fn read_back(io: &mut impl PlcTransport, db: u16, op: &S7Write) -> Result<(), FeedbackProblem> {
@@ -459,6 +486,8 @@ mod tests {
         calls: Vec<Call>,
         memory: [u8; 64],
         lose_bit_ack: Option<u8>,
+        clear_bit_on_ack: Option<u8>,
+        refuse_bit: Option<u8>,
         wrong_readback: Option<u32>,
     }
 
@@ -472,6 +501,8 @@ mod tests {
                 calls: Vec::new(),
                 memory,
                 lose_bit_ack: None,
+                clear_bit_on_ack: None,
+                refuse_bit: None,
                 wrong_readback: None,
             }
         }
@@ -505,10 +536,21 @@ mod tests {
             let mask = 1 << bit;
             let target = &mut self.memory[byte as usize];
             *target = (*target & !mask) | if value { mask } else { 0 };
+            if self.clear_bit_on_ack == Some(bit) {
+                *target &= !mask;
+            }
             if self.lose_bit_ack == Some(bit) {
                 return Err("mock lost acknowledgement".into());
             }
             Ok(())
+        }
+
+        fn write_bit_confirmed(&mut self, db: u16, byte: u32, bit: u8, value: bool) -> Result<(), crate::plc_transport::PlcWriteError> {
+            use crate::plc_transport::PlcWriteError;
+            if self.refuse_bit == Some(bit) {
+                return Err(PlcWriteError::Refused("mock refusal with nothing sent".into()));
+            }
+            self.write_bit(db, byte, bit, value).map_err(PlcWriteError::Uncertain)
         }
     }
 
@@ -651,6 +693,99 @@ mod tests {
         assert_eq!(&io.memory[4..9], &[10, 2, b'S', b'N', b'Z']);
         assert_eq!(io.memory[0], 0b1000_0111);
         assert!(io.calls.contains(&Call::Read(1, 4, 4)));
+    }
+
+    #[test]
+    fn failed_before_writes_records_proven_unsent_without_unresolved_attempt() {
+        use crate::develop_plc_effects::RefusalReason;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut journal = PlcEffectJournal::initialize(dir.path()).unwrap();
+        let mut io = FakeTransport::new();
+        let writes = reset();
+        let witness = witness(EffectKind::Reset, &writes);
+        let result = execute_feedback(&mut journal, &mut io, intent(&witness), &writes, &witness, |point, _| {
+            assert_eq!(point, VerificationPoint::BeforeWrites);
+            Err("mock cycle changed".into())
+        }).unwrap();
+        assert!(matches!(result, FeedbackOutcome::Attempted {
+            status: AttemptStatus { observation: WriteObservation::ProvenUnsent(RefusalReason::PreconditionsChanged), .. },
+            problem: Some(FeedbackProblem::HeldCycle { point: VerificationPoint::BeforeWrites, .. }),
+        }), "{result:?}");
+        assert!(io.writes().is_empty());
+        assert_eq!(journal.inspect_unresolved(witness.endpoint).unwrap(), None);
+    }
+
+    #[test]
+    fn refusal_only_proves_unsent_if_no_prior_write_was_sent() {
+        use crate::develop_plc_effects::RefusalReason;
+
+        for (bit, field, expected, unresolved) in [
+            (3, Field::Testing, WriteObservation::ProvenUnsent(RefusalReason::TransportProvenUnsent), false),
+            (0, Field::Start, WriteObservation::OutcomeUnknown, true),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut journal = PlcEffectJournal::initialize(dir.path()).unwrap();
+            let mut io = FakeTransport::new();
+            io.refuse_bit = Some(bit);
+            let writes = reset();
+            let witness = witness(EffectKind::Reset, &writes);
+            let result = execute_feedback(&mut journal, &mut io, intent(&witness), &writes, &witness, |_, _| Ok(())).unwrap();
+            assert!(matches!(result, FeedbackOutcome::Attempted {
+                status, problem: Some(FeedbackProblem::Write { field: refused, .. })
+            } if status.observation == expected && refused == field), "{result:?}");
+            assert_eq!(io.writes().len(), usize::from(unresolved));
+            assert_eq!(journal.inspect_unresolved(witness.endpoint).unwrap().is_some(), unresolved);
+        }
+    }
+
+    #[test]
+    fn changed_string_header_before_first_write_is_proven_unsent() {
+        use crate::develop_plc_effects::RefusalReason;
+
+        let mut writes = completion();
+        writes[0] = S7Write::String { field: Field::Error, db: 1, header_byte: 24,
+            capacity: 5, length_and_body: vec![1, b'0'] };
+        let witness = witness(EffectKind::ResultCommit, &writes);
+        for initially_valid in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut journal = PlcEffectJournal::initialize(dir.path()).unwrap();
+            let mut io = FakeTransport::new();
+            io.memory[24] = if initially_valid { 5 } else { 6 };
+            let result = execute_feedback(&mut journal, &mut io, intent(&witness), &writes, &witness, |point, io| {
+                assert!(initially_valid);
+                assert_eq!(point, VerificationPoint::BeforeWrites);
+                io.memory[24] = 6;
+                Ok(())
+            }).unwrap();
+            assert!(matches!(result, FeedbackOutcome::Attempted {
+                status: AttemptStatus { observation: WriteObservation::ProvenUnsent(RefusalReason::PreconditionsChanged), .. },
+                problem: Some(FeedbackProblem::StringHeader { field: Field::Error, .. }),
+            }), "{result:?}");
+            assert!(io.writes().is_empty());
+            assert_eq!(journal.inspect_unresolved(witness.endpoint).unwrap(), None);
+        }
+    }
+
+    #[test]
+    fn finish_cleared_on_ack_does_not_prevent_confirming_result() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut journal = PlcEffectJournal::initialize(dir.path()).unwrap();
+        let mut io = FakeTransport::new();
+        io.clear_bit_on_ack = Some(2);
+        let writes = completion();
+        let witness = witness(EffectKind::ResultCommit, &writes);
+        let expected = intent(&witness).expected_readback_sha256;
+        let result = execute_feedback(&mut journal, &mut io, intent(&witness), &writes, &witness, |point, io| {
+            if point == VerificationPoint::AfterReadback {
+                assert_eq!(io.calls.last(), Some(&Call::Read(1, 0, 1)));
+                assert_eq!(io.memory[0] & 0b1100, 0, "Finish and Testing must both be low");
+            }
+            Ok(())
+        }).unwrap();
+        assert!(matches!(result, FeedbackOutcome::Attempted { status, problem: None }
+            if status.observation == WriteObservation::ConfirmedReadback(expected)), "{result:?}");
+        assert_eq!(journal.inspect_unresolved(witness.endpoint).unwrap(), None);
     }
 
     #[test]

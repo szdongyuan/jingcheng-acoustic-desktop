@@ -633,10 +633,7 @@ async function runElectron(executable, root, scratch, settings, configs, station
       const page = await restarted.firstWindow({ timeout: 15_000 });
       const availability = await page.evaluate(() => window.backend.invoke('system.status'));
       expect(availability.capabilities.develop_factory_startup).toBe(true);
-      await page.getByLabel('权限').selectOption('操作员');
-      await page.getByLabel('账号').fill('fixture_operator');
-      await page.getByLabel('密码').fill('disposable-dongyuan-password');
-      await page.getByRole('button', { name: '登 录' }).click();
+      await page.getByRole('button', { name: '直接登录' }).click();
       const status = () => page.evaluate(() => window.backend.invoke('develop.factory_status'));
       await expect.poll(async () => (await status()).stations.map(row => row.phase), { timeout: 20_000 })
         .toEqual(['waiting_low', 'waiting_low']);

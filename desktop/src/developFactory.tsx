@@ -21,12 +21,14 @@ export type DevelopFactoryStation = {
   configId: string; configGeneration: string | null; plcId: string; phase: string;
   runId: string | null; runPhase: string | null; detail: string | null; workorder: Workorder | null;
 };
+type PendingReceipt = { plcId: string; route: string; kind: string; runId: string };
 type Snapshot = {
   phase: Phase; armId: string | null; canDisarm: boolean; canLocalCapture: boolean; detail: string | null;
-  stations: DevelopFactoryStation[]; liveMonitor: LiveMonitorTelemetry | null;
+  stations: DevelopFactoryStation[]; liveMonitor: LiveMonitorTelemetry | null; pendingReceipts: PendingReceipt[];
 };
 type Request = { method: 'develop.factory_arm'; params: { selections: Selection[]; startup_only?: true } }
-  | { method: 'develop.factory_disarm'; params: { arm_id: string } };
+  | { method: 'develop.factory_disarm'; params: { arm_id: string } }
+  | { method: 'develop.factory_reconcile_pending'; params: { expected_routes: readonly string[] } };
 type Selection = Pick<TestConfigChoice, 'config_id' | 'config_generation'> & { plc_id?: string };
 type FactoryConfig = TestConfigChoice & { plc_id?: string };
 type View = { snapshot: Snapshot | null; command: boolean; confirmed: boolean; statusError: string; commandError: string };
@@ -40,6 +42,22 @@ function isId(value: unknown): value is string {
 
 function optionalText(value: unknown): string | null {
   return typeof value === 'string' && !value.includes('\0') ? value : null;
+}
+
+function parsePendingReceipts(value: unknown): PendingReceipt[] | null {
+  if (value === undefined) return [];
+  if (!Array.isArray(value)) return null;
+  const receipts: PendingReceipt[] = [];
+  const seen = new Set<string>();
+  for (const raw of value) {
+    const row = dictionary(raw);
+    const route = optionalText(row?.route);
+    if (!row || !isFactoryConfigId(row.plc_id) || !route || seen.has(route)
+      || (row.kind !== 'reset' && row.kind !== 'result_commit') || !isId(row.run_id)) return null;
+    seen.add(route);
+    receipts.push({ plcId: row.plc_id, route, kind: row.kind, runId: row.run_id });
+  }
+  return receipts;
 }
 
 function parseStatus(value: unknown): Snapshot | null {
@@ -78,11 +96,13 @@ function parseStatus(value: unknown): Snapshot | null {
         torqueStatus: optionalText(order.torque_status),
       } : null });
   }
+  const pendingReceipts = parsePendingReceipts(status.pending_receipts);
+  if (!pendingReceipts) return null;
   const canLocalCapture = status.can_local_capture === true && phase === 'armed'
     && stations.length > 0 && stations.every(station => station.phase === 'ready');
   return {
     phase, armId: status.arm_id, canDisarm: status.can_disarm, canLocalCapture,
-    detail: optionalText(status.detail), stations, liveMonitor: parseLiveMonitor(status.live_monitor),
+    detail: optionalText(status.detail), stations, liveMonitor: parseLiveMonitor(status.live_monitor), pendingReceipts,
   };
 }
 
@@ -159,7 +179,9 @@ export function useDevelopFactory(owner: object | null, enabled: boolean) {
       const validArm = snapshot && snapshot.phase !== 'idle' && matchesSelection(snapshot, scope.selections);
       const validDisarm = request.method === 'develop.factory_disarm' && snapshot
         && (free(snapshot) || snapshot.armId === request.params.arm_id);
-      if (!snapshot || (request.method === 'develop.factory_arm' ? !validArm : !validDisarm)) {
+      const validReconciliation = request.method === 'develop.factory_reconcile_pending' && snapshot?.phase === 'idle'
+        && snapshot.pendingReceipts.length === 0;
+      if (!snapshot || !(request.method === 'develop.factory_arm' ? validArm : validDisarm || validReconciliation)) {
         throw new Error('工厂指令回执与提交的任务不一致。');
       }
       if (free(snapshot)) scope.selections = null;
@@ -189,10 +211,19 @@ export function useDevelopFactory(owner: object | null, enabled: boolean) {
     void issue(scope, { method: 'develop.factory_disarm', params: { arm_id: snapshot.armId } });
   }, [issue]);
 
+  const reconcilePending = useCallback((expectedRoutes: readonly string[]) => {
+    const scope = session.current;
+    const snapshot = scope?.view.snapshot;
+    if (!scope || scope.view.command || !scope.view.confirmed || !snapshot || snapshot.armId
+      || !snapshot.pendingReceipts.length || !expectedRoutes.length) return;
+    // Use the routes the operator actually saw; the backend rejects a changed set.
+    void issue(scope, { method: 'develop.factory_reconcile_pending', params: { expected_routes: expectedRoutes } });
+  }, [issue]);
+
   const locked = enabled && (!view.confirmed || view.command || !free(view.snapshot));
   const permitsLocalCapture = enabled && view.confirmed && !view.command && view.snapshot?.canLocalCapture === true;
   const label = view.command ? '等待确认工厂指令' : view.confirmed && view.snapshot ? labels[view.snapshot.phase] : '工厂状态待核对';
-  return { view, label, locked, permitsLocalCapture, refresh, arm, armStartup, disarm };
+  return { view, label, locked, permitsLocalCapture, refresh, arm, armStartup, disarm, reconcilePending };
 }
 
 export type DevelopFactory = ReturnType<typeof useDevelopFactory>;

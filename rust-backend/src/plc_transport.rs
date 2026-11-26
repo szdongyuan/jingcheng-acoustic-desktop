@@ -51,6 +51,16 @@ pub(crate) trait PlcTransport {
             .map_err(PlcWriteError::Uncertain)
     }
     fn write_bit(&mut self, db: u16, byte: u32, bit: u8, value: bool) -> Result<(), String>;
+    fn write_bit_confirmed(
+        &mut self,
+        db: u16,
+        byte: u32,
+        bit: u8,
+        value: bool,
+    ) -> Result<(), PlcWriteError> {
+        self.write_bit(db, byte, bit, value)
+            .map_err(PlcWriteError::Uncertain)
+    }
 }
 
 #[derive(Debug)]
@@ -314,14 +324,24 @@ impl PlcTransport for S7Transport {
     }
 
     fn write_bit(&mut self, db: u16, byte: u32, bit: u8, value: bool) -> Result<(), String> {
+        self.write_bit_confirmed(db, byte, bit, value)
+            .map_err(PlcWriteError::detail)
+    }
+
+    fn write_bit_confirmed(
+        &mut self,
+        db: u16,
+        byte: u32,
+        bit: u8,
+        value: bool,
+    ) -> Result<(), PlcWriteError> {
         if bit > 7 {
-            return Err("PLC 位偏移必须在 0 至 7 之间".into());
+            return Err(PlcWriteError::Refused("PLC 位偏移必须在 0 至 7 之间".into()));
         }
-        validate_span(byte, 1)?;
+        validate_span(byte, 1).map_err(PlcWriteError::Refused)?;
         let deadline = Instant::now() + self.operation_timeout;
         let parameters = db_item(WRITE_VAR, 0x01, db, byte * 8 + u32::from(bit), 1);
         self.write_item(&parameters, 0x03, 1, &[u8::from(value)], deadline)
-            .map_err(PlcWriteError::detail)
     }
 }
 
@@ -918,6 +938,28 @@ mod tests {
         let mut client = S7Transport::connect("127.0.0.1", port, 0, 1).unwrap();
         let error = client.write_bytes(133, 0, &[0x55; 213]).unwrap_err();
         assert!(error.contains("已确认 212 字节") && error.contains("0x05"));
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn confirmed_bit_write_distinguishes_refusal_from_lost_ack() {
+        let (port, handle) = peer(|mut stream| {
+            handshake(&mut stream, 1, 10, 240);
+            expect_item(&mut stream, 2, 5, 1, 1, [0, 0, 3], &[0, 3, 0, 1, 1]);
+            stream.write_all(&ack([0, 2], &[5, 1], &[5])).unwrap();
+        });
+        let mut client = S7Transport::connect("127.0.0.1", port, 0, 1).unwrap();
+        assert!(matches!(client.write_bit_confirmed(133, 0, 8, true), Err(PlcWriteError::Refused(_))));
+        assert!(matches!(client.write_bit_confirmed(133, MAX_DB_BYTE + 1, 0, true), Err(PlcWriteError::Refused(_))));
+        assert!(matches!(client.write_bit_confirmed(133, 0, 3, true), Err(PlcWriteError::Refused(error)) if error.contains("0x05")));
+        handle.join().unwrap();
+
+        let (port, handle) = peer(|mut stream| {
+            handshake(&mut stream, 1, 10, 240);
+            expect_item(&mut stream, 2, 5, 1, 1, [0, 0, 3], &[0, 3, 0, 1, 0]);
+        });
+        let mut client = S7Transport::connect("127.0.0.1", port, 0, 1).unwrap();
+        assert!(matches!(client.write_bit_confirmed(133, 0, 3, false), Err(PlcWriteError::Uncertain(_))));
         handle.join().unwrap();
     }
 

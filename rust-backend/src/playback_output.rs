@@ -1268,7 +1268,11 @@ fn run_playback<R: Read + Seek>(
     }
     let (host, _) = output_selector(&route)?;
     output_host_id(host)?;
-    let driver = Arc::new(AudioProcessLease::try_acquire().map_err(|error| error.to_string())?);
+    let driver = match host {
+        OutputHost::Wasapi => AudioProcessLease::try_acquire_wasapi_output(),
+        OutputHost::Asio => AudioProcessLease::try_acquire(),
+    };
+    let driver = Arc::new(driver.map_err(|error| error.to_string())?);
     let (device, device_rate, channels) = match host {
         OutputHost::Wasapi => {
             let (device, config) = prepare_wasapi_output(&route, info.sample_rate)?;

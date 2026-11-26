@@ -17,7 +17,7 @@ use crate::develop_plc_trigger_input::FrozenPlcInput;
 use crate::plc_transport::PlcTransport;
 
 use crate::develop_plc_layout::{
-    check_torque_overlap, fits_db, overlaps, start_bit_range, INPUT_MODEL_READ_BYTES,
+    check_torque_overlap, fits_db, overlaps, start_bit_range, torque_range, INPUT_MODEL_READ_BYTES,
     INPUT_SN_READ_BYTES, MAX_DB_BYTE, OUTPUT_SN_NEEDS_INPUT,
 };
 pub(crate) use crate::develop_plc_layout::{DeclaredOutputContract, ErrorEncoding};
@@ -53,6 +53,10 @@ pub(crate) enum Field {
 }
 
 impl Field {
+    fn is_input_string(self) -> bool {
+        matches!(self, Self::InputSn | Self::InputModel)
+    }
+
     // Explicit, permanent identifiers in the v1 canonical layout encoding.
     fn layout_tag(self) -> u8 {
         match self {
@@ -117,6 +121,20 @@ pub(crate) struct StringHeader {
     pub(crate) db: u16,
     pub(crate) byte: u32,
     pub(crate) capacity: u8,
+}
+
+#[derive(Debug)]
+pub(crate) enum StringHeaderError {
+    Transport(String),
+    Layout(String),
+}
+
+impl StringHeaderError {
+    fn into_detail(self) -> String {
+        match self {
+            Self::Transport(detail) | Self::Layout(detail) => detail,
+        }
+    }
 }
 
 /// An expected read-only bit observation. Separate reads do not make a PLC
@@ -441,18 +459,32 @@ impl FrozenPlcOutput {
         hash.finalize().into()
     }
 
+    /// Check live input spans before operations that do not use output STRINGs.
+    pub(crate) fn check_input_string_headers(&self, io: &mut impl PlcTransport) -> Result<(), String> {
+        self.check_input_string_headers_typed(io).map_err(StringHeaderError::into_detail)
+    }
+
+    pub(crate) fn check_input_string_headers_typed(
+        &self,
+        io: &mut impl PlcTransport,
+    ) -> Result<(), StringHeaderError> {
+        self.headers.iter().filter(|header| header.field.is_input_string())
+            .try_for_each(|header| self.check_string_header_entry(io, header))
+    }
+
     /// Read-only check against the same serialized station transport. It does
     /// not lock the PLC program: a later header change is still possible.
     pub(crate) fn check_string_headers(&self, io: &mut impl PlcTransport) -> Result<(), String> {
-        for header in &self.headers {
-            let bytes = io
-                .read_bytes(header.db, header.byte, 2)
-                .map_err(|error| format!("PLC {:?} STRING 头读取失败：{error}", header.field))?;
-            if !matches!(bytes.as_slice(), [max, len] if *max == header.capacity && len <= max) {
-                return Err(format!("PLC {:?} STRING 容量或长度不符", header.field));
-            }
-        }
-        Ok(())
+        self.headers.iter().try_for_each(|header| self.check_string_header_entry(io, header))
+            .map_err(StringHeaderError::into_detail)
+    }
+
+    fn check_string_header_entry(
+        &self,
+        io: &mut impl PlcTransport,
+        header: &StringHeader,
+    ) -> Result<(), StringHeaderError> {
+        check_mapped_string_header(io, header, &self.mappings, self.station.torque_offset())
     }
 
     /// First independent operation, conventionally sent once after admission.
@@ -647,6 +679,73 @@ impl FrozenPlcOutput {
             value,
         }
     }
+}
+
+/// A station without a result output plan can still write a torque rule value.
+/// Check its live input strings against that write's address.
+pub(crate) fn check_torque_input_string_headers(
+    station: &FrozenPlcInput,
+    io: &mut impl PlcTransport,
+) -> Result<(), String> {
+    let Some(torque) = station.torque_offset() else {
+        return Ok(());
+    };
+    let (sn, model, _) = station.workorder_offsets();
+    for (field, byte, capacity) in [
+        (Field::InputSn, sn, INPUT_SN_READ_BYTES),
+        (Field::InputModel, model, INPUT_MODEL_READ_BYTES),
+    ] {
+        if let Some(byte) = byte {
+            let header = StringHeader { field, db: station.db, byte, capacity };
+            check_mapped_string_header(io, &header, &[], Some(torque))
+                .map_err(StringHeaderError::into_detail)?;
+        }
+    }
+    Ok(())
+}
+
+fn check_mapped_string_header(
+    io: &mut impl PlcTransport,
+    header: &StringHeader,
+    mappings: &[Mapping],
+    torque_offset: Option<u32>,
+) -> Result<(), StringHeaderError> {
+    let bytes = io.read_bytes(header.db, header.byte, 2).map_err(|error| {
+        StringHeaderError::Transport(format!("PLC {:?} STRING 头读取失败：{error}", header.field))
+    })?;
+    let [max, len] = bytes.as_slice() else {
+        return Err(StringHeaderError::Layout(format!(
+            "PLC {:?} STRING 头长度不符：需要 2 字节，实际 {} 字节", header.field, bytes.len()
+        )));
+    };
+    let is_input = header.field.is_input_string();
+    let valid_capacity = if is_input { (1..=254).contains(max) } else { *max == header.capacity };
+    if !valid_capacity || len > max {
+        return Err(StringHeaderError::Layout(format!(
+            "PLC {:?} STRING 容量或长度不符：实际 [{max}, {len}]，声明容量 {}", header.field, header.capacity
+        )));
+    }
+    if is_input {
+        let live_range = Address::String { byte: header.byte, capacity: *max }.bits();
+        if !fits_db(&live_range) {
+            return Err(StringHeaderError::Layout(format!(
+                "PLC {:?} STRING 实际容量 {max} 超出 DB 范围", header.field
+            )));
+        }
+        if let Some(other) = mappings.iter().find(|mapping| {
+            mapping.field != header.field && overlaps(&live_range, &mapping.address.bits())
+        }) {
+            return Err(StringHeaderError::Layout(format!(
+                "PLC {:?} STRING 实际容量 {max} 与其他字段 {:?} 重叠", header.field, other.field
+            )));
+        }
+        if torque_offset.and_then(torque_range).is_some_and(|range| overlaps(&live_range, &range)) {
+            return Err(StringHeaderError::Layout(format!(
+                "PLC {:?} STRING 实际容量 {max} 与扭矩字段重叠", header.field
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn db_error(error: rusqlite::Error) -> String {
@@ -1292,18 +1391,66 @@ mod tests {
     }
 
     #[test]
+    fn live_input_string_capacity_rejects_mapped_overlaps_torque_and_db_overflow() {
+        for (byte, torque, conflict) in [
+            (32, false, "Error"),
+            (160, true, "扭矩"),
+            (MAX_DB_BYTE - 37, false, "超出 DB 范围"),
+        ] {
+            let db = fixture();
+            db.execute(
+                "UPDATE plc_field_offset_table SET product_model_offset=?1, current_value_offset=NULL",
+                [byte.to_string()],
+            ).unwrap();
+            if torque {
+                db.execute_batch("CREATE TABLE plc_torque_config_table(plc_id INTEGER, torque_offset TEXT, enabled INTEGER);
+                    INSERT INTO plc_torque_config_table VALUES(11,'200',1);").unwrap();
+            }
+            let plan = load(&db, contract()).unwrap();
+            let mut io = Memory { headers: BTreeMap::from([
+                (4, vec![16, 0]), (byte, vec![254, 3]), (84, vec![15, 0]),
+            ]) };
+            let error = plan.check_string_headers(&mut io).unwrap_err();
+            assert!(error.contains("InputModel") && error.contains("254") && error.contains(conflict), "{error}");
+        }
+    }
+
+    #[test]
     fn headers_require_exact_declared_capacities_without_any_write() {
-        let plan = load(&fixture(), contract()).unwrap();
-        let mut io = Memory {
-            headers: BTreeMap::from([(4, vec![15, 0]), (32, vec![36, 3]), (84, vec![15, 0])]),
-        };
+        let db = fixture();
+        db.execute("UPDATE plc_field_offset_table SET res_product_model_offset='160.0', product_model_offset='208.0'", []).unwrap();
+        let mut declared = contract();
+        declared.input_sn_capacity = Some(16);
+        declared.output_model_capacity = Some(36);
+        declared.error_encoding = ErrorEncoding::S7String { capacity: 6 };
+        let plan = load(&db, declared).unwrap();
+        let valid = BTreeMap::from([
+            (4, vec![15, 0]), (208, vec![254, 3]), (72, vec![6, 0]),
+            (84, vec![15, 0]), (160, vec![36, 0]),
+        ]);
+        let mut io = Memory { headers: valid.clone() };
         plan.check_string_headers(&mut io).unwrap();
-        io.headers.insert(32, vec![35, 3]);
-        assert!(plan.check_string_headers(&mut io).is_err());
-        io.headers.insert(32, vec![36, 37]);
-        assert!(plan.check_string_headers(&mut io).is_err());
-        io.headers.insert(32, vec![36]);
-        assert!(plan.check_string_headers(&mut io).is_err());
+        io.headers.insert(4, vec![17, 0]);
+        plan.check_string_headers(&mut io).unwrap();
+        for (address, field, capacity, actual) in [
+            (4, "InputSn", 16, vec![0, 0]),
+            (208, "InputModel", 36, vec![255, 1]),
+            (208, "InputModel", 36, vec![36, 37]),
+            (208, "InputModel", 36, vec![36]),
+            (72, "Error", 6, vec![7, 0]),
+            (84, "OutputSn", 15, vec![16, 0]),
+            (84, "OutputSn", 15, vec![15, 16]),
+            (160, "OutputModel", 36, vec![254, 0]),
+        ] {
+            io.headers = valid.clone();
+            io.headers.insert(address, actual.clone());
+            let error = plan.check_string_headers(&mut io).unwrap_err();
+            assert!(error.contains(field), "{error}");
+            if actual.len() == 2 {
+                assert!(error.contains(&format!("{actual:?}")), "{error}");
+                assert!(error.contains(&format!("声明容量 {capacity}")), "{error}");
+            }
+        }
     }
 
     #[test]

@@ -2,7 +2,7 @@
 //! socket starts with a baseline. The capture supervisor receives the edge
 //! before this worker performs any workorder or storage operation.
 
-use crate::develop_plc_output_plan::S7Write;
+use crate::develop_plc_output_plan::{FrozenPlcOutput, S7Write, StringHeaderError};
 use crate::develop_plc_trigger_input::{
     FrozenPlcInput, PollFailure, StartObservation, TriggerReader,
 };
@@ -68,6 +68,7 @@ impl StationWorker {
         previous_socket: Option<Arc<AtomicBool>>,
         activate: Arc<AtomicBool>,
         initial_limits: Vec<S7Write>,
+        output_plan: Option<Arc<FrozenPlcOutput>>,
         waiting_finish_clear: Arc<AtomicBool>,
         mut on_trigger: impl FnMut(
                 &mut S7Transport,
@@ -119,23 +120,24 @@ impl StationWorker {
                                 endpoint.rack,
                                 endpoint.slot,
                             ) {
-                                Ok(mut io) => {
-                                    apply_initial_limits(&mut io, &initial_limits, &stop).and_then(
-                                        |()| {
-                                            poll_connection(
-                                                &mut io,
-                                                &mut reader,
-                                                &audio,
-                                                &clock,
-                                                &stop,
-                                                &view,
-                                                &mut on_trigger,
-                                                &mut on_poll,
-                                                &waiting_finish_clear,
-                                            )
-                                        },
+                                Ok(mut io) => apply_initial_limits(
+                                    &mut io,
+                                    &initial_limits,
+                                    output_plan.as_deref(),
+                                    &stop,
+                                ).and_then(|()| {
+                                    poll_connection(
+                                        &mut io,
+                                        &mut reader,
+                                        &audio,
+                                        &clock,
+                                        &stop,
+                                        &view,
+                                        &mut on_trigger,
+                                        &mut on_poll,
+                                        &waiting_finish_clear,
                                     )
-                                }
+                                }),
                                 Err(detail) => Err(StationError::Disconnected(detail)),
                             };
                             match result {
@@ -302,8 +304,18 @@ fn poll_connection<T: PlcTransport>(
 fn apply_initial_limits(
     io: &mut impl PlcTransport,
     writes: &[S7Write],
+    output_plan: Option<&FrozenPlcOutput>,
     stop: &AtomicBool,
 ) -> Result<(), StationError> {
+    if writes.is_empty() {
+        return Ok(());
+    }
+    if let Some(plan) = output_plan {
+        plan.check_input_string_headers_typed(io).map_err(|error| match error {
+            StringHeaderError::Transport(detail) => StationError::Disconnected(detail),
+            StringHeaderError::Layout(detail) => StationError::Fault(detail),
+        })?;
+    }
     for op in writes {
         if let S7Write::String {
             field,
@@ -353,7 +365,7 @@ mod tests {
     use super::*;
     use crate::develop_plc_output_plan::Field;
     use rusqlite::Connection;
-    use std::{collections::VecDeque, num::NonZeroU64};
+    use std::{collections::{BTreeMap, VecDeque}, num::NonZeroU64};
 
     struct ScriptedInput {
         levels: VecDeque<u8>,
@@ -472,14 +484,19 @@ mod tests {
         }
     }
 
+    #[derive(Default)]
     struct ScriptedLimitIo {
-        header: Vec<u8>,
+        headers: BTreeMap<(u32, usize), Vec<u8>>,
+        reads: Vec<(u16, u32, usize)>,
         writes: Vec<(u16, u32, Vec<u8>)>,
     }
 
     impl PlcTransport for ScriptedLimitIo {
-        fn read_bytes(&mut self, _: u16, _: u32, _: usize) -> Result<Vec<u8>, String> {
-            Ok(self.header.clone())
+        fn read_bytes(&mut self, db: u16, start: u32, len: usize) -> Result<Vec<u8>, String> {
+            assert_eq!(db, 7);
+            self.reads.push((db, start, len));
+            self.headers.get(&(start, len)).cloned()
+                .ok_or_else(|| format!("transport read failed at {start}/{len}"))
         }
 
         fn write_bytes(&mut self, db: u16, start: u32, data: &[u8]) -> Result<(), String> {
@@ -488,7 +505,7 @@ mod tests {
         }
 
         fn write_bit(&mut self, _: u16, _: u32, _: u8, _: bool) -> Result<(), String> {
-            Ok(())
+            panic!("initial limits must not write handshake bits")
         }
     }
 
@@ -511,20 +528,20 @@ mod tests {
         ];
         let stop = AtomicBool::new(false);
         let mut wrong = ScriptedLimitIo {
-            header: vec![12],
-            writes: Vec::new(),
+            headers: [((160, 1), vec![12])].into(),
+            ..ScriptedLimitIo::default()
         };
         assert!(matches!(
-            apply_initial_limits(&mut wrong, &writes, &stop),
+            apply_initial_limits(&mut wrong, &writes, None, &stop),
             Err(StationError::Disconnected(_))
         ));
         assert!(wrong.writes.is_empty());
 
         let mut ok = ScriptedLimitIo {
-            header: vec![36],
-            writes: Vec::new(),
+            headers: [((160, 1), vec![36])].into(),
+            ..ScriptedLimitIo::default()
         };
-        apply_initial_limits(&mut ok, &writes, &stop).unwrap();
+        apply_initial_limits(&mut ok, &writes, None, &stop).unwrap();
         assert_eq!(
             ok.writes,
             vec![
@@ -532,6 +549,74 @@ mod tests {
                 (7, 161, b"\x03M-1".to_vec()),
             ]
         );
+    }
+
+    fn initial_limit_plan() -> (FrozenPlcOutput, [S7Write; 1]) {
+        use crate::develop_plc_contracts::tests::protocol_fixture;
+        use crate::develop_plc_output_plan::{DeclaredOutputContract, ErrorEncoding};
+
+        let dir = tempfile::tempdir().unwrap();
+        let conn = protocol_fixture(dir.path(), &[(1, 11, 7)]);
+        conn.execute("UPDATE plc_field_offset_table SET product_model_offset='160.0', res_spl_limit_up_offset='220.0'", []).unwrap();
+        let tx = conn.unchecked_transaction().unwrap();
+        let input = FrozenPlcInput::load_in_transaction(&tx, 1, None).unwrap();
+        let output = FrozenPlcOutput::load_in_transaction(&tx, &input, DeclaredOutputContract {
+            error_encoding: ErrorEncoding::Int16,
+            input_sn_capacity: Some(15), input_model_capacity: Some(36),
+            output_sn_capacity: Some(15), output_model_capacity: None,
+        }).unwrap();
+        let writes = [S7Write::Real32 {
+            field: Field::SplLimitUp, db: 7, byte: 220, big_endian: 85.0_f32.to_be_bytes(),
+        }];
+        (output, writes)
+    }
+
+    #[test]
+    fn initial_limits_skip_all_io_when_there_are_no_writes() {
+        let (output, _) = initial_limit_plan();
+        let mut io = ScriptedLimitIo::default();
+        let result = apply_initial_limits(&mut io, &[], Some(&output), &AtomicBool::new(false));
+        assert!(io.reads.is_empty());
+        assert!(io.writes.is_empty());
+        result.unwrap();
+    }
+
+    #[test]
+    fn initial_limits_treat_input_header_transport_error_as_a_disconnect() {
+        let (output, writes) = initial_limit_plan();
+        let mut io = ScriptedLimitIo {
+            // SN succeeds; the subsequent model header read fails on the transport.
+            headers: [((8, 2), vec![15, 0])].into(),
+            ..ScriptedLimitIo::default()
+        };
+        let result = apply_initial_limits(&mut io, &writes, Some(&output), &AtomicBool::new(false));
+        assert_eq!(io.reads, [(7, 8, 2), (7, 160, 2)]);
+        assert!(io.writes.is_empty());
+        assert!(matches!(result, Err(StationError::Disconnected(detail))
+            if detail.contains("InputModel") && detail.contains("transport read failed at 160/2")));
+    }
+
+    #[test]
+    fn initial_limits_refuse_a_live_input_string_overlapping_a_limit_before_any_write() {
+        let (output, writes) = initial_limit_plan();
+        let mut io = ScriptedLimitIo {
+            headers: [((8, 2), vec![15, 0])].into(),
+            ..ScriptedLimitIo::default()
+        };
+        let stop = AtomicBool::new(false);
+        for (header, reason) in [(vec![36], "头长度不符"), (vec![254, 3], "SplLimitUp")] {
+            io.headers.insert((160, 2), header);
+            let result = apply_initial_limits(&mut io, &writes, Some(&output), &stop);
+            assert!(io.writes.is_empty(), "a rejected preflight must send no limits");
+            assert!(matches!(result, Err(StationError::Fault(detail))
+                if detail.contains("InputModel") && detail.contains(reason)));
+        }
+
+        // A larger but non-overlapping input is fine. The preflight must not
+        // require an output SN header when writing only a REAL limit.
+        io.headers.insert((160, 2), vec![48, 3]);
+        apply_initial_limits(&mut io, &writes, Some(&output), &stop).unwrap();
+        assert_eq!(io.writes, [(7, 220, 85.0_f32.to_be_bytes().to_vec())]);
     }
 
     fn fixture_plan(

@@ -47,7 +47,7 @@ test('top navigation retains the original order and operator permissions', () =>
   const adminMenu = documentFor(React.createElement(pages.LegacyTopbar, { ...base, userMenuOpen: true }));
   assert.deepEqual([...adminMenu.querySelectorAll('.user-menu-panel button')].map(button => button.textContent), ['切换用户', '添加用户', '删除用户', '修改密码']);
   const operatorMenu = documentFor(React.createElement(pages.LegacyTopbar, { ...base, userMenuOpen: true, user: { username: 'operator', role: '操作员' } }));
-  assert.deepEqual([...operatorMenu.querySelectorAll('.user-menu-panel button')].map(button => button.textContent), ['切换用户', '修改密码']);
+  assert.deepEqual([...operatorMenu.querySelectorAll('.user-menu-panel button')].map(button => button.textContent), ['切换用户']);
   const locked = documentFor(React.createElement(pages.LegacyTopbar, { ...base, exportActive: true }));
   assert.ok([...locked.querySelectorAll('nav > button')].every(button => button.disabled));
   assert.equal(locked.querySelector('.legacy-user-button').disabled, true);
@@ -837,18 +837,7 @@ test('switching users clears selected configurations and ignores the prior sessi
       Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set.call(element, value);
       element.dispatchEvent(new window.Event('input', { bubbles: true }));
     };
-    const login = async (name, role) => {
-      await React.act(async () => {
-        const form = document.querySelector('.login-card');
-        const inputs = form.querySelectorAll('input');
-        setInput(inputs[0], name); setInput(inputs[1], 'password');
-        const select = form.querySelector('select');
-        Object.getOwnPropertyDescriptor(window.HTMLSelectElement.prototype, 'value').set.call(select, role);
-        select.dispatchEvent(new window.Event('change', { bubbles: true }));
-      });
-      await React.act(async () => { document.querySelector('.login-card').dispatchEvent(new window.Event('submit', { bubbles: true, cancelable: true })); });
-    };
-    await login('first', '管理员');
+    await loginDesktop(document, window, 'first');
     await React.act(async () => { document.querySelector('.test-config-choice input').click(); });
     assert.match(document.querySelector('.test-config-selection').textContent, /旧用户配置/);
     await React.act(async () => { [...document.querySelectorAll('.legacy-nav button')].find(button => button.textContent === 'AI管理').click(); });
@@ -858,7 +847,7 @@ test('switching users clears selected configurations and ignores the prior sessi
     await React.act(async () => { document.querySelector('.test-config-search').dispatchEvent(new window.Event('submit', { bubbles: true, cancelable: true })); });
     await React.act(async () => { document.querySelector('.legacy-user-button').click(); });
     await React.act(async () => { [...document.querySelectorAll('.user-menu-panel button')].find(button => button.textContent === '切换用户').click(); });
-    await login('second', '操作员');
+    await loginDesktop(document, window, '', '操作员');
     const selection = () => document.querySelector('.test-config-selector');
     assert.match(selection().textContent, /新用户配置/);
     assert.match(selection().textContent, /已选 0 项/);
@@ -881,13 +870,7 @@ test('an uncertain configuration export remains visible after backend disconnect
   };
   backend.onEvent = callback => { listener = callback; return () => { listener = undefined; }; };
   await withMountedPage(React.createElement(pages.default), backend, async (document, window) => {
-    await React.act(async () => {
-      const inputs = document.querySelectorAll('.login-card input');
-      const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
-      setter.call(inputs[0], 'admin'); inputs[0].dispatchEvent(new window.Event('input', { bubbles: true }));
-      setter.call(inputs[1], 'password'); inputs[1].dispatchEvent(new window.Event('input', { bubbles: true }));
-    });
-    await React.act(async () => { document.querySelector('.login-card').dispatchEvent(new window.Event('submit', { bubbles: true, cancelable: true })); });
+    await loginDesktop(document, window);
     assert.ok(document.querySelector('.app-shell'));
     await React.act(async () => {
       listener({ event: 'backend.disconnected', data: { message: '连接中断' } });
@@ -3031,13 +3014,7 @@ test('an uncertain package import notice survives the dialog unmount and backend
     backend.onEvent = callback => { listener = callback; return () => { listener = undefined; }; };
     backend.invokeConfigPackage = configBackend.invokeConfigPackage;
     await withMountedPage(React.createElement(pages.default), backend, async (document, window) => {
-      await React.act(async () => {
-        const inputs = document.querySelectorAll('.login-card input');
-        const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
-        setter.call(inputs[0], 'admin'); inputs[0].dispatchEvent(new window.Event('input', { bubbles: true }));
-        setter.call(inputs[1], 'password'); inputs[1].dispatchEvent(new window.Event('input', { bubbles: true }));
-      });
-      await React.act(async () => { document.querySelector('.login-card').dispatchEvent(new window.Event('submit', { bubbles: true, cancelable: true })); });
+      await loginDesktop(document, window);
       await React.act(async () => { goldenButton(document.querySelector('.legacy-nav'), '配置').click(); });
       await React.act(async () => { goldenButton(document, '导入配置').click(); });
       const dialog = document.querySelector('[role=dialog]');
@@ -4691,22 +4668,82 @@ function playbackUiBackend(transport, playbackAvailable = true, barcodeRegexAvai
 }
 
 async function loginDesktop(document, window, username = 'admin', role = '管理员') {
-  const setInput = (element, value) => {
-    Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set.call(element, value);
-    element.dispatchEvent(new window.Event('input', { bubbles: true }));
-  };
-  await React.act(async () => {
-    const form = document.querySelector('.login-card');
-    const inputs = form.querySelectorAll('input');
-    setInput(inputs[0], username); setInput(inputs[1], 'password');
-    const roleSelect = form.querySelector('select');
-    if (roleSelect.value !== role) {
-      Object.getOwnPropertyDescriptor(window.HTMLSelectElement.prototype, 'value').set.call(roleSelect, role);
-      roleSelect.dispatchEvent(new window.Event('change', { bubbles: true }));
-    }
-  });
-  await React.act(async () => { document.querySelector('.login-card').dispatchEvent(new window.Event('submit', { bubbles: true, cancelable: true })); });
+  const form = document.querySelector('.login-card');
+  await changeImportedField(window, form.querySelector('select'), role);
+  if (role !== '操作员') {
+    const [account, password] = form.querySelectorAll('input');
+    await changeImportedField(window, account, username);
+    await changeImportedField(window, password, 'password');
+  }
+  await React.act(async () => form.querySelector('.login-submit').click());
 }
+
+test('login defaults to direct operator access and clears credentials when returning to it', async () => {
+  let ready = false;
+  const requests = [];
+  const operatorLogin = Promise.withResolvers();
+  await withMountedPage(React.createElement(pages.default), async (method, params) => {
+    if (method === 'system.status') return { database: { ready }, recording: { phase: 'idle' } };
+    if (method === 'auth.login') {
+      requests.push(params);
+      if (params.role === '操作员') return operatorLogin.promise;
+      throw new Error('测试登录失败');
+    }
+    if (method === 'test.config_choices') return { choices: [], next_cursor: null, scanned: 0 };
+    if (method === 'test.today_statistics') return { total: 0, ok: 0, ng: 0 };
+    throw new Error(`unexpected method ${method}`);
+  }, async (document, window) => {
+    const form = document.querySelector('.login-card');
+    const role = form.querySelector('select');
+    const submit = form.querySelector('.login-submit');
+    const credentials = () => [...form.querySelectorAll('input')];
+    const labels = () => credentials().map(input => input.labels[0].textContent);
+    assert.equal(role.value, '操作员');
+    assert.deepEqual([...role.options].map(option => option.value), ['操作员', '工程师', '管理员']);
+    assert.deepEqual(labels(), []);
+    assert.match(submit.textContent, /^直接登录/);
+    assert.equal(submit.disabled, true);
+    await React.act(async () => submit.click());
+    assert.deepEqual(requests, []);
+
+    ready = true;
+    await React.act(async () => goldenButton(form, '重新检查').click());
+    assert.equal(submit.disabled, false);
+    await changeImportedField(window, role, '工程师');
+    assert.deepEqual(labels(), ['账号', '密码']);
+    assert.match(submit.textContent, /^登 录/);
+    assert.equal(submit.disabled, true);
+    let [account, password] = credentials();
+    await changeImportedField(window, account, '   ');
+    await changeImportedField(window, password, ' pass ');
+    assert.equal(submit.disabled, true);
+    await changeImportedField(window, account, '  engineer  ');
+    assert.equal(submit.disabled, false);
+    await React.act(async () => submit.click());
+    assert.deepEqual(requests, [{ username: 'engineer', password: ' pass ', role: '工程师' }]);
+
+    await changeImportedField(window, role, '管理员');
+    assert.deepEqual(labels(), ['账号', '密码']);
+    assert.match(submit.textContent, /^登 录/);
+    await changeImportedField(window, role, '操作员');
+    assert.deepEqual(labels(), []);
+    await changeImportedField(window, role, '管理员');
+    assert.deepEqual(credentials().map(input => input.value), ['', '']);
+    assert.equal(submit.disabled, true);
+    [account, password] = credentials();
+    await changeImportedField(window, account, 'admin');
+    await changeImportedField(window, password, 'another password');
+    await changeImportedField(window, role, '操作员');
+    assert.match(submit.textContent, /^直接登录/);
+    assert.equal(submit.disabled, false);
+    await React.act(async () => submit.click());
+    assert.deepEqual(requests.at(-1), { username: '', password: '', role: '操作员' });
+    assert.match(submit.textContent, /^正在登录…/);
+    assert.equal(submit.disabled, true);
+    await React.act(async () => operatorLogin.resolve({ username: '操作员', role: '操作员' }));
+    assert.ok(document.querySelector('.app-shell'));
+  });
+});
 
 async function openRecordsAfterLogin(document, window, username = 'admin', role = '管理员') {
   await loginDesktop(document, window, username, role);
@@ -5771,11 +5808,7 @@ test('imported WAV stays pinned across tabs, stops a late-starting clip and rele
     return completeAudioImport(params.analysis_id, request);
   };
   await withMountedPage(React.createElement(pages.default), backend, async (document, window) => {
-    const login = document.querySelector('.login-card');
-    const [account, password] = login.querySelectorAll('input');
-    await changeImportedField(window, account, 'admin');
-    await changeImportedField(window, password, 'password');
-    await React.act(async () => login.dispatchEvent(new window.Event('submit', { bubbles: true, cancelable: true })));
+    await loginDesktop(document, window);
     await React.act(async () => document.querySelector('.test-config-choice input').click());
     const dialog = () => document.querySelector('[role=dialog]');
     await React.act(async () => audioImportButton(document, '导入音频分析').click());

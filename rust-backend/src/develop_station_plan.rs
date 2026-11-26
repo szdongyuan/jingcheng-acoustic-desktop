@@ -357,7 +357,7 @@ fn freeze_plc_routes(
     selection: &[StationSelection],
 ) -> Result<Vec<FrozenPlcInput>> {
     let mut owners = BTreeSet::new();
-    let mut endpoints = BTreeSet::new();
+    let mut routes = BTreeSet::new();
     let mut plans = Vec::with_capacity(selection.len());
     for row in selection {
         let plc =
@@ -377,11 +377,11 @@ fn freeze_plc_routes(
                 format!("配置 {} 的代数已变化", row.config_id),
             ));
         }
-        let endpoint = (plc.settings.endpoint, plc.settings.rack, plc.settings.slot);
-        if !owners.insert(plc.plc_id) || !endpoints.insert(endpoint) {
+        let route = (plc.settings.endpoint, plc.settings.rack, plc.settings.slot, plc.db);
+        if !owners.insert(plc.plc_id) || !routes.insert(route) {
             return Err((
                 "PLC_ROUTE_CONFLICT",
-                "多个配置绑定到同一 PLC 或同一连接端点".into(),
+                "多个配置绑定到同一 PLC 或同一连接端点的同一 DB 块".into(),
             ));
         }
         plans.push(plc);
@@ -760,9 +760,23 @@ mod tests {
             [],
         )
         .unwrap();
+        let plans = StationPlanSet::load_with(&conn, &selections(&[1, 2]), |_, id| {
+            Ok(Some(binding(id, HostKind::Wasapi, "same-endpoint")))
+        })
+        .expect("distinct DB blocks on the same PLC must load");
+        assert_eq!(
+            plans
+                .stations()
+                .iter()
+                .map(|station| (station.plc().plc_id, station.plc().db))
+                .collect::<Vec<_>>(),
+            [(11, 7), (12, 99)]
+        );
+        conn.execute("UPDATE plc_table SET plc_db_number=7 WHERE id=12", [])
+            .unwrap();
         assert_eq!(
             StationPlanSet::load_with(&conn, &selections(&[1, 2]), |_, _| panic!(
-                "same S7 owner must not read binding"
+                "same S7 DB route must not read binding"
             ))
             .err()
             .unwrap()

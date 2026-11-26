@@ -104,6 +104,7 @@ pub struct AudioProcessLease {
 enum DriverOwnership {
     Exclusive { _event: OwnedHandle, _activity: DriverActivity },
     Capture(Option<Arc<CaptureDriver>>),
+    WasapiOutput(Option<Arc<CaptureDriver>>),
     Resident { driver: Option<Arc<CaptureDriver>>, endpoint: ResidentKey },
 }
 
@@ -123,6 +124,37 @@ struct CaptureDriver {
     resident_inputs: Mutex<BTreeSet<ResidentKey>>,
     output_active: AtomicBool,
     _activity: DriverActivity,
+}
+
+impl CaptureDriver {
+    // Callers keep the registry locked through their slot acquisition.
+    fn upgrade_or_create(
+        name: &str,
+        registry: &Arc<CaptureRegistry>,
+        current: &mut Weak<Self>,
+    ) -> Result<Arc<Self>, AudioLeaseError> {
+        if let Some(owner) = current.upgrade() {
+            return Ok(owner);
+        }
+        let activity = DriverActivity::begin()?;
+        let owner = Arc::new(Self {
+            _event: acquire_audio_event(name)?,
+            registry: Arc::clone(registry),
+            input_active: AtomicBool::new(false),
+            resident_inputs: Mutex::new(BTreeSet::new()),
+            output_active: AtomicBool::new(false),
+            _activity: activity,
+        });
+        *current = Arc::downgrade(&owner);
+        Ok(owner)
+    }
+
+    fn claim_output(&self) -> Result<(), AudioLeaseError> {
+        self.output_active
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .map_err(|_| AudioLeaseError::Busy)?;
+        Ok(())
+    }
 }
 
 /// Retained by a single WASAPI monitor until its native stream and callbacks
@@ -156,6 +188,9 @@ impl Drop for AudioProcessLease {
         match &mut self.ownership {
             DriverOwnership::Capture(driver) => release_capture_driver(driver, |driver| {
                 driver.input_active.store(false, Ordering::Release);
+            }),
+            DriverOwnership::WasapiOutput(driver) => release_capture_driver(driver, |driver| {
+                driver.output_active.store(false, Ordering::Release);
             }),
             DriverOwnership::Resident { driver, endpoint } => release_capture_driver(driver, |driver| {
                 driver.resident_inputs.lock().unwrap_or_else(|error| error.into_inner()).remove(endpoint);
@@ -205,6 +240,27 @@ impl AudioProcessLease {
         Self::try_acquire_named(AUDIO_DRIVER_EVENT_NAME)
     }
 
+    /// Reserve the shared group's single output slot, with or without inputs.
+    pub fn try_acquire_wasapi_output() -> Result<Self, AudioLeaseError> {
+        Self::check_quarantine()?;
+        let registry = CAPTURE_DRIVER.get_or_init(Arc::default);
+        Self::try_acquire_wasapi_output_named(AUDIO_DRIVER_EVENT_NAME, registry)
+    }
+
+    fn try_acquire_wasapi_output_named(
+        name: &str,
+        registry: &Arc<CaptureRegistry>,
+    ) -> Result<Self, AudioLeaseError> {
+        let mut current = registry
+            .lock()
+            .map_err(|_| AudioLeaseError::Unavailable("录音设备共享状态不可用".into()))?;
+        let owner = CaptureDriver::upgrade_or_create(name, registry, &mut current)?;
+        owner.claim_output()?;
+        Ok(Self {
+            ownership: DriverOwnership::WasapiOutput(Some(owner)),
+        })
+    }
+
     pub(crate) fn try_acquire_capture() -> Result<Self, AudioLeaseError> {
         Self::check_quarantine()?;
         let registry = CAPTURE_DRIVER.get_or_init(Arc::default);
@@ -218,8 +274,8 @@ impl AudioProcessLease {
         Self::try_acquire_input_group(name, registry, None)
     }
 
-    /// One stream per fixed endpoint in the shared resident pool. Legacy
-    /// single-source and ASIO owners stay exclusive.
+    /// One stream per fixed endpoint in the shared resident pool. Single-source
+    /// owners (including ASIO input) still exclude other inputs.
     pub(crate) fn try_acquire_wasapi_resident(endpoint_id: &str) -> Result<Self, AudioLeaseError> {
         Self::try_acquire_resident(ResidentHost::Wasapi, endpoint_id)
     }
@@ -245,22 +301,7 @@ impl AudioProcessLease {
         let mut current = registry
             .lock()
             .map_err(|_| AudioLeaseError::Unavailable("录音设备共享状态不可用".into()))?;
-        let owner = match current.upgrade() {
-            Some(owner) => owner,
-            None => {
-                let activity = DriverActivity::begin()?;
-                let owner = Arc::new(CaptureDriver {
-                    _event: acquire_audio_event(name)?,
-                    registry: Arc::clone(registry),
-                    input_active: AtomicBool::new(false),
-                    resident_inputs: Mutex::new(BTreeSet::new()),
-                    output_active: AtomicBool::new(false),
-                    _activity: activity,
-                });
-                *current = Arc::downgrade(&owner);
-                owner
-            }
-        };
+        let owner = CaptureDriver::upgrade_or_create(name, registry, &mut current)?;
         let mut residents = owner.resident_inputs.lock()
             .map_err(|_| AudioLeaseError::Unavailable("驻留输入状态不可用".into()))?;
         if let Some((host, id)) = resident_endpoint {
@@ -310,10 +351,7 @@ impl AudioProcessLease {
                 ));
             }
         };
-        owner
-            .output_active
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .map_err(|_| AudioLeaseError::Busy)?;
+        owner.claim_output()?;
         Ok(WasapiMonitorPermit(Some(Arc::clone(owner))))
     }
 
@@ -546,6 +584,79 @@ mod tests {
         drop((wasapi, different_card, other, replacement, monitor));
         let _asio = AudioProcessLease::try_acquire_named(&name).unwrap();
         assert!(matches!(acquire("dyblue:Card-A"), Err(AudioLeaseError::Busy)));
+    }
+
+    #[test]
+    fn wasapi_output_shares_either_resident_group_or_single_capture_but_not_another_output() {
+        for output_first in [false, true] {
+            for resident in [false, true] {
+                let name = unique_name();
+                let registry = Arc::default();
+                let output = || AudioProcessLease::try_acquire_wasapi_output_named(&name, &registry);
+                let mut playback = output_first.then(|| output().unwrap());
+                let acquire_resident = |host, endpoint| {
+                    AudioProcessLease::try_acquire_input_group(&name, &registry, Some((host, endpoint)))
+                };
+                let (input, dyblue) = if resident {
+                    (acquire_resident(ResidentHost::Wasapi, "endpoint").unwrap(),
+                     Some(acquire_resident(ResidentHost::Dyblue, "card").unwrap()))
+                } else {
+                    (AudioProcessLease::try_acquire_capture_named(&name, &registry).unwrap(), None)
+                };
+                assert!(matches!(
+                    AudioProcessLease::try_acquire_capture_named(&name, &registry), Err(AudioLeaseError::Busy)
+                ));
+                if !resident {
+                    assert!(matches!(acquire_resident(ResidentHost::Wasapi, "endpoint"), Err(AudioLeaseError::Busy)));
+                }
+                let playback = playback.take().unwrap_or_else(|| output().unwrap());
+                assert!(matches!(output(), Err(AudioLeaseError::Busy)));
+                assert!(matches!(input.try_share_wasapi_monitor(), Err(AudioLeaseError::Busy)));
+                assert!(matches!(AudioProcessLease::try_acquire_named(&name), Err(AudioLeaseError::Busy)));
+                drop(playback);
+                let monitor = input.try_share_wasapi_monitor().unwrap();
+                assert!(matches!(output(), Err(AudioLeaseError::Busy)));
+                drop(monitor);
+                let playback = output().unwrap();
+                drop((input, dyblue));
+                assert!(matches!(AudioProcessLease::try_acquire_named(&name), Err(AudioLeaseError::Busy)));
+                drop(playback);
+                let _exclusive = AudioProcessLease::try_acquire_named(&name).unwrap();
+                assert!(matches!(output(), Err(AudioLeaseError::Busy)));
+            }
+        }
+    }
+
+    #[test]
+    fn wasapi_output_retains_driver_activity_when_native_setup_panics() {
+        const CHILD: &str = "JINGCHEN_AUDIO_LEASE_CHILD_WASAPI_OUTPUT";
+        if std::env::var_os(CHILD).is_some() {
+            let name = unique_name();
+            let registry = Arc::default();
+            let output = || AudioProcessLease::try_acquire_wasapi_output_named(&name, &registry);
+            let driver = Arc::new(output().unwrap());
+            assert_eq!(AudioProcessLease::seal_for_shutdown(), Err(AudioShutdownError::Pending));
+            drop(driver);
+            assert_eq!(DRIVER_ADMISSION.lock().unwrap().active, 0);
+            let driver = Arc::new(output().unwrap());
+            assert_eq!(driver.guard_native_setup::<()>("unconfirmed WASAPI setup", || panic!("injected panic")),
+                Err("unconfirmed WASAPI setup".into()));
+            drop(driver);
+            assert_eq!(DRIVER_ADMISSION.lock().unwrap().active, 1);
+            assert!(matches!(output(), Err(AudioLeaseError::Busy)));
+            assert!(matches!(AudioProcessLease::try_acquire_named(&name), Err(AudioLeaseError::Busy)));
+            assert_eq!(AudioProcessLease::try_acquire_wasapi_output().unwrap_err(),
+                AudioLeaseError::Quarantined("unconfirmed WASAPI setup".into()));
+            assert_eq!(AudioProcessLease::seal_for_shutdown(),
+                Err(AudioShutdownError::Quarantined("unconfirmed WASAPI setup".into())));
+            return;
+        }
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "audio_process_lease::tests::wasapi_output_retains_driver_activity_when_native_setup_panics"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stdout));
     }
 
     #[test]

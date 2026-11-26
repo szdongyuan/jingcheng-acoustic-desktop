@@ -569,18 +569,18 @@ fn database_error(error: impl std::fmt::Display) -> RpcError {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use jingchen_backend::playback_wav::WavStream;
     use rusqlite::Connection;
     use serde_json::json;
     use std::fs;
 
-    const RUN: &str = "12345678-1234-4321-8234-123456781001";
-    const AUDIO: &str = "12345678-1234-4321-8234-123456782001";
+    pub(crate) const RUN: &str = "12345678-1234-4321-8234-123456781001";
+    pub(crate) const AUDIO: &str = "12345678-1234-4321-8234-123456782001";
     const SAVE: &str = "12345678-1234-4321-8234-123456783001";
 
-    fn fixture() -> (tempfile::TempDir, PathBuf, Connection, PathBuf) {
+    pub(crate) fn fixture() -> (tempfile::TempDir, PathBuf, Connection, PathBuf) {
         let dir = tempfile::tempdir().unwrap();
         let root = fs::canonicalize(dir.path()).unwrap();
         let audio_root = root.join("run_audio");

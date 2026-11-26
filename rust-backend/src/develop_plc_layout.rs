@@ -25,8 +25,8 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 
 pub(crate) const FILE_NAME: &str = "develop_plc_protocols.json";
-pub(crate) const MAX_BYTES: u64 = 128 * 1024;
-const MAX_ENTRIES: usize = 256;
+pub(crate) const MAX_BYTES: u64 = 512 * 1024;
+pub(crate) const MAX_ENTRIES: usize = 256;
 const MAX_REFERENCE_BYTES: usize = 512;
 pub(crate) const MAX_DB_BYTE: u32 = 0x1f_ffff;
 pub(crate) const MAX_STRING_CAPACITY: u8 = 254;

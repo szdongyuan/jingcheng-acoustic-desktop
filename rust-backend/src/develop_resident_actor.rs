@@ -118,6 +118,18 @@ impl SourceState {
         self.retire_under_lock(&mut lifetime);
     }
 
+    fn retire_if_unused(&self) -> bool {
+        let mut lifetime = self
+            .lifetime
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if lifetime.users != 0 {
+            return false;
+        }
+        self.retire_under_lock(&mut lifetime);
+        true
+    }
+
     fn expire(&self) -> bool {
         let mut lifetime = self
             .lifetime
@@ -364,8 +376,35 @@ impl ResidentFleet {
 
     pub(crate) fn retire_idle(&self) -> Result<()> {
         self.retire();
+        Self::wait_for_retirement(|| self.finished())
+    }
+
+    pub(crate) fn retire_unused_bounded(&self) -> Result<()> {
+        let retiring: Vec<_> = self
+            .sources
+            .lock()
+            .map_err(worker_error)?
+            .iter()
+            .map(|entry| &entry.handle.state)
+            .filter(|state| state.retire_if_unused())
+            .cloned()
+            .collect();
+
+        // Only wait for the sources selected above. Keep their entries tracked
+        // on timeout; a concurrent caller removing one owns its join.
+        Self::wait_for_retirement(|| {
+            self.sources.lock().map_or(false, |sources| {
+                sources.iter().all(|entry| {
+                    entry.thread.is_finished()
+                        || !retiring.iter().any(|state| Arc::ptr_eq(state, &entry.handle.state))
+                })
+            })
+        })
+    }
+
+    fn wait_for_retirement(finished: impl Fn() -> bool) -> Result<()> {
         let deadline = Instant::now() + Duration::from_secs(2);
-        while !self.finished() {
+        while !finished() {
             if Instant::now() >= deadline {
                 return Err((
                     "CAPTURE_SOURCE_RETIRING",
@@ -386,17 +425,9 @@ impl ResidentFleet {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let mut idx = 0;
             while idx < sources.len() {
-                let state = Arc::clone(&sources[idx].handle.state);
-                let mut lifetime = state
-                    .lifetime
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if lifetime.users == 0 {
-                    state.retire_under_lock(&mut lifetime);
-                    drop(lifetime);
+                if sources[idx].handle.state.retire_if_unused() {
                     to_join.push(sources.swap_remove(idx));
                 } else {
-                    drop(lifetime);
                     idx += 1;
                 }
             }
@@ -1541,45 +1572,72 @@ mod tests {
         fleet.join();
     }
 
+    fn resident_entry(device_id: &str) -> (SourceEntry, Arc<SourceState>, Arc<AtomicBool>) {
+        let config = InputConfig {
+            dyblue: None,
+            host: jingchen_backend::cpal_input::HostKind::Wasapi,
+            device_id: device_id.into(),
+            sample_rate: 48_000,
+            channels: 2,
+            max_callback_frames: 4096,
+            queue_capacity: 32,
+        };
+        let (tx, _rx) = mpsc::sync_channel(1);
+        let state = Arc::new(SourceState::default());
+        let exited = Arc::new(AtomicBool::new(false));
+        let worker_state = Arc::clone(&state);
+        let worker_exited = Arc::clone(&exited);
+        let thread = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !worker_state.stopping.load(Ordering::Acquire) && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(5));
+            }
+            worker_exited.store(true, Ordering::Release);
+        });
+        let entry = SourceEntry {
+            config,
+            sample_formats: vec!["F32".into()],
+            handle: SourceHandle {
+                state: Arc::clone(&state),
+                commands: tx,
+            },
+            thread,
+        };
+        (entry, state, exited)
+    }
+
+    #[test]
+    fn develop_playback_preparation_keeps_an_unarmed_resident_capture_attached() {
+        use crate::runtime_resources::{RuntimeResources, Work};
+
+        let resources = Arc::new(RuntimeResources::default());
+        let fleet = resources.resident_sources();
+        let (active, active_state, active_exited) = resident_entry("device-active");
+        let (idle, idle_state, idle_exited) = resident_entry("device-idle");
+        let _capture = resources.begin(Work::ResidentCapture).unwrap();
+        let attached = ResidentSource::retain(&active.handle).unwrap();
+        active_state.publish(1).unwrap();
+        fleet.sources.lock().unwrap().extend([active, idle]);
+        assert!(!resources.is_develop_armed());
+
+        let playback = resources.begin(Work::DevelopPlayback).unwrap();
+        playback.prepare_driver().unwrap();
+
+        assert!(idle_state.stopping.load(Ordering::Acquire));
+        assert!(idle_exited.load(Ordering::Acquire));
+        assert!(!active_state.stopping.load(Ordering::Acquire));
+        assert!(!active_exited.load(Ordering::Acquire));
+        assert_eq!(active_state.lifetime.lock().unwrap().live_generation, NonZeroU64::new(1));
+        assert!(resources.capture_active());
+        drop(attached);
+        fleet.join();
+    }
+
     #[test]
     fn retire_unused_skips_active_user_and_retires_idle_source() {
         let fleet = ResidentFleet::default();
-        let make_entry = |device_id: &str| {
-            let config = InputConfig {
-                dyblue: None,
-                host: jingchen_backend::cpal_input::HostKind::Wasapi,
-                device_id: device_id.into(),
-                sample_rate: 48_000,
-                channels: 2,
-                max_callback_frames: 4096,
-                queue_capacity: 32,
-            };
-            let (tx, _rx) = mpsc::sync_channel(1);
-            let state = Arc::new(SourceState::default());
-            let exited = Arc::new(AtomicBool::new(false));
-            let worker_state = Arc::clone(&state);
-            let worker_exited = Arc::clone(&exited);
-            let thread = thread::spawn(move || {
-                let deadline = Instant::now() + Duration::from_secs(2);
-                while !worker_state.stopping.load(Ordering::Acquire) && Instant::now() < deadline {
-                    thread::sleep(Duration::from_millis(5));
-                }
-                worker_exited.store(true, Ordering::Release);
-            });
-            let entry = SourceEntry {
-                config,
-                sample_formats: vec!["F32".into()],
-                handle: SourceHandle {
-                    state: Arc::clone(&state),
-                    commands: tx,
-                },
-                thread,
-            };
-            (entry, state, exited)
-        };
-
-        let (active_entry, active_state, active_exited) = make_entry("device-active");
-        let (idle_entry, idle_state, idle_exited) = make_entry("device-idle");
+        let (active_entry, active_state, active_exited) = resident_entry("device-active");
+        let (idle_entry, idle_state, idle_exited) = resident_entry("device-idle");
         let active_hold = ResidentSource::retain(&active_entry.handle).unwrap();
         {
             let mut sources = fleet.sources.lock().unwrap();

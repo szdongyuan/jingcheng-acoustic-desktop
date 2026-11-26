@@ -11,16 +11,16 @@ use crate::develop_capture_rpc::{
 };
 use crate::develop_capture_store::CaptureStore;
 use crate::develop_plc_effects::{
-    AttemptStatus, EffectKind, PlcEffectIntent, PlcEffectJournal, PlcEndpoint, WriteObservation,
+    EffectKind, PlcEffectIntent, PlcEffectJournal, PlcEndpoint, RefusalReason, WriteObservation,
 };
 use crate::develop_plc_feedback::{
-    execute_feedback, feedback_fingerprints, FeedbackError, FeedbackOutcome, FeedbackWitness,
-    VerificationPoint,
+    execute_feedback, feedback_fingerprints, FeedbackError, FeedbackOutcome, FeedbackProblem,
+    FeedbackWitness, VerificationPoint,
 };
-use crate::develop_plc_output_plan::{ExpectedBit, S7Write};
+use crate::develop_plc_output_plan::{check_torque_input_string_headers, ExpectedBit, S7Write};
 use crate::develop_plc_result;
 use crate::develop_plc_standby::Standby;
-use crate::develop_plc_trigger_input::ObservedWorkorder;
+use crate::develop_plc_trigger_input::{ObservedWorkorder, TriggerReader};
 use crate::develop_resident_actor::{ResidentSource, MAX_RECORDINGS};
 use crate::develop_station_plan::{
     StationOutput, StationPlan, StationPlanSet, StationRunPlan, StationSelection,
@@ -33,7 +33,7 @@ use crate::plc_transport::PlcTransport;
 use crate::runtime_resources::{Lease, RuntimeResources, Work};
 use jingchen_backend::develop_goldens::DevelopGoldens;
 use jingchen_backend::plc_trigger::{
-    DetectedTrigger, Observation, ResetOutcome, Resolution, Submission,
+    DetectedTrigger, Observation, ResetOutcome, Resolution, Submission, TriggerId,
 };
 use jingchen_backend::wav_validation::WavEncoding;
 use serde_json::Value;
@@ -310,6 +310,7 @@ impl PreparedArm {
                 closing,
                 Arc::clone(&start),
                 initial_limits,
+                plan.output().map(|output| Arc::new(output.plan().clone())),
                 waiting_finish_clear,
                 move |io, reader, start, stop| {
                     let _devices = &devices;
@@ -363,8 +364,7 @@ impl PreparedArm {
                             "录音请求未获明确接纳，保留原 PLC 触发".into(),
                         ));
                     }
-                    let observed = reader
-                        .read_workorder(io, trigger.id)
+                    let observed = read_trigger_workorder(reader, io, &trigger_plan, trigger.id)
                         .map_err(|detail| ("CAPTURE_PLC_WORKORDER", detail));
                     let resolved = observed.and_then(|observed| {
                         trigger_plan
@@ -418,7 +418,11 @@ impl PreparedArm {
                         let reset = reader
                             .tracker_mut()
                             .try_reset(trigger.id, || {
-                                match send_reset(journal, io, output, checkpoint, trigger, stop) {
+                                match send_reset(
+                                    journal, io, output,
+                                    (checkpoint.run_id(), checkpoint.source_evidence()),
+                                    trigger, stop,
+                                ) {
                                     Ok(()) => ResetOutcome::Confirmed,
                                     Err(error) => {
                                         detail = Some(error);
@@ -496,6 +500,21 @@ impl PreparedArm {
             _devices: self._devices,
         })
     }
+}
+
+fn read_trigger_workorder(
+    reader: &mut TriggerReader,
+    io: &mut impl PlcTransport,
+    plan: &StationPlan,
+    trigger: TriggerId,
+) -> std::result::Result<ObservedWorkorder, String> {
+    // Workorder resolution can write a matching torque rule before reset.
+    if let Some(output) = plan.output() {
+        output.plan().check_input_string_headers(io)?;
+    } else {
+        check_torque_input_string_headers(plan.plc(), io)?;
+    }
+    reader.read_workorder(io, trigger)
 }
 
 fn wait_for_checkpoint<'a>(
@@ -613,19 +632,29 @@ fn wait_for_finish_clear_before_reset<T: PlcTransport>(
     waiting_finish_clear: &AtomicBool,
 ) -> std::result::Result<bool, StationError> {
     let _clear_wait = ClearFinishWaitOnExit(waiting_finish_clear);
-    if awaiting_finish_clear.is_none() {
+    let Some(finish) = *awaiting_finish_clear else {
         return Ok(true);
-    }
+    };
     let deadline = Instant::now() + timeout;
+    let timed_out = || StationError::Fault("等待 PLC 复位完成位超时，保留本次启动信号".into());
     loop {
         if stop.load(Ordering::Acquire) {
             return Ok(false);
         }
-        if !finish_still_high(awaiting_finish_clear, io)? || Instant::now() >= deadline {
+        if Instant::now() >= deadline {
+            return Err(timed_out());
+        }
+        let still_high = read_finish_high(finish, io)?;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(timed_out());
+        }
+        if !still_high {
+            *awaiting_finish_clear = None;
             return Ok(true);
         }
         waiting_finish_clear.store(true, Ordering::Release);
-        thread::park_timeout(Duration::from_millis(5));
+        thread::park_timeout(remaining.min(Duration::from_millis(5)));
     }
 }
 
@@ -636,17 +665,21 @@ fn finish_still_high(
     let Some(finish) = *awaiting_finish_clear else {
         return Ok(false);
     };
+    let high = read_finish_high(finish, io)?;
+    if !high {
+        *awaiting_finish_clear = None;
+    }
+    Ok(high)
+}
+
+fn read_finish_high(finish: ExpectedBit, io: &mut impl PlcTransport) -> std::result::Result<bool, StationError> {
     let bytes = io
         .read_bytes(finish.db, finish.byte, 1)
         .map_err(StationError::Disconnected)?;
     let [value] = bytes.as_slice() else {
         return Err(StationError::Disconnected("PLC 完成位读回长度不一致".into()));
     };
-    let high = *value & (1 << finish.bit) != 0;
-    if !high {
-        *awaiting_finish_clear = None;
-    }
-    Ok(high)
+    Ok(*value & (1 << finish.bit) != 0)
 }
 
 fn before_writes_bits(
@@ -732,8 +765,8 @@ fn confirm_result<T: PlcTransport>(
                     .revalidate(canceled.clone())
                     .map_err(|(_, detail)| detail)
             }
-            // Finish=true was already read back immediately after writing it; a fast PLC
-            // may acknowledge and clear Finish=false right away, so verify Testing=false remains low.
+            // The Finish write was acknowledged; a fast PLC may already have
+            // cleared it. Verify that Testing remains low.
             VerificationPoint::AfterReadback => {
                 verify_bits(io, &plan.expected_after_completion()[1..])
             }
@@ -759,21 +792,22 @@ fn send_reset<T: PlcTransport>(
     journal: &mut PlcEffectJournal,
     io: &mut T,
     output: &StationOutput,
-    checkpoint: &PlcCaptureCheckpoint,
+    source: (&str, [u8; 32]),
     trigger: DetectedTrigger,
     stop: &AtomicBool,
 ) -> std::result::Result<(), String> {
     let plan = output.plan();
     let writes = plan.reset_writes();
-    let intent = reset_intent(output, checkpoint, trigger, &writes)?;
+    let intent = reset_intent(output, source, trigger, &writes)?;
+    let (run_id, source_evidence_sha256) = source;
     let regenerated = plan.reset_writes();
     let witness = FeedbackWitness {
         endpoint: plc_endpoint(output),
         kind: EffectKind::Reset,
         trigger,
-        run_id: checkpoint.run_id(),
+        run_id,
         protocol_revision: output.revision(),
-        source_evidence_sha256: checkpoint.source_evidence(),
+        source_evidence_sha256,
         layout_sha256: output.layout_fingerprint(),
         regenerated_writes: &regenerated,
     };
@@ -788,10 +822,9 @@ fn send_reset<T: PlcTransport>(
                 if stop.load(Ordering::Acquire) {
                     return Err("工位已停止".into());
                 }
-                plan.check_string_headers(io)?;
-                verify_bits(io, &plan.expected_before_reset())
+                plan.check_string_headers(io)
             }
-            VerificationPoint::AfterReadback => verify_bits(io, &plan.expected_after_reset()),
+            VerificationPoint::AfterReadback => verify_bits(io, &plan.expected_after_reset()[..2]),
         },
     )
 }
@@ -805,45 +838,60 @@ fn send_effect<T: PlcTransport>(
     verify: impl FnMut(VerificationPoint, &mut T) -> std::result::Result<(), String>,
 ) -> std::result::Result<(), String> {
     let result = execute_feedback(journal, io, intent, writes, witness, verify);
-    let AttemptStatus { observation, .. } = match result {
-        Ok(
-            FeedbackOutcome::Existing(status)
-            | FeedbackOutcome::Attempted {
-                status,
-                problem: None,
-            },
-        ) => status,
-        Ok(FeedbackOutcome::Attempted {
-            problem: Some(problem),
-            ..
-        }) => return Err(format!("PLC 写入结果待核对 ({problem:?})")),
-        Err(FeedbackError::ReceiptPending { completed, error }) => {
+    let (status, problem) = match result {
+        Ok(FeedbackOutcome::Existing(status)) => (status, None),
+        Ok(FeedbackOutcome::Attempted { status, problem }) => (status, problem),
+        Err(FeedbackError::ReceiptPending { completed, error }) => (
             journal.record(&completed).map_err(|retry| {
-                format!("PLC 写入已结束，持久回执待核对。原登记 {error}，再次核对 {retry}")
-            })?
-        }
+                format!("PLC 写入结果待核对：无法保存持久回执。原登记 {error}，再次核对 {retry}")
+            })?,
+            None,
+        ),
         Err(FeedbackError::Journal(error)) => return Err(error.to_string()),
         Err(error) => return Err(format!("PLC 写入凭据未确认 ({error:?})")),
     };
-    if matches!(observation, WriteObservation::ConfirmedReadback(_)) {
-        Ok(())
-    } else {
-        Err("PLC 写入没有完整读回确认".into())
+    let problem = problem.map(|problem| match problem {
+        FeedbackProblem::HeldCycle { point, detail } => match point {
+            VerificationPoint::BeforeWrites => format!("写入前工位状态核验失败：{detail}"),
+            VerificationPoint::AfterReadback => format!("读回后工位状态核验失败：{detail}"),
+        },
+        FeedbackProblem::StringHeader { field, detail } => {
+            format!("字段 {field:?} 的字符串头核验失败：{detail}")
+        }
+        FeedbackProblem::Write { field, detail } => format!("字段 {field:?} 写入失败：{detail}"),
+        FeedbackProblem::Readback { field, detail } => {
+            format!("字段 {field:?} 读回核验失败：{detail}")
+        }
+    });
+    match status.observation {
+        WriteObservation::ConfirmedReadback(_) => Ok(()),
+        WriteObservation::ProvenUnsent(RefusalReason::PreconditionsChanged) => Err(format!(
+            "PLC 写入前校验未通过（未发送写入）：{}",
+            problem.as_deref().unwrap_or("日志已记录本次写入未发送")
+        )),
+        WriteObservation::ProvenUnsent(RefusalReason::TransportProvenUnsent) => Err(format!(
+            "PLC 拒绝写入（未生效）：{}",
+            problem.as_deref().unwrap_or("日志已记录本次写入未生效")
+        )),
+        WriteObservation::OutcomeUnknown => Err(format!(
+            "PLC 写入结果待核对：{}",
+            problem.as_deref().unwrap_or("PLC 写入没有完整确认")
+        )),
     }
 }
 
 fn reset_intent(
     output: &StationOutput,
-    checkpoint: &PlcCaptureCheckpoint,
+    (run_id, source_evidence_sha256): (&str, [u8; 32]),
     trigger: DetectedTrigger,
     writes: &[S7Write],
 ) -> std::result::Result<PlcEffectIntent, String> {
     effect_intent(
         output,
         EffectKind::Reset,
-        checkpoint.run_id(),
+        run_id,
         trigger,
-        checkpoint.source_evidence(),
+        source_evidence_sha256,
         writes,
     )
 }
@@ -1219,7 +1267,7 @@ mod tests {
                 assert!(checkpoint.frames() < target);
                 let output = &outputs[&selection.config_id];
                 let intent =
-                    reset_intent(output, checkpoint, *event, &output.plan().reset_writes())
+                    reset_intent(output, (checkpoint.run_id(), checkpoint.source_evidence()), *event, &output.plan().reset_writes())
                         .unwrap();
                 let reset = journal
                     .inspect(&intent)
@@ -1394,6 +1442,76 @@ mod tests {
         }
     }
 
+    #[test]
+    fn trigger_workorder_blocks_torque_writeback_when_live_model_overlaps_torque() {
+        use crate::develop_plc_contracts::tests::protocol_fixture;
+        use jingchen_backend::{audio_generation::ActiveAudioGeneration, qpc_alignment::QpcClock};
+
+        struct WorkorderIo {
+            memory: MockOverlapIo,
+            writes: Vec<(u32, Vec<u8>)>,
+        }
+
+        impl PlcTransport for WorkorderIo {
+            fn read_bytes(&mut self, db: u16, start: u32, len: usize) -> std::result::Result<Vec<u8>, String> {
+                assert_eq!(db, 7);
+                self.memory.read_bytes(db, start, len)
+            }
+            fn write_bytes(&mut self, db: u16, start: u32, data: &[u8]) -> std::result::Result<(), String> {
+                self.writes.push((start, data.to_vec()));
+                self.memory.write_bytes(db, start, data)
+            }
+            fn write_bit(&mut self, _: u16, _: u32, _: u8, _: bool) -> std::result::Result<(), String> {
+                panic!("workorder must not write handshake bits");
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let conn = protocol_fixture(dir.path(), &[(1, 11, 7)]);
+        conn.execute_batch(
+            "UPDATE plc_field_offset_table SET product_model_offset='160.0' WHERE plc_id=11;
+             CREATE TABLE plc_torque_config_table(plc_id INTEGER, torque_offset TEXT, enabled INTEGER);
+             INSERT INTO plc_torque_config_table VALUES(11,'200',1);
+             CREATE TABLE torque_rule_table(id INTEGER PRIMARY KEY, rule_type TEXT, match_value TEXT, torque_value REAL);
+             INSERT INTO torque_rule_table VALUES(1,'model','M-100',18.5);",
+        ).unwrap();
+        let clock = QpcClock::new().unwrap();
+        let audio = ActiveAudioGeneration::new(0);
+        audio.publish(NonZeroU64::new(1).unwrap()).unwrap();
+
+        for output_contract in [Some(loopback_output_contract()), None] {
+            let plans = StationPlanSet::load(&conn, &dir.path().join("develop_cpal_bindings.db"), &[StationSelection {
+                config_id: 1, expected_generation: Some(None), output_contract,
+            }]).unwrap();
+            let station = &plans.stations()[0];
+            assert_eq!(station.plc().torque_offset(), Some(200));
+            for (model_capacity, overlaps) in [(254, true), (37, false)] {
+                let mut reader = TriggerReader::new(station.plc().clone(), 1).unwrap();
+                let mut io = WorkorderIo {
+                    memory: MockOverlapIo { db_bytes: [(8, 15), (160, model_capacity), (161, 5)].into() },
+                    writes: Vec::new(),
+                };
+                for (index, byte) in b"M-100".iter().enumerate() {
+                    io.memory.db_bytes.insert(162 + index as u32, *byte);
+                }
+                reader.poll_start(&mut io, &audio, &clock).unwrap();
+                io.memory.db_bytes.insert(0, 1 << 2);
+                let Observation::Detected(trigger) = reader.poll_start(&mut io, &audio, &clock).unwrap().observation else {
+                    panic!("expected a rising PLC Start edge");
+                };
+                let order = read_trigger_workorder(&mut reader, &mut io, station, trigger.id);
+                if overlaps {
+                    assert!(io.writes.is_empty(), "must not write torque into any live input string");
+                    let detail = order.unwrap_err();
+                    assert!(detail.contains("InputModel") && detail.contains("扭矩"), "{detail}");
+                } else {
+                    assert_eq!(order.unwrap().torque, Some(18.5));
+                    assert_eq!(io.writes, [(200, 18.5_f32.to_be_bytes().to_vec())]);
+                }
+            }
+        }
+    }
+
     fn fixture_output_plan() -> crate::develop_plc_output_plan::FrozenPlcOutput {
         let mut db = Connection::open_in_memory().unwrap();
         db.execute_batch(
@@ -1427,6 +1545,79 @@ mod tests {
         ).unwrap();
         tx.commit().unwrap();
         output_plan
+    }
+
+    #[test]
+    fn reset_accepts_stale_finish_already_low_start_and_tia_input_headers() {
+        use crate::develop_plc_contracts::tests::protocol_fixture;
+        use crate::plc_transport::PlcWriteError;
+
+        struct ResetIo {
+            inner: MockOverlapIo,
+            refused: bool,
+        }
+        impl PlcTransport for ResetIo {
+            fn read_bytes(&mut self, db: u16, byte: u32, len: usize) -> std::result::Result<Vec<u8>, String> {
+                self.inner.read_bytes(db, byte, len)
+            }
+            fn write_bytes(&mut self, db: u16, byte: u32, bytes: &[u8]) -> std::result::Result<(), String> {
+                self.inner.write_bytes(db, byte, bytes)
+            }
+            fn write_bit(&mut self, db: u16, byte: u32, bit: u8, value: bool) -> std::result::Result<(), String> {
+                self.inner.write_bit(db, byte, bit, value)
+            }
+            fn write_bit_confirmed(&mut self, db: u16, byte: u32, bit: u8, value: bool) -> std::result::Result<(), PlcWriteError> {
+                if self.refused {
+                    return Err(PlcWriteError::Refused("S7 0x05".into()));
+                }
+                self.write_bit(db, byte, bit, value).map_err(PlcWriteError::Uncertain)
+            }
+        }
+        use jingchen_backend::{plc_trigger::TriggerId, qpc_alignment::TriggerQpc};
+
+        let data = tempfile::tempdir().unwrap();
+        let conn = protocol_fixture(data.path(), &[(1, 11, 7)]);
+        // The TIA Portal model string has room for its entire live capacity.
+        conn.execute("UPDATE plc_field_offset_table SET product_model_offset='160.0'", []).unwrap();
+        let mut contract = loopback_output_contract();
+        contract.declared.input_sn_capacity = Some(16);
+        let stations = StationPlanSet::load(&conn, &data.path().join("develop_cpal_bindings.db"), &[StationSelection {
+            config_id: 1, expected_generation: Some(None), output_contract: Some(contract),
+        }]).unwrap();
+        let output = stations.stations()[0].output().unwrap();
+        let start = 1 << 2;
+        let testing = 1 << 3;
+        let finish = 1 << 4;
+        let mut journal = PlcEffectJournal::initialize(data.path()).unwrap();
+        for (sequence, before, should_stop, refused) in [
+            (1, start | finish, false, false), (2, 0, false, false),
+            (3, start, true, false), (4, start, false, true),
+        ] {
+            let mut io = ResetIo {
+                inner: MockOverlapIo { db_bytes: [(0, before), (8, 15), (160, 254), (112, 15)].into() },
+                refused,
+            };
+            let trigger = DetectedTrigger {
+                id: TriggerId { generation: 1, sequence },
+                observed: TriggerQpc::new(10, 1000).unwrap(),
+                audio_generation: NonZeroU64::new(1),
+            };
+            let run_id = format!("b319cbd8-29a0-485b-a184-{sequence:012}");
+            let result = send_reset(&mut journal, &mut io, output, (&run_id, [13; 32]), trigger, &AtomicBool::new(should_stop));
+            if should_stop {
+                assert!(result.unwrap_err().starts_with("PLC 写入前校验未通过（未发送写入）："));
+                assert_eq!(io.inner.db_bytes[&0], before);
+            } else if refused {
+                let detail = result.unwrap_err();
+                assert!(detail.starts_with("PLC 拒绝写入（未生效）："), "{detail}");
+                assert!(detail.contains("S7 0x05"));
+                assert_eq!(io.inner.db_bytes[&0], before);
+            } else {
+                result.unwrap();
+                assert_eq!(io.inner.db_bytes[&0], (before & finish) | testing);
+            }
+            assert!(!journal.has_any_unresolved().unwrap());
+        }
     }
 
     #[test]
@@ -1574,6 +1765,81 @@ mod tests {
         fn write_bit(&mut self, db: u16, start: u32, bit: u8, value: bool) -> std::result::Result<(), String> {
             self.inner.write_bit(db, start, bit, value)
         }
+    }
+
+    #[test]
+    fn finish_high_at_deadline_prevents_reset_and_preserves_start() {
+        let plan = fixture_output_plan();
+        let original = [(0, 0b0000_0101)].into(); // Start=1, Testing=0, Finish=1
+        let mut io = MockOverlapIo { db_bytes: original };
+        let finish = plan.expected_after_completion()[0];
+        let mut awaiting = Some(finish);
+        let waiting = AtomicBool::new(false);
+        let result = wait_for_finish_clear_before_reset(
+            &mut awaiting, &mut io, &AtomicBool::new(false), Duration::from_millis(10), &waiting,
+        );
+        // Exercise the same readiness gate as the station reset path.
+        if matches!(result, Ok(true)) {
+            io.write_bit(7, 0, 1, true).unwrap();
+            io.write_bit(7, 0, 0, false).unwrap();
+        }
+        assert_eq!(io.db_bytes[&0], 0b0000_0101, "Start must remain high");
+        assert!(matches!(result, Err(StationError::Fault(detail)) if detail == "等待 PLC 复位完成位超时，保留本次启动信号"));
+        assert_eq!(awaiting, Some(finish));
+        assert!(!waiting.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn finish_low_arriving_after_deadline_prevents_reset_and_preserves_start() {
+        struct DelayedFinishIo {
+            inner: MockOverlapIo,
+            delay: Duration,
+            reads: usize,
+            writes: usize,
+        }
+
+        impl PlcTransport for DelayedFinishIo {
+            fn read_bytes(&mut self, db: u16, byte: u32, len: usize) -> std::result::Result<Vec<u8>, String> {
+                assert_eq!((db, byte, len), (7, 0, 1));
+                self.reads += 1;
+                thread::sleep(self.delay);
+                // The PLC clears Finish while the host is waiting for the read.
+                *self.inner.db_bytes.get_mut(&byte).unwrap() &= !(1 << 2);
+                self.inner.read_bytes(db, byte, len)
+            }
+            fn write_bytes(&mut self, db: u16, byte: u32, data: &[u8]) -> std::result::Result<(), String> {
+                self.writes += 1;
+                self.inner.write_bytes(db, byte, data)
+            }
+            fn write_bit(&mut self, db: u16, byte: u32, bit: u8, value: bool) -> std::result::Result<(), String> {
+                self.writes += 1;
+                self.inner.write_bit(db, byte, bit, value)
+            }
+        }
+
+        let finish = fixture_output_plan().expected_after_completion()[0];
+        let mut awaiting = Some(finish);
+        let waiting = AtomicBool::new(false);
+        let timeout = Duration::from_millis(150);
+        let mut io = DelayedFinishIo {
+            inner: MockOverlapIo { db_bytes: [(0, 0b0000_0101)].into() },
+            delay: timeout + Duration::from_millis(10),
+            reads: 0,
+            writes: 0,
+        };
+        let result = wait_for_finish_clear_before_reset(
+            &mut awaiting, &mut io, &AtomicBool::new(false), timeout, &waiting,
+        );
+        if matches!(result, Ok(true)) {
+            io.write_bit(7, 0, 1, true).unwrap();
+            io.write_bit(7, 0, 0, false).unwrap();
+        }
+        assert_eq!(io.reads, 1, "must exercise the delayed PLC read");
+        assert_eq!(io.writes, 0);
+        assert_eq!(io.inner.db_bytes[&0], 1, "Finish cleared but Start must stay high");
+        assert!(matches!(result, Err(StationError::Fault(detail)) if detail == "等待 PLC 复位完成位超时，保留本次启动信号"));
+        assert_eq!(awaiting, Some(finish));
+        assert!(!waiting.load(Ordering::Acquire));
     }
 
     #[test]

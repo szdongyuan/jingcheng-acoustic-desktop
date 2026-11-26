@@ -9,7 +9,7 @@ const React = require(react);
 const { JSDOM } = require('jsdom');
 
 const { act, createElement: h } = React;
-let server, App, ConfigsPage, DevicesPage, DevelopPlcProductionControls, DevelopArchive, DevelopOfflineImport, DevelopPlcCommissioning;
+let server, App, ConfigsPage, DevicesPage, DevelopPlcProductionControls, DevelopArchive, DevelopOfflineImport, DevelopPlcCommissioning, useDevelopPlayback;
 
 before(async () => {
   const { createServer } = await import('vite');
@@ -17,6 +17,7 @@ before(async () => {
   ({ default: App, ConfigsPage, DevicesPage } = await server.ssrLoadModule('/src/App.tsx'));
   ({ DevelopPlcProductionControls } = await server.ssrLoadModule('/src/DevelopPlcProductionControls.tsx'));
   ({ DevelopArchive } = await server.ssrLoadModule('/src/DevelopArchive.tsx'));
+  ({ useDevelopPlayback } = await server.ssrLoadModule('/src/developPlayback.tsx'));
   ({ DevelopOfflineImport } = await server.ssrLoadModule('/src/DevelopOfflineImport.tsx'));
   ({ DevelopPlcCommissioning } = await server.ssrLoadModule('/src/DevelopPlcCommissioning.tsx'));
 });
@@ -91,9 +92,11 @@ const blockedFactory = (detail = null) => ({ ...armed, can_disarm: false,
 
 async function login(doc, role) {
   await field(doc.querySelector('.login-card select'), role);
-  await field(doc.querySelector('[autocomplete="username"]'), '测试用户');
-  await field(doc.querySelector('[autocomplete="current-password"]'), '密码');
-  await submit(doc.querySelector('.login-card'));
+  if (role !== '操作员') {
+    await field(doc.querySelector('[autocomplete="username"]'), '测试用户');
+    await field(doc.querySelector('[autocomplete="current-password"]'), '密码');
+  }
+  await click(doc.querySelector('.login-submit'));
 }
 
 function appBackend(handle, capabilities) {
@@ -393,32 +396,43 @@ const row = index => ({ run_id: uuid(index), config_id: '7', sn: `样品-${index
   state: 'SUCCEEDED', judgment: 'PASS', judgment_source: 'AUTOMATIC', fault_label: null, fault_type: null, ingress_kind: 'CAPTURED',
   causal_revision: '2', manual_judgment_revision: null, latest_successful_attempt: null,
   audio: { audio_id: uuid(100 + index), source_kind: 'CAPTURED_AUDIO', container_format: 'WAV_PCM', sample_rate_hz: 48000, channel_count: 2 } });
-const lockBanner = '当前 PLC 产线待命中：查询、历史分析复核、导出和修改故障类型可正常使用；导入音频分析、录音回放和删除记录需先断开检测连接。';
-const deleteTitle = 'PLC 检测连接待命中，请先断开检测连接后再删除记录';
-const playbackTitle = 'PLC 检测连接待命中，请先断开检测连接后再回放录音';
 const importTitle = 'PLC 检测连接待命中，请先断开检测连接后再导入音频';
 const noop = () => {};
 const playback = { state: { target: null, phase: 'idle' }, play: () => assert.fail('unexpected playback start'), release: noop };
-const archive = (factoryLocked, overrides) => h(DevelopArchive, { supported: true, available: true, exportSupported: true,
+const archive = overrides => h(DevelopArchive, { supported: true, available: true, exportSupported: true,
   importSupported: true, importPreviewSupported: true, deleteSupported: true, faultTypesSupported: true, playback,
-  onExportingChange: noop, onImportDialogChange: noop, factoryLocked, ...overrides });
+  onExportingChange: noop, onImportDialogChange: noop, ...overrides });
+const playbackOwner = {};
+function ArchiveWithPlayback(props) {
+  return archive({ ...props, playback: useDevelopPlayback(playbackOwner, true) });
+}
 
-test('armed archive keeps queries, paging, selection and export usable; disarm preserves query and page', async () => {
+function playbackBackend(starts) {
+  let playback;
+  return (method, params) => {
+    if (method === 'develop.playback_start') {
+      starts.push(params);
+      playback = { ...params, playback_id: String(starts.length) };
+      return playback;
+    }
+    if (method === 'develop.playback_status') return { ...playback, phase: 'completed' };
+    return unexpected(method);
+  };
+}
+
+test('archive keeps queries, paging, selection and export usable', async () => {
   const first = row(1), second = row(2);
   const imported = { ...row(3), ingress_kind: 'IMPORTED', audio: { ...row(3).audio, source_kind: 'IMPORTED_SOURCE' } };
   const cursor = { accepted_at: first.accepted_at, run_id: first.run_id };
   const queries = [], exports = [];
-  await mount(archive(true), { invoke: async (method, request) => {
+  await mount(archive(), { invoke: async (method, request) => {
     assert.equal(method, 'runs.archive');
     queries.push(request);
     if (request.limit === 101) return { available: true, entries: [first, second, imported], next_cursor: null };
     return request.cursor ? { available: true, entries: [second, imported], next_cursor: null }
       : { available: true, entries: [first], next_cursor: cursor };
-  }, exportDevelopRunAudio: async request => { exports.push(request); return ok({ cancelled: false }); } }, async (doc, render) => {
-    const banner = () => byId(doc, 'archive-factory-lock-banner');
-    assert.ok(banner(), 'missing archive lock banner');
-    assert.equal(banner().getAttribute('role'), 'status');
-    assert.equal(banner().textContent, lockBanner);
+  }, exportDevelopRunAudio: async request => { exports.push(request); return ok({ cancelled: false }); } }, async doc => {
+    assert.equal(byId(doc, 'archive-factory-lock-banner'), null);
     const model = doc.querySelector('[aria-label="产品型号"]');
     const size = doc.querySelector('[aria-label="每页"]');
     assert.equal(model.disabled, false);
@@ -436,10 +450,10 @@ test('armed archive keeps queries, paging, selection and export usable; disarm p
     assert.equal(check.checked, true);
     assert.equal(control(doc, '批量修改故障类型').disabled, false);
     assert.equal(doc.querySelector(`[aria-label="修改故障类型 ${first.run_id}"]`).disabled, false);
-    for (const [label, title] of [['导入音频分析', importTitle], ['回放', playbackTitle], ['删除', deleteTitle], ['批量删除', deleteTitle]]) {
+    for (const label of ['导入音频分析', '回放', '删除', '批量删除']) {
       const button = control(doc, label);
-      assert.equal(button.disabled, true, label);
-      assert.equal(button.title, title);
+      assert.equal(button.disabled, false, label);
+      assert.equal(button.title, '');
     }
     await click(control(doc, '导出'));
     assert.deepEqual(exports, [{ run_id: first.run_id, audio_id: first.audio.audio_id }]);
@@ -449,29 +463,27 @@ test('armed archive keeps queries, paging, selection and export usable; disarm p
     assert.equal(control(doc, '查看分析结果').disabled, false);
     assert.equal(queries.at(-1).filters.model_exact, 'DX-2');
     assert.deepEqual(queries.at(-1).cursor, cursor);
-    const reads = queries.length;
-    await render(archive(false));
-    assert.equal(banner(), null);
     assert.equal(model.value, 'DX-2');
     assert.equal(size.value, '20');
     assert.match(doc.querySelector('.develop-management-pagination').textContent, /第 2 页/);
-    assert.equal(queries.length, reads);
     for (const label of ['导入音频分析', '回放', '删除', '批量删除']) assert.equal(control(doc, label).disabled, false, label);
   });
 });
 
-test('armed history review still navigates and saves fault types, but cannot initiate playback', async () => {
+test('history review stays usable during capture but pauses playback', async () => {
   const fixture = require('./fixtures/develop-historical-dashboard.json');
   let rows = [1, 2].map(index => ({ ...row(index), config_id: fixture.config_id, causal_revision: fixture.causal_revision,
     manual_judgment_revision: fixture.manual_judgment_revision,
     latest_successful_attempt: { attempt_id: fixture.latest_successful_attempt_id, audio_matches_run: true } }));
-  const reads = [], writes = [];
+  const reads = [], writes = [], starts = [];
+  const invokePlayback = playbackBackend(starts);
   const types = ['良品', '轴承异响'];
   const target = ({ run_id, state, causal_revision, manual_judgment_revision, judgment, judgment_source, fault_type }) => ({
     run_id, state, causal_revision, manual_judgment_revision, judgment, judgment_source, fault_type, revision: 'a'.repeat(64), fault_types: types,
   });
-  await mount(archive(true), { invoke: async (method, params) => {
+  await mount(h(ArchiveWithPlayback), { invoke: async (method, params) => {
     if (method === 'runs.archive') return { available: true, entries: rows, next_cursor: null };
+    if (method.startsWith('develop.playback_')) return invokePlayback(method, params);
     assert.equal(method, 'runs.historical_dashboard');
     reads.push(params.run_id);
     return { ...fixture, run_id: params.run_id, manual_judgment_revision: params.expected.manual_judgment_revision };
@@ -481,12 +493,18 @@ test('armed history review still navigates and saves fault types, but cannot ini
     writes.push(params);
     rows = [{ ...rows[0], fault_type: '轴承异响', fault_label: '轴承异响', judgment: 'FAIL', judgment_source: 'MANUAL', manual_judgment_revision: '9' }, rows[1]];
     return ok({ outcome: 'committed', updated: 1, targets: [target(rows[0])] });
-  } }, async doc => {
+  } }, async (doc, render) => {
     await click(control(doc, '查看分析结果'));
     const play = control(dialog(doc), '播放录音');
-    assert.ok(play.disabled);
-    assert.equal(play.closest('[title]')?.title, playbackTitle);
-    assert.ok(dialog(doc).querySelector('[aria-label="回放声道"]').disabled);
+    const channels = dialog(doc).querySelector('[aria-label="回放声道"]');
+    assert.equal(play.disabled, false);
+    assert.equal(channels.disabled, false);
+    await render(h(ArchiveWithPlayback, { captureActive: true }));
+    assert.equal(play.disabled, true);
+    assert.equal(channels.disabled, true);
+    assert.equal(play.closest('[title]')?.title, '当前正在录音，录音结束后可回放录音');
+    await click(play);
+    assert.deepEqual(starts, []);
     await click(control(dialog(doc), '下一条'));
     assert.match(dialog(doc).textContent, /样品-2/);
     assert.deepEqual(reads.slice(0, 2), [rows[0].run_id, rows[1].run_id]);
@@ -496,51 +514,203 @@ test('armed history review still navigates and saves fault types, but cannot ini
     await click(control(doc.querySelector('[aria-label="选择本条故障类型"]'), '轴承异响'));
     assert.deepEqual(writes, [{ targets: [{ run_id: rows[0].run_id, revision: 'a'.repeat(64) }], fault_type: '轴承异响' }]);
     assert.match(dialog(doc).textContent, /故障类型：轴承异响/);
+    await render(h(ArchiveWithPlayback));
+    assert.equal(play.disabled, false);
+    await field(channels, '1');
+    await click(play);
+    assert.deepEqual(starts, [{ run_id: rows[0].run_id, audio_id: rows[0].audio.audio_id, channel_indices: [1] }]);
+    assert.match(dialog(doc).textContent, /播放结束/);
   });
 });
 
-test('arming while the dedicated playback dialog is open blocks playback without closing it', async () => {
-  await mount(archive(false), { invoke: async method => {
-    assert.equal(method, 'runs.archive');
-    return { available: true, entries: [row(1)], next_cursor: null };
+test('capture disables playback in an already open dedicated dialog without closing it', async () => {
+  const run = row(1);
+  const starts = [];
+  const invokePlayback = playbackBackend(starts);
+  await mount(h(ArchiveWithPlayback), { invoke: async (method, params) => {
+    if (method === 'runs.archive') return { available: true, entries: [run], next_cursor: null };
+    return invokePlayback(method, params);
   } }, async (doc, render) => {
     await click(control(doc, '回放'));
-    assert.equal(control(dialog(doc), '播放录音').disabled, false);
-    await render(archive(true));
     const play = control(dialog(doc), '播放录音');
-    assert.ok(play.disabled);
-    assert.equal(play.closest('[title]')?.title, playbackTitle);
+    assert.equal(play.disabled, false);
+    for (const props of [{ captureActive: true }, { available: false }]) {
+      await render(h(ArchiveWithPlayback, props));
+      assert.match(dialog(doc).textContent, /录音回放/);
+      assert.equal(play.disabled, true);
+      await click(play);
+      assert.deepEqual(starts, []);
+    }
+    await render(h(ArchiveWithPlayback));
+    assert.equal(play.disabled, false);
+    await click(play);
+    assert.deepEqual(starts, [{ run_id: run.run_id, audio_id: run.audio.audio_id }]);
     await click(control(dialog(doc), '关闭'));
   });
 });
 
-test('arming while delete confirmation is open prevents submitting deletion', async () => {
-  const mutations = [];
-  await mount(archive(false), { invoke: async (method, params) => {
-    if (method === 'runs.archive') return { available: true, entries: [row(1)], next_cursor: null };
-    mutations.push([method, params]);
+const deleteReport = overrides => ({ deleted_run_ids: [], partial_run_ids: [], rejected_run_ids: [], not_found_run_ids: [],
+  unattempted_run_ids: [], restart_required: false, items: [], ...overrides });
+
+test('App keeps archive reads usable and guards mutations during PLC capture without disarming', async () => {
+  const first = row(1), second = row(2);
+  const cursor = { accepted_at: first.accepted_at, run_id: first.run_id };
+  const capturing = { ...armed, can_disarm: false, stations: [{ ...armed.stations[0], run_id: uuid(10), run_phase: 'capturing' }] };
+  let snapshot = armed;
+  let firstDeleted = false;
+  const queries = [], mutations = [], exports = [];
+  await mount(h(App), { invoke: appBackend((method, params) => {
+    if (method === 'develop.factory_status') return snapshot;
+    if (method === 'runs.archive') {
+      queries.push(params);
+      return { available: true, entries: params.cursor || firstDeleted ? [second] : [first], next_cursor: params.cursor || firstDeleted ? null : cursor };
+    }
+    if (method === 'runs.archive_delete') {
+      mutations.push(params);
+      firstDeleted = true;
+      return deleteReport({ deleted_run_ids: [first.run_id] });
+    }
     return unexpected(method);
-  } }, async (doc, render) => {
-    await click(control(doc, '删除'));
-    assert.equal(control(dialog(doc), '确认永久删除').disabled, false);
-    await render(archive(true));
+  }, { develop_run_archive: true, develop_run_audio_export: true, develop_run_delete: true,
+    develop_offline_import: true, develop_playback: true, develop_archive_fault_types: true }),
+    exportDevelopRunAudio: async request => { exports.push(request); return ok({ cancelled: false }); },
+  }, async (doc, _render, tick) => {
+    await login(doc, '工程师');
+    const disarm = () => byId(doc, 'topbar-factory-disarm');
+    assert.ok(disarm(), 'PLC should be armed before opening the archive');
+    await click(control(doc.querySelector('nav'), '数据管理'));
+    const archivePanel = doc.querySelector('.develop-archive');
+    const captureTitles = { 导入音频分析: '导入音频', 回放: '回放录音', 删除: '删除记录', 批量删除: '删除记录' };
+    const actions = Object.keys(captureTitles);
+    await click(control(archivePanel, '选当前页'));
+    for (const action of actions) assert.equal(control(archivePanel, action).disabled, false, action);
+    const table = archivePanel.querySelector('table');
+    const selected = table.querySelector('input[name="archive-run"]');
+    assert.match(table.textContent, /样品-1/);
+    assert.equal(selected.checked, true);
+    await click(control(archivePanel, '删除'));
     const confirm = control(dialog(doc), '确认永久删除');
-    assert.ok(confirm.disabled);
-    assert.ok(dialog(doc).textContent.includes(`${deleteTitle}。`));
-    assert.equal(confirm.title, deleteTitle);
-    await click(confirm);
-    assert.deepEqual(mutations, []);
-    assert.ok(confirm.form, 'delete confirmation must guard form submission as well as button clicks');
+    assert.equal(confirm.disabled, false);
+
+    snapshot = capturing;
+    await tick();
+    assert.equal(disarm().disabled, true);
     await submit(confirm.form);
-    assert.equal(doc.querySelector('.develop-archive [role="alert"]').textContent, `!${deleteTitle}。`);
-    assert.deepEqual(mutations, []);
+    assert.deepEqual(mutations, [], 'confirm form must reject a submission made after capture started');
+    assert.equal(confirm.disabled, true);
+    assert.equal(confirm.title, '当前正在录音，录音结束后可删除记录');
+    assert.equal(dialog(doc).querySelector('.disabled-hint[role="status"]')?.textContent, '当前正在录音，录音结束后可继续删除。');
     await click(control(dialog(doc), '取消'));
-    assert.equal(dialog(doc), null);
+
+    for (const [action, title] of Object.entries(captureTitles)) {
+      const button = control(archivePanel, action);
+      assert.equal(button.disabled, true, action);
+      assert.equal(button.title, `当前正在录音，录音结束后可${title}`);
+    }
+    assert.equal(queries.length, 1, 'entering capture should not reload the archive');
+    assert.ok(archivePanel.querySelector('table') === table, 'capture should not remount the table');
+    assert.match(table.textContent, /样品-1/);
+    assert.equal(selected.checked, true);
+    assert.equal(selected.disabled, false);
+    for (const action of ['查询', '下一页', '导出', '批量修改故障类型', '查看分析结果']) {
+      assert.equal(control(archivePanel, action).disabled, false, action);
+    }
+    await click(control(archivePanel, '导出'));
+    assert.deepEqual(exports, [{ run_id: first.run_id, audio_id: first.audio.audio_id }]);
+    await click(control(archivePanel, '查询'));
+    assert.equal(queries.length, 2, 'explicit queries still run during capture');
+    assert.equal(queries.at(-1).cursor, null);
+    await click(control(archivePanel, '下一页'));
+    assert.deepEqual(queries.at(-1).cursor, cursor);
+    assert.match(table.textContent, /样品-2/);
+    await click(control(archivePanel, '上一页'));
+    assert.match(table.textContent, /样品-1/);
+    const reads = queries.length;
+
+    snapshot = armed;
+    await tick();
+    assert.equal(disarm().disabled, false);
+    assert.equal(queries.length, reads, 'ending capture should not reload the archive');
+    for (const action of actions) assert.equal(control(archivePanel, action).disabled, false, action);
+    await click(control(archivePanel, '删除'));
+    await click(control(dialog(doc), '确认永久删除'));
+    assert.deepEqual(mutations, [{ run_ids: [first.run_id] }]);
+    assert.match(archivePanel.textContent, /已删除 1 条运行记录/);
   });
 });
 
+test('an open row delete confirmation rejects submission while the archive is unavailable', async () => {
+  const mutations = [];
+  const pending = Promise.withResolvers();
+  const run = row(1);
+  let rows = [run];
+  await mount(archive(), { invoke: async (method, params) => {
+    if (method === 'runs.archive') return { available: true, entries: rows, next_cursor: null };
+    assert.equal(method, 'runs.archive_delete');
+    mutations.push(params);
+    return pending.promise;
+  } }, async (doc, render) => {
+    await click(control(doc, '删除'));
+    const confirm = control(dialog(doc), '确认永久删除');
+    assert.equal(confirm.disabled, false);
+    await render(archive({ available: false }));
+    await submit(confirm.form);
+    assert.deepEqual(mutations, []);
+    assert.equal(confirm.disabled, true);
+    assert.equal(dialog(doc).querySelector('.disabled-hint[role="status"]')?.textContent, '当前后端暂不可用，请稍后再试。');
+    assert.equal(confirm.title, '');
+    await render(archive());
+    assert.equal(confirm.disabled, false);
+    assert.equal(dialog(doc).querySelector('.disabled-hint')?.textContent, undefined);
+    await click(confirm);
+    assert.equal(confirm.disabled, true);
+    await submit(confirm.form);
+    assert.deepEqual(mutations, [{ run_ids: [run.run_id] }]);
+    rows = [];
+    await act(async () => pending.resolve(deleteReport({ deleted_run_ids: [run.run_id] })));
+    assert.equal(dialog(doc), null);
+    assert.match(doc.querySelector('.develop-archive .success-banner').textContent, /已删除 1 条运行记录/);
+    assert.equal(doc.querySelector(`[aria-label="删除运行 ${run.run_id}"]`), null);
+  });
+});
+
+for (const commitFirst of [false, true]) {
+  test(`armed batch deletion reports capture preemption ${commitFirst ? 'after a commit' : 'without any commits'}`, async () => {
+    const first = row(1), second = row(2);
+    const mutations = [];
+    const pending = Promise.withResolvers();
+    let rows = [first, second];
+    const skipped = commitFirst ? [second.run_id] : [first.run_id, second.run_id];
+    await mount(archive(), { invoke: async (method, params) => {
+      if (method === 'runs.archive') return { available: true, entries: rows, next_cursor: null };
+      assert.equal(method, 'runs.archive_delete');
+      mutations.push(params);
+      return pending.promise;
+    } }, async (doc, render) => {
+      await click(control(doc, '选当前页'));
+      assert.equal(control(doc, '批量删除').disabled, false);
+      await click(control(doc, '批量删除'));
+      const confirm = control(dialog(doc), '确认永久删除');
+      assert.equal(confirm.disabled, false);
+      await click(confirm);
+      assert.deepEqual(mutations, [{ run_ids: [first.run_id, second.run_id] }]);
+      await render(archive({ available: false, captureActive: true }));
+      if (commitFirst) rows = [second];
+      await act(async () => pending.resolve(deleteReport({ deleted_run_ids: commitFirst ? [first.run_id] : [], unattempted_run_ids: skipped })));
+      assert.equal(dialog(doc), null);
+      await render(archive());
+      const report = doc.querySelector(commitFirst ? '.develop-archive .success-banner' : '.develop-archive [role="alert"]');
+      assert.ok(report, 'missing capture preemption report');
+      assert.ok(report.textContent.includes(`有 ${skipped.length} 条因正在录音暂未删除，请稍后重试`));
+      if (commitFirst) assert.match(report.textContent, /已删除 1 条运行记录/);
+      assert.deepEqual([...doc.querySelectorAll('input[name="archive-run"]:checked')].map(input => input.getAttribute('aria-label')),
+        skipped.map(id => `选择运行 ${id}`));
+    });
+  });
+}
+
 test('an unavailable archive reports capture or backend unavailability rather than standby', async () => {
-  await mount(archive(true, { available: false }), {}, async doc => {
+  await mount(archive({ available: false }), {}, async doc => {
     assert.equal(doc.querySelector('.develop-archive-empty').textContent, '当前录音正在进行或后端暂不可用。');
     assert.equal(byId(doc, 'archive-factory-lock-banner'), null);
   });
@@ -566,6 +736,64 @@ async function chooseImport(doc) {
   await field(dialog(doc).querySelector('select'), '7');
   await click(control(dialog(doc), '选择 WAV 文件'));
 }
+
+test('archive opens offline import and registers the picked WAV', async () => {
+  const saves = [];
+  const registered = { ...picked, phase: 'registered', receipt: {
+    run_id: picked.run_id, audio_id: picked.audio_id, save_job_id: picked.save_job_id, analysis_submitted: false,
+    registration: 'registered', sample_rate_hz: picked.sample_rate, channel_count: picked.wav_channels, frame_count: Number(picked.frames), warnings: [],
+  } };
+  let reads = 0;
+  const invokeImport = importBackend(params => { saves.push(params); return registered; }, () => registered);
+  await mount(archive(), { invoke: async (method, params) => {
+    if (method === 'runs.archive') { reads++; return { available: true, entries: [row(1)], next_cursor: null }; }
+    if (method === 'develop.import_audio_release') return { released: true };
+    return invokeImport(method, params);
+  } }, async doc => {
+    await chooseImport(doc);
+    const save = control(dialog(doc), '导入 WAV');
+    assert.equal(save.disabled, false);
+    await click(save);
+    assert.deepEqual(saves.map(params => params.source_token), [picked.source_token]);
+    assert.match(dialog(doc).textContent, /录音已保存，待分析/);
+    assert.equal(reads, 2, 'refresh archive after registration');
+  });
+});
+
+test('archive capture blocks new WAV imports without blocking readback or release', async () => {
+  const selected = { ...picked, phase: 'selected' };
+  const saves = [], reads = [], releases = [];
+  const invokeImport = importBackend(params => { saves.push(params); return selected; }, params => { reads.push(params); return selected; });
+  await mount(archive(), { invoke: async (method, params) => {
+    if (method === 'runs.archive') return { available: true, entries: [], next_cursor: null };
+    if (method === 'develop.import_audio_release') { releases.push(params); return { ...selected, released: true }; }
+    return invokeImport(method, params);
+  } }, async (doc, render) => {
+    await chooseImport(doc);
+    const save = control(dialog(doc), '导入 WAV');
+    assert.equal(save.disabled, false);
+    await render(archive({ captureActive: true }));
+    assert.equal(control(dialog(doc), '更换 WAV 文件').disabled, true);
+    assert.equal(save.disabled, true);
+    await submit(save.form);
+    assert.deepEqual(saves, []);
+    await render(archive());
+    await click(save);
+    assert.equal(saves.length, 1);
+    const token = { source_token: picked.source_token };
+    assert.deepEqual(reads, [token]);
+
+    await render(archive({ captureActive: true }));
+    const readback = readbackButton(doc);
+    const discard = control(dialog(doc), '放弃本次选择');
+    assert.equal(readback.disabled, false);
+    assert.equal(discard.disabled, false);
+    await click(readback);
+    assert.deepEqual(reads, [token, token]);
+    await click(discard);
+    assert.deepEqual(releases, [token]);
+  });
+});
 
 test('offline import disables open-modal mutations and manual readback during the PLC lock', async () => {
   const selected = { ...picked, phase: 'selected' };
@@ -698,6 +926,43 @@ test('editable PLC protocol requires result SN capacity of at least 15 and an in
     await preview(15, 15);
     assert.deepEqual(drafts, [protocol(15, 15)]);
     assert.match(modal.querySelector('[aria-label="工位预览"]').textContent, /结果 SN 15/);
+  });
+});
+
+test('commissioning displays and edits a stored registry larger than the arm group', async () => {
+  const document = protocol(15, 15, true);
+  const [station] = document.stations;
+  document.stations = Array.from({ length: 256 }, (_, index) => ({
+    ...station, config_id: String(index + 1), plc_id: String(index + 10 + (index < 7 ? 1 : 0)),
+    config_generation: (index + 1).toString(16).padStart(32, '0'),
+    protocol_reference: 'Site protocol '.repeat(6) + 'v5 rev',
+    error_encoding: { kind: 's7_string', capacity: 8 },
+  }));
+  let draft;
+  await mount(commissioning(), { invoke: async (method, params) => {
+    if (method === 'develop.factory_protocol_draft') {
+      draft = params.document;
+      throw new Error('fixture ends after draft submission');
+    }
+    assert.equal(method, 'develop.factory_protocol_status');
+    return { installed: true, path: 'develop_plc_protocols.json', sha256: 'a'.repeat(64), document };
+  } }, async doc => {
+    await click(control(doc, '现场 PLC 协议'));
+    const modal = dialog(doc);
+    const registered = modal.querySelector('[aria-label="已登记的工位"]');
+    assert.ok(registered);
+    assert.match(registered.textContent, /配置 8 · PLC 17/);
+    assert.match(registered.textContent, /配置 256 · PLC 265/);
+    await click(control(modal, '更新现场协议'));
+    const editor = modal.querySelector('textarea');
+    const source = editor.value;
+    assert.equal(editor.maxLength, 512 * 1024);
+    assert.ok(Buffer.byteLength(source) > 128 * 1024 && Buffer.byteLength(source) <= 512 * 1024,
+      'the full pretty-printed document must fit the draft input');
+    const editable = JSON.parse(source);
+    assert.deepEqual(editable.stations, document.stations.map(({ layout_sha256, ...wire }) => wire));
+    await click(control(modal, '生成只读预览'));
+    assert.deepEqual(draft, editable);
   });
 });
 
