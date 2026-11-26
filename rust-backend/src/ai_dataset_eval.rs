@@ -432,6 +432,7 @@ impl ScanFiles {
         logical: &Path,
         directory: &LockedDirectory,
         is_root: bool,
+        in_recognized_subtree: bool,
         label: Option<Label>,
         cancelled: &impl Fn() -> bool,
     ) -> Result<()> {
@@ -453,16 +454,24 @@ impl ScanFiles {
                 if temporary {
                     continue;
                 }
-                let label = if hidden {
-                    None
-                } else if is_root {
+                let label = if is_root {
                     Label::from_directory(&name)
                 } else {
                     label
                 };
+                // Hidden directories suppress samples without leaving the label subtree.
+                let in_recognized_subtree = in_recognized_subtree || label.is_some();
+                let label = label.filter(|_| !hidden);
                 let path = logical.join(name);
                 let child = LockedDirectory::open(&path).map_err(io_error)?;
-                self.walk(&path, &child, false, label, cancelled)?;
+                self.walk(
+                    &path,
+                    &child,
+                    false,
+                    in_recognized_subtree,
+                    label,
+                    cancelled,
+                )?;
             } else if meta.is_file() {
                 let wav = has_extension(Path::new(&name), "wav");
                 if let Some(label) = label.filter(|_| wav && !hidden && !temporary) {
@@ -477,7 +486,7 @@ impl ScanFiles {
                         .entry((logical.to_owned(), label))
                         .or_default()
                         .push(name);
-                } else if !temporary || (label.is_some() && !wav) {
+                } else if !temporary || (in_recognized_subtree && !wav) {
                     self.ignored_files += 1;
                 }
             }
@@ -501,7 +510,7 @@ pub(crate) fn scan_dataset(
     check_cancel(cancelled)?;
     let directory = LockedDirectory::open(dataset_dir).map_err(invalid)?;
     let mut found = ScanFiles::default();
-    found.walk(dataset_dir, &directory, true, None, cancelled)?;
+    found.walk(dataset_dir, &directory, true, false, None, cancelled)?;
     let mut summary = ScanSummary {
         ignored_files: found.ignored_files,
         ..Default::default()
@@ -1928,6 +1937,34 @@ mod tests {
         f.pcm("OK/~$pending.wav", 1, 8_000, &[1]);
         let scan = f.scan(false);
         assert_eq!(scan.summary.ignored_files, 2);
+        assert_eq!(scan.summary.corrupt_files, 0);
+        assert_eq!(scan.samples.len(), 1);
+        assert_eq!(scan.samples[0].name, "a.wav");
+
+        fs::write(f.path("OK/hidden/scratch.tmp"), []).unwrap();
+        fs::write(f.path("OK/hidden/nested/~$pending.txt"), []).unwrap();
+        f.pcm("OK/hidden/nested/excluded.wav", 1, 8_000, &[1]);
+        fs::write(f.path("notes/hidden/scratch.tmp"), []).unwrap();
+        for directory in ["OK/hidden", "notes/hidden"] {
+            let path = f.dataset.join(directory).components().collect::<PathBuf>();
+            let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+            // The NUL-terminated path remains valid through the call.
+            let result = unsafe {
+                windows_sys::Win32::Storage::FileSystem::SetFileAttributesW(
+                    wide.as_ptr(),
+                    FILE_ATTRIBUTE_HIDDEN,
+                )
+            };
+            assert_ne!(
+                result,
+                0,
+                "{}: {}",
+                path.display(),
+                io::Error::last_os_error()
+            );
+        }
+        let scan = f.scan(false);
+        assert_eq!(scan.summary.ignored_files, 5);
         assert_eq!(scan.summary.corrupt_files, 0);
         assert_eq!(scan.samples.len(), 1);
         assert_eq!(scan.samples[0].name, "a.wav");
