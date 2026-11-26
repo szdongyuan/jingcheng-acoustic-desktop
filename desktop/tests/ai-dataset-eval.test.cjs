@@ -528,6 +528,45 @@ for (const retry of [false, true]) {
   });
 }
 
+test('lost fresh start ACK reuses the confirmed scan for CSV and Retry Failed without re-reading it', async () => {
+  let latest = { job_id: null, phase: 'idle' };
+  const finishedRows = rows.map(row => row.status === 'pending' ? { ...row, status: 'ok', raw_passed: false, duration_ms: 1000 } : row);
+  await mount(async ({ doc, open, click, button, calls, waitFor }) => {
+    await open();
+    await click('选择测试集目录并扫描');
+    assert.equal(button(startLabel).disabled, false);
+    const previewReads = calls.filter(([m]) => m === 'scan_rows').length;
+    await click(startLabel);
+    await waitFor(() => doc.querySelector('#evalPopulated'));
+    assert.equal(button('⬇ 导出明细 CSV').disabled, false);
+    assert.equal(button('重试失败项').disabled, false);
+    assert.equal(calls.filter(([m]) => m === 'scan_status').length, 1);
+    assert.equal(calls.filter(([m]) => m === 'scan_rows').length, previewReads);
+    await click('⬇ 导出明细 CSV');
+    assert.deepEqual(calls.find(([m]) => m === 'save_csv')[1], { job_id: 'job_b', threshold: .65, exclude_notlabel: false });
+    await click('重试失败项');
+    assert.deepEqual(calls.filter(([m]) => m === 'start').map(([, p]) => p), [
+      { scan_id: 'scan-1' }, { scan_id: 'scan-1', retry_failed_from_job_id: 'job_b' },
+    ]);
+  }, { rpc(method, params, fallback) {
+    if (method === 'status') return latest;
+    if (method === 'scan_status' && latest.job_id !== null) return failure('BACKEND_BUSY', '暂时无法读取扫描状态');
+    if (method === 'start') {
+      if (params.retry_failed_from_job_id) {
+        latest = status({ job_id: 'job_retry', phase: 'running', failed_samples: 0, succeeded_samples: 7 });
+        return { job_id: latest.job_id, phase: latest.phase, default_threshold: latest.default_threshold };
+      }
+      latest = status({ job_id: 'job_b', completed_samples: 8, succeeded_samples: 7, pending_samples: 0 });
+      return failure('TIMEOUT', '启动回执超时', true);
+    }
+    if (method === 'results') return paged(params.job_id === 'job_retry'
+      ? finishedRows.map(row => row.status === 'failed' ? { ...row, status: 'pending', message: null, duration_ms: null } : row)
+      : finishedRows, params.offset);
+    if (method === 'save_csv') return { canceled: true };
+    return fallback(method, params);
+  } });
+});
+
 test('lost start ACK with no new job keeps the earlier results and its manual threshold', async () => {
   await mount(async ({ doc, open, click, field, input, calls, waitFor }) => {
     await open();

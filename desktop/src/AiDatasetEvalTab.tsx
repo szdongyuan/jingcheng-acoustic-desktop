@@ -18,7 +18,7 @@ type ScanRequest = { id: string; generation: number; restore: boolean };
 type ScanRows<T> = { page: EvalPage<T>; previous: number[] };
 type Preview = { samples: ScanRows<ScanSample>; warnings: ScanRows<DiagnosticRow> };
 type PreviewWarning = { message: string; page?: { kind: keyof Preview; next: boolean } };
-type StartIntent = { kind: 'fresh' | 'retry'; sourceJobId: string | null; scanId: string };
+type StartIntent = { kind: 'fresh' | 'retry'; sourceJobId: string | null; expectedScan: ScanSnapshot };
 type JobRequest = { id?: string; restore: boolean; start?: StartIntent };
 type SubTab = 'eval' | 'stft' | 'export';
 const initialSetup: Setup = { toolchain_id: '', config_id: '', first_channel_only: false, exclude_notlabel: false, dataset_dir: '' };
@@ -195,10 +195,15 @@ export function AiDatasetEvalTab({ canDatasetEval, captureActive }: { canDataset
           finishedPrefix = [];
           lastCompleted = 0;
           setResults([]); setFinalResults(false); setCancelJobId(null);
-          if (intent?.kind !== 'retry' || intent.sourceJobId !== previousId || intent.scanId !== raw.scan_id) setOverride(null);
+          const expectedScan = intent?.expectedScan;
+          const matchesStart = expectedScan?.scan_id === raw.scan_id;
+          if (intent?.kind !== 'retry' || intent.sourceJobId !== previousId || !matchesStart) setOverride(null);
           setFilter('misclassified'); setSelectedSampleId(null); setSubTab('eval');
           if (intent) setActionError('');
-          if (attach) {
+          if (matchesStart) {
+            // The ready snapshot was already verified; keep the current setup and preview intact.
+            setJobScan(expectedScan);
+          } else if (attach) {
             const generation = invalidateScan();
             setJobScan(null); setScanning(true); setScanRequest({ id: raw.scan_id, generation, restore: true });
           }
@@ -386,7 +391,7 @@ export function AiDatasetEvalTab({ canDatasetEval, captureActive }: { canDataset
     if (!canStart || !scan || (retry && job?.scan_id !== scan.scan_id)) return;
     void perform('start', async active => {
       // Bind the intent to the readback started by this request, not to the previous job's poller.
-      const intent: StartIntent = { kind: retry ? 'retry' : 'fresh', sourceJobId: job?.job_id ?? null, scanId: scan.scan_id };
+      const intent: StartIntent = { kind: retry ? 'retry' : 'fresh', sourceJobId: job?.job_id ?? null, expectedScan: scan };
       const params = retry ? { scan_id: scan.scan_id, retry_failed_from_job_id: intent.sourceJobId } : { scan_id: scan.scan_id };
       try {
         const reply = record(await rpc('ai.dataset_eval_start', params));
@@ -394,7 +399,6 @@ export function AiDatasetEvalTab({ canDatasetEval, captureActive }: { canDataset
         if (!isId(reply?.job_id) || reply.job_id === intent.sourceJobId || reply.phase !== 'running' || (reply.default_threshold !== null && !isProbability(reply.default_threshold))) {
           throw Object.assign(invalidReply(), { requestMayHaveBeenSent: true });
         }
-        setJobScan(scan);
         checkStart({ id: reply.job_id, restore: false, start: intent });
       } catch (error) {
         if (!active()) return;
