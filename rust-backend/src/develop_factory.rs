@@ -617,22 +617,28 @@ fn wait_for_finish_clear_before_reset<T: PlcTransport>(
     waiting_finish_clear: &AtomicBool,
 ) -> std::result::Result<bool, StationError> {
     let _clear_wait = ClearFinishWaitOnExit(waiting_finish_clear);
-    if awaiting_finish_clear.is_none() {
+    let Some(finish) = *awaiting_finish_clear else {
         return Ok(true);
-    }
+    };
     let deadline = Instant::now() + timeout;
+    let timed_out = || StationError::Fault("等待 PLC 复位完成位超时，保留本次启动信号".into());
     loop {
         if stop.load(Ordering::Acquire) {
             return Ok(false);
         }
         if Instant::now() >= deadline {
-            return Err(StationError::Fault("等待 PLC 复位完成位超时，保留本次启动信号".into()));
+            return Err(timed_out());
         }
-        if !finish_still_high(awaiting_finish_clear, io)? {
+        let still_high = read_finish_high(finish, io)?;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(timed_out());
+        }
+        if !still_high {
+            *awaiting_finish_clear = None;
             return Ok(true);
         }
         waiting_finish_clear.store(true, Ordering::Release);
-        let remaining = deadline.saturating_duration_since(Instant::now());
         thread::park_timeout(remaining.min(Duration::from_millis(5)));
     }
 }
@@ -644,17 +650,21 @@ fn finish_still_high(
     let Some(finish) = *awaiting_finish_clear else {
         return Ok(false);
     };
+    let high = read_finish_high(finish, io)?;
+    if !high {
+        *awaiting_finish_clear = None;
+    }
+    Ok(high)
+}
+
+fn read_finish_high(finish: ExpectedBit, io: &mut impl PlcTransport) -> std::result::Result<bool, StationError> {
     let bytes = io
         .read_bytes(finish.db, finish.byte, 1)
         .map_err(StationError::Disconnected)?;
     let [value] = bytes.as_slice() else {
         return Err(StationError::Disconnected("PLC 完成位读回长度不一致".into()));
     };
-    let high = *value & (1 << finish.bit) != 0;
-    if !high {
-        *awaiting_finish_clear = None;
-    }
-    Ok(high)
+    Ok(*value & (1 << finish.bit) != 0)
 }
 
 fn before_writes_bits(
@@ -1687,6 +1697,59 @@ mod tests {
             io.write_bit(7, 0, 0, false).unwrap();
         }
         assert_eq!(io.db_bytes[&0], 0b0000_0101, "Start must remain high");
+        assert!(matches!(result, Err(StationError::Fault(detail)) if detail == "等待 PLC 复位完成位超时，保留本次启动信号"));
+        assert_eq!(awaiting, Some(finish));
+        assert!(!waiting.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn finish_low_arriving_after_deadline_prevents_reset_and_preserves_start() {
+        struct DelayedFinishIo {
+            inner: MockOverlapIo,
+            delay: Duration,
+            reads: usize,
+            writes: usize,
+        }
+
+        impl PlcTransport for DelayedFinishIo {
+            fn read_bytes(&mut self, db: u16, byte: u32, len: usize) -> std::result::Result<Vec<u8>, String> {
+                assert_eq!((db, byte, len), (7, 0, 1));
+                self.reads += 1;
+                thread::sleep(self.delay);
+                // The PLC clears Finish while the host is waiting for the read.
+                *self.inner.db_bytes.get_mut(&byte).unwrap() &= !(1 << 2);
+                self.inner.read_bytes(db, byte, len)
+            }
+            fn write_bytes(&mut self, db: u16, byte: u32, data: &[u8]) -> std::result::Result<(), String> {
+                self.writes += 1;
+                self.inner.write_bytes(db, byte, data)
+            }
+            fn write_bit(&mut self, db: u16, byte: u32, bit: u8, value: bool) -> std::result::Result<(), String> {
+                self.writes += 1;
+                self.inner.write_bit(db, byte, bit, value)
+            }
+        }
+
+        let finish = fixture_output_plan().expected_after_completion()[0];
+        let mut awaiting = Some(finish);
+        let waiting = AtomicBool::new(false);
+        let timeout = Duration::from_millis(150);
+        let mut io = DelayedFinishIo {
+            inner: MockOverlapIo { db_bytes: [(0, 0b0000_0101)].into() },
+            delay: timeout + Duration::from_millis(10),
+            reads: 0,
+            writes: 0,
+        };
+        let result = wait_for_finish_clear_before_reset(
+            &mut awaiting, &mut io, &AtomicBool::new(false), timeout, &waiting,
+        );
+        if matches!(result, Ok(true)) {
+            io.write_bit(7, 0, 1, true).unwrap();
+            io.write_bit(7, 0, 0, false).unwrap();
+        }
+        assert_eq!(io.reads, 1, "must exercise the delayed PLC read");
+        assert_eq!(io.writes, 0);
+        assert_eq!(io.inner.db_bytes[&0], 1, "Finish cleared but Start must stay high");
         assert!(matches!(result, Err(StationError::Fault(detail)) if detail == "等待 PLC 复位完成位超时，保留本次启动信号"));
         assert_eq!(awaiting, Some(finish));
         assert!(!waiting.load(Ordering::Acquire));
