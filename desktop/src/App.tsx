@@ -600,7 +600,7 @@ function App() {
         ? <footer className="industrial-statusbar" aria-label="系统状态栏">
           <div className="industrial-statusbar-group">
             <span className="industrial-statusbar-item"><span className={`dot ${status?.database?.ready ? 'green' : 'red'}`} />{status?.database?.ready ? '配置与运行库就绪' : '数据库异常'}</span>
-            <span className="industrial-statusbar-item"><span className={`dot ${developFactory?.view.snapshot?.armId != null ? 'blue' : 'amber'}`} />{developFactory ? `PLC：${developFactory.label}` : 'PLC 生产触发：待命'}</span>
+            <span className="industrial-statusbar-item"><span className={`dot ${developFactory?.view.snapshot?.armId != null ? 'blue' : 'amber'}`} />{developFactory ? `PLC：${developFactory.label}` : 'PLC：未连接'}</span>
             {developFactory?.view.snapshot?.liveMonitor?.enabled && <span className="industrial-statusbar-item" data-testid="develop-monitor-statusbar"
               title={developFactory.view.snapshot.liveMonitor.error || developFactory.view.snapshot.liveMonitor.output_device || '实时监听'}>
               <span className={`dot ${developFactory.view.snapshot.liveMonitor.error ? 'red' : developFactory.view.snapshot.liveMonitor.active ? 'green' : 'amber'}`} />
@@ -704,9 +704,9 @@ export function LegacyTopbar({ user, page, status, factory, developFactory, proc
       {factoryControls && factoryView && <>
         {snapshot?.armId != null && <button type="button" className="secondary compact" data-testid="topbar-factory-disarm"
           disabled={!controlsEnabled || !factoryView.confirmed || factoryView.command || !snapshot.canDisarm}
-          title={!snapshot.canDisarm ? (waitingForFinish ? '等待 PLC 复位完成位，完成后可断开检测连接。'
-            : '录音、分析或结果回传结束后可断开检测连接。') : undefined}
-          onClick={factoryControls.disarm}>断开检测连接</button>}
+          title={!snapshot.canDisarm ? (waitingForFinish ? '等待 PLC 复位完成位，完成后可断开连接。'
+            : '录音、分析或结果回传结束后可断开连接。') : undefined}
+          onClick={factoryControls.disarm}>断开连接</button>}
         {canRecheck && <button type="button" className="secondary compact" data-testid="topbar-factory-recheck"
           disabled={!controlsEnabled} onClick={() => void factoryControls.refresh()}>核对 PLC 状态</button>}
         {plcNote && <span className="topbar-plc-note" role={!showFinishNote && factoryView.commandError ? 'alert' : 'status'} title={plcNote}>{plcNote}</span>}

@@ -157,7 +157,7 @@ for (const width of [1000, 1200]) {
       const heights = () => page.evaluate(() => Object.fromEntries(['.control-panel', '.legacy-topbar'].map(
         selector => [selector, document.querySelector(selector).getBoundingClientRect().height])));
       await expect(badge).toHaveText('待录音');
-      await expect(plc).toHaveText('PLC：未待命');
+      await expect(plc).toHaveText('PLC：未连接');
       await expect(selector).toBeDisabled();
       const baseline = await heights();
       const noJump = async state => expect(await heights(), `${state}: expected 0px height delta`).toEqual(baseline);
@@ -193,7 +193,7 @@ for (const width of [1000, 1200]) {
       await setReplies(app, factory({ ...armed, stations: [{ ...armed.stations[0], detail: waiting }] }));
       await expect(disarm).toBeDisabled();
       await expect(page.locator('.legacy-topbar .topbar-plc-note')).toHaveText(waiting);
-      await expect(plc).toHaveText('PLC：产线待命中');
+      await expect(plc).toHaveText('PLC：已连接');
       await noJump('Finish-wait');
 
       const error = (method, message) => ({ method, reply: { ok: false, error: { code: 'FIXTURE_READ_ERROR', message } } });

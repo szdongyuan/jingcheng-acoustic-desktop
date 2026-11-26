@@ -90,10 +90,10 @@ export function DevelopPlcProductionControls({ factory, configs, canConnect, can
     <div className="control-buttons">
       {connected
         ? <button type="button" className="secondary compact" disabled={!canDisconnect || !view.confirmed || view.command || !view.snapshot?.canDisarm}
-          onClick={disarm}>断开检测连接</button>
+          onClick={disarm}>断开连接</button>
         : <button type="button" className="primary compact" disabled={!canStart}
-          title="本组工位同时连接和断开。检测连接收到 PLC 启动信号后，会录音、分析并回传结果。"
-          onClick={() => arm(stations.map(station => station.config))}>连接所选工位</button>}
+          title="本组工位同时连接和断开。连接后收到 PLC 启动信号会自动录音、分析并回传结果。"
+          onClick={() => arm(stations.map(station => station.config))}>连接 PLC</button>}
       {!connected && canSyncLimits && stations.length > 0 && <button type="button" className="secondary compact"
         disabled={!mayCheck || syncing} onClick={() => void syncAllLimits()}>{syncing ? '正在下发限值…' : '下发限值'}</button>}
       {!view.confirmed && !view.command && view.statusError && <button type="button" className="secondary compact"

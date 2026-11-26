@@ -593,7 +593,9 @@ test('develop 全流程真实董源声卡双工位随机交替与扭矩/工艺PL
 
     await navigation.getByRole('button', { name: '硬件', exact: true }).click();
     await page.getByRole('menuitem', { name: 'PLC硬件', exact: true }).click();
-    const connectBtn = page.getByRole('button', { name: '连接所选工位', exact: true });
+    const production = page.locator('.develop-plc-production');
+    const connectBtn = production.getByRole('button', { name: '连接 PLC', exact: true });
+    const disconnectBtn = production.getByRole('button', { name: '断开连接', exact: true });
     await expect(connectBtn).toBeEnabled();
     await connectBtn.click();
     let lastFactory;
@@ -770,7 +772,7 @@ test('develop 全流程真实董源声卡双工位随机交替与扭矩/工艺PL
     // Phase B: Switch Config B to identical channels [0, 2] (vib=2), update protocol, re-arm & run back-to-back A->B.
     await navigation.getByRole('button', { name: '硬件', exact: true }).click();
     await page.getByRole('menuitem', { name: 'PLC硬件', exact: true }).click();
-    await page.getByRole('button', { name: '断开检测连接', exact: true }).click();
+    await disconnectBtn.click();
     await expect.poll(async () => (await rpc('develop.factory_status')).phase, { timeout: 25_000 }).toBe('idle');
 
     const bInSnap = await rpc('config.input_status', { config_id: '102' });
@@ -812,7 +814,7 @@ test('develop 全流程真实董源声卡双工位随机交替与扭矩/工艺PL
       },
     });
     await rpc('develop.factory_update_protocol', { document: updatedProto });
-    await page.getByRole('button', { name: '连接所选工位', exact: true }).click();
+    await connectBtn.click();
     await expect.poll(async () => (await rpc('develop.factory_status')).phase, { timeout: 25_000 }).toBe('armed');
 
     await fireTriggerBatch([0, 1], 'PB');
@@ -829,8 +831,8 @@ test('develop 全流程真实董源声卡双工位随机交替与扭矩/工艺PL
     expect(capAfterB.live_monitor).toMatchObject({ enabled: true, dropped_frames: 0, underruns: 0, error: null });
     await expect(page.getByTestId('develop-monitor-statusbar')).toBeVisible();
 
-    await expect(page.getByRole('button', { name: '断开检测连接', exact: true })).toBeEnabled({ timeout: 20_000 });
-    await page.getByRole('button', { name: '断开检测连接', exact: true }).click();
+    await expect(disconnectBtn).toBeEnabled({ timeout: 20_000 });
+    await disconnectBtn.click();
     await expect.poll(async () => (await rpc('develop.factory_status')).phase, { timeout: 25_000 }).toBe('idle');
 
     // Verify run_v2.db workorder torque values + sources AND runs.archive API payload for all automated runs.

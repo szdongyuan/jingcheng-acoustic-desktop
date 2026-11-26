@@ -54,6 +54,7 @@ async function withControls(invoke, run) {
       reconcile: () => React.act(async () => factory.reconcilePending([])),
       button: text => [...container.querySelectorAll('button')].find(button => button.textContent === text),
       text: () => container.textContent,
+      statusText: () => container.querySelector('[aria-label="PLC 工厂状态"]')?.textContent,
     });
   } finally {
     await React.act(async () => root.unmount());
@@ -76,9 +77,12 @@ for (const initial of [fault, idle]) {
         return new Promise(resolve => { finish = resolve; });
       }
       throw new Error(`unexpected RPC: ${method}`);
-    }, async ({ render, button, text, reconcile }) => {
+    }, async ({ render, button, text, statusText, reconcile }) => {
       await render(false, true);
-      if (initial.detail) assert.ok(text().includes(initial.detail));
+      if (initial.detail) {
+        assert.ok(text().includes(initial.detail));
+        assert.equal(statusText(), '连接异常');
+      }
       for (const row of pending) assert.ok(text().includes(`PLC ${row.plc_id} (${row.route})`));
       assert.equal(button(recovery), undefined);
 
@@ -96,6 +100,7 @@ for (const initial of [fault, idle]) {
       await React.act(async () => { confirm.click(); confirm.click(); });
       assert.deepEqual(calls, [{ expected_routes: pending.map(row => row.route) }]);
       assert.equal(button(recovery), undefined);
+      assert.equal(statusText(), '处理中');
       status = { ...idle, pending_receipts: [] };
       await React.act(async () => finish(status));
       assert.ok(!text().includes(fault.detail));
@@ -143,7 +148,7 @@ test('pending PLC routes become visible on status after disarm', async () => {
   }, async ({ render, refresh, button, text }) => {
     await render(true, true);
     assert.equal(button(recovery), undefined);
-    const disarm = button('断开检测连接');
+    const disarm = button('断开连接');
     assert.ok(disarm);
     await React.act(async () => disarm.click());
     assert.equal(button(recovery), undefined);

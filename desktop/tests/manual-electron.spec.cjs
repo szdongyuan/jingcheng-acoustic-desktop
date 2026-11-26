@@ -3398,7 +3398,7 @@ test('Electron 操作员导入 WAV，映射通道并重新分析临时结果', a
     const scoreSummary = dashboard.getByTestId('stft-score-summary');
     await expect(scoreSummary).toContainText('分析区间 STFT 评分');
     await expect(scoreSummary).toContainText('25% 分位数');
-    await expect(dashboard.getByTestId('stft-color-scale')).toContainText('固定色阶 -105 至 -5 dB');
+    await expect(dashboard.getByTestId('stft-color-scale')).toHaveCount(0);
     const checks = dashboard.getByRole('list', { name: '限值判定明细' });
     await expect(checks).toContainText(/CH6 \/ WAV 1 · 响度 · 合格/);
     await expect(checks).toContainText(/CH6 \/ WAV 1 · 平均响度 · 合格/);
@@ -3920,7 +3920,7 @@ test('Electron 董源录音验证实时预览、黄金样本限值与原 WAV', a
     await expect(dashboard).toContainText(/峰值响度.*sone/);
     const scoreSummary = dashboard.getByTestId('stft-score-summary');
     await expect(scoreSummary).toContainText('15% 分位数');
-    await expect(dashboard.getByTestId('stft-color-scale')).toContainText('固定色阶 -92 至 -2 dB');
+    await expect(dashboard.getByTestId('stft-color-scale')).toHaveCount(0);
     await expect(page.getByRole('button', { name: /手工合格/ })).toBeDisabled();
 
     const overview = dashboard.getByRole('img', { name: /全文件时频图/ });
@@ -4116,8 +4116,9 @@ test('Electron 新建董源配置并按物理通道保存和判定', async () =>
     await Promise.all([
       expect(spl).toHaveText(calibratedZReading, { timeout: 2_000 }),
       expect(liveLoudness).toHaveText(/^[\d.,]+ phon$/, { timeout: 2_000 }),
-      expect(page.getByTestId('stft-color-scale')).toContainText('固定色阶 -96 至 -3 相对 dB', { timeout: 2_000 }),
+      expect(page.getByRole('img', { name: /^实时时频图.*相对 dB/ })).toBeVisible({ timeout: 2_000 }),
     ]);
+    await expect(page.getByTestId('stft-color-scale')).toHaveCount(0);
     await expect(page.getByText('录音已入库', { exact: true })).toBeVisible({ timeout: 15_000 });
     await expect(page.getByText('已接收 144000 帧 · 已同步 144000 帧')).toBeVisible();
 
@@ -4159,7 +4160,7 @@ test('Electron 新建董源配置并按物理通道保存和判定', async () =>
     await expect(page.getByText('录音分析已完成', { exact: true })).toBeVisible({ timeout: 15_000 });
     await page.getByLabel('显示通道').selectOption('0');
     await expect(page.getByRole('img', { name: /频谱.*对数/ })).toBeVisible();
-    await expect(page.getByTestId('stft-color-scale')).toContainText('固定色阶 -96 至 -3 dB');
+    await expect(page.getByTestId('stft-color-scale')).toHaveCount(0);
     await expect(page.getByTestId('stft-score-summary')).toContainText('平均分');
     await expect(page.locator('.analysis-summary')).toContainText(/峰值响度.*phon/);
     await page.getByRole('button', { name: '显示响度', exact: true }).click();
