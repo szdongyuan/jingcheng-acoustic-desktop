@@ -2,7 +2,7 @@
 //! socket starts with a baseline. The capture supervisor receives the edge
 //! before this worker performs any workorder or storage operation.
 
-use crate::develop_plc_output_plan::{FrozenPlcOutput, S7Write};
+use crate::develop_plc_output_plan::{FrozenPlcOutput, S7Write, StringHeaderError};
 use crate::develop_plc_trigger_input::{
     FrozenPlcInput, PollFailure, StartObservation, TriggerReader,
 };
@@ -307,8 +307,14 @@ fn apply_initial_limits(
     output_plan: Option<&FrozenPlcOutput>,
     stop: &AtomicBool,
 ) -> Result<(), StationError> {
+    if writes.is_empty() {
+        return Ok(());
+    }
     if let Some(plan) = output_plan {
-        plan.check_input_string_headers(io).map_err(StationError::Fault)?;
+        plan.check_input_string_headers_typed(io).map_err(|error| match error {
+            StringHeaderError::Transport(detail) => StationError::Disconnected(detail),
+            StringHeaderError::Layout(detail) => StationError::Fault(detail),
+        })?;
     }
     for op in writes {
         if let S7Write::String {
@@ -478,15 +484,19 @@ mod tests {
         }
     }
 
+    #[derive(Default)]
     struct ScriptedLimitIo {
         headers: BTreeMap<(u32, usize), Vec<u8>>,
+        reads: Vec<(u16, u32, usize)>,
         writes: Vec<(u16, u32, Vec<u8>)>,
     }
 
     impl PlcTransport for ScriptedLimitIo {
         fn read_bytes(&mut self, db: u16, start: u32, len: usize) -> Result<Vec<u8>, String> {
             assert_eq!(db, 7);
-            self.headers.get(&(start, len)).cloned().ok_or_else(|| format!("unexpected header read {start}/{len}"))
+            self.reads.push((db, start, len));
+            self.headers.get(&(start, len)).cloned()
+                .ok_or_else(|| format!("transport read failed at {start}/{len}"))
         }
 
         fn write_bytes(&mut self, db: u16, start: u32, data: &[u8]) -> Result<(), String> {
@@ -495,7 +505,7 @@ mod tests {
         }
 
         fn write_bit(&mut self, _: u16, _: u32, _: u8, _: bool) -> Result<(), String> {
-            Ok(())
+            panic!("initial limits must not write handshake bits")
         }
     }
 
@@ -519,7 +529,7 @@ mod tests {
         let stop = AtomicBool::new(false);
         let mut wrong = ScriptedLimitIo {
             headers: [((160, 1), vec![12])].into(),
-            writes: Vec::new(),
+            ..ScriptedLimitIo::default()
         };
         assert!(matches!(
             apply_initial_limits(&mut wrong, &writes, None, &stop),
@@ -529,7 +539,7 @@ mod tests {
 
         let mut ok = ScriptedLimitIo {
             headers: [((160, 1), vec![36])].into(),
-            writes: Vec::new(),
+            ..ScriptedLimitIo::default()
         };
         apply_initial_limits(&mut ok, &writes, None, &stop).unwrap();
         assert_eq!(
@@ -541,8 +551,7 @@ mod tests {
         );
     }
 
-    #[test]
-    fn initial_limits_refuse_a_live_input_string_overlapping_a_limit_before_any_write() {
+    fn initial_limit_plan() -> (FrozenPlcOutput, [S7Write; 1]) {
         use crate::develop_plc_contracts::tests::protocol_fixture;
         use crate::develop_plc_output_plan::{DeclaredOutputContract, ErrorEncoding};
 
@@ -559,14 +568,49 @@ mod tests {
         let writes = [S7Write::Real32 {
             field: Field::SplLimitUp, db: 7, byte: 220, big_endian: 85.0_f32.to_be_bytes(),
         }];
+        (output, writes)
+    }
+
+    #[test]
+    fn initial_limits_skip_all_io_when_there_are_no_writes() {
+        let (output, _) = initial_limit_plan();
+        let mut io = ScriptedLimitIo::default();
+        let result = apply_initial_limits(&mut io, &[], Some(&output), &AtomicBool::new(false));
+        assert!(io.reads.is_empty());
+        assert!(io.writes.is_empty());
+        result.unwrap();
+    }
+
+    #[test]
+    fn initial_limits_treat_input_header_transport_error_as_a_disconnect() {
+        let (output, writes) = initial_limit_plan();
         let mut io = ScriptedLimitIo {
-            headers: [((8, 2), vec![15, 0]), ((160, 2), vec![254, 3])].into(),
-            writes: Vec::new(),
+            // SN succeeds; the subsequent model header read fails on the transport.
+            headers: [((8, 2), vec![15, 0])].into(),
+            ..ScriptedLimitIo::default()
+        };
+        let result = apply_initial_limits(&mut io, &writes, Some(&output), &AtomicBool::new(false));
+        assert_eq!(io.reads, [(7, 8, 2), (7, 160, 2)]);
+        assert!(io.writes.is_empty());
+        assert!(matches!(result, Err(StationError::Disconnected(detail))
+            if detail.contains("InputModel") && detail.contains("transport read failed at 160/2")));
+    }
+
+    #[test]
+    fn initial_limits_refuse_a_live_input_string_overlapping_a_limit_before_any_write() {
+        let (output, writes) = initial_limit_plan();
+        let mut io = ScriptedLimitIo {
+            headers: [((8, 2), vec![15, 0])].into(),
+            ..ScriptedLimitIo::default()
         };
         let stop = AtomicBool::new(false);
-        let result = apply_initial_limits(&mut io, &writes, Some(&output), &stop);
-        assert!(io.writes.is_empty(), "a rejected preflight must send no limits");
-        assert!(matches!(result, Err(StationError::Fault(detail)) if detail.contains("InputModel") && detail.contains("SplLimitUp")));
+        for (header, reason) in [(vec![36], "头长度不符"), (vec![254, 3], "SplLimitUp")] {
+            io.headers.insert((160, 2), header);
+            let result = apply_initial_limits(&mut io, &writes, Some(&output), &stop);
+            assert!(io.writes.is_empty(), "a rejected preflight must send no limits");
+            assert!(matches!(result, Err(StationError::Fault(detail))
+                if detail.contains("InputModel") && detail.contains(reason)));
+        }
 
         // A larger but non-overlapping input is fine. The preflight must not
         // require an output SN header when writing only a REAL limit.
