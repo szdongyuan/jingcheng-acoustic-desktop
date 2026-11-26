@@ -11,6 +11,8 @@ mod ai_runtime;
 #[cfg(windows)]
 mod ai_inference;
 #[cfg(windows)]
+mod ai_dataset_eval;
+#[cfg(windows)]
 mod capture_rpc;
 mod database;
 #[cfg(windows)]

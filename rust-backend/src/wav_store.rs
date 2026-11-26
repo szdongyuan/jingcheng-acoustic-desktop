@@ -149,7 +149,7 @@ impl WavSpec {
     }
 
     /// Header for an independent complete PCM16 file of exactly this geometry.
-    pub(crate) fn pcm16_finished_header(self) -> Result<Vec<u8>, String> {
+    pub fn pcm16_finished_header(self) -> Result<Vec<u8>, String> {
         self.validate_format(PayloadFormat::Pcm16)?;
         Ok(header(self, self.expected_frames, PayloadFormat::Pcm16))
     }
