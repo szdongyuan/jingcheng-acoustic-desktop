@@ -5,6 +5,7 @@
     allow(dead_code, reason = "The dataset RPC worker is wired in Task 2")
 )]
 
+use crate::csv_text::quoted_field;
 use fancy_regex::Regex;
 use jingchen_backend::{
     anchored_wav::AnchoredDirectory,
@@ -1416,10 +1417,6 @@ fn extract_original_wav(
     .map(|(name, ())| name)
 }
 
-fn csv_field(value: &Path) -> String {
-    format!("\"{}\"", value.to_string_lossy().replace('"', "\"\""))
-}
-
 pub(crate) fn export_error_audio(
     options: &ExportOptions<'_>,
     rows: &[ExportSample<'_>],
@@ -1514,8 +1511,8 @@ pub(crate) fn export_error_audio(
                                 .map_or_else(String::new, |v| v.to_string()),
                             options.threshold,
                             category,
-                            csv_field(source),
-                            csv_field(&output)
+                            quoted_field(&source.to_string_lossy()),
+                            quoted_field(&output.to_string_lossy())
                         ) {
                             report.errors.push(ExportError {
                                 path: csv_path.clone(),
@@ -2660,6 +2657,20 @@ mod tests {
         assert_eq!(report.copied_files, 0);
         assert_eq!(report.errors.len(), 1);
         assert!(!f.export.join("NG_to_OK/sample.wav").exists());
+    }
+
+    #[test]
+    fn summary_csv_path_fields_escape_both_formulas_and_embedded_quotes() {
+        for (value, expected) in [
+            ("  ＝cmd.wav", "\"'  ＝cmd.wav\""),
+            ("\tdata.wav", "\"'\tdata.wav\""),
+            ("\u{200b}@sum.wav", "\"'\u{200b}@sum.wav\""),
+            ("\u{feff}+1.wav", "\"'\u{feff}+1.wav\""),
+            ("=a,\"b\".wav", "\"'=a,\"\"b\"\".wav\""),
+            (r"OK_to_NG\=cmd.wav", r#""OK_to_NG\=cmd.wav""#),
+        ] {
+            assert_eq!(quoted_field(&Path::new(value).to_string_lossy()), expected);
+        }
     }
 
     #[test]

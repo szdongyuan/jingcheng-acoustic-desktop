@@ -15,6 +15,8 @@ mod ai_dataset_eval;
 #[cfg(windows)]
 mod ai_dataset_eval_rpc;
 #[cfg(windows)]
+mod csv_text;
+#[cfg(windows)]
 mod capture_rpc;
 mod database;
 #[cfg(windows)]
@@ -1088,6 +1090,18 @@ mod tests {
         let picker = reply();
         assert_eq!(picker["id"], 5);
         assert!(picker["result"]["ticket"].is_string(), "{picker}");
+
+        // Pending arm must reject dataset playback before resolving a sample or
+        // attempting to acquire the playback lease, even with a stale job ID.
+        writeln!(input, "{}", json!({"id":6,"method":"ai.dataset_eval_play_sample",
+            "params":{"job_id":"stale-job","sample_id":1,"channel_index":0}})).unwrap();
+        let play = reply();
+        assert_eq!(play["id"], 6);
+        assert_eq!(play["error"]["code"], "CAPTURE_BUSY", "{play}");
+        writeln!(input, "{}", json!({"id":7,"method":"ai.dataset_eval_playback_status"})).unwrap();
+        let playback = reply();
+        assert_eq!(playback["id"], 7);
+        assert_eq!(playback["result"]["phase"], "idle", "{playback}");
         drop(input);
         let deadline = Instant::now() + Duration::from_secs(5);
         let status = loop {
@@ -3030,13 +3044,14 @@ fn serve(
             let result = (|| {
                 ai_dataset_eval_rpc::authorize(backend.user.as_ref().map(|(_, role)| role.as_str()))?;
                 let epoch = session_epoch.ok_or(("UNAUTHENTICATED", "请先登录".into()))?;
+                let capture_busy = resources.capture_active() || resources.is_develop_armed() || develop_arming || factory.armed();
                 match method {
+                    "ai.dataset_eval_play_sample" if capture_busy => Err(("CAPTURE_BUSY", "当前正在录音或工位已布防".into())),
                     "ai.dataset_eval_play_sample" | "ai.dataset_eval_stop_playback" | "ai.dataset_eval_playback_status" => {
                         let sample = if method == "ai.dataset_eval_play_sample" { Some(dataset_eval.playback(&params)?) } else { None };
                         playback.call_dataset_sample(method, epoch, &params, sample, &resources, &output)
                     }
-                    _ => dataset_eval.call(method, &params, &backend.db_path, epoch,
-                        resources.capture_active() || resources.is_develop_armed() || develop_arming || factory.armed()),
+                    _ => dataset_eval.call(method, &params, &backend.db_path, epoch, capture_busy),
                 }
             })();
             let response = match result {

@@ -24,6 +24,7 @@ use crate::{
     ai_inference::legacy_decision,
     ai_package_files::ProgramSources,
     ai_runtime::{CommandSpec, ExecutionMode, Supervisor},
+    csv_text::quoted_field,
     database, positive_config_id,
 };
 
@@ -944,10 +945,6 @@ fn task_status<T>(key: &str, id: &str, outcome: Option<&EvalResult<T>>) -> Value
     json!({(key):id,"phase":phase,"fatal_error":error})
 }
 
-fn csv_field(value: &str) -> String {
-    format!("\"{}\"", value.replace('"', "\"\""))
-}
-
 fn write_detail_csv(
     job: &Job,
     target: &Path,
@@ -975,7 +972,7 @@ fn write_detail_csv(
             text,
             "{},{},{},{},{},{},{},{},{},{}\r\n",
             sample.sample_id,
-            csv_field(&sample.name),
+            quoted_field(&sample.name),
             key(json!(sample.true_label)),
             key(json!(row.status)),
             row.score.map_or_else(String::new, |n| n.to_string()),
@@ -984,7 +981,7 @@ fn write_detail_csv(
             threshold,
             key(json!(prediction)),
             key(json!(outcome)),
-            csv_field(row.message.as_deref().unwrap_or(""))
+            quoted_field(row.message.as_deref().unwrap_or(""))
         )
         .unwrap();
     }
@@ -1101,17 +1098,11 @@ fn run_batch(job: &Job, queue: Vec<usize>, control: &Control) -> RpcResult<()> {
             parse_response(&response, &request_id)
         }))
         .unwrap_or_else(|_| Err("样本推理异常退出".into()));
-        if let Some(dir) = dir {
-            if remove_work_dir(&dir.0).is_err() {
-                // A tool may still hold a specimen. Close its process tree
-                // before retrying removal; never publish a terminal state early.
-                supervisor.drain();
-            }
-            drop(dir);
-        }
+        // Record a successful response before cleanup can block. Cancellation
+        // can prevent a sample from finishing, but cannot erase its result.
         control.publish(|| {
             let mut state = job.state.lock().unwrap();
-            if control.cancelled() {
+            if result.is_err() && control.cancelled() {
                 return;
             }
             let duration_ms = Some(ms(started.elapsed()));
@@ -1142,6 +1133,14 @@ fn run_batch(job: &Job, queue: Vec<usize>, control: &Control) -> RpcResult<()> {
             state.attempted += 1;
             state.remaining -= 1;
         });
+        if let Some(dir) = dir {
+            if remove_work_dir(&dir.0).is_err() {
+                // A tool may still hold a specimen. Close its process tree
+                // before retrying removal; never publish a terminal state early.
+                supervisor.drain();
+            }
+            drop(dir);
+        }
     }
     Ok(())
 }
@@ -1318,6 +1317,10 @@ function Analyze($q, $dir) {
   if ($q.segments[0].segment_id -eq '3') { $result = @{ score = $null; ai_label = 'NG' } }
   if ($q.context.dataset_eval -ne $true -or $q.window_info.final_window_offset_ms -ne 5 -or $q.window_info.final_window_duration_ms -ne 20) { throw 'invalid request' }
   [IO.File]::WriteAllText($wav, 'the test child may alter the specimen')
+  if ((Test-Path 'slow-cleanup.flag') -and $q.segments[0].segment_id -eq '1') {
+    Set-Content -LiteralPath 'cleanup-ready.flag' -Value 'ready'
+    while (!(Test-Path 'cleanup-release.flag')) { Start-Sleep -Milliseconds 10 }
+  }
   return @{ protocol_version = 1; request_id = $q.request_id; ai_result = $result }
 }
 if ($args.Count -gt 0) {
@@ -1327,6 +1330,10 @@ if ($args.Count -gt 0) {
 } else {
   while ($null -ne ($line = [Console]::ReadLine())) {
     $m = $line | ConvertFrom-Json
+    if ((Test-Path 'formula-error.flag') -and $m.request.segments[0].segment_id -eq '5') {
+      [Console]::WriteLine((@{ message_type = 'error'; request_id = $m.request_id; error = '  =probe,"quoted"' } | ConvertTo-Json -Compress))
+      continue
+    }
     $r = Analyze $m.request $m.artifacts_dir
     [Console]::WriteLine((@{ message_type = 'result'; request_id = $m.request_id; response = $r } | ConvertTo-Json -Compress -Depth 14))
   }
@@ -1768,6 +1775,86 @@ if ($args.Count -gt 0) {
     }
 
     #[test]
+    fn cancelling_during_locked_sample_cleanup_preserves_the_successful_result() {
+        use std::os::windows::{
+            fs::OpenOptionsExt,
+            io::{AsRawHandle, FromRawHandle, OwnedHandle},
+        };
+        use windows_sys::Win32::{
+            Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT},
+            Storage::FileSystem::{FILE_SHARE_READ, SYNCHRONIZE},
+            System::Threading::{OpenProcess, WaitForSingleObject},
+        };
+
+        let f = Fixture::new("resident_process", &[("a.wav", 240), ("b.wav", 240)]);
+        let db = rusqlite::Connection::open(&f.db).unwrap();
+        db.execute("UPDATE ai_toolchain_table SET default_timeout_ms=15000", [])
+            .unwrap();
+        drop(db);
+        fs::write(f.package.join("slow-cleanup.flag"), "hold").unwrap();
+        let mut eval = AiDatasetEvalManager::default();
+        let scan = f.scan(&mut eval);
+        let ack = f.call(&mut eval, "start", json!({"scan_id":scan})).unwrap();
+        let job = &ack["job_id"];
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !f.package.join("cleanup-ready.flag").exists() {
+            assert!(
+                Instant::now() < deadline,
+                "resident did not reach the response gate"
+            );
+            thread::sleep(WORKER_POLL);
+        }
+        let log = fs::read_to_string(f.package.join("requests.log")).unwrap();
+        let (pid, specimen) = log.lines().next().unwrap().split_once('|').unwrap();
+        let child = unsafe { OpenProcess(SYNCHRONIZE, 0, pid.parse().unwrap()) };
+        assert!(!child.is_null());
+        let child = unsafe { OwnedHandle::from_raw_handle(child) };
+        assert_eq!(
+            unsafe { WaitForSingleObject(child.as_raw_handle(), 0) },
+            WAIT_TIMEOUT
+        );
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(specimen)
+            .unwrap();
+        fs::write(f.package.join("cleanup-release.flag"), "reply").unwrap();
+        // The valid response leaves a resident warm. Its exit before cancellation
+        // proves the batch already reached cleanup and tried to remove the locked file.
+        assert_eq!(
+            unsafe { WaitForSingleObject(child.as_raw_handle(), 5000) },
+            WAIT_OBJECT_0
+        );
+        assert_eq!(
+            f.call(&mut eval, "status", json!({"job_id":job})).unwrap()["phase"],
+            "running"
+        );
+        assert_eq!(
+            f.call(&mut eval, "cancel", json!({"job_id":job})).unwrap()["phase"],
+            "cancelling"
+        );
+        assert!(!eval.try_shutdown(Duration::ZERO));
+        assert!(Path::new(specimen).exists());
+        let during_cleanup = f.call(&mut eval, "results", json!({"job_id":job})).unwrap();
+        assert_eq!(during_cleanup["items"][0]["status"], "ok");
+        drop(lock);
+        let end = f.await_phase(
+            &mut eval,
+            "status",
+            json!({"job_id":job}),
+            &["running", "cancelling"],
+        );
+        assert_eq!(end["phase"], "cancelled");
+        assert_eq!(end["succeeded_samples"], 1);
+        assert_eq!(end["pending_samples"], 1);
+        let rows = f.call(&mut eval, "results", json!({"job_id":job})).unwrap();
+        assert_eq!(rows["items"][0]["status"], "ok");
+        assert_eq!(rows["items"][0]["score"], 0.9);
+        assert_eq!(rows["items"][1]["status"], "pending");
+        assert!(!Path::new(specimen).ancestors().nth(3).unwrap().exists());
+    }
+
+    #[test]
     fn publication_holds_the_epoch_fence_through_the_state_update() {
         let session_epoch = Arc::new(Mutex::new(0));
         let control = Control {
@@ -1889,6 +1976,95 @@ if ($args.Count -gt 0) {
             text.contains("1,\"a.wav\",OK,ok,0.9,,0.95,NG,OK_to_NG"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn detail_csv_formula_prefixed_wav_names_and_summary_paths_are_safe() {
+        let names = ["=cmd.wav", "+1.wav", "-2.wav", "@sum.wav"];
+        let samples = names
+            .into_iter()
+            .chain(["diagnostic.wav"])
+            .map(|name| (name, 240))
+            .collect::<Vec<_>>();
+        let f = Fixture::new("resident_process", &samples);
+        fs::write(
+            f.package.join("formula-error.flag"),
+            "return an untrusted AI diagnostic",
+        )
+        .unwrap();
+        fs::write(
+            f.package.join("retry.flag"),
+            "valid score for all scored samples",
+        )
+        .unwrap();
+        let mut eval = AiDatasetEvalManager::default();
+        let scan = f.scan(&mut eval);
+        let start = f.call(&mut eval, "start", json!({"scan_id":scan})).unwrap();
+        let job = &start["job_id"];
+        let end = f.await_phase(&mut eval, "status", json!({"job_id":job}), &["running"]);
+        assert_eq!(end["succeeded_samples"], 4, "{end}");
+        assert_eq!(end["failed_samples"], 1, "{end}");
+
+        let target = f.root.path().join("detail.csv");
+        let csv = f
+            .call(
+                &mut eval,
+                "export_csv_file",
+                json!({"job_id":job,"threshold":0.95,"target_path":target}),
+            )
+            .unwrap();
+        let status = f.await_phase(
+            &mut eval,
+            "csv_status",
+            json!({"csv_id":csv["csv_id"]}),
+            &["running"],
+        );
+        assert_eq!(status["phase"], "completed", "{status}");
+        let detail = fs::read_to_string(target).unwrap();
+        assert!(detail.starts_with('\u{feff}'));
+        assert_eq!(detail.split_terminator("\r\n").count(), 6);
+        assert!(detail.ends_with("\r\n"));
+        assert!(
+            detail.contains(",\"'  =probe,\"\"quoted\"\"\"\r\n"),
+            "{detail}"
+        );
+
+        let export_dir = f.root.path().join("Export");
+        fs::create_dir(&export_dir).unwrap();
+        let export = f
+            .call(
+                &mut eval,
+                "export_errors",
+                json!({"job_id":job,"export_dir":export_dir,"threshold":0.95,
+            "categories":["OK_to_NG"],"mode":"raw_all_channels","summary_csv":true}),
+            )
+            .unwrap();
+        let report = f.await_phase(
+            &mut eval,
+            "export_status",
+            json!({"export_id":export["export_id"]}),
+            &["running"],
+        );
+        assert_eq!(report["copied_files"], 4, "{report}");
+        let summary = fs::read_to_string(export_dir.join("summary.csv")).unwrap();
+        assert!(summary.starts_with('\u{feff}'));
+        assert_eq!(summary.split_terminator("\r\n").count(), 5);
+        assert!(summary.ends_with("\r\n"));
+        for name in names {
+            assert!(detail.contains(&format!(",\"'{name}\",OK,ok,")), "{detail}");
+            let source = f.dataset.join("OK").join(name);
+            let destination = Path::new("OK_to_NG").join(name);
+            // The summary cells begin with the absolute source and safe category,
+            // not the formula-like leaf; these quoted paths must stay unchanged.
+            assert!(
+                summary.contains(&format!(
+                    ",\"{}\",\"{}\"\r\n",
+                    source.display(),
+                    destination.display()
+                )),
+                "{summary}"
+            );
+        }
     }
 
     #[cfg(feature = "production-audio")]
@@ -2051,6 +2227,17 @@ if ($args.Count -gt 0) {
             }
             let job = call("ai.dataset_eval_start", params);
             assert_eq!(job["result"]["phase"], "running", "{job}");
+            let arm = resources.begin(Work::DevelopArm).unwrap();
+            let play = call(
+                "ai.dataset_eval_play_sample",
+                json!({"job_id":job["result"]["job_id"],"sample_id":1,"channel_index":0}),
+            );
+            assert_eq!(play["error"]["code"], "CAPTURE_BUSY", "{play}");
+            assert_eq!(
+                call("ai.dataset_eval_playback_status", json!({}))["result"]["phase"],
+                "idle"
+            );
+            drop(arm);
             let work = std::env::temp_dir().join(format!(
                 "jc_eval_{}",
                 job["result"]["job_id"].as_str().unwrap()
