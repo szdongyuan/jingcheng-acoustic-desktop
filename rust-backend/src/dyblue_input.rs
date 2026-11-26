@@ -221,6 +221,7 @@ impl CaptureSockets {
                 format!("OPEN2 iio:device0 1 {mask:08x} CYCLIC\r\n").as_bytes(),
                 budget,
             )?;
+            step = "等待开始采集应答";
             if self.data.read_rc(budget)? < 0 {
                 return Err(invalid_data("网口设备拒绝开始采集"));
             }
@@ -317,16 +318,28 @@ fn matches_sample_rate(reported: Option<&str>, expected: u32) -> bool {
     let Some(raw) = reported.map(str::trim) else {
         return false;
     };
-    if raw.is_empty()
-        || raw == "."
-        || !raw.bytes().all(|b| b.is_ascii_digit() || b == b'.')
-        || raw.bytes().filter(|&b| b == b'.').count() > 1
+    let (int_str, frac_str) = match raw.split_once('.') {
+        Some((int_str, frac_str)) if !frac_str.is_empty() => (int_str, frac_str),
+        Some(_) => return false,
+        None => (raw, ""),
+    };
+    if int_str.is_empty()
+        || !int_str.bytes().chain(frac_str.bytes()).all(|b| b.is_ascii_digit())
     {
         return false;
     }
-    raw.parse::<f64>()
-        .ok()
-        .is_some_and(|value| value.is_finite() && (value - f64::from(expected)).abs() < 1e-3)
+    let Ok(int_val) = int_str.parse::<u64>() else {
+        return false;
+    };
+    let frac_millis = frac_str
+        .bytes()
+        .chain([b'0'; 3])
+        .take(3)
+        .fold(0, |millis, digit| millis * 10 + u16::from(digit - b'0'));
+    let has_sub_milli = frac_str.bytes().skip(3).any(|digit| digit != b'0');
+    let expected = u64::from(expected);
+    (int_val == expected && frac_millis == 0)
+        || (int_val.checked_add(1) == Some(expected) && frac_millis == 999 && has_sub_milli)
 }
 
 fn channel_mask(channels: usize) -> u32 {
@@ -371,7 +384,7 @@ fn phase_error(phase: &str, error: &io::Error) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::DyblueStream;
+    use super::{matches_sample_rate, DyblueStream};
     use crate::audio_process_lease::AudioProcessLease;
     use crate::cpal_input::{DyblueOpenConfig, HostKind, InputConfig, InputFault, InputStream};
     use crate::dyblue_protocol::{
@@ -687,6 +700,25 @@ mod tests {
     }
 
     #[test]
+    fn dyblue_sample_rate_validation_is_exact_at_milli_hertz_boundaries() {
+        for reported in ["51200", "51200.000", "51200.0004", "51199.9991"] {
+            assert!(matches_sample_rate(Some(reported), 51_200), "{reported}");
+        }
+        for reported in [
+            "51200.001",
+            "51199.999",
+            "51199.9990000",
+            "51200.",
+            ".000",
+            "+51200",
+            "18446744073709551615.9991",
+            "18446744073709551616",
+        ] {
+            assert!(!matches_sample_rate(Some(reported), 51_200), "{reported}");
+        }
+    }
+
+    #[test]
     fn dyblue_start_accepts_decimal_sample_rate() {
         let _serial = serialize();
         for rate in ["51200.000", " \t51200.0009 "] {
@@ -718,6 +750,7 @@ mod tests {
         let _serial = serialize();
         for rate in [
             "48000", "48000.000", "51200.500", "", "NaN", "-51200", ".", "51200..0", "5.12e4",
+            "51200.001", "51199.999",
         ] {
             let (listener, endpoint) = local_listener();
             let server = thread::spawn(move || {
@@ -753,11 +786,35 @@ mod tests {
         let mut input = InputStream::open(&config(vec![endpoint])).unwrap();
         assert_eq!(
             input.start().unwrap_err(),
-            "dyblue 启动失败（发送开始采集指令），请检查网口设备和网络连接：网口设备拒绝开始采集"
+            "dyblue 启动失败（等待开始采集应答），请检查网口设备和网络连接：网口设备拒绝开始采集"
         );
         assert_eq!(input.fault(), Some(InputFault::DeviceError));
         assert!(input.stop(Duration::from_secs(1)).native_closed);
         server.join().unwrap();
+    }
+
+    #[test]
+    fn dyblue_start_timeout_waiting_for_open2_reply_sends_close() {
+        let _serial = serialize();
+        let (listener, endpoint) = local_listener();
+        let server = thread::spawn(move || {
+            let (_control, mut data) = serve_setup(listener);
+            assert_eq!(
+                read_command(&mut data),
+                "OPEN2 iio:device0 1 00000201 CYCLIC"
+            );
+            // Keep the socket open without replying to OPEN2.
+            assert_eq!(read_command(&mut data), "CLOSE iio:device0");
+        });
+        let mut input = InputStream::open(&config(vec![endpoint])).unwrap();
+        let error = input.start().unwrap_err();
+        server.join().unwrap();
+        assert_eq!(input.fault(), Some(InputFault::InputTimeout));
+        assert!(input.stop(Duration::from_secs(1)).native_closed);
+        assert_eq!(
+            error,
+            "dyblue 启动超时（等待开始采集应答），请检查网口设备和网络连接"
+        );
     }
 
     #[test]

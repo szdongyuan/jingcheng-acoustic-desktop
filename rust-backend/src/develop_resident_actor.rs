@@ -33,8 +33,8 @@ const RESIDENT_BYTES: usize = 256 * 1024 * 1024;
 const QUEUE_BLOCKS: usize = 256;
 const QUEUE_BYTES: usize = 16 * 1024 * 1024;
 const RETAIN_IDLE: Duration = Duration::from_secs(20);
-// Allow for the dyblue probe, 5s hardware setup, 1.2s start, and first packet.
-const INPUT_START_TIMEOUT: Duration = Duration::from_secs(8);
+// Cover dyblue's 8.8s wire budget plus 1.2s for publishing the first packet.
+const INPUT_START_TIMEOUT: Duration = Duration::from_secs(10);
 const TICK: Duration = Duration::from_millis(1);
 
 pub(crate) struct ResidentFleet {
@@ -1244,6 +1244,10 @@ fn sample_bytes(samples: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use jingchen_backend::dyblue_protocol::{
+        DYBLUE_OPEN_RESOLVE_BUDGET, DYBLUE_SETUP_TIMEOUT, DYBLUE_START_TIMEOUT,
+        DYBLUE_STREAM_STALL_TIMEOUT,
+    };
     use jingchen_backend::qpc_alignment::QpcClock;
 
     #[test]
@@ -1376,7 +1380,7 @@ mod tests {
     }
 
     #[test]
-    fn resident_input_waits_for_readiness_beyond_five_seconds() {
+    fn resident_input_waits_for_readiness_beyond_dyblue_wire_budget() {
         let (commands, _receiver) = mpsc::sync_channel(1);
         let state = Arc::new(SourceState::default());
         let handle = SourceHandle {
@@ -1385,13 +1389,18 @@ mod tests {
         };
         let source = ResidentSource::retain(&handle).unwrap();
         let producer = thread::spawn(move || {
-            thread::sleep(Duration::from_secs(6));
+            thread::sleep(Duration::from_millis(8900));
             *state.ready.lock().unwrap() = Some(Ok((42, 1.0)));
             state.changed.notify_all();
         });
         let ready = source.wait_ready_with_full_scale(&AtomicBool::new(false));
         producer.join().unwrap();
         assert_eq!(ready.unwrap(), (42, 1.0));
+        let wire_budget = DYBLUE_OPEN_RESOLVE_BUDGET
+            + DYBLUE_SETUP_TIMEOUT
+            + DYBLUE_START_TIMEOUT
+            + DYBLUE_STREAM_STALL_TIMEOUT;
+        assert!(INPUT_START_TIMEOUT > wire_budget);
     }
 
     #[test]
