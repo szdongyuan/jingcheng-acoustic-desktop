@@ -9,7 +9,7 @@ use serde_json::{json, Map, Number, Value};
 const MAX_JSON_BUDGET: usize = 4 * 1024 * 1024;
 const MAX_SAFE_INTEGER: i64 = 9_007_199_254_740_991;
 // A full DNS host name can include a final dot. IP literals are shorter.
-const MAX_CAPTURE_METER_HOST_BYTES: usize = 254;
+pub const MAX_CAPTURE_METER_HOST_BYTES: usize = 254;
 const MAX_OPTIONAL_METER_CELL_BYTES: usize = 4096;
 const CAPTURE_CONFIG_SQL: &str = "SELECT * FROM main.test_config_table WHERE config_id = ?1";
 
@@ -137,7 +137,13 @@ fn validate_meter_cell(key: &str, value: &mut Value) -> Result<(), String> {
     use crate::legacy_channel::{float_value, peewee_integer, python_strip};
 
     let bad = || format!("电流表字段 {key} 无效或超限");
-    let text = value.as_str().map(python_strip);
+    let raw_text = value.as_str();
+    if key == "current_meter_host" && raw_text.is_some_and(|host| {
+        host.len() > MAX_CAPTURE_METER_HOST_BYTES || host.chars().any(char::is_control)
+    }) {
+        return Err(bad());
+    }
+    let text = raw_text.map(python_strip);
     if value.is_null() || text == Some("") {
         *value = Value::Null;
         return Ok(());

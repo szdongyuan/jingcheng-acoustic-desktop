@@ -5,11 +5,12 @@
 
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use jingchen_backend::config_read::MAX_CAPTURE_METER_HOST_BYTES;
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -75,6 +76,12 @@ impl MeterSettings {
     pub(crate) fn parse(value: &Value) -> Result<Self, String> {
         let mut settings =
             Self::deserialize(value).map_err(|error| format!("电流表配置无效：{error}"))?;
+        if settings.enabled && settings.source == Source::ModbusTcp
+            && (settings.host.len() > MAX_CAPTURE_METER_HOST_BYTES
+                || settings.host.chars().any(char::is_control))
+        {
+            return Err("电流表 IP 地址或主机名超长或含控制字符".into());
+        }
         settings.host = settings.host.trim().to_owned();
         if settings.port == 0 || settings.unit_id > 247 {
             return Err("电流表端口必须在 1 至 65535，站号必须在 0 至 247".into());
@@ -167,6 +174,8 @@ pub(crate) struct MeterPlan {
     source: Plan,
     unit: Option<&'static str>,
     poll: Duration,
+    #[cfg(test)]
+    pub(super) before_dial: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 enum ConnectionKind {
@@ -205,12 +214,16 @@ impl MeterPlan {
                     source: Plan::Plc(input),
                     unit: Some("A"),
                     poll: input.poll,
+                    #[cfg(test)]
+                    before_dial: None,
                 }))
             }
             Source::ModbusTcp => Ok(Some(Self {
                 unit: settings.legacy_modbus_unit(),
                 poll: Duration::from_millis(settings.poll_interval_ms),
                 source: Plan::Modbus(settings),
+                #[cfg(test)]
+                before_dial: None,
             })),
         }
     }
@@ -223,11 +236,19 @@ impl MeterPlan {
         self.poll
     }
 
-    pub(crate) fn connect(&self, stopping: &AtomicBool) -> Result<MeterConnection, String> {
+    pub(crate) fn connect(
+        &self,
+        dialer: &mut ModbusDialer,
+        stopping: &AtomicBool,
+    ) -> Result<MeterConnection, String> {
         check_active(stopping)?;
         let connection = match &self.source {
             Plan::Modbus(settings) => ConnectionKind::Modbus {
-                stream: Some(connect_modbus(settings, stopping)?),
+                stream: Some(connect_modbus(
+                    settings, dialer, stopping,
+                    #[cfg(test)]
+                    self.before_dial.clone(),
+                )?),
                 request_id: 0,
             },
             Plan::Plc(input) => ConnectionKind::Plc(S7Transport::connect(
@@ -418,47 +439,79 @@ fn io_error(error: io::Error) -> String {
     format!("电流表 Modbus TCP 通信失败：{error}")
 }
 
+/// One dial lane per sampler. A timed-out resolver may still be inside the
+/// OS, so the same sampler cannot start another dial until that thread exits.
+#[derive(Default)]
+pub(crate) struct ModbusDialer {
+    in_flight: Option<Weak<()>>,
+}
+
+// Bound abandoned OS calls across capture lifetimes as well. Leave room
+// beyond the 16 detached samplers for legacy sampling and retired dials.
+const MAX_DIALS: usize = 32;
+static ACTIVE_DIALS: AtomicUsize = AtomicUsize::new(0);
+
+struct DialSlot;
+
+impl DialSlot {
+    fn acquire() -> Result<Self, String> {
+        ACTIVE_DIALS
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |active| {
+                (active < MAX_DIALS).then_some(active + 1)
+            })
+            .map(|_| Self)
+            .map_err(|_| "电流表连接达到并发上限".into())
+    }
+}
+
+impl Drop for DialSlot {
+    fn drop(&mut self) {
+        ACTIVE_DIALS.fetch_sub(1, Ordering::Release);
+    }
+}
+
 struct DialRequest {
     host: String,
     port: u16,
     deadline: Instant,
     cancelled: Arc<AtomicBool>,
-    answer: mpsc::SyncSender<Result<TcpStream, String>>,
+    #[cfg(test)]
+    before_dial: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
-fn connect_modbus(settings: &MeterSettings, stopping: &AtomicBool) -> Result<TcpStream, String> {
-    // The standard resolver and TCP connect are blocking. A single service
-    // with one pending request limits abandoned system calls after cancellation.
-    static CONNECTOR: OnceLock<Result<mpsc::SyncSender<DialRequest>, String>> = OnceLock::new();
+fn connect_modbus(
+    settings: &MeterSettings,
+    dialer: &mut ModbusDialer,
+    stopping: &AtomicBool,
+    #[cfg(test)] before_dial: Option<Arc<dyn Fn() + Send + Sync>>,
+) -> Result<TcpStream, String> {
     let deadline = Instant::now() + settings.timeout();
-    let connector = CONNECTOR
-        .get_or_init(|| {
-            let (send, requests) = mpsc::sync_channel::<DialRequest>(1);
-            thread::Builder::new()
-                .name("current-meter-connector".into())
-                .spawn(move || {
-                    for request in requests {
-                        let result = dial_modbus(&request);
-                        let _ = request.answer.try_send(result);
-                    }
-                })
-                .map_err(io_error)?;
-            Ok(send)
-        })
-        .as_ref()
-        .map_err(Clone::clone)?;
     remaining(deadline, stopping)?;
+    if dialer.in_flight.as_ref().is_some_and(|dial| dial.strong_count() != 0) {
+        return Err("上次电流表连接尚未退出，等待下一次采样".into());
+    }
+    let slot = DialSlot::acquire()?;
+    let active = Arc::new(());
     let cancelled = Arc::new(AtomicBool::new(false));
     let (answer, reply) = mpsc::sync_channel(1);
-    connector
-        .try_send(DialRequest {
-            host: settings.host.clone(),
-            port: settings.port,
-            deadline,
-            cancelled: Arc::clone(&cancelled),
-            answer,
+    let request = DialRequest {
+        host: settings.host.clone(),
+        port: settings.port,
+        deadline,
+        cancelled: Arc::clone(&cancelled),
+        #[cfg(test)]
+        before_dial,
+    };
+    dialer.in_flight = Some(Arc::downgrade(&active));
+    thread::Builder::new()
+        .name("current-meter-dial".into())
+        .spawn(move || {
+            let result = dial_modbus(&request);
+            drop(slot);
+            drop(active);
+            let _ = answer.try_send(result);
         })
-        .map_err(|_| "电流表连接线程忙，等待下一次采样")?;
+        .map_err(io_error)?;
     let result = (|| loop {
         let wait = remaining(deadline, stopping)?.min(STOP_CHECK);
         match reply.recv_timeout(wait) {
@@ -475,6 +528,10 @@ fn connect_modbus(settings: &MeterSettings, stopping: &AtomicBool) -> Result<Tcp
 }
 
 fn dial_modbus(request: &DialRequest) -> Result<TcpStream, String> {
+    #[cfg(test)]
+    if let Some(before_dial) = &request.before_dial {
+        before_dial();
+    }
     remaining(request.deadline, &request.cancelled)?;
     if let Ok(ip) = request.host.parse::<IpAddr>() {
         return dial_address(SocketAddr::new(ip, request.port), request);
@@ -507,9 +564,6 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::net::{Ipv4Addr, TcpListener};
-    use std::sync::Mutex;
-
-    static LOOPBACK: Mutex<()> = Mutex::new(());
 
     fn config() -> Value {
         json!({
@@ -586,6 +640,11 @@ mod tests {
         invalid["host"] = json!("::1");
         invalid["register_address"] = json!(65_534);
         assert!(MeterSettings::parse(&invalid).is_ok());
+        for host in ["::1\n".into(), format!("{}::1", " ".repeat(MAX_CAPTURE_METER_HOST_BYTES))] {
+            invalid["host"] = json!(host);
+            assert!(MeterSettings::parse(&invalid).err().unwrap().contains("超长或含控制字符"));
+        }
+        invalid["host"] = json!("::1");
         invalid["unit_id"] = json!(248);
         assert!(MeterSettings::parse(&invalid).is_err());
     }
@@ -628,7 +687,7 @@ mod tests {
 
     #[test]
     fn reads_input_and_holding_registers_with_exact_framing() {
-        let _lock = LOOPBACK.lock().unwrap();
+        let mut dialer = ModbusDialer::default();
         let stopping = AtomicBool::new(false);
         for function in [0x03, 0x04] {
             let (port, handle) = peer(move |mut stream| {
@@ -650,7 +709,7 @@ mod tests {
             });
             assert_eq!(plan.poll_interval(), Duration::from_millis(250));
             assert_eq!(plan.unit(), None);
-            let mut connection = plan.connect(&stopping).unwrap();
+            let mut connection = plan.connect(&mut dialer, &stopping).unwrap();
             assert_eq!(plan.sample(&mut connection, &stopping).unwrap(), 34.0);
             assert_eq!(plan.sample(&mut connection, &stopping).unwrap(), 0.0);
             handle.join().unwrap();
@@ -659,7 +718,7 @@ mod tests {
 
     #[test]
     fn rejects_refused_mismatched_and_incomplete_modbus_responses() {
-        let _lock = LOOPBACK.lock().unwrap();
+        let mut dialer = ModbusDialer::default();
         let reply = [0, 1, 0, 0, 0, 5, 11, 4, 2, 0, 4];
         let changed = |index, value| {
             let mut bytes = reply.to_vec();
@@ -684,7 +743,7 @@ mod tests {
             });
             let stopping = AtomicBool::new(false);
             let plan = modbus_plan(port, |_| {});
-            let mut connection = plan.connect(&stopping).unwrap();
+            let mut connection = plan.connect(&mut dialer, &stopping).unwrap();
             let error = plan.sample(&mut connection, &stopping).unwrap_err();
             assert!(
                 error.contains(contains),
@@ -700,7 +759,7 @@ mod tests {
 
     #[test]
     fn modbus_deadline_applies_to_the_whole_reply_and_samples_cancel_promptly() {
-        let _lock = LOOPBACK.lock().unwrap();
+        let mut dialer = ModbusDialer::default();
         let (port, handle) = peer(|mut stream| {
             read_request(&mut stream, &[0, 1, 0, 0, 0, 6, 11, 4, 0x12, 0x34, 0, 1]);
             for byte in [0, 1, 0, 0, 0, 5, 11, 4, 2, 0, 4] {
@@ -712,7 +771,7 @@ mod tests {
         });
         let plan = modbus_plan(port, |raw| raw["timeout_ms"] = json!(125));
         let stopping = AtomicBool::new(false);
-        let mut connection = plan.connect(&stopping).unwrap();
+        let mut connection = plan.connect(&mut dialer, &stopping).unwrap();
         let start = Instant::now();
         assert!(plan
             .sample(&mut connection, &stopping)
@@ -729,7 +788,7 @@ mod tests {
         });
         let plan = modbus_plan(port, |raw| raw["timeout_ms"] = json!(60_000));
         let stopping = Arc::new(AtomicBool::new(false));
-        let mut connection = plan.connect(&stopping).unwrap();
+        let mut connection = plan.connect(&mut dialer, &stopping).unwrap();
         let (send, result) = mpsc::sync_channel(1);
         let stop = Arc::clone(&stopping);
         let sampling =
@@ -746,8 +805,36 @@ mod tests {
     }
 
     #[test]
+    fn timed_out_dial_does_not_allow_a_second_outstanding_call_on_its_lane() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let mut plan = modbus_plan(listener.local_addr().unwrap().port(), |raw| raw["timeout_ms"] = json!(100));
+        let (entered, dialing) = mpsc::sync_channel(1);
+        let (release, resume) = mpsc::channel();
+        let resume = std::sync::Mutex::new(resume);
+        plan.before_dial = Some(Arc::new(move || {
+            entered.send(()).unwrap();
+            resume.lock().unwrap().recv_timeout(Duration::from_secs(3)).unwrap();
+        }));
+        let stopping = AtomicBool::new(false);
+        let mut dialer = ModbusDialer::default();
+        assert!(matches!(plan.connect(&mut dialer, &stopping), Err(detail) if detail.contains("超时")));
+        dialing.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert!(matches!(plan.connect(&mut dialer, &stopping), Err(detail) if detail.contains("尚未退出")));
+        release.send(()).unwrap();
+        let until = Instant::now() + Duration::from_secs(1);
+        while dialer.in_flight.as_ref().unwrap().strong_count() != 0 {
+            assert!(Instant::now() < until, "timed-out dial did not exit");
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(matches!(listener.accept(), Err(error) if error.kind() == io::ErrorKind::WouldBlock));
+        plan.before_dial = None;
+        assert!(plan.connect(&mut dialer, &stopping).is_ok());
+        assert!(listener.accept().is_ok());
+    }
+
+    #[test]
     fn plc_current_plan_uses_only_real_offset_and_reads_raw_amperes() {
-        let _lock = LOOPBACK.lock().unwrap();
         let (port, handle) = peer(|mut stream| {
             read_request(
                 &mut stream,
@@ -807,7 +894,7 @@ mod tests {
         assert_eq!(plan.poll_interval(), Duration::from_millis(84));
         assert_eq!(plan.unit(), Some("A"));
         let stopping = AtomicBool::new(false);
-        let mut io = plan.connect(&stopping).unwrap();
+        let mut io = plan.connect(&mut ModbusDialer::default(), &stopping).unwrap();
         assert_eq!(plan.sample(&mut io, &stopping).unwrap(), 0.0);
         assert_eq!(plan.sample(&mut io, &stopping).unwrap(), -2.5);
         assert!(plan.sample(&mut io, &stopping).is_err());

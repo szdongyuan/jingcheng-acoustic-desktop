@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use jingchen_backend::audio::CaptureBounds;
 use serde_json::{json, Value};
 
-use crate::current_meter_io::MeterPlan;
+use crate::current_meter_io::{MeterPlan, ModbusDialer};
 
 const MAX_STORED: usize = 4096;
 const MAX_POINTS: usize = 512;
@@ -18,6 +18,10 @@ const RAW_TAIL: usize = 256;
 const LIVE_SECONDS: f64 = 4.0;
 const MAX_DETACHED_SAMPLERS: usize = 16;
 static ACTIVE_DETACHED_SAMPLERS: AtomicUsize = AtomicUsize::new(0);
+// The capacity assertion reserves every slot; isolate it from the separate
+// resident-capture fixture, not from the meters running concurrently within it.
+#[cfg(test)]
+pub(super) static DETACHED_POOL_TEST: Mutex<()> = Mutex::new(());
 
 #[derive(Default)]
 pub(crate) struct CurrentView {
@@ -28,6 +32,12 @@ pub(crate) struct CurrentView {
     retained_frames: AtomicU64,
     trace: Mutex<Option<Trace>>,
     committed: Mutex<CommitState>,
+    #[cfg(test)]
+    compacting: OnceLock<Box<dyn Fn() + Send + Sync>>,
+    #[cfg(test)]
+    pub(super) frames_advanced: OnceLock<Box<dyn Fn(u64) + Send + Sync>>,
+    #[cfg(test)]
+    pub(super) sample_observed: OnceLock<Box<dyn Fn(Instant) + Send + Sync>>,
 }
 
 #[derive(Default)]
@@ -238,6 +248,10 @@ impl CurrentView {
         }) {
             if trace.samples.len() == MAX_STORED {
                 let (history, tail) = trace.samples.split_at(MAX_STORED - RAW_TAIL);
+                #[cfg(test)]
+                if let Some(compacting) = self.compacting.get() {
+                    compacting();
+                }
                 let mut compact = reduce(
                     history,
                     MAX_STORED / 2 - RAW_TAIL,
@@ -251,6 +265,10 @@ impl CurrentView {
         let next = Arc::new(trace.clone());
         drop(current);
         self.commit_trace(next);
+        #[cfg(test)]
+        if let Some(sample_observed) = self.sample_observed.get() {
+            sample_observed(observed);
+        }
     }
 
     pub(crate) fn observe_develop_start(
@@ -266,6 +284,10 @@ impl CurrentView {
 
     pub(crate) fn advance_frames(&self, frames: u64) {
         self.retained_frames.fetch_max(frames, Ordering::Release);
+        #[cfg(test)]
+        if let Some(advanced) = self.frames_advanced.get() {
+            advanced(self.retained_frames.load(Ordering::Acquire));
+        }
     }
 
     pub(crate) fn live_full_snapshot(&self) -> Option<Value> {
@@ -479,11 +501,12 @@ fn run_task(task: &Task) {
 fn run(task: &Task) {
     let view = &task.view;
     let _ = view.sampler.set(thread::current());
+    let mut dialer = ModbusDialer::default();
     let mut connection = None;
     while !view.stopping.load(Ordering::Acquire) {
         let failed = observe_once(view, || {
             if connection.is_none() {
-                connection = Some(task.plan.connect(&view.stopping)?);
+                connection = Some(task.plan.connect(&mut dialer, &view.stopping)?);
             }
             task.plan.sample(
                 connection.as_mut().expect("connected meter"),
@@ -567,25 +590,39 @@ mod tests {
         use std::io::{Read, Write};
         use std::net::TcpListener;
 
-        let meters = [(); 2].map(|()| {
+        let _pool = DETACHED_POOL_TEST.lock().unwrap();
+        let (dial_entered, dial_waiting) = mpsc::sync_channel(1);
+        let (release_dial, dial_resume) = mpsc::channel();
+        let dial_resume = Arc::new(Mutex::new(dial_resume));
+        let meters = [0, 1].map(|station| {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             listener.set_nonblocking(true).unwrap();
             let port = listener.local_addr().unwrap().port();
             let conn = rusqlite::Connection::open_in_memory().unwrap();
-            let plan = MeterPlan::load(&conn, &json!({"current_meter":{
+            let mut plan = MeterPlan::load(&conn, &json!({"current_meter":{
                 "enabled":true,"source":"modbus_tcp","host":"127.0.0.1","port":port,"unit_id":1,
                 "register_type":"input","register_address":0,"register_count":1,"data_type":"uint16",
                 "byte_order":"big","word_order":"big","scale":1.0,"offset":0.0,
-                "poll_interval_ms":20,"timeout_ms":5000
-            }})).unwrap();
+                "poll_interval_ms":60000,"timeout_ms":60000
+            }})).unwrap().unwrap();
+            if station == 0 {
+                let entered = dial_entered.clone();
+                // Pause inside the real dial thread, before the TCP handshake.
+                let resume = Arc::clone(&dial_resume);
+                plan.before_dial = Some(Arc::new(move || {
+                    entered.send(()).unwrap();
+                    let _ = resume.lock().unwrap().recv_timeout(Duration::from_secs(10));
+                }));
+            }
             let view = Arc::new(CurrentView::default());
             view.observe_develop_start(Instant::now(), 1000, 60_000);
             view.advance_frames(60_000);
-            assert!(view.start_detached(Ok(plan.clone())));
-            (view, listener, plan.unwrap())
+            assert!(view.start_detached(Ok(Some(plan.clone()))));
+            if station == 0 {
+                dial_waiting.recv_timeout(Duration::from_secs(5)).unwrap();
+            }
+            (view, listener, plan)
         });
-        // The shared connector may reject overlapping dial submissions;
-        // a short poll interval lets the sampler retry without serializing I/O.
         let wait_for = |stage: &str, ready: &mut dyn FnMut() -> bool| {
             let until = Instant::now() + Duration::from_secs(5);
             while !ready() {
@@ -607,15 +644,14 @@ mod tests {
             stream.read_exact(&mut request).unwrap();
             (stream, request)
         };
-        let (_held, _) = read_request(&meters[0].1);
         let (mut stream, request) = read_request(&meters[1].1);
         stream.write_all(&[request[0], request[1], 0, 0, 0, 5, 1, 4, 2, 0, 42]).unwrap();
         wait_for("second station reading", &mut || {
             meters[1].0.live_full_snapshot().unwrap()["points"]
                 .as_array().unwrap().iter().any(|point| point["value"] == 42.0)
         });
-        assert!(meters[0].0.snapshot().unwrap()["points"]
-            .as_array().unwrap().iter().all(|point| point["value"].is_null()));
+        assert_eq!(meters[0].0.snapshot().unwrap()["phase"], "waiting");
+        assert_eq!(meters[0].1.accept().unwrap_err().kind(), io::ErrorKind::WouldBlock);
 
         let reservations: Vec<_> = (2..MAX_DETACHED_SAMPLERS)
             .map(|_| DetachedSlot::acquire().unwrap())
@@ -634,31 +670,45 @@ mod tests {
             wait_for("detached sampler exit", &mut || weak.upgrade().is_none());
         }
         wait_for("slot release", &mut || ACTIVE_DETACHED_SAMPLERS.load(Ordering::Acquire) == 0);
+        release_dial.send(()).unwrap();
     }
 
     #[test]
-    fn readers_and_stop_do_not_wait_for_a_sampler_holding_the_working_trace() {
+    fn seal_and_readers_do_not_wait_for_real_compaction_or_publish_its_late_sample() {
         let view = Arc::new(CurrentView::default());
         view.initialize(Some("A"), None);
         let start = clock(&view, 5000);
-        view.observe(start, Ok(3.0));
-        let locked = view.trace.lock().unwrap();
-        let mut candidate = locked.as_ref().unwrap().clone();
-        candidate.samples.push(Sample { observed: start + Duration::from_millis(1), value: Some(9.0) });
+        for i in 0..MAX_STORED as u64 {
+            view.observe(start + Duration::from_millis(i), Ok(i as f64));
+        }
+        let (entered, inside_compaction) = mpsc::sync_channel(1);
+        let (release, resume) = mpsc::channel();
+        let resume = Mutex::new(resume);
+        assert!(view.compacting.set(Box::new(move || {
+            entered.send(()).unwrap();
+            resume.lock().unwrap().recv_timeout(Duration::from_secs(5)).unwrap();
+        })).is_ok());
+        let sampler = Arc::clone(&view);
+        let late = thread::spawn(move || {
+            sampler.observe(start + Duration::from_millis(MAX_STORED as u64), Ok(-777.0));
+        });
+        inside_compaction.recv_timeout(Duration::from_secs(2)).unwrap();
         let reader = Arc::clone(&view);
         let (ready, result) = mpsc::channel();
         let worker = thread::spawn(move || {
-            reader.stop();
-            ready.send(reader.snapshot().unwrap()).unwrap();
+            reader.seal(5000);
+            ready.send((reader.snapshot().unwrap(), reader.run_current_trace_v1().unwrap())).unwrap();
         });
-        let snapshot = result.recv_timeout(Duration::from_secs(1));
-        drop(locked);
-        let snapshot = snapshot.unwrap();
-        assert_eq!(snapshot["points"][0]["value"], 3.0);
+        let projection = result.recv_timeout(Duration::from_secs(2));
+        release.send(()).unwrap();
+        late.join().unwrap();
         worker.join().unwrap();
-        // A sampler that prepared an Arc before stop cannot publish it after stop.
-        view.commit_trace(Arc::new(candidate));
+        let (snapshot, persisted) = projection.expect("readers waited on the compactor");
+        assert_eq!(snapshot["phase"], "finished");
+        assert_eq!(snapshot["points"].as_array().unwrap().last().unwrap()["value"], (MAX_STORED - 1) as f64);
+        assert_eq!(persisted["samples"].as_array().unwrap().last().unwrap()[1], (MAX_STORED - 1) as f64);
         assert_eq!(view.snapshot().unwrap(), snapshot);
+        assert_eq!(view.run_current_trace_v1().unwrap(), persisted);
     }
 
     #[test]

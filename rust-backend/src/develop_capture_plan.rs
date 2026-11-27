@@ -100,11 +100,12 @@ impl CapturePlan {
             read_capture_ai(tx, config_id),
             frozen_output,
         )?;
-        plan.current_meter = optional_meter.and_then(|meter| {
-            if let Some(settings) = meter.get("current_meter") {
-                plan.config_snapshot["config"]["current_meter"] = settings.clone();
+        plan.current_meter = optional_meter.and_then(|mut meter| {
+            let loaded = MeterPlan::load(tx, &meter)?;
+            if let Some(settings) = meter.get_mut("current_meter") {
+                plan.config_snapshot["config"]["current_meter"] = settings.take();
             }
-            MeterPlan::load(tx, &meter)
+            Ok(loaded)
         });
         Ok(plan)
     }

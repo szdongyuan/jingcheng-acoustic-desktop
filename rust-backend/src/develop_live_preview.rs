@@ -200,6 +200,8 @@ pub(super) struct View {
     full_interested: AtomicBool,
     first_read_seen: AtomicBool,
     startup_until: OnceLock<Instant>,
+    #[cfg(test)]
+    poll_gate: OnceLock<Box<dyn Fn(PollStep) + Send + Sync>>,
     metrics_requested: AtomicBool,
     metrics_interested: AtomicBool,
     finished: AtomicBool,
@@ -208,6 +210,13 @@ pub(super) struct View {
     packet_storage_ready: bool,
     latest: Mutex<Option<Arc<Snapshot>>>,
     latest_summary: Mutex<Option<LiveSummary>>,
+}
+
+#[cfg(test)]
+#[derive(Debug, PartialEq, Eq)]
+enum PollStep {
+    BeforeSetup,
+    BeforeReadPulse,
 }
 
 impl View {
@@ -222,6 +231,8 @@ impl View {
             full_interested: AtomicBool::new(false),
             first_read_seen: AtomicBool::new(false),
             startup_until: OnceLock::new(),
+            #[cfg(test)]
+            poll_gate: OnceLock::new(),
             metrics_requested: AtomicBool::new(false),
             metrics_interested: AtomicBool::new(false),
             finished: AtomicBool::new(false),
@@ -457,10 +468,18 @@ impl Slot {
     }
 
     fn poll(&mut self, view: &View, now: Instant, dsp: &mut DspEngine) {
+        #[cfg(test)]
+        if let Some(gate) = view.poll_gate.get() {
+            gate(PollStep::BeforeSetup);
+        }
         let Some(Ok(setup)) = view.setup.get() else { return };
         // Sample startup before consuming the read pulse. A concurrent first
         // read is covered either by startup or by the pulse that renews interest.
         let startup = view.startup_active(now);
+        #[cfg(test)]
+        if let Some(gate) = view.poll_gate.get() {
+            gate(PollStep::BeforeReadPulse);
+        }
         let full_preview = update_interest(
             &view.full_requested, &view.full_interested, &mut self.last_full_request, now, startup,
         );
@@ -1146,29 +1165,48 @@ mod tests {
     }
 
     #[test]
-    fn configure_primes_stft_before_the_first_read_or_worker_tick() {
+    fn worker_tick_straddles_configuration_and_first_read_without_losing_early_stft() {
+        use std::sync::mpsc;
         let view = Arc::new(View::new());
         view.worker_alive.set(Arc::new(AtomicBool::new(true))).unwrap();
         view.registered.store(true, Ordering::Release);
-        let mut slot = Slot::new(Arc::downgrade(&view), Instant::now());
-        let mut dsp = DspEngine::new();
-        slot.poll(&view, Instant::now(), &mut dsp);
+        let (entered, step) = mpsc::sync_channel(1);
+        let (proceed, resume) = mpsc::channel();
+        let resume = Mutex::new(resume);
+        let wait = Duration::from_secs(2);
+        assert!(view.poll_gate.set(Box::new(move |stage| {
+            entered.send(stage).unwrap();
+            resume.lock().unwrap().recv_timeout(wait).unwrap();
+        })).is_ok());
+        let worker_view = Arc::clone(&view);
+        let worker = thread::spawn(move || {
+            let now = Instant::now();
+            let mut slot = Slot::new(Arc::downgrade(&worker_view), now);
+            slot.poll(&worker_view, now, &mut DspEngine::new());
+            assert_eq!(slot.last_full_request, Some(now));
+            assert!(slot.input.is_some());
+        });
+
+        assert_eq!(step.recv_timeout(wait).unwrap(), PollStep::BeforeSetup);
         let plan = loudness_plan();
         view.configure(&plan, 73, 1000);
         let deadline = *view.startup_until.get().unwrap();
         view.configure(&plan, 74, 2000);
         assert_eq!(*view.startup_until.get().unwrap(), deadline);
         let packet = packet(1000, 4096);
-        view.offer_inner(&ProjectedBlock { start_frame: 1000, frames: packet.frames, samples: packet.samples });
+        view.offer(&ProjectedBlock { start_frame: 1000, frames: packet.frames, samples: packet.samples });
         assert_eq!(view.packets.lock().unwrap().len(), 1);
-        slot.poll(&view, Instant::now(), &mut dsp);
+        proceed.send(()).unwrap();
+
+        assert_eq!(step.recv_timeout(wait).unwrap(), PollStep::BeforeReadPulse);
+        assert!(view.read("run", 5, None, true)["snapshot"].is_null());
+        assert!(!view.startup_active(Instant::now()));
+        proceed.send(()).unwrap();
+        worker.join().unwrap();
+        assert!(!view.full_requested.load(Ordering::Acquire));
         let reply = view.read("run", 5, None, true);
         assert_eq!(reply["snapshot"]["end_frame"], "5096");
         assert!(reply["snapshot"]["channels"][0]["stft"]["times_sec"].is_array());
-        assert!(!view.startup_active(Instant::now()));
-        slot.poll(&view, deadline + IDLE, &mut dsp);
-        assert!(slot.last_full_request.is_some());
-        assert!(slot.input.is_some());
     }
 
     #[test]
