@@ -92,6 +92,27 @@ pub fn analysis_window_frames(
     sample_rate: u32,
     recorded_frames: u64,
 ) -> Result<Range<u64>, AnalysisError> {
+    let (start_sec, end_sec) = analysis_window_seconds(config, sample_rate, recorded_frames)?;
+    let rate = f64::from(sample_rate);
+    // Clamp only a floating-point round-off at the exact end of the input.
+    let start_frame = (start_sec * rate) as u64;
+    let end_frame = ((end_sec * rate) as u64).min(recorded_frames);
+    Ok(start_frame..end_frame)
+}
+
+#[cfg(windows)]
+pub(crate) fn corrected_window_frames(config: &Value, sample_rate: u32) -> Option<u64> {
+    use crate::develop_analysis_inputs::seconds_to_frame;
+
+    let (start_sec, end_sec) = analysis_window_seconds(config, sample_rate, u64::MAX).ok()?;
+    Some(seconds_to_frame(end_sec, sample_rate) - seconds_to_frame(start_sec, sample_rate))
+}
+
+fn analysis_window_seconds(
+    config: &Value,
+    sample_rate: u32,
+    recorded_frames: u64,
+) -> Result<(f64, f64), AnalysisError> {
     if sample_rate == 0 {
         return Err(AnalysisError::Unavailable("分析采样率无效"));
     }
@@ -104,16 +125,11 @@ pub fn analysis_window_frames(
             .filter(|&offset| offset >= 0.0)
             .ok_or(AnalysisError::Unavailable("冻结配置的分析偏移无效"))?,
     };
-    let rate = f64::from(sample_rate);
-    let start_sec = offset_ms / 1000.0;
-    let end_sec = start_sec + duration;
     if !window_fits_recorded_frames(recorded_frames, sample_rate, duration, offset_ms) {
         return Err(AnalysisError::Unavailable("录音未覆盖配置的分析窗口"));
     }
-    // Clamp only a floating-point round-off at the exact end of the input.
-    let start_frame = (start_sec * rate) as u64;
-    let end_frame = ((end_sec * rate) as u64).min(recorded_frames);
-    Ok(start_frame..end_frame)
+    let start_sec = offset_ms / 1000.0;
+    Ok((start_sec, start_sec + duration))
 }
 
 #[derive(Debug, Serialize)]

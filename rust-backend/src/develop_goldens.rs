@@ -773,8 +773,10 @@ fn scope<'a>(
             || expected.sample_rate != sample_rate
             || expected.source_channels != source_channels
             || (expected.window_frames != window_frames
-                && record_analysis::legacy_truncated_window_frames(config, sample_rate)
-                    != Some(expected.window_frames))
+                && (record_analysis::legacy_truncated_window_frames(config, sample_rate)
+                    != Some(expected.window_frames)
+                    || record_analysis::corrected_window_frames(config, sample_rate)
+                        != Some(window_frames)))
         {
             return Err(invalid());
         }
@@ -1078,14 +1080,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn pending_legacy_window_evidence_reopens_for_corrected_measurements() {
-        let root = tempfile::tempdir().unwrap();
-        let path = root.path().join("REFERENCE.WAV");
-        let rate = 48_000;
-        let legacy = 417_599;
-        let corrected = 417_600;
-        let mut cfg = config(&path);
+    fn legacy_window_fixture(path: &Path, rate: u32, legacy: u64) -> Value {
+        let mut cfg = config(path);
         cfg["input_device_samplerate"] = json!(rate);
         cfg["record_duration"] = json!(9.0);
         cfg["analysis_duration"] = json!(8.7);
@@ -1094,7 +1090,18 @@ mod tests {
         cfg["channels"][0]["golden_sample_duration_ms"] = json!(8700);
         cfg["channels"][0]["golden_sample_sample_rate"] = json!(rate);
         let wav = wav16_at_rate(&vec![16_384; legacy as usize], rate);
-        std::fs::write(&path, &wav).unwrap();
+        std::fs::write(path, wav).unwrap();
+        cfg
+    }
+
+    #[test]
+    fn pending_legacy_window_evidence_reopens_for_corrected_measurements() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("REFERENCE.WAV");
+        let rate = 48_000;
+        let legacy = 417_599;
+        let corrected = 417_600;
+        let cfg = legacy_window_fixture(&path, rate, legacy);
         let frozen =
             DevelopGoldens::freeze(root.path(), &cfg, &[0], rate, legacy, &|| false).unwrap();
         let evidence = frozen.evidence().clone();
@@ -1125,10 +1132,31 @@ mod tests {
         invalid = evidence.clone();
         invalid.scope_sha256[0] ^= 1;
         assert!(reopen(&invalid).is_err());
-        let mut tampered = wav;
+        let mut tampered = std::fs::read(&path).unwrap();
         *tampered.last_mut().unwrap() ^= 1;
         std::fs::write(&path, tampered).unwrap();
         assert!(reopen(&evidence).is_err());
+    }
+
+    #[test]
+    fn pending_legacy_window_evidence_rejects_unrelated_measurements() {
+        let root = tempfile::tempdir().unwrap();
+        let rate = 48_000;
+        let legacy = 417_599;
+        let unrelated = 384_000;
+        let cfg = legacy_window_fixture(&root.path().join("REFERENCE.WAV"), rate, legacy);
+        let frozen =
+            DevelopGoldens::freeze(root.path(), &cfg, &[0], rate, legacy, &|| false).unwrap();
+        let evidence = frozen.evidence().clone();
+        let context = frozen.validate_context(&cfg, &[0], rate, unrelated);
+        drop(frozen);
+        let reopened =
+            DevelopGoldens::reopen(root.path(), &cfg, &[0], rate, unrelated, &evidence, &|| false);
+        assert_eq!(
+            (reopened.is_err(), context.is_err()),
+            (true, true),
+            "reopen and validate_context must both reject an unrelated window"
+        );
     }
 
     #[test]
