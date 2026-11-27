@@ -15,6 +15,7 @@ use crate::audio_process_lease::WasapiMonitorPermit;
 use crate::capture_worker::{LiveMonitorControl, LiveMonitorReceiver};
 use crate::playback_output::prepare_wasapi_output;
 
+const INPUT_WAIT_POLL: Duration = Duration::from_millis(5);
 const WORKER_POLL: Duration = Duration::from_millis(10);
 const CALLBACK_TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -28,15 +29,39 @@ const CALLBACK_TIMEOUT: Duration = Duration::from_secs(3);
 pub fn run_wasapi_monitor(
     route: OutputRoute,
     input_rate: u32,
+    receiver: LiveMonitorReceiver,
+    control: LiveMonitorControl,
+    permit: WasapiMonitorPermit,
+) -> Result<(), String> {
+    run_wasapi_monitor_impl(route, input_rate, receiver, control, permit, true)
+}
+
+/// Open the explicitly selected WASAPI endpoint while the source starts up,
+/// but do not play until the first PCM packet arrives. The permit is held
+/// until the stream and callbacks close, even if cancelled before playback.
+pub fn run_wasapi_monitor_eager(
+    route: OutputRoute,
+    input_rate: u32,
+    receiver: LiveMonitorReceiver,
+    control: LiveMonitorControl,
+    permit: WasapiMonitorPermit,
+) -> Result<(), String> {
+    run_wasapi_monitor_impl(route, input_rate, receiver, control, permit, false)
+}
+
+fn run_wasapi_monitor_impl(
+    route: OutputRoute,
+    input_rate: u32,
     mut receiver: LiveMonitorReceiver,
     control: LiveMonitorControl,
     permit: WasapiMonitorPermit,
+    wait_before_open: bool,
 ) -> Result<(), String> {
     if control.is_stopped() {
         return Ok(());
     }
     require_explicit_wasapi(&route)?;
-    if !wait_for_input(&control) {
+    if wait_before_open && !wait_for_input(&control) {
         return Ok(());
     }
 
@@ -75,16 +100,17 @@ pub fn run_wasapi_monitor(
         },
     )?;
 
-    let run = if control.is_stopped() {
-        Ok(())
-    } else {
+    let started = !control.is_stopped() && (wait_before_open || wait_for_input(&control));
+    let run = if started {
         stream
             .play()
             .map_err(|error| format!("无法启动 WASAPI 监听输出：{error}"))
             .and_then(|()| watch_output(&control, &events))
+    } else {
+        Ok(())
     };
     control.stop();
-    let pause = stream.pause();
+    let pause = if started { stream.pause() } else { Ok(()) };
     // CPAL WASAPI Drop joins its callback thread. Keep the permit across
     // this operation, including when pause or startup reported an error.
     drop(stream);
@@ -107,7 +133,7 @@ fn require_explicit_wasapi(route: &OutputRoute) -> Result<(), String> {
 
 fn wait_for_input(control: &LiveMonitorControl) -> bool {
     while !control.is_stopped() && !control.has_input() {
-        thread::sleep(WORKER_POLL);
+        thread::sleep(INPUT_WAIT_POLL);
     }
     !control.is_stopped()
 }
@@ -173,7 +199,71 @@ impl OutputEvents {
 mod tests {
     use super::*;
     use crate::audio_output::OutputEndpoint;
+    use crate::audio_process_lease::{AudioLeaseError, AudioProcessLease};
     use crate::capture_worker::live_monitor_channel;
+    use std::sync::mpsc;
+
+    #[test]
+    fn eager_monitor_short_circuits_stop_and_validates_output_before_first_pcm() {
+        // The permit uses a real process-wide audio lease, also used by Dyblue tests.
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let lease = loop {
+            match AudioProcessLease::try_acquire_capture() {
+                Ok(lease) => break lease,
+                Err(AudioLeaseError::Busy) if Instant::now() < deadline => {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => panic!("could not acquire monitor test lease: {error}"),
+            }
+        };
+        let run_without_pcm = |run: fn(_, _, _, _, _) -> _, route, rate, stopped| {
+            let permit = lease.try_share_wasapi_monitor().unwrap();
+            let (_sender, receiver, control) = live_monitor_channel(48_000, 1, 0, 0.0).unwrap();
+            if stopped {
+                control.stop();
+            }
+            thread::scope(|scope| {
+                let (done, result) = mpsc::channel();
+                let worker_control = control.clone();
+                scope.spawn(move || {
+                    let _ = done.send(run(route, rate, receiver, worker_control, permit));
+                });
+                let outcome = result.recv_timeout(Duration::from_secs(2));
+                control.stop(); // Release a regressed worker before the scope joins it.
+                outcome.expect("monitor should return without waiting for PCM")
+            })
+        };
+
+        let unavailable = OutputRoute::Unavailable("需要重新绑定".into());
+        assert_eq!(
+            run_without_pcm(run_wasapi_monitor_eager, unavailable.clone(), 48_000, true),
+            Ok(())
+        );
+        let asio = OutputRoute::Legacy {
+            host: OutputHost::Asio,
+            device_name: "Monitor".into(),
+            sample_rate: None,
+        };
+        for route in [OutputRoute::DefaultWasapi, asio, unavailable] {
+            let ordinary = run_without_pcm(run_wasapi_monitor, route.clone(), 48_000, false);
+            assert!(ordinary.is_err());
+            assert_eq!(
+                run_without_pcm(run_wasapi_monitor_eager, route, 48_000, false),
+                ordinary
+            );
+        }
+
+        // A bad client rate fails in output preparation without touching audio hardware.
+        let wasapi = OutputRoute::Legacy {
+            host: OutputHost::Wasapi,
+            device_name: "Monitor".into(),
+            sample_rate: None,
+        };
+        assert_eq!(
+            run_without_pcm(run_wasapi_monitor_eager, wasapi, 0, false),
+            Err("WASAPI 输出采样率超出支持范围".into())
+        );
+    }
 
     #[test]
     fn monitor_requires_an_explicit_wasapi_route() {

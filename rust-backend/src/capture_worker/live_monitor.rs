@@ -339,8 +339,8 @@ impl Drop for LiveMonitorSender {
 }
 
 impl LiveMonitorReceiver {
-    /// Write the monitored lane to the first output channel. The remaining
-    /// channels and any frames without fresh PCM are filled with zero.
+    /// Write the monitored lane equally to every output channel. Frames
+    /// without fresh PCM are filled with zero.
     pub fn fill(&mut self, output: &mut [f32], output_channels: usize) -> usize {
         self.fill_at(output, output_channels, Instant::now())
     }
@@ -389,7 +389,7 @@ impl LiveMonitorReceiver {
                 } else {
                     0.0
                 };
-                dest[0] = value;
+                dest.fill(value);
                 non_silent += u64::from(value != 0.0);
             }
             self.offset += take;
@@ -467,6 +467,23 @@ impl LiveMonitorReceiver {
             self.queued_frames += packet.frames;
             self.queued.push_back(packet);
         }
+        if !self.playing {
+            // Catch up after startup delays without trimming below the prebuffer.
+            let stale_start_age = self.max_age / 3;
+            while self
+                .queued
+                .front()
+                .zip(self.queued.back())
+                .is_some_and(|(front, back)| {
+                    back.observed_at > front.observed_at
+                        && now.saturating_duration_since(front.observed_at) >= stale_start_age
+                        && self.queued_frames.saturating_sub(front.frames - self.offset)
+                            >= self.prebuffer_frames
+                })
+            {
+                self.discard_front();
+            }
+        }
     }
 
     fn discard_front(&mut self) {
@@ -525,11 +542,9 @@ mod tests {
         assert_eq!(rx.fill_at(&mut output, 2, now), 35);
         let expected = [-0.0_f32, 0.25, -1.0, 0.0, 0.0];
         for (index, frame) in output.chunks_exact(2).enumerate() {
-            assert_eq!(
-                frame[0].to_bits(),
-                expected[index % expected.len()].to_bits()
-            );
-            assert_eq!(frame[1], 0.0);
+            let expected_bits = expected[index % expected.len()].to_bits();
+            assert_eq!(frame[0].to_bits(), expected_bits);
+            assert_eq!(frame[1].to_bits(), expected_bits);
         }
         assert_eq!(
             control.snapshot(),
@@ -540,6 +555,91 @@ mod tests {
                 underruns: 0,
             }
         );
+    }
+
+    #[test]
+    fn cold_start_backlog_trims_stale_front_packets_and_plays_fresh_stereo_without_expiry() {
+        const BURST_FRAMES: usize = 2048;
+        let (mut tx, mut rx, control) =
+            live_monitor_channel_with_options(48_000, 2, 0, 20.0, 1200, 90, 20).unwrap();
+        let t0 = Instant::now();
+        let stale = [0.015625, -0.5].repeat(BURST_FRAMES);
+        let fresh = [0.0625, -0.5].repeat(BURST_FRAMES);
+        for burst in 0..15 {
+            tx.publish(
+                (burst * BURST_FRAMES) as u64,
+                t0 + Duration::from_millis(burst as u64 * 43),
+                // At the first callback, the first six bursts are older than max_age / 3.
+                if burst < 6 { &stale } else { &fresh },
+            );
+        }
+        assert_eq!(control.snapshot().dropped_frames, 0);
+
+        let mut next_burst = 15;
+        let mut output = [0.0; 480 * 2];
+        let mut startup_drops = 0;
+        for (callback, ms) in (650..=4000).step_by(10).enumerate() {
+            while next_burst as u64 * 43 <= ms {
+                tx.publish(
+                    (next_burst * BURST_FRAMES) as u64,
+                    t0 + Duration::from_millis(next_burst as u64 * 43),
+                    &fresh,
+                );
+                next_burst += 1;
+            }
+            assert_eq!(
+                rx.fill_at(&mut output, 2, t0 + Duration::from_millis(ms)),
+                480
+            );
+            let snapshot = control.snapshot();
+            if callback == 0 {
+                startup_drops = snapshot.dropped_frames;
+                assert!(startup_drops > 0, "cold start must discard the stale backlog");
+            }
+            assert_eq!(snapshot.dropped_frames, startup_drops, "expired at {ms} ms");
+            assert_eq!(snapshot.underruns, 0, "underrun at {ms} ms");
+            for (index, frame) in output.chunks_exact(2).enumerate() {
+                // Only the first frame is silent; the 20 ms fade must not restart.
+                let ramp_frame = (callback * 480 + index).min(960);
+                let expected = 0.625 * (ramp_frame as f32 / 960.0);
+                assert_eq!(frame, [expected, expected]);
+            }
+        }
+    }
+
+    #[test]
+    fn dyblue_2048_frame_bursts_at_48khz_sustain_90ms_prebuffer_without_underrun() {
+        const BURST_FRAMES: usize = 2048;
+        let (mut tx, mut rx, control) =
+            live_monitor_channel_with_options(48_000, 4, 1, 20.0, 1200, 90, 20).unwrap();
+        let t0 = Instant::now();
+        let input = [-0.5, 0.025, 0.75, -0.75].repeat(BURST_FRAMES);
+        // A 2048-frame period at 48 kHz rounded to microseconds, with occasional
+        // late bursts (up to a 65 ms interval) that do not accumulate clock drift.
+        let burst_time_us =
+            |burst: usize| burst as u64 * 42_667 + if burst % 7 == 1 { 22_333 } else { 0 };
+        let mut next_burst = 0;
+        let mut output = [0.0; 480 * 2];
+        for ms in (0..=3000).step_by(10) {
+            while burst_time_us(next_burst) <= ms * 1000 {
+                tx.publish(
+                    (next_burst * BURST_FRAMES) as u64,
+                    t0 + Duration::from_micros(burst_time_us(next_burst)),
+                    &input,
+                );
+                next_burst += 1;
+            }
+            let written = rx.fill_at(&mut output, 2, t0 + Duration::from_millis(ms));
+            assert_eq!(written, if ms < 90 { 0 } else { 480 }, "at {ms} ms");
+            for frame in output.chunks_exact(2) {
+                assert_eq!(frame[0], frame[1], "at {ms} ms");
+            }
+            if ms >= 110 {
+                assert_eq!(output, [0.25; 480 * 2]);
+            }
+        }
+        assert_eq!(control.snapshot().underruns, 0);
+        assert_eq!(control.discontinuities(), 0);
     }
 
     #[test]
