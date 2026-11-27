@@ -287,12 +287,16 @@ pub(crate) fn verify_saved_ai(
     {
         return Err(INVALID_EVIDENCE);
     }
-    let frames = registered_window(audio, envelope).ok_or(INVALID_EVIDENCE)?;
-    let specimen = Specimen::new(audio, envelope, frames).map_err(|_| INVALID_EVIDENCE)?;
     let evidence_frames = evidence.window_start_frame..evidence.window_end_frame_exclusive;
-    if (evidence_frames != specimen.frames
-        && legacy_truncated_window(audio, envelope).as_ref() != Some(&evidence_frames))
-        || evidence.channel_order != specimen.columns
+    let specimen = registered_window(audio, envelope)
+        .filter(|frames| frames == &evidence_frames)
+        .and_then(|frames| Specimen::new(audio, envelope, frames).ok())
+        .or_else(|| {
+            Specimen::for_legacy_evidence(audio, envelope)
+                .filter(|specimen| specimen.frames == evidence_frames)
+        })
+        .ok_or(INVALID_EVIDENCE)?;
+    if evidence.channel_order != specimen.columns
         || saved
             .channel_index
             .is_some_and(|index| !specimen.columns.contains(&index))
@@ -339,14 +343,18 @@ pub(crate) fn verify_saved_ai(
     }))
 }
 
-fn registered_window(audio: &RegisteredAudio, envelope: &Value) -> Option<Range<u64>> {
+fn registered_window_seconds(audio: &RegisteredAudio, envelope: &Value) -> Option<(f64, f64)> {
     let rate = f64::from(audio.sample_rate_hz);
     let analysis = &envelope["analysis"];
     let start = analysis["window_start_seconds"].as_f64()?;
     let end = analysis["window_end_seconds"].as_f64()?;
-    if rate == 0.0 || start < 0.0 || end <= start || end > audio.frame_count as f64 / rate {
-        return None;
-    }
+    (rate > 0.0 && start >= 0.0 && end > start && end <= audio.frame_count as f64 / rate)
+        .then_some((start, end))
+}
+
+fn registered_window(audio: &RegisteredAudio, envelope: &Value) -> Option<Range<u64>> {
+    let (start, end) = registered_window_seconds(audio, envelope)?;
+    let rate = f64::from(audio.sample_rate_hz);
     if envelope["channel_mapping"]["schema"].as_str() == Some("audio-import-map/v2") {
         let hardware: Value = serde_json::from_str(audio.frozen_inputs().1).ok()?;
         if let Some(proof) = hardware.get("import_artifact") {
@@ -357,31 +365,14 @@ fn registered_window(audio: &RegisteredAudio, envelope: &Value) -> Option<Range<
             }
             return Some(a..b);
         }
+        // SHA-only imports use the original WAV reader's truncated endpoints.
+        let a = (start * rate) as u64;
+        let b = ((end * rate) as u64).min(audio.frame_count);
+        return (a < b).then_some(a..b);
     }
     let start = seconds_to_frame(start, audio.sample_rate_hz);
     let end = seconds_to_frame(end, audio.sample_rate_hz).min(audio.frame_count);
     (start < end).then_some(start..end)
-}
-
-// Reproduce the previous registered window and V1 wire check only for
-// saved capture evidence; a truncated endpoint alone does not prove a match.
-fn legacy_truncated_window(audio: &RegisteredAudio, envelope: &Value) -> Option<Range<u64>> {
-    if envelope["channel_mapping"]["schema"].as_str() == Some("audio-import-map/v2") {
-        return None;
-    }
-    let analysis = &envelope["analysis"];
-    let start = analysis["window_start_seconds"].as_f64()?;
-    let end = analysis["window_end_seconds"].as_f64()?;
-    let rate = f64::from(audio.sample_rate_hz);
-    let legacy_start = (start * rate) as u64;
-    let legacy_end = ((end * rate) as u64).min(audio.frame_count);
-    let wire_start = rounded_ms(start).ok()? as f64 / 1000.0;
-    let wire_duration = rounded_ms(end - start).ok()? as f64 / 1000.0;
-    (legacy_start < legacy_end
-        && legacy_start == (wire_start * rate) as u64
-        && legacy_end == ((wire_start + wire_duration) * rate) as u64
-        && legacy_start.checked_add((wire_duration * rate) as u64) == Some(legacy_end))
-    .then_some(legacy_start..legacy_end)
 }
 
 #[derive(Default)]
@@ -713,10 +704,8 @@ struct Specimen {
 }
 
 impl Specimen {
-    fn new(audio: &RegisteredAudio, envelope: &Value, frames: Range<u64>) -> Result<Self> {
-        let mapping = &envelope["channel_mapping"];
-        let schema = mapping["schema"].as_str();
-        let (columns, wav_channels, imported) = if schema == Some("audio-import-map/v2") {
+    fn mapped_channels(audio: &RegisteredAudio, mapping: &Value) -> Result<(Vec<u16>, Vec<u16>)> {
+        if mapping["schema"].as_str() == Some("audio-import-map/v2") {
             let assignments = mapping["assignments"]
                 .as_array()
                 .ok_or_else(|| error("ANALYSIS_AI_SOURCE", "无法核对离线导入 AI 通道映射"))?;
@@ -744,7 +733,7 @@ impl Specimen {
             pairs.sort_unstable_by_key(|&(wav_ch, _)| wav_ch);
             let wav_channels = pairs.iter().map(|&(w, _)| w).collect();
             let columns = pairs.into_iter().map(|(_, c)| c).collect();
-            (columns, wav_channels, true)
+            Ok((columns, wav_channels))
         } else {
             let columns: Vec<u16> = serde_json::from_value(mapping["channel_order"].clone())
                 .map_err(|_| error("ANALYSIS_AI_SOURCE", "无法核对 AI 试样声道映射"))?;
@@ -752,8 +741,13 @@ impl Specimen {
                 return Err(error("ANALYSIS_AI_SOURCE", "AI 试样声道与原录音不一致"));
             }
             let wav_channels: Vec<u16> = (0..columns.len() as u16).collect();
-            (columns, wav_channels, false)
-        };
+            Ok((columns, wav_channels))
+        }
+    }
+
+    fn new(audio: &RegisteredAudio, envelope: &Value, frames: Range<u64>) -> Result<Self> {
+        let mapping = &envelope["channel_mapping"];
+        let (columns, wav_channels) = Self::mapped_channels(audio, mapping)?;
         let start = envelope["analysis"]["window_start_seconds"]
             .as_f64()
             .ok_or_else(window_error)?;
@@ -762,7 +756,7 @@ impl Specimen {
             .ok_or_else(window_error)?;
         let offset_ms = rounded_ms(start)?;
         let duration_ms = rounded_ms(end - start)?;
-        if imported {
+        if mapping["schema"].as_str() == Some("audio-import-map/v2") {
             if frames.start >= frames.end || frames.end > audio.frame_count || audio.sample_rate_hz == 0 {
                 return Err(window_error());
             }
@@ -798,6 +792,37 @@ impl Specimen {
             return Err(window_error());
         }
         Ok(Self {
+            columns,
+            wav_channels,
+            frames,
+            offset_ms,
+            duration_ms,
+        })
+    }
+
+    /// Reproduce the historical V1 wire check for saved capture evidence only.
+    fn for_legacy_evidence(audio: &RegisteredAudio, envelope: &Value) -> Option<Self> {
+        let mapping = &envelope["channel_mapping"];
+        if mapping["schema"].as_str() == Some("audio-import-map/v2") {
+            return None;
+        }
+        let (start, end) = registered_window_seconds(audio, envelope)?;
+        let rate = f64::from(audio.sample_rate_hz);
+        let frames = (start * rate) as u64..((end * rate) as u64).min(audio.frame_count);
+        let offset_ms = rounded_ms(start).ok()?;
+        let duration_ms = rounded_ms(end - start).ok()?;
+        let wire_start = offset_ms as f64 / 1000.0;
+        let wire_duration = duration_ms as f64 / 1000.0;
+        let wire_end = wire_start + wire_duration;
+        let old_start = (wire_start * rate) as u64;
+        if frames.start >= frames.end
+            || (old_start..(wire_end * rate) as u64) != frames
+            || old_start.checked_add((wire_duration * rate) as u64) != Some(frames.end)
+        {
+            return None;
+        }
+        let (columns, wav_channels) = Self::mapped_channels(audio, mapping).ok()?;
+        Some(Self {
             columns,
             wav_channels,
             frames,
@@ -1640,6 +1665,54 @@ mod tests {
         audio.frame_count = 432_000;
         envelope["analysis"]["window_end_seconds"] = json!(0.1 + 8.85);
         assert!(verify(audio, &envelope, 4800, 429_599).is_err());
+    }
+
+    #[test]
+    fn verify_saved_ai_falls_back_when_the_corrected_native_window_fails_v1() {
+        let root = tempfile::tempdir().unwrap();
+        let toolchain = json!({"toolchain_id":"local","execution_revision":format!("rust-sha256:{}", "a".repeat(64)),
+            "execution_mode":"resident_process","entrypoint":"tool.exe",
+            "package_dir":root.path(),"params":{},"timeout_seconds":1.0});
+        let (source, mut attempt) = native_fixture(root.path(), toolchain.clone());
+        let audio = &mut attempt.audio;
+        audio.sample_rate_hz = 44_100;
+        audio.frame_count = 383_670;
+        let mut envelope: Value = serde_json::from_str(source.config_json()).unwrap();
+        envelope["config"]["input_device_samplerate"] = json!(44_100);
+        envelope["analysis"]["window_start_seconds"] = json!(0.001);
+        envelope["analysis"]["window_end_seconds"] = json!(0.001 + 8.699);
+        let frames = registered_window(audio, &envelope).unwrap();
+        assert_eq!(frames, 44..383_670);
+        assert_eq!(
+            Specimen::new(audio, &envelope, frames).err().unwrap().0,
+            "ANALYSIS_AI_WINDOW"
+        );
+
+        let digest = [1; 32];
+        let mut review: SavedAiReview = serde_json::from_value(json!({
+            "status":"success","threshold":0.5,"decision_threshold_source":"default",
+            "passed":true,"ai_label":"OK","channel_index":2,
+            "toolchain_id":"local","execution_revision":toolchain["execution_revision"],
+            "deployment_sha256":"b".repeat(64),
+            "evidence":{"schema":"develop-ai-execution/v1","run_id":RUN,"audio_id":AUDIO,
+                "attempt_id":ATTEMPT,"save_job_id":SAVE,"source_identity":audio.source_identity,
+                "content_revision":audio.content_revision,"sample_rate_hz":44_100,
+                "channel_order":[7,2],"pcm16_sha256":hex_digest(&digest),
+                "window_start_frame":44,"window_end_frame_exclusive":383_669}
+        }))
+        .unwrap();
+        let verify = |review: &SavedAiReview| {
+            verify_saved_ai(Some(review), audio, ATTEMPT, &envelope, Some(&digest))
+        };
+        let verdict = verify(&review).unwrap().unwrap();
+        assert!(verdict.passed);
+        assert_eq!(verdict.channel_index, Some(2));
+        for (start, end) in [(44, 383_670), (44, 383_668), (43, 383_669)] {
+            let evidence = review.evidence.as_mut().unwrap();
+            evidence.window_start_frame = start;
+            evidence.window_end_frame_exclusive = end;
+            assert!(verify(&review).is_err());
+        }
     }
 
     #[test]

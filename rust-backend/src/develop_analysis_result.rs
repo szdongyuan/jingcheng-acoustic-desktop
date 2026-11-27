@@ -230,9 +230,10 @@ fn imported_frame_range(attempt: &InitialAttempt, envelope: &Value) -> Result<(u
         { return Err(invalid); }
         (a,b)
     } else {
+        // Match the historical original-WAV analysis for SHA-only imports.
         (
-            seconds_to_frame(start, attempt.audio.sample_rate_hz),
-            seconds_to_frame(end, attempt.audio.sample_rate_hz).min(attempt.audio.frame_count),
+            (start * rate) as u64,
+            ((end * rate) as u64).min(attempt.audio.frame_count),
         )
     };
     if range.0 >= range.1 || range.1 > attempt.audio.frame_count { return Err(invalid); }

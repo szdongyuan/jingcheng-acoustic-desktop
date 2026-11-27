@@ -371,8 +371,11 @@ fn positive(value: f64) -> bool {
     value.is_finite() && value > 0.0
 }
 
-/// Convert validated, nonnegative seconds to frames, correcting tiny
-/// undershoots of integer boundaries without rounding fractional frames.
+/// Convert validated, nonnegative seconds to frames. An undershoot of at most
+/// `1e-11 * max(|nearest_frame|, 1)` frames snaps to the integer boundary;
+/// other fractional frames truncate. This relative tolerance absorbs floating-
+/// point drift as frame indices grow, at the cost of also snapping genuine
+/// fractional endpoints inside the tolerance.
 pub fn seconds_to_frame(seconds: f64, rate: u32) -> u64 {
     let product = seconds * f64::from(rate);
     let nearest = product.round_ties_even();
@@ -612,6 +615,16 @@ mod tests {
                 expected
             );
         }
+    }
+
+    #[test]
+    fn seconds_to_frame_snaps_only_inside_the_relative_tolerance() {
+        let rate = 48_000;
+        let boundary = 480_000.0;
+        let tolerance = 1e-11 * boundary;
+        let just_below = |factor| (boundary - factor * tolerance) / f64::from(rate);
+        assert_eq!(seconds_to_frame(just_below(0.99), rate), 480_000);
+        assert_eq!(seconds_to_frame(just_below(1.01), rate), 479_999);
     }
 
     #[test]

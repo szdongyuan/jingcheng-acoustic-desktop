@@ -1176,6 +1176,15 @@ mod tests {
 
     #[test]
     fn imported_float32_with_ai_executes_end_to_end_and_rejects_broken_binding() {
+        import_with_ai_projects_verified_range(false);
+    }
+
+    #[test]
+    fn sha_only_import_projects_and_verifies_ai_using_legacy_truncated_frames() {
+        import_with_ai_projects_verified_range(true);
+    }
+
+    fn import_with_ai_projects_verified_range(sha_only: bool) {
         let Some(python_exe) = std::env::var_os("JINGCHEN_AI_TEST_PYTHON")
             .map(PathBuf::from)
             .or_else(|| {
@@ -1249,16 +1258,26 @@ mod tests {
         let db = dir.join("run_v2.db");
         create_full_run_v2_db(&db);
 
-        let frames = 2000u32;
-        let orig = dir.join("float32_8k.wav");
-        let mut fwav = Vec::new();
-        write_wav_header(&mut fwav, 3, 2, 8000, 32, frames);
-        for i in 0..frames {
-            let v = ((i as f64 * 0.1).sin() * 0.2) as f32;
-            fwav.extend_from_slice(&v.to_le_bytes());
-            fwav.extend_from_slice(&(v * 0.5).to_le_bytes());
-        }
-        fs::write(&orig, &fwav).unwrap();
+        let orig = dir.join("source.wav");
+        let (start_frame, end_frame, expected_end_frame) = if sha_only {
+            let frames = 432_000;
+            let mut wav = Vec::new();
+            write_wav_header(&mut wav, 1, 2, 48_000, 16, frames);
+            wav.resize(wav.len() + frames as usize * 4, 0);
+            fs::write(&orig, wav).unwrap();
+            (4800, 429_600, 429_599)
+        } else {
+            let frames = 2000u32;
+            let mut wav = Vec::new();
+            write_wav_header(&mut wav, 3, 2, 8000, 32, frames);
+            for i in 0..frames {
+                let v = ((i as f64 * 0.1).sin() * 0.2) as f32;
+                wav.extend_from_slice(&v.to_le_bytes());
+                wav.extend_from_slice(&(v * 0.5).to_le_bytes());
+            }
+            fs::write(&orig, wav).unwrap();
+            (0, 1600, 1600)
+        };
 
         let mut source = ImportedSource::open(&orig).unwrap();
         let req = ImportRequest {
@@ -1266,8 +1285,8 @@ mod tests {
             duration_seconds: 0.2,
             use_calibration: false,
             frame_range: Some(ImportFrameRange {
-                start_frame: 0,
-                end_frame: 1600,
+                start_frame,
+                end_frame,
             }),
             assignments: vec![
                 ChannelAssignment::Chart { wav_channel: 0 },
@@ -1293,6 +1312,12 @@ mod tests {
             .commit(&|| false, || Ok(()))
             .unwrap();
 
+        if sha_only {
+            // Model a v2 registration whose original WAV was bound only by SHA.
+            let conn = Connection::open(&db).unwrap();
+            conn.pragma_update(None, "user_version", 2).unwrap();
+            conn.execute("UPDATE run SET hardware_snapshot_json='{}'", []).unwrap();
+        }
         let mut input = open(&db, RUN, AUDIO, &|| false).unwrap();
         assert!(input.requires_ai);
         let store = crate::develop_analysis_store::AnalysisStore::new(&db);
@@ -1308,6 +1333,10 @@ mod tests {
         let measured = input
             .analyze_for_attempt_with_goldens(running.causal_revision, None, true, &|| false)
             .unwrap();
+        assert_eq!(
+            (measured.analysis.start_frame, measured.analysis.end_frame),
+            (start_frame, expected_end_frame)
+        );
         let runner = crate::develop_ai_analysis::DevelopAiRunner::default();
         let runs_root = dir.join("ai_runs");
         let ai = runner
@@ -1324,6 +1353,9 @@ mod tests {
                 .unwrap()
                 .unwrap();
         assert_eq!(projected.judgment, "PASS");
+        let payload = ai.result_payload();
+        assert_eq!(payload["evidence"]["window_start_frame"], start_frame);
+        assert_eq!(payload["evidence"]["window_end_frame_exclusive"], expected_end_frame);
         crate::develop_analysis_result::verify_published_ai(&projected.result, &attempt, projected.judgment).unwrap();
 
         // Fail closed if an enabled AI binding has an unregistered toolchain.

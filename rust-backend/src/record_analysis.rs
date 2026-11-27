@@ -41,7 +41,7 @@ use golden::GoldenSamples;
 use judgment::{evaluate_channel, ChannelMeasurements};
 pub use judgment::{CheckStatus, JudgmentCheck, JudgmentMetric, JudgmentStatus, RecordJudgment};
 pub use stft_score::ScoreTrace;
-pub use window::{golden_frame_options, GoldenFrameOptions};
+pub use window::{golden_frame_options, legacy_truncated_window_frames, GoldenFrameOptions};
 
 const MAX_ANALYSIS_SAMPLES: usize = 2_000_000;
 const MAX_FFT_SIZE: usize = 65_536;
