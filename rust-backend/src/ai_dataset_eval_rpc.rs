@@ -804,8 +804,8 @@ impl AiDatasetEvalManager {
             Categories(C),
             SampleIds(S),
         }
-        let sample_ids = params.get("sample_ids").filter(|v| !v.is_null());
-        let categories = params.get("categories").filter(|v| !v.is_null());
+        let sample_ids = params.get("sample_ids");
+        let categories = params.get("categories");
         let scope = match (sample_ids, categories) {
             (Some(_), Some(_)) => return Err(invalid("请不要同时指定导出类别和样本编号")),
             (None, None) => return Err(invalid("请选择导出类别或样本")),
@@ -1939,13 +1939,21 @@ if ($args.Count -gt 0) {
                 json!({"categories":["FAILED"],"sample_ids":[1]}),
                 "请不要同时指定导出类别和样本编号",
             ),
-            (json!({}), "请选择导出类别或样本"),
-            (json!({"categories":null}), "请选择导出类别或样本"),
-            (json!({"sample_ids":null}), "请选择导出类别或样本"),
+            (
+                json!({"sample_ids":[1],"categories":null}),
+                "请不要同时指定导出类别和样本编号",
+            ),
+            (
+                json!({"sample_ids":null,"categories":["FAILED"]}),
+                "请不要同时指定导出类别和样本编号",
+            ),
             (
                 json!({"categories":null,"sample_ids":null}),
-                "请选择导出类别或样本",
+                "请不要同时指定导出类别和样本编号",
             ),
+            (json!({}), "请选择导出类别或样本"),
+            (json!({"categories":null}), "请选择错误音频类别"),
+            (json!({"sample_ids":null}), "选择的导出样本编号无效"),
             (json!({"sample_ids":{}}), "选择的导出样本编号无效"),
             (json!({"sample_ids":[]}), "选择的导出样本编号无效"),
             (
@@ -1965,11 +1973,10 @@ if ($args.Count -gt 0) {
                 .as_object_mut()
                 .unwrap()
                 .extend(scopes.as_object().unwrap().clone());
-            assert_eq!(eval.export_errors(&request).unwrap_err(), invalid(message));
-            assert!(eval.export.is_none());
+            let reply = eval.export_errors(&request);
+            assert!(eval.export.is_none(), "spawned a worker for {scopes}");
+            assert_eq!(reply, Err(invalid(message)), "{scopes}");
         }
-        // A null field is absent when the other scope is valid.
-        params["sample_ids"] = Value::Null;
         params["categories"] = json!(["FAILED"]);
         let ack = eval.export_errors(&params).unwrap();
         let receipt = f.await_phase(
@@ -2013,7 +2020,7 @@ if ($args.Count -gt 0) {
                 &mut eval,
                 "export_errors",
                 json!({"job_id":job,"export_dir":export_dir,"threshold":0.65,
-            "sample_ids":[3,1,3],"categories":null,"mode":"raw_all_channels","summary_csv":true}),
+            "sample_ids":[3,1,3],"mode":"raw_all_channels","summary_csv":true}),
             )
             .unwrap();
         let receipt = f.await_phase(

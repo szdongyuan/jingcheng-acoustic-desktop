@@ -1,6 +1,7 @@
 const { test, before, after } = require('node:test');
 const assert = require('node:assert/strict');
-const { existsSync, readFileSync } = require('node:fs');
+const { once } = require('node:events');
+const { mkdtempSync, readFileSync, rmSync, writeFileSync } = require('node:fs');
 const path = require('node:path');
 const React = require('react');
 const { JSDOM } = require('jsdom');
@@ -575,13 +576,16 @@ test('sample selection is page-scoped and persists through search, filter and so
   } });
 });
 
-test('Chromium at 1000px keeps all row actions inside the cell and selection geometry fixed', async () => {
+test('Electron at 1000px keeps all row actions inside the cell and selection geometry fixed', async t => {
   const { createServer } = await import('vite');
-  const { chromium, expect } = require('@playwright/test');
+  const { default: react } = await import('@vitejs/plugin-react');
+  const { _electron, expect } = require('@playwright/test');
+  const root = path.resolve(__dirname, '..');
   const entry = '/dataset-eval-layout.js';
   const renderer = await createServer({
-    root: path.resolve(__dirname, '..'), appType: 'custom', logLevel: 'silent', server: { host: '127.0.0.1', hmr: false },
-    plugins: [{
+    root, configFile: false, appType: 'custom', logLevel: 'silent',
+    server: { host: '127.0.0.1', port: 0, strictPort: false, hmr: false, fs: { allow: ['..'] } },
+    plugins: [react(), {
       name: 'dataset-eval-layout-fixture',
       resolveId: id => id === entry ? `\0${entry}` : null,
       load: id => id === `\0${entry}` ? `
@@ -598,13 +602,34 @@ test('Chromium at 1000px keeps all row actions inside the cell and selection geo
         createRoot(document.getElementById('root')).render(React.createElement(Workspace));` : null,
     }],
   });
-  let browser;
+  let app;
   try {
-    await renderer.listen(0);
-    const url = renderer.resolvedUrls.local[0];
-    const channel = process.platform === 'win32' && !existsSync(chromium.executablePath()) ? 'msedge' : 'chromium';
-    browser = await chromium.launch({ channel });
-    const page = await browser.newPage({ viewport: { width: 1000, height: 1050 } });
+    // Vite 7's renderer.listen(0) treats 0 as unset and starts at 5173.
+    // Bind its HTTP server directly so the OS assigns the loopback port.
+    const { httpServer } = renderer;
+    const { host, port } = renderer.config.server;
+    const listening = once(httpServer, 'listening');
+    httpServer.listen(port, host);
+    await listening;
+    const address = httpServer.address();
+    assert.notEqual(address.port, 5173, 'the layout fixture must not use the development port');
+    const url = `http://${host}:${address.port}/`;
+
+    const scratch = mkdtempSync(path.join(root, 'node_modules', '.dataset-eval-layout-'));
+    t.after(() => rmSync(scratch, { recursive: true, force: true, maxRetries: 3 }));
+    const mainPath = path.join(scratch, 'main.cjs');
+    writeFileSync(mainPath, `
+      const { app, BrowserWindow } = require('electron');
+      let window;
+      app.whenReady().then(() => {
+        window = new BrowserWindow({ width: 1000, height: 1050, useContentSize: true, show: false,
+          webPreferences: { contextIsolation: false, nodeIntegration: false } });
+        return window.loadURL('about:blank');
+      }).catch(error => { console.error(error); app.exit(1); });
+    `);
+    app = await _electron.launch({ executablePath: require('electron'),
+      args: [mainPath, '--disable-gpu', `--user-data-dir=${path.join(scratch, 'profile')}`] });
+    const page = await app.firstWindow();
     const replies = {
       status: status(), results: paged(rows, 0, rows.length), scan_status: snapshot('scan-1'), playback_status: idlePlayback,
       'ai.list_toolchains': { toolchains: [tool], page: 1, page_size: 50, total: 1 }, 'config.list': { configs: [], page: 1, page_size: 50, total: 0 },
@@ -623,6 +648,7 @@ test('Chromium at 1000px keeps all row actions inside the cell and selection geo
     const pageErrors = [];
     page.on('pageerror', error => pageErrors.push(error.message));
     await page.goto(url);
+    assert.equal(await page.evaluate(() => innerWidth), 1000);
     const wrap = page.locator('.ai-eval-results-table-wrap');
     await expect(wrap).toContainText('motor-3.wav').catch(async error => {
       throw new Error(`${error.message}\n${pageErrors.join('\n')}\n${await page.locator('body').innerText()}`);
@@ -656,8 +682,8 @@ test('Chromium at 1000px keeps all row actions inside the cell and selection geo
     });
     assert.deepEqual(clippedActions, [], 'all three buttons fit in their cell and can be scrolled fully into view');
   } finally {
-    await browser?.close();
-    await renderer.close();
+    try { await app?.close(); }
+    finally { await renderer.close(); }
   }
 });
 
