@@ -66,7 +66,7 @@ const StftQueue = memo(function StftQueue({ queue, index, threshold, showAll, se
     <select aria-label="样本队列筛选" value={showAll ? 'all' : 'misclassified'} onChange={e => setShowAll(e.target.value === 'all')}>
       <option value="misclassified">只看错判</option><option value="all">全部样本</option>
     </select>
-    <div className="ai-eval-inline">
+    <div className="ai-eval-stft-nav">
       <button type="button" className="secondary compact" disabled={index === 0} onClick={() => pick(queue[index - 1].sample_id)}>← 上一条</button>
       <button type="button" className="secondary compact" disabled={index + 1 >= queue.length} onClick={() => pick(queue[index + 1].sample_id)}>下一条 →</button>
     </div>
@@ -154,14 +154,15 @@ export function AiDatasetStftView({ active, canEval, jobId, results, trialThresh
   const pick = useCallback((id: number) => { selectSample(id); setChannel(null); }, [selectSample]);
   if (!active) return null;
   const window = sample?.window;
+  const paths = sample && `来源：${sample.source_files.join(' · ')}${sample.source_files_truncated ? `（仅显示 ${sample.source_files.length} / ${sample.source_file_count} 条）` : ''}`;
   return <section id="evalStft" className="ai-eval-stft-layout" aria-label="STFT 时频排查" data-sample-id={selectedId}>
     <StftQueue queue={queue} index={index} threshold={trialThreshold} showAll={showAll} setShowAll={setShowAll} pick={pick} />
     <div className="ai-eval-box ai-eval-stft-main">
       {sample ? <>
         <header className="ai-eval-stack">
-          <div className="ai-eval-line"><div className="ai-eval-inline"><h3>{sample.name}</h3><SampleBadges row={sample} threshold={trialThreshold} /></div>
+          <div className="ai-eval-line ai-eval-stft-head-row"><div className="ai-eval-inline"><h3 title={sample.name}>{sample.name}</h3><SampleBadges row={sample} threshold={trialThreshold} /></div>
             <strong className="ai-eval-stft-score">分数：{scoreText(sample)} / 阈值 {formatThreshold(trialThreshold)}</strong></div>
-          <div className="ai-eval-stft-paths">来源：{sample.source_files.join(' · ')}{sample.source_files_truncated && `（仅显示 ${sample.source_files.length} / ${sample.source_file_count} 条）`}</div>
+          <div className="ai-eval-stft-paths" title={paths}>{paths}</div>
           <div>分析窗：{window ? `${window.window_start_sec.toFixed(3)} s – ${window.window_end_sec.toFixed(3)} s（${(window.effective_window_duration_ms / 1000).toFixed(3)} s）` : '—'} · 采样率 {sample.sample_rate_hz.toLocaleString('en-US')} Hz</div>
         </header>
         <div className="ai-eval-line ai-eval-stft-controls">
@@ -175,18 +176,20 @@ export function AiDatasetStftView({ active, canEval, jobId, results, trialThresh
             </select></label>
           </div>
           <div className="ai-eval-inline">
-            <button type="button" className="primary compact" disabled={!canEval || (playingHere ? stopDisabled : playDisabled)}
+            <button type="button" className="primary compact ai-eval-stft-play-btn" disabled={!canEval || (playingHere ? stopDisabled : playDisabled)}
               onClick={() => playingHere ? stop() : play(sample, channelIndex)}>{playingHere ? '■ 停止试听' : '▶ 试听当前通道'}</button>
             <button type="button" className="secondary compact" disabled={!canEval} onClick={openExport}>将该批错判导出音频 →</button>
           </div>
         </div>
-        {loaded && 'data' in loaded ? <Spectrogram key={key} grid={loaded.data} palette={palette} window={window ?? null}
-          playhead={playingHere && playback?.phase === 'playing' ? playbackSeconds(playback.timing) : null} /> : loaded ? <div className="ai-eval-banner ai-eval-error" role="alert">
-            <span>STFT 加载失败：{loaded.error}</span><button type="button" className="secondary compact" disabled={!canEval || !!request} onClick={() => {
-              setCache(prev => { const next = new Map(prev); next.delete(key!); return next; });
-              setRequest({ sample_id: sample.sample_id, channel_index: channelIndex, retryId: loaded.retryId });
-            }}>重试加载</button>
-          </div> : <div className="ai-eval-banner ai-eval-info" role="status">{canEval ? '正在加载 STFT…' : '只读模式下无法加载新的时频图。'}</div>}
+        <div className="ai-eval-stft-stage">
+          {loaded && 'data' in loaded ? <Spectrogram key={key} grid={loaded.data} palette={palette} window={window ?? null}
+            playhead={playingHere && playback?.phase === 'playing' ? playbackSeconds(playback.timing) : null} /> : loaded ? <div className="ai-eval-banner ai-eval-error" role="alert">
+              <span>STFT 加载失败：{loaded.error}</span><button type="button" className="secondary compact" disabled={!canEval || !!request} onClick={() => {
+                setCache(prev => { const next = new Map(prev); next.delete(key!); return next; });
+                setRequest({ sample_id: sample.sample_id, channel_index: channelIndex, retryId: loaded.retryId });
+              }}>重试加载</button>
+            </div> : <div className="ai-eval-banner ai-eval-info" role="status">{canEval ? '正在加载 STFT…' : '只读模式下无法加载新的时频图。'}</div>}
+        </div>
       </> : <div role="status">当前队列没有错判样本，可切换到全部样本检查。</div>}
     </div>
   </section>;

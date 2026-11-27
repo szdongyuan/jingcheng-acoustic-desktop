@@ -1,5 +1,6 @@
 const { test, before, after } = require('node:test');
 const assert = require('node:assert/strict');
+const { readFileSync } = require('node:fs');
 const path = require('node:path');
 const React = require('react');
 const { JSDOM } = require('jsdom');
@@ -182,6 +183,44 @@ const scanButton = '扫描';
 const folderLabel = '测试集根目录';
 const names = doc => [...doc.querySelectorAll('#evalPopulated .ai-eval-table tbody tr td:first-child strong')].map(cell => cell.textContent);
 
+test('workspace CSS normalizes controls and keeps scrolling and table geometry stable', () => {
+  const css = readFileSync(path.join(__dirname, '../src/DevelopManagementPages.css'), 'utf8');
+  const { window } = new JSDOM();
+  try {
+    const style = window.document.createElement('style');
+    style.textContent = css.slice(css.indexOf('/* Offline AI dataset evaluation */'));
+    window.document.head.append(style);
+    const rules = [...style.sheet.cssRules];
+    const expectStyle = (selector, property, expected) => {
+      const rule = rules.findLast(rule => rule.selectorText?.split(/,\s*/).includes(selector) && rule.style.getPropertyValue(property));
+      assert.equal(rule?.style.getPropertyValue(property), expected, `${selector} needs ${property}: ${expected}`);
+    };
+    const scope = '.ai-eval-workspace';
+    for (const control of ['input:not([type="checkbox"]):not([type="radio"]):not([type="range"])', 'select']) {
+      expectStyle(`${scope} ${control}`, 'height', '29px');
+    }
+    for (const [type, height] of [['radio', 'auto'], ['range', '22px']]) {
+      const selector = `${scope} input[type="${type}"]`;
+      expectStyle(selector, 'height', height);
+      expectStyle(selector, 'padding', '0px');
+      expectStyle(selector, 'accent-color', 'var(--ind-accent)');
+    }
+    for (const label of ['label.ai-eval-inline', '.ai-eval-options label', '.ai-eval-legend label', '.ai-eval-sort-field', 'label.ai-eval-export-category']) {
+      expectStyle(`${scope} ${label}`, 'flex-direction', 'row');
+    }
+    for (const scroller of [scope, '.ai-eval-table-wrap', '.ai-eval-results-table-wrap', '.ai-eval-stft-queue', '.ai-eval-export-preview pre']) {
+      expectStyle(scroller, 'scrollbar-gutter', 'stable');
+    }
+    for (const table of ['.ai-eval-table', '.ai-eval-matrix']) expectStyle(table, 'table-layout', 'fixed');
+    expectStyle('.ai-eval-results-table-wrap', 'height', '330px');
+    expectStyle('.ai-eval-stft-stage', 'min-height', '360px');
+    expectStyle('.ai-eval-sub-tabs', 'min-height', '36px');
+    expectStyle('.ai-eval-playback-pill .compact', 'height', '24px');
+  } finally {
+    window.close();
+  }
+});
+
 test('toolchain management is default, dirty tab navigation is guarded, and unsupported status omits evaluation', async () => {
   await mount(async ({ doc, click, open, input, calls }) => {
     const editor = () => doc.querySelector('[data-testid="ai-toolchain-editor"]');
@@ -206,6 +245,31 @@ test('toolchain management is default, dirty tab navigation is guarded, and unsu
     assert.equal(doc.querySelector('.ai-eval-top-tabs'), null);
     assert.equal(calls.length, 0);
   }, { props: { datasetEvalSupported: undefined } });
+});
+
+test('setup keeps the directory and fixed-width start control in the grid, with options and full summaries below', async () => {
+  await mount(async ({ doc, open, click, field, button, waitFor }) => {
+    await open();
+    const grid = doc.querySelector('.ai-eval-setup-grid');
+    assert.equal(grid.children.length, 4);
+    assert.equal(grid.lastElementChild, button(startLabel));
+    assert.ok(button(startLabel).classList.contains('ai-eval-start-btn'));
+    assert.ok(grid.contains(field(folderLabel)));
+    const summaryRow = doc.querySelector('.ai-eval-summary');
+    const [options, configSummary, scanBadge] = summaryRow.children;
+    assert.ok(options.matches('.ai-eval-options'));
+    for (const label of ['仅送入第 1 个通道', '排除 NOTLABEL']) assert.ok(options.contains(field(label)));
+    assert.ok(configSummary.matches('.ai-eval-config-summary'));
+    assert.ok(scanBadge.matches('.ai-eval-scan-badge'));
+    await click('选择测试集目录并扫描');
+    await waitFor(() => doc.querySelector('#evalPreview'));
+    assert.match(configSummary.textContent, /双通道配置.*CH2, CH4/);
+    assert.equal(configSummary.title, configSummary.textContent);
+    assert.match(scanBadge.textContent, /已扫描：8 个样本/);
+    assert.equal(scanBadge.title, scanBadge.textContent);
+    const tables = [...doc.querySelectorAll('#evalPreview .ai-eval-table')];
+    assert.deepEqual(tables.map(table => table.querySelectorAll(':scope > colgroup > col').length), [5, 2]);
+  });
 });
 
 for (const stage of ['scan', 'scan_status', 'scan_rows']) {
@@ -357,6 +421,7 @@ test('remount reattaches from unscoped status, reads pages, shows ETA/counts, an
     assert.equal(calls.filter(([m, p]) => m === 'status' && !p.job_id).length, 2);
     assert.ok(calls.some(([m, p]) => m === 'scan_rows' && p.kind === 'samples'));
     assert.ok(calls.some(([m, p]) => m === 'results' && p.offset === 4));
+    assert.ok(button('■ 停止推理').matches('.ai-eval-setup-grid > .ai-eval-start-btn'));
     await click('■ 停止推理');
     assert.deepEqual(calls.find(([m]) => m === 'cancel')[1], { job_id: 'job-1' });
     assert.equal(button(/正在停止/).disabled, true);
@@ -371,6 +436,65 @@ test('remount reattaches from unscoped status, reads pages, shows ETA/counts, an
     if (method === 'cancel') { phase = 'cancelling'; return { job_id: 'job-1', phase }; }
     return fallback(method, params);
   } });
+});
+
+test('dashboard separates filters from labeled search and sorting, and reserves explicit table columns', async () => {
+  await mount(async ({ doc, open, click, field, window, waitFor }) => {
+    await open();
+    await waitFor(() => names(doc).length === 2);
+    const select = field('样本排序');
+    const label = select.closest('label.ai-eval-sort-field');
+    assert.ok(label, 'the sort select is wrapped by a visible label');
+    assert.equal(label.querySelector('span').textContent, '排序方式');
+    assert.match(select.title, /漏检\(NG→OK\).*误杀\(OK→NG\).*试算阈值/);
+    assert.deepEqual([...select.options].map(option => [option.value, option.textContent]), [
+      ['severity', '错判优先（离阈值越远越靠前）'], ['score_asc', '合格分数：从低到高'],
+      ['score_desc', '合格分数：从高到低'], ['name', '样本名称：A → Z'],
+    ]);
+    const toolbar = doc.querySelector('#evalPopulated .ai-eval-table-controls');
+    assert.ok(label.matches('.ai-eval-table-controls > .ai-eval-search-sort > label'));
+    assert.ok(field('搜索样本名或路径').matches('.ai-eval-search-sort > .ai-eval-search-input'));
+    assert.ok(toolbar.firstElementChild.matches('.ai-eval-pills[aria-label="样本筛选"]'));
+    const table = doc.querySelector('#evalPopulated .ai-eval-results-table-wrap > table[aria-label="推理样本明细"]');
+    assert.ok(table, 'results use their own stable scroll area');
+    const columns = () => [...table.querySelectorAll(':scope > colgroup > col')].map(col => col.style.width);
+    const widths = ['24%', '8%', '9%', '11%', '14%', '19%', '15%'];
+    assert.deepEqual(columns(), widths);
+    await click(/全部样本/, toolbar);
+    assert.equal(names(doc).length, rows.length);
+    assert.deepEqual(columns(), widths);
+
+    const readout = doc.querySelector('.ai-eval-hist-head .ai-eval-hist-readout');
+    assert.ok(readout);
+    assert.equal(readout.title, readout.textContent);
+    const canvas = doc.querySelector('canvas');
+    canvas.getBoundingClientRect = () => ({ left: 0, width: canvas.width });
+    await React.act(async () => canvas.dispatchEvent(new window.MouseEvent('mousemove', { bubbles: true, clientX: canvas.width / 2 })));
+    assert.match(readout.title, /区间.*真实 OK.*NOTLABEL/);
+    assert.equal(readout.title, readout.textContent);
+    assert.ok(field('图上显示 NOTLABEL').closest('.ai-eval-legend > label.ai-eval-legend-toggle'));
+  }, { job: status() });
+});
+
+test('confusion matrix communicates the selected filter from either the matrix or the toolbar', async () => {
+  await mount(async ({ doc, open, button, click, waitFor }) => {
+    await open();
+    await waitFor(() => names(doc).length === 2);
+    const matrix = doc.querySelector('.ai-eval-matrix');
+    const pressed = () => [...matrix.querySelectorAll('button')].map(cell => cell.getAttribute('aria-pressed'));
+    assert.deepEqual(pressed(), ['false', 'false', 'false', 'false']);
+    await click(/正确拦截/, matrix);
+    assert.deepEqual(names(doc), ['motor-4.wav']);
+    assert.deepEqual(pressed(), ['false', 'false', 'false', 'true']);
+    const filters = doc.querySelector('.ai-eval-pills');
+    assert.equal(button(/正确拦截/, filters).getAttribute('aria-pressed'), 'true');
+    await click(/漏检 NG→OK/, filters);
+    assert.deepEqual(names(doc), ['motor-3.wav']);
+    assert.deepEqual(pressed(), ['false', 'false', 'true', 'false']);
+    await click(/全部样本/, filters);
+    assert.deepEqual(pressed(), ['false', 'false', 'false', 'false']);
+    assert.equal(matrix.querySelectorAll(':scope > colgroup > col').length, 3);
+  }, { job: status() });
 });
 
 test('terminal dashboard updates verdicts, KPI and canvas locally; failure details, playback, CSV and sub-tabs stay scoped', async () => {
@@ -403,13 +527,28 @@ test('terminal dashboard updates verdicts, KPI and canvas locally; failure detai
     await click('查看失败明细');
     assert.deepEqual(names(doc), ['motor-7.wav']);
     assert.match(doc.querySelector('#evalPopulated .ai-eval-table tbody').textContent, /进程超时/);
+    const tabs = doc.querySelector('.ai-eval-sub-tabs');
+    const dashboard = doc.querySelector('#evalPopulated');
+    const workspaceChildren = [...tabs.parentElement.children];
+    assert.equal(tabs.nextElementSibling, dashboard);
     await click('▶ 试听');
     assert.deepEqual(calls.find(([m]) => m === 'play_sample')[1], { job_id: 'job-1', sample_id: 7, channel_index: 0 });
     await waitFor(() => doc.body.textContent.includes('正在播放：motor-7.wav'));
     assert.match(doc.body.textContent, /CH2.*0\.5s \/ 1\.0s/);
+    const dock = tabs.querySelector('.ai-eval-playback-dock');
+    const playbackStatus = dock?.querySelector('[role="status"]');
+    assert.ok(playbackStatus, 'playback status belongs in the sub-tab dock, not a workspace banner');
+    assert.match(playbackStatus.textContent, /正在播放：motor-7\.wav/);
+    assert.ok([...playbackStatus.querySelectorAll('button')].some(button => button.textContent === '■ 停止试听'));
+    assert.deepEqual([...tabs.parentElement.children], workspaceChildren, 'playback must not insert a new row');
+    assert.ok(dashboard.querySelector('.ai-eval-row-actions > button.ai-eval-play-btn'));
+    assert.equal(dashboard.querySelector('.ai-eval-play-btn').textContent, '■ 停止');
     await click('■ 停止');
     assert.deepEqual(calls.find(([m]) => m === 'stop_playback')[1], { playback_id: 'play-1' });
     await waitFor(() => !doc.body.textContent.includes('正在播放：'));
+    assert.equal(dock.querySelector('[role="status"]'), null);
+    assert.equal(dashboard.querySelector('.ai-eval-play-btn').textContent, '▶ 试听');
+    assert.deepEqual([...tabs.parentElement.children], workspaceChildren);
     await click('⬇ 导出明细 CSV');
     assert.deepEqual(calls.find(([m]) => m === 'save_csv')[1], { job_id: 'job-1', threshold: .65, exclude_notlabel: false });
     assert.match(doc.body.textContent, /detail\.csv/);
@@ -458,6 +597,11 @@ test('normal STFT state steps through the trial-threshold queue, authorizes CH4 
     assert.match(stft.textContent, /分数：0\.80 \/ 阈值 0\.65/);
     assert.match(stft.textContent, /0\.500.*8\.500.*8,000 Hz/);
     assert.match(stft.textContent, /motor-3_CH2\.wav.*motor-3_CH4\.wav/);
+    const paths = stft.querySelector('.ai-eval-stft-paths');
+    assert.equal(paths.title, paths.textContent);
+    assert.ok(stft.querySelector('.ai-eval-stft-head-row > .ai-eval-stft-score'));
+    for (const label of ['← 上一条', '下一条 →']) assert.ok(button(label, stft).matches('.ai-eval-stft-nav > button'));
+    assert.ok(button('▶ 试听当前通道', stft).classList.contains('ai-eval-stft-play-btn'));
     assert.equal(stft.querySelector('[aria-current="true"]').querySelector('strong').textContent, 'motor-3.wav');
     assert.equal(button('← 上一条', stft).disabled, true);
     assert.match(field('显示与试听通道').options[0].textContent, /CH2.*已送入 AI/);
@@ -516,6 +660,9 @@ test('STFT serializes the single backend worker, hides stale replies, and retrie
     await click('STFT 时频排查');
     const stft = doc.querySelector('#evalStft');
     assert.match(stft.textContent, /正在加载 STFT/);
+    const stage = stft.querySelector('.ai-eval-stft-stage');
+    assert.ok(stage, 'STFT reserves the same stage across loading, failure, and success');
+    assert.match(stage.querySelector('[role="status"]').textContent, /正在加载 STFT/);
     await input(field('显示与试听通道'), '1');
     await click('下一条 →', stft);
     assert.equal(requests.length, 1);
@@ -527,12 +674,14 @@ test('STFT serializes the single backend worker, hides stale replies, and retrie
     assert.deepEqual(requests.map(({ sample_id, channel_index }) => [sample_id, channel_index]), [[3, 0], [2, 0]]);
     await React.act(async () => latest.resolve({ stft_id: '2', ...requests[1], phase: 'failed', fatal_error: { code: 'IO_ERROR', message: 'WAV 解码失败' } }));
     assert.match(stft.querySelector('[role="alert"]').textContent, /WAV 解码失败/);
+    assert.match(stage.querySelector('[role="alert"]').textContent, /WAV 解码失败/);
     await click('重试加载', stft);
     assert.match(stft.querySelector('[role="alert"]').textContent, /回执无效/);
     await click('重试加载', stft);
     assert.match(stft.querySelector('[role="alert"]').textContent, /回执无效/, 'finite levels outside the f32 wire range are rejected');
     await click('重试加载', stft);
     assert.ok(stft.querySelector('canvas'));
+    assert.ok(stage.querySelector('canvas[aria-label="STFT 时频图"]'));
     assert.equal(calls.filter(([m]) => m === 'stft_start').length, 5);
   }, { job: status(), rpc(method, params, fallback) {
     if (method === 'results') return paged(pairedRows, params.offset);
@@ -720,6 +869,8 @@ test('error export stays in sync with threshold, selected files and summary, the
       mode: 'ai_selected_only', categories: ['OK_to_NG', 'FAILED', 'NOTLABEL_as_NG'], summary_csv: true });
     await waitFor(() => doc.querySelector('#evalExport').textContent.includes('one.wav'));
     assert.doesNotMatch(doc.querySelector('#evalExport').textContent, /two\.wav/);
+    const columns = [...doc.querySelectorAll('#evalExport [aria-label="导出文件错误"] table > colgroup > col')];
+    assert.deepEqual(columns.map(col => col.style.width), ['45%', '55%']);
     await click('下一页', doc.querySelector('#evalExport'));
     assert.match(doc.querySelector('#evalExport').textContent, /two\.wav.*磁盘写入失败/);
     await click('上一页', doc.querySelector('#evalExport'));

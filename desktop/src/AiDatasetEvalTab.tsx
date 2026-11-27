@@ -504,6 +504,19 @@ export function AiDatasetEvalTab({ canDatasetEval, captureActive, exportSession 
   const playingRow = playback?.job_id === job?.job_id ? results.find(row => row.sample_id === playback?.sample_id) : undefined;
   const playbackChannel = playback?.channel_index != null ? playingRow?.channels[playback.channel_index]?.number : undefined;
   const timing = playback?.timing;
+  const playbackText = playbackActive && playback
+    ? `${playback.phase === 'stopping' ? '正在停止试听' : playback.phase === 'starting' ? '正在准备播放' : '正在播放'}：${playingRow?.name ?? `样本 ${playback.sample_id}`}`
+      + (playbackChannel === undefined ? '' : ` · CH${playbackChannel}`)
+      + (timing ? ` · ${(Number(timing.copied_device_frames) / timing.device_sample_rate).toFixed(1)}s / ${(Number(timing.device_frames) / timing.device_sample_rate).toFixed(1)}s` : '')
+    : null;
+  const configSummary = config
+    ? `复用配置：${selectedConfig?.name ?? `配置 ${config.config_id}`} · 分析窗：起点 ${config.analysis_window_offset_ms} ms，时长 ${config.analysis_duration} s · `
+      + `${config.selected_channels.map(ch => `CH${ch + 1}`).join(', ')} · 优先按 CH 编号匹配，无匹配时按顺序映射${setup.first_channel_only ? '，仅保留第 1 个映射通道' : ''} · `
+      + `不完整分析：${config.allow_incomplete_recording_analysis ? '允许' : '拒绝'}`
+    : '选择检测配置后复用其分析窗口和通道。';
+  const scanSummary = scanning ? (scanRequest?.restore ? '正在恢复扫描预览…' : '正在扫描…') : scan?.summary
+    ? `${scan.phase === 'ready' ? '已扫描' : '扫描失败'}：${scan.summary.total_samples} 个样本（OK ${scan.summary.ok_samples} · NG ${scan.summary.ng_samples} · NOTLABEL ${scan.summary.notlabel_samples} · 跳过 ${scan.summary.ignored_files + scan.summary.corrupt_files}）`
+    : setup.dataset_dir ? '尚未扫描' : '未选择测试集文件夹';
   const fieldError = (field: SetupField) => ({ className: validation?.field === field ? 'field-error' : undefined,
     'aria-invalid': validation?.field === field || undefined, 'aria-describedby': validation?.field === field ? 'ai-eval-validation' : undefined });
   const nav = (id: SubTab, name: string) => <button type="button" className="secondary compact" aria-pressed={subTab === id}
@@ -527,27 +540,23 @@ export function AiDatasetEvalTab({ canDatasetEval, captureActive, exportSession 
           {setup.config_id && !catalog?.configs.some(option => option.id === setup.config_id) && <option value={setup.config_id} disabled>{setup.config_id}（当前不可用）</option>}
           {catalog?.configs.map(option => <option key={option.id} value={option.id}>{option.name}{option.config ? '' : '（分析窗或通道无效）'}</option>)}
         </select></label>
-        <div className="ai-eval-options">
-          <label><input type="checkbox" checked={setup.first_channel_only} disabled={setupLocked} onChange={e => editSetup({ first_channel_only: e.target.checked })} />仅送入第 1 个通道</label>
-          <label><input type="checkbox" checked={setup.exclude_notlabel} disabled={setupLocked} onChange={e => editSetup({ exclude_notlabel: e.target.checked })} />排除 NOTLABEL</label>
-        </div>
         <div className="ai-eval-field"><label htmlFor="ai-eval-directory">测试集根目录</label><div className="ai-eval-inline ai-eval-folder">
           <input id="ai-eval-directory" type="text" value={setup.dataset_dir} disabled={setupLocked} {...fieldError('dataset_dir')}
             onChange={e => editSetup({ dataset_dir: e.target.value })} placeholder="包含 OK / NG / NOTLABEL" />
           <button type="button" className="secondary compact" disabled={setupLocked || !!operation} onClick={() => pickDirectory(false)}>选择文件夹</button>
           <button type="button" className="secondary compact" disabled={controlsLoading || scanning || !!operation} onClick={() => void scanDataset(setup)}>扫描</button>
         </div></div>
-        {busyJob ? <button type="button" className="secondary compact ai-eval-stop" disabled={!canDatasetEval || !!operation || !!cancelling}
+        {busyJob ? <button type="button" className="secondary compact ai-eval-start-btn ai-eval-stop" disabled={!canDatasetEval || !!operation || !!cancelling}
           onClick={cancel}>{cancelling ? '正在停止…' : '■ 停止推理'}</button>
-          : <button type="button" className="primary compact" disabled={startDisabled} onClick={() => start()}>▶ 开始推理</button>}
+          : <button type="button" className="primary compact ai-eval-start-btn" disabled={startDisabled} onClick={() => start()}>▶ 开始推理</button>}
       </div>
       <div className="ai-eval-summary">
-        {config ? <span>复用配置：<strong>{selectedConfig?.name ?? `配置 ${config.config_id}`}</strong> · 分析窗：起点 {config.analysis_window_offset_ms} ms，时长 {config.analysis_duration} s ·
-          {' '}{config.selected_channels.map(ch => `CH${ch + 1}`).join(', ')} · 优先按 CH 编号匹配，无匹配时按顺序映射{setup.first_channel_only ? '，仅保留第 1 个映射通道' : ''} ·
-          {' '}不完整分析：{config.allow_incomplete_recording_analysis ? '允许' : '拒绝'}</span> : <span>选择检测配置后复用其分析窗口和通道。</span>}
-        <span className="ai-eval-badge">{scanning ? (scanRequest?.restore ? '正在恢复扫描预览…' : '正在扫描…') : scan?.summary
-          ? `${scan.phase === 'ready' ? '已扫描' : '扫描失败'}：${scan.summary.total_samples} 个样本（OK ${scan.summary.ok_samples} · NG ${scan.summary.ng_samples} · NOTLABEL ${scan.summary.notlabel_samples} · 跳过 ${scan.summary.ignored_files + scan.summary.corrupt_files}）`
-          : setup.dataset_dir ? '尚未扫描' : '未选择测试集文件夹'}</span>
+        <div className="ai-eval-options">
+          <label><input type="checkbox" checked={setup.first_channel_only} disabled={setupLocked} onChange={e => editSetup({ first_channel_only: e.target.checked })} />仅送入第 1 个通道</label>
+          <label><input type="checkbox" checked={setup.exclude_notlabel} disabled={setupLocked} onChange={e => editSetup({ exclude_notlabel: e.target.checked })} />排除 NOTLABEL</label>
+        </div>
+        <span className="ai-eval-config-summary" title={configSummary}>{configSummary}</span>
+        <span className="ai-eval-badge ai-eval-scan-badge" title={scanSummary}>{scanSummary}</span>
       </div>
     </div>
     {captureActive && canDatasetEval && <div className="ai-eval-banner ai-eval-warning" role="status">当前产线正在录音或工位已布防，暂不能开始推理或试听。</div>}
@@ -576,13 +585,16 @@ export function AiDatasetEvalTab({ canDatasetEval, captureActive, exportSession 
         <button type="button" className="secondary compact" disabled={startDisabled || job.scan_id !== scan?.scan_id} onClick={() => start(true)}>重试失败项</button>
       </div>
     </div>}
-    {playbackActive && playback && <div className="ai-eval-banner ai-eval-info" role="status">
-      <span>{playback.phase === 'stopping' ? '正在停止试听' : playback.phase === 'starting' ? '正在准备播放' : '正在播放'}：{playingRow?.name ?? `样本 ${playback.sample_id}`}
-        {playbackChannel !== undefined && ` · CH${playbackChannel}`}{timing && ` · ${(Number(timing.copied_device_frames) / timing.device_sample_rate).toFixed(1)}s / ${(Number(timing.device_frames) / timing.device_sample_rate).toFixed(1)}s`}</span>
-      <button type="button" className="secondary compact" disabled={stopDisabled} onClick={stopPlayback}>■ 停止试听</button>
-    </div>}
     <div className="ai-eval-sub-tabs" role="group" aria-label="测试集分析视图">
-      {nav('eval', '评估分析与错判清单')}{nav('stft', 'STFT 时频排查')}{nav('export', '导出错误音频')}
+      <div className="ai-eval-sub-tab-group">
+        {nav('eval', '评估分析与错判清单')}{nav('stft', 'STFT 时频排查')}{nav('export', '导出错误音频')}
+      </div>
+      <div className="ai-eval-playback-dock">
+        {playbackText !== null && <div className="ai-eval-playback-pill" role="status">
+          <span className="ai-eval-playback-text" title={playbackText}>{playbackText}</span>
+          <button type="button" className="secondary compact" disabled={stopDisabled} onClick={stopPlayback}>■ 停止试听</button>
+        </div>}
+      </div>
     </div>
     {canDatasetEval && (!checkedJob || operation === 'start') && <div className="ai-eval-banner ai-eval-info" role="status">正在确认推理任务…</div>}
     {busyJob && job ? <div id="evalRunning" className="ai-eval-box" role="status">
@@ -602,7 +614,7 @@ export function AiDatasetEvalTab({ canDatasetEval, captureActive, exportSession 
           if (outcome !== 'NG_to_OK' && outcome !== 'OK_to_NG') setStftShowAll(true);
           setSelectedSampleId(row.sample_id); setSubTab('stft');
         }}
-        renderPlay={row => <button type="button" className="secondary compact" disabled={rowPlaying(row) ? stopDisabled : playDisabled}
+        renderPlay={row => <button type="button" className="secondary compact ai-eval-play-btn" disabled={rowPlaying(row) ? stopDisabled : playDisabled}
           onClick={() => rowPlaying(row) ? stopPlayback() : playSample(row)}>{rowPlaying(row) ? '■ 停止' : '▶ 试听'}</button>} />}
       <AiDatasetStftView key={`stft:${job.job_id}`} active={subTab === 'stft'} canEval={canDatasetEval} jobId={job.job_id} results={results}
         trialThreshold={threshold} sampleId={selectedSampleId} selectSample={setSelectedSampleId} showAll={stftShowAll} setShowAll={setStftShowAll}
@@ -653,7 +665,9 @@ function ScanPreview({ scan, preview, start, startDisabled, paging, changePage }
     {!preview && paging && <span role="status">正在加载扫描明细…</span>}
     {preview && <><section className="ai-eval-box">
       <h3>通道配对明细预览</h3>
-      <div className="ai-eval-table-wrap"><table className="ai-eval-table"><thead><tr><th>样本名称</th><th>目录标签</th><th>存放形态</th><th>原始通道 → 送入 AI</th><th>状态</th></tr></thead>
+      <div className="ai-eval-table-wrap"><table className="ai-eval-table">
+        <colgroup><col style={{ width: '28%' }} /><col style={{ width: '11%' }} /><col style={{ width: '15%' }} /><col style={{ width: '28%' }} /><col style={{ width: '18%' }} /></colgroup>
+        <thead><tr><th>样本名称</th><th>目录标签</th><th>存放形态</th><th>原始通道 → 送入 AI</th><th>状态</th></tr></thead>
         <tbody>{preview.samples.page.items.map(row => <tr key={row.sample_id}>
           <td>{row.name}</td><td>{row.true_label}</td><td>{morphologyLabels[row.morphology]}</td>
           <td>{row.channels.map(ch => `CH${ch.number}`).join(', ')} · {mappingText(row) || '—'}</td>
@@ -663,7 +677,9 @@ function ScanPreview({ scan, preview, start, startDisabled, paging, changePage }
     </section>
     {preview.warnings.page.total > 0 && <section className="ai-eval-box">
       <h3>扫描警告与跳过文件</h3>
-      <div className="ai-eval-table-wrap"><table className="ai-eval-table"><thead><tr><th>文件路径</th><th>状态 / 诊断</th></tr></thead>
+      <div className="ai-eval-table-wrap"><table className="ai-eval-table">
+        <colgroup><col style={{ width: '45%' }} /><col style={{ width: '55%' }} /></colgroup>
+        <thead><tr><th>文件路径</th><th>状态 / 诊断</th></tr></thead>
         <tbody>{preview.warnings.page.items.map((row, i) => <tr key={preview.warnings.page.offset + i}><td>{row.path}</td><td>警告：{row.message}</td></tr>)}</tbody>
       </table></div>
       {pageControls(preview.warnings, 'warnings')}
@@ -704,24 +720,26 @@ function EvalDashboard({ results, metrics, threshold, defaultThreshold, setOverr
   const offset = shownPage * tablePageSize;
   const changeFilter = (value: EvalFilter) => { setPage(0); setFilter(value); };
   const changeThreshold = (value: number | null) => { setPage(0); setOverride(value); };
-  const cell = (key: EvalFilter, count: number, label: string, tone: string) => <td className={`ai-eval-${tone}`}><button type="button" onClick={() => changeFilter(key)}><strong>{count}</strong> {label}</button></td>;
+  const cell = (key: EvalFilter, count: number, label: string, tone: string) => <td className={`ai-eval-${tone}`}>
+    <button type="button" aria-pressed={filter === key} onClick={() => changeFilter(key)}><strong>{count}</strong> {label}</button>
+  </td>;
   const m = metrics;
   const filterCounts: Record<EvalFilter, number> = { misclassified: m.ngOk + m.okNg, fn: m.ngOk, fp: m.okNg, notlabel, failed: m.failedCount,
     tp_ok: m.okOk, tn_ng: m.ngNg, all: results.length };
   return <div id="evalPopulated" className="ai-eval-stack">
     <div className="ai-eval-box ai-eval-threshold">
-      <div className="ai-eval-inline ai-eval-threshold-values">
-        <label htmlFor="ai-eval-threshold-range">试算合格阈值</label>
+      <div className="ai-eval-threshold-values">
+        <label className="ai-eval-threshold-label" htmlFor="ai-eval-threshold-range">试算合格阈值</label>
         <input id="ai-eval-threshold-range" type="range" min="0" max="1" step="0.01" value={threshold}
           onChange={e => { setNumberDraft(null); changeThreshold(e.target.valueAsNumber); }} />
         <input aria-label="试算合格阈值数值" type="number" min="0" max="1" step="0.01" value={numberDraft ?? formatThreshold(threshold)}
           onChange={e => { setNumberDraft(e.target.value); if (isProbability(e.target.valueAsNumber)) changeThreshold(e.target.valueAsNumber); }}
           onBlur={() => setNumberDraft(null)} />
         <button type="button" className="secondary compact" onClick={() => { setNumberDraft(null); changeThreshold(null); }}>恢复默认 ({formatThreshold(defaultThreshold ?? fallbackThreshold)})</button>
-        <span className="ai-eval-badge">{defaultThreshold === null ? '默认阈值未解析 · 0.50 为预览值'
+        <span className="ai-eval-badge ai-eval-threshold-delta">{defaultThreshold === null ? '默认阈值未解析 · 0.50 为预览值'
           : threshold === defaultThreshold ? '= 默认阈值' : `较默认 ${threshold > defaultThreshold ? '+' : '−'}${Math.abs(threshold - defaultThreshold).toFixed(3)}`}</span>
       </div>
-      <div className="ai-eval-inline">
+      <div className="ai-eval-threshold-actions">
         <button type="button" className="secondary compact" disabled={csvDisabled} onClick={saveCsv}>⬇ 导出明细 CSV</button>
         <button type="button" className="primary compact" onClick={openExport}>导出错误音频 ({errors}) →</button>
       </div>
@@ -736,7 +754,9 @@ function EvalDashboard({ results, metrics, threshold, defaultThreshold, setOverr
     <div className="ai-eval-analytics">
       <section className="ai-eval-box">
         <h3>2×2 混淆矩阵（点击筛选）</h3>
-        <table className="ai-eval-matrix"><thead><tr><th>真实 / 预测</th><th>预测 OK</th><th>预测 NG</th></tr></thead>
+        <table className="ai-eval-matrix">
+          <colgroup><col style={{ width: '34%' }} /><col style={{ width: '33%' }} /><col style={{ width: '33%' }} /></colgroup>
+          <thead><tr><th>真实 / 预测</th><th>预测 OK</th><th>预测 NG</th></tr></thead>
           <tbody><tr><th>真实 OK ({m.okOk + m.okNg})</th>{cell('tp_ok', m.okOk, '正确放行', 'ok')}{cell('fp', m.okNg, '误杀 OK→NG', 'warning')}</tr>
             <tr><th>真实 NG ({m.ngOk + m.ngNg})</th>{cell('fn', m.ngOk, '漏检 NG→OK', 'ng')}{cell('tn_ng', m.ngNg, '正确拦截', 'info')}</tr></tbody>
         </table>
@@ -745,18 +765,27 @@ function EvalDashboard({ results, metrics, threshold, defaultThreshold, setOverr
       <ScoreHistogram results={results} threshold={threshold} notlabel={notlabel} />
     </div>
     <section className="ai-eval-box">
-      <div className="ai-eval-line">
+      <div className="ai-eval-table-controls">
         <div className="ai-eval-pills" role="group" aria-label="样本筛选">{filterOptions.map(([key, label]) => <button type="button" className="secondary compact" key={key}
           aria-pressed={filter === key} onClick={() => changeFilter(key)}>{label} ({filterCounts[key]})</button>)}</div>
-        <div className="ai-eval-inline">
-          <input type="search" aria-label="搜索样本名或路径" placeholder="搜索样本名 / 路径" value={search} onChange={e => { setSearch(e.target.value); setPage(0); }} />
-          <select aria-label="样本排序" value={sort} onChange={e => { setSort(e.target.value as EvalSort); setPage(0); }}>
-            <option value="severity">错判优先 · 按偏离度</option><option value="score_asc">分数从低到高</option>
-            <option value="score_desc">分数从高到低</option><option value="name">按样本名称</option>
-          </select>
+        <div className="ai-eval-search-sort">
+          <input className="ai-eval-search-input" type="search" aria-label="搜索样本名或路径" placeholder="搜索样本名 / 路径" value={search} onChange={e => { setSearch(e.target.value); setPage(0); }} />
+          <label className="ai-eval-sort-field"><span>排序方式</span>
+            <select aria-label="样本排序" title="控制下方样本明细表的排序方式：「错判优先」会把漏检(NG→OK)与误杀(OK→NG)排在最前，并按分数偏离试算阈值越远越靠前排列"
+              value={sort} onChange={e => { setSort(e.target.value as EvalSort); setPage(0); }}>
+              <option value="severity">错判优先（离阈值越远越靠前）</option>
+              <option value="score_asc">合格分数：从低到高</option>
+              <option value="score_desc">合格分数：从高到低</option>
+              <option value="name">样本名称：A → Z</option>
+            </select>
+          </label>
         </div>
       </div>
-      <div className="ai-eval-table-wrap"><table className="ai-eval-table" aria-label="推理样本明细">
+      <div className="ai-eval-table-wrap ai-eval-results-table-wrap"><table className="ai-eval-table" aria-label="推理样本明细">
+        <colgroup>
+          <col style={{ width: '24%' }} /><col style={{ width: '8%' }} /><col style={{ width: '9%' }} /><col style={{ width: '11%' }} />
+          <col style={{ width: '14%' }} /><col style={{ width: '19%' }} /><col style={{ width: '15%' }} />
+        </colgroup>
         <thead><tr><th>样本 / 原始路径</th><th>真实标签</th><th>合格分数</th><th>AI 判定</th><th>通道映射</th><th>分类 / 诊断</th><th>操作</th></tr></thead>
         <tbody>{rows.slice(offset, offset + tablePageSize).map(row => {
           const outcome = sampleOutcome(row, threshold);
@@ -768,7 +797,7 @@ function EvalDashboard({ results, metrics, threshold, defaultThreshold, setOverr
             <td><span className={`ai-eval-badge ai-eval-${pred === 'FAILED' || pred === 'NG' ? 'ng' : pred === 'OK' ? 'ok' : 'neutral'}`}>
               {pred === 'PENDING' ? '待推理' : pred === 'FAILED' ? '推理失败' : `预测 ${pred}`}</span></td>
             <td>{mappingText(row) || '—'}</td><td>{outcomeText[outcome]}{row.message && ` · ${row.message}`}</td>
-            <td><div className="ai-eval-inline">{renderPlay(row)}<button type="button" className="secondary compact" onClick={() => openStft(row)}>STFT</button></div></td>
+            <td><div className="ai-eval-row-actions">{renderPlay(row)}<button type="button" className="secondary compact" onClick={() => openStft(row)}>STFT</button></div></td>
           </tr>;
         })}{rows.length === 0 && <tr><td colSpan={7}>当前筛选条件下没有样本。</td></tr>}</tbody>
       </table></div>
@@ -816,20 +845,22 @@ function ScoreHistogram({ results, threshold, notlabel }: { results: EvalSampleR
     ctx.beginPath(); ctx.moveTo(x, plotTop); ctx.lineTo(x, plotBottom); ctx.stroke(); ctx.setLineDash([]);
   }, [bins, binWidth, threshold, showNotlabel]);
   const bin = hovered === null ? null : bins[hovered];
+  const readout = bin ? `区间 ${bin.start.toFixed(2)}–${bin.end.toFixed(2)}：真实 OK ${bin.ok} · 真实 NG ${bin.ng}${showNotlabel ? ` · NOTLABEL ${bin.notlabel}` : ''}`
+    : '悬停柱状图查看区间明细';
   return <section className="ai-eval-box">
-    <div className="ai-eval-line"><h3>AI 合格分数分布（0.00–1.00）</h3>
-      <span className="ai-eval-badge">{bin ? `区间 ${bin.start.toFixed(2)}–${bin.end.toFixed(2)}：真实 OK ${bin.ok} · 真实 NG ${bin.ng}${showNotlabel ? ` · NOTLABEL ${bin.notlabel}` : ''}` : '悬停柱状图查看区间明细'}</span></div>
+    <div className="ai-eval-hist-head"><h3>AI 合格分数分布（0.00–1.00）</h3>
+      <span className="ai-eval-badge ai-eval-hist-readout" title={readout}>{readout}</span></div>
     <canvas ref={canvas} className="ai-eval-histogram" width={histogramWidth} height={histogramHeight} role="img" aria-label="合格分数的 20 区间直方图"
       onMouseMove={e => {
         const bounds = e.currentTarget.getBoundingClientRect();
         const x = (e.clientX - bounds.left) * histogramWidth / bounds.width;
         setHovered(x >= plotLeft && x <= plotRight ? Math.min(bins.length - 1, Math.floor((x - plotLeft) / binWidth)) : null);
       }} onMouseLeave={() => setHovered(null)} />
-    <div className="ai-eval-inline ai-eval-legend">
+    <div className="ai-eval-legend">
       <span className="ai-eval-legend-ok">真实 OK</span><span className="ai-eval-legend-ng">真实 NG</span>
       {showNotlabel && <span className="ai-eval-legend-nl">NOTLABEL</span>}
       <span>蓝色虚线：试算阈值 {formatThreshold(threshold)}</span>
-      {notlabel > 0 && <label><input type="checkbox" checked={includeNotlabel} onChange={e => setIncludeNotlabel(e.target.checked)} />图上显示 NOTLABEL</label>}
+      {notlabel > 0 && <label className="ai-eval-legend-toggle"><input type="checkbox" checked={includeNotlabel} onChange={e => setIncludeNotlabel(e.target.checked)} />图上显示 NOTLABEL</label>}
     </div>
   </section>;
 }

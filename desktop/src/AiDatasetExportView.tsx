@@ -216,7 +216,9 @@ export function AiDatasetExportView({ active, canEval, jobId, results, trialThre
         <button type="button" className="secondary compact" disabled={!canEval} onClick={() => setPageRequest({ ...pageRequest! })}>重试读取错误明细</button></div>}
       {pageRequest && !pageError && canEval && <span role="status">正在加载错误明细…</span>}
       {errorPage && <>
-        <div className="ai-eval-table-wrap"><table className="ai-eval-table"><thead><tr><th>文件路径</th><th>错误原因</th></tr></thead>
+        <div className="ai-eval-table-wrap"><table className="ai-eval-table">
+          <colgroup><col style={{ width: '45%' }} /><col style={{ width: '55%' }} /></colgroup>
+          <thead><tr><th>文件路径</th><th>错误原因</th></tr></thead>
           <tbody>{errorPage.page.items.map(({ path, message }, i) => <tr key={errorPage.page.offset + i}><td>{path}</td><td>{message}</td></tr>)}</tbody></table></div>
         <div className="ai-eval-pager">
           <button type="button" className="secondary compact" disabled={!canEval || !!pageRequest || !errorPage.previous.length}
