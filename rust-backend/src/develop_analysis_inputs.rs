@@ -101,7 +101,7 @@ enum MissingKind {
 
 impl FrozenDevelopAnalysis {
     /// Decode the captured-audio envelope, preserving the physical channel
-    /// order and the original frozen endpoint-to-frame conversion.
+    /// order and deriving the frame range from the frozen endpoints.
     pub fn decode(
         facts: RegisteredPcmFacts<'_>,
         config_envelope_json: &str,
@@ -371,16 +371,28 @@ fn positive(value: f64) -> bool {
     value.is_finite() && value > 0.0
 }
 
+/// Convert validated, nonnegative seconds to frames, correcting tiny
+/// undershoots of integer boundaries without rounding fractional frames.
+pub fn seconds_to_frame(seconds: f64, rate: u32) -> u64 {
+    let product = seconds * f64::from(rate);
+    let nearest = product.round_ties_even();
+    let tolerance = 1e-11 * nearest.abs().max(1.0);
+    if nearest > product && (nearest - product) <= tolerance {
+        nearest as u64
+    } else {
+        product as u64
+    }
+}
+
 fn frame_range(start: f64, end: f64, rate: u32, frames: u64) -> Result<Range<u64>, AnalysisError> {
-    let rate = f64::from(rate);
     if !start.is_finite() || start < 0.0 || !end.is_finite() || end <= start {
         return Err(AnalysisError::Unavailable("冻结分析区间无效"));
     }
-    if end > frames as f64 / rate {
+    if end > frames as f64 / f64::from(rate) {
         return Err(AnalysisError::Unavailable("已登记录音未覆盖冻结分析区间"));
     }
-    let start_frame = (start * rate) as u64;
-    let end_frame = ((end * rate) as u64).min(frames);
+    let start_frame = seconds_to_frame(start, rate);
+    let end_frame = seconds_to_frame(end, rate).min(frames);
     if start_frame >= end_frame {
         return Err(AnalysisError::Unavailable("冻结分析区间不含完整样本帧"));
     }
@@ -584,6 +596,43 @@ mod tests {
         assert!(channels[1].spl_leq_db.is_none());
         assert!(channels[2].spl_leq_db.is_none());
         assert_eq!(measured.judgment.status, JudgmentStatus::Ok);
+    }
+
+    const WINDOW_CASES: [(f64, f64, u32, u64, Range<u64>); 3] = [
+        (0.1, 0.1 + 8.85, 48_000, 432_000, 4800..429_600),
+        (0.05, 0.05 + 2.0, 48_000, 144_000, 2400..98_400),
+        (0.02005, 0.22995, 1000, 1000, 20..229),
+    ];
+
+    #[test]
+    fn seconds_to_frame_corrects_drift_but_truncates_fractional_frames() {
+        for (start, end, rate, _, expected) in WINDOW_CASES {
+            assert_eq!(
+                seconds_to_frame(start, rate)..seconds_to_frame(end, rate),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn frozen_window_preserves_exact_and_fractional_frame_boundaries() {
+        for (start, end, sample_rate, frame_count, expected) in WINDOW_CASES {
+            let mut config = envelope();
+            config["config"]["input_device_samplerate"] = json!(sample_rate);
+            config["analysis"]["window_start_seconds"] = json!(start);
+            config["analysis"]["window_end_seconds"] = json!(end);
+            let frozen = FrozenDevelopAnalysis::decode(
+                RegisteredPcmFacts {
+                    sample_rate,
+                    frame_count,
+                    ..facts()
+                },
+                &config.to_string(),
+                CALIBRATION,
+            )
+            .unwrap();
+            assert_eq!(frozen.frame_range(), expected);
+        }
     }
 
     #[test]
