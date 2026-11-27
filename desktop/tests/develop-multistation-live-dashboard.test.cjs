@@ -1,0 +1,507 @@
+const assert = require('node:assert/strict');
+const { realpathSync } = require('node:fs');
+const path = require('node:path');
+const { after, before, test } = require('node:test');
+const { JSDOM } = require('jsdom');
+const { act, createElement: h } = require(realpathSync.native(require.resolve('react')));
+const { createRoot } = require(realpathSync.native(require.resolve('react-dom/client')));
+const historicalFixture = require('./fixtures/develop-historical-dashboard.json');
+
+let server, App, TestPage, HistoricalAnalysisDashboard, AnalysisHeatmap, useLivePreview, parseHistorical, defaultLayout;
+before(async () => {
+  const { createServer } = await import('vite');
+  server = await createServer({ root: path.resolve(__dirname, '..'), server: { middlewareMode: true }, appType: 'custom', logLevel: 'silent' });
+  ({ default: App, TestPage } = await server.ssrLoadModule('/src/App.tsx'));
+  ({ HistoricalAnalysisDashboard } = await server.ssrLoadModule('/src/AnalysisDashboard.tsx'));
+  ({ AnalysisHeatmap } = await server.ssrLoadModule('/src/AnalysisCharts.tsx'));
+  ({ useLivePreview } = await server.ssrLoadModule('/src/livePreview.ts'));
+  ({ parseDevelopHistoricalDashboard: parseHistorical } = await server.ssrLoadModule('/src/developHistoricalDashboard.ts'));
+  ({ defaultDevelopDashboardLayout: defaultLayout } = await server.ssrLoadModule('/src/dashboardLayout.ts'));
+});
+after(async () => server?.close());
+
+const dbPath = 'multistation-layout.db';
+const choices = Array.from({ length: 17 }, (_, i) => ({ config_id: String(i + 1), config_name: `工位 ${i + 1}`,
+  config_generation: String(i + 1).padStart(32, '0'), record_duration: 5, analysis_duration: 2,
+  analysis_window_offset_ms: 0, allow_incomplete_recording_analysis: 0, updated_time: null }));
+const [one, two, three] = choices;
+const uuid = n => `00000000-0000-4000-8000-${String(n).padStart(12, '0')}`;
+const ok = value => ({ ok: true, value });
+const failed = code => ({ ok: false, error: { code, message: code, requestMayHaveBeenSent: code === 'TIMEOUT' } });
+const panel = (id, type, channel, row = 0, column = 0) => ({ id, type, channel, row, column, row_span: 1, column_span: 1 });
+const single = id => ({ version: 2, rows: 1, columns: 1, panels: [panel(id, 'stft', 'selected_1')] });
+const stationTwo = { version: 2, rows: 2, columns: 3, panels: [
+  panel('stft-2', 'stft', 'selected_1'), panel('stft-4', 'stft', 'selected_2', 0, 1), panel('spl-2', 'spl', 'selected_1', 0, 2),
+  panel('loudness-2', 'loudness', 'selected_1', 1), panel('spectrum-2', 'spectrum', 'selected_1', 1, 1), panel('octave-2', 'octave', 'selected_1', 1, 2),
+] };
+const wire = (config, layout = config === two ? stationTwo : single(`station-${config.config_id}`)) => ({
+  config_id: config.config_id, config_generation: config.config_generation, dashboard_layout: layout,
+  dashboard_channels: [1, 3].map(source_channel => ({ source_channel, kind: 'acoustic' })),
+});
+const status = { database: { schema: 'develop', path: dbPath, ready: true }, recording: { phase: 'idle' }, capabilities: {
+  config_dashboard_layout_edit: true, develop_manual_recording: true, develop_factory: true, develop_live_preview: true,
+  develop_run_history: true, develop_historical_dashboard: true,
+} };
+const loading = '正在读取当前工位的结果布局…';
+const dashboard = doc => doc.querySelector('.legacy-dashboard');
+const ids = scope => Array.from(scope?.querySelectorAll('[data-dashboard-panel]') ?? [], el => el.dataset.dashboardPanel);
+const configIds = calls => calls.map(call => call.params.config_id);
+const button = (scope, text) => {
+  const control = [...scope.querySelectorAll('button')].find(el => el.textContent.trim() === text);
+  assert.ok(control, `Missing button: ${text}`);
+  return control;
+};
+const click = el => act(async () => { assert.ok(el); el.click(); });
+const go = (doc, text) => click(button(doc.querySelector('nav'), text));
+const submit = el => act(async () => el.dispatchEvent(new window.Event('submit', { bubbles: true, cancelable: true })));
+const resolve = (deferred, value) => act(async () => deferred.resolve(value));
+async function login(doc) {
+  for (const [selector, value] of [['.login-card select', '工程师'], ['[autocomplete="username"]', '测试'], ['[autocomplete="current-password"]', '密码']]) {
+    const el = doc.querySelector(selector);
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(Object.getPrototypeOf(el), 'value').set.call(el, value);
+      el.dispatchEvent(new window.Event(el.tagName === 'SELECT' ? 'change' : 'input', { bubbles: true }));
+    });
+  }
+  await submit(doc.querySelector('.login-card'));
+  assert.ok(doc.querySelector('.app-shell'), 'logged into the App');
+}
+
+function layoutReads() {
+  const calls = [];
+  return { calls, read(params, token) {
+    const deferred = Promise.withResolvers();
+    calls.push({ params, token, ...deferred });
+    return deferred.promise;
+  } };
+}
+
+const stft = { times_sec: [.021, .041], frequencies_hz: [0, 1000], levels_db: [[-10, -14], [-28, -19]] };
+const series = [{ time_sec: .005, value: 2 }, { time_sec: .012, value: null }, { time_sec: .018, value: 3 }];
+const preview = (runId, configId = '2', frames = { source_start_frame: '9007199254740993', end_frame: '9007199254741298' }) => ({
+  run_id: runId, config_id: configId, phase: 'capturing', revision: '1',
+  current: { points: series, phase: 'sampling', unit: 'A', detail: null, time_quality: 'estimated' },
+  snapshot: { sample_rate: 8000, ...frames, channels: [1, 3].map(source_channel => ({ source_channel, waveform: [], stft })) },
+});
+
+async function mount(element, bridge, run, selected = [one, two, three]) {
+  const { window } = new JSDOM('<div id="root"></div>', { url: 'http://localhost/', pretendToBeVisual: true });
+  const { document } = window;
+  const globals = { window, document, navigator: window.navigator, HTMLElement: window.HTMLElement,
+    requestAnimationFrame: window.requestAnimationFrame.bind(window), IS_REACT_ACT_ENVIRONMENT: true };
+  const previous = Object.getOwnPropertyDescriptors(globalThis);
+  for (const [key, value] of Object.entries(globals)) Object.defineProperty(globalThis, key, { value, configurable: true, writable: true });
+  window.localStorage.setItem(`jingchen.workorder.config-ids.v1:${dbPath}`, JSON.stringify(selected));
+  const intervals = new Map(), timeouts = new Map(), listeners = new Set(), canvas = new WeakMap();
+  let timer = 0;
+  window.setInterval = fn => { intervals.set(++timer, fn); return timer; };
+  window.clearInterval = id => intervals.delete(id);
+  window.setTimeout = (fn, ms) => { timeouts.set(++timer, { fn, ms }); return timer; };
+  window.clearTimeout = id => timeouts.delete(id);
+  window.HTMLCanvasElement.prototype.getBoundingClientRect = () => ({ left: 0, top: 0, width: 400, height: 240 });
+  window.HTMLCanvasElement.prototype.getContext = function () {
+    if (!canvas.has(this)) {
+      const fills = [];
+      canvas.set(this, { fills, clearRect() { fills.length = 0; }, fillRect(x, y, w, height) { fills.push({ color: typeof this.fillStyle === 'string' ? this.fillStyle : 'gradient', x, y, w, height }); },
+        measureText: text => ({ width: String(text).length * 6 }), createLinearGradient: () => ({ addColorStop() {} }),
+        ...Object.fromEntries(['beginPath', 'clip', 'fillText', 'lineTo', 'moveTo', 'rect', 'restore', 'rotate', 'save', 'setTransform', 'stroke', 'strokeRect', 'translate'].map(key => [key, () => {}])),
+      });
+    }
+    return canvas.get(this);
+  };
+  const closed = Promise.withResolvers();
+  window.backend = { onEvent(listener) { listeners.add(listener); return () => listeners.delete(listener); }, ...bridge,
+    invokeDashboardLayout: bridge.invokeDashboardLayout && ((...args) => Promise.race([bridge.invokeDashboardLayout(...args), closed.promise])),
+  };
+  const container = document.querySelector('#root');
+  const root = createRoot(container);
+  const render = el => act(async () => root.render(el));
+  const emit = (event, data) => { for (const listener of [...listeners]) listener({ event, data }); };
+  const poll = () => act(async () => { for (const tick of [...intervals.values()]) tick(); });
+  const advance = delay => act(async () => {
+    for (const [id, { fn, ms }] of [...timeouts]) if ((ms ?? 0) <= delay && timeouts.delete(id)) fn();
+  });
+  try {
+    await render(element);
+    await run({ document, window, render, poll, advance, emit, canvas, container });
+  } finally {
+    await render(null);
+    await resolve(closed, failed('BACKEND_UNAVAILABLE'));
+    await act(async () => root.unmount());
+    window.close();
+    for (const key of Object.keys(globals)) {
+      if (previous[key]) Object.defineProperty(globalThis, key, previous[key]);
+      else delete globalThis[key];
+    }
+  }
+}
+
+function appSession(selected = [one, two, three], options = {}) {
+  const layouts = layoutReads();
+  const previews = [];
+  let factory = { phase: 'idle', arm_id: null, can_disarm: false, stations: [] };
+  const bridge = {
+    invokeDashboardLayout(method, params, token) {
+      if (method === 'test.dashboard_layout') return layouts.read(params, token);
+      return options.edit?.(method, params);
+    },
+    async invoke(method, params) {
+      switch (method) {
+        case 'system.status': return { ...status, capabilities: { ...status.capabilities, ...options.capabilities } };
+        case 'auth.login': return { username: params.username, role: params.role };
+        case 'test.restore_config_selection': return { choices: selected, missing: [] };
+        case 'develop.capture_status': return { phase: 'idle', runs: [] };
+        case 'develop.factory_status': return factory;
+        case 'develop.live_preview': previews.push(params); return preview(params.run_id);
+        case 'runs.history': return { available: true, entries: options.entries ?? [], next_cursor: null };
+        case 'runs.historical_dashboard': return options.historical?.(params);
+        case 'config.list': return { configs: selected, total: selected.length, page: 1, page_size: 50 };
+        case 'config.get': return { config: selected.find(item => String(params.config_id) === item.config_id), channels: [], ai_binding: null };
+        case 'system.storage': return {};
+        default: assert.fail(`Unexpected RPC: ${method}`);
+      }
+    },
+  };
+  return { layouts: layouts.calls, previews, start(runId) {
+    factory = { phase: 'armed', arm_id: 'arm', can_disarm: true, stations: [
+      { config_id: '2', plc_id: '2', config_generation: two.config_generation, phase: 'ready', run_phase: 'capturing', run_id: runId },
+    ] };
+  }, mount: run => mount(h(App), bridge, run, selected) };
+}
+
+function observeGrid(dom) {
+  const committed = [];
+  const observer = new dom.window.MutationObserver(records => {
+    for (const { addedNodes } of records) for (const node of addedNodes) {
+      if (node.nodeType !== 1) continue;
+      if (node.matches('.legacy-card[role="status"]') && node.textContent === loading) committed.push(loading);
+      const grid = node.matches('.configured-dashboard-grid') ? node : node.querySelector('.configured-dashboard-grid');
+      if (grid) committed.push(ids(grid));
+    }
+  });
+  observer.observe(dashboard(dom.document), { childList: true, subtree: true });
+  return { committed, stop: () => observer.disconnect() };
+}
+
+test('first committed Station 2 live grid is loading, polls immediately, then uses all six cards and both STFT overlays', async () => {
+  const session = appSession([one, three, two]);
+  await session.mount(async dom => {
+    const { document: doc, poll, advance } = dom;
+    await login(doc);
+    assert.deepEqual(configIds(session.layouts), ['1']);
+    const observed = observeGrid(dom);
+    try {
+      session.start(uuid(21));
+      await poll();
+      assert.equal(observed.committed[0], loading, 'no default grid in the first commit');
+      assert.equal(dashboard(doc).querySelector('[role="status"]').textContent, loading);
+      assert.deepEqual(ids(dashboard(doc)), []);
+      assert.deepEqual(session.previews.map(call => call.run_id), [uuid(21)]);
+      await advance(125);
+      assert.equal(session.previews.length, 2, 'preview continues while the layout is pending');
+      await resolve(session.layouts[0], ok(wire(one)));
+      assert.deepEqual(configIds(session.layouts), ['1', '2'], 'active station precedes earlier idle selection');
+      await resolve(session.layouts[1], ok(wire(two)));
+      assert.deepEqual(ids(dashboard(doc)), stationTwo.panels.map(panel => panel.id));
+      assert.deepEqual([...dashboard(doc).querySelectorAll('.dashboard-lane')].map(el => el.textContent), ['通道 2', '通道 4', '通道 2', '通道 2', '通道 2', '通道 2']);
+      assert.equal(dashboard(doc).querySelectorAll('[aria-label="电流采样状态"]').length, 1);
+      const heatmaps = [...dashboard(doc).querySelectorAll('canvas[aria-label*="右轴电流"]')];
+      assert.equal(heatmaps.length, 2);
+      for (const el of heatmaps) assert.equal(dom.canvas.get(el).fills.filter(fill => fill.color === '#ffaf45').length, 2);
+    } finally { observed.stop(); }
+  });
+});
+
+for (const order of ['before', 'after']) {
+  test(`correlated ${order}-TIMEOUT settlement serializes across navigation and respects off-Test PLC priority`, async () => {
+    const session = appSession([one, three, two]);
+    await session.mount(async ({ document: doc, emit, poll, advance }) => {
+      await login(doc);
+      assert.deepEqual(configIds(session.layouts), ['1']);
+      const [primary] = session.layouts;
+      assert.ok(Number.isSafeInteger(primary.token));
+      if (order === 'after') await resolve(primary, failed('TIMEOUT'));
+      await go(doc, '配置');
+      session.start(uuid(order === 'before' ? 22 : 23));
+      await poll();
+      assert.equal(dashboard(doc), null);
+      assert.deepEqual(configIds(session.layouts), ['1']);
+      if (order === 'after') {
+        await act(async () => emit('dashboard_layout_settled', { id: 900, token: primary.token + 1 }));
+        await advance(250);
+        assert.deepEqual(configIds(session.layouts), ['1'], 'unrelated settlement cannot release the IPC slot');
+      }
+      await act(async () => emit('dashboard_layout_settled', { id: 900, token: primary.token }));
+      if (order === 'before') await resolve(primary, failed('TIMEOUT'));
+      assert.equal(dashboard(doc), null, 'next request starts before Test remounts');
+      assert.deepEqual(configIds(session.layouts), ['1', '2']);
+      await resolve(session.layouts[1], ok(wire(two)));
+      assert.deepEqual(configIds(session.layouts), ['1', '2', '1']);
+      assert.ok(session.layouts[2].token > session.layouts[1].token);
+      for (let busy = 0; busy < 7; busy++) {
+        const call = session.layouts.at(-1);
+        assert.equal(call.params.config_id, '1');
+        await resolve(call, failed(busy % 2 ? 'BACKEND_BUSY' : 'CAPTURE_BUSY'));
+        if (busy === 0) {
+          assert.equal(session.layouts.at(-1).params.config_id, '3', 'idle station can read during busy backoff');
+          await resolve(session.layouts.at(-1), ok(wire(three)));
+        }
+        const count = session.layouts.length;
+        await advance(249);
+        assert.equal(session.layouts.length, count);
+        await advance(250);
+        assert.equal(session.layouts.length, count + 1);
+      }
+      await resolve(session.layouts.at(-1), ok(wire(one, single('fresh-after-timeout'))));
+      await go(doc, '测试');
+      assert.deepEqual(ids(dashboard(doc)), stationTwo.panels.map(panel => panel.id));
+      assert.equal(session.layouts.filter(call => call.params.config_id === '1').length, 9, 'TIMEOUT did not count as a busy attempt');
+    });
+  });
+}
+
+test('standalone Test remount shares a single slot and rejects obsolete and malformed replies before either cache is updated', async () => {
+  const layouts = layoutReads();
+  const cache = new Map();
+  const view = configs => h(TestPage, { status, selectedConfigs: configs, dashboardCache: cache });
+  await mount(view([one]), { invokeDashboardLayout: (_, params, token) => layouts.read(params, token),
+    invoke: async method => method === 'runs.history' ? { available: true, entries: [], next_cursor: null } : { phase: 'idle', runs: [] },
+  }, async ({ document: doc, render }) => {
+    await render(null);
+    await render(view([two]));
+    assert.deepEqual(configIds(layouts.calls), ['1']);
+    await resolve(layouts.calls[0], ok(wire(one)));
+    assert.equal(cache.size, 0, 'the unmounted scope cannot commit');
+    for (const invalid of [{ ...wire(two), config_id: '1' }, { ...wire(two), config_generation: one.config_generation }, { ...wire(two), dashboard_layout: null }]) {
+      await resolve(layouts.calls.at(-1), ok(invalid));
+      assert.match(dashboard(doc).querySelector('[role="alert"]').textContent, /无法读取/);
+      assert.deepEqual(ids(dashboard(doc)), []);
+      assert.equal(cache.size, 0);
+      await render(null);
+      await render(view([two]));
+    }
+    await resolve(layouts.calls.at(-1), ok(wire(two)));
+    assert.deepEqual(ids(dashboard(doc)), stationTwo.panels.map(panel => panel.id));
+    assert.deepEqual([...cache.values()].map(value => value.layout), [stationTwo]);
+  });
+});
+
+for (const code of ['BACKEND_BUSY', 'CAPTURE_BUSY']) {
+  test(`layout errors after exactly eight ${code} attempts; no ninth dispatch`, async () => {
+    const session = appSession([one]);
+    await session.mount(async ({ document: doc, advance }) => {
+      await login(doc);
+      for (let i = 0; i < 8; i++) {
+        assert.equal(session.layouts.length, i + 1);
+        await resolve(session.layouts[i], failed(code));
+        if (i < 7) assert.match(dashboard(doc).querySelector('[role="status"]')?.textContent ?? '', /正在读取/);
+        await advance(250);
+      }
+      assert.equal(session.layouts.length, 8);
+      assert.match(dashboard(doc).querySelector('[role="alert"]').textContent, new RegExp(code));
+    });
+  });
+}
+
+test('disconnect while awaiting a timed-out layout releases the slot without redispatch', async () => {
+  const layouts = layoutReads();
+  const view = selectedConfigs => h(TestPage, { status, selectedConfigs });
+  await mount(view([one, two]), { invokeDashboardLayout: (_, params, token) => layouts.read(params, token),
+    invoke: async method => method === 'runs.history' ? { available: true, entries: [], next_cursor: null } : { phase: 'idle', runs: [] },
+  }, async ({ document: doc, render, emit, advance }) => {
+    assert.equal(layouts.calls.length, 1);
+    await resolve(layouts.calls[0], failed('TIMEOUT'));
+    await act(async () => emit('backend.disconnected', { message: '测试连接中断' }));
+    await advance(500);
+    assert.equal(layouts.calls.length, 1);
+    assert.match(dashboard(doc).querySelector('[role="alert"]').textContent, /测试连接中断/);
+    await render(null);
+  });
+});
+
+test('Test re-entry revalidates a station whose previous layout read failed', async () => {
+  const session = appSession([one]);
+  await session.mount(async ({ document: doc }) => {
+    await login(doc);
+    await resolve(session.layouts[0], failed('LAYOUT_READ_FAILED'));
+    assert.match(dashboard(doc).querySelector('[role="alert"]').textContent, /LAYOUT_READ_FAILED/);
+    await go(doc, '配置');
+    await go(doc, '测试');
+    assert.deepEqual(configIds(session.layouts), ['1', '1']);
+    assert.match(dashboard(doc).querySelector('[role="status"]').textContent, /正在读取/);
+    await resolve(session.layouts[1], ok(wire(one)));
+    assert.deepEqual(ids(dashboard(doc)), ['station-1']);
+  });
+});
+
+for (const mode of ['error', 'disabled']) {
+  test(`live preview still polls with ${mode} layout fallback`, async () => {
+    const session = appSession([two], { capabilities: { config_dashboard_layout_edit: mode !== 'disabled' } });
+    await session.mount(async ({ document: doc, poll, advance }) => {
+      await login(doc);
+      session.start(uuid(mode === 'error' ? 30 : 31));
+      await poll();
+      if (mode === 'error') await resolve(session.layouts[0], failed('LAYOUT_READ_FAILED'));
+      else assert.equal(session.layouts.length, 0);
+      assert.deepEqual(ids(dashboard(doc)), defaultLayout.panels.map(panel => panel.id));
+      assert.equal(session.previews.length, 1);
+      await advance(125);
+      assert.equal(session.previews.length, 2);
+    });
+  });
+}
+
+test('Test re-entry retains a layout evicted from the 16-entry LRU and revalidates in place', async () => {
+  const session = appSession(choices);
+  await session.mount(async ({ document: doc }) => {
+    await login(doc);
+    for (const config of choices) {
+      const call = session.layouts.at(-1);
+      assert.equal(call.params.config_id, config.config_id);
+      await resolve(call, ok(wire(config)));
+    }
+    assert.equal(session.layouts.length, 17);
+    await go(doc, '配置');
+    await go(doc, '测试');
+    assert.equal(session.layouts.length, 18);
+    assert.equal(session.layouts[17].params.config_id, '1');
+    assert.deepEqual(ids(dashboard(doc)), ['station-1'], 'retain the primary grid even after 16 other layouts were cached');
+    await resolve(session.layouts[17], ok(wire(one, single('refreshed'))));
+    assert.deepEqual(ids(dashboard(doc)), ['refreshed']);
+  });
+});
+
+test('confirmed ConfigPage save supersedes a pre-save read with the same generation without dropping the retained grid', async () => {
+  let saved;
+  const session = appSession([one], { edit(method, params) {
+    const snapshot = { config_id: '1', revision: 'r1', uses_default: false, vibration_channel: null, selected_channels: [1, 3] };
+    if (method === 'config.dashboard_layout_status') return ok({ ...snapshot, layout: single('station-1') });
+    assert.equal(method, 'config.update_dashboard_layout');
+    assert.equal(params.revision, 'r1');
+    saved = params.layout;
+    return ok({ ...snapshot, revision: 'r2', layout: saved, changed: true });
+  } });
+  await session.mount(async ({ document: doc }) => {
+    await login(doc);
+    assert.deepEqual(configIds(session.layouts), ['1']);
+    await resolve(session.layouts[0], ok(wire(one)));
+    await go(doc, '配置');
+    await go(doc, '测试');
+    const preSave = session.layouts[1];
+    assert.ok(preSave, 're-entry must start a refresh');
+    assert.deepEqual(ids(dashboard(doc)), ['station-1']);
+    await go(doc, '配置');
+    await click(doc.querySelector('[data-testid="dashboard-layout-open"]') ?? button(doc, '结果展示布局'));
+    const dialog = doc.querySelector('[role="dialog"]');
+    await click(button(dialog, '添加行'));
+    const save = button(dialog, '保存布局');
+    assert.equal(save.disabled, false);
+    await submit(save.closest('form'));
+    assert.equal(saved.rows, 2);
+    assert.equal(session.layouts.length, 2, 'confirmed save does not open a second IPC slot');
+    await resolve(preSave, ok(wire(one, single('obsolete-before-save'))));
+    assert.equal(session.layouts.length, 3, 'save enqueues a refresh even while Test is unmounted');
+    assert.deepEqual(session.layouts[2].params, preSave.params);
+    await go(doc, '测试');
+    assert.deepEqual(ids(dashboard(doc)), ['station-1']);
+    await resolve(session.layouts[2], ok(wire(one, saved)));
+    assert.equal(session.layouts.length, 3, 'the pending post-save refresh also satisfies Test re-entry');
+    assert.equal(dashboard(doc).querySelector('[data-layout-rows]').dataset.layoutRows, '2');
+  });
+});
+
+const historySelection = (config, n) => ({ runId: uuid(n), configId: config.config_id, causalRevision: historicalFixture.causal_revision,
+  manualRevision: null, successfulAttemptId: historicalFixture.latest_successful_attempt_id });
+const historyEntry = expected => ({ run_id: expected.runId, config_id: expected.configId, accepted_at: '2026-11-24T01:00:00.000Z',
+  sn: expected.runId, state: 'SUCCEEDED', judgment: 'PASS', judgment_source: 'AUTOMATIC', fault_label: null, fault_type: null, fault_types: [],
+  ingress_kind: 'CAPTURED', causal_revision: expected.causalRevision, manual_judgment_revision: expected.manualRevision,
+  latest_successful_attempt: { attempt_id: expected.successfulAttemptId, audio_matches_run: true },
+});
+const savedHistory = (expected, layout) => ({ ...historicalFixture, ...historyEntry(expected), latest_successful_attempt_id: expected.successfulAttemptId,
+  frozen_config: { ...historicalFixture.frozen_config, selected_channels: [1, 3], result_dashboard_layout: layout } });
+
+test('switching Test history stations never retains Station 1 grid, including after Station 2 read error', async () => {
+  const first = historySelection(one, 35), second = historySelection(two, 34);
+  const waiting = Promise.withResolvers();
+  const session = appSession([one, two], { entries: [first, second].map(historyEntry), historical: request =>
+    request.run_id === first.runId ? savedHistory(first, single('saved-first-station')) : waiting.promise });
+  await session.mount(async ({ document: doc }) => {
+    await login(doc);
+    await resolve(session.layouts[0], ok(wire(one)));
+    const select = expected => click(doc.querySelector(`[aria-label="选择运行 ${expected.runId}"]`));
+    await select(first);
+    assert.deepEqual(ids(dashboard(doc)), ['saved-first-station']);
+    await select(second);
+    assert.deepEqual(ids(dashboard(doc)), defaultLayout.panels.map(panel => panel.id), 'station-neutral while both reads are pending');
+    await act(async () => waiting.reject(new Error('第二工位的结果无法读取')));
+    assert.match(dashboard(doc).querySelector('[role="alert"]').textContent, /第二工位/);
+    assert.deepEqual(ids(dashboard(doc)), defaultLayout.panels.map(panel => panel.id));
+    await resolve(session.layouts[1], ok(wire(two)));
+    assert.deepEqual(ids(dashboard(doc)), stationTwo.panels.map(panel => panel.id), 'fallback only uses Station 2 layout');
+  });
+});
+
+test('timeRangeSec draws outlying current points but leaves STFT bin bounds unstretched and legacy heatmap unchanged', async () => {
+  const props = { times: stft.times_sec, frequencies: stft.frequencies_hz, levels: stft.levels_db, levelUnit: 'dB',
+    current: { unit: 'A', points: [{ time: .005, value: 2 }] } };
+  await mount(h(AnalysisHeatmap, props), {}, async ({ document: doc, render, canvas }) => {
+    const fills = () => canvas.get(doc.querySelector('canvas')).fills;
+    const heat = () => fills().filter(fill => /^rgb\(/.test(fill.color));
+    let background = fills().find(fill => fill.color === '#f0f6f7');
+    assert.equal(heat()[0].x, background.x);
+    assert.equal(fills().some(fill => fill.color === '#ffaf45'), false, 'legacy window excludes early current point');
+    const legacy = fills().map(fill => ({ ...fill }));
+    await render(h(AnalysisHeatmap, { ...props, timeRangeSec: [.1, 0] }));
+    assert.deepEqual(fills(), legacy);
+    await render(h(AnalysisHeatmap, { ...props, timeRangeSec: [0, .05] }));
+    background = fills().find(fill => fill.color === '#f0f6f7');
+    const point = fills().find(fill => fill.color === '#ffaf45');
+    assert.ok(point, '5 ms point must draw on canvas');
+    assert.ok(Math.abs(point.x + 1.5 - (background.x + background.w * .005 / .05)) < 1e-7);
+    assert.equal(heat()[0].x, Math.floor(background.x + background.w * .021 / .05));
+    assert.equal(heat()[1].x + heat()[1].w, Math.ceil(background.x + background.w * .041 / .05));
+    await render(h(AnalysisHeatmap, props));
+    assert.deepEqual(fills(), legacy);
+  });
+});
+
+test('preview duration uses exact frame subtraction, is optional, and never changes legacy snapshots', async () => {
+  function Probe({ jobId, develop }) {
+    const { snapshot } = useLivePreview(jobId, '2', develop);
+    return h('output', null, snapshot ? `${snapshot.channels.length}:${snapshot.durationSec}` : 'no snapshot');
+  }
+  const view = (n, develop = true) => h(Probe, { key: n, jobId: uuid(n), develop });
+  let frames;
+  await mount(view(41), { invoke: async (method, params) => ({ ...preview(params.run_id, '2', frames), job_id: params.job_id }) },
+    async ({ document: doc, render }) => {
+      assert.equal(doc.querySelector('output').textContent, `2:${305 / 8000}`);
+      const cases = [{}, { source_start_frame: '1', end_frame: 2 }, { source_start_frame: '2', end_frame: '1' },
+        { source_start_frame: '0', end_frame: '18446744073709551616' }, { source_start_frame: '0', end_frame: '0' }];
+      for (const [index, invalid] of cases.entries()) {
+        frames = invalid;
+        await render(view(42 + index));
+        assert.equal(doc.querySelector('output').textContent, index === cases.length - 1 ? '2:0' : '2:undefined');
+      }
+      frames = { source_start_frame: '0', end_frame: '640' };
+      await render(view(48, false));
+      assert.equal(doc.querySelector('output').textContent, '2:undefined');
+    });
+});
+
+test('historical STFT panels independently overlay current using measured or per-channel sound time ranges', async () => {
+  const selection = historySelection(two, 51);
+  const raw = savedHistory(selection, stationTwo);
+  raw.review = { ...raw.review, analysis_window: [0, .05], chart_payload: Object.fromEntries([1, 3].map(channel => [channel, {
+    stft: { ...stft, magnitude_db: stft.levels_db }, current_trace: { times_sec: [.005, .018], values_a: [2, 3], unit: 'A' },
+    [channel === 1 ? 'spl' : 'loudness']: { x_axis_range_sec: [0, .06] },
+  }])) };
+  const parsed = parseHistorical(raw, selection);
+  assert.equal(parsed.configId, two.config_id);
+  assert.deepEqual(parsed.analysisWindow, [0, .05]);
+  const plots = result => result.panels.filter(item => item.plot?.kind === 'heatmap').map(item => item.plot.props);
+  assert.deepEqual(plots(parsed).map(props => props.timeRangeSec), [[0, .05], [0, .05]]);
+  assert.deepEqual(plots(parseHistorical({ ...raw, review: { ...raw.review, analysis_window: null } }, selection)).map(props => props.timeRangeSec), [[0, .06], [0, .06]]);
+  await mount(h(HistoricalAnalysisDashboard, { selection, available: true }), { invoke: async () => raw }, async ({ document: doc }) => {
+    assert.equal(doc.querySelectorAll('canvas[aria-label*="右轴电流"]').length, 2);
+  });
+});

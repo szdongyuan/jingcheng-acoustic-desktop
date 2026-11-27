@@ -95,6 +95,9 @@ test("audio preload preserves structured uncertainty and restricts operation nam
     assert.equal(result.error.requestMayHaveBeenSent, false);
   }
   assert.equal(calls.length, 10);
+  const layoutParams = { config_id: '8', config_generation: 'gen-8' };
+  await exposed.invokeDashboardLayout('test.dashboard_layout', layoutParams, 91);
+  assert.deepEqual(calls[10], ['backend:invoke', 'test.dashboard_layout', layoutParams, 91]);
 });
 
 test("dataset renderer bridge preserves denial and delivery uncertainty", async () => {
@@ -152,8 +155,9 @@ test("dataset pickers fence the native selection and CSV writes use only the hos
       if (name === "electron") return electron;
       if (name === "./data-directory") return { sidecarEnvironment: () => ({}) };
       if (name === "./backend") return { BackendError, RustBackend: class {
-        async invoke(method, params) {
+        async invoke(method, params, _timeout, token) {
           calls.push([method, params]);
+          if (method === 'test.dashboard_layout') return { token };
           if (method === "ai.dataset_eval_picker_scope") {
             if (deny) throw new BackendError("FORBIDDEN", "denied");
             return { session };
@@ -197,6 +201,10 @@ test("dataset pickers fence the native selection and CSV writes use only the hos
   const failure = await invoke(event, "ai.dataset_eval_save_csv", request);
   assert.equal(failure.error.code, "EXPORT_DIR_CONFLICT");
   assert.equal(failure.error.requestMayHaveBeenSent, false);
+  const layoutParams = { config_id: '8', config_generation: 'gen-8' };
+  assert.equal((await generic(event, 'test.dashboard_layout', layoutParams, 92)).value.token, 92);
+  assert.deepEqual(calls.at(-1), ['test.dashboard_layout', layoutParams]);
+  assert.equal((await generic(event, 'test.dashboard_layout', layoutParams, '92')).error.code, 'INVALID_REQUEST');
 });
 
 test("routes interleaved events and responses, including split UTF-8", async () => {
@@ -222,6 +230,52 @@ test("timeout does not confuse a late response with a later request", async () =
     backend.stop();
   }
 });
+
+test("dashboard layout settlement follows the actual late reply without leaking its token into RPC params", async () => {
+  const events = [];
+  const backend = start({ args: ['-e', `
+    let held;
+    const send = data => console.log(JSON.stringify(data));
+    require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
+      const request = JSON.parse(line);
+      if (request.method === 'test.dashboard_layout') held = request;
+      else {
+        send({ id: request.id, result: held });
+        send({ id: held.id, result: 'late' });
+      }
+    });`], onEvent(event) { events.push(event); } });
+  try {
+    await assert.rejects(backend.invoke('test.dashboard_layout', { config_id: '8' }, 30, 74), { code: 'TIMEOUT' });
+    assert.deepEqual(events, [], 'caller timeout must not settle the backend request');
+    assert.deepEqual(await backend.invoke('release'), { id: 1, method: 'test.dashboard_layout', params: { config_id: '8' } });
+    // Another exchange fences processing of the first late reply without waiting on a missing event.
+    await backend.invoke('release');
+    assert.deepEqual(events, [{ event: 'dashboard_layout_settled', data: { id: 1, token: 74 } }]);
+  } finally { backend.stop(); }
+});
+
+for (const mode of ['stop', 'fail']) {
+  test(`dashboard layout ${mode} settles timed-out and pending callers and rejects future dispatches locally`, async () => {
+    const events = [];
+    const backend = start({ onEvent: event => events.push(event) });
+    try {
+      await assert.rejects(backend.invoke('test.dashboard_layout', {}, 20, 81), { code: 'TIMEOUT' });
+      const pending = assert.rejects(backend.invoke('test.dashboard_layout', {}, 1000, 82), {
+        code: mode === 'stop' ? 'BACKEND_STOPPED' : 'BACKEND_UNAVAILABLE', requestMayHaveBeenSent: true,
+      });
+      if (mode === 'stop') backend.stop();
+      else await assert.rejects(backend.invoke('invalid'), { code: 'BACKEND_UNAVAILABLE' });
+      await pending;
+      await assert.rejects(backend.invoke('test.dashboard_layout', {}, 1000, 83), {
+        code: 'BACKEND_UNAVAILABLE', requestMayHaveBeenSent: false,
+      });
+      assert.equal(events[0]?.event, 'backend.disconnected', 'signal disconnect before releasing the slot');
+      assert.deepEqual(events.slice(1), [81, 82].map((token, index) => ({
+        event: 'dashboard_layout_settled', data: { id: index + 1, token },
+      })));
+    } finally { backend.stop(); }
+  });
+}
 
 test("unexpected exit fails pending and future requests", async () => {
   const events = [];

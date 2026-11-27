@@ -391,7 +391,7 @@ function installIpc(): void {
       } };
     }
   });
-  ipcMain.handle("backend:invoke", async (event, method: unknown, params: unknown) => {
+  ipcMain.handle("backend:invoke", async (event, method: unknown, params: unknown, settlementToken: unknown) => {
     if (!trustedSender(event)) {
       return { ok: false, error: { code: "FORBIDDEN", message: "不允许此窗口访问后端" } };
     }
@@ -401,6 +401,13 @@ function installIpc(): void {
     }
     try {
       if (!backend) throw new BackendError("BACKEND_UNAVAILABLE", "后端尚未启动");
+      if (settlementToken !== undefined) {
+        if (method !== "test.dashboard_layout" || typeof settlementToken !== "number"
+          || !Number.isSafeInteger(settlementToken) || settlementToken <= 0) {
+          throw new BackendError("INVALID_REQUEST", "无效的布局读取请求令牌");
+        }
+        return { ok: true, value: await backend.invoke(method, params, undefined, settlementToken) };
+      }
       const picker = sourceFilePickers.get(method);
       if (picker) {
         if (choosingSourceFile) throw new BackendError("BACKEND_BUSY", "正在选择文件");

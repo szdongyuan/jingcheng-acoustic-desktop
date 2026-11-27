@@ -74,17 +74,15 @@ export function HistoricalAnalysisDashboard({ selection, available, cache, fallb
   onStaleSelection?: StaleSelectionHandler;
 }) {
   const { snapshot, error, retry } = useHistoricalAnalysis(selection, available, cache, onStaleSelection);
-  const [retained, setRetained] = useState<{ configId: string; snapshot: DevelopHistoricalDashboard } | null>(null);
+  const [retained, setRetained] = useState<DevelopHistoricalDashboard | null>(null);
+  const stationSnapshot = snapshot?.configId === selection.configId ? snapshot : null;
   useEffect(() => {
-    if (snapshot?.layout) {
-      setRetained(prev => (prev?.configId === selection.configId && prev.snapshot === snapshot
-        ? prev : { configId: selection.configId, snapshot }));
-    }
-  }, [selection.configId, snapshot]);
-  const displaySnapshot = snapshot?.layout ? snapshot : retained?.configId === selection.configId ? retained.snapshot : null;
-  const loading = !error && (!snapshot || snapshot.runId !== selection.runId);
+    if (stationSnapshot?.layout) setRetained(stationSnapshot);
+  }, [stationSnapshot]);
+  const displaySnapshot = stationSnapshot?.layout ? stationSnapshot : retained?.configId === selection.configId ? retained : null;
+  const loading = !error && stationSnapshot?.runId !== selection.runId;
   const noticeText = error ? '' : loading ? (available ? '正在读取已保存的历史分析…' : '等候录音结束后读取历史分析。')
-    : snapshot?.runId === selection.runId ? (snapshot.resultMessage || snapshot.chartsMessage || '') : '';
+    : stationSnapshot?.runId === selection.runId ? (stationSnapshot.resultMessage || stationSnapshot.chartsMessage || '') : '';
   const emptyLayout = fallbackLayout ?? defaultDevelopDashboardLayout;
 
   return <div className="historical-dashboard-stage" data-loading={loading ? 'true' : 'false'}>
@@ -207,17 +205,18 @@ const currentLabels: Record<CurrentTrace['phase'], string> = {
   waiting: '等待电流采样', sampling: '电流采样中', finished: '电流采样已结束', unavailable: '电流采样不可用',
 };
 
-function RecordingTimeFrequency({ stft, current, label, selection, viewportKey }: {
-  stft?: TimeFrequency | null; current: CurrentTrace | null; label?: string;
+function RecordingTimeFrequency({ stft, current, label, selection, viewportKey, timeRangeSec, showCaption = true }: {
+  stft?: TimeFrequency | null; current: CurrentTrace | null; label?: string; showCaption?: boolean;
   selection?: ComponentProps<typeof AnalysisHeatmap>['selection']; viewportKey?: string | number;
+  timeRangeSec?: ComponentProps<typeof AnalysisHeatmap>['timeRangeSec'];
 }) {
   const measured = current?.points.some(point => point.value !== null)
     ? { unit: current.unit, points: current.points } : undefined;
-  const caption = current && <span role="status" aria-label="电流采样状态">
+  const caption = showCaption && current && <span role="status" aria-label="电流采样状态">
     {currentLabels[current.phase]}{current.detail ? ` · ${current.detail}` : ''}
     {measured && measured.unit === null && ' · 单位未指定'}{measured && ' · 时间为估算值'}</span>;
   if (stft) return <AnalysisHeatmap label={label} times={stft.times} frequencies={stft.frequencies} levels={stft.levels}
-    levelUnit={stft.unit} colorScaleDb={stft.colorScaleDb} current={measured} caption={caption} selection={selection} viewportKey={viewportKey} />;
+    levelUnit={stft.unit} colorScaleDb={stft.colorScaleDb} current={measured} caption={caption} selection={selection} viewportKey={viewportKey} timeRangeSec={timeRangeSec} />;
   if (measured) return <AnalysisLines label="电流趋势" figureLabel="电流趋势" x={measured.points.map(point => point.time)}
     series={[{ label: '电流', values: measured.points.map(point => point.value) }]}
     xUnit="时间 (s)" yUnit={currentAxisLabel(measured.unit)} caption={caption} viewportKey={viewportKey} />;
@@ -244,8 +243,9 @@ function liveCurrentReading(current: CurrentTrace) {
   return `${Number(latest.value.toPrecision(8))}${current.unit ? ` ${current.unit}` : ''}`;
 }
 
-export function LiveRecordingDashboard({ jobId, configId, dashboard, develop = false }: {
+export function LiveRecordingDashboard({ jobId, configId, dashboard, develop = false, layoutStatus }: {
   jobId: string; configId: string; dashboard?: DashboardPresentation | null; develop?: boolean;
+  layoutStatus?: 'ready' | 'pending' | 'error' | 'disabled';
 }) {
   const preview = useLivePreview(jobId, configId, develop);
   const [source, chooseSource] = useState<number>();
@@ -314,6 +314,11 @@ export function LiveRecordingDashboard({ jobId, configId, dashboard, develop = f
         </dl>
       </div> : <div className="legacy-chart-empty" role="status">{audioStatus}</div>;
 
+  if (develop && layoutStatus === 'pending' && !layout) {
+    return <div className="panel legacy-card" role="status">正在读取当前工位的结果布局…</div>;
+  }
+  const duration = snapshot?.durationSec;
+  const timeRangeSec = develop && duration !== undefined && duration > 0 ? [0, duration] as const : undefined;
   if (configured) return <div className="historical-dashboard-stage"><DashboardGrid className={useDevelopDefault ? 'develop-default-dashboard-grid' : ''} layout={configured} renderPanel={panel => {
     if (panel.type === 'result_summary') return <AnalysisCard key={panel.id} panel={panel} title="检测结果">{summary}</AnalysisCard>;
     const title = dashboardPanelTitles[panel.type];
@@ -323,9 +328,10 @@ export function LiveRecordingDashboard({ jobId, configId, dashboard, develop = f
     const displayed = liveLanes.get(lane);
     const measuredSpl = displayed?.spl;
     const measuredLoudness = activeLoudness.get(lane);
-    const meter = currentPanel === panel.id ? current : null;
-    const content = isTimeFrequencyPanel(panel) && (displayed?.stft || meter)
-      ? <RecordingTimeFrequency label="实时时频图" stft={displayed?.stft} current={meter} viewportKey={lane} />
+    const showCaption = currentPanel === panel.id;
+    const content = isTimeFrequencyPanel(panel) && (displayed?.stft || (showCaption && current))
+      ? <RecordingTimeFrequency label="实时时频图" stft={displayed?.stft} current={current} showCaption={showCaption}
+        viewportKey={lane} timeRangeSec={timeRangeSec} />
       : panel.type === 'spl' && measuredSpl ? <p className="dashboard-live-reading">
         {measuredSpl.status === 'measured' ? `${measuredSpl.levelDb.toFixed(1)} dB(${measuredSpl.weighting})` : liveSplUnavailable[measuredSpl.reason]}
       </p> : panel.type === 'loudness' && measuredLoudness ? <p className="dashboard-live-reading">

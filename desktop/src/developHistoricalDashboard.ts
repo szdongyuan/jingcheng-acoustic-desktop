@@ -19,7 +19,7 @@ export type HistoricalDashboardSelection = {
 type SavedState = 'saved' | 'not_saved' | 'unavailable';
 type Verdict = 'PASS' | 'FAIL' | null;
 type LineProps = Pick<ComponentProps<typeof AnalysisLines>, 'label' | 'x' | 'series' | 'xUnit' | 'yUnit' | 'logFrequency' | 'viewportKey'>;
-type HeatmapProps = Pick<ComponentProps<typeof AnalysisHeatmap>, 'label' | 'times' | 'frequencies' | 'levels' | 'levelUnit' | 'colorScaleDb' | 'current' | 'viewportKey'>;
+type HeatmapProps = Pick<ComponentProps<typeof AnalysisHeatmap>, 'label' | 'times' | 'frequencies' | 'levels' | 'levelUnit' | 'colorScaleDb' | 'current' | 'viewportKey' | 'timeRangeSec'>;
 
 export type HistoricalDashboardPlot = { kind: 'lines'; props: LineProps } | { kind: 'heatmap'; props: HeatmapProps };
 export type HistoricalDashboardPanel = {
@@ -32,6 +32,7 @@ export type HistoricalDashboardPanel = {
 };
 export type DevelopHistoricalDashboard = {
   runId: string;
+  configId: string;
   configName: string | null;
   workorder: { sn: string | null; model: string | null };
   layout: DashboardLayout | null;
@@ -140,7 +141,7 @@ function currentTrace(raw: unknown): HeatmapProps['current'] | undefined {
   return { unit, points: times.map((time, index) => ({ time, value: values[index] })) };
 }
 
-function stftPlot(title: string, raw: unknown, rawCurrent: unknown): HistoricalDashboardPlot | null {
+function stftPlot(title: string, raw: unknown, rawCurrent: unknown, timeRangeSec: HeatmapProps['timeRangeSec']): HistoricalDashboardPlot | null {
   const chart = dictionary(raw);
   const current = currentTrace(rawCurrent);
   const spec = chart && parseStft({
@@ -153,7 +154,7 @@ function stftPlot(title: string, raw: unknown, rawCurrent: unknown): HistoricalD
   if (spec && orderedAxis(spec.times, true) && orderedAxis(spec.frequencies, true)) {
     return { kind: 'heatmap', props: {
       label: title, times: spec.times, frequencies: spec.frequencies, levels: spec.levels,
-      levelUnit: spec.unit, colorScaleDb: spec.colorScaleDb, current,
+      levelUnit: spec.unit, colorScaleDb: spec.colorScaleDb, current, timeRangeSec,
     } };
   }
   if (!current) return null;
@@ -163,14 +164,17 @@ function stftPlot(title: string, raw: unknown, rawCurrent: unknown): HistoricalD
 }
 
 function plotFor(
-  panel: DashboardPanel, title: string, charts: Record<string, unknown> | null,
+  panel: DashboardPanel, title: string, charts: Record<string, unknown> | null, analysisWindow: DevelopHistoricalDashboard['analysisWindow'],
 ): HistoricalDashboardPlot | null {
   if (!charts) return null;
   switch (panel.type) {
     case 'result_summary': return null;
     case 'stft':
     case 'vibration_stft':
-      return stftPlot(title, charts.stft, charts.current_trace);
+      return stftPlot(title, charts.stft, charts.current_trace, analysisWindow
+        ?? timeWindow(dictionary(charts.spl)?.x_axis_range_sec)
+        ?? timeWindow(dictionary(charts.loudness)?.x_axis_range_sec)
+        ?? undefined);
     case 'spectrum':
     case 'vibration_spectrum':
       return frequencyPlot(title, charts.fft, 'frequencies_hz');
@@ -267,11 +271,12 @@ export function parseDevelopHistoricalDashboard(
   const importDetails = imported ? dictionary(details?.import) : null;
   const labels = dictionary(importDetails?.display_channel_labels);
   const charts = data.charts_state === 'saved' ? dictionary(review?.chart_payload) : null;
+  const analysisWindow = timeWindow(review?.analysis_window);
   const panels: HistoricalDashboardPanel[] = (layout?.panels ?? []).map(panel => {
     const title = dashboardPanelTitles[panel.type];
     const channel = resolveDashboardChannel(panel, physical) ?? null;
     const channelCharts = channel === null ? null : dictionary(charts?.[String(channel)]);
-    const plot = channelCharts ? plotFor(panel, title, channelCharts) : null;
+    const plot = channelCharts ? plotFor(panel, title, channelCharts, analysisWindow) : null;
     const channelLabel = channel === null ? null : text(labels?.[String(channel)]) ?? '通道 ' + (channel + 1);
     if (plot) plot.props.viewportKey = [expected.runId, expected.successfulAttemptId, panel.id, channel].join('/');
     const metricPills = panelMetricPills(panel, channelCharts);
@@ -280,11 +285,11 @@ export function parseDevelopHistoricalDashboard(
       : { panel, title, channel, channelLabel, plot };
   });
   return {
-    runId: expected.runId,
+    runId: expected.runId, configId: expected.configId,
     configName: text(frozen.config_name) ?? text(frozen.name),
     workorder: { sn: text(workorder.sn) ?? text(workorder.sn_code), model: text(workorder.model) ?? text(workorder.product_model) },
     layout, panels, summary: dictionary(review?.summary_payload),
-    analysisWindow: timeWindow(review?.analysis_window),
+    analysisWindow,
     currentJudgment: data.judgment, originalJudgment: data.original_analysis_judgment, faultType: text(data.fault_type),
     resultState: data.result_state, chartsState: data.charts_state,
     resultMessage: text(data.result_message), chartsMessage: text(data.charts_message),

@@ -88,7 +88,7 @@ declare global {
       invokeConfigScan?(method: ConfigScanMethod, params?: Record<string, unknown>): Promise<unknown>;
       invokeFaultTypes?(method: FaultTypesMethod, params?: Record<string, unknown>): Promise<unknown>;
       invokeArchiveFaultTypes?(method: ArchiveFaultTypesMethod, params: Record<string, unknown>): Promise<unknown>;
-      invokeDashboardLayout?(method: DashboardLayoutMethod, params?: Record<string, unknown>): Promise<unknown>;
+      invokeDashboardLayout?(method: DashboardLayoutMethod, params?: Record<string, unknown>, settlementToken?: number): Promise<unknown>;
       invokeAiBinding?(method: AiBindingMethod, params?: Record<string, unknown>): Promise<unknown>;
       invokeAiRegistry?(method: AiRegistryMethod, params?: Record<string, unknown>): Promise<unknown>;
       invokeAiDatasetEval?(method: AiDatasetEvalMethod, params?: Record<string, unknown>): Promise<unknown>;
@@ -236,9 +236,9 @@ export function invokeConfigScan(method: ConfigScanMethod, params: Record<string
   return requestOperation(request && (() => request(method, params)), '扫码触发');
 }
 
-export function invokeDashboardLayout(method: DashboardLayoutMethod, params: Record<string, unknown>) {
+export function invokeDashboardLayout(method: DashboardLayoutMethod, params: Record<string, unknown>, settlementToken?: number) {
   const request = window.backend?.invokeDashboardLayout;
-  return requestOperation(request && (() => request(method, params)), '结果展示布局');
+  return requestOperation(request && (() => request(method, params, settlementToken)), '结果展示布局');
 }
 
 export function invokeAiBinding(method: AiBindingMethod, params: Record<string, unknown>) {

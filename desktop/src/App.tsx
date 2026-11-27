@@ -464,6 +464,13 @@ function App() {
   }
 
   const appSettlingLiveRun = liveHandoff?.mode === 'settling' ? liveHandoff : null;
+  const { activeDevelopLive } = resolveDevelopLive(developCaptureSession, appHistoryConfigIds, historyFollowsLatest,
+    pinnedLiveRunId, liveHandoff, appShownHistory, !loggingOut && developLivePreviewCapable);
+  const { resolveStationDashboard, invalidateLayout } = useStationDashboards({
+    status: operationalStatus, configs: selectedConfigs, cache: dashboardCache,
+    liveId: activeDevelopLive?.configId, historyId: appShownHistory?.configId,
+    controlsEnabled: !!user && !loggingOut, captureBlocked: !!capture?.blocked, factoryLocked, visible: page === 'test',
+  });
   useEffect(() => {
     if (!user || !databasePath) {
       runHistoryStateCache.current = null;
@@ -544,7 +551,7 @@ function App() {
           developFactory={developFactorySupported ? developFactory : undefined}
           standbyObservation={standbyView}
           historyCache={historyCache}
-          dashboardCache={dashboardCache}
+          stationDashboard={resolveStationDashboard}
           runHistoryStateCache={runHistoryStateCache}
           statisticsCache={statisticsCache}
           historicalSelection={historicalSelection}
@@ -561,7 +568,6 @@ function App() {
           developCaptureSession={developManualSupported ? developCaptureSession : undefined}
           pinnedLiveRunId={pinnedLiveRunId}
           setPinnedLiveRunId={setPinnedLiveRunId}
-          developPhase={developPhase}
           developPlayback={developPlaybackAvailable ? developPlayback : undefined}
           developPlaybackAvailable={developPlaybackAvailable}
           onDevelopPhaseChange={setDevelopPhase}
@@ -593,7 +599,7 @@ function App() {
           onOpenPlcHardware={develop && maintenanceRole ? () => leaveCurrentPage(() => setPage('plc')) : undefined}
           productionSelection={develop ? { selected: selectedConfigs, apply: setSelectedConfigs, available: canReadSelection && !selectionPersistence.restoring, persistence: selectionPersistence } : undefined}
           leaveGuard={configLeaveGuard} onConfigRenamed={revalidateConfigSelection}
-          plcLimitReceipts={plcLimitReceipts} onDialogChange={onConfigDialogChange} onImportUncertain={warnAboutImport} onInputUncertain={warnAboutInput} onOutputUncertain={warnAboutOutput} onScanUncertain={warnAboutScan} onMetricsUncertain={warnAboutMetrics} onCurrentMeterUncertain={warnAboutCurrentMeter} onAiUncertain={warnAboutAi} onDashboardLayoutUncertain={warnAboutDashboardLayout} onConfigDeleted={onConfigDeleted} onConfigDeletionUncertain={warnAboutConfigDeletion} />}
+          plcLimitReceipts={plcLimitReceipts} onDialogChange={onConfigDialogChange} onImportUncertain={warnAboutImport} onInputUncertain={warnAboutInput} onOutputUncertain={warnAboutOutput} onScanUncertain={warnAboutScan} onMetricsUncertain={warnAboutMetrics} onCurrentMeterUncertain={warnAboutCurrentMeter} onAiUncertain={warnAboutAi} onDashboardLayoutUncertain={warnAboutDashboardLayout} onDashboardLayoutSaved={invalidateLayout} onConfigDeleted={onConfigDeleted} onConfigDeletionUncertain={warnAboutConfigDeletion} />}
         {page === 'devices' && <DevicesPage section={develop ? 'audio' : 'all'} status={operationalStatus} role={user.role} factoryLocked={factoryLocked}
           onBindingDialogChange={onBindingDialogChange} onCalibrationSettled={refreshStatus} processPlc={processPlc} />}
         {page === 'plc' && <DevicesPage section="plc" status={operationalStatus} role={user.role} factoryLocked={factoryLocked}
@@ -813,7 +819,6 @@ type TestPageProps = {
   developCaptureSession?: DevelopCaptureSession;
   pinnedLiveRunId?: string | null;
   setPinnedLiveRunId?: Dispatch<SetStateAction<string | null>>;
-  developPhase?: string;
 };
 
 function recordingIdle(status: Status | null) {
@@ -832,70 +837,210 @@ function cacheDashboardLayout(cache: Map<string, DashboardPresentation> | undefi
   }
 }
 
-function useIdleDashboard(
-  config: TestConfigChoice | undefined,
-  enabled: boolean,
-  develop: boolean,
-  databasePath: string | undefined,
-  cache?: Map<string, DashboardPresentation>,
-  captureInFlight = false,
-) {
-  const configId = config?.config_id;
-  const generation = develop ? config?.config_generation : undefined;
-  const key = JSON.stringify([databasePath ?? null, configId ?? null, generation ?? null, develop]);
-  const [saved, setSaved] = useState<{ key: string; dashboard: DashboardPresentation | null; loading: boolean; error: string | null } | null>(() => {
-    const cached = cache?.get(key) ?? null;
-    return cached ? { key, dashboard: cached, loading: enabled, error: null } : null;
+type StationDashboard = {
+  dashboard: DashboardPresentation | null;
+  status: 'ready' | 'pending' | 'error' | 'disabled';
+  error: string | null;
+};
+type LayoutRead = Omit<StationDashboard, 'status'> & {
+  status: Exclude<StationDashboard['status'], 'disabled'>;
+  key: string; configId: string; generation?: string; priority: number;
+  invalidationToken: number; busyAttempts: number; retryTimer?: number;
+  cache?: Map<string, DashboardPresentation>; notify: () => void;
+};
+
+// Pending entries belong to their selection owners; the transport slot survives
+// those owners and even a caller timeout, until the correlated backend settlement.
+const pendingLayouts = new Set<LayoutRead>();
+let layoutSlot: { token: number; latch: () => void } | null = null;
+let nextLayoutSettlement = 0;
+let unsubscribeLayoutEvents: (() => void) | undefined;
+let pumpScheduled = false;
+
+function dequeueLayout(read: LayoutRead) {
+  pendingLayouts.delete(read);
+  if (read.retryTimer !== undefined) window.clearTimeout(read.retryTimer);
+  read.retryTimer = undefined;
+}
+
+function resetLayoutRead(read: LayoutRead) {
+  dequeueLayout(read);
+  read.invalidationToken += 1;
+  read.status = 'pending';
+  read.error = null;
+  read.busyAttempts = 0;
+}
+
+function failLayoutRead(read: LayoutRead, message: string) {
+  dequeueLayout(read);
+  read.status = 'error';
+  read.error = message;
+  read.notify();
+}
+
+function scheduleLayoutReads() {
+  if (pumpScheduled) return;
+  pumpScheduled = true;
+  queueMicrotask(() => {
+    pumpScheduled = false;
+    if (layoutSlot) return;
+    if (!pendingLayouts.size) {
+      unsubscribeLayoutEvents?.();
+      unsubscribeLayoutEvents = undefined;
+      return;
+    }
+    unsubscribeLayoutEvents ??= window.backend?.onEvent?.(event => {
+      if (event.event === 'backend.disconnected') {
+        const detail = event.data as { message?: unknown } | null;
+        const message = typeof detail?.message === 'string' ? detail.message : '后端连接中断。';
+        for (const read of pendingLayouts) failLayoutRead(read, message);
+        layoutSlot?.latch();
+        scheduleLayoutReads();
+      } else if (event.event === 'dashboard_layout_settled') {
+        const data = event.data as { token?: unknown } | null;
+        if (layoutSlot && data?.token === layoutSlot.token) layoutSlot.latch();
+      }
+    });
+    const queued = [...pendingLayouts].filter(read => read.retryTimer === undefined);
+    const next = queued.reduce<LayoutRead | undefined>((best, read) => !best || read.priority < best.priority ? read : best, undefined);
+    if (next) void dispatchLayoutRead(next, queued.filter(read => read.key === next.key));
   });
-  useEffect(() => {
-    if (!enabled || !isFactoryConfigId(configId)) return;
-    const requestedId = configId;
-    let active = true;
-    let timer: number | undefined;
-    const cached = cache?.get(key) ?? null;
-    setSaved(previous => {
-      const preserved = previous?.key === key && previous.dashboard ? previous.dashboard : cached;
-      return { key, dashboard: preserved, loading: true, error: null };
-    });
-    const fail = (error: string) => setSaved(previous => {
-      const preserved = previous?.key === key && previous.dashboard ? previous.dashboard : (cache?.get(key) ?? null);
-      return { key, dashboard: preserved, loading: false, error };
-    });
-    async function read(retries: number) {
-      const reply = await invokeDashboardLayout('test.dashboard_layout', { config_id: requestedId,
-        ...(generation ? { config_generation: generation } : {}) });
-      if (!active) return;
+}
+
+async function dispatchLayoutRead({ configId, generation }: LayoutRead, reads: LayoutRead[]) {
+  const attempts = reads.map(read => ({ read, token: read.invalidationToken }));
+  const settlementToken = ++nextLayoutSettlement;
+  // A resolved promise latches an early event as well as waking a late waiter.
+  const settled = new Promise<void>(latch => { layoutSlot = { token: settlementToken, latch }; });
+  try {
+    const reply = await invokeDashboardLayout('test.dashboard_layout', { config_id: configId,
+      ...(generation ? { config_generation: generation } : {}) }, settlementToken);
+    const timedOut = !reply.ok && reply.error.code === 'TIMEOUT';
+    if (timedOut) await settled;
+    for (const { read, token } of attempts) {
+      // Membership is revoked on scope exit; invalidation keeps the entry
+      // pending with a newer token until the occupied slot can be reused.
+      if (!pendingLayouts.has(read) || token !== read.invalidationToken || timedOut) continue;
       if (!reply.ok) {
-        if ((reply.error.code === 'BACKEND_BUSY' || reply.error.code === 'CAPTURE_BUSY') && retries > 0) {
-          timer = window.setTimeout(() => void read(retries - 1), 200);
-        } else if (reply.error.code === 'CAPTURE_BUSY') {
-          fail('');
-        } else {
-          fail(reply.error.message);
-        }
-        return;
+        const { code, message } = reply.error;
+        if ((code === 'BACKEND_BUSY' || code === 'CAPTURE_BUSY') && ++read.busyAttempts < 8) {
+          read.retryTimer = window.setTimeout(() => {
+            read.retryTimer = undefined;
+            scheduleLayoutReads();
+          }, 250);
+        } else failLayoutRead(read, message);
+        continue;
       }
       const data = reply.value as { config_id?: unknown; config_generation?: unknown } | null;
-      if (data?.config_id !== requestedId || (generation && data.config_generation !== generation)) {
-        fail('返回的配置身份不一致，请重新选择配置。');
-        return;
+      if (data?.config_id !== configId || (generation && data.config_generation !== generation)) {
+        failLayoutRead(read, '返回的配置身份不一致，请重新选择配置。');
+        continue;
       }
       const dashboard = parseDashboardPresentation(reply.value);
       if (!dashboard) {
-        fail('已保存的结果布局无效或版本不受支持。');
-        return;
+        failLayoutRead(read, '已保存的结果布局无效或版本不受支持。');
+        continue;
       }
-      cacheDashboardLayout(cache, key, dashboard);
-      setSaved({ key, dashboard, loading: false, error: null });
+      dequeueLayout(read);
+      cacheDashboardLayout(read.cache, read.key, dashboard);
+      read.dashboard = dashboard;
+      read.status = 'ready';
+      read.notify();
     }
-    void read(3);
-    return () => { active = false; window.clearTimeout(timer); };
-  }, [key, configId, generation, enabled, develop, captureInFlight, cache]);
-  const cached = cache?.get(key) ?? null;
-  if (saved?.key === key) {
-    return saved.dashboard || !cached ? saved : { ...saved, dashboard: cached };
+  } finally {
+    layoutSlot = null;
+    scheduleLayoutReads();
   }
-  return { key, dashboard: cached, loading: enabled, error: null };
+}
+
+function layoutReadSupported(status: Status | null) {
+  return status?.capabilities?.config_dashboard_layout_read === true || status?.capabilities?.config_dashboard_layout_edit === true;
+}
+
+function useStationDashboards({ status, configs, cache, liveId, historyId, controlsEnabled, captureBlocked, factoryLocked, visible }: {
+  status: Status | null; configs?: readonly TestConfigChoice[]; cache?: Map<string, DashboardPresentation>;
+  liveId?: string; historyId?: string; controlsEnabled: boolean; captureBlocked: boolean; factoryLocked: boolean; visible: boolean;
+}) {
+  const develop = status?.database?.schema === 'develop';
+  const path = status?.database?.path;
+  const enabled = controlsEnabled && layoutReadSupported(status) && status?.database?.ready === true
+    && (develop || (recordingIdle(status) && !captureBlocked && !factoryLocked));
+  const retained = useMemo(() => new Map<string, LayoutRead>(), [cache]);
+  const wasVisible = useRef(visible);
+  const reentry = visible && !wasVisible.current;
+  const [, setRevision] = useState(0);
+  const notify = useCallback(() => setRevision(value => value + 1), []);
+  const targets = useMemo(() => new Map((configs ?? []).filter(config => isFactoryConfigId(config.config_id)).map((config, index) => {
+    const { config_id: configId } = config;
+    const generation = develop ? config.config_generation : undefined;
+    const key = JSON.stringify([path ?? null, configId, generation ?? null, develop]);
+    return [configId, { configId, generation, key, priority: configId === liveId ? 0 : configId === historyId ? 1 : index + 2 }] as const;
+  })), [configs, develop, path, liveId, historyId]);
+
+  useLayoutEffect(() => () => {
+    for (const read of retained.values()) dequeueLayout(read);
+    retained.clear();
+    scheduleLayoutReads();
+  }, [retained]);
+  useLayoutEffect(() => {
+    wasVisible.current = visible;
+    // Apply scope and priority at commit before releasing a slot to the queue.
+    for (const [key, read] of retained) {
+      if (targets.get(read.configId)?.key === key) continue;
+      dequeueLayout(read);
+      retained.delete(key);
+    }
+    for (const target of targets.values()) {
+      let read = retained.get(target.key);
+      if (!read) {
+        read = { ...target, cache, notify, dashboard: cache?.get(target.key) ?? null,
+          status: 'pending', error: null, invalidationToken: 0, busyAttempts: 0 };
+        retained.set(target.key, read);
+      }
+      read.priority = target.priority;
+      if (!enabled) resetLayoutRead(read);
+      else {
+        if (reentry && read.status !== 'pending') resetLayoutRead(read);
+        if (read.status === 'pending') pendingLayouts.add(read);
+      }
+    }
+    scheduleLayoutReads();
+  }, [retained, targets, enabled, visible, reentry, cache, notify]);
+
+  function resolveStationDashboard(configId: string | undefined): StationDashboard {
+    const target = configId === undefined ? undefined : targets.get(configId);
+    const read = target && retained.get(target.key);
+    return {
+      // Missing entries are pending from the very first render, before effects
+      // create them in the dispatcher. Cached layouts stay visible on refresh.
+      status: enabled && target ? (reentry ? 'pending' : read?.status ?? 'pending') : 'disabled',
+      dashboard: read?.dashboard ?? (target && cache?.get(target.key)) ?? null,
+      error: enabled && !reentry ? read?.error ?? null : null,
+    };
+  }
+  function invalidateLayout(configId: string) {
+    const target = targets.get(configId);
+    const read = target && retained.get(target.key);
+    if (!read) return;
+    resetLayoutRead(read);
+    if (enabled) pendingLayouts.add(read);
+    read.notify();
+    scheduleLayoutReads();
+  }
+  return { resolveStationDashboard, invalidateLayout };
+}
+
+function resolveDevelopLive(session: DevelopCaptureSession, configIds: readonly string[], followsLatest: boolean,
+  pinnedRunId: string | null, handoff: LiveHandoffState, history: HistoricalDashboardSelection | null, previewEnabled: boolean) {
+  const liveRuns = session.liveRuns.filter(run => configIds.includes(run.configId));
+  const targetLive = followsLatest ? liveRuns[0] : liveRuns.find(run => run.runId === pinnedRunId);
+  const matchingHandoff = followsLatest && handoff && (targetLive
+    ? targetLive.runId === handoff.runId && !['pending', 'preparing', 'reconciling_disappeared'].includes(targetLive.stage)
+    : handoff.mode === 'settling' && history?.runId === handoff.runId);
+  const activeDevelopLive = previewEnabled
+    ? targetLive?.stage === 'capturing' ? targetLive : matchingHandoff ? handoff : null
+    : null;
+  return { liveRuns, targetLive, activeDevelopLive };
 }
 
 function partialCaptureScope(receipt: ManualCapture['state'] | undefined, configs: readonly TestConfigChoice[]):
@@ -934,18 +1079,19 @@ export function TestPage(props: TestPageProps) {
 function TestPageContent({ status, selectedConfigs: configs, setSelectedConfigs, capture, factory, developFactory, workorder = emptyWorkorder, setWorkorder,
   controlsEnabled = true, onImportDialogChange, imported, selectionPersistence, onReturnRecovered, standbyObservation, historyCache,
   developPlayback, developPlaybackAvailable, onDevelopPhaseChange,
-  dashboardCache, runHistoryStateCache, statisticsCache,
+  dashboardCache, stationDashboard, runHistoryStateCache, statisticsCache,
   historicalSelection: liftedHistoricalSelection, setHistoricalSelection: liftedSetHistoricalSelection, onStaleSelection,
   historyFollowsLatest: liftedHistoryFollowsLatest, setHistoryFollowsLatest: liftedSetHistoryFollowsLatest,
   historyEpoch: liftedHistoryEpoch, setHistoryEpoch: liftedSetHistoryEpoch,
   statisticsRevision: liftedStatisticsRevision, setStatisticsRevision: liftedSetStatisticsRevision,
   liveHandoff: liftedLiveHandoff, setLiveHandoff: liftedSetLiveHandoff,
   developCaptureSession: liftedDevelopCaptureSession, pinnedLiveRunId: liftedPinnedLiveRunId, setPinnedLiveRunId: liftedSetPinnedLiveRunId,
-  developPhase }: TestPageProps & {
+}: TestPageProps & {
     selectedConfigs: TestConfigChoice[]; setSelectedConfigs: Dispatch<SetStateAction<TestConfigChoice[]>>;
     imported: ReturnType<typeof useImportedAudio>;
     onReturnRecovered?: () => void;
     historyCache?: HistoricalAnalysisCache;
+    stationDashboard?: (configId: string | undefined) => StationDashboard;
   }) {
   const primaryConfig = configs[0];
   const developSchema = status?.database?.schema === 'develop';
@@ -1005,27 +1151,14 @@ function TestPageContent({ status, selectedConfigs: configs, setSelectedConfigs,
   }, [importDialogOpen, onImportDialogChange]);
   const factoryLocked = factory?.locked === true || developFactory?.locked === true;
   const canStartDevelopLocal = !factoryLocked || developFactory?.permitsLocalCapture === true;
-  const layoutReadSupported = status?.capabilities?.config_dashboard_layout_read === true
-    || status?.capabilities?.config_dashboard_layout_edit === true;
-  const layoutReadEnabled = layoutReadSupported
-    && (developSchema ? status?.database?.ready === true : configReadsAvailable)
-    && controlsEnabled && !capture?.blocked && (developSchema || !factoryLocked);
   const [localLiveHandoff, setLocalLiveHandoff] = useState<LiveHandoffState>(null);
   const liveHandoff = liftedLiveHandoff !== undefined ? liftedLiveHandoff : localLiveHandoff;
   const setLiveHandoff = liftedSetLiveHandoff ?? setLocalLiveHandoff;
   const [localStatisticsRevision, setLocalStatisticsRevision] = useState(0);
   const statisticsRevision = liftedStatisticsRevision !== undefined ? liftedStatisticsRevision : localStatisticsRevision;
   const setStatisticsRevision = liftedSetStatisticsRevision ?? setLocalStatisticsRevision;
-  const developCaptureInFlight = Boolean(
-    liftedDevelopCaptureSession?.anyActive
-    || liveHandoff?.mode === 'live'
-    || developPhase === 'preparing' || developPhase === 'capturing' || developPhase === 'saving'
-    || !recordingIdle(status),
-  );
-  const idleDashboard = useIdleDashboard(primaryConfig, layoutReadEnabled, developSchema, status?.database?.path, dashboardCache, developCaptureInFlight);
   const frozenDashboard = !awaitingPlcJob && capture?.state.configId === recordingConfigId
     ? capture?.state.dashboard : null;
-  const requestedDashboard = (analyzedCapture || partial) && frozenDashboard ? frozenDashboard : idleDashboard.dashboard;
   const analysisHasDashboard = analysis.status?.phase === 'complete' && !!analysis.status.result.dashboard;
   const factoryAllowsManual = !developFactory?.locked && (factory?.permitsManualStart?.(primaryConfig?.config_id) ?? !factoryLocked);
   const manualDuringArm = !!plcSnapshot?.arm_id && factoryAllowsManual;
@@ -1082,8 +1215,6 @@ function TestPageContent({ status, selectedConfigs: configs, setSelectedConfigs,
     onPhaseChange: onDevelopPhaseChange,
   });
   const developCaptureSession = liftedDevelopCaptureSession ?? localDevelopCaptureSession;
-  const liveRuns = developCaptureSession.liveRuns.filter(run => historyConfigIds.includes(run.configId));
-  const targetLive = historyFollowsLatest ? liveRuns[0] : liveRuns.find(run => run.runId === pinnedLiveRunId);
   const settlingLiveRun = liveHandoff?.mode === 'settling' ? liveHandoff : null;
   useEffect(() => {
     if (liftedSessionActive) return;
@@ -1119,12 +1250,17 @@ function TestPageContent({ status, selectedConfigs: configs, setSelectedConfigs,
       });
     return () => { active = false; };
   }, [liftedSessionActive, settlingLiveRun, shownHistory, historyCache, historicalDashboard, controlsEnabled, status?.database?.ready, setLiveHandoff]);
-  const matchingHandoff = historyFollowsLatest && liveHandoff && (targetLive
-    ? targetLive.runId === liveHandoff.runId && !['pending', 'preparing', 'reconciling_disappeared'].includes(targetLive.stage)
-    : settlingLiveRun && shownHistory?.runId === settlingLiveRun.runId);
-  const activeDevelopLive = controlsEnabled && developLivePreviewCapable
-    ? targetLive?.stage === 'capturing' ? targetLive : matchingHandoff ? liveHandoff : null
-    : null;
+  const { liveRuns, targetLive, activeDevelopLive } = resolveDevelopLive(developCaptureSession, historyConfigIds, historyFollowsLatest,
+    pinnedLiveRunId, liveHandoff, shownHistory, controlsEnabled && developLivePreviewCapable);
+  const standaloneLayouts = useStationDashboards({
+    status, configs: stationDashboard ? undefined : configs, cache: dashboardCache,
+    liveId: activeDevelopLive?.configId, historyId: shownHistory?.configId,
+    controlsEnabled, captureBlocked: !!capture?.blocked, factoryLocked, visible: true,
+  });
+  const resolveStationDashboard = stationDashboard ?? standaloneLayouts.resolveStationDashboard;
+  const idleDashboard = resolveStationDashboard(primaryConfig?.config_id);
+  const liveDashboard = resolveStationDashboard(activeDevelopLive?.configId);
+  const requestedDashboard = (analyzedCapture || partial) && frozenDashboard ? frozenDashboard : idleDashboard.dashboard;
   const clearLivePin = useCallback(() => {
     setPinnedLiveRunId(null);
     developCaptureSession.setFocusedRun(null);
@@ -1356,25 +1492,17 @@ function TestPageContent({ status, selectedConfigs: configs, setSelectedConfigs,
       : <><strong>检测功能尚未接入</strong><p>录音、实时分析及 PLC 控制当前不可用，请继续使用原版程序执行产线检测。</p></>}</div></div>}
     {activeDevelopLive && (!shownHistory || historyFollowsLatest) ? <LiveRecordingDashboard key={activeDevelopLive.runId} jobId={activeDevelopLive.runId}
       configId={activeDevelopLive.configId}
-      dashboard={primaryConfig?.config_id === activeDevelopLive.configId
-        ? requestedDashboard
-        : dashboardCache?.get(JSON.stringify([
-          status?.database?.path ?? null,
-          activeDevelopLive.configId,
-          configs.find(item => item.config_id === activeDevelopLive.configId)?.config_generation ?? null,
-          developSchema,
-        ])) ?? undefined}
-      develop />
+      dashboard={liveDashboard.dashboard} layoutStatus={liveDashboard.status} develop />
     : targetLive && (historyFollowsLatest || !shownHistory) ? <LiveRunStatusPanel run={targetLive} />
     : shownHistory ? <HistoricalAnalysisDashboard selection={shownHistory} cache={historyCache}
-      fallbackLayout={requestedDashboard?.layout}
+      fallbackLayout={resolveStationDashboard(shownHistory.configId).dashboard?.layout}
       available={controlsEnabled && status?.database?.ready === true}
       onStaleSelection={onStaleSelection} />
     : developLayoutUnresolved ? <div className="panel legacy-card" role={idleDashboard.error ? 'alert' : 'status'}>
       {idleDashboard.error ? `无法读取已保存的结果布局：${idleDashboard.error}`
         : !isFactoryConfigId(primaryConfig?.config_id) ? '所选配置编号无效，无法读取结果布局。'
-          : !layoutReadSupported ? '当前后端尚未提供结果布局读取。'
-          : !layoutReadEnabled ? '当前暂缓读取结果布局。' : '正在读取已保存的结果布局…'}
+          : !layoutReadSupported(status) ? '当前后端尚未提供结果布局读取。'
+          : idleDashboard.status === 'disabled' ? '当前暂缓读取结果布局。' : '正在读取已保存的结果布局…'}
     </div> : liveJob && recordingConfigId ? <LiveRecordingDashboard key={`${liveJob}:${recordingConfigId}`} jobId={liveJob} configId={recordingConfigId} dashboard={frozenDashboard} />
       : <AnalysisDashboard analysis={analysis} judgment={storedJudgment} judgmentPending={judgmentSupported && storedJudgment === null}
         imported={imported.review} recordReviewAction={recordReviewAction} dashboard={requestedDashboard}

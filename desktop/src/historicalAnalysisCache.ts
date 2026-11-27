@@ -347,7 +347,7 @@ export function useHistoricalAnalysis(selection: HistoricalDashboardSelection, a
       }
       setResult(previous => ({
         cache, version, key,
-        snapshot: previous?.cache === cache ? previous.snapshot : null,
+        snapshot: previous?.cache === cache && previous.snapshot?.configId === configId ? previous.snapshot : null,
         error: errorMessage(error),
       }));
     });
@@ -356,7 +356,7 @@ export function useHistoricalAnalysis(selection: HistoricalDashboardSelection, a
 
   const peeked = available ? cache.peek(selection) : null;
   const exact = available && result?.cache === cache && result.key === key && result.version === version ? result : null;
-  const fallback = result?.cache === cache ? result.snapshot : null;
+  const fallback = result?.cache === cache && result.snapshot?.configId === configId ? result.snapshot : null;
   const recoveryFailure = recoveryError?.key === key && recoveryError.cache === cache && recoveryError.token === staleRequest.current
     ? recoveryError.message : undefined;
   return {

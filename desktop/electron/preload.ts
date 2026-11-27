@@ -179,11 +179,12 @@ contextBridge.exposeInMainWorld("backend", {
     }
     return ipcRenderer.invoke("backend:invoke", method, params);
   },
-  async invokeDashboardLayout(method: string, params: unknown = {}): Promise<Reply> {
+  async invokeDashboardLayout(method: string, params: unknown = {}, settlementToken?: number): Promise<Reply> {
     if (!dashboardLayoutMethods.has(method)) {
       return { ok: false, error: { code: "INVALID_REQUEST", message: "无效的结果展示布局操作", requestMayHaveBeenSent: false } };
     }
-    return ipcRenderer.invoke("backend:invoke", method, params);
+    return settlementToken === undefined ? ipcRenderer.invoke("backend:invoke", method, params)
+      : ipcRenderer.invoke("backend:invoke", method, params, settlementToken);
   },
   async invokeAiBinding(method: string, params: unknown = {}): Promise<Reply> {
     if (!aiBindingMethods.has(method)) {
