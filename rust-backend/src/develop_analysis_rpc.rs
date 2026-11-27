@@ -877,12 +877,13 @@ fn run_analysis(
             } else {
                 None
             };
-            develop_analysis_result::project_with_ai(
+            develop_analysis_result::project_with_ai_and_current(
                 &decoded,
                 &attempt,
                 &envelope,
                 duration,
                 ai.as_ref(),
+                source.current_trace_json(),
             )
             .map_err(worker_error)
         }))

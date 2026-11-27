@@ -653,19 +653,23 @@ function HeatmapRange({ range, visible, analyzed = false }: {
   return <div className={analyzed ? 'analysis-heatmap-analyzed' : 'analysis-heatmap-selected'} style={{ left: `${left}%`, width: `${right - left}%` }} />;
 }
 
-export function AnalysisHeatmap({ times, frequencies, levels, levelUnit, colorScaleDb, label = '时频图', selection, current, caption, viewportKey }: {
+export function AnalysisHeatmap({ times, frequencies, levels, levelUnit, colorScaleDb, label = '时频图', selection, current, caption, viewportKey, timeRangeSec }: {
   times: readonly number[]; frequencies: readonly number[]; levels: readonly (readonly AnalysisSample[])[];
   levelUnit: string; colorScaleDb?: ColorScaleDb; label?: string; selection?: HeatmapSelection; current?: CurrentOverlay; caption?: ReactNode;
-  viewportKey?: string | number;
+  viewportKey?: string | number; timeRangeSec?: readonly [number, number];
 }) {
   // Use actual source frames for selectable time axes. Tick labels, STFT
   // centers, and current points convert at the same sample rate.
   const frameCount = selection?.frameCount ?? null;
   const timeScale = selection?.sampleRate ?? 1;
-  const full = useMemo(() => ({
-    x: frameCount === null ? extent([times]) : { min: 0, max: frameCount },
-    y: extent([frequencies]),
-  }), [frameCount, times, frequencies]);
+  const stftDomain = useMemo(() => frameCount === null ? extent([times]) : { min: 0, max: frameCount }, [frameCount, times]);
+  const [startSec, endSec] = timeRangeSec ?? [];
+  const xDomain = useMemo(() => frameCount === null && startSec !== undefined && endSec !== undefined
+    && Number.isFinite(startSec) && Number.isFinite(endSec) && endSec > startSec
+    ? { min: Math.min(stftDomain.min, startSec), max: Math.max(stftDomain.max, endSec) } : stftDomain,
+  [frameCount, startSec, endSec, stftDomain]);
+  const frequencyDomain = useMemo(() => extent([frequencies]), [frequencies]);
+  const full = useMemo(() => ({ x: xDomain, y: frequencyDomain }), [xDomain, frequencyDomain]);
   const overlay = useMemo(() => {
     if (!current) return null;
     const points = current.points.filter(point => point.time * timeScale >= full.x.min && point.time * timeScale <= full.x.max);
@@ -710,7 +714,7 @@ export function AnalysisHeatmap({ times, frequencies, levels, levelUnit, colorSc
   } : undefined;
 
   // The selection overlays the canvas, allowing pointer movement to update it without repainting all bins.
-  const xBins = useMemo(() => bins(timeScale === 1 ? times : times.map(value => value * timeScale), full.x), [times, timeScale, full.x]);
+  const xBins = useMemo(() => bins(timeScale === 1 ? times : times.map(value => value * timeScale), stftDomain), [times, timeScale, stftDomain]);
   const yBins = useMemo(() => bins(frequencies, full.y), [frequencies, full.y]);
   const levelSpan = useMemo(() => colorScaleDb ? { min: colorScaleDb[0], max: colorScaleDb[1] } : extent(levels), [colorScaleDb, levels]);
   const raster = useMemo(() => {

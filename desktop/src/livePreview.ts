@@ -10,7 +10,7 @@ export type LiveLoudnessUnavailableReason = 'uncalibrated' | 'invalid_settings' 
 type LiveLoudness = { status: 'measured'; unit: 'sone' | 'phon'; value: number }
   | { status: 'unavailable'; reason: LiveLoudnessUnavailableReason };
 type PreviewChannel = { source: number; waveform: Waveform | null; stft: TimeFrequency | null; spl: LiveSpl | null };
-type PreviewSnapshot = { sampleRate: number; channels: PreviewChannel[] };
+type PreviewSnapshot = { sampleRate: number; channels: PreviewChannel[]; durationSec?: number };
 type PreviewState = {
   phase: 'waiting' | 'unavailable' | 'ended' | 'ready';
   snapshot: PreviewSnapshot | null;
@@ -107,6 +107,11 @@ function parseSnapshot(raw: unknown, channelLimit: number, develop = false): Pre
     const emptyWaveform = Array.isArray(channel.waveform) && channel.waveform.length === 0;
     if ((!waveform && !emptyWaveform) || (channel.stft !== null && !stft)) return null;
     channels.push({ source: channel.source_channel, waveform, stft, spl: parseLiveSpl(channel.spl) });
+  }
+  const { source_start_frame: start, end_frame: end } = data;
+  if (develop && isUint64(start) && isUint64(end)) {
+    const frames = BigInt(end) - BigInt(start);
+    if (frames >= 0n) return { sampleRate: data.sample_rate, channels, durationSec: Number(frames) / data.sample_rate };
   }
   return { sampleRate: data.sample_rate, channels };
 }

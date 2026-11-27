@@ -9,13 +9,16 @@ use serde_json::{json, Map, Number, Value};
 const MAX_JSON_BUDGET: usize = 4 * 1024 * 1024;
 const MAX_SAFE_INTEGER: i64 = 9_007_199_254_740_991;
 // A full DNS host name can include a final dot. IP literals are shorter.
-const MAX_CAPTURE_METER_HOST_BYTES: usize = 254;
+pub const MAX_CAPTURE_METER_HOST_BYTES: usize = 254;
+const MAX_OPTIONAL_METER_CELL_BYTES: usize = 4096;
+const CAPTURE_CONFIG_SQL: &str = "SELECT * FROM main.test_config_table WHERE config_id = ?1";
 
 struct Budget {
     remaining: usize,
     bound_config_output: bool,
     bound_recording_monitor: bool,
     bound_dashboard_layout: bool,
+    bound_optional_meter: bool,
 }
 impl Budget {
     fn new() -> Self {
@@ -24,6 +27,7 @@ impl Budget {
             bound_config_output: false,
             bound_recording_monitor: false,
             bound_dashboard_layout: false,
+            bound_optional_meter: false,
         }
     }
     fn charge(&mut self, amount: usize) -> Result<(), String> {
@@ -64,6 +68,121 @@ pub fn get_capture_config_in_transaction(
     }
     let (config, channels) = read_capture_rows(tx, config_id, &mut Budget::new(), || Ok(()))?;
     Ok(json!({"config":config,"channels":channels}))
+}
+
+/// Isolate optional meter cells from the required develop audio snapshot.
+/// Both reads use the caller's frozen database view, but only the required
+/// config and channels can prevent capture.
+pub fn get_develop_capture_config_in_transaction(
+    tx: &Transaction<'_>,
+    config_id: i64,
+) -> Result<(Value, Result<Value, String>), String> {
+    use crate::legacy_channel::{field, peewee_integer};
+
+    if config_id <= 0 {
+        return Err("配置 ID 无效".into());
+    }
+    let mut budget = Budget::new();
+    budget.bound_optional_meter = true;
+    let (mut config, channels) = read_capture_rows(tx, config_id, &mut budget, || Ok(()))?;
+    let row = config.as_object_mut().expect("SQLite config row");
+    if row.contains_key("plc_id")
+        && !field(row, "plc_id", Value::Null)
+            .and_then(peewee_integer)
+            .is_ok_and(|value| value.as_i64().is_some())
+    {
+        row.insert("plc_id".into(), Value::Null);
+    }
+    Ok((json!({"config":config,"channels":channels}), read_optional_meter(tx, config_id)))
+}
+
+fn read_optional_meter(tx: &Transaction<'_>, config_id: i64) -> Result<Value, String> {
+    let shape = tx.prepare(CAPTURE_CONFIG_SQL)
+        .map_err(|error| format!("配置结构读取失败：{error}"))?;
+    let names = shape.column_names();
+    if !names.iter().any(|name| name.starts_with("current_meter_")) {
+        return Ok(json!({}));
+    }
+    let fields = names.into_iter()
+        .filter(|name| *name == "plc_id" || name.starts_with("current_meter_"))
+        .map(|name| {
+            let column = quoted_column(name);
+            // Use a tagged (invalid) value rather than turning an oversized
+            // cell into a NULL that would silently select a legacy default.
+            format!("CASE WHEN octet_length({column}) > {MAX_OPTIONAL_METER_CELL_BYTES} THEN X'' ELSE {column} END AS {column}")
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    let sql = format!("SELECT {fields} FROM main.test_config_table WHERE config_id = ?1");
+    let mut meter = query_one(tx, &sql, config_id, &mut Budget::new())?
+        .ok_or("配置不存在或已被删除")?;
+    let row = meter.as_object_mut().expect("SQLite meter row");
+    for (key, value) in row.iter_mut().filter(|(key, _)| key.starts_with("current_meter_")) {
+        validate_meter_cell(key, value)?;
+    }
+    // Unlike the audio snapshot's legacy coercion, only SQLite integers
+    // provide an exact PLC meter identity. Missing bindings are allowed
+    // unless the meter is actually configured to read from a PLC.
+    let plc_id = row.get("plc_id").and_then(|value| {
+        value.as_i64().or_else(|| value.get("$sqlite_integer")?.as_str()?.parse::<i64>().ok())
+    }).filter(|id| *id > 0);
+    let settings = crate::legacy_config::normalize_current_meter(row)?;
+    if settings["enabled"] == true && settings["source"] == "plc" && plc_id.is_none() {
+        return Err("PLC 电流已启用，但 plc_id 不是有效的 PLC 整数 ID".into());
+    }
+    Ok(json!({"current_meter":settings,"plc_id":plc_id}))
+}
+
+fn validate_meter_cell(key: &str, value: &mut Value) -> Result<(), String> {
+    use crate::legacy_channel::{float_value, peewee_integer, python_strip};
+
+    let bad = || format!("电流表字段 {key} 无效或超限");
+    let raw_text = value.as_str();
+    if key == "current_meter_host" && raw_text.is_some_and(|host| {
+        host.len() > MAX_CAPTURE_METER_HOST_BYTES || host.chars().any(char::is_control)
+    }) {
+        return Err(bad());
+    }
+    let text = raw_text.map(python_strip);
+    if value.is_null() || text == Some("") {
+        *value = Value::Null;
+        return Ok(());
+    }
+    if value.is_object() {
+        return Err(bad());
+    }
+    let choices: &[&str] = match key {
+        "current_meter_enabled" => {
+            // A textual zero/false must not become truthy during legacy normalization.
+            *value = match (value.as_f64(), text.map(str::to_ascii_lowercase).as_deref()) {
+                (Some(0.0), _) | (_, Some("0" | "false")) => Value::Bool(false),
+                (Some(1.0), _) | (_, Some("1" | "true")) => Value::Bool(true),
+                _ => return Err(bad()),
+            };
+            return Ok(());
+        }
+        "current_meter_host" => return text.map(|_| ()).ok_or_else(bad),
+        "current_meter_source" => &["modbus_tcp", "plc"],
+        "current_meter_register_type" => &["holding", "input"],
+        "current_meter_data_type" => &["uint16", "int16", "uint32", "int32", "float32"],
+        "current_meter_byte_order" | "current_meter_word_order" => &["big", "little"],
+        "current_meter_scale" | "current_meter_offset" => {
+            return float_value(value).ok().flatten().filter(|value| value.is_finite())
+                .map(|_| ()).ok_or_else(bad);
+        }
+        "current_meter_port" | "current_meter_unit_id" | "current_meter_register_address"
+        | "current_meter_register_count" | "current_meter_poll_interval_ms" | "current_meter_timeout_ms" => {
+            if value.as_f64().is_some_and(|number| number.fract() != 0.0)
+                || !peewee_integer(value.clone()).is_ok_and(|number| number.as_i64().is_some())
+            {
+                return Err(bad());
+            }
+            return Ok(());
+        }
+        _ => return Ok(()),
+    };
+    text.filter(|text| choices.iter().any(|choice| text.eq_ignore_ascii_case(choice)))
+        .map(|_| ()).ok_or_else(bad)
 }
 
 /// Capture just the local registry rows referenced by an import for version comparison.
@@ -137,11 +256,10 @@ fn read_capture_rows(
     budget: &mut Budget,
     after_header: impl FnOnce() -> Result<(), String>,
 ) -> Result<(Value, Vec<Value>), String> {
-    let source_sql = "SELECT * FROM main.test_config_table WHERE config_id = ?1";
-    let config_sql = if budget.bound_dashboard_layout {
-        runtime_config_query(tx, source_sql)?
+    let config_sql = if budget.bound_dashboard_layout || budget.bound_optional_meter {
+        runtime_config_query(tx, CAPTURE_CONFIG_SQL, budget.bound_dashboard_layout, budget.bound_optional_meter)?
     } else {
-        std::borrow::Cow::Borrowed(source_sql)
+        std::borrow::Cow::Borrowed(CAPTURE_CONFIG_SQL)
     };
     let config = query_one(
         tx,
@@ -152,6 +270,7 @@ fn read_capture_rows(
     .ok_or_else(|| "配置不存在或已被删除".to_string())?;
     budget.bound_config_output = false;
     budget.bound_dashboard_layout = false;
+    budget.bound_optional_meter = false;
     after_header()?;
     let channels = query_all(tx, "SELECT * FROM main.channel_config_table WHERE config_id = ?1 ORDER BY channel_index, channel_config_id", config_id, budget)?;
     Ok((config, channels))
@@ -160,25 +279,35 @@ fn read_capture_rows(
 fn runtime_config_query<'a>(
     tx: &Transaction<'_>,
     source_sql: &'a str,
+    bound_dashboard_layout: bool,
+    bound_optional_meter: bool,
 ) -> Result<std::borrow::Cow<'a, str>, String> {
     // Read the current column metadata before projecting the row. A cached
     // SELECT can keep its old shape until stepped after a legacy ALTER TABLE.
     let shape = tx.prepare(source_sql)
         .map_err(|error| format!("配置结构读取失败：{error}"))?;
     let names = shape.column_names();
-    if !names.contains(&"result_dashboard_layout") {
+    if !bound_optional_meter && !names.contains(&"result_dashboard_layout") {
         return Ok(std::borrow::Cow::Borrowed(source_sql));
     }
     let fields = names.into_iter().map(|name| {
-        let column = format!("\"{}\"", name.replace('"', "\"\""));
-        if name == "result_dashboard_layout" {
+        let column = quoted_column(name);
+        if bound_dashboard_layout && name == "result_dashboard_layout" {
             let limit = crate::dashboard_layout::MAX_PRESENTATION_BYTES;
             format!("CASE WHEN octet_length({column}) > {limit} THEN 0 ELSE {column} END AS {column}")
+        } else if bound_optional_meter && name.starts_with("current_meter_") {
+            format!("NULL AS {column}")
+        } else if bound_optional_meter && name == "plc_id" {
+            format!("CASE WHEN typeof({column})='integer' OR (typeof({column}) IN ('real','text') AND octet_length({column})<=32) THEN {column} END AS {column}")
         } else {
             column
         }
     }).collect::<Vec<_>>().join(",");
     Ok(std::borrow::Cow::Owned(format!("SELECT {fields} FROM main.test_config_table WHERE config_id = ?1")))
+}
+
+fn quoted_column(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
 }
 
 /// Read one configuration, its channels, AI binding and relevant input
@@ -655,6 +784,67 @@ mod tests {
         assert_eq!(loaded["channels"][0]["channel_index"], 0);
         assert!(loaded.get("ai_binding").is_none());
         assert!(get_config_in_transaction(&tx, 1).is_err());
+    }
+
+    #[test]
+    fn develop_meter_read_is_independent_of_the_audio_budget_and_layout_bound() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE test_config_table(config_id INTEGER PRIMARY KEY,
+                current_meter_enabled, current_meter_host, current_meter_scale, plc_id);
+            CREATE TABLE channel_config_table(channel_config_id,config_id,channel_index);
+            INSERT INTO test_config_table VALUES(1,0,zeroblob(3145728),NULL,zeroblob(3145728));").unwrap();
+        let tx = db.unchecked_transaction().unwrap();
+        let (raw, meter) = get_develop_capture_config_in_transaction(&tx, 1).unwrap();
+        assert!(raw["config"]["plc_id"].is_null());
+        assert!(meter.unwrap_err().contains("current_meter_host"));
+        assert!(get_capture_config_in_transaction(&tx, 1).is_err());
+        tx.rollback().unwrap();
+        db.execute_batch("ALTER TABLE test_config_table ADD COLUMN result_dashboard_layout;
+            UPDATE test_config_table SET current_meter_host=NULL, plc_id=NULL,
+            result_dashboard_layout='{}' || printf('%32768s','');").unwrap();
+        let tx = db.unchecked_transaction().unwrap();
+        let (raw, meter) = get_develop_capture_config_in_transaction(&tx, 1).unwrap();
+        assert_eq!(raw["config"]["result_dashboard_layout"].as_str().unwrap().len(), 32770);
+        assert_eq!(meter.unwrap()["current_meter"]["enabled"], false);
+    }
+
+    #[test]
+    fn develop_rejects_invalid_meter_scalars_even_when_disabled() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE test_config_table(config_id, current_meter_enabled,
+             current_meter_scale, current_meter_port, current_meter_register_type);
+             CREATE TABLE channel_config_table(channel_config_id,config_id,channel_index);").unwrap();
+        for (fields, invalid) in [
+            ("0,'bad',NULL,NULL", "scale"), ("1,'bad',NULL,NULL", "scale"),
+            ("0,NULL,1.5,NULL", "port"), ("0,NULL,'1.5',NULL", "port"),
+            ("0,1e999,NULL,NULL", "scale"), ("0,NULL,9007199254740993,NULL", "port"),
+            ("0,NULL,NULL,'invalid'", "register_type"), ("'bad',NULL,NULL,NULL", "enabled"),
+        ] {
+            let tx = db.unchecked_transaction().unwrap();
+            tx.execute_batch(&format!("INSERT INTO test_config_table VALUES(1,{fields})")).unwrap();
+            let (_, meter) = get_develop_capture_config_in_transaction(&tx, 1).unwrap();
+            assert!(meter.unwrap_err().contains(invalid), "{fields}");
+        }
+    }
+
+    #[test]
+    fn develop_optional_plc_uses_exact_sqlite_integer_and_audio_keeps_legacy_decode() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE test_config_table(config_id,current_meter_enabled,current_meter_source,plc_id);
+            CREATE TABLE channel_config_table(channel_config_id,config_id,channel_index);
+            INSERT INTO test_config_table VALUES(1,1,'plc',9007199254740993);").unwrap();
+        let tx = db.unchecked_transaction().unwrap();
+        let (raw, meter) = get_develop_capture_config_in_transaction(&tx, 1).unwrap();
+        assert_eq!(raw["config"]["plc_id"], json!({"$sqlite_integer":"9007199254740993"}));
+        assert_eq!(meter.unwrap()["plc_id"].as_i64(), Some(9007199254740993));
+        for (sql, audio_null) in [("NULL", true), ("1.5", false), ("1.0", false), ("'1'", false),
+            ("zeroblob(3145728)", true), ("'not-an-id'", true), ("CAST(X'FF' AS TEXT)", true),
+            ("1e100", true), ("0", false)] {
+            tx.execute_batch(&format!("UPDATE test_config_table SET plc_id={sql}")).unwrap();
+            let (raw, meter) = get_develop_capture_config_in_transaction(&tx, 1).unwrap();
+            assert_eq!(raw["config"]["plc_id"].is_null(), audio_null, "{sql}");
+            assert!(meter.unwrap_err().contains("plc_id"), "{sql}");
+        }
     }
 
     fn seed(conn: &Connection) {

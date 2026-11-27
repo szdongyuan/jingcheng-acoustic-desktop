@@ -1,8 +1,8 @@
 //! Best-effort, switchable live audio monitoring for develop captures.
 //!
 //! Each capture window publishes raw multi-channel PCM directly from the
-//! resident source fanout into a bounded rtrb ring (`500 ms` buffer, `60 ms`
-//! prebuffer, `50 ms` fade-in) while a single background output manager swaps
+//! resident source fanout into a bounded rtrb ring (`1200 ms` buffer, `90 ms`
+//! prebuffer, `20 ms` fade-in) while a single background output manager swaps
 //! the shared WASAPI output worker between back-to-back or overlapping triggers
 //! without ever blocking capture or recording storage.
 
@@ -16,15 +16,15 @@ use jingchen_backend::audio_process_lease::WasapiMonitorPermit;
 use jingchen_backend::capture_worker::{
     live_monitor_channel_with_options, LiveMonitorControl, LiveMonitorReceiver, LiveMonitorSender,
 };
-use jingchen_backend::live_monitor_output::run_wasapi_monitor;
+use jingchen_backend::live_monitor_output::run_wasapi_monitor_eager;
 use serde_json::{json, Value};
 
 use crate::auth;
 use crate::develop_capture_plan::CapturePlan;
 
-const MONITOR_CAPACITY_MS: usize = 500;
-const MONITOR_PREBUFFER_MS: usize = 60;
-const MONITOR_FADE_IN_MS: usize = 50;
+const MONITOR_CAPACITY_MS: usize = 1200;
+const MONITOR_PREBUFFER_MS: usize = 90;
+const MONITOR_FADE_IN_MS: usize = 20;
 const FINISH_DRAIN_WAIT: Duration = Duration::from_millis(100);
 const PERMIT_RETRY_BUDGET: Duration = Duration::from_millis(500);
 const PERMIT_RETRY_POLL: Duration = Duration::from_millis(10);
@@ -146,7 +146,7 @@ impl Default for DevelopLiveMonitor {
     fn default() -> Self {
         Self::with_runner(Arc::new(|route, rate, receiver, control, permit| {
             let permit = permit.ok_or_else(|| "实时监听缺少 WASAPI 输出许可".to_owned())?;
-            run_wasapi_monitor(route, rate, receiver, control, permit)
+            run_wasapi_monitor_eager(route, rate, receiver, control, permit)
         }))
     }
 }
@@ -672,6 +672,7 @@ mod tests {
             }),
             calibration_snapshot: json!({}),
             frozen_output: None,
+            current_meter: Ok(None),
         }
     }
 
@@ -685,6 +686,41 @@ mod tests {
 
         let disabled = test_plan(None, 0.0, None);
         assert!(parse_settings(&disabled, 4, None).unwrap().is_none());
+    }
+
+    #[test]
+    fn develop_window_prebuffers_three_bursts_and_fades_in_over_20ms() {
+        let (send_receiver, receive_receiver) = mpsc::channel();
+        let monitor = DevelopLiveMonitor::with_runner(Arc::new(move |_, _, receiver, _, _| {
+            send_receiver.send(receiver).unwrap();
+            Ok(())
+        }));
+        let plan = test_plan(Some(1), 0.0, Some("Dongyuan Speaker"));
+        let mut sender = monitor
+            .start_for_window("run", 101, &plan, 48_000, 4, || Ok(None))
+            .unwrap();
+        let mut receiver = receive_receiver.recv_timeout(Duration::from_secs(2)).unwrap();
+        let now = Instant::now();
+        let input = [0.0, 0.25, 0.0, 0.0].repeat(2048);
+        let mut output = [9.0; 1200 * 2];
+        for burst in 0..2 {
+            sender.publish(burst * 2048, now, &input);
+            assert_eq!(receiver.fill(&mut output, 2), 0);
+        }
+        sender.publish(2 * 2048, now, &input);
+        assert_eq!(receiver.fill(&mut output, 2), 1200);
+        assert_eq!(&output[..2], &[0.0, 0.0]);
+        assert_eq!(&output[480 * 2..481 * 2], &[0.125, 0.125]);
+        assert_eq!(&output[960 * 2..], &[0.25; 240 * 2]);
+
+        // One 1200-frame render leaves room for exactly 1200 ms of queued PCM.
+        for burst in 3..29 {
+            sender.publish(burst * 2048, now, &input);
+        }
+        assert_eq!(
+            monitor.snapshot()["dropped_frames"],
+            29 * 2048 - 1200 - 57_600
+        );
     }
 
     #[test]

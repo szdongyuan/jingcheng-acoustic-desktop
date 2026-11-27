@@ -121,7 +121,7 @@ function ConfigFactoryLockBanner({ factory, controlsEnabled, onOpenPlcHardware }
   </div>;
 }
 
-export function ConfigsPage({ status = null, role, factoryLocked = false, developFactory, controlsEnabled = true, onOpenPlcHardware, productionSelection, leaveGuard, onConfigRenamed, plcLimitReceipts, onDialogChange, onImportUncertain, onInputUncertain, onOutputUncertain, onScanUncertain, onMetricsUncertain, onCurrentMeterUncertain, onAiUncertain, onDashboardLayoutUncertain, onConfigDeleted, onConfigDeletionUncertain }: {
+export function ConfigsPage({ status = null, role, factoryLocked = false, developFactory, controlsEnabled = true, onOpenPlcHardware, productionSelection, leaveGuard, onConfigRenamed, plcLimitReceipts, onDialogChange, onImportUncertain, onInputUncertain, onOutputUncertain, onScanUncertain, onMetricsUncertain, onCurrentMeterUncertain, onAiUncertain, onDashboardLayoutUncertain, onDashboardLayoutSaved, onConfigDeleted, onConfigDeletionUncertain }: {
   status?: Status | null;
   role?: string;
   factoryLocked?: boolean;
@@ -141,6 +141,7 @@ export function ConfigsPage({ status = null, role, factoryLocked = false, develo
   onCurrentMeterUncertain?: () => void;
   onAiUncertain?: () => void;
   onDashboardLayoutUncertain?: () => void;
+  onDashboardLayoutSaved?: (configId: string) => void;
   onConfigDeleted?: (configId: string) => void;
   onConfigDeletionUncertain?: () => void;
 }) {
@@ -634,7 +635,8 @@ export function ConfigsPage({ status = null, role, factoryLocked = false, develo
       else setNotice({ message: '请重新打开结果展示布局，核对当前已保存的设置。', checkResult: true });
     } else if (checked) setNotice({ message: '结果展示布局已核对。' });
   }
-  function onDashboardLayoutSaved(changed: boolean) {
+  function confirmDashboardLayoutSave(configId: string, changed: boolean) {
+    onDashboardLayoutSaved?.(configId);
     setRevision(value => value + 1);
     setNotice({ message: changed ? '结果展示布局已保存。' : '结果展示布局已确认。' });
     closeDashboardLayout(false);
@@ -932,7 +934,7 @@ export function ConfigsPage({ status = null, role, factoryLocked = false, develo
     {dialog?.kind === 'ai' && <ConfigAiBindingDialog key={dialog.id} configId={dialog.id} canEdit={canEditAi}
       onClose={closeAi} onSaved={onAiSaved} />}
     {dialog?.kind === 'dashboard-layout' && <DashboardLayoutDialog key={dialog.id} configId={dialog.id} canEdit={canEditDashboardLayout}
-      develop={develop} onClose={closeDashboardLayout} onSaved={onDashboardLayoutSaved} />}
+      develop={develop} onClose={closeDashboardLayout} onSaved={changed => confirmDashboardLayoutSave(dialog.id, changed)} />}
     {dialog?.kind === 'delete' && <ConfigDeletionDialog key={dialog.id} configId={dialog.id} canDelete={canDelete}
       onClose={closeDeletion} onDeleted={onDeletionConfirmed} />}
     {dialog && isBasicDialog(dialog) && <div className="modal-backdrop"><section className="user-modal" role="dialog" aria-modal="true" aria-labelledby="config-dialog-title"><header className="modal-heading"><h2 id="config-dialog-title">{dialog.kind === 'create' ? '新建配置' : dialog.kind === 'rename' ? '重命名配置' : dialog.kind === 'export' ? '导出配置包' : '录音和分析时长'}</h2><button type="button" aria-label="关闭" disabled={saving} onClick={closeDialog}>×</button></header><form className="user-form" onSubmit={submit}>{dialogError && <ErrorBanner message={dialogError} />}{uncertain && <p className="hardware-warning">{dialog.kind === 'export' ? '结果尚未确认，请检查目标目录。' : '结果尚未确认，请关闭对话框并检查刷新后的列表。'}</p>}{stale && <p className="hardware-warning">配置已变化，请关闭并重新打开。</p>}

@@ -1,6 +1,7 @@
 //! Manual capture windows from a resident CPAL source, with independent
 //! durable storage and cancellation for each configuration.
 
+use crate::current_meter_rpc::CurrentView;
 use crate::develop_capture_plan::{
     capture_source_identity, fit_capture_ai_context, frozen_golden_references,
     unavailable_golden_references, CapturePlan, GoldenReferenceTiming, GOLDEN_REFERENCES,
@@ -273,6 +274,15 @@ struct Control {
     volatile_recovery: Mutex<Option<Arc<PendingRecovery>>>,
     preparation_custody: Mutex<Option<PreparationCustody>>,
     preview: Arc<preview::View>,
+    current: Arc<CurrentView>,
+}
+
+struct CurrentStopGuard<'a>(&'a CurrentView);
+
+impl Drop for CurrentStopGuard<'_> {
+    fn drop(&mut self) {
+        self.0.stop();
+    }
 }
 
 #[derive(Default)]
@@ -396,7 +406,22 @@ impl Control {
             volatile_recovery: Mutex::new(None),
             preparation_custody: Mutex::new(None),
             preview: Arc::new(preview::View::new()),
+            current: Arc::default(),
         }
+    }
+
+    fn start_current(
+        &self,
+        observation: ResidentTicketObservation,
+        plan: &CapturePlan,
+    ) -> CurrentStopGuard<'_> {
+        self.current.observe_develop_start(
+            observation.observation_end,
+            plan.spec.sample_rate,
+            plan.spec.expected_frames,
+        );
+        self.current.start_detached(plan.current_meter.clone());
+        CurrentStopGuard(&self.current)
     }
 
     fn update(&self, edit: impl FnOnce(&mut Status)) {
@@ -754,6 +779,7 @@ impl ManualRecorder {
                     perform(job_run, &job_control, &fleet)
                 }))
                 .unwrap_or_else(|_| Err(("CAPTURE_WORKER", "录音工作线程异常结束".into())));
+                job_control.current.stop();
                 job_control.preview.finish();
                 if let Err((code, detail)) = outcome {
                     job_control.update(|status| {
@@ -818,7 +844,13 @@ impl ManualRecorder {
         let job = self.jobs.iter()
             .find(|job| job.session == session && run_id.as_str() == Some(job.run_id.as_str()))
             .ok_or(("CAPTURE_STALE", "这条录音已停止或录音编号已变化".into()))?;
-        Ok(job.control.preview.read(&job.run_id, job.config_id, after, !job.worker.is_finished()))
+        let mut reply = job.control.preview.read(&job.run_id, job.config_id, after, !job.worker.is_finished());
+        if reply["phase"] != "ended" {
+            if let Some(current) = job.control.current.live_full_snapshot() {
+                reply["current"] = current;
+            }
+        }
+        Ok(reply)
     }
 
     fn status_for(&self, session: u64, focus: Option<&Job>) -> Result<Value> {
@@ -849,6 +881,7 @@ impl ManualRecorder {
         }
         if !job.worker.is_finished() {
             job.control.canceled.store(true, Ordering::Release);
+            job.control.current.stop();
         }
         self.status_for(session, Some(job))
     }
@@ -857,6 +890,7 @@ impl ManualRecorder {
         for job in &self.jobs {
             if !job.worker.is_finished() {
                 job.control.canceled.store(true, Ordering::Release);
+                job.control.current.stop();
             }
         }
         self.live_monitor.stop_all();
@@ -1086,18 +1120,45 @@ fn capture(
             format!("无法读取驻留源游标 ({error:?})"),
         )
     })?;
-    if scanner.is_some() && ticket.observation().generation != generation {
+    let observation = ticket.observation();
+    if scanner.is_some() && observation.generation != generation {
         return Err((
             "CAPTURE_SOURCE_FAULT",
             "扫码后的驻留源代次已变化，请核对本次请求".into(),
         ));
     }
+    capture_resident_window(
+        CaptureWrite {
+            data: &data,
+            plan: &plan,
+            binding: &binding,
+            run_id,
+            generation,
+            origin: if scanner.is_some() { CaptureOrigin::ScannerCursor } else { CaptureOrigin::ResidentCursor },
+            checkpoint: None,
+            golden_references: None,
+        },
+        &source,
+        ticket,
+        control,
+        live_monitor,
+    )
+}
+
+fn capture_resident_window(
+    run: CaptureWrite<'_>,
+    source: &Arc<ResidentSource>,
+    ticket: ResidentTriggerTicket,
+    control: &Control,
+    live_monitor: &Arc<DevelopLiveMonitor>,
+) -> Result<()> {
+    let observation = ticket.observation();
     let (_monitor_guard, monitor_sender) =
-        attach_live_monitor(live_monitor, &run_id, &plan, &binding, &source);
+        attach_live_monitor(live_monitor, &run.run_id, run.plan, run.binding, source);
     let window = match source.attach_with_monitor(
         ticket,
-        plan.physical_columns.clone(),
-        plan.spec.expected_frames,
+        run.plan.physical_columns.clone(),
+        run.plan.spec.expected_frames,
         Arc::clone(&control.canceled),
         Arc::clone(&control.writer_failed),
         monitor_sender,
@@ -1109,21 +1170,8 @@ fn capture(
         }
         Err(error) => return Err(error),
     };
-    write_window(
-        CaptureWrite {
-            data: &data,
-            plan: &plan,
-            binding: &binding,
-            run_id,
-            generation,
-            origin: if scanner.is_some() { CaptureOrigin::ScannerCursor } else { CaptureOrigin::ResidentCursor },
-            checkpoint: None,
-            golden_references: None,
-        },
-        &window,
-        control,
-        VecDeque::new(),
-    )
+    let _current_guard = control.start_current(observation, run.plan);
+    write_window(run, &window, control, VecDeque::new())
 }
 
 fn capture_plc(
@@ -1157,6 +1205,7 @@ fn capture_plc(
         Arc::clone(&control.writer_failed),
         monitor_sender,
     )?;
+    let _current_guard = control.start_current(observation, base_plan);
     control.preview.configure(base_plan, generation, window.source_start);
     let base = CaptureWrite {
         data,
@@ -1187,7 +1236,7 @@ fn capture_plc(
             capture: base_plan,
             binding,
         },
-        |wait| receive_preview(&window, &control.preview, Some(wait)),
+        |wait| receive_preview(&window, control, Some(wait)),
     );
     match order {
         Ok(order) => write_window(
@@ -1274,11 +1323,14 @@ enum MetadataWait {
 
 fn receive_preview(
     window: &ResidentWindow,
-    preview: &preview::View,
+    control: &Control,
     wait: Option<Duration>,
 ) -> std::result::Result<ProjectedBlock, RecvTimeoutError> {
     let block = window.receive(wait)?;
-    preview.offer(&block);
+    control.current.advance_frames(
+        block.start_frame.saturating_add(block.frames).saturating_sub(window.source_start),
+    );
+    control.preview.offer(&block);
     Ok(block)
 }
 
@@ -1443,7 +1495,7 @@ fn capture_golden_references(
     // Keep draining the exact window while the optional reference is hashed.
     // WAV registration proceeds after a bounded wait even if the file stalls.
     let reference = receive_window_metadata(&receiver, &control.canceled, buffered, CHECKPOINT_PERIOD,
-        |wait| receive_preview(window, &control.preview, Some(wait)),
+        |wait| receive_preview(window, control, Some(wait)),
     );
     canceled.store(true, Ordering::Release);
     Some(reference.unwrap_or_else(|failure| unavailable_golden_references(match failure {
@@ -1517,7 +1569,7 @@ fn write_window(
         &control.writer_failed,
         &mut buffered,
         (PENDING_AUDIO_BYTES, MAX_PREPARATION_BLOCKS),
-        |wait| receive_preview(window, &control.preview, Some(wait)),
+        |wait| receive_preview(window, control, Some(wait)),
         || window.result().is_some(),
         || DevelopRunWriter::prepare(data, plan, binding, run_id, generation, origin, golden_references),
     ) {
@@ -1598,6 +1650,7 @@ fn write_window(
         raw_tail: None,
         history: None,
     });
+    control.current.stop();
     control.update(|status| {
         status.phase = "saving";
         status.native_accepted = ended.accepted_frames;
@@ -1615,7 +1668,7 @@ fn write_window(
         }
     };
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        settle_writer(&mut run, control, conclusion)
+        settle_writer(&mut run, control, conclusion, Some(&control.current))
     }))
     .unwrap_or_else(|_| Err(internal("录音收尾异常中断，保留未确认的样本")));
     if result.is_ok()
@@ -1838,14 +1891,22 @@ impl DevelopRunWriter {
             }
             if let Some(references) = golden_references {
                 context[GOLDEN_REFERENCES] = references;
-                if serde_json::to_vec(&context).is_ok_and(|body| body.len() > MAX_CONTEXT_BYTES) {
-                    context[GOLDEN_REFERENCES] = unavailable_golden_references("录音快照无法容纳黄金样本凭据");
-                }
+            }
+            let over_budget = |context: &Value| {
+                serde_json::to_vec(context).is_ok_and(|body| body.len() > MAX_CONTEXT_BYTES)
+            };
+            if context["config"]["config"].get("current_meter").is_some() && over_budget(&context) {
+                // Drop optional telemetry metadata before sacrificing AI or
+                // golden evidence. The live sampler uses the separate frozen plan.
+                context["config"]["config"]["current_meter"] =
+                    jingchen_backend::legacy_config::normalize_current_meter(&serde_json::Map::new())
+                        .map_err(internal)?;
+            }
+            if context.get(GOLDEN_REFERENCES).is_some() && over_budget(&context) {
+                context[GOLDEN_REFERENCES] = unavailable_golden_references("录音快照无法容纳黄金样本凭据");
             }
             fit_capture_ai_context(&mut context, MAX_CONTEXT_BYTES);
-            if context.get(GOLDEN_REFERENCES).is_some()
-                && serde_json::to_vec(&context).is_ok_and(|body| body.len() > MAX_CONTEXT_BYTES)
-            {
+            if context.get(GOLDEN_REFERENCES).is_some() && over_budget(&context) {
                 context.as_object_mut().expect("capture context is an object").remove(GOLDEN_REFERENCES);
             }
             let config_snapshot = context["config"].clone();
@@ -1957,22 +2018,32 @@ impl DevelopRunWriter {
         &mut self.writer
     }
 
-    pub(crate) fn finish(
+    #[cfg(test)]
+    pub(crate) fn finish(&mut self, conclusion: RunWriterConclusion) -> Result<RunWriterSettlement> {
+        self.finish_with_current(conclusion, None)
+    }
+
+    fn finish_with_current(
         &mut self,
         conclusion: RunWriterConclusion,
+        current: Option<&CurrentView>,
     ) -> Result<RunWriterSettlement> {
         match conclusion {
-            RunWriterConclusion::Complete => self.finish_complete(),
+            RunWriterConclusion::Complete => self.finish_complete(current),
             RunWriterConclusion::Canceled(detail) => self.finish_partial(true, detail),
             RunWriterConclusion::Failed(detail) => self.finish_partial(false, detail),
         }
     }
 
-    fn finish_complete(&mut self) -> Result<RunWriterSettlement> {
+    fn finish_complete(&mut self, current: Option<&CurrentView>) -> Result<RunWriterSettlement> {
         let sealed = match self.writer.seal_complete() {
             Ok(sealed) => sealed,
             Err(detail) => return self.finish_partial(false, detail),
         };
+        let current_trace_json = current.and_then(|current| {
+            current.seal(sealed.digest.frames);
+            current.run_current_trace_v1().map(|trace| trace.to_string())
+        });
         let store = CaptureStore::new(&self.run_path);
         let identity = &sealed.identity;
         let publication = CaptureWavSeal {
@@ -1999,7 +2070,9 @@ impl DevelopRunWriter {
                     publication,
                     &self.calibration_trailer,
                 )?;
-                retry_store(|| store.publish_audio(&self.accepted, 0, &verified))
+                retry_store(|| store.publish_audio_with_current_trace(
+                    &self.accepted, 0, &verified, current_trace_json.as_deref(),
+                ))
             })
             .map_err(|detail| ("CAPTURE_STORE_WAV", detail))
             .and_then(|result| result);
@@ -2153,7 +2226,7 @@ fn copy_blocks(
                 .then(|| CHECKPOINT_PERIOD.saturating_sub(last_checkpoint.elapsed()));
             let block = match buffered
                 .pop_front()
-                .map_or_else(|| receive_preview(window, &control.preview, wait), Ok)
+                .map_or_else(|| receive_preview(window, control, wait), Ok)
             {
                 Ok(block) => block,
                 Err(RecvTimeoutError::Disconnected) => break,
@@ -2253,8 +2326,9 @@ fn settle_writer(
     run: &mut DevelopRunWriter,
     control: &Control,
     conclusion: RunWriterConclusion,
+    current: Option<&CurrentView>,
 ) -> Result<()> {
-    let result = run.finish(conclusion);
+    let result = run.finish_with_current(conclusion, current);
     control.progress(run.progress());
     control.update(|status| match result.as_ref() {
         Ok(RunWriterSettlement::Saved {
@@ -2473,10 +2547,7 @@ pub(crate) mod tests {
         }
     }
 
-    fn plc_run_plan() -> StationRunPlan {
-        use crate::develop_plc_trigger_input::ObservedWorkorder;
-        use jingchen_backend::cpal_input::HostKind;
-
+    fn plc_config_db() -> rusqlite::Connection {
         let conn = rusqlite::Connection::open_in_memory().unwrap();
         conn.execute_batch(
             "CREATE TABLE test_config_table(config_id INTEGER,config_name TEXT,plc_id INTEGER,
@@ -2503,6 +2574,51 @@ pub(crate) mod tests {
             "INSERT INTO managed_audio_input_table VALUES(31,'Fixture',1,NULL,'Input','Windows WASAPI',48000,3,1,?1,'2026','2026')",
             [calibration],
         ).unwrap();
+        conn
+    }
+
+    #[test]
+    fn capture_plan_freezes_modbus_and_exact_plc_without_making_meter_required() {
+        let conn = plc_config_db();
+        let tx = conn.unchecked_transaction().unwrap();
+        let read = || CapturePlan::read(&tx, 7, &json!({})).unwrap();
+        assert!(matches!(read().current_meter, Ok(None)));
+        tx.execute_batch("ALTER TABLE test_config_table ADD COLUMN current_meter_enabled;
+            ALTER TABLE test_config_table ADD COLUMN current_meter_source;
+            ALTER TABLE test_config_table ADD COLUMN current_meter_host;
+            ALTER TABLE test_config_table ADD COLUMN current_meter_scale;
+            ALTER TABLE test_config_table ADD COLUMN result_dashboard_layout;
+            ALTER TABLE plc_field_offset_table ADD COLUMN current_value_offset;
+            UPDATE test_config_table SET current_meter_enabled=1,current_meter_host='127.0.0.1';").unwrap();
+        let mut layout = jingchen_backend::dashboard_layout::default_develop_layout();
+        layout["rows"] = json!(3);
+        let padded = format!("{}{}", layout, " ".repeat(32 * 1024));
+        tx.execute("UPDATE test_config_table SET result_dashboard_layout=?1", [&padded]).unwrap();
+        let modbus = read();
+        assert_eq!(modbus.config_snapshot["config"]["result_dashboard_layout"], layout);
+        assert_eq!(modbus.config_snapshot["config"]["current_meter"]["host"], "127.0.0.1");
+        assert_eq!(modbus.current_meter.unwrap().unwrap().unit(), Some("mA"));
+        tx.execute_batch("UPDATE test_config_table SET current_meter_source='plc',plc_id=9007199254740993;
+            UPDATE plc_table SET id=9007199254740993;
+            UPDATE plc_field_offset_table SET plc_id=9007199254740993,current_value_offset='100.0';").unwrap();
+        let plc = read();
+        assert_eq!(plc.config_snapshot["config"]["plc_id"].as_i64(), Some(9007199254740993));
+        assert_eq!(plc.config_snapshot["config"]["current_meter"]["source"], "plc");
+        assert_eq!(plc.current_meter.unwrap().unwrap().unit(), Some("A"));
+        for malformed in ["1.5", "NULL", "zeroblob(3145728)", "'not-an-id'", "CAST(X'FF' AS TEXT)", "1e100"] {
+            tx.execute_batch(&format!("UPDATE test_config_table SET plc_id={malformed}")).unwrap();
+            let plan = read();
+            assert!(matches!(plan.current_meter, Err(ref detail) if detail.contains("plc_id")), "{malformed}");
+            assert_eq!(plan.config_snapshot["config"]["current_meter"]["enabled"], false);
+            assert_eq!(plan.spec.expected_frames, 48_000);
+        }
+    }
+
+    fn plc_run_plan() -> StationRunPlan {
+        use crate::develop_plc_trigger_input::ObservedWorkorder;
+        use jingchen_backend::cpal_input::HostKind;
+
+        let conn = plc_config_db();
         let plc = FrozenPlcInput::load(&conn, 7, None).unwrap();
         let tx = conn.unchecked_transaction().unwrap();
         let capture = CapturePlan::read(
@@ -2536,6 +2652,326 @@ pub(crate) mod tests {
             torque_status: None,
         };
         StationRunPlan { plc, capture, binding, workorder, observed_at: Instant::now(), output: None }
+    }
+
+    #[test]
+    fn current_meter_never_consumes_the_required_wav_context_budget() {
+        let (directory, _, _) = crate::develop_capture_store::tests::fixture(3);
+        let conn = plc_config_db();
+        conn.execute_batch("ALTER TABLE test_config_table ADD COLUMN current_meter_enabled;
+            ALTER TABLE test_config_table ADD COLUMN current_meter_host;
+            UPDATE test_config_table SET current_meter_enabled=1;").unwrap();
+        let host = "\u{0001}".repeat(4096);
+        conn.execute("UPDATE test_config_table SET current_meter_host=?1", [&host]).unwrap();
+        let tx = conn.unchecked_transaction().unwrap();
+        let (_, optional) = jingchen_backend::config_read::get_develop_capture_config_in_transaction(&tx, 7).unwrap();
+        let mut plan = CapturePlan::read(&tx, 7, &json!({})).unwrap();
+        let control = Control::new(Arc::default());
+        assert!(!control.current.start_detached(plan.current_meter.clone()));
+        let current = control.current.live_full_snapshot().unwrap();
+        assert_eq!(current["phase"], "unavailable");
+        assert!(!current["detail"].as_str().unwrap().is_empty());
+        plan.config_snapshot["config"]["ai_binding"] = json!({"enabled":true,"toolchain_id":"fixture"});
+        plan.config_snapshot["analysis"]["toolchain"] = json!({
+            "toolchain_id":"fixture", "execution_revision":"rust-sha256:fixture",
+            "execution_mode":"resident_process", "entrypoint":"fixture.exe",
+            "package_dir":"fixture", "params":{"payload":"x".repeat(115 * 1024)},
+            "timeout_seconds":1.0,
+        });
+        let binding = plc_run_plan().binding;
+        let prepare = |plan: &CapturePlan| DevelopRunWriter::prepare(directory.path(), plan, &binding,
+            new_uuid().unwrap(), 42, CaptureOrigin::FreshStream, None).unwrap();
+        let run = prepare(&plan);
+        let saved = &run.accepted.config_snapshot;
+        assert_eq!(saved["config"]["current_meter"]["enabled"], false);
+        assert_eq!(saved["analysis"]["toolchain"], plan.config_snapshot["analysis"]["toolchain"]);
+        drop(run);
+        assert!(optional.unwrap_err().contains("current_meter_host"));
+
+        // A caller with an already-frozen context must get the same budget
+        // isolation, even if it bypassed the current config reader.
+        plan.config_snapshot["config"]["current_meter"]["host"] = json!(host);
+        let run = prepare(&plan);
+        assert_eq!(run.accepted.config_snapshot["config"]["current_meter"]["host"], "");
+        assert_eq!(run.accepted.config_snapshot["analysis"]["toolchain"], plan.config_snapshot["analysis"]["toolchain"]);
+    }
+
+    #[test]
+    fn current_meter_plan_load_failure_leaves_disabled_snapshot_settings() {
+        let conn = plc_config_db();
+        conn.execute_batch("ALTER TABLE test_config_table ADD COLUMN current_meter_enabled;
+            ALTER TABLE test_config_table ADD COLUMN current_meter_source;
+            UPDATE test_config_table SET current_meter_enabled=1,current_meter_source='plc';").unwrap();
+        let tx = conn.unchecked_transaction().unwrap();
+        let plan = CapturePlan::read(&tx, 7, &json!({})).unwrap();
+        assert!(plan.current_meter.is_err()); // Fixture has no PLC current offset column.
+        assert_eq!(plan.config_snapshot["config"]["current_meter"]["enabled"], false);
+    }
+
+    #[test]
+    fn current_meter_delayed_ticket_reaches_the_real_resident_writer_with_history_and_live_blocks() {
+        use crate::current_meter_io::MeterPlan;
+        use jingchen_backend::{
+            cpal_input::{DyblueOpenConfig, HostKind},
+            dyblue_protocol::DyblueEndpoint,
+        };
+        use std::io::{self, BufRead, BufReader, Read, Write};
+        use std::net::TcpListener;
+
+        let _pool = crate::current_meter_rpc::DETACHED_POOL_TEST.lock().unwrap();
+        let (directory, _, conn) = crate::develop_capture_store::tests::fixture(3);
+        let StationRunPlan { mut capture, mut binding, .. } = plc_run_plan();
+        let card = TcpListener::bind("127.0.0.1:0").unwrap();
+        let meter = TcpListener::bind("127.0.0.1:0").unwrap();
+        card.set_nonblocking(true).unwrap();
+        meter.set_nonblocking(true).unwrap();
+        let endpoint = DyblueEndpoint { ip: "127.0.0.1".into(), port: card.local_addr().unwrap().port() };
+        let (grant, packets) = mpsc::channel::<usize>();
+        let packets = Arc::new(Mutex::new(packets));
+        let (quit, stop) = mpsc::channel::<()>();
+        let device = thread::spawn(move || {
+            let mut connections = Vec::new();
+            while matches!(stop.try_recv(), Err(TryRecvError::Empty)) {
+                match card.accept() {
+                    Ok((stream, _)) => {
+                        let packets = Arc::clone(&packets);
+                        connections.push(thread::spawn(move || -> io::Result<()> {
+                            stream.set_nonblocking(false)?;
+                            stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+                            let mut socket = BufReader::new(stream);
+                            let mut line = String::new();
+                            let mut mask = String::new();
+                            while socket.read_line(&mut line)? != 0 {
+                                let tokens = line.split_ascii_whitespace().collect::<Vec<_>>();
+                                match tokens.as_slice() {
+                                    ["READ", _, .., attr] => {
+                                        let value = match *attr {
+                                            "MachineId" => "current-history",
+                                            "Model" => "VE3668N",
+                                            "DeviceStatus" => "Available",
+                                            "InputRange" => "10V",
+                                            "SamplingFrequency" => "48000",
+                                            "ScaleMultiplier" => "1",
+                                            "ScaleDivisor" => "1000000",
+                                            _ => { writeln!(socket.get_mut(), "-22")?; line.clear(); continue; }
+                                        };
+                                        write!(socket.get_mut(), "{}\n{value}\n", value.len())?;
+                                    }
+                                    ["WRITE", _, .., _, len] => {
+                                        let mut bytes = vec![0; len.parse().unwrap()];
+                                        socket.read_exact(&mut bytes)?;
+                                        writeln!(socket.get_mut(), "{len}")?;
+                                    }
+                                    ["OPEN2", _, _, channels, "CYCLIC"] => {
+                                        mask = (*channels).to_owned();
+                                        writeln!(socket.get_mut(), "0")?;
+                                    }
+                                    ["READBUF2", _, requested] => {
+                                        let Ok(frames) = packets.lock().unwrap().recv_timeout(Duration::from_secs(3)) else { break };
+                                        let bytes = frames * 16; // Three PCM lanes plus status.
+                                        assert!(bytes <= requested.parse().unwrap());
+                                        write!(socket.get_mut(), "{bytes}\n{mask}\n")?;
+                                        socket.get_mut().write_all(&vec![0; bytes])?;
+                                    }
+                                    ["CLOSE", _] => break,
+                                    _ => panic!("unexpected loopback request: {line}"),
+                                }
+                                line.clear();
+                            }
+                            Ok(())
+                        }));
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => thread::sleep(Duration::from_millis(1)),
+                    Err(error) => panic!("card accept: {error}"),
+                }
+            }
+            for connection in connections {
+                let _ = connection.join().unwrap(); // EOF/reset is expected on shutdown.
+            }
+        });
+        let (finished, device_finished) = mpsc::channel();
+        let control = Arc::new(Control::new(Arc::default()));
+        let (advanced, retained) = mpsc::channel();
+        assert!(control.current.frames_advanced.set(Box::new(move |frames| {
+            advanced.send(frames).unwrap();
+        })).is_ok());
+        let (observed, sampled_at) = mpsc::channel();
+        assert!(control.current.sample_observed.set(Box::new(move |sample| {
+            observed.send(sample).unwrap();
+        })).is_ok());
+        binding.host = HostKind::Dyblue;
+        binding.device_id = "dyblue:current-history".into();
+        capture.current_meter = MeterPlan::load(&conn, &json!({"current_meter":{
+            "enabled":true,"source":"modbus_tcp","host":"127.0.0.1",
+            "port":meter.local_addr().unwrap().port(),"unit_id":1,
+            "register_type":"input","register_address":0,"register_count":1,"data_type":"uint16",
+            "byte_order":"big","word_order":"big","scale":1.0,"offset":0.0,
+            "poll_interval_ms":60000,"timeout_ms":5000,
+        }}));
+        let fleet = ResidentFleet::default();
+        let run_id = new_uuid().unwrap();
+        let source = Arc::new(fleet.source(directory.path(), &InputConfig {
+            host: binding.host, device_id: binding.device_id.clone(),
+            sample_rate: binding.sample_rate_hz, channels: binding.channel_count,
+            max_callback_frames: 4096, queue_capacity: 16,
+            dyblue: Some(DyblueOpenConfig {
+                channels: binding.channel_count, sample_rate: binding.sample_rate_hz,
+                channel_ranges_v: vec![10.0; usize::from(binding.channel_count)], endpoints: vec![endpoint],
+            }),
+        }, &binding.sample_formats, &run_id, &control.canceled).unwrap());
+        const BLOCK: u64 = 1024;
+        grant.send(BLOCK as usize).unwrap();
+        let generation = source.wait_ready(&control.canceled).unwrap();
+        let observer = source.cursor_observer().unwrap();
+        let ticket = observer.observe().unwrap();
+        let observation = ticket.observation();
+        assert_eq!(observation.source_cursor, BLOCK);
+        fn wait_until(mut ready: impl FnMut() -> bool) {
+            let deadline = Instant::now() + Duration::from_secs(1);
+            while !ready() {
+                assert!(Instant::now() < deadline, "fixture did not make progress");
+                thread::sleep(Duration::from_millis(1));
+            }
+        }
+        grant.send(BLOCK as usize).unwrap();
+        wait_until(|| observer.observe().is_ok_and(|now| {
+            now.observation().source_cursor == observation.source_cursor + BLOCK
+        }));
+        // Model a delayed trigger consumer, with the new block already in
+        // the source history but no subsequent live PCM yet available.
+        thread::sleep(Duration::from_millis(80));
+        let path = directory.path().to_owned();
+        let target = capture.spec.expected_frames;
+        let worker_source = Arc::clone(&source);
+        let worker_control = Arc::clone(&control);
+        let persisted_run = run_id.clone();
+        let capture_worker = thread::spawn(move || {
+            let result = capture_resident_window(CaptureWrite {
+                data: &path, plan: &capture, binding: &binding, run_id, generation,
+                origin: CaptureOrigin::ResidentCursor, checkpoint: None, golden_references: None,
+            }, &worker_source, ticket, &worker_control, &Arc::default());
+            finished.send(result).unwrap();
+        });
+        let wait = Duration::from_secs(2);
+        assert_eq!(retained.recv_timeout(wait).unwrap(), BLOCK);
+        let mut stream = None;
+        wait_until(|| match meter.accept() {
+            Ok((peer, _)) => { stream = Some(peer); true }
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => false,
+            Err(error) => panic!("meter accept: {error}"),
+        });
+        let mut stream = stream.unwrap();
+        stream.set_nonblocking(false).unwrap();
+        stream.set_read_timeout(Some(wait)).unwrap();
+        let mut request = [0; 12];
+        stream.read_exact(&mut request).unwrap();
+        stream.write_all(&[request[0], request[1], 0, 0, 0, 5, 1, 4, 2, 0, 42]).unwrap();
+        let expected_time = sampled_at.recv_timeout(wait).unwrap()
+            .duration_since(observation.observation_end).as_secs_f64();
+        assert!(expected_time > BLOCK as f64 / 48_000.0);
+        assert_eq!(control.current.live_full_snapshot().unwrap()["points"], json!([]));
+        for wanted in (2..=32).map(|blocks| blocks * BLOCK) {
+            grant.send(BLOCK as usize).unwrap();
+            assert_eq!(retained.recv_timeout(wait).unwrap(), wanted);
+        }
+        assert_eq!(control.current.live_full_snapshot().unwrap()["phase"], "sampling");
+        let mut received = 32 * BLOCK;
+        while received < target {
+            let frames = BLOCK.min(target - received);
+            grant.send(frames as usize).unwrap();
+            received += frames;
+            assert_eq!(retained.recv_timeout(wait).unwrap(), received);
+        }
+        device_finished.recv_timeout(wait).unwrap().unwrap();
+        capture_worker.join().unwrap();
+        let saved: String = conn.query_row("SELECT current_trace_json FROM run WHERE run_id=?1",
+            [&persisted_run], |row| row.get(0)).unwrap();
+        let trace: Value = serde_json::from_str(&saved).unwrap();
+        let samples = trace["samples"].as_array().unwrap();
+        assert_eq!(samples.len(), 1);
+        assert_eq!(samples[0][1], 42.0);
+        let time = samples[0][0].as_f64().unwrap();
+        assert!((time - expected_time).abs() < 1e-12, "{time} vs ticket clock {expected_time}");
+        assert_eq!(control.status.lock().unwrap().source_start, Some(observation.source_cursor));
+        drop(source);
+        drop(grant);
+        fleet.retire();
+        fleet.join();
+        drop(quit);
+        device.join().unwrap();
+    }
+
+    #[test]
+    fn settle_writer_includes_current_observed_after_the_last_checkpoint() {
+        use crate::current_meter_io::MeterPlan;
+        use crate::current_meter_rpc::Submitter;
+        use jingchen_backend::audio::{CaptureBounds, TimingQuality};
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let (directory, db_path, conn) = crate::develop_capture_store::tests::fixture(3);
+        let StationRunPlan { capture, binding, .. } = plc_run_plan();
+        let run_id = new_uuid().unwrap();
+        let mut writer = DevelopRunWriter::prepare(directory.path(), &capture, &binding, run_id.clone(),
+            42, CaptureOrigin::FreshStream, None).unwrap();
+        writer.bind_window(0).unwrap();
+        let target = capture.spec.expected_frames;
+        for (start, frames) in [(0, 1), (1, target - 1)] {
+            writer.writer_mut().append_projected(ProjectedChunk { source_generation: 42,
+                first_source_frame: start, samples: [0.5, -0.5].repeat(frames as usize).into() }, &|| false).unwrap();
+            if start == 0 { writer.writer_mut().checkpoint().unwrap(); }
+        }
+        assert_eq!(writer.progress().durable_frames, 1);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let meter = MeterPlan::load(&conn, &json!({"current_meter":{
+            "enabled":true,"source":"modbus_tcp","host":"127.0.0.1","port":port,"unit_id":1,
+            "register_type":"input","register_address":0,"register_count":1,"data_type":"uint16",
+            "byte_order":"big","word_order":"big","scale":0.001,"offset":0.0,
+            "poll_interval_ms":20,"timeout_ms":5000,
+        }})).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let control = Control::new(Arc::default());
+        let worker = Submitter::spawn().unwrap();
+        let bounds = CaptureBounds { requested_monotonic_seconds: 0.0, attach_sample: 0,
+            attach_monotonic_seconds: 0.0, timing_quality: TimingQuality::FreshSourceStart,
+            warmup_frames: 0, target_frames: target, retained_start: 0, retained_end: target };
+        assert!(control.current.start(Ok(meter), Some(&worker)));
+        let until = Instant::now() + Duration::from_secs(5);
+        let mut stream = loop {
+            match listener.accept() {
+                Ok((stream, _)) => break stream,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    assert!(Instant::now() < until, "meter never connected");
+                    thread::sleep(Duration::from_millis(2));
+                }
+                Err(e) => panic!("{e}"),
+            }
+        };
+        stream.set_nonblocking(false).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let mut request = [0; 12];
+        stream.read_exact(&mut request).unwrap();
+        let origin = Instant::now() - Duration::from_millis(100);
+        control.current.observe_capture(origin, capture.spec.sample_rate, bounds, target);
+        stream.write_all(&[request[0], request[1], 0, 0, 0, 5, 1, 4, 2, 0, 42]).unwrap();
+        let until = Instant::now() + Duration::from_millis(800);
+        while control.current.snapshot().unwrap()["phase"] != "sampling" {
+            assert!(Instant::now() < until, "meter never published a reading");
+            thread::sleep(Duration::from_millis(2));
+        }
+        control.current.observe_capture(origin, capture.spec.sample_rate, bounds, 1);
+        control.current.stop();
+        settle_writer(&mut writer, &control, RunWriterConclusion::Complete, Some(&control.current)).unwrap();
+        assert_eq!(control.status.lock().unwrap().phase, "saved");
+        let trace: Option<String> = conn.query_row("SELECT current_trace_json FROM run WHERE run_id=?1",
+            [&run_id], |row| row.get(0)).unwrap();
+        let trace: Value = serde_json::from_str(&trace.expect("sealed trace")).unwrap();
+        assert_eq!(trace["schema"], "run-current-trace/v1");
+        assert_eq!(trace["unit"], "mA");
+        assert!(trace["samples"][0][0].as_f64().unwrap() >= 0.1);
+        assert_eq!(trace["samples"][0][1], 0.042);
+        assert_eq!(CaptureStore::new(&db_path).check_encoding(WavEncoding::Pcm), Ok(()));
     }
 
     #[test]

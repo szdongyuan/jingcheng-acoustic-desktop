@@ -84,6 +84,7 @@ pub(crate) fn project(
         captured_duration_sec,
         None,
         None,
+        None,
     )
 }
 
@@ -115,12 +116,24 @@ fn verify_ai_for_attempt(
     Ok(Some((verified, payload)))
 }
 
+#[cfg(test)]
 pub(crate) fn project_with_ai(
     analysis: &RecordAnalysis,
     attempt: &InitialAttempt,
     frozen_envelope: &Value,
     captured_duration_sec: f64,
     ai: Option<&DevelopAiResult>,
+) -> Result<Option<ProjectedResult>, &'static str> {
+    project_with_ai_and_current(analysis, attempt, frozen_envelope, captured_duration_sec, ai, None)
+}
+
+pub(crate) fn project_with_ai_and_current(
+    analysis: &RecordAnalysis,
+    attempt: &InitialAttempt,
+    frozen_envelope: &Value,
+    captured_duration_sec: f64,
+    ai: Option<&DevelopAiResult>,
+    current_trace_json: Option<&str>,
 ) -> Result<Option<ProjectedResult>, &'static str> {
     let expected: Value = serde_json::from_str(attempt.audio.frozen_inputs().0)
         .map_err(|_| "已登记录音缺少冻结分析配置")?;
@@ -138,6 +151,7 @@ pub(crate) fn project_with_ai(
         captured_duration_sec,
         ai,
         None,
+        current_trace_json,
     )
 }
 
@@ -183,7 +197,7 @@ pub(crate) fn project_imported_with_ai(
         assignments:&assignments, channel_count:attempt.audio.channel_count,
         start_frame:frame_range.0, end_frame:frame_range.1,
     };
-    project_result(&analysis, attempt.audio.config_id, frozen_envelope, duration, verified_ai, Some(&projection))
+    project_result(&analysis, attempt.audio.config_id, frozen_envelope, duration, verified_ai, Some(&projection), None)
 }
 
 struct ImportProjection<'a> {
@@ -228,6 +242,7 @@ fn project_result(
     captured_duration_sec: f64,
     ai: Option<(VerifiedAiVerdict, Value)>,
     imported: Option<&ImportProjection<'_>>,
+    current_trace_json: Option<&str>,
 ) -> Result<Option<ProjectedResult>, &'static str> {
     let config = &frozen_envelope["config"];
     let execution = &frozen_envelope["analysis"];
@@ -339,6 +354,7 @@ fn project_result(
             channel_results.push(result);
         }
     }
+    attach_run_current_trace(&mut charts, current_trace_json, measured_window);
     let mut rows = METRICS
         .iter()
         .map(|&metric| summary_row(metric, &lanes, &checks))
@@ -796,6 +812,87 @@ fn row(
     })
 }
 
+fn parse_run_current_trace(raw: Option<&str>, measured_window: [f64; 2], stft_lanes: usize) -> Option<Value> {
+    if stft_lanes == 0 {
+        return None;
+    }
+    let raw = raw?;
+    // A derived struct deserializer also accepts a positional JSON array.
+    // The persisted format requires an object with these three named keys.
+    if !raw.trim_start().starts_with('{') {
+        return None;
+    }
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct RunCurrentTrace {
+        schema: String,
+        unit: Value,
+        samples: Vec<[f64; 2]>,
+    }
+    let RunCurrentTrace { schema, unit, mut samples } = serde_json::from_str(raw).ok()?;
+    if schema != "run-current-trace/v1"
+        || !(unit.is_null() || matches!(unit.as_str(), Some("A" | "mA")))
+    {
+        return None;
+    }
+    let mut previous = f64::NEG_INFINITY;
+    for &[time, value] in &samples {
+        if !time.is_finite() || time < 0.0 || time <= previous || !value.is_finite() {
+            return None;
+        }
+        previous = time;
+    }
+    samples.retain(|[time, _]| (measured_window[0]..=measured_window[1]).contains(time));
+    let latest = samples.last()?[1];
+    let (scale, max) = samples.iter().fold((1.0_f64, f64::NEG_INFINITY), |(scale, max), &[_, value]| {
+        (scale.max(value.abs()), max.max(value))
+    });
+    let scaled_sum: f64 = samples.iter().map(|[_, value]| value / scale).sum();
+    let average = (scaled_sum / samples.len() as f64) * scale;
+
+    // Reserve both endpoints and up to two extrema per chronological bucket.
+    // At most 256 STFT lanes can be emitted, so each lane has room for both.
+    let budget = (2048 / stft_lanes).min(256);
+    let selected = if samples.len() <= budget {
+        samples
+    } else {
+        let mut selected = Vec::with_capacity(budget);
+        selected.push(samples[0]);
+        let middle = &samples[1..samples.len() - 1];
+        let buckets = (budget - 2) / 2;
+        for bucket in middle.chunks(middle.len().div_ceil(buckets)) {
+            let mut low = 0;
+            let mut high = 0;
+            for (index, point) in bucket.iter().enumerate().skip(1) {
+                if point[1] < bucket[low][1] {
+                    low = index;
+                }
+                if point[1] > bucket[high][1] {
+                    high = index;
+                }
+            }
+            selected.push(bucket[low.min(high)]);
+            if low != high {
+                selected.push(bucket[low.max(high)]);
+            }
+        }
+        selected.push(*samples.last().expect("nonempty trace"));
+        selected
+    };
+    let (times_sec, values_a): (Vec<_>, Vec<_>) = selected.into_iter().map(|[t, v]| (t, v)).unzip();
+    Some(json!({"times_sec":times_sec,"values_a":values_a,"average_a":average,
+        "max_a":max,"latest_a":latest,"unit":unit}))
+}
+
+fn attach_run_current_trace(charts: &mut Map<String, Value>, raw: Option<&str>, measured_window: [f64; 2]) {
+    let stft_lanes = charts.values().filter(|chart| chart.get("stft").is_some()).count();
+    if let Some(trace) = parse_run_current_trace(raw, measured_window, stft_lanes) {
+        for chart in charts.values_mut().filter(|chart| chart.get("stft").is_some()) {
+            chart["current_trace"] = trace.clone();
+        }
+    }
+}
+
 fn chart_payload(lane: &Lane<'_>, measured_window: [f64; 2]) -> Map<String, Value> {
     let channel = lane.measured;
     let mut result = Map::new();
@@ -964,6 +1061,89 @@ mod tests {
         frozen
             .analyze_verified_pcm(Cursor::new(wav), || false)
             .unwrap()
+    }
+
+    #[test]
+    fn current_projection_validates_the_entire_trace_and_uses_inclusive_window() {
+        let raw = json!({"schema":"run-current-trace/v1","unit":"A",
+            "samples":[[0,7],[1,1e308],[2,-1e308],[3,9]]});
+        let project = |raw: &Value, lanes| parse_run_current_trace(Some(&raw.to_string()), [1.0, 2.0], lanes);
+        let trace = project(&raw, 1).unwrap();
+        assert_eq!(trace, json!({"times_sec":[1.0,2.0],"values_a":[1e308,-1e308],
+            "average_a":0.0,"max_a":1e308,"latest_a":-1e308,"unit":"A"}));
+        assert!(project(&raw, 0).is_none());
+        assert!(project(&json!(["run-current-trace/v1", "A", [[1, 2]]]), 1).is_none());
+        assert!(project(&json!({"schema":"run-current-trace/v1","samples":[[1,2]]}), 1).is_none());
+        let mut same_sign = raw.clone();
+        same_sign["samples"][2][1] = json!(1e308);
+        assert_eq!(project(&same_sign, 1).unwrap()["average_a"], 1e308);
+        for (key, value) in [("extra", json!(0)), ("unit", json!("V")),
+            ("samples", json!([[1,1],[2,2],[3,null]])), ("samples", json!([[1,1],[1,2]])),
+            ("samples", json!([[-1,1],[2,2]])), ("samples", json!([[4,4]])),
+            ("samples", json!([]))] {
+            let mut invalid = raw.clone();
+            invalid[key] = value;
+            assert!(project(&invalid, 1).is_none(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn current_projection_respects_aggregate_budget_and_keeps_extrema_and_endpoints() {
+        let samples: Vec<_> = (0..600).map(|t| [f64::from(t), match t {
+            14 => -100.0, 580 => 200.0, _ => f64::from(t % 3),
+        }]).collect();
+        let raw = json!({"schema":"run-current-trace/v1","unit":null,"samples":samples}).to_string();
+        for lanes in [129, 256] {
+            let trace = parse_run_current_trace(Some(&raw), [0.0, 599.0], lanes).unwrap();
+            let times = trace["times_sec"].as_array().unwrap();
+            assert!(times.len() * lanes <= 2048);
+            assert_eq!(times[0], 0.0);
+            assert_eq!(times.last().unwrap(), 599.0);
+            assert!(times.contains(&json!(14.0)) && times.contains(&json!(580.0)));
+            let expected_mean = samples.iter().map(|pair| pair[1]).sum::<f64>() / 600.0;
+            assert!((trace["average_a"].as_f64().unwrap() - expected_mean).abs() < 1e-12);
+        }
+    }
+
+    #[test]
+    fn current_is_attached_only_to_stft_lanes_and_combined_artifact_can_be_published() {
+        let envelope = envelope();
+        let mut analysis = measure(&envelope);
+        let mut projected = project(&analysis, CONFIG_ID, &envelope, DURATION).unwrap().unwrap();
+        let charts = projected.result["chart_payload"].as_object_mut().unwrap();
+        let sound = charts["3"].clone();
+        let acoustic = charts.clone();
+        attach_run_current_trace(charts, Some("{}"), [0.02, 0.23]);
+        assert_eq!(*charts, acoustic);
+        let mut non_stft = sound.clone();
+        non_stft.as_object_mut().unwrap().remove("stft");
+        let samples: Vec<_> = (0..4096).map(|t| [0.02 + f64::from(t) / 20000.0, f64::from(t % 17)]).collect();
+        let raw = json!({"schema":"run-current-trace/v1","unit":"mA","samples":samples}).to_string();
+        let stft_only = json!({"stft": sound["stft"]});
+        *charts = (0..256).map(|lane| (lane.to_string(), stft_only.clone())).collect();
+        charts.insert("3".into(), sound);
+        charts.insert("non-stft".into(), non_stft.clone());
+        attach_run_current_trace(charts, Some(&raw), [0.02, 0.23]);
+        assert_eq!(charts["non-stft"], non_stft);
+        let mut total = 0;
+        for lane in 0..256 {
+            let trace = &charts[&lane.to_string()]["current_trace"];
+            assert_eq!(trace["unit"], "mA");
+            total += trace["times_sec"].as_array().unwrap().len();
+        }
+        assert!(total <= 2048);
+        for channel in &mut analysis.channels {
+            channel.stft = None;
+        }
+        let baseline = project(&analysis, CONFIG_ID, &envelope, DURATION).unwrap().unwrap();
+        let no_stft = project_result(&analysis, CONFIG_ID, &envelope, DURATION, None, None, Some(&raw))
+            .unwrap().unwrap();
+        assert_eq!(no_stft.result, baseline.result);
+        assert_eq!(no_stft.judgment, baseline.judgment);
+        assert_eq!(projected.judgment, "PASS");
+        let directory = tempfile::tempdir().unwrap();
+        crate::develop_analysis_artifacts::publish(&directory.path().join("run_v2.db"),
+            "c00d1400-7c99-42d6-8cf3-7ee579d9377e", projected.judgment, &projected.result, &|| false).unwrap();
     }
 
     #[test]

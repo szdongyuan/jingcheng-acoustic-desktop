@@ -1,5 +1,6 @@
 //! Configuration and frame geometry frozen under a single develop DB snapshot.
 
+use crate::current_meter_io::MeterPlan;
 use crate::develop_managed_inputs::{self, ManagedInputAsset};
 use jingchen_backend::audio_output::FrozenOutput;
 use jingchen_backend::develop_analysis_inputs::{FrozenDevelopAnalysis, RegisteredPcmFacts};
@@ -33,6 +34,7 @@ pub(crate) struct CapturePlan {
     pub(crate) config_snapshot: Value,
     pub(crate) calibration_snapshot: Value,
     pub(crate) frozen_output: Option<FrozenOutput>,
+    pub(crate) current_meter: std::result::Result<Option<MeterPlan>, String>,
 }
 
 impl CapturePlan {
@@ -76,7 +78,7 @@ impl CapturePlan {
     }
 
     pub(crate) fn read(tx: &Transaction<'_>, config_id: i64, workorder: &Value) -> Result<Self> {
-        let raw = config_read::get_capture_config_in_transaction(tx, config_id)
+        let (raw, optional_meter) = config_read::get_develop_capture_config_in_transaction(tx, config_id)
             .map_err(|message| ("CONFIG_ERROR", message))?;
         let hardware_id = tx
             .query_row(
@@ -90,14 +92,22 @@ impl CapturePlan {
         let hardware = develop_managed_inputs::read_by_hardware_id(tx, hardware_id)?
             .ok_or_else(missing_hardware)?;
         let frozen_output = crate::config_output::frozen_in_transaction(tx, config_id);
-        Self::freeze_with(
+        let mut plan = Self::freeze_with(
             raw,
             config_id,
             hardware,
             workorder,
             read_capture_ai(tx, config_id),
             frozen_output,
-        )
+        )?;
+        plan.current_meter = optional_meter.and_then(|mut meter| {
+            let loaded = MeterPlan::load(tx, &meter)?;
+            if let Some(settings) = meter.get_mut("current_meter") {
+                plan.config_snapshot["config"]["current_meter"] = settings.take();
+            }
+            Ok(loaded)
+        });
+        Ok(plan)
     }
 
     #[cfg(test)]
@@ -234,6 +244,7 @@ impl CapturePlan {
             config_snapshot,
             calibration_snapshot,
             frozen_output,
+            current_meter: Ok(None),
         })
     }
 }

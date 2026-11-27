@@ -32,6 +32,8 @@ const MAX_PENDING = 128;
 export class RustBackend {
   private readonly child: ChildProcessWithoutNullStreams;
   private readonly pending = new Map<number, Pending>();
+  // RPC ownership outlives the caller's timeout.
+  private readonly layoutSettlements = new Map<number, number>();
   private readonly timeoutMs: number;
   private readonly onEvent: (event: BackendEvent) => void;
   private readonly closed: Promise<{ code: number | null; signal: NodeJS.Signals | null }>;
@@ -77,15 +79,21 @@ export class RustBackend {
     }));
   }
 
-  invoke(method: string, params: unknown = {}, timeoutMs = this.timeoutMs): Promise<unknown> {
-    if (this.state === "failed" || this.state === "stopped") {
-      return Promise.reject(new BackendError("BACKEND_UNAVAILABLE", this.failureMessage));
-    }
+  invoke(method: string, params: unknown = {}, timeoutMs = this.timeoutMs, settlementToken?: number): Promise<unknown> {
+    // During clean exit stdin can close before the shutdown reply drains.
     if (this.shuttingDown && method !== "system.shutdown") {
       return Promise.reject(new BackendError("SHUTTING_DOWN", "后端正在安全关闭"));
     }
+    if (!this.child.stdin.writable) this.fail("后端输入连接已关闭");
+    if (this.state === "failed" || this.state === "stopped") {
+      return Promise.reject(new BackendError("BACKEND_UNAVAILABLE", this.failureMessage));
+    }
     if (typeof method !== "string" || !/^[a-zA-Z][a-zA-Z0-9_.-]{0,127}$/.test(method)) {
       return Promise.reject(new BackendError("INVALID_REQUEST", "无效的后端方法名称"));
+    }
+    if (settlementToken !== undefined && (method !== "test.dashboard_layout"
+      || !Number.isSafeInteger(settlementToken) || settlementToken <= 0)) {
+      return Promise.reject(new BackendError("INVALID_REQUEST", "无效的布局读取请求令牌"));
     }
     if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
       return Promise.reject(new BackendError("INVALID_REQUEST", "请求超时必须大于零"));
@@ -109,6 +117,7 @@ export class RustBackend {
         reject(new BackendError("TIMEOUT", `后端请求 ${method} 超时，操作可能仍在执行，请先查询状态`, true));
       }, timeoutMs);
       this.pending.set(id, { resolve, reject, timer });
+      if (settlementToken !== undefined) this.layoutSettlements.set(id, settlementToken);
       this.child.stdin.write(line, (error) => {
         if (error) this.fail(`后端请求发送失败：${error.message}`);
       });
@@ -145,9 +154,10 @@ export class RustBackend {
   /** Only call after the backend has confirmed a safe shutdown, or the user forced it. */
   stop(): void {
     if (this.state === "stopped") return;
+    const wasFailed = this.state === "failed";
     this.state = "stopped";
     this.failureMessage = "后端已停止";
-    this.rejectPending(new BackendError("BACKEND_STOPPED", this.failureMessage, true));
+    if (!wasFailed) this.rejectPending(new BackendError("BACKEND_STOPPED", this.failureMessage, true));
     this.child.stdin.end();
     if (!this.child.killed) this.child.kill();
   }
@@ -181,13 +191,14 @@ export class RustBackend {
       }
       const record = message as Record<string, unknown>;
       if (typeof record.event === "string" && "data" in record) {
-        try { this.onEvent({ event: record.event, data: record.data }); } catch { /* renderer cannot break IPC */ }
+        this.emit({ event: record.event, data: record.data });
         continue;
       }
       if (typeof record.id !== "number" || (!Object.hasOwn(record, "result") && !Object.hasOwn(record, "error"))) {
         this.protocolFailure("响应缺少请求 ID 或结果");
         return;
       }
+      this.settleLayout(record.id);
       const pending = this.pending.get(record.id);
       // Responses may legitimately arrive after a timeout; never attach one to a new request.
       if (!pending) continue;
@@ -216,10 +227,24 @@ export class RustBackend {
     this.state = "failed";
     this.failureMessage = message;
     this.rejectPending(new BackendError("BACKEND_UNAVAILABLE", message, true));
-    try { this.onEvent({ event: "backend.disconnected", data: { message } }); } catch { /* no-op */ }
+  }
+
+  private emit(event: BackendEvent): void {
+    try { this.onEvent(event); } catch { /* renderer cannot break IPC */ }
+  }
+
+  private settleLayout(id: number): void {
+    const token = this.layoutSettlements.get(id);
+    if (token === undefined) return;
+    this.layoutSettlements.delete(id);
+    this.emit({ event: "dashboard_layout_settled", data: { id, token } });
   }
 
   private rejectPending(error: BackendError): void {
+    // Deliver disconnect first so a timed-out renderer does not mistake the
+    // following settlement for a late reply it should retry.
+    this.emit({ event: "backend.disconnected", data: { message: error.message } });
+    for (const id of this.layoutSettlements.keys()) this.settleLayout(id);
     for (const request of this.pending.values()) {
       clearTimeout(request.timer);
       request.reject(error);
