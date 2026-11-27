@@ -249,10 +249,15 @@ pub(crate) struct ExportSample<'a> {
     pub raw_passed: Option<bool>,
 }
 
+pub(crate) enum ExportSelection<'a> {
+    Categories(&'a [Outcome]),
+    SampleIds(&'a [usize]),
+}
+
 pub(crate) struct ExportOptions<'a> {
     pub dataset_dir: &'a Path,
     pub export_dir: &'a Path,
-    pub categories: &'a [Outcome],
+    pub selection: ExportSelection<'a>,
     pub threshold: f64,
     pub mode: ExportMode,
     pub summary_csv: bool,
@@ -1166,13 +1171,25 @@ fn contains_directory(ancestor: &Path, other: &Path) -> bool {
 
 impl Outcome {
     fn export_category(self) -> Option<&'static str> {
-        Some(match self {
+        match self {
+            Self::NgToOk | Self::OkToNg | Self::Failed | Self::NotLabelAsNg => {
+                Some(self.export_folder())
+            }
+            _ => None,
+        }
+    }
+
+    fn export_folder(self) -> &'static str {
+        match self {
             Self::NgToOk => "NG_to_OK",
             Self::OkToNg => "OK_to_NG",
             Self::Failed => "FAILED",
             Self::NotLabelAsNg => "NOTLABEL_as_NG",
-            _ => return None,
-        })
+            Self::NotLabelAsOk => "NOTLABEL_as_OK",
+            Self::TpOk => "TP_OK",
+            Self::TnNg => "TN_NG",
+            Self::Pending => "PENDING",
+        }
     }
 }
 
@@ -1423,14 +1440,25 @@ pub(crate) fn export_error_audio(
     cancelled: &impl Fn() -> bool,
 ) -> Result<ExportReport> {
     check_cancel(cancelled)?;
-    if !is_probability(options.threshold)
-        || options
-            .categories
-            .iter()
-            .any(|c| c.export_category().is_none())
-    {
+    if !is_probability(options.threshold) {
         return Err(invalid("错误音频导出的阈值或类别无效"));
     }
+    let sample_ids = match options.selection {
+        ExportSelection::Categories(categories) => {
+            if categories.is_empty() || categories.iter().any(|c| c.export_category().is_none()) {
+                return Err(invalid("错误音频导出的阈值或类别无效"));
+            }
+            BTreeSet::new()
+        }
+        ExportSelection::SampleIds(ids) => {
+            let ids: BTreeSet<_> = ids.iter().copied().collect();
+            let row_ids = rows.iter().map(|r| r.sample.sample_id).collect();
+            if ids.is_empty() || ids.contains(&0) || !ids.is_subset(&row_ids) {
+                return Err(invalid("选择的导出样本编号无效"));
+            }
+            ids
+        }
+    };
     let dataset = AnchoredDirectory::open(options.dataset_dir).map_err(invalid)?;
     let export = LockedDirectory::open(options.export_dir).map_err(destination_conflict)?;
     let dataset = dataset.resolved_guid_directory();
@@ -1444,10 +1472,11 @@ pub(crate) fn export_error_audio(
                 row.sample.true_label,
                 predict_sample(row.status, row.score, row.raw_passed, options.threshold),
             );
-            options
-                .categories
-                .contains(&outcome)
-                .then_some((outcome, row))
+            let selected = match options.selection {
+                ExportSelection::Categories(categories) => categories.contains(&outcome),
+                ExportSelection::SampleIds(_) => sample_ids.contains(&row.sample.sample_id),
+            };
+            selected.then_some((outcome, row))
         })
         .collect::<Vec<_>>();
     let mut directories = BTreeMap::new();
@@ -1457,7 +1486,7 @@ pub(crate) fn export_error_audio(
         .collect::<BTreeSet<_>>()
     {
         check_cancel(cancelled)?;
-        let name = outcome.export_category().expect("selected export category");
+        let name = outcome.export_folder();
         match fs::create_dir(export.path().join(name)) {
             Ok(()) => {}
             Err(ref error) if error.kind() == io::ErrorKind::AlreadyExists => {}
@@ -1492,7 +1521,7 @@ pub(crate) fn export_error_audio(
     for (outcome, row) in selected {
         check_cancel(cancelled)?;
         let sample = row.sample;
-        let category = outcome.export_category().expect("selected export category");
+        let category = outcome.export_folder();
         let directory = &directories[&outcome];
         let mut files_copied = 0;
         let mut record = |source: &Path, copy: Result<OsString>| -> Result<()> {
@@ -2443,12 +2472,12 @@ mod tests {
         ExportOptions {
             dataset_dir: &f.dataset,
             export_dir: &f.export,
-            categories: &[
+            selection: ExportSelection::Categories(&[
                 Outcome::NgToOk,
                 Outcome::OkToNg,
                 Outcome::NotLabelAsNg,
                 Outcome::Failed,
-            ],
+            ]),
             threshold: 0.65,
             mode: ExportMode::RawAllChannels,
             summary_csv: true,
@@ -2516,6 +2545,247 @@ mod tests {
         assert!(summary.starts_with('\u{feff}'));
         assert!(summary.contains("motor_CH2__2.wav") && summary.contains("0.65"));
         assert!(!summary.contains("pending.wav"));
+    }
+
+    #[test]
+    fn export_sample_ids_copies_all_outcomes_in_row_order_in_both_modes() {
+        for mode in [ExportMode::RawAllChannels, ExportMode::AiSelectedOnly] {
+            let f = Fixture::new();
+            f.pcm("NG/a.wav", 1, 8_000, &[1]);
+            f.pcm("OK/b.wav", 1, 8_000, &[2]);
+            f.pcm("OK/c.wav", 1, 8_000, &[3]);
+            f.pcm("NOTLABEL/d.wav", 1, 8_000, &[4]);
+            f.pcm("NOTLABEL/e.wav", 1, 8_000, &[5]);
+            let stereo = f.pcm("OK/f.wav", 2, 8_000, &[6, 7]);
+            f.pcm("NG/g_CH1.wav", 1, 8_000, &[8]);
+            f.pcm("NG/g_CH2.wav", 1, 8_000, &[9]);
+            f.pcm("NG/h.wav", 1, 8_000, &[10]);
+            f.pcm("OK/unselected.wav", 1, 8_000, &[11]);
+            let expected = BTreeMap::from([
+                (
+                    "a.wav",
+                    (Outcome::NgToOk, "NG_to_OK/a.wav", SampleStatus::Ok, 0.9),
+                ),
+                (
+                    "b.wav",
+                    (Outcome::OkToNg, "OK_to_NG/b.wav", SampleStatus::Ok, 0.1),
+                ),
+                (
+                    "c.wav",
+                    (Outcome::Failed, "FAILED/c.wav", SampleStatus::Failed, 0.9),
+                ),
+                (
+                    "d.wav",
+                    (
+                        Outcome::NotLabelAsNg,
+                        "NOTLABEL_as_NG/d.wav",
+                        SampleStatus::Ok,
+                        0.1,
+                    ),
+                ),
+                (
+                    "e.wav",
+                    (
+                        Outcome::NotLabelAsOk,
+                        "NOTLABEL_as_OK/e.wav",
+                        SampleStatus::Ok,
+                        0.9,
+                    ),
+                ),
+                (
+                    "f.wav",
+                    (Outcome::TpOk, "TP_OK/f__2.wav", SampleStatus::Ok, 0.9),
+                ),
+                (
+                    "g",
+                    (Outcome::TnNg, "TN_NG/g_CH1.wav", SampleStatus::Ok, 0.1),
+                ),
+                (
+                    "h.wav",
+                    (
+                        Outcome::Pending,
+                        "PENDING/h.wav",
+                        SampleStatus::Pending,
+                        0.9,
+                    ),
+                ),
+            ]);
+            let scan = f.scan(false);
+            let mappings: Vec<_> = scan
+                .samples
+                .iter()
+                .map(|s| resolve_channel_mapping(s, &config(&[0]), true))
+                .collect();
+            let rows: Vec<_> = scan
+                .samples
+                .iter()
+                .zip(&mappings)
+                .rev()
+                .map(|(sample, mapping)| {
+                    let (status, score) = expected
+                        .get(sample.name.as_str())
+                        .map_or((SampleStatus::Ok, 0.9), |&(_, _, status, score)| {
+                            (status, score)
+                        });
+                    ExportSample {
+                        sample,
+                        mapping,
+                        status,
+                        score: Some(score),
+                        raw_passed: None,
+                    }
+                })
+                .collect();
+            let selected = rows
+                .iter()
+                .filter(|row| expected.contains_key(row.sample.name.as_str()))
+                .collect::<Vec<_>>();
+            let mut ids: Vec<_> = selected
+                .iter()
+                .rev()
+                .map(|row| row.sample.sample_id)
+                .collect();
+            ids.rotate_right(1);
+            ids.push(ids[0]);
+            let collision = f.export.join("TP_OK/f.wav");
+            fs::create_dir(collision.parent().unwrap()).unwrap();
+            fs::write(&collision, "existing").unwrap();
+            let options = ExportOptions {
+                mode,
+                selection: ExportSelection::SampleIds(&ids),
+                ..export_options(&f)
+            };
+            let report = export_error_audio(&options, &rows, &|| false).unwrap();
+            assert!(report.errors.is_empty(), "{:?}", report.errors);
+            assert_eq!(report.exported_samples, 8);
+            let raw = mode == ExportMode::RawAllChannels;
+            assert_eq!(report.copied_files, if raw { 9 } else { 8 });
+            assert_eq!(
+                report.category_counts,
+                expected
+                    .values()
+                    .map(|&(outcome, ..)| (outcome, 1))
+                    .collect()
+            );
+
+            let csv = f.export.join("summary.csv");
+            assert_eq!(report.summary_csv_path.as_ref(), Some(&csv));
+            let text = fs::read_to_string(csv).unwrap();
+            let mut lines = text.lines();
+            assert_eq!(
+                lines.next().unwrap(),
+                "\u{feff}sample_id,true_label,score,threshold,outcome,source_path,export_path"
+            );
+            let mut expected_wavs = BTreeSet::from([collision.clone()]);
+            for row in selected {
+                let (_, relative, _, score) = expected[row.sample.name.as_str()];
+                let mut paths = vec![relative];
+                if raw && row.sample.name == "g" {
+                    paths.push("TN_NG/g_CH2.wav");
+                }
+                for (source, dest) in row.sample.files.iter().zip(paths) {
+                    let (folder, name) = dest.split_once('/').unwrap();
+                    let relative = Path::new(folder).join(name);
+                    let output = f.export.join(&relative);
+                    assert_eq!(
+                        lines.next().unwrap(),
+                        format!(
+                            "{},{},{score},0.65,{folder},\"{}\",\"{}\"",
+                            row.sample.sample_id,
+                            row.sample.true_label.as_str(),
+                            source.display(),
+                            relative.display()
+                        )
+                    );
+                    if !raw && *source == stereo {
+                        let mut wave = WavStream::open(File::open(&output).unwrap()).unwrap();
+                        assert_eq!(wave.info().channels, 1);
+                        let mut frame = [0.0];
+                        assert_eq!(wave.read_frames(&mut frame).unwrap(), 1);
+                        assert_eq!(frame[0], 6.0 / 32768.0);
+                    } else {
+                        assert_eq!(fs::read(&output).unwrap(), fs::read(source).unwrap());
+                    }
+                    expected_wavs.insert(output);
+                }
+            }
+            assert!(lines.next().is_none());
+            assert_eq!(fs::read(collision).unwrap(), b"existing");
+            let actual_wavs: BTreeSet<_> = fs::read_dir(&f.export)
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .filter(|path| path.is_dir())
+                .flat_map(|dir| fs::read_dir(dir).unwrap())
+                .map(|entry| entry.unwrap().path())
+                .collect();
+            assert_eq!(actual_wavs, expected_wavs);
+        }
+    }
+
+    #[test]
+    fn export_sample_ids_reject_empty_and_unknown_ids_without_writing() {
+        let f = Fixture::new();
+        f.pcm("OK/a.wav", 1, 8_000, &[1]);
+        let scan = f.scan(false);
+        let rows = [ExportSample {
+            sample: &scan.samples[0],
+            mapping: &EMPTY_MAPPING,
+            status: SampleStatus::Ok,
+            score: Some(0.9),
+            raw_passed: None,
+        }];
+        for ids in [&[][..], &[1, 0], &[1, 2]] {
+            let options = ExportOptions {
+                selection: ExportSelection::SampleIds(ids),
+                ..export_options(&f)
+            };
+            let error = export_error_audio(&options, &rows, &|| false).unwrap_err();
+            assert_eq!(error.code, "INVALID_ARGUMENT");
+            assert_eq!(error.message, "选择的导出样本编号无效");
+        }
+        let options = ExportOptions {
+            selection: ExportSelection::Categories(&[]),
+            ..export_options(&f)
+        };
+        assert_eq!(
+            export_error_audio(&options, &rows, &|| false)
+                .unwrap_err()
+                .code,
+            "INVALID_ARGUMENT"
+        );
+        assert_eq!(fs::read_dir(&f.export).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn export_sample_ids_reject_overlap_and_reparse_destinations_including_tp_ok() {
+        let f = Fixture::new();
+        let original = f.pcm("OK/a.wav", 1, 8_000, &[1]);
+        let scan = f.scan(false);
+        let rows = [ExportSample {
+            sample: &scan.samples[0],
+            mapping: &EMPTY_MAPPING,
+            status: SampleStatus::Ok,
+            score: Some(0.9),
+            raw_passed: None,
+        }];
+        let alias = f.root.path().join("alias");
+        junction(&alias, &f.export);
+        junction(&f.export.join("TP_OK"), original.parent().unwrap());
+        for export_dir in [original.parent().unwrap(), f.root.path(), &alias, &f.export] {
+            let options = ExportOptions {
+                export_dir,
+                selection: ExportSelection::SampleIds(&[1]),
+                ..export_options(&f)
+            };
+            assert_eq!(
+                export_error_audio(&options, &rows, &|| false)
+                    .unwrap_err()
+                    .code,
+                "EXPORT_DIR_CONFLICT"
+            );
+        }
+        assert_eq!(fs::read_dir(original.parent().unwrap()).unwrap().count(), 1);
+        assert!(!f.export.join("summary.csv").exists());
     }
 
     static EMPTY_MAPPING: ChannelMapping = ChannelMapping {

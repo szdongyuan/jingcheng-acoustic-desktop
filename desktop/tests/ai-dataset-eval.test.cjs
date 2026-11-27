@@ -1,6 +1,6 @@
 const { test, before, after } = require('node:test');
 const assert = require('node:assert/strict');
-const { readFileSync } = require('node:fs');
+const { existsSync, readFileSync } = require('node:fs');
 const path = require('node:path');
 const React = require('react');
 const { JSDOM } = require('jsdom');
@@ -102,6 +102,34 @@ test('filters, path search and sorting are deterministic and export estimates mi
   assert.doesNotMatch(selected.tree, /summary\.csv/);
 });
 
+test('selected audio preview groups all eight outcomes in order and estimates both copy modes', () => {
+  const outcomes = ['NG_to_OK', 'OK_to_NG', 'FAILED', 'NOTLABEL_as_NG', 'TP_OK', 'TN_NG', 'NOTLABEL_as_OK', 'PENDING'];
+  assert.deepEqual(data.allExportOutcomes, outcomes);
+  const mapped = rows[0].channel_mapping.mapped_channels[0];
+  const mapping = length => ({ ...rows[0].channel_mapping, mapped_channels: Array(length).fill(mapped) });
+  const input = rows.map(row => row.sample_id === 3 ? { ...row, morphology: 'split_channels', source_file_count: 3, channel_mapping: mapping(2) }
+    : row.sample_id === 1 ? { ...row, morphology: 'multi_channel_wav', channel_mapping: mapping(2) }
+    : row.sample_id === 7 ? { ...row, channel_mapping: mapping(0) } : row).concat(sample(9, 'OK', .9));
+  const ids = new Set([8, 4, 2, 1, 6, 7, 5, 3, 999]);
+  const preview = (mode, summaryCsv = true, threshold = .65, selected = ids) =>
+    data.buildSelectedExportTreePreview(input, selected, threshold, mode, 'D:\\Review', summaryCsv);
+  const raw = preview('raw_all_channels');
+  assert.deepEqual(raw.categoryCounts, Object.fromEntries(outcomes.map(key => [key, { samples: 1, files: key === 'NG_to_OK' ? 3 : 1 }])));
+  assert.equal(raw.totalSamples, 8);
+  assert.equal(raw.totalFiles, 10);
+  assert.deepEqual(raw.tree.split('\n'), ['D:\\Review', ...outcomes.map(key => `├── ${key}\\  (1 样本 · ${key === 'NG_to_OK' ? 3 : 1} 个 WAV 文件)`), '└── summary.csv  (UTF-8 BOM)']);
+  const mappedOnly = preview('ai_selected_only', false);
+  assert.equal(mappedOnly.totalFiles, 8);
+  assert.equal(mappedOnly.totalSamples, 8);
+  assert.deepEqual(mappedOnly.categoryCounts.NG_to_OK, { samples: 1, files: 2 });
+  assert.deepEqual(mappedOnly.categoryCounts.TP_OK, { samples: 1, files: 1 });
+  assert.deepEqual(mappedOnly.categoryCounts.FAILED, { samples: 1, files: 0 });
+  assert.doesNotMatch(mappedOnly.tree, /summary\.csv/);
+  assert.deepEqual(preview('raw_all_channels', false, .85).categoryCounts.OK_to_NG, { samples: 2, files: 2 });
+  assert.equal(preview('raw_all_channels', false, .65, new Set()).tree, 'D:\\Review\n└── （无匹配的导出项）');
+  assert.equal(preview('raw_all_channels', true, .65, new Set()).tree, 'D:\\Review\n└── summary.csv  (UTF-8 BOM)');
+});
+
 async function mount(run, options = {}) {
   const { window } = new JSDOM('<!doctype html><div id="root"></div>', { url: 'http://localhost/' });
   const doc = window.document;
@@ -181,7 +209,7 @@ async function mount(run, options = {}) {
 const startLabel = '▶ 开始推理';
 const scanButton = '扫描';
 const folderLabel = '测试集根目录';
-const names = doc => [...doc.querySelectorAll('#evalPopulated .ai-eval-table tbody tr td:first-child strong')].map(cell => cell.textContent);
+const names = doc => [...doc.querySelectorAll('#evalPopulated .ai-eval-table tbody tr td:nth-child(2) strong')].map(cell => cell.textContent);
 
 test('workspace CSS normalizes controls and keeps scrolling and table geometry stable', () => {
   const css = readFileSync(path.join(__dirname, '../src/DevelopManagementPages.css'), 'utf8');
@@ -213,6 +241,8 @@ test('workspace CSS normalizes controls and keeps scrolling and table geometry s
     }
     for (const table of ['.ai-eval-table', '.ai-eval-matrix']) expectStyle(table, 'table-layout', 'fixed');
     expectStyle('.ai-eval-results-table-wrap', 'height', '330px');
+    expectStyle('.ai-eval-results-table-wrap .ai-eval-table', 'min-width', '1060px');
+    expectStyle('.ai-eval-selection-bar', 'min-height', '34px');
     expectStyle('.ai-eval-box', 'grid-template-columns', 'minmax(0px, 1fr)');
     expectStyle('.ai-eval-summary', 'min-width', '0px');
     expectStyle('.ai-eval-summary', 'overflow', 'hidden');
@@ -467,7 +497,7 @@ test('dashboard separates filters from labeled search and sorting, and reserves 
     const table = doc.querySelector('#evalPopulated .ai-eval-results-table-wrap > table[aria-label="推理样本明细"]');
     assert.ok(table, 'results use their own stable scroll area');
     const columns = () => [...table.querySelectorAll(':scope > colgroup > col')].map(col => col.style.width);
-    const widths = ['24%', '8%', '9%', '11%', '14%', '19%', '15%'];
+    const widths = ['36px', '22%', '8%', '8%', '11%', '12%', '17%', '200px'];
     assert.deepEqual(columns(), widths);
     await click(/全部样本/, toolbar);
     assert.equal(names(doc).length, rows.length);
@@ -483,6 +513,152 @@ test('dashboard separates filters from labeled search and sorting, and reserves 
     assert.equal(readout.title, readout.textContent);
     assert.ok(field('图上显示 NOTLABEL').closest('.ai-eval-legend > label.ai-eval-legend-toggle'));
   }, { job: status() });
+});
+
+test('sample selection is page-scoped and persists through search, filter and sort changes', async () => {
+  const many = Array.from({ length: 62 }, (_, i) => sample(i + 1, 'OK', .1, { name: `${i === 0 ? 'other' : 'target'}-${String(i + 1).padStart(2, '0')}.wav` }));
+  await mount(async ({ doc, field, input, button, click }) => {
+    const bar = doc.querySelector('.ai-eval-selection-bar');
+    assert.ok(bar?.previousElementSibling.matches('.ai-eval-search-sort'));
+    const selectPage = field('全选当前页');
+    const toggle = node => React.act(async () => node.click());
+    const selected = () => Number(bar.textContent.match(/已选 (\d+) 条/)[1]);
+    assert.equal(selected(), 0);
+    assert.equal(button('清空选择').disabled, true);
+    assert.equal(button('导出已选音频 (0) →').disabled, true);
+    const first = field('选择样本 other-01.wav');
+    await toggle(first);
+    assert.equal(selected(), 1);
+    assert.equal(first.closest('tr').dataset.selected, 'true');
+    assert.equal(selectPage.checked, false);
+    assert.equal(selectPage.indeterminate, true);
+    await toggle(first);
+    assert.equal(first.closest('tr').hasAttribute('data-selected'), false);
+    assert.equal(selectPage.indeterminate, false);
+    await toggle(first);
+    await toggle(selectPage);
+    assert.equal(selected(), 50);
+    assert.equal(selectPage.checked, true);
+    assert.equal(selectPage.indeterminate, false);
+    await click('下一页');
+    assert.equal(selectPage.checked, false);
+    assert.equal(selectPage.indeterminate, false);
+    await toggle(selectPage);
+    assert.equal(selected(), 62);
+    await toggle(selectPage);
+    assert.equal(selected(), 50, 'unchecking page two leaves page one selected');
+    await click('上一页');
+    assert.equal(selectPage.checked, true);
+    await input(field('搜索样本名或路径'), 'target');
+    assert.equal(names(doc).length, 50);
+    assert.equal(selectPage.indeterminate, true);
+    await click('全选当前筛选 (61)');
+    assert.equal(selected(), 62, 'includes search matches off-page and preserves existing non-matches');
+    await click('下一页');
+    assert.equal(names(doc).length, 11);
+    assert.equal(selectPage.checked, true);
+    await input(field('样本排序'), 'name');
+    assert.equal(selectPage.checked, true);
+    await click('漏检 NG→OK (0)', doc.querySelector('[aria-label="样本筛选"]'));
+    assert.equal(selected(), 62);
+    assert.equal(selectPage.checked, false);
+    assert.equal(selectPage.disabled, true);
+    assert.equal(button('全选当前筛选 (0)').disabled, true);
+    assert.equal(doc.querySelector('#evalPopulated .ai-eval-table tbody td').colSpan, 8);
+    await click('清空选择');
+    assert.equal(selected(), 0);
+    assert.equal(doc.querySelector('.ai-eval-selection-bar'), bar);
+    await click('全部样本 (62)');
+    assert.equal(doc.querySelectorAll('#evalPopulated tbody tr[data-selected]').length, 0);
+  }, { tab: true, job: status({ total_samples: 62, completed_samples: 62, succeeded_samples: 62, failed_samples: 0, pending_samples: 0 }), rpc(method, params, fallback) {
+    return method === 'results' ? paged(many, params.offset, 50) : fallback(method, params);
+  } });
+});
+
+test('Chromium at 1000px keeps all row actions inside the cell and selection geometry fixed', async () => {
+  const { createServer } = await import('vite');
+  const { chromium, expect } = require('@playwright/test');
+  const entry = '/dataset-eval-layout.js';
+  const renderer = await createServer({
+    root: path.resolve(__dirname, '..'), appType: 'custom', logLevel: 'silent', server: { host: '127.0.0.1', hmr: false },
+    plugins: [{
+      name: 'dataset-eval-layout-fixture',
+      resolveId: id => id === entry ? `\0${entry}` : null,
+      load: id => id === `\0${entry}` ? `
+        import React from 'react';
+        import { createRoot } from 'react-dom/client';
+        import '/src/styles.css';
+        import '/src/DevelopManagementPages.css';
+        import { AiDatasetEvalTab, datasetEvalTransport } from '/src/AiDatasetEvalTab.tsx';
+        import { useDatasetExportSession } from '/src/AiDatasetExportView.tsx';
+        function Workspace() {
+          const exportSession = useDatasetExportSession(true, datasetEvalTransport);
+          return React.createElement(AiDatasetEvalTab, { canDatasetEval: true, captureActive: false, exportSession });
+        }
+        createRoot(document.getElementById('root')).render(React.createElement(Workspace));` : null,
+    }],
+  });
+  let browser;
+  try {
+    await renderer.listen(0);
+    const url = renderer.resolvedUrls.local[0];
+    const channel = process.platform === 'win32' && !existsSync(chromium.executablePath()) ? 'msedge' : 'chromium';
+    browser = await chromium.launch({ channel });
+    const page = await browser.newPage({ viewport: { width: 1000, height: 1050 } });
+    const replies = {
+      status: status(), results: paged(rows, 0, rows.length), scan_status: snapshot('scan-1'), playback_status: idlePlayback,
+      'ai.list_toolchains': { toolchains: [tool], page: 1, page_size: 50, total: 1 }, 'config.list': { configs: [], page: 1, page_size: 50, total: 0 },
+    };
+    await page.addInitScript(replies => {
+      window.backend = {
+        invoke: async method => replies[method],
+        invokeAiDatasetEval: async (method, params) => ({ ok: true, value: method.endsWith('_scan_rows')
+          ? (params.kind === 'samples' ? replies.results : { items: [{ path: 'bad.wav', message: 'WAV 文件头损坏' }], total: 1, offset: 0, next_offset: 1, has_more: false })
+          : replies[method.slice('ai.dataset_eval_'.length)] }),
+      };
+    }, replies);
+    const html = await renderer.transformIndexHtml('/', `<!doctype html><html><head><meta charset="utf-8"></head>
+      <body><div id="root"></div><script type="module" src="${entry}"></script></body></html>`);
+    await page.route(url, route => route.fulfill({ contentType: 'text/html', body: html }));
+    const pageErrors = [];
+    page.on('pageerror', error => pageErrors.push(error.message));
+    await page.goto(url);
+    const wrap = page.locator('.ai-eval-results-table-wrap');
+    await expect(wrap).toContainText('motor-3.wav').catch(async error => {
+      throw new Error(`${error.message}\n${pageErrors.join('\n')}\n${await page.locator('body').innerText()}`);
+    });
+    const bar = page.locator('.ai-eval-selection-bar');
+    await expect(bar).toContainText('已选 0 条');
+    const geometry = async () => ({ bar: await bar.boundingBox(), table: await wrap.boundingBox() });
+    const before = await geometry();
+    assert.ok(before.bar.height >= 34);
+    assert.ok(before.bar.x + before.bar.width <= 1000);
+    assert.ok(await bar.evaluate(node => node.scrollWidth <= node.clientWidth));
+    await page.getByRole('checkbox', { name: '选择样本 motor-3.wav' }).check();
+    await expect(bar).toContainText('已选 1 条');
+    assert.deepEqual(await geometry(), before);
+    await page.getByRole('button', { name: '清空选择' }).click();
+    assert.deepEqual(await geometry(), before);
+    await wrap.evaluate(node => { node.scrollLeft = node.scrollWidth; });
+    const actions = wrap.locator('.ai-eval-row-actions').first();
+    assert.deepEqual(await actions.getByRole('button').allTextContents(), ['▶ 试听', 'STFT', '导出']);
+    const clippedActions = await actions.evaluate(node => {
+      const cell = node.closest('td').getBoundingClientRect();
+      const scroller = node.closest('.ai-eval-results-table-wrap');
+      const edge = scroller.getBoundingClientRect().left + scroller.clientLeft + scroller.clientWidth;
+      return [...node.children].flatMap(button => {
+        const { left, right } = button.getBoundingClientRect();
+        const { scrollWidth, clientWidth, textContent } = button;
+        const { whiteSpace } = getComputedStyle(button);
+        return whiteSpace !== 'nowrap' || scrollWidth > clientWidth || left < cell.left || right > Math.min(cell.right, edge)
+          ? [{ textContent, left, right, scrollWidth, clientWidth, whiteSpace, cell: [cell.left, cell.right], edge }] : [];
+      });
+    });
+    assert.deepEqual(clippedActions, [], 'all three buttons fit in their cell and can be scrolled fully into view');
+  } finally {
+    await browser?.close();
+    await renderer.close();
+  }
 });
 
 test('confusion matrix communicates the selected filter from either the matrix or the toolbar', async () => {
@@ -834,6 +1010,131 @@ test('STFT and export display the exact trial threshold used for a borderline ve
     if (method === 'stft_status') return stftDone(params.stft_id, selection);
     if (method === 'export_errors') return { export_id: 'precise', phase: 'running' };
     if (method === 'export_status') return exportDone('precise');
+    return fallback(method, params);
+  } });
+});
+
+test('quick export replaces the selection and batch export submits sorted sample IDs with selected-outcome receipts', async () => {
+  await mount(async ({ doc, field, input, button, click, calls, waitFor }) => {
+    const toggle = label => React.act(async () => field(label).click());
+    const scopeTabs = () => doc.querySelector('[role="group"][aria-label="导出范围"]');
+    const view = () => doc.querySelector('#evalExport');
+    const tree = () => view().querySelector('pre').textContent;
+    await toggle('选择样本 motor-2.wav');
+    const actions = field('选择样本 motor-3.wav').closest('tr').querySelector('.ai-eval-row-actions');
+    assert.deepEqual([...actions.querySelectorAll('button')].map(button => button.textContent), ['▶ 试听', 'STFT', '导出']);
+    await click('导出', actions);
+    assert.equal(button('按列表勾选导出 (1)', scopeTabs()).getAttribute('aria-pressed'), 'true');
+    assert.match(view().textContent, /当前导出将按列表已勾选的 1 条样本导出，并依据试算阈值 0\.65 划分归属文件夹；不会移动或修改原始文件。/);
+    assert.match(tree(), /NG_to_OK.*1 样本 · 2 个 WAV 文件/);
+    assert.doesNotMatch(tree(), /OK_to_NG/);
+    await click('返回列表调整勾选');
+    assert.equal(field('选择样本 motor-3.wav').checked, true);
+    assert.equal(field('选择样本 motor-2.wav').checked, false);
+    await click(/导出错误音频 \(/);
+    assert.equal(button('按错判类别导出', scopeTabs()).getAttribute('aria-pressed'), 'true');
+    await click('按列表勾选导出 (1)', scopeTabs());
+    await click('浏览目录');
+    assert.equal(field('导出目标文件夹').value, exportDir);
+    await toggle('仅复制送入 AI');
+    assert.match(tree(), /NG_to_OK.*1 样本 · 1 个 WAV 文件/);
+    await click('清空勾选');
+    assert.equal(button('开始导出已选音频').disabled, true);
+    assert.equal(button('清空勾选').disabled, true);
+    await click('返回列表调整勾选');
+    await click('全部样本 (8)');
+    await toggle('选择样本 motor-8.wav');
+    await toggle('选择样本 motor-1.wav');
+    await click('导出已选音频 (2) →');
+    assert.equal(button('按列表勾选导出 (2)', scopeTabs()).getAttribute('aria-pressed'), 'true');
+    assert.match(view().textContent, /1\. 已勾选列表样本共 2 个样本 · 2 个文件/);
+    assert.deepEqual([...view().querySelectorAll('.ai-eval-selected-summary .ai-eval-badge')].map(b => b.textContent), [
+      'TP_OK · 1 样本 / 1 文件', 'PENDING · 1 样本 / 1 文件',
+    ]);
+    assert.match(tree(), /TP_OK[\s\S]*PENDING[\s\S]*summary\.csv/);
+    assert.doesNotMatch(tree(), /NG_to_OK|OK_to_NG/);
+    await toggle('同时在导出根目录生成');
+    assert.doesNotMatch(tree(), /summary\.csv/);
+    await click('开始导出已选音频');
+    assert.deepEqual(calls.filter(([method]) => method === 'export_errors').map(([, params]) => params), [
+      { job_id: 'job-1', threshold: .65, export_dir: exportDir, sample_ids: [1, 8], mode: 'ai_selected_only', summary_csv: false },
+    ]);
+    await waitFor(() => /导出完成：2 个样本 · 2 个 WAV 文件/.test(view().textContent));
+    await click('← 返回 STFT 查看样本');
+    await click('将该批错判导出音频 →');
+    assert.equal(button('按错判类别导出', scopeTabs()).getAttribute('aria-pressed'), 'true');
+  }, { tab: true, job: status(), rpc(method, params, fallback) {
+    if (method === 'results') return paged(pairedRows, params.offset);
+    if (method === 'pick_export_dir') return { canceled: false, export_dir: exportDir };
+    if (method === 'export_errors') return { export_id: 'selected', phase: 'running' };
+    if (method === 'export_status') return exportDone('selected', exportDir, { exported_samples: 2, copied_files: 2, category_counts: { TP_OK: 1, PENDING: 1 } });
+    return fallback(method, params);
+  } });
+});
+
+test('a selected export shares the in-flight and lost-ACK locks with category export', async () => {
+  const ack = deferred();
+  await mount(async ({ doc, click, field, input, button, calls }) => {
+    await click('导出', field('选择样本 motor-3.wav').closest('tr'));
+    await input(field('导出目标文件夹'), exportDir);
+    await click('开始导出已选音频');
+    await click('按错判类别导出');
+    assert.equal(button('开始导出错误音频').disabled, true);
+    await React.act(async () => ack.resolve(failure('BRIDGE_UNCERTAIN', '启动回执丢失', true)));
+    assert.match(doc.querySelector('#evalExport [role="alert"]').textContent, /导出启动未确认/);
+    assert.equal(button('开始导出错误音频').disabled, true);
+    await click('按列表勾选导出 (1)');
+    assert.equal(button('开始导出已选音频').disabled, true);
+    await click('开始导出已选音频');
+    await click('按错判类别导出');
+    await click('开始导出错误音频');
+    const starts = () => calls.filter(([method]) => method === 'export_errors').map(([, params]) => params);
+    assert.deepEqual(starts().map(p => p.sample_ids), [[3]]);
+    await click('已核对目标目录，解锁重新导出');
+    assert.equal(button('开始导出错误音频').disabled, false);
+    await click('开始导出错误音频');
+    assert.deepEqual(starts().map(p => [p.sample_ids, p.categories]), [[[3], undefined], [undefined, ['NG_to_OK', 'OK_to_NG']]]);
+  }, { tab: true, job: status(), rpc(method, params, fallback) {
+    if (method === 'export_errors') return params.sample_ids ? ack.promise : { export_id: 'confirmed', phase: 'running' };
+    if (method === 'export_status') return exportDone('confirmed');
+    return fallback(method, params);
+  } });
+});
+
+test('already-loaded results keep inspection and selection but disable selected export without permission', async () => {
+  await mount(async ({ doc, field, click, button, render, calls }) => {
+    const checkbox = field('选择样本 motor-3.wav');
+    await React.act(async () => checkbox.click());
+    const row = checkbox.closest('tr');
+    assert.equal(button('导出', row).disabled, false);
+    assert.equal(button('导出已选音频 (1) →').disabled, false);
+    await render({ canDatasetEval: false });
+    assert.equal(checkbox.checked, true);
+    assert.equal(button('导出', row).disabled, true);
+    assert.equal(button('导出已选音频 (1) →').disabled, true);
+    await click('导出', row);
+    await click('导出已选音频 (1) →');
+    assert.ok(doc.querySelector('#evalPopulated'));
+    assert.equal(calls.some(([method]) => method === 'export_errors'), false);
+  }, { tab: true, job: status() });
+});
+
+test('a new job resets selection and export scope even when it has the same sample IDs', async () => {
+  await mount(async ({ doc, field, click, button, waitFor }) => {
+    await click('导出', field('选择样本 motor-3.wav').closest('tr'));
+    assert.equal(button('按列表勾选导出 (1)').getAttribute('aria-pressed'), 'true');
+    await click('返回列表调整勾选');
+    assert.equal(field('选择样本 motor-3.wav').checked, true);
+    await click('重试失败项');
+    await waitFor(() => names(doc).length === 2);
+    assert.equal(field('选择样本 motor-3.wav').checked, false);
+    assert.match(doc.querySelector('.ai-eval-selection-bar').textContent, /已选 0 条/);
+    await click('导出错误音频');
+    assert.equal(button('按错判类别导出').getAttribute('aria-pressed'), 'true');
+    assert.equal(button('按列表勾选导出 (0)').getAttribute('aria-pressed'), 'false');
+  }, { tab: true, job: status(), rpc(method, params, fallback) {
+    if (method === 'start') return { job_id: 'job-retry', phase: 'running', default_threshold: .65 };
+    if (method === 'status' && params.job_id === 'job-retry') return status({ job_id: 'job-retry' });
     return fallback(method, params);
   } });
 });

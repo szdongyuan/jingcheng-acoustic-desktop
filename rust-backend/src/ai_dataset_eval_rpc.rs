@@ -1,6 +1,7 @@
 //! Session-owned offline workers. Only the configuration store is opened here.
 
 use std::{
+    collections::BTreeSet,
     fmt::Write as _,
     fs, io,
     panic::{catch_unwind, AssertUnwindSafe},
@@ -18,8 +19,8 @@ use serde_json::{json, Value};
 use crate::{
     ai_dataset_eval::{
         self as core, AnalysisWindow, ChannelMapping, DatasetScan, EvalError, EvalRecipe,
-        ExportMode, ExportOptions, ExportReport, ExportSample, Label, Outcome, Sample,
-        SampleStatus, SampleStft,
+        ExportMode, ExportOptions, ExportReport, ExportSample, ExportSelection, Label, Outcome,
+        Sample, SampleStatus, SampleStft,
     },
     ai_inference::legacy_decision,
     ai_package_files::ProgramSources,
@@ -799,23 +800,58 @@ impl AiDatasetEvalManager {
         {
             return Err(busy());
         }
+        enum Selection<C, S> {
+            Categories(C),
+            SampleIds(S),
+        }
+        let sample_ids = params.get("sample_ids").filter(|v| !v.is_null());
+        let categories = params.get("categories").filter(|v| !v.is_null());
+        let scope = match (sample_ids, categories) {
+            (Some(_), Some(_)) => return Err(invalid("请不要同时指定导出类别和样本编号")),
+            (None, None) => return Err(invalid("请选择导出类别或样本")),
+            (Some(value), None) => Selection::SampleIds(value),
+            (None, Some(value)) => Selection::Categories(value),
+        };
         let job = self.job_by_id(&params["job_id"])?;
         let export_dir = path(&params["export_dir"])?;
         let threshold = threshold(&params["threshold"])?;
-        let categories = params["categories"]
-            .as_array()
-            .filter(|list| !list.is_empty() && list.len() <= 4)
-            .ok_or_else(|| invalid("请选择错误音频类别"))?;
-        let categories = categories
-            .iter()
-            .map(|item| match item.as_str() {
-                Some("NG_to_OK") => Ok(Outcome::NgToOk),
-                Some("OK_to_NG") => Ok(Outcome::OkToNg),
-                Some("FAILED") => Ok(Outcome::Failed),
-                Some("NOTLABEL_as_NG") => Ok(Outcome::NotLabelAsNg),
-                _ => Err(invalid("错误音频导出类别无效")),
-            })
-            .collect::<RpcResult<Vec<_>>>()?;
+        let selection = match scope {
+            Selection::SampleIds(value) => {
+                let invalid_ids = || invalid("选择的导出样本编号无效");
+                let list = value
+                    .as_array()
+                    .filter(|list| (1..=core::MAX_WAV_FILES).contains(&list.len()))
+                    .ok_or_else(invalid_ids)?;
+                let total_samples = job.scanned().dataset.samples.len();
+                let ids = list
+                    .iter()
+                    .map(|item| {
+                        item.as_u64()
+                            .and_then(|n| usize::try_from(n).ok())
+                            .filter(|id| (1..=total_samples).contains(id))
+                            .ok_or_else(invalid_ids)
+                    })
+                    .collect::<RpcResult<BTreeSet<_>>>()?;
+                Selection::SampleIds(ids.into_iter().collect::<Vec<_>>())
+            }
+            Selection::Categories(value) => {
+                let list = value
+                    .as_array()
+                    .filter(|list| !list.is_empty() && list.len() <= 4)
+                    .ok_or_else(|| invalid("请选择错误音频类别"))?;
+                let categories = list
+                    .iter()
+                    .map(|item| match item.as_str() {
+                        Some("NG_to_OK") => Ok(Outcome::NgToOk),
+                        Some("OK_to_NG") => Ok(Outcome::OkToNg),
+                        Some("FAILED") => Ok(Outcome::Failed),
+                        Some("NOTLABEL_as_NG") => Ok(Outcome::NotLabelAsNg),
+                        _ => Err(invalid("错误音频导出类别无效")),
+                    })
+                    .collect::<RpcResult<Vec<_>>>()?;
+                Selection::Categories(categories)
+            }
+        };
         let mode = match params["mode"].as_str() {
             Some("raw_all_channels") => ExportMode::RawAllChannels,
             Some("ai_selected_only") => ExportMode::AiSelectedOnly,
@@ -843,7 +879,10 @@ impl AiDatasetEvalManager {
             let options = ExportOptions {
                 dataset_dir: &data.dataset.dataset_dir,
                 export_dir: &dir,
-                categories: &categories,
+                selection: match &selection {
+                    Selection::Categories(categories) => ExportSelection::Categories(categories),
+                    Selection::SampleIds(ids) => ExportSelection::SampleIds(ids),
+                },
                 threshold,
                 mode,
                 summary_csv,
@@ -1883,6 +1922,121 @@ if ($args.Count -gt 0) {
         eval.shutdown();
         assert!(eval.workers.is_empty());
         assert!(task.result().is_none());
+    }
+
+    #[test]
+    fn export_sample_ids_rpc_rejects_invalid_scopes_and_ids_before_spawning() {
+        let f = Fixture::new("resident_process", &[("a.wav", 240)]);
+        let mut eval = AiDatasetEvalManager::default();
+        let scan = f.scan(&mut eval);
+        let start = f.call(&mut eval, "start", json!({"scan_id":scan})).unwrap();
+        f.await_phase(&mut eval, "status", json!({}), &["running", "cancelling"]);
+        let export_dir = f.root.path().join("Export");
+        fs::create_dir(&export_dir).unwrap();
+        let mut params = json!({"job_id":start["job_id"],"export_dir":export_dir,"threshold":0.65,"mode":"raw_all_channels"});
+        let cases = [
+            (
+                json!({"categories":["FAILED"],"sample_ids":[1]}),
+                "请不要同时指定导出类别和样本编号",
+            ),
+            (json!({}), "请选择导出类别或样本"),
+            (json!({"categories":null}), "请选择导出类别或样本"),
+            (json!({"sample_ids":null}), "请选择导出类别或样本"),
+            (
+                json!({"categories":null,"sample_ids":null}),
+                "请选择导出类别或样本",
+            ),
+            (json!({"sample_ids":{}}), "选择的导出样本编号无效"),
+            (json!({"sample_ids":[]}), "选择的导出样本编号无效"),
+            (
+                json!({"sample_ids":vec![1; core::MAX_WAV_FILES + 1]}),
+                "选择的导出样本编号无效",
+            ),
+            (json!({"sample_ids":[1,1.0]}), "选择的导出样本编号无效"),
+            (json!({"sample_ids":[1,"1"]}), "选择的导出样本编号无效"),
+            (json!({"sample_ids":[1,true]}), "选择的导出样本编号无效"),
+            (json!({"sample_ids":[1,-1]}), "选择的导出样本编号无效"),
+            (json!({"sample_ids":[1,0]}), "选择的导出样本编号无效"),
+            (json!({"sample_ids":[1,2]}), "选择的导出样本编号无效"),
+        ];
+        for (scopes, message) in cases {
+            let mut request = params.clone();
+            request
+                .as_object_mut()
+                .unwrap()
+                .extend(scopes.as_object().unwrap().clone());
+            assert_eq!(eval.export_errors(&request).unwrap_err(), invalid(message));
+            assert!(eval.export.is_none());
+        }
+        // A null field is absent when the other scope is valid.
+        params["sample_ids"] = Value::Null;
+        params["categories"] = json!(["FAILED"]);
+        let ack = eval.export_errors(&params).unwrap();
+        let receipt = f.await_phase(
+            &mut eval,
+            "export_status",
+            json!({"export_id":ack["export_id"]}),
+            &["running"],
+        );
+        assert_eq!(receipt["phase"], "completed", "{receipt}");
+    }
+
+    #[test]
+    fn export_sample_ids_rpc_worker_copies_tp_ok_and_pending_rows() {
+        let f = Fixture::new(
+            "resident_process",
+            &[("a.wav", 240), ("b.wav", 240), ("c.wav", 240)],
+        );
+        fs::write(f.package.join("hold.flag"), "hold").unwrap();
+        let mut eval = AiDatasetEvalManager::default();
+        let scan = f.scan(&mut eval);
+        let start = f.call(&mut eval, "start", json!({"scan_id":scan})).unwrap();
+        let job = &start["job_id"];
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !fs::read_to_string(f.package.join("requests.log"))
+            .is_ok_and(|log| log.lines().count() == 3)
+        {
+            assert!(
+                Instant::now() < deadline,
+                "resident did not enter the hold sample"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        f.call(&mut eval, "cancel", json!({"job_id":job})).unwrap();
+        let end = f.await_phase(&mut eval, "status", json!({}), &["running", "cancelling"]);
+        assert_eq!(end["pending_samples"], 1, "{end}");
+        assert_eq!(end["succeeded_samples"], 1, "{end}");
+        let export_dir = f.root.path().join("Export");
+        fs::create_dir(&export_dir).unwrap();
+        let ack = f
+            .call(
+                &mut eval,
+                "export_errors",
+                json!({"job_id":job,"export_dir":export_dir,"threshold":0.65,
+            "sample_ids":[3,1,3],"categories":null,"mode":"raw_all_channels","summary_csv":true}),
+            )
+            .unwrap();
+        let receipt = f.await_phase(
+            &mut eval,
+            "export_status",
+            json!({"export_id":ack["export_id"]}),
+            &["running"],
+        );
+        assert_eq!(receipt["phase"], "completed", "{receipt}");
+        assert_eq!(receipt["error_count"], 0);
+        assert_eq!(receipt["exported_samples"], 2);
+        assert_eq!(receipt["copied_files"], 2);
+        assert_eq!(receipt["category_counts"], json!({"TP_OK":1,"PENDING":1}));
+        for (folder, filename) in [("TP_OK", "a.wav"), ("PENDING", "c.wav")] {
+            assert_eq!(
+                fs::read(export_dir.join(folder).join(filename)).unwrap(),
+                fs::read(f.dataset.join("OK").join(filename)).unwrap()
+            );
+        }
+        assert_eq!(fs::read_dir(&export_dir).unwrap().count(), 3);
+        assert!(fs::read_to_string(export_dir.join("summary.csv"))
+            .unwrap()
+            .starts_with('\u{feff}'));
     }
 
     #[test]

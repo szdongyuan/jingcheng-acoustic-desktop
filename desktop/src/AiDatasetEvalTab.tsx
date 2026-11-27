@@ -143,6 +143,8 @@ export function AiDatasetEvalTab({ canDatasetEval, captureActive, exportSession 
   const [playbackError, setPlaybackError] = useState('');
   const [override, setOverride] = useState<number | null>(null);
   const [subTab, setSubTab] = useState<SubTab>('eval');
+  const [selectedSampleIds, setSelectedSampleIds] = useState<ReadonlySet<number>>(() => new Set());
+  const [exportScope, setExportScope] = useState<'categories' | 'selected'>('categories');
   const [selectedSampleId, setSelectedSampleId] = useState<number | null>(null);
   const [stftShowAll, setStftShowAll] = useState(false);
   const [filter, setFilter] = useState<EvalFilter>('misclassified');
@@ -203,6 +205,7 @@ export function AiDatasetEvalTab({ canDatasetEval, captureActive, exportSession 
         if (!id && idle?.phase === 'idle' && idle.job_id === null) {
           observedJobId.current = null;
           setJob(null); setJobScan(null); setOverride(null);
+          setSelectedSampleIds(new Set()); setExportScope('categories');
           setCheckedJob(true); setJobError('');
           return false;
         }
@@ -220,6 +223,7 @@ export function AiDatasetEvalTab({ canDatasetEval, captureActive, exportSession 
           const matchesStart = expectedScan?.scan_id === raw.scan_id;
           if (intent?.kind !== 'retry' || intent.sourceJobId !== previousId || !matchesStart) setOverride(null);
           setFilter('misclassified'); setSelectedSampleId(null); setStftShowAll(false); setSubTab('eval');
+          setSelectedSampleIds(new Set()); setExportScope('categories');
           if (intent) setActionError('');
           if (matchesStart) {
             // The ready snapshot was already verified; keep the current setup and preview intact.
@@ -327,6 +331,25 @@ export function AiDatasetEvalTab({ canDatasetEval, captureActive, exportSession 
     setScan(null); setPreview(null); setPreviewWarning(null); setScanning(false); setPaging(false); setScanRequest(null);
     setValidation(null); setActionError(''); setNotice('');
     return generation;
+  }
+
+  function selectSamples(rows: readonly EvalSampleResult[], checked: boolean) {
+    setSelectedSampleIds(previous => {
+      const next = new Set(previous);
+      for (const { sample_id } of rows) {
+        if (checked) next.add(sample_id);
+        else next.delete(sample_id);
+      }
+      return next;
+    });
+  }
+
+  const clearSampleSelection = () => setSelectedSampleIds(new Set());
+  function openCategoryExport() { setExportScope('categories'); setSubTab('export'); }
+  function openSelectedExport() { setExportScope('selected'); setSubTab('export'); }
+  function exportSingleSample(sampleId: number) {
+    setSelectedSampleIds(new Set([sampleId]));
+    openSelectedExport();
   }
 
   function retryJobScan() {
@@ -609,7 +632,8 @@ export function AiDatasetEvalTab({ canDatasetEval, captureActive, exportSession 
       {subTab === 'eval' && <EvalDashboard key={job.job_id} results={results} metrics={metrics} threshold={threshold} defaultThreshold={defaultThreshold}
         setOverride={setOverride} filter={filter} setFilter={setFilter} errors={errors} notlabel={jobScan?.summary?.notlabel_samples ?? metrics.nlOk + metrics.nlNg}
         csvDisabled={!canDatasetEval || !!operation || jobScan?.scan_id !== job.scan_id || defaultThreshold === null} saveCsv={saveCsv}
-        openExport={() => setSubTab('export')} openStft={row => {
+        canDatasetEval={canDatasetEval} selectedSampleIds={selectedSampleIds} selectSamples={selectSamples} clearSampleSelection={clearSampleSelection}
+        openExport={openCategoryExport} openSelectedExport={openSelectedExport} exportSingleSample={exportSingleSample} openStft={row => {
           const outcome = sampleOutcome(row, threshold);
           if (outcome !== 'NG_to_OK' && outcome !== 'OK_to_NG') setStftShowAll(true);
           setSelectedSampleId(row.sample_id); setSubTab('stft');
@@ -619,8 +643,9 @@ export function AiDatasetEvalTab({ canDatasetEval, captureActive, exportSession 
       <AiDatasetStftView key={`stft:${job.job_id}`} active={subTab === 'stft'} canEval={canDatasetEval} jobId={job.job_id} results={results}
         trialThreshold={threshold} sampleId={selectedSampleId} selectSample={setSelectedSampleId} showAll={stftShowAll} setShowAll={setStftShowAll}
         playback={playback} playbackActive={playbackActive} playDisabled={playDisabled} stopDisabled={stopDisabled} play={playSample} stop={stopPlayback}
-        openExport={() => setSubTab('export')} transport={datasetEvalTransport} />
+        openExport={openCategoryExport} transport={datasetEvalTransport} />
       <AiDatasetExportView key={`export:${job.job_id}`} active={subTab === 'export'} canEval={canDatasetEval} jobId={job.job_id} results={results}
+        scope={exportScope} setScope={setExportScope} selectedSampleIds={selectedSampleIds} clearSampleSelection={clearSampleSelection}
         trialThreshold={threshold} excludeNotlabel={jobScan?.scan_id === job.scan_id ? jobScan.exclude_notlabel : null}
         backToEval={() => setSubTab('eval')} backToStft={() => setSubTab('stft')} transport={datasetEvalTransport} exportSession={exportSession} />
     </> : showPreview ? <ScanPreview scan={scan} preview={preview} start={() => start()} startDisabled={startDisabled} paging={paging} changePage={changePreviewPage} />
@@ -705,10 +730,13 @@ const filterOptions: [EvalFilter, string][] = [['misclassified', '全部错判']
   ['notlabel', 'NOTLABEL'], ['failed', '推理失败'], ['tp_ok', '正确放行'], ['tn_ng', '正确拦截'], ['all', '全部样本']];
 const tablePageSize = 50;
 
-function EvalDashboard({ results, metrics, threshold, defaultThreshold, setOverride, filter, setFilter, errors, notlabel, csvDisabled, saveCsv, openExport, openStft, renderPlay }: {
+function EvalDashboard({ results, metrics, threshold, defaultThreshold, setOverride, filter, setFilter, errors, notlabel, csvDisabled, saveCsv,
+  canDatasetEval, selectedSampleIds, selectSamples, clearSampleSelection, openExport, openSelectedExport, exportSingleSample, openStft, renderPlay }: {
   results: EvalSampleResult[]; metrics: ReturnType<typeof computeEvalMetrics>; threshold: number; defaultThreshold: number | null;
   setOverride: (threshold: number | null) => void; filter: EvalFilter; setFilter: (filter: EvalFilter) => void;
-  errors: number; notlabel: number; csvDisabled: boolean; saveCsv: () => void; openExport: () => void;
+  errors: number; notlabel: number; csvDisabled: boolean; saveCsv: () => void;
+  canDatasetEval: boolean; selectedSampleIds: ReadonlySet<number>; selectSamples: (rows: readonly EvalSampleResult[], checked: boolean) => void; clearSampleSelection: () => void;
+  openExport: () => void; openSelectedExport: () => void; exportSingleSample: (sampleId: number) => void;
   openStft: (row: EvalSampleResult) => void; renderPlay: (row: EvalSampleResult) => ReactNode;
 }) {
   const [search, setSearch] = useState('');
@@ -718,6 +746,12 @@ function EvalDashboard({ results, metrics, threshold, defaultThreshold, setOverr
   const rows = useMemo(() => filterAndSortSamples(results, threshold, filter, sort, search), [results, threshold, filter, sort, search]);
   const shownPage = Math.min(page, Math.max(0, Math.ceil(rows.length / tablePageSize) - 1));
   const offset = shownPage * tablePageSize;
+  const visibleRows = rows.slice(offset, offset + tablePageSize);
+  const selectedCount = selectedSampleIds.size;
+  const pageSelected = visibleRows.length > 0 && visibleRows.every(row => selectedSampleIds.has(row.sample_id));
+  const pagePartiallySelected = !pageSelected && visibleRows.some(row => selectedSampleIds.has(row.sample_id));
+  const pageCheckbox = useRef<HTMLInputElement>(null);
+  useEffect(() => { pageCheckbox.current!.indeterminate = pagePartiallySelected; }, [pagePartiallySelected]);
   const changeFilter = (value: EvalFilter) => { setPage(0); setFilter(value); };
   const changeThreshold = (value: number | null) => { setPage(0); setOverride(value); };
   const cell = (key: EvalFilter, count: number, label: string, tone: string) => <td className={`ai-eval-${tone}`}>
@@ -780,26 +814,38 @@ function EvalDashboard({ results, metrics, threshold, defaultThreshold, setOverr
             </select>
           </label>
         </div>
+        <div className="ai-eval-selection-bar">
+          <span>已选 {selectedCount} 条</span>
+          <button type="button" className="secondary compact" disabled={!rows.length} onClick={() => selectSamples(rows, true)}>全选当前筛选 ({rows.length})</button>
+          <button type="button" className="secondary compact" disabled={!selectedCount} onClick={clearSampleSelection}>清空选择</button>
+          <button type="button" className="primary compact" disabled={!canDatasetEval || !selectedCount} onClick={openSelectedExport}>导出已选音频 ({selectedCount}) →</button>
+        </div>
       </div>
       <div className="ai-eval-table-wrap ai-eval-results-table-wrap"><table className="ai-eval-table" aria-label="推理样本明细">
         <colgroup>
-          <col style={{ width: '24%' }} /><col style={{ width: '8%' }} /><col style={{ width: '9%' }} /><col style={{ width: '11%' }} />
-          <col style={{ width: '14%' }} /><col style={{ width: '19%' }} /><col style={{ width: '15%' }} />
+          <col style={{ width: '36px' }} /><col style={{ width: '22%' }} /><col style={{ width: '8%' }} /><col style={{ width: '8%' }} />
+          <col style={{ width: '11%' }} /><col style={{ width: '12%' }} /><col style={{ width: '17%' }} /><col style={{ width: '200px' }} />
         </colgroup>
-        <thead><tr><th>样本 / 原始路径</th><th>真实标签</th><th>合格分数</th><th>AI 判定</th><th>通道映射</th><th>分类 / 诊断</th><th>操作</th></tr></thead>
-        <tbody>{rows.slice(offset, offset + tablePageSize).map(row => {
+        <thead><tr><th className="ai-eval-check-col"><input type="checkbox" aria-label="全选当前页" ref={pageCheckbox} checked={pageSelected}
+          disabled={!visibleRows.length} onChange={() => selectSamples(visibleRows, !pageSelected)} /></th>
+          <th>样本 / 原始路径</th><th>真实标签</th><th>合格分数</th><th>AI 判定</th><th>通道映射</th><th>分类 / 诊断</th><th>操作</th></tr></thead>
+        <tbody>{visibleRows.map(row => {
           const outcome = sampleOutcome(row, threshold);
           const pred = predictSample(row.status, row.score, row.raw_passed, threshold);
-          return <tr key={row.sample_id} data-outcome={outcome}>
+          const selected = selectedSampleIds.has(row.sample_id);
+          return <tr key={row.sample_id} data-outcome={outcome} data-selected={selected ? 'true' : undefined}>
+            <td className="ai-eval-check-col"><input type="checkbox" aria-label={`选择样本 ${row.name}`} checked={selected}
+              onChange={e => selectSamples([row], e.target.checked)} /></td>
             <td><strong>{row.name}</strong>{' '}<span className="ai-eval-badge">{morphologyLabels[row.morphology]}</span>
               <span className="ai-eval-path" title={row.source_files.join('\n')}>{row.source_files[0]}{row.source_file_count > 1 && ` (+${row.source_file_count - 1})`}{row.source_files_truncated && ' · 路径已截限'}</span></td>
             <td>{row.true_label}</td><td>{row.score === null ? '—' : formatThreshold(row.score)}</td>
             <td><span className={`ai-eval-badge ai-eval-${pred === 'FAILED' || pred === 'NG' ? 'ng' : pred === 'OK' ? 'ok' : 'neutral'}`}>
               {pred === 'PENDING' ? '待推理' : pred === 'FAILED' ? '推理失败' : `预测 ${pred}`}</span></td>
             <td>{mappingText(row) || '—'}</td><td>{outcomeText[outcome]}{row.message && ` · ${row.message}`}</td>
-            <td><div className="ai-eval-row-actions">{renderPlay(row)}<button type="button" className="secondary compact" onClick={() => openStft(row)}>STFT</button></div></td>
+            <td><div className="ai-eval-row-actions">{renderPlay(row)}<button type="button" className="secondary compact" onClick={() => openStft(row)}>STFT</button>
+              <button type="button" className="secondary compact" disabled={!canDatasetEval} onClick={() => exportSingleSample(row.sample_id)}>导出</button></div></td>
           </tr>;
-        })}{rows.length === 0 && <tr><td colSpan={7}>当前筛选条件下没有样本。</td></tr>}</tbody>
+        })}{rows.length === 0 && <tr><td colSpan={8}>当前筛选条件下没有样本。</td></tr>}</tbody>
       </table></div>
       <div className="ai-eval-pager"><button type="button" className="secondary compact" disabled={!shownPage} onClick={() => setPage(shownPage - 1)}>上一页</button>
         <span>{rows.length ? offset + 1 : 0}–{Math.min(rows.length, offset + tablePageSize)} / {rows.length}</span>

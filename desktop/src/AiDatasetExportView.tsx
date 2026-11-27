@@ -1,13 +1,15 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { errorMessage } from './backend';
 import {
-  buildExportTreePreview, count, diagnosticRow, errorRow, exportCategories, formatThreshold, isId, readEvalPage, record,
+  allExportOutcomes, buildExportTreePreview, buildSelectedExportTreePreview, count, diagnosticRow, errorRow,
+  exportCategories, formatThreshold, isId, readEvalPage, record,
   type DiagnosticRow, type EvalError, type EvalPage, type EvalSampleResult, type ExportCategory, type ExportErrorsResult, type ExportMode,
 } from './aiDatasetEvalData';
 import type { DatasetEvalTransport } from './AiDatasetEvalTab';
 
 type Receipt = Extract<ExportErrorsResult, { phase: 'completed' }>;
-type ExportInput = { job_id: string; threshold: number; export_dir: string; categories: ExportCategory[]; mode: ExportMode; summary_csv: boolean };
+type ExportInput = { job_id: string; threshold: number; export_dir: string; mode: ExportMode; summary_csv: boolean }
+  & ({ categories: ExportCategory[]; sample_ids?: never } | { sample_ids: number[]; categories?: never });
 type Run = { input: ExportInput; id?: string };
 type ExportProblem = { error: EvalError } & (
   | { unconfirmed: true; target: string; resume?: never }
@@ -28,7 +30,7 @@ function readReceipt(status: Record<string, unknown>, id: string, exportDir: str
   const { exported_samples, copied_files, summary_csv_path, error_count } = status;
   const category_counts = record(status.category_counts);
   if (!count(exported_samples) || !count(copied_files) || !count(error_count) || !(summary_csv_path === null || absolutePath(summary_csv_path))
-    || !category_counts || Object.entries(category_counts).some(([key, value]) => !exportCategories.some(valid => valid === key) || !count(value))) throw invalidExport();
+    || !category_counts || Object.entries(category_counts).some(([key, value]) => !allExportOutcomes.some(valid => valid === key) || !count(value))) throw invalidExport();
   return { export_id: id, export_dir: exportDir, phase: 'completed', fatal_error: null, exported_samples, copied_files, summary_csv_path, error_count, category_counts };
 }
 
@@ -121,9 +123,11 @@ export function useDatasetExportSession(canEval: boolean, { rpc, poll }: Dataset
 
 export type DatasetExportSession = ReturnType<typeof useDatasetExportSession>;
 
-export function AiDatasetExportView({ active, canEval, jobId, results, trialThreshold, excludeNotlabel, backToEval, backToStft,
-  transport: { rpc }, exportSession }: {
+export function AiDatasetExportView({ active, canEval, jobId, results, trialThreshold, excludeNotlabel, scope, setScope, selectedSampleIds, clearSampleSelection,
+  backToEval, backToStft, transport: { rpc }, exportSession }: {
   active: boolean; canEval: boolean; jobId: string; results: EvalSampleResult[]; trialThreshold: number; excludeNotlabel: boolean | null;
+  scope: 'categories' | 'selected'; setScope: (scope: 'categories' | 'selected') => void;
+  selectedSampleIds: ReadonlySet<number>; clearSampleSelection: () => void;
   backToEval: () => void; backToStft: () => void; transport: DatasetEvalTransport; exportSession: DatasetExportSession;
 }) {
   const { run, byJob, begin, acknowledge } = exportSession;
@@ -144,8 +148,13 @@ export function AiDatasetExportView({ active, canEval, jobId, results, trialThre
     [categories, excludeNotlabel]);
   const preview = useMemo(() => buildExportTreePreview(results, trialThreshold, selectedCategories, mode, target, summaryCsv),
     [results, trialThreshold, selectedCategories, mode, target, summaryCsv]);
+  const selectedPreview = useMemo(() => buildSelectedExportTreePreview(results, selectedSampleIds, trialThreshold, mode, target, summaryCsv),
+    [results, selectedSampleIds, trialThreshold, mode, target, summaryCsv]);
   const locked = !canEval || !!run;
-  const canRun = !locked && !picking && !!target && preview.totalSamples > 0 && !resume && !problem?.unconfirmed;
+  const canStart = !locked && !picking && !!target && !resume && !problem?.unconfirmed;
+  const selectedScope = scope === 'selected';
+  const canRunSelected = canStart && selectedPreview.totalSamples > 0;
+  const canRun = selectedScope ? canRunSelected : canStart && preview.totalSamples > 0;
 
   useEffect(() => {
     if (!active || !canEval) { setPicking(false); return; }
@@ -186,16 +195,26 @@ export function AiDatasetExportView({ active, canEval, jobId, results, trialThre
   function start() {
     if (!canRun) return;
     setPickerError('');
-    begin({ input: { job_id: jobId, threshold: trialThreshold, categories: selectedCategories, mode, export_dir: target, summary_csv: summaryCsv } });
+    const common = { job_id: jobId, threshold: trialThreshold, mode, export_dir: target, summary_csv: summaryCsv };
+    const input: ExportInput = selectedScope ? { ...common, sample_ids: [...selectedSampleIds].sort((a, b) => a - b) }
+      : { ...common, categories: selectedCategories };
+    begin({ input });
   }
 
   if (!active) return null;
   return <section id="evalExport" className="ai-eval-stack" aria-label="导出错误音频">
-    <div className="ai-eval-banner ai-eval-info">
+    <div className="ai-eval-scope-tabs" role="group" aria-label="导出范围">
+      <button type="button" className="secondary compact" aria-pressed={!selectedScope} onClick={() => setScope('categories')}>按错判类别导出</button>
+      <button type="button" className="secondary compact" aria-pressed={selectedScope} onClick={() => setScope('selected')}>按列表勾选导出 ({selectedSampleIds.size})</button>
+    </div>
+    {selectedScope ? <div className="ai-eval-banner ai-eval-info">
+      <span>当前导出将按列表已勾选的 {selectedSampleIds.size} 条样本导出，并依据试算阈值 {formatThreshold(trialThreshold)} 划分归属文件夹；不会移动或修改原始文件。</span>
+      <button type="button" className="secondary compact" onClick={backToEval}>返回列表调整勾选</button>
+    </div> : <div className="ai-eval-banner ai-eval-info">
       <span>当前导出将依据试算阈值 {formatThreshold(trialThreshold)} 自动筛选错判样本，分类复制音频；不会移动或修改原始文件。</span>
       <button type="button" className="secondary compact" onClick={backToEval}>返回调整阈值</button>
-    </div>
-    {run && <div className="ai-eval-banner ai-eval-info" role="status">正在导出错误音频… {run.input.export_dir}</div>}
+    </div>}
+    {run && <div className="ai-eval-banner ai-eval-info" role="status">正在导出{run.input.sample_ids ? '已选' : '错误'}音频… {run.input.export_dir}</div>}
     {problem && <div className={`ai-eval-banner ${problem.unconfirmed ? 'ai-eval-warning' : 'ai-eval-error'}`} role="alert">
       <span>{problem.unconfirmed ? '导出启动未确认' : problem.resume ? '导出状态读取失败' : '导出失败'}：
         {problem.error.code && `${problem.error.code} · `}{problem.error.message}
@@ -231,17 +250,28 @@ export function AiDatasetExportView({ active, canEval, jobId, results, trialThre
     </section>}
     <div className="ai-eval-export-layout">
       <div className="ai-eval-box">
-        <div className="ai-eval-line"><h3>1. 选择要导出的错误 / 异常类别</h3><span className="ai-eval-badge">共 {preview.totalSamples} 个样本 · {preview.totalFiles} 个文件</span></div>
-        <div className="ai-eval-stack">{exportCategories.map(category => {
-          const { samples, files } = preview.categoryCounts[category];
-          const unavailable = excludeNotlabel !== false && category === 'NOTLABEL_as_NG';
-          return <label className="ai-eval-line ai-eval-export-category" key={category}>
-            <span className="ai-eval-inline"><input type="checkbox" checked={selectedCategories.includes(category)} disabled={locked || unavailable} onChange={e => {
-              setCategories(exportCategories.filter(item => item === category ? e.target.checked : selectedCategories.includes(item)));
-            }} />{categoryLabels[category]}</span><span className="ai-eval-badge">{unavailable
-              ? (excludeNotlabel === null ? '待恢复（暂不包含）' : '已排除（未推理）') : `${samples} 样本 / ${files} 文件`}</span>
-          </label>;
-        })}</div>
+        {selectedScope ? <>
+          <div className="ai-eval-line"><h3>1. 已勾选列表样本</h3><span className="ai-eval-badge">共 {selectedPreview.totalSamples} 个样本 · {selectedPreview.totalFiles} 个文件</span></div>
+          <div className="ai-eval-selected-summary">
+            {allExportOutcomes.map(outcome => {
+              const { samples, files } = selectedPreview.categoryCounts[outcome];
+              return samples > 0 && <span className="ai-eval-badge" key={outcome}>{outcome} · {samples} 样本 / {files} 文件</span>;
+            })}
+            <button type="button" className="secondary compact" disabled={locked || !selectedSampleIds.size} onClick={clearSampleSelection}>清空勾选</button>
+          </div>
+        </> : <>
+          <div className="ai-eval-line"><h3>1. 选择要导出的错误 / 异常类别</h3><span className="ai-eval-badge">共 {preview.totalSamples} 个样本 · {preview.totalFiles} 个文件</span></div>
+          <div className="ai-eval-stack">{exportCategories.map(category => {
+            const { samples, files } = preview.categoryCounts[category];
+            const unavailable = excludeNotlabel !== false && category === 'NOTLABEL_as_NG';
+            return <label className="ai-eval-line ai-eval-export-category" key={category}>
+              <span className="ai-eval-inline"><input type="checkbox" checked={selectedCategories.includes(category)} disabled={locked || unavailable} onChange={e => {
+                setCategories(exportCategories.filter(item => item === category ? e.target.checked : selectedCategories.includes(item)));
+              }} />{categoryLabels[category]}</span><span className="ai-eval-badge">{unavailable
+                ? (excludeNotlabel === null ? '待恢复（暂不包含）' : '已排除（未推理）') : `${samples} 样本 / ${files} 文件`}</span>
+            </label>;
+          })}</div>
+        </>}
         <div className="ai-eval-field">
           <h3><label htmlFor="ai-eval-export-dir">2. 导出目标文件夹</label></h3>
           <div className="ai-eval-inline ai-eval-folder"><input id="ai-eval-export-dir" aria-label="导出目标文件夹" type="text" value={directory}
@@ -261,10 +291,10 @@ export function AiDatasetExportView({ active, canEval, jobId, results, trialThre
       </div>
       <div className="ai-eval-box ai-eval-export-preview">
         <div className="ai-eval-line"><h3>导出目录结构实时预览</h3><span className="ai-eval-badge ai-eval-info">只读复制 · 不覆盖原文件</span></div>
-        <pre>{preview.tree}</pre>
+        <pre>{selectedScope ? selectedPreview.tree : preview.tree}</pre>
         <div className="ai-eval-pager">
           <button type="button" className="secondary compact" onClick={backToStft}>← 返回 STFT 查看样本</button>
-          <button type="button" className="primary compact" disabled={!canRun} onClick={start}>开始导出错误音频</button>
+          <button type="button" className="primary compact" disabled={!canRun} onClick={start}>{selectedScope ? '开始导出已选音频' : '开始导出错误音频'}</button>
         </div>
       </div>
     </div>

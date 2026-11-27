@@ -3,7 +3,8 @@ export type SampleStatus = 'pending' | 'failed' | 'ok';
 export type Prediction = 'PENDING' | 'FAILED' | 'OK' | 'NG';
 export const exportCategories = ['NG_to_OK', 'OK_to_NG', 'FAILED', 'NOTLABEL_as_NG'] as const;
 export type ExportCategory = typeof exportCategories[number];
-export type Outcome = ExportCategory | 'PENDING' | 'NOTLABEL_as_OK' | 'TP_OK' | 'TN_NG';
+export const allExportOutcomes = [...exportCategories, 'TP_OK', 'TN_NG', 'NOTLABEL_as_OK', 'PENDING'] as const;
+export type Outcome = typeof allExportOutcomes[number];
 export type ExportMode = 'raw_all_channels' | 'ai_selected_only';
 export type EvalFilter = 'misclassified' | 'fn' | 'fp' | 'notlabel' | 'failed' | 'tp_ok' | 'tn_ng' | 'all';
 export type EvalSort = 'severity' | 'score_asc' | 'score_desc' | 'name';
@@ -55,7 +56,7 @@ export type ExportErrorsResult = { export_id: string; export_dir: string } & (
   | { phase: 'running'; fatal_error: null }
   | { phase: 'failed' | 'cancelled'; fatal_error: EvalError }
   | { phase: 'completed'; fatal_error: null; exported_samples: number; copied_files: number;
-    category_counts: Partial<Record<ExportCategory, number>>; summary_csv_path: string | null; error_count: number }
+    category_counts: Partial<Record<Outcome, number>>; summary_csv_path: string | null; error_count: number }
 );
 export type PlaybackIdentity = { playback_id: string; job_id: string; sample_id: number; channel_index: number };
 export type PlaybackTiming = {
@@ -150,18 +151,26 @@ export function filterAndSortSamples(results: readonly EvalSampleResult[], thres
 }
 
 export function buildExportTreePreview(results: readonly EvalSampleResult[], threshold: number, categories: readonly ExportCategory[], mode: ExportMode, directory: string, summaryCsv: boolean) {
-  const categoryCounts = { NG_to_OK: { samples: 0, files: 0 }, OK_to_NG: { samples: 0, files: 0 }, FAILED: { samples: 0, files: 0 }, NOTLABEL_as_NG: { samples: 0, files: 0 } };
+  return exportTreePreview(results, threshold, exportCategories, categories, mode, directory, summaryCsv);
+}
+
+export function buildSelectedExportTreePreview(results: readonly EvalSampleResult[], selectedIds: ReadonlySet<number>, threshold: number, mode: ExportMode, directory: string, summaryCsv: boolean) {
+  return exportTreePreview(results.filter(row => selectedIds.has(row.sample_id)), threshold, allExportOutcomes, allExportOutcomes, mode, directory, summaryCsv);
+}
+
+function exportTreePreview<K extends Outcome>(results: readonly EvalSampleResult[], threshold: number, outcomes: readonly K[], categories: readonly K[], mode: ExportMode, directory: string, summaryCsv: boolean) {
+  const categoryCounts = Object.fromEntries(outcomes.map(outcome => [outcome, { samples: 0, files: 0 }])) as Record<K, { samples: number; files: number }>;
   for (const row of results) {
     const outcome = sampleOutcome(row, threshold);
     if (!(outcome in categoryCounts)) continue;
-    const category = categoryCounts[outcome as ExportCategory];
+    const category = categoryCounts[outcome as K];
     const mapped = row.channel_mapping.mapped_channels.length;
     category.samples++;
     category.files += mode === 'raw_all_channels' ? row.source_file_count : row.morphology === 'multi_channel_wav' ? Number(mapped > 0) : mapped;
   }
   let totalSamples = 0, totalFiles = 0;
   const lines: string[] = [];
-  for (const category of exportCategories) {
+  for (const category of outcomes) {
     const { samples, files } = categoryCounts[category];
     if (!categories.includes(category) || !samples) continue;
     totalSamples += samples;
