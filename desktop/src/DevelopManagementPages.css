@@ -301,7 +301,7 @@
 }
 .ai-eval-badge, .ai-eval-pills button, .ai-eval-pager, .ai-eval-table, .ai-eval-matrix,
 .ai-eval-stft-axis, .ai-eval-stft-readout { font-variant-numeric: tabular-nums; }
-.ai-eval-stack, .ai-eval-box { min-width: 0; display: grid; gap: 8px; }
+.ai-eval-stack, .ai-eval-box { min-width: 0; display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; }
 .ai-eval-box {
   padding: 10px 12px; background: var(--ind-surface); border: 1px solid var(--ind-border); border-radius: var(--ind-radius);
 }
@@ -317,7 +317,7 @@
 .ai-eval-folder input { flex: 1; }
 .ai-eval-summary {
   display: flex; align-items: center; flex-wrap: nowrap; gap: 10px; min-height: 26px;
-  border-top: 1px dashed var(--ind-border); padding-top: 7px;
+  min-width: 0; overflow: hidden; border-top: 1px dashed var(--ind-border); padding-top: 7px;
 }
 .ai-eval-options { display: inline-flex; flex-direction: row; align-items: center; gap: 14px; flex-shrink: 0; }
 .ai-eval-config-summary {
@@ -429,8 +429,8 @@ button.ai-eval-card:hover { border-color: var(--ind-accent); }
 .ai-eval-stft-stage { min-height: 360px; display: flex; flex-direction: column; }
 .ai-eval-stft-stage > .ai-eval-banner { margin: auto 0; }
 .ai-eval-stft-chart { border: 1px solid var(--ind-border); border-radius: var(--ind-radius); overflow: hidden; }
-.ai-eval-stft-plot { position: relative; overflow: hidden; }
-.ai-eval-stft-plot canvas { display: block; width: 100%; height: auto; cursor: crosshair; background: #10141d; }
+.ai-eval-stft-plot { position: relative; overflow: hidden; height: 300px; }
+.ai-eval-stft-plot canvas { display: block; width: 100%; height: 100%; cursor: crosshair; background: #10141d; }
 .ai-eval-stft-playhead { position: absolute; inset-block: 0; width: 2px; background: #49dcff; box-shadow: 0 0 2px #000; pointer-events: none; }
 .ai-eval-stft-axis, .ai-eval-stft-readout { padding: 4px 8px; font: 11px Consolas, monospace; background: var(--ind-surface-subtle); }
 .ai-eval-stft-readout { border-top: 1px solid var(--ind-border); flex-wrap: nowrap; min-height: 28px; }
@@ -452,5 +452,6 @@ button.ai-eval-card:hover { border-color: var(--ind-accent); }
   .ai-eval-threshold-values { flex-wrap: wrap; }
   .ai-eval-results-table-wrap { height: min(330px, 48vh); }
   .ai-eval-stft-queue { height: auto; max-height: 220px; }
-  .ai-eval-stft-stage { min-height: 260px; }
+  .ai-eval-stft-plot { height: 220px; }
+  .ai-eval-stft-stage { min-height: 280px; }
 }

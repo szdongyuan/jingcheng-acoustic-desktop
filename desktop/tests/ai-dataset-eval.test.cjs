@@ -191,8 +191,8 @@ test('workspace CSS normalizes controls and keeps scrolling and table geometry s
     style.textContent = css.slice(css.indexOf('/* Offline AI dataset evaluation */'));
     window.document.head.append(style);
     const rules = [...style.sheet.cssRules];
-    const expectStyle = (selector, property, expected) => {
-      const rule = rules.findLast(rule => rule.selectorText?.split(/,\s*/).includes(selector) && rule.style.getPropertyValue(property));
+    const expectStyle = (selector, property, expected, ruleList = rules) => {
+      const rule = ruleList.findLast(rule => rule.selectorText?.split(/,\s*/).includes(selector) && rule.style.getPropertyValue(property));
       assert.equal(rule?.style.getPropertyValue(property), expected, `${selector} needs ${property}: ${expected}`);
     };
     const scope = '.ai-eval-workspace';
@@ -213,7 +213,16 @@ test('workspace CSS normalizes controls and keeps scrolling and table geometry s
     }
     for (const table of ['.ai-eval-table', '.ai-eval-matrix']) expectStyle(table, 'table-layout', 'fixed');
     expectStyle('.ai-eval-results-table-wrap', 'height', '330px');
+    expectStyle('.ai-eval-box', 'grid-template-columns', 'minmax(0px, 1fr)');
+    expectStyle('.ai-eval-summary', 'min-width', '0px');
+    expectStyle('.ai-eval-summary', 'overflow', 'hidden');
     expectStyle('.ai-eval-stft-stage', 'min-height', '360px');
+    expectStyle('.ai-eval-stft-plot', 'height', '300px');
+    expectStyle('.ai-eval-stft-plot canvas', 'height', '100%');
+    const narrowLayout = rules.find(rule => rule.conditionText === '(max-width: 860px)');
+    assert.ok(narrowLayout, 'the compact STFT layout has an 860px breakpoint');
+    expectStyle('.ai-eval-stft-plot', 'height', '220px', [...narrowLayout.cssRules]);
+    expectStyle('.ai-eval-stft-stage', 'min-height', '280px', [...narrowLayout.cssRules]);
     expectStyle('.ai-eval-sub-tabs', 'min-height', '36px');
     expectStyle('.ai-eval-playback-pill .compact', 'height', '24px');
   } finally {
