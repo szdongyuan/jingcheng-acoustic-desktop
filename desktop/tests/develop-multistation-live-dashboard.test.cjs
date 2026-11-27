@@ -410,6 +410,64 @@ test('confirmed ConfigPage save supersedes a pre-save read with the same generat
   });
 });
 
+for (const confirmedFirst of [false, true]) {
+  test(`Test re-entry discards the refresh predating an off-Test layout readback ${confirmedFirst ? 'after an earlier confirmed save' : 'without a confirmed save'}`, async () => {
+    let savedLayout = single('station-1');
+    let revision = 1;
+    const snapshot = () => ({ config_id: one.config_id, revision: `r${revision}`, layout: savedLayout,
+      uses_default: false, vibration_channel: null, selected_channels: [1, 3] });
+    const session = appSession([one], { edit(method, params) {
+      if (method === 'config.dashboard_layout_status') return ok(snapshot());
+      assert.equal(method, 'config.update_dashboard_layout');
+      assert.equal(params.revision, `r${revision}`);
+      savedLayout = params.layout;
+      revision++;
+      // An uncertain write committed, but did not trigger onSaved.
+      return confirmedFirst && revision === 2 ? ok({ ...snapshot(), changed: true }) : failed('TIMEOUT');
+    } });
+    await session.mount(async ({ document: doc }) => {
+      async function addLayoutRow() {
+        await click(doc.querySelector('[data-testid="dashboard-layout-open"]'));
+        const dialog = doc.querySelector('[role="dialog"]');
+        await click(button(dialog, '添加行'));
+        await submit(button(dialog, '保存布局').closest('form'));
+        return dialog;
+      }
+      await login(doc);
+      await resolve(session.layouts[0], ok(wire(one)));
+      await go(doc, '配置');
+      await go(doc, '测试');
+      assert.equal(session.layouts.length, 2, 'first Test re-entry starts a refresh');
+      await go(doc, '配置');
+      if (confirmedFirst) {
+        await addLayoutRow();
+        await resolve(session.layouts[1], ok(wire(one)));
+        assert.equal(session.layouts.length, 3, 'confirmed save starts an off-Test refresh');
+      }
+      const obsolete = session.layouts.at(-1);
+      const beforeReadback = { ...savedLayout, panels: [panel('obsolete-before-readback', 'stft', 'selected_1')] };
+      const dialog = await addLayoutRow();
+      await click(button(dialog, '核对已保存布局'));
+      assert.match(dialog.textContent, /以下为当前已保存的结果展示布局/);
+      await click(button(dialog, '完成'));
+      assert.match(doc.querySelector('.develop-config-header-notices').textContent, /结果展示布局已核对/);
+
+      const previousCount = session.layouts.length;
+      await go(doc, '测试');
+      assert.deepEqual(ids(dashboard(doc)), ['station-1']);
+      assert.equal(session.layouts.length, previousCount, 'the stale request still owns the IPC slot');
+      await resolve(obsolete, ok(wire(one, beforeReadback)));
+      assert.deepEqual(ids(dashboard(doc)), ['station-1'], 'the obsolete reply cannot replace the retained grid');
+      assert.equal(session.layouts.length, previousCount + 1, 'a single fresh read follows the obsolete reply');
+      const fresh = session.layouts.at(-1);
+      assert.deepEqual(fresh.params, obsolete.params);
+      await resolve(fresh, ok(wire(one, savedLayout)));
+      assert.equal(dashboard(doc).querySelector('[data-layout-rows]').dataset.layoutRows, confirmedFirst ? '3' : '2');
+      assert.equal(session.layouts.length, previousCount + 1);
+    });
+  });
+}
+
 const historySelection = (config, n) => ({ runId: uuid(n), configId: config.config_id, causalRevision: historicalFixture.causal_revision,
   manualRevision: null, successfulAttemptId: historicalFixture.latest_successful_attempt_id });
 const historyEntry = expected => ({ run_id: expected.runId, config_id: expected.configId, accepted_at: '2026-11-24T01:00:00.000Z',

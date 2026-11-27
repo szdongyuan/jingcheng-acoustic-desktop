@@ -470,6 +470,7 @@ function App() {
     status: operationalStatus, configs: selectedConfigs, cache: dashboardCache,
     liveId: activeDevelopLive?.configId, historyId: appShownHistory?.configId,
     controlsEnabled: !!user && !loggingOut, captureBlocked: !!capture?.blocked, factoryLocked, visible: page === 'test',
+    configDialogOpen: page === 'configs' && configDialogActive,
   });
   useEffect(() => {
     if (!user || !databasePath) {
@@ -845,14 +846,14 @@ type StationDashboard = {
 type LayoutRead = Omit<StationDashboard, 'status'> & {
   status: Exclude<StationDashboard['status'], 'disabled'>;
   key: string; configId: string; generation?: string; priority: number;
-  invalidationToken: number; busyAttempts: number; retryTimer?: number;
+  invalidationToken: number; busyAttempts: number; retryTimer?: number; refreshAfterSave?: boolean;
   cache?: Map<string, DashboardPresentation>; notify: () => void;
 };
 
 // Pending entries belong to their selection owners; the transport slot survives
 // those owners and even a caller timeout, until the correlated backend settlement.
 const pendingLayouts = new Set<LayoutRead>();
-let layoutSlot: { token: number; latch: () => void } | null = null;
+let layoutSlot: { token: number; latch: () => void; attempts: Map<LayoutRead, number> } | null = null;
 let nextLayoutSettlement = 0;
 let unsubscribeLayoutEvents: (() => void) | undefined;
 let pumpScheduled = false;
@@ -866,6 +867,7 @@ function dequeueLayout(read: LayoutRead) {
 function resetLayoutRead(read: LayoutRead) {
   dequeueLayout(read);
   read.invalidationToken += 1;
+  read.refreshAfterSave = false;
   read.status = 'pending';
   read.error = null;
   read.busyAttempts = 0;
@@ -908,16 +910,16 @@ function scheduleLayoutReads() {
 }
 
 async function dispatchLayoutRead({ configId, generation }: LayoutRead, reads: LayoutRead[]) {
-  const attempts = reads.map(read => ({ read, token: read.invalidationToken }));
+  const attempts = new Map(reads.map(read => [read, read.invalidationToken]));
   const settlementToken = ++nextLayoutSettlement;
   // A resolved promise latches an early event as well as waking a late waiter.
-  const settled = new Promise<void>(latch => { layoutSlot = { token: settlementToken, latch }; });
+  const settled = new Promise<void>(latch => { layoutSlot = { token: settlementToken, latch, attempts }; });
   try {
     const reply = await invokeDashboardLayout('test.dashboard_layout', { config_id: configId,
       ...(generation ? { config_generation: generation } : {}) }, settlementToken);
     const timedOut = !reply.ok && reply.error.code === 'TIMEOUT';
     if (timedOut) await settled;
-    for (const { read, token } of attempts) {
+    for (const [read, token] of attempts) {
       // Membership is revoked on scope exit; invalidation keeps the entry
       // pending with a newer token until the occupied slot can be reused.
       if (!pendingLayouts.has(read) || token !== read.invalidationToken || timedOut) continue;
@@ -957,17 +959,19 @@ function layoutReadSupported(status: Status | null) {
   return status?.capabilities?.config_dashboard_layout_read === true || status?.capabilities?.config_dashboard_layout_edit === true;
 }
 
-function useStationDashboards({ status, configs, cache, liveId, historyId, controlsEnabled, captureBlocked, factoryLocked, visible }: {
+function useStationDashboards({ status, configs, cache, liveId, historyId, controlsEnabled, captureBlocked, factoryLocked, visible, configDialogOpen }: {
   status: Status | null; configs?: readonly TestConfigChoice[]; cache?: Map<string, DashboardPresentation>;
-  liveId?: string; historyId?: string; controlsEnabled: boolean; captureBlocked: boolean; factoryLocked: boolean; visible: boolean;
+  liveId?: string; historyId?: string; controlsEnabled: boolean; captureBlocked: boolean; factoryLocked: boolean;
+  visible: boolean; configDialogOpen?: boolean;
 }) {
   const develop = status?.database?.schema === 'develop';
   const path = status?.database?.path;
   const enabled = controlsEnabled && layoutReadSupported(status) && status?.database?.ready === true
     && (develop || (recordingIdle(status) && !captureBlocked && !factoryLocked));
   const retained = useMemo(() => new Map<string, LayoutRead>(), [cache]);
-  const wasVisible = useRef(visible);
-  const reentry = visible && !wasVisible.current;
+  const testActive = visible && enabled;
+  const wasTestActive = useRef(testActive);
+  const reentry = testActive && !wasTestActive.current;
   const [, setRevision] = useState(0);
   const notify = useCallback(() => setRevision(value => value + 1), []);
   const targets = useMemo(() => new Map((configs ?? []).filter(config => isFactoryConfigId(config.config_id)).map((config, index) => {
@@ -983,7 +987,7 @@ function useStationDashboards({ status, configs, cache, liveId, historyId, contr
     scheduleLayoutReads();
   }, [retained]);
   useLayoutEffect(() => {
-    wasVisible.current = visible;
+    wasTestActive.current = testActive;
     // Apply scope and priority at commit before releasing a slot to the queue.
     for (const [key, read] of retained) {
       if (targets.get(read.configId)?.key === key) continue;
@@ -998,14 +1002,23 @@ function useStationDashboards({ status, configs, cache, liveId, historyId, contr
         retained.set(target.key, read);
       }
       read.priority = target.priority;
-      if (!enabled) resetLayoutRead(read);
-      else {
-        if (reentry && read.status !== 'pending') resetLayoutRead(read);
-        if (read.status === 'pending') pendingLayouts.add(read);
+      const currentAttempt = layoutSlot?.attempts.get(read) === read.invalidationToken;
+      // A confirmed save's refresh is already fresh unless another edit was opened.
+      if (configDialogOpen) read.refreshAfterSave = false;
+      if (!enabled) {
+        if (read.status !== 'pending' || currentAttempt) resetLayoutRead(read);
+        else dequeueLayout(read);
+        continue;
       }
+      if (reentry) {
+        // A queued or already superseded read will dispatch with the latest token.
+        if (read.status !== 'pending' || (currentAttempt && !read.refreshAfterSave)) resetLayoutRead(read);
+        read.refreshAfterSave = false;
+      }
+      if (read.status === 'pending') pendingLayouts.add(read);
     }
     scheduleLayoutReads();
-  }, [retained, targets, enabled, visible, reentry, cache, notify]);
+  }, [retained, targets, enabled, testActive, reentry, cache, notify, configDialogOpen]);
 
   function resolveStationDashboard(configId: string | undefined): StationDashboard {
     const target = configId === undefined ? undefined : targets.get(configId);
@@ -1023,6 +1036,7 @@ function useStationDashboards({ status, configs, cache, liveId, historyId, contr
     const read = target && retained.get(target.key);
     if (!read) return;
     resetLayoutRead(read);
+    read.refreshAfterSave = true;
     if (enabled) pendingLayouts.add(read);
     read.notify();
     scheduleLayoutReads();

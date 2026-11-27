@@ -80,12 +80,13 @@ export class RustBackend {
   }
 
   invoke(method: string, params: unknown = {}, timeoutMs = this.timeoutMs, settlementToken?: number): Promise<unknown> {
+    // During clean exit stdin can close before the shutdown reply drains.
+    if (this.shuttingDown && method !== "system.shutdown") {
+      return Promise.reject(new BackendError("SHUTTING_DOWN", "后端正在安全关闭"));
+    }
     if (!this.child.stdin.writable) this.fail("后端输入连接已关闭");
     if (this.state === "failed" || this.state === "stopped") {
       return Promise.reject(new BackendError("BACKEND_UNAVAILABLE", this.failureMessage));
-    }
-    if (this.shuttingDown && method !== "system.shutdown") {
-      return Promise.reject(new BackendError("SHUTTING_DOWN", "后端正在安全关闭"));
     }
     if (typeof method !== "string" || !/^[a-zA-Z][a-zA-Z0-9_.-]{0,127}$/.test(method)) {
       return Promise.reject(new BackendError("INVALID_REQUEST", "无效的后端方法名称"));

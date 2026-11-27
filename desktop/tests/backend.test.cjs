@@ -317,6 +317,30 @@ test("shutdown requires an explicit positive acknowledgement", () => {
   }
 });
 
+test("an ordinary poll after stdin closes but before stream drainage cannot fail a clean shutdown", { timeout: 5000 }, async () => {
+  const backend = start();
+  try {
+    const child = backend.child;
+    let closed = false;
+    child.once('close', () => { closed = true; });
+    const poll = new Promise((resolve, reject) => child.once('exit', () => {
+      // ChildProcess destroys stdin before emitting exit, then emits close
+      // once the output streams drain. Invoke within that exact interval.
+      try {
+        assert.equal(closed, false);
+        assert.equal(child.stdin.destroyed, true);
+        assert.equal(child.stdin.writable, false);
+        resolve(backend.invoke('system.status'));
+      } catch (error) { reject(error); }
+    }));
+    const [request, shutdown] = await Promise.allSettled([poll, backend.shutdown(2000)]);
+    assert.equal(request.status, 'rejected');
+    assert.equal(request.reason.code, 'SHUTTING_DOWN');
+    assert.equal(request.reason.requestMayHaveBeenSent, false);
+    if (shutdown.status === 'rejected') throw shutdown.reason;
+  } finally { backend.stop(); }
+});
+
 test("shutdown is not accepted when the backend exits abnormally after acknowledgement", async () => {
   const backend = start({ args: [fixture, "crash_after_ack"] });
   try {
