@@ -57,7 +57,7 @@ const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{1
 const knownPhases = new Set<unknown>(['selected', 'saving', 'registered', 'uncertain', 'published_unregistered', 'staged_only', 'failed']);
 const formatDuration = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 6 });
 const mappingPageSize = 24;
-const readbackLockHint = 'PLC 检测连接待命中，已暂停核对导入状态；断开检测连接后可继续核对。';
+const readbackLockHint = 'PLC 已连接，已暂停核对导入状态；断开连接后可继续核对。';
 const pendingLabels: Record<Exclude<Phase, 'registered'>, string> = {
   selected: '尚未读到保存回执，请核对本次导入状态。',
   saving: '正在保存原 WAV…',

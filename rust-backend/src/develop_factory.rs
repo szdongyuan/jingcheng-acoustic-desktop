@@ -25,9 +25,7 @@ use crate::develop_resident_actor::{ResidentSource, MAX_RECORDINGS};
 use crate::develop_station_plan::{
     StationOutput, StationPlan, StationPlanSet, StationRunPlan, StationSelection,
 };
-use crate::develop_station_worker::{
-    ClearFinishWaitOnExit, StationError, StationObservation, StationWorker,
-};
+use crate::develop_station_worker::{StationError, StationObservation, StationWorker};
 use crate::develop_stream_generation;
 use crate::plc_transport::PlcTransport;
 use crate::runtime_resources::{Lease, RuntimeResources, Work};
@@ -293,16 +291,14 @@ impl PreparedArm {
             let feedback_state = Arc::new(std::sync::Mutex::new(StationFeedbackState {
                 journal,
                 pending: VecDeque::new(),
-                awaiting_finish_clear: None,
             }));
             let trigger_feedback = Arc::clone(&feedback_state);
             let poll_feedback = Arc::clone(&feedback_state);
             let trigger_plan = Arc::clone(&plan);
             let trigger_source = Arc::clone(&source);
             let trigger_goldens = golden_references.clone();
+            // Retain the worker status API, but the factory never waits for Finish.
             let waiting_finish_clear = Arc::new(AtomicBool::new(false));
-            let trigger_waiting = Arc::clone(&waiting_finish_clear);
-            let poll_waiting = Arc::clone(&waiting_finish_clear);
             let worker = StationWorker::spawn(
                 plc,
                 generation,
@@ -401,52 +397,16 @@ impl PreparedArm {
                     let mut state = trigger_feedback
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    if !wait_for_finish_clear_before_reset(
-                        &mut state.awaiting_finish_clear,
-                        io,
-                        stop,
-                        Duration::from_secs(5),
-                        &trigger_waiting,
-                    )? {
-                        return Ok(());
-                    }
                     let overlapped = !state.pending.is_empty();
-                    if let (Some(journal), Some(output)) =
-                        (state.journal.as_mut(), trigger_plan.output())
-                    {
-                        let mut detail = None;
-                        let reset = reader
-                            .tracker_mut()
-                            .try_reset(trigger.id, || {
-                                match send_reset(
-                                    journal, io, output,
-                                    (checkpoint.run_id(), checkpoint.source_evidence()),
-                                    trigger, stop,
-                                ) {
-                                    Ok(()) => ResetOutcome::Confirmed,
-                                    Err(error) => {
-                                        detail = Some(error);
-                                        ResetOutcome::OutcomeUnknown
-                                    }
-                                }
-                            })
-                            .map_err(|error| {
-                                StationError::Fault(format!("PLC 复位状态需核对 ({error:?})"))
-                            })?;
-                        if reset != ResetOutcome::Confirmed {
-                            return Err(StationError::Fault(
-                                detail.unwrap_or_else(|| "PLC 复位结果待核对".into()),
-                            ));
-                        }
-                        // send_reset verified Start low before confirming its
-                        // journal receipt. A PLC can raise the next Start as
-                        // it clears Finish, before the first normal poll.
-                        reader
-                            .tracker_mut()
-                            .confirm_reset_low(trigger.id)
-                            .map_err(|error| {
-                                StationError::Fault(format!("无法登记 PLC 启动位复位 ({error:?})"))
-                            })?;
+                    if acknowledge_trigger(
+                        &mut state,
+                        io,
+                        reader,
+                        trigger,
+                        checkpoint,
+                        trigger_plan.output(),
+                        stop,
+                    )? {
                         if let Some(final_plan) = final_plan {
                             state.pending.push_back(PendingResult::new(
                                 PendingMeta {
@@ -458,13 +418,6 @@ impl PreparedArm {
                                 overlapped,
                             ));
                         }
-                    } else {
-                        reader
-                            .tracker_mut()
-                            .accept_without_reset(trigger.id)
-                            .map_err(|error| {
-                                StationError::Fault(format!("无法登记只读 PLC 启动 ({error:?})"))
-                            })?;
                     }
                     Ok(())
                 },
@@ -472,7 +425,7 @@ impl PreparedArm {
                     let mut state = poll_feedback
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    drain_pending_results(&mut state, io, stop, &poll_resources, &poll_waiting, &run_db)
+                    drain_pending_results(&mut state, io, stop, &poll_resources, &run_db)
                 },
             )
             .map_err(|detail| ("FACTORY_WORKER", detail))?;
@@ -536,20 +489,66 @@ fn wait_for_checkpoint<'a>(
     Ok(None)
 }
 
+// Returns true when a write-enabled station reset Start and expects a result.
+fn acknowledge_trigger(
+    state: &mut StationFeedbackState,
+    io: &mut impl PlcTransport,
+    reader: &mut TriggerReader,
+    trigger: DetectedTrigger,
+    checkpoint: &PlcCaptureCheckpoint,
+    output: Option<&StationOutput>,
+    stop: &AtomicBool,
+) -> std::result::Result<bool, StationError> {
+    let (Some(journal), Some(output)) = (state.journal.as_mut(), output) else {
+        reader
+            .tracker_mut()
+            .accept_without_reset(trigger.id)
+            .map_err(|error| StationError::Fault(format!("无法登记只读 PLC 启动 ({error:?})")))?;
+        return Ok(false);
+    };
+    let mut detail = None;
+    let reset = reader
+        .tracker_mut()
+        .try_reset(trigger.id, || {
+            match send_reset(
+                journal,
+                io,
+                output,
+                (checkpoint.run_id(), checkpoint.source_evidence()),
+                trigger,
+                stop,
+            ) {
+                Ok(()) => ResetOutcome::Confirmed,
+                Err(error) => {
+                    detail = Some(error);
+                    ResetOutcome::OutcomeUnknown
+                }
+            }
+        })
+        .map_err(|error| StationError::Fault(format!("PLC 复位状态需核对 ({error:?})")))?;
+    if reset != ResetOutcome::Confirmed {
+        return Err(StationError::Fault(
+            detail.unwrap_or_else(|| "PLC 复位结果待核对".into()),
+        ));
+    }
+    // send_reset verified Start low before confirming its journal receipt.
+    // The PLC may raise the next Start before the first normal poll.
+    reader
+        .tracker_mut()
+        .confirm_reset_low(trigger.id)
+        .map_err(|error| StationError::Fault(format!("无法登记 PLC 启动位复位 ({error:?})")))?;
+    Ok(true)
+}
+
 fn drain_pending_results<T: PlcTransport>(
     state: &mut StationFeedbackState,
     io: &mut T,
     stop: &Arc<AtomicBool>,
     resources: &RuntimeResources,
-    waiting_finish_clear: &AtomicBool,
     run_db: &Path,
 ) -> std::result::Result<(), StationError> {
-    let StationFeedbackState {
-        journal,
-        pending,
-        awaiting_finish_clear,
-    } = state;
-    drain_pending_results_with(pending, awaiting_finish_clear, io, stop, waiting_finish_clear, |item, completion, io| {
+    let StationFeedbackState { journal, pending } = state;
+    drain_pending_results_with(pending, io, stop, |item, completion, io| {
         let Some(journal) = journal.as_mut() else {
             return Err(StationError::Fault("PLC 写入回执通道缺失".into()));
         };
@@ -559,7 +558,7 @@ fn drain_pending_results<T: PlcTransport>(
         let Some(checkpoint) = item.meta.checkpoint.get() else {
             return Err(StationError::Fault("PLC 持久回执缺失".into()));
         };
-        let result = confirm_result(
+        Ok(confirm_result(
             journal,
             io,
             output,
@@ -570,127 +569,55 @@ fn drain_pending_results<T: PlcTransport>(
             stop,
             resources,
             run_db,
-        );
-        Ok((result, output.plan().expected_after_completion()[0]))
+        ))
     })
 }
 
 fn drain_pending_results_with<T: PlcTransport, M>(
     pending: &mut VecDeque<PendingResult<M>>,
-    awaiting_finish_clear: &mut Option<ExpectedBit>,
     io: &mut T,
-    stop: &Arc<AtomicBool>,
-    waiting_finish_clear: &AtomicBool,
+    stop: &AtomicBool,
     mut commit: impl FnMut(
         &PendingResult<M>,
         &StationCompletion,
         &mut T,
-    ) -> std::result::Result<(std::result::Result<(), StationError>, ExpectedBit), StationError>,
+    ) -> std::result::Result<std::result::Result<(), StationError>, StationError>,
 ) -> std::result::Result<(), StationError> {
-    loop {
-        if stop.load(Ordering::Acquire) {
-            return Ok(());
-        }
-        let blocked = finish_still_high(awaiting_finish_clear, io)?;
-        let readiness = pending
-            .front_mut()
-            .map(PendingResult::stage_completion)
-            .transpose();
-        waiting_finish_clear.store(
-            blocked && matches!(readiness, Ok(Some(()))),
-            Ordering::Release,
-        );
-        if blocked {
-            return Ok(());
-        }
-        match readiness {
-            Ok(Some(())) => {}
-            Ok(None) | Err(TryRecvError::Empty) => return Ok(()),
+    while !stop.load(Ordering::Acquire) {
+        let Some(head) = pending.front() else {
+            break;
+        };
+        let completion = match head.receiver.try_recv() {
+            Ok(completion) => completion,
+            Err(TryRecvError::Empty) => break,
             Err(TryRecvError::Disconnected) => {
                 return Err(StationError::Fault(
                     "等待 PLC 结果时分析调度通道已关闭".into(),
                 ));
             }
-        }
-        let mut item = pending.pop_front().expect("front pending item");
-        let completion = item.ready.take().expect("staged front completion");
-        let (result, finish_bit) = commit(&item, &completion, io)?;
+        };
+        let item = pending.pop_front().expect("front pending item");
+        // Only a result-commit outcome gets a receipt; setup faults go to the worker.
+        let result = commit(&item, &completion, io)?;
         let receipt = result.as_ref().map(|_| ()).map_err(|error| match error {
             StationError::Disconnected(detail) | StationError::Fault(detail) => detail.clone(),
         });
         let _ = completion.receipt.try_send(receipt);
         result?;
-        *awaiting_finish_clear = Some(finish_bit);
     }
-}
-
-fn wait_for_finish_clear_before_reset<T: PlcTransport>(
-    awaiting_finish_clear: &mut Option<ExpectedBit>,
-    io: &mut T,
-    stop: &AtomicBool,
-    timeout: Duration,
-    waiting_finish_clear: &AtomicBool,
-) -> std::result::Result<bool, StationError> {
-    let _clear_wait = ClearFinishWaitOnExit(waiting_finish_clear);
-    let Some(finish) = *awaiting_finish_clear else {
-        return Ok(true);
-    };
-    let deadline = Instant::now() + timeout;
-    let timed_out = || StationError::Fault("等待 PLC 复位完成位超时，保留本次启动信号".into());
-    loop {
-        if stop.load(Ordering::Acquire) {
-            return Ok(false);
-        }
-        if Instant::now() >= deadline {
-            return Err(timed_out());
-        }
-        let still_high = read_finish_high(finish, io)?;
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return Err(timed_out());
-        }
-        if !still_high {
-            *awaiting_finish_clear = None;
-            return Ok(true);
-        }
-        waiting_finish_clear.store(true, Ordering::Release);
-        thread::park_timeout(remaining.min(Duration::from_millis(5)));
-    }
-}
-
-fn finish_still_high(
-    awaiting_finish_clear: &mut Option<ExpectedBit>,
-    io: &mut impl PlcTransport,
-) -> std::result::Result<bool, StationError> {
-    let Some(finish) = *awaiting_finish_clear else {
-        return Ok(false);
-    };
-    let high = read_finish_high(finish, io)?;
-    if !high {
-        *awaiting_finish_clear = None;
-    }
-    Ok(high)
-}
-
-fn read_finish_high(finish: ExpectedBit, io: &mut impl PlcTransport) -> std::result::Result<bool, StationError> {
-    let bytes = io
-        .read_bytes(finish.db, finish.byte, 1)
-        .map_err(StationError::Disconnected)?;
-    let [value] = bytes.as_slice() else {
-        return Err(StationError::Disconnected("PLC 完成位读回长度不一致".into()));
-    };
-    Ok(*value & (1 << finish.bit) != 0)
+    Ok(())
 }
 
 fn before_writes_bits(
     plan: &crate::develop_plc_output_plan::FrozenPlcOutput,
     overlapped: bool,
 ) -> Vec<ExpectedBit> {
-    let expected = plan.expected_after_reset();
+    // Finish is a notification, not a PLC readiness signal. An earlier
+    // overlapping result can also have cleared Testing already.
     if overlapped {
-        vec![expected[2].clone()]
+        Vec::new()
     } else {
-        vec![expected[1].clone(), expected[2].clone()]
+        vec![plan.expected_after_reset()[1]]
     }
 }
 
@@ -940,7 +867,6 @@ struct PendingMeta {
 struct PendingResult<M = PendingMeta> {
     meta: M,
     receiver: Receiver<StationCompletion>,
-    ready: Option<StationCompletion>,
     overlapped: bool,
 }
 
@@ -949,25 +875,14 @@ impl<M> PendingResult<M> {
         Self {
             meta,
             receiver,
-            ready: None,
             overlapped,
         }
     }
-
-    // try_recv consumes a completion, so retain it at the FIFO head until
-    // the PLC acknowledges the previous result.
-    fn stage_completion(&mut self) -> std::result::Result<(), TryRecvError> {
-        if self.ready.is_none() {
-            self.ready = Some(self.receiver.try_recv()?);
-        }
-        Ok(())
-    }
 }
 
-struct StationFeedbackState<M = PendingMeta> {
+struct StationFeedbackState {
     journal: Option<PlcEffectJournal>,
-    pending: VecDeque<PendingResult<M>>,
-    awaiting_finish_clear: Option<ExpectedBit>,
+    pending: VecDeque<PendingResult>,
 }
 
 impl ActiveArm {
@@ -1411,14 +1326,6 @@ mod tests {
         db_bytes: BTreeMap<u32, u8>,
     }
 
-    impl MockOverlapIo {
-        fn write_byte_finish_testing(&mut self, _db: u16, byte: u32, finish_b: u8) {
-            let cur = self.db_bytes.entry(byte).or_insert(0);
-            *cur |= 1 << finish_b;
-            *cur &= !(1 << 1);
-        }
-    }
-
     impl PlcTransport for MockOverlapIo {
         fn read_bytes(&mut self, _db: u16, start: u32, len: usize) -> std::result::Result<Vec<u8>, String> {
             Ok((start..start + len as u32)
@@ -1621,22 +1528,20 @@ mod tests {
     }
 
     #[test]
-    fn overlapped_fifo_poll_waits_for_finish_clear_and_relaxes_testing_bit() {
+    fn overlapped_fifo_commits_in_order_without_waiting_for_finish_clear() {
         let output_plan = fixture_output_plan();
 
         let finish_bit = output_plan.expected_after_completion()[0];
-        let mut state: StationFeedbackState<&'static str> = StationFeedbackState {
-            journal: None,
-            pending: VecDeque::new(),
-            awaiting_finish_clear: None,
-        };
+        let testing_bit = output_plan.expected_after_completion()[1];
         let (tx1, rx1) = mpsc::sync_channel(1);
         let (tx2, rx2) = mpsc::sync_channel(1);
-        state.pending.push_back(PendingResult::new("run-1", rx1, false));
-        state.pending.push_back(PendingResult::new("run-2", rx2, true));
+        let mut pending = VecDeque::from([
+            PendingResult::new("run-1", rx1, false),
+            PendingResult::new("run-2", rx2, true),
+        ]);
 
         let (r2_tx, r2_rx) = mpsc::sync_channel(1);
-        // Send run-2 BEFORE run-1 to verify strict FIFO queue ordering!
+        // Run-2 finishes analysis first, but must not pass the FIFO head.
         tx2.send(StationCompletion {
             run_id: "run-2".into(),
             audio_id: "a2".into(),
@@ -1647,25 +1552,31 @@ mod tests {
 
         // After Reset 1 & Reset 2: Start=0, Testing=1 (bit 1), Finish=0
         let mut io = MockOverlapIo { db_bytes: [(0, 0b0000_0010)].into() };
-        let stop = Arc::new(AtomicBool::new(false));
+        let stop = AtomicBool::new(false);
         let mut committed = Vec::new();
-        let waiting = AtomicBool::new(false);
-        let run_poll = |state: &mut StationFeedbackState<&'static str>, io: &mut MockOverlapIo, committed: &mut Vec<String>| {
-            let StationFeedbackState { pending, awaiting_finish_clear, .. } = state;
-            drain_pending_results_with(pending, awaiting_finish_clear, io, &stop, &waiting, |item, completion, io| {
-                assert!(!waiting.load(Ordering::Acquire), "Finish wait must clear before writing");
-                let bits = before_writes_bits(&output_plan, item.overlapped);
-                verify_bits(io, &bits).map_err(StationError::Fault)?;
-                committed.push(format!("{}:{}", item.meta, completion.run_id));
-                // Write Finish=1 (bit 2), Testing=0 (clear bit 1)
-                io.write_byte_finish_testing(finish_bit.db, finish_bit.byte, finish_bit.bit);
-                Ok((Ok(()), finish_bit))
+        let run_poll = |pending: &mut VecDeque<_>, io: &mut MockOverlapIo, committed: &mut Vec<_>| {
+            drain_pending_results_with(pending, io, &stop, |item, completion, io| {
+                if item.overlapped {
+                    assert_eq!(
+                        io.db_bytes[&0] & 0b110,
+                        0b100,
+                        "Finish remains high and Testing low from run-1"
+                    );
+                }
+                verify_bits(io, &before_writes_bits(&output_plan, item.overlapped))
+                    .map_err(StationError::Fault)?;
+                assert_eq!(item.meta, completion.run_id);
+                committed.push(item.meta);
+                for bit in [finish_bit, testing_bit] {
+                    io.write_bit(bit.db, bit.byte, bit.bit, bit.value).unwrap();
+                }
+                Ok(Ok(()))
             })
         };
 
-        // Neither run-2 nor anything commits while run-1 is still pending.
-        run_poll(&mut state, &mut io, &mut committed).unwrap();
+        run_poll(&mut pending, &mut io, &mut committed).unwrap();
         assert!(committed.is_empty());
+        assert!(matches!(r2_rx.try_recv(), Err(TryRecvError::Empty)));
 
         let (r1_tx, r1_rx) = mpsc::sync_channel(1);
         tx1.send(StationCompletion {
@@ -1676,196 +1587,154 @@ mod tests {
             receipt: r1_tx,
         }).unwrap();
 
-        // Poll commits run-1, sets Finish=1 and Testing=0, then pauses non-blockingly for Finish==0.
-        run_poll(&mut state, &mut io, &mut committed).unwrap();
-        assert!(waiting.load(Ordering::Acquire));
-        assert_eq!(committed, vec!["run-1:run-1"]);
+        // A single poll commits both ready results without any PLC clear between them.
+        // Start can also rise asynchronously before ResultCommit.
+        io.write_bit(7, 0, 0, true).unwrap();
+        run_poll(&mut pending, &mut io, &mut committed).unwrap();
+        assert_eq!(committed, ["run-1", "run-2"]);
         assert!(r1_rx.try_recv().unwrap().is_ok());
-        assert!(state.awaiting_finish_clear.is_some());
-        assert!(r2_rx.try_recv().is_err());
-
-        // While Finish is still 1 on PLC, polling remains non-blocking and does NOT start run-2.
-        run_poll(&mut state, &mut io, &mut committed).unwrap();
-        assert!(waiting.load(Ordering::Acquire));
-        assert_eq!(committed, vec!["run-1:run-1"]);
-
-        // PLC clears Finish=0 while Testing stays 0; run-2 (overlapped=true) relaxes Testing=1 and commits!
-        io.write_bit(finish_bit.db, finish_bit.byte, finish_bit.bit, false).unwrap();
-        assert_eq!(before_writes_bits(&output_plan, false).len(), 2);
-        assert_eq!(before_writes_bits(&output_plan, true).len(), 1);
-        // Simulate asynchronous Start=true for a subsequent cycle raised before ResultCommit.
-        io.write_bit(0, 0, 0, true).unwrap();
-        assert!(verify_bits(&mut io, &before_writes_bits(&output_plan, true)).is_ok());
-        run_poll(&mut state, &mut io, &mut committed).unwrap();
-        assert!(!waiting.load(Ordering::Acquire));
-        assert_eq!(committed, vec!["run-1:run-1", "run-2:run-2"]);
         assert!(r2_rx.try_recv().unwrap().is_ok());
-        assert!(state.pending.is_empty());
+        assert!(pending.is_empty());
         assert!(verify_bits(&mut io, &output_plan.expected_after_completion()).is_ok());
-        // Fast PLC acknowledging Finish=0 right after completion (while Start=true & Testing=false) still passes AfterReadback.
+
+        assert_eq!(
+            before_writes_bits(&output_plan, false),
+            [output_plan.expected_after_reset()[1]]
+        );
+        assert!(before_writes_bits(&output_plan, true).is_empty());
+        // A fast PLC may clear Finish right after completion while Start is high.
         io.write_bit(finish_bit.db, finish_bit.byte, finish_bit.bit, false).unwrap();
         assert!(verify_bits(&mut io, &output_plan.expected_after_completion()[1..]).is_ok());
-        // Non-overlapped BeforeWrites also allows async Start=true while enforcing Testing=1 & Finish=0.
-        io.write_bit(0, 0, 1, true).unwrap();
-        assert!(verify_bits(&mut io, &before_writes_bits(&output_plan, false)).is_ok());
     }
 
     #[test]
-    fn finish_high_does_not_report_waiting_until_analysis_head_is_ready() {
-        let finish = fixture_output_plan().expected_after_completion()[0];
-        let mut awaiting_finish_clear = Some(finish);
-        let mut io = MockOverlapIo { db_bytes: [(0, 0b0000_0100)].into() };
+    fn three_plc_cycles_confirm_readback_without_clearing_finish() {
+        use crate::develop_capture_rpc::{
+            tests::plc_capture_fixture, RunWriterConclusion, RunWriterSettlement,
+        };
+        use crate::develop_plc_contracts::tests::protocol_fixture;
+        use jingchen_backend::{audio_generation::ActiveAudioGeneration, qpc_alignment::QpcClock};
+
+        let data = tempfile::tempdir().unwrap();
+        let run_db = data.path().join("run_v2.db");
+        crate::develop_capture_store::ensure_initialized(&run_db).unwrap();
+        let conn = protocol_fixture(data.path(), &[(1, 11, 7)]);
+        conn.execute_batch(
+            "UPDATE plc_field_offset_table SET sn_code_offset='16.0', res_finish_signal_offset='8.1',
+                 res_spl_offset='136', res_ai_score_offset='140';
+             ALTER TABLE channel_config_table ADD stft_score_enabled INTEGER NOT NULL DEFAULT 0;
+             ALTER TABLE channel_config_table ADD spl_average_lower_enabled INTEGER NOT NULL DEFAULT 1;
+             ALTER TABLE channel_config_table ADD spl_average_lower_limit REAL NOT NULL DEFAULT 40.0;
+             UPDATE managed_audio_input_table SET calibration_json=json_set(calibration_json,
+                 '$.channels[0].correction_db', 94.0, '$.channels[1].correction_db', 94.0);
+             ALTER TABLE test_config_ai_binding_table ADD enabled INTEGER;
+             ALTER TABLE test_config_ai_binding_table ADD toolchain_id TEXT;
+             ALTER TABLE test_config_ai_binding_table ADD timeout_ms INTEGER;",
+        ).unwrap();
+        let plans = StationPlanSet::load(&conn, &data.path().join("develop_cpal_bindings.db"), &[StationSelection {
+            config_id: 1, expected_generation: Some(None), output_contract: Some(loopback_output_contract()),
+        }]).unwrap();
+        let plan = Arc::new(plans.into_stations().remove(0));
+        let output = plan.output().unwrap();
+        let mut state = StationFeedbackState {
+            journal: Some(PlcEffectJournal::initialize(data.path()).unwrap()),
+            pending: VecDeque::new(),
+        };
+        let effects_db = Connection::open_with_flags(
+            data.path().join("develop_plc_effects.db"), OpenFlags::SQLITE_OPEN_READ_ONLY,
+        ).unwrap();
+        let mut io = MockOverlapIo {
+            db_bytes: [(0, 0), (8, 0), (16, 15), (17, 1), (18, b'A'), (40, 36), (112, 15)].into(),
+        };
         let stop = Arc::new(AtomicBool::new(false));
-        let waiting = AtomicBool::new(false);
-        let (analysis, receiver) = mpsc::sync_channel(1);
-        let mut pending = VecDeque::from([PendingResult::new((), receiver, false)]);
-        let mut poll = |pending: &mut VecDeque<_>| {
-            drain_pending_results_with(pending, &mut awaiting_finish_clear, &mut io, &stop,
-                &waiting, |_, _, _| panic!("cannot commit with Finish high")).unwrap();
-        };
-        poll(&mut pending);
-        assert!(!waiting.load(Ordering::Acquire));
+        let clock = QpcClock::new().unwrap();
+        let audio = ActiveAudioGeneration::new(0);
+        let generation = NonZeroU64::new(1).unwrap();
+        audio.publish(generation).unwrap();
+        let mut reader = TriggerReader::new(plan.plc().clone(), 1).unwrap();
+        reader.poll_start(&mut io, &audio, &clock).unwrap();
+        let resources = Arc::new(RuntimeResources::default());
+        let mut gate = DeviceWriteGate::new().unwrap();
+        gate.revoke_session().unwrap();
+        let gate = Arc::new(Mutex::new(gate));
+        let mut analysis = AnalysisJobs::default();
 
-        let (receipt, received) = mpsc::sync_channel(1);
-        analysis.send(StationCompletion {
-            run_id: "run".into(), audio_id: "a".into(), attempt_id: "t".into(),
-            causal_revision: 1, receipt,
-        }).unwrap();
-        poll(&mut pending);
-        assert!(waiting.load(Ordering::Acquire));
-        assert_eq!(pending.len(), 1);
-        assert!(matches!(received.try_recv(), Err(mpsc::TryRecvError::Empty)));
-    }
+        for cycle in 1..=3 {
+            // The simulator raises Start but never clears Finish after cycle 1.
+            io.write_bit(7, 0, 2, true).unwrap();
+            let start = reader.poll_start(&mut io, &audio, &clock).unwrap();
+            let Observation::Detected(trigger) = start.observation else {
+                panic!("cycle {cycle}: expected a fresh Start edge");
+            };
+            assert_eq!(trigger.id.sequence, cycle);
+            reader.tracker_mut().submit(trigger.id, |_| Submission::Submitted).unwrap();
+            let order = read_trigger_workorder(&mut reader, &mut io, &plan, trigger.id).unwrap();
+            let station = Arc::new(plan.with_workorder(&reader, &start, &order, generation).unwrap());
+            let run_id = new_uuid().unwrap();
+            let (mut writer, checkpoint) = plc_capture_fixture(data.path(), &station, run_id.clone(), cycle * 48_000);
+            reader.tracker_mut().resolve(trigger.id, Resolution::Accepted).unwrap();
+            assert!(acknowledge_trigger(
+                &mut state, &mut io, &mut reader, trigger, &checkpoint, Some(output), &stop,
+            ).unwrap_or_else(|error| panic!("cycle {cycle} reset: {error:?}")));
+            assert_eq!(io.db_bytes[&0] & 0b1100, 0b1000, "cycle {cycle}: Start low, Testing high");
+            assert_eq!(io.db_bytes[&8] & 0b10 != 0, cycle > 1, "reset must not change Finish");
+            assert!(reader.tracker().fault().is_none());
 
-    struct SequenceReadIo<'a> {
-        finish_reads: usize,
-        inner: MockOverlapIo,
-        waiting_finish_clear: &'a AtomicBool,
-    }
-
-    impl PlcTransport for SequenceReadIo<'_> {
-        fn read_bytes(&mut self, db: u16, start: u32, len: usize) -> std::result::Result<Vec<u8>, String> {
-            let mut bytes = self.inner.read_bytes(db, start, len)?;
-            if db == 7 && start == 0 && len == 1 {
-                assert_eq!(
-                    self.waiting_finish_clear.load(Ordering::Acquire),
-                    matches!(self.finish_reads, 1 | 2),
-                );
-                self.finish_reads += 1;
-                if self.finish_reads >= 3 {
-                    let _ = self.inner.write_bit(db, 0, 2, false);
-                    bytes = self.inner.read_bytes(db, start, len)?;
+            let RunWriterSettlement::Saved { audio_id, journal_warning: None } =
+                writer.finish(RunWriterConclusion::Complete).unwrap() else { panic!("capture not saved") };
+            drop(writer);
+            let (send, receiver) = mpsc::sync_channel(1);
+            state.pending.push_back(PendingResult::new(PendingMeta {
+                plan: Arc::clone(&plan), station, checkpoint: Arc::new(OnceLock::from(checkpoint)),
+            }, receiver, false));
+            let params = serde_json::json!({"run_id":run_id,"audio_id":audio_id});
+            analysis.start(AnalysisInputPaths { configuration: &run_db, runs: &run_db },
+                &params, 1, Arc::clone(&gate), &resources, AnalysisMode::Factory).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let completed = loop {
+                let status = analysis.status_for_run(1, &params["run_id"], &params["audio_id"]).unwrap();
+                if status["phase"] == "succeeded" && analysis.finished() {
+                    break status;
                 }
-            }
-            Ok(bytes)
+                assert!(Instant::now() < deadline && !matches!(status["phase"].as_str(),
+                    Some("failed" | "no_result" | "commit_pending")), "cycle {cycle}: {status}");
+                thread::sleep(Duration::from_millis(5));
+            };
+            assert_eq!(completed["judgment"], "PASS");
+            let (receipt, received) = mpsc::sync_channel(1);
+            send.send(StationCompletion {
+                run_id: run_id.clone(), audio_id,
+                attempt_id: completed["attempt_id"].as_str().unwrap().into(),
+                causal_revision: completed["causal_revision"].as_str().unwrap().parse().unwrap(),
+                receipt,
+            }).unwrap();
+            // Replace previous payload values so each cycle must actually rewrite them.
+            io.write_bytes(7, 104, &[0xff; 2]).unwrap();
+            io.write_bit(7, 0, 5, false).unwrap();
+            io.write_bytes(7, 132, &[0; 12]).unwrap();
+            drain_pending_results(&mut state, &mut io, &stop, &resources, &run_db)
+                .unwrap_or_else(|error| panic!("cycle {cycle} result: {error:?}"));
+            // No second poll or PLC acknowledgement is needed to complete the run.
+            assert_eq!(
+                received.try_recv().expect("ready result must commit on first poll"),
+                Ok(())
+            );
+            assert!(state.pending.is_empty());
+            assert_eq!(io.db_bytes[&0] & 0b101100, 0b100000, "Result high, Start and Testing low");
+            assert_eq!(io.db_bytes[&8] & 0b10, 0b10, "Finish high");
+            assert_eq!(io.read_bytes(7, 104, 2).unwrap(), 0_i16.to_be_bytes());
+            assert_eq!(io.read_bytes(7, 132, 4).unwrap(), (-1.0_f32).to_be_bytes());
+            let spl = f32::from_be_bytes(io.read_bytes(7, 136, 4).unwrap().try_into().unwrap());
+            assert!(spl.is_finite() && spl > 0.0, "cycle {cycle} SPL: {spl}");
+            assert_eq!(io.read_bytes(7, 140, 4).unwrap(), (-1.0_f32).to_be_bytes());
+            // Receipt kind 1 is ConfirmedReadback, for both Reset and ResultCommit.
+            let confirmed: i64 = effects_db.query_row(
+                "SELECT COUNT(DISTINCT a.kind) FROM main.plc_attempt a JOIN main.plc_receipt r ON r.token=a.token
+                 WHERE a.run_id=?1 AND a.kind IN (1, 2) AND r.kind=1", [&run_id], |row| row.get(0),
+            ).unwrap();
+            assert_eq!(confirmed, 2, "cycle {cycle}: missing confirmed reset or completion");
+            assert!(!state.journal.as_ref().unwrap().has_any_unresolved().unwrap());
         }
-        fn write_bytes(&mut self, db: u16, start: u32, data: &[u8]) -> std::result::Result<(), String> {
-            self.inner.write_bytes(db, start, data)
-        }
-        fn write_bit(&mut self, db: u16, start: u32, bit: u8, value: bool) -> std::result::Result<(), String> {
-            self.inner.write_bit(db, start, bit, value)
-        }
-    }
-
-    #[test]
-    fn finish_high_at_deadline_prevents_reset_and_preserves_start() {
-        let plan = fixture_output_plan();
-        let original = [(0, 0b0000_0101)].into(); // Start=1, Testing=0, Finish=1
-        let mut io = MockOverlapIo { db_bytes: original };
-        let finish = plan.expected_after_completion()[0];
-        let mut awaiting = Some(finish);
-        let waiting = AtomicBool::new(false);
-        let result = wait_for_finish_clear_before_reset(
-            &mut awaiting, &mut io, &AtomicBool::new(false), Duration::from_millis(10), &waiting,
-        );
-        // Exercise the same readiness gate as the station reset path.
-        if matches!(result, Ok(true)) {
-            io.write_bit(7, 0, 1, true).unwrap();
-            io.write_bit(7, 0, 0, false).unwrap();
-        }
-        assert_eq!(io.db_bytes[&0], 0b0000_0101, "Start must remain high");
-        assert!(matches!(result, Err(StationError::Fault(detail)) if detail == "等待 PLC 复位完成位超时，保留本次启动信号"));
-        assert_eq!(awaiting, Some(finish));
-        assert!(!waiting.load(Ordering::Acquire));
-    }
-
-    #[test]
-    fn finish_low_arriving_after_deadline_prevents_reset_and_preserves_start() {
-        struct DelayedFinishIo {
-            inner: MockOverlapIo,
-            delay: Duration,
-            reads: usize,
-            writes: usize,
-        }
-
-        impl PlcTransport for DelayedFinishIo {
-            fn read_bytes(&mut self, db: u16, byte: u32, len: usize) -> std::result::Result<Vec<u8>, String> {
-                assert_eq!((db, byte, len), (7, 0, 1));
-                self.reads += 1;
-                thread::sleep(self.delay);
-                // The PLC clears Finish while the host is waiting for the read.
-                *self.inner.db_bytes.get_mut(&byte).unwrap() &= !(1 << 2);
-                self.inner.read_bytes(db, byte, len)
-            }
-            fn write_bytes(&mut self, db: u16, byte: u32, data: &[u8]) -> std::result::Result<(), String> {
-                self.writes += 1;
-                self.inner.write_bytes(db, byte, data)
-            }
-            fn write_bit(&mut self, db: u16, byte: u32, bit: u8, value: bool) -> std::result::Result<(), String> {
-                self.writes += 1;
-                self.inner.write_bit(db, byte, bit, value)
-            }
-        }
-
-        let finish = fixture_output_plan().expected_after_completion()[0];
-        let mut awaiting = Some(finish);
-        let waiting = AtomicBool::new(false);
-        let timeout = Duration::from_millis(150);
-        let mut io = DelayedFinishIo {
-            inner: MockOverlapIo { db_bytes: [(0, 0b0000_0101)].into() },
-            delay: timeout + Duration::from_millis(10),
-            reads: 0,
-            writes: 0,
-        };
-        let result = wait_for_finish_clear_before_reset(
-            &mut awaiting, &mut io, &AtomicBool::new(false), timeout, &waiting,
-        );
-        if matches!(result, Ok(true)) {
-            io.write_bit(7, 0, 1, true).unwrap();
-            io.write_bit(7, 0, 0, false).unwrap();
-        }
-        assert_eq!(io.reads, 1, "must exercise the delayed PLC read");
-        assert_eq!(io.writes, 0);
-        assert_eq!(io.inner.db_bytes[&0], 1, "Finish cleared but Start must stay high");
-        assert!(matches!(result, Err(StationError::Fault(detail)) if detail == "等待 PLC 复位完成位超时，保留本次启动信号"));
-        assert_eq!(awaiting, Some(finish));
-        assert!(!waiting.load(Ordering::Acquire));
-    }
-
-    #[test]
-    fn wait_for_finish_clear_before_reset_waits_until_plc_clears_finish() {
-        let output_plan = fixture_output_plan();
-        let mut awaiting_finish_clear = Some(output_plan.expected_after_completion()[0].clone());
-        // Start=1 (bit 0) and Finish=1 (bit 2) at first; Finish clears on 3rd read while Start stays 1.
-        let waiting_finish_clear = AtomicBool::new(false);
-        let mut io = SequenceReadIo {
-            finish_reads: 0,
-            waiting_finish_clear: &waiting_finish_clear,
-            inner: MockOverlapIo { db_bytes: [(0, 0b0000_0101)].into() },
-        };
-        let stop = AtomicBool::new(false);
-        let ready = wait_for_finish_clear_before_reset(
-            &mut awaiting_finish_clear,
-            &mut io,
-            &stop,
-            Duration::from_secs(1),
-            &waiting_finish_clear,
-        )
-        .unwrap();
-        assert!(ready);
-        assert!(!waiting_finish_clear.load(Ordering::Acquire));
-        assert!(awaiting_finish_clear.is_none());
-        assert_eq!(io.finish_reads, 3);
-        assert!(verify_bits(&mut io, &output_plan.expected_before_reset()).is_ok());
+        analysis.shutdown();
     }
 }

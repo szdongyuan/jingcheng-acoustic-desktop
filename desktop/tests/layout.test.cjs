@@ -5013,18 +5013,18 @@ test('whole-file WAV brushing keeps exact frame boundaries through rerun and pla
     const select = dashboard.querySelector('select');
     const status = label => dashboard.querySelector(`[role="status"][aria-label="${label}"]`).textContent;
     const playbackRate = () => dashboard.querySelector('[aria-label="片段播放采样率"]');
-    const fixedScale = () => dashboard.querySelector('[data-testid="stft-color-scale"]')?.textContent;
+    const fixedScaleCaptionCount = () => dashboard.querySelectorAll('[data-testid="stft-color-scale"]').length;
     const score = () => dashboard.querySelector('[data-testid="stft-score-summary"]')?.textContent;
-    assert.equal(fixedScale(), '固定色阶 -110 至 10 dB');
+    assert.equal(fixedScaleCaptionCount(), 0);
     assert.match(score(), /分析区间 STFT 评分 · 25% 分位数 · 82\.5 分/);
     assert.ok(dashboard.querySelector('canvas[aria-label^="全文件时频图"]'));
     await React.act(async () => audioImportButton(dashboard, '显示分析区间时频图').click());
-    assert.equal(fixedScale(), '固定色阶 -110 至 10 dB');
+    assert.equal(fixedScaleCaptionCount(), 0);
     assert.match(score(), /分析区间 STFT 评分/);
     await React.act(async () => audioImportButton(dashboard, '显示全文件时频图').click());
     await changeImportedField(window, select, '1');
     assert.equal(score(), undefined);
-    assert.equal(fixedScale(), undefined);
+    assert.equal(fixedScaleCaptionCount(), 0);
     assert.match(dashboard.textContent, /文件全长 1 s · 8000 帧 · 概览采用抽样绘制/);
     await React.act(async () => audioImportButton(dashboard, '显示分析区间时频图').click());
     assert.ok(dashboard.querySelector('canvas[aria-label^="分析区间时频图"]'));
@@ -5047,7 +5047,7 @@ test('whole-file WAV brushing keeps exact frame boundaries through rerun and pla
     await React.act(async () => new Promise(resolve => setTimeout(resolve, 275)));
     assert.equal(playbackRate()?.textContent.trim(), '8,000 Hz → 44,100 Hz');
     await changeImportedField(window, dashboard.querySelector('select'), '0');
-    assert.equal(fixedScale(), '固定色阶 -110 至 10 dB');
+    assert.equal(fixedScaleCaptionCount(), 0);
     assert.match(score(), /分析区间 STFT 评分/);
     await brushImportedOverview(dashboard, window, 145, 345);
     assert.equal(status('WAV 选区'), '起始帧 2000 · 结束帧 6000（不含）');
@@ -5898,7 +5898,7 @@ test('live preview polls serially and preserves its latest revision until the ba
     assert.ok(cards[1].contains(plot('实时时频图')));
     assert.ok(cards[5].contains(plot('实时录音波形')));
     assert.match(plot('实时时频图').getAttribute('aria-label'), /相对 dB/);
-    assert.equal(cards[1].querySelector('[data-testid="stft-color-scale"]').textContent, '固定色阶 -90 至 -5 相对 dB');
+    assert.equal(cards[1].querySelectorAll('[data-testid="stft-color-scale"]').length, 0);
     assert.equal(cards[0].querySelector('.live-spl-reading').textContent, '61.3 dB(Z)');
 
     const channel = charts.querySelector('select');
@@ -6379,7 +6379,7 @@ test('saved recording analysis polls until complete and switches charts by physi
     await React.act(async () => window.dispatchEvent(new window.Event('resize')));
     assert.deepEqual(painted.slice(1, 4), ['rgb(20 39 67)', 'rgb(244 220 100)', 'rgb(244 220 100)']);
     assert.ok(labels.includes('25') && labels.includes('35'));
-    assert.equal(charts.querySelector('[data-testid="stft-color-scale"]').textContent, '固定色阶 25 至 35 dB');
+    assert.equal(charts.querySelectorAll('[data-testid="stft-color-scale"]').length, 0);
     assert.match(charts.querySelector('[data-testid="stft-score-summary"]').textContent, /分析区间 STFT 评分 · 平均分 · 83\.5 分/);
     await React.act(async () => charts.querySelector('.stft-score summary').click());
     assert.ok(charts.querySelector('details[open] canvas[aria-label^="分析区间 STFT 评分曲线"]'));

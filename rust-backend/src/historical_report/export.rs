@@ -3,6 +3,8 @@
 use serde_json::Value;
 use std::io::{self, Write};
 
+use crate::csv_text::needs_formula_guard;
+
 const CSV_FIELDS: [&str; 14] = [
     "audio_data_id",
     "record_date",
@@ -47,11 +49,7 @@ pub(crate) fn write_csv_row(out: &mut impl Write, row: &Value) -> io::Result<()>
 fn csv_text(out: &mut impl Write, value: &str) -> io::Result<()> {
     // Quoting keeps embedded delimiters in the cell. The apostrophe keeps
     // spreadsheet readers from interpreting text as a formula.
-    let guard = value.trim_start_matches(|c: char| c.is_whitespace() && !c.is_control())
-        .chars().next().is_some_and(|c| {
-            c.is_control() || matches!(c, '=' | '+' | '-' | '@' | '＝' | '＋' | '－' | '＠'
-                | '\u{feff}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}')
-        });
+    let guard = needs_formula_guard(value);
     if !guard && !value.contains([',', '"', '\r', '\n']) {
         return out.write_all(value.as_bytes());
     }

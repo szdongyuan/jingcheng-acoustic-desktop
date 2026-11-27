@@ -90,7 +90,7 @@ function ConfigFactoryLockBanner({ factory, controlsEnabled, onOpenPlcHardware }
 }) {
   const view = factory?.view;
   const snapshot = view?.snapshot;
-  let message = '当前 PLC 检测已连接，测试配置已锁定为只读；请在 PLC硬件 中断开检测连接后编辑。';
+  let message = '当前 PLC 自动检测已开启，测试配置已锁定为只读；请在 PLC硬件 中断开连接后编辑。';
   let action: 'disarm' | 'recheck' | undefined;
   let canDisarm = false;
   if (view?.command || snapshot?.phase === 'preparing' || snapshot?.phase === 'disarming') {
@@ -102,15 +102,16 @@ function ConfigFactoryLockBanner({ factory, controlsEnabled, onOpenPlcHardware }
   } else if (snapshot?.armId != null) {
     action = 'disarm';
     canDisarm = snapshot.canDisarm;
-    message = canDisarm ? '当前 PLC 正在产线待命，测试配置已锁定为只读；断开检测连接后可编辑配置。'
-      : isWaitingForPlcFinish(snapshot.stations) ? '当前工位正在等待 PLC 复位完成位，测试配置已锁定；完成回传后可断开检测连接。'
-        : '当前工位正在执行录音、分析或结果回传，测试配置已锁定；结束后可断开检测连接。';
+    const connectionLabel = factory?.label ? `（${factory.label}）` : '';
+    message = canDisarm ? `当前 PLC 自动检测已开启${connectionLabel}，测试配置已锁定为只读；断开连接后可编辑配置。`
+      : isWaitingForPlcFinish(snapshot.stations) ? '当前工位正在等待 PLC 复位完成位，测试配置已锁定；完成回传后可断开连接。'
+        : '当前工位正在执行录音、分析或结果回传，测试配置已锁定；结束后可断开连接。';
   }
   return <div className="develop-config-lock-banner develop-lock-banner" data-testid="config-factory-lock-banner" role="status">
     <p>{message}</p>
     {(action || onOpenPlcHardware) && <div className="develop-management-actions">
       {action === 'disarm' && <button type="button" className="secondary compact" data-testid="config-factory-disarm"
-        disabled={!controlsEnabled || !canDisarm} onClick={factory?.disarm}>断开检测连接</button>}
+        disabled={!controlsEnabled || !canDisarm} onClick={factory?.disarm}>断开连接</button>}
       {action === 'recheck' && <button type="button" className="secondary compact" disabled={!controlsEnabled}
         onClick={() => void factory?.refresh()}>核对 PLC 状态</button>}
       {onOpenPlcHardware && <button type="button" className="secondary compact" data-testid="config-goto-plc"

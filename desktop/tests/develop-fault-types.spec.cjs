@@ -371,7 +371,7 @@ test('develop 两配置故障字典和终态人工判定经 UI 保存及重启�
     const factorySupported = await page.evaluate(async () =>
       (await window.backend.invoke('system.status')).capabilities.develop_factory === true);
     if (factorySupported) {
-      await expect(page.locator('.legacy-plc')).toContainText('PLC：未待命');
+      await expect(page.locator('.legacy-plc')).toContainText('PLC：未连接');
       expect(await page.evaluate(() => window.backend.invoke('develop.factory_status')))
         .toMatchObject({ phase: 'idle', arm_id: null });
     } else {

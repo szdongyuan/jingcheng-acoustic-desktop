@@ -876,19 +876,19 @@ for (const role of ['操作员', '工程师']) {
       assert.ok(disarm(topbar).parentElement === topbar.querySelector('[aria-label="PLC 监听状态"]').parentElement,
         'PLC actions are siblings of the status, not part of the status text');
       assert.equal(disarm(topbar).disabled, false);
-      assert.equal(plcState(), 'PLC：产线待命中');
+      assert.equal(plcState(), 'PLC：已连接');
       assert.equal(doc.querySelector('.control-panel').querySelector('.factory-controls'), null);
-      assert.equal(doc.querySelector('.control-panel').textContent.includes('断开检测连接'), false);
+      assert.equal(doc.querySelector('.control-panel').textContent.includes('断开连接'), false);
       if (role === '工程师') {
         await click(nav(doc, '配置'));
         const banner = byId(doc, 'config-factory-lock-banner');
         assert.ok(banner);
-        assert.equal(button(banner, '断开检测连接').disabled, false);
+        assert.equal(button(banner, '断开连接').disabled, false);
         await click(byId(banner, 'config-goto-plc'));
         assert.equal(disarm(topbar), null);
         assert.equal(recheck(), null);
-        assert.equal([...doc.querySelectorAll('button')].filter(el => el.textContent === '断开检测连接').length, 1);
-        assert.ok(button(doc.querySelector('.develop-plc-page'), '断开检测连接'));
+        assert.equal([...doc.querySelectorAll('button')].filter(el => el.textContent === '断开连接').length, 1);
+        assert.ok(button(doc.querySelector('.develop-plc-page'), '断开连接'));
         await click(nav(doc, '测试'));
       }
 

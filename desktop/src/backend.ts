@@ -40,6 +40,12 @@ export type ArchiveFaultTypesMethod = 'runs.archive_fault_type_options' | 'runs.
 export type DashboardLayoutMethod = 'test.dashboard_layout' | 'config.dashboard_layout_status' | 'config.update_dashboard_layout';
 export type AiBindingMethod = 'config.ai_status' | 'config.update_ai';
 export type AiRegistryMethod = 'ai.toolchain_status' | 'ai.save_toolchain' | 'ai.delete_toolchain' | 'ai.pick_package_dir';
+export type AiDatasetEvalMethod = `ai.dataset_eval_${
+  | 'pick_dataset_dir' | 'pick_export_dir' | 'save_csv'
+  | 'scan' | 'scan_status' | 'scan_rows' | 'start' | 'status' | 'results' | 'cancel'
+  | 'stft_start' | 'stft_status' | 'export_errors' | 'export_status' | 'export_error_rows'
+  | 'play_sample' | 'stop_playback' | 'playback_status'
+}`;
 export type CurrentMeterConfigMethod = 'config.current_meter_status' | 'config.update_current_meter';
 export type ChannelMetricsMethod = 'config.channel_metrics_status' | 'config.update_channel_metrics';
 export type ImportedAudioMethod = 'test.record_review_open' | 'test.partial_review_open' | 'test.recovered_partial_review_open'
@@ -85,6 +91,7 @@ declare global {
       invokeDashboardLayout?(method: DashboardLayoutMethod, params?: Record<string, unknown>): Promise<unknown>;
       invokeAiBinding?(method: AiBindingMethod, params?: Record<string, unknown>): Promise<unknown>;
       invokeAiRegistry?(method: AiRegistryMethod, params?: Record<string, unknown>): Promise<unknown>;
+      invokeAiDatasetEval?(method: AiDatasetEvalMethod, params?: Record<string, unknown>): Promise<unknown>;
       invokeCurrentMeterConfig?(method: CurrentMeterConfigMethod, params?: Record<string, unknown>): Promise<unknown>;
       invokeChannelMetrics?(method: ChannelMetricsMethod, params?: Record<string, unknown>): Promise<unknown>;
       invokeImportedAudio?(method: ImportedAudioMethod, params?: Record<string, unknown>): Promise<unknown>;
@@ -247,6 +254,11 @@ export function invokeFaultTypes(method: FaultTypesMethod, params: Record<string
 export function invokeAiRegistry(method: AiRegistryMethod, params: Record<string, unknown> = {}) {
   const request = window.backend?.invokeAiRegistry;
   return requestOperation(request && (() => request(method, params)), 'AI 工具链');
+}
+
+export function invokeAiDatasetEval(method: AiDatasetEvalMethod, params: Record<string, unknown> = {}) {
+  const request = window.backend?.invokeAiDatasetEval;
+  return requestOperation(request && (() => request(method, params)), '测试集评估');
 }
 
 export function invokeCurrentMeterConfig(method: CurrentMeterConfigMethod, params: Record<string, unknown>) {

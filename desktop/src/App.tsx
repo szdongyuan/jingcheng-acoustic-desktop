@@ -3,6 +3,8 @@ import { errorMessage, invoke, invokeDashboardLayout, invokeHistoricalReport, re
 import UserDialog, { type UserDialogKind } from './UserDialog';
 import { DevicesPage } from './HardwarePage';
 import { AiPage } from './AiPage';
+import { datasetEvalTransport } from './AiDatasetEvalTab';
+import { useDatasetExportSession } from './AiDatasetExportView';
 import { ConfigsPage, type ConfigLeaveGuard } from './ConfigPage';
 import { TestConfigSelector, type SelectionPersistence, type TestConfigChoice } from './TestConfigSelector';
 import { useTestConfigSelection } from './useTestConfigSelection';
@@ -169,6 +171,7 @@ function App() {
   const runHistoryStateCache = useRef<DevelopRunHistoryCache | null>(null);
   const statisticsCache = useRef<{ total: number; ok: number; ng: number; abnormal?: number } | null>(null);
   const plcLimitReceipts = useMemo(() => new Map<string, string>(), [user]);
+  const datasetExportScope = useMemo(() => ({}), [user]);
   const playback = usePlayback();
   const developPlaybackAvailable = develop && status?.capabilities?.develop_playback === true;
   const developPlayback = useDevelopPlayback(user, developPlaybackAvailable);
@@ -315,6 +318,9 @@ function App() {
     revalidateConfigSelection();
   };
   const maintenanceRole = user?.role === '管理员' || user?.role === '工程师';
+  const datasetEvalSupported = status?.capabilities?.ai_dataset_eval === true;
+  const canDatasetEval = datasetEvalSupported && maintenanceRole && !loggingOut && status?.database?.ready === true;
+  const datasetExportSession = useDatasetExportSession(canDatasetEval, datasetEvalTransport, datasetExportScope);
   const recoveredSupported = maintenanceRole && status?.capabilities?.recording_recovery_lookup === true
     && status?.capabilities?.record_review === true;
   const recoveredAvailable = recoveredSupported && canReadSelection;
@@ -406,6 +412,7 @@ function App() {
     onTerminalObservation: handleDevelopTerminal,
     onPhaseChange: setDevelopPhase,
   });
+  const canConnectPlc = canReadSelection && !selectionPersistence.restoring && !exportActive && !bindingActive && !configDialogActive && !userDialog && !developCaptureSession.anyActive;
   const appHistoryConfigIds = useMemo(() => selectedConfigs.map(config => config.config_id), [selectedConfigs]);
   const appShownHistory = developHistoricalDashboard && historicalSelection && appHistoryConfigIds.includes(historicalSelection.configId)
     ? historicalSelection : null;
@@ -521,6 +528,9 @@ function App() {
   return <div className={`app-shell${develop ? ' develop-app-shell' : ''}${developTestPage ? ' develop-test-shell' : ''}${developConfigPage ? ' develop-config-shell' : ''}`}>
     <div className="workspace">
       <LegacyTopbar user={user} page={page} status={status} factory={factory} developFactory={developFactorySupported ? developFactory : undefined}
+        plcConnect={developFactorySupported ? {
+          canConnect: canConnectPlc, configs: selectedConfigs, standby: standbyView, standbySupported,
+        } : undefined}
         processPlcLink={processPlc.link} controlsEnabled={!loggingOut}
         exportActive={exportActive || bindingActive || configDialogActive || loggingOut} userMenuOpen={userMenuOpen} onMenuChange={setUserMenuOpen}
         onPageChange={next => { if (next !== page) leaveCurrentPage(() => setPage(next)); }}
@@ -589,18 +599,20 @@ function App() {
         {page === 'plc' && <DevicesPage section="plc" status={operationalStatus} role={user.role} factoryLocked={factoryLocked}
           developCaptureActive={developPlcCaptureActive || developCaptureSession.anyActive}
           plcProduction={developFactorySupported && <DevelopPlcProductionControls factory={developFactory} configs={selectedConfigs}
-            canConnect={canReadSelection && !selectionPersistence.restoring && !exportActive && !bindingActive && !configDialogActive}
+            canConnect={canConnectPlc}
             canDisconnect={!loggingOut} canReconcile={maintenanceRole}
             canSyncLimits={maintenanceRole && status?.capabilities?.plc_limit_sync === true} observation={standbyView} />}
           onBindingDialogChange={onBindingDialogChange} onCalibrationSettled={refreshStatus} processPlc={processPlc} />}
         {page === 'ai' && <AiPage canManage={maintenanceRole && !loggingOut && status?.database?.ready === true && status?.capabilities?.ai_registry_edit === true}
-          canWrite={recordingIdle(operationalStatus) && !factoryLocked} leaveGuard={aiLeaveGuard} onDialogChange={onConfigDialogChange} onUncertain={warnAboutAiRegistry} />}
+          canWrite={recordingIdle(operationalStatus) && !factoryLocked} leaveGuard={aiLeaveGuard} onDialogChange={onConfigDialogChange} onUncertain={warnAboutAiRegistry}
+          datasetEvalSupported={datasetEvalSupported} canDatasetEval={canDatasetEval} exportSession={datasetExportSession}
+          captureActive={developPlcCaptureActive || developCaptureSession.anyActive || !recordingIdle(operationalStatus) || factoryLocked} />}
       </main>
       {develop
         ? <footer className="industrial-statusbar" aria-label="系统状态栏">
           <div className="industrial-statusbar-group">
             <span className="industrial-statusbar-item"><span className={`dot ${status?.database?.ready ? 'green' : 'red'}`} />{status?.database?.ready ? '配置与运行库就绪' : '数据库异常'}</span>
-            <span className="industrial-statusbar-item"><span className={`dot ${developFactory?.view.snapshot?.armId != null ? 'blue' : 'amber'}`} />{developFactory ? `PLC：${developFactory.label}` : 'PLC 生产触发：待命'}</span>
+            <span className="industrial-statusbar-item"><span className={`dot ${developFactory?.view.snapshot?.armId != null ? 'blue' : 'amber'}`} />{developFactory ? `PLC：${developFactory.label}` : 'PLC：未连接'}</span>
             {developFactory?.view.snapshot?.liveMonitor?.enabled && <span className="industrial-statusbar-item" data-testid="develop-monitor-statusbar"
               title={developFactory.view.snapshot.liveMonitor.error || developFactory.view.snapshot.liveMonitor.output_device || '实时监听'}>
               <span className={`dot ${developFactory.view.snapshot.liveMonitor.error ? 'red' : developFactory.view.snapshot.liveMonitor.active ? 'green' : 'amber'}`} />
@@ -637,8 +649,9 @@ function App() {
   </div>;
 }
 
-export function LegacyTopbar({ user, page, status, factory, developFactory, processPlcLink, controlsEnabled, exportActive, userMenuOpen, onMenuChange, onPageChange, onLogout, onUserDialog }: {
+export function LegacyTopbar({ user, page, status, factory, developFactory, plcConnect, processPlcLink, controlsEnabled, exportActive, userMenuOpen, onMenuChange, onPageChange, onLogout, onUserDialog }: {
   user: User; page: Page; status: Status | null; factory?: FactoryController; developFactory?: DevelopFactory;
+  plcConnect?: { canConnect: boolean; configs: readonly TestConfigChoice[]; standby: StandbyView | null; standbySupported: boolean };
   processPlcLink?: ProcessLink | null; controlsEnabled: boolean; exportActive: boolean; userMenuOpen: boolean;
   onMenuChange: (open: boolean) => void; onPageChange: (page: Page) => void;
   onLogout: () => void; onUserDialog: (kind: UserDialogKind) => void;
@@ -647,7 +660,8 @@ export function LegacyTopbar({ user, page, status, factory, developFactory, proc
   const recordsAllowed = develop && status.capabilities?.develop_run_archive === true;
   const [hardwareMenuOpen, setHardwareMenuOpen] = useState(false);
   const hardwareMenuRef = useRef<HTMLDivElement | null>(null);
-  const hardwareDisabled = exportActive || user.role === '操作员';
+  const isOperator = user.role === '操作员';
+  const hardwareDisabled = exportActive || isOperator;
   const hardwareActive = page === 'devices' || page === 'plc';
   const hasPlcStatus = Boolean(developFactory || factory?.available || factory?.snapshot?.arm_id);
   const factoryControls = develop && page !== 'plc' ? developFactory : undefined;
@@ -656,7 +670,42 @@ export function LegacyTopbar({ user, page, status, factory, developFactory, proc
   const waitingForFinish = isWaitingForPlcFinish(snapshot?.stations ?? []);
   const canRecheck = factoryView && !factoryView.confirmed && !factoryView.command && Boolean(factoryView.statusError);
   const showFinishNote = factoryView?.confirmed && waitingForFinish;
-  const plcNote = showFinishNote ? '等待 PLC 复位完成位' : factoryView?.commandError || factoryView?.statusError;
+  const confirmedSnapshot = factoryView?.confirmed ? snapshot : null;
+  const showPendingNote = confirmedSnapshot?.armId === null && confirmedSnapshot.pendingReceipts.length > 0;
+  const showFaultNote = confirmedSnapshot?.phase === 'faulted' && Boolean(confirmedSnapshot.detail?.trim());
+  const pendingNote = isOperator
+    ? '存在待核对的 PLC 写入，请联系工程师或管理员核对处理'
+    : '存在待核对的 PLC 写入，请前往 PLC硬件 处理';
+  const plcNote = showFinishNote
+    ? '等待 PLC 复位完成位'
+    : factoryView?.commandError || factoryView?.statusError
+      || (showPendingNote ? confirmedSnapshot.detail || pendingNote : showFaultNote ? confirmedSnapshot.detail : '');
+
+  let connectButton = null;
+  if (factoryControls && factoryView && snapshot?.armId === null) {
+    const connectConfigs = plcConnect?.configs ?? [];
+    const standby = plcConnect?.standby ?? null;
+    const { stations: connectStations } = orderedPlcBindings(connectConfigs, standby);
+    const standbyVerified = standby?.observation === 'current' && standby.bindingValidated;
+    const pendingReceipts = snapshot.pendingReceipts;
+    const controlsReady = controlsEnabled && factoryView.confirmed && !factoryView.command;
+    const canStartPlc = Boolean(plcConnect?.canConnect && controlsReady && pendingReceipts.length === 0
+      && standbyVerified && connectStations.length > 0 && connectStations.length <= 6);
+    const connectTitle = pendingReceipts.length > 0 ? (isOperator ? `${pendingNote}。` : '存在待核对的 PLC 写入，请先前往 PLC硬件 核对处理。')
+      : !controlsReady ? '正在核对或切换 PLC 连接状态。'
+      : !plcConnect?.canConnect ? '当前正在录音、导出或窗口忙碌，结束后可连接 PLC。'
+      : connectConfigs.length === 0 ? '请先在配置中启用检测配置。'
+      : connectConfigs.length > 16 ? '启用的检测配置过多，请减少后再连接 PLC。'
+      : plcConnect.standbySupported === false ? '当前模式暂不支持一键连接 PLC。'
+      : standby?.error ? standby.error
+      : !standbyVerified ? '正在核对 PLC 工位绑定…'
+      : connectStations.length === 0 ? '当前启用的检测配置未绑定 PLC 工位。'
+      : connectStations.length > 6 ? '每组最多连接 6 个 PLC 工位。'
+      : '连接当前启用配置绑定的 PLC 工位，收到启动信号后自动录音、分析并回传结果。';
+    connectButton = <button type="button" className="primary compact" data-testid="topbar-factory-arm"
+      disabled={!canStartPlc} title={connectTitle}
+      onClick={() => factoryControls.arm(connectStations.map(station => station.config))}>连接 PLC</button>;
+  }
 
   useEffect(() => {
     if (!hardwareMenuOpen) return;
@@ -704,12 +753,13 @@ export function LegacyTopbar({ user, page, status, factory, developFactory, proc
       {factoryControls && factoryView && <>
         {snapshot?.armId != null && <button type="button" className="secondary compact" data-testid="topbar-factory-disarm"
           disabled={!controlsEnabled || !factoryView.confirmed || factoryView.command || !snapshot.canDisarm}
-          title={!snapshot.canDisarm ? (waitingForFinish ? '等待 PLC 复位完成位，完成后可断开检测连接。'
-            : '录音、分析或结果回传结束后可断开检测连接。') : undefined}
-          onClick={factoryControls.disarm}>断开检测连接</button>}
+          title={!snapshot.canDisarm ? (waitingForFinish ? '等待 PLC 复位完成位，完成后可断开连接。'
+            : '录音、分析或结果回传结束后可断开连接。') : undefined}
+          onClick={factoryControls.disarm}>断开连接</button>}
+        {connectButton}
         {canRecheck && <button type="button" className="secondary compact" data-testid="topbar-factory-recheck"
           disabled={!controlsEnabled} onClick={() => void factoryControls.refresh()}>核对 PLC 状态</button>}
-        {plcNote && <span className="topbar-plc-note" role={!showFinishNote && factoryView.commandError ? 'alert' : 'status'} title={plcNote}>{plcNote}</span>}
+        {plcNote && <span className="topbar-plc-note" role={!showFinishNote && (factoryView.commandError || showPendingNote || showFaultNote) ? 'alert' : 'status'} title={plcNote}>{plcNote}</span>}
       </>}
       <span className="topbar-led"><span className={`dot ${status?.capabilities?.process_plc === true && processPlcLink?.phase === 'connected' ? 'green' : 'amber'}`} /><span role="status" aria-label="工艺 PLC 状态" data-testid="process-plc-topbar">工艺：{status?.capabilities?.process_plc === true
         ? processPlcLink ? processLinkLabels[processPlcLink.phase] : '状态待核对' : '未接入'}</span></span>

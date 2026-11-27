@@ -1,5 +1,9 @@
 use std::fs::{File, OpenOptions};
-use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+use std::io::Seek;
+use std::os::windows::{
+    fs::{MetadataExt, OpenOptionsExt},
+    io::AsRawHandle,
+};
 use std::path::{Component, Path, PathBuf, Prefix};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -8,14 +12,19 @@ use std::sync::{
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use jingchen_backend::anchored_wav::is_canonical_volume_path;
-use jingchen_backend::audio_output::OutputHost;
+use jingchen_backend::anchored_wav::{is_canonical_volume_path, AnchoredDirectory};
+use jingchen_backend::audio_output::{OutputHost, OutputRoute};
 use jingchen_backend::audio_process_lease::AudioProcessLease;
 use jingchen_backend::playback_output::{PlaybackHandle, PlaybackPhase, PlaybackSnapshot};
+use jingchen_backend::playback_wav::WavStream;
 use rusqlite::Connection;
 use serde_json::{json, Value};
-use windows_sys::Win32::Storage::FileSystem::{GetFileType, FILE_SHARE_READ, FILE_TYPE_DISK};
+use windows_sys::Win32::Storage::FileSystem::{
+    GetFileType, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
+    FILE_TYPE_DISK,
+};
 
+use crate::ai_dataset_eval_rpc::DatasetPlayback;
 use crate::develop_playback_input::{self, RunPlaybackRequest};
 use crate::import_audio_rpc::{identifier, ImportAudioEditor, ImportedClip};
 use crate::runtime_resources::{Lease, OwnedPlaybackRunLease, RuntimeResources, Work};
@@ -29,6 +38,7 @@ pub(crate) struct PlaybackJobs {
     record: Option<Arc<Job>>,
     clip: Option<Arc<Job>>,
     develop: Option<Arc<Job>>,
+    dataset: Option<Arc<Job>>,
     worker: Option<PlaybackWorker>,
 }
 
@@ -50,6 +60,12 @@ enum Source {
         epoch: u64,
         run_id: String,
         audio_id: String,
+    },
+    DatasetSample {
+        epoch: u64,
+        job_id: String,
+        sample_id: usize,
+        channel_index: usize,
     },
     Clip {
         source_token: String,
@@ -151,6 +167,16 @@ impl Job {
                 data["run_id"] = json!(run_id);
                 data["audio_id"] = json!(audio_id);
             }
+            Source::DatasetSample {
+                job_id,
+                sample_id,
+                channel_index,
+                ..
+            } => {
+                data["job_id"] = json!(job_id);
+                data["sample_id"] = json!(sample_id);
+                data["channel_index"] = json!(channel_index);
+            }
             Source::Record(_) => {}
         }
         data
@@ -169,25 +195,22 @@ impl Job {
         let mut phase = state.phase.as_str();
         match &self.source {
             Source::Record(record_id) => data["audio_data_id"] = json!(record_id),
-            Source::Clip { .. } | Source::Develop { .. }
-                if state.phase.active() && self.stop_requested() =>
-            {
-                phase = "stopping";
-            }
-            Source::Clip { .. } | Source::Develop { .. } => {}
+            _ if state.phase.active() && self.stop_requested() => phase = "stopping",
+            _ => {}
         }
         data["phase"] = json!(phase);
-        if let Some(message) = &state.message {
-            data["message"] = json!(message);
+        let dataset = matches!(&self.source, Source::DatasetSample { .. });
+        if dataset || state.message.is_some() {
+            data["message"] = json!(state.message);
         }
-        if let Some(timing) = &state.clip_timing {
-            data["timing"] = timing.json();
+        if dataset || state.clip_timing.is_some() {
+            data["timing"] = state.clip_timing.as_ref().map_or(Value::Null, ClipTiming::json);
         }
         data
     }
 
     fn observe_timing(&self, playback: &PlaybackSnapshot) {
-        if matches!(&self.source, Source::Clip { .. } | Source::Develop { .. }) {
+        if !matches!(&self.source, Source::Record(_)) {
             if let Some(timing) = ClipTiming::from_playback(playback) {
                 self.status
                     .lock()
@@ -215,10 +238,10 @@ impl Job {
         if state.events_enabled {
             // Serialize notifications with session revocation. An old recording
             // ID must never appear in an event after a new login is acknowledged.
-            let event = if matches!(&self.source, Source::Develop { .. }) {
-                "develop.playback_status"
-            } else {
-                "playback.status"
+            let event = match &self.source {
+                Source::Develop { .. } => "develop.playback_status",
+                Source::DatasetSample { .. } => "dataset_eval.playback_status",
+                _ => "playback.status",
             };
             send_response(output, &json!({"event":event, "data":self.json(&state)}))?;
         }
@@ -332,6 +355,61 @@ impl PlaybackJobs {
                 })
             }
             _ => Err(("METHOD_NOT_FOUND", "未知的运行录音播放操作".into())),
+        }
+    }
+
+    /// The dispatcher authorizes the role; only the session's evaluation
+    /// manager may resolve the WAV and column for a new playback request.
+    pub(crate) fn call_dataset_sample(
+        &mut self,
+        method: &str,
+        epoch: u64,
+        params: &Value,
+        source: Option<DatasetPlayback>,
+        resources: &Arc<RuntimeResources>,
+        output: &SharedOutput,
+    ) -> Result<Value, RpcError> {
+        self.reap();
+        let visible = self.dataset.as_ref().filter(|job|
+            matches!(&job.source, Source::DatasetSample { epoch: owner, .. } if *owner == epoch));
+        match method {
+            "ai.dataset_eval_play_sample" => {
+                let sample = source.expect("dataset playback authorized by the evaluation manager");
+                let lease = self.admit(resources)?;
+                let id = self.next_id()?;
+                let source = Source::DatasetSample {
+                    epoch,
+                    job_id: sample.job_id,
+                    sample_id: sample.sample_id,
+                    channel_index: sample.channel_index,
+                };
+                self.launch(id, source, lease, None, output, move |job, output| {
+                    play_dataset(job, &sample.path, sample.wav_channel, output)
+                })
+            }
+            "ai.dataset_eval_playback_status" | "ai.dataset_eval_stop_playback" => {
+                let job = if let Some(expected) = params.get("playback_id") {
+                    let id = expected
+                        .as_str()
+                        .ok_or(("INVALID_ARGUMENT", "播放请求 ID 无效".into()))?;
+                    Some(
+                        visible
+                            .filter(|job| job.id == id)
+                            .ok_or_else(playback_not_found)?,
+                    )
+                } else {
+                    visible
+                };
+                if method == "ai.dataset_eval_stop_playback" {
+                    Ok(job.map_or_else(|| json!({"stopped":false}), |job| job.request_stop()))
+                } else {
+                    Ok(job.map_or_else(
+                        || json!({"phase":"idle","playback_id":null,"job_id":null,"sample_id":null,"channel_index":null,"message":null,"timing":null}),
+                        |job| job.status(),
+                    ))
+                }
+            }
+            _ => Err(("METHOD_NOT_FOUND", "未知的测试集播放操作".into())),
         }
     }
 
@@ -457,7 +535,7 @@ impl PlaybackJobs {
         output: &SharedOutput,
         play: impl FnOnce(&Job, &SharedOutput) -> Result<Phase, String> + Send + 'static,
     ) -> Result<Value, RpcError> {
-        let events_enabled = matches!(&source, Source::Record(_) | Source::Develop { .. });
+        let events_enabled = !matches!(&source, Source::Clip { .. });
         let job = Arc::new(Job {
             id,
             source,
@@ -498,6 +576,7 @@ impl PlaybackJobs {
         match &job.source {
             Source::Record(_) => self.record = Some(job),
             Source::Develop { .. } => self.develop = Some(job),
+            Source::DatasetSample { .. } => self.dataset = Some(job),
             Source::Clip { .. } => self.clip = Some(job),
         }
         Ok(response)
@@ -507,7 +586,7 @@ impl PlaybackJobs {
         if let Some(job) = self.clip.take() {
             job.stop.store(true, Ordering::Release);
         }
-        for job in [self.record.take(), self.develop.take()]
+        for job in [self.record.take(), self.develop.take(), self.dataset.take()]
             .into_iter()
             .flatten()
         {
@@ -574,6 +653,32 @@ impl PlaybackJobs {
             "PLAYBACK_STOPPING",
             "运行录音回放正在释放音频设备，请稍后开始录音".into(),
         ))
+    }
+
+    pub(crate) fn release_dataset_for_capture(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<(), RpcError> {
+        if self.release_dataset_for_auth(timeout) {
+            return Ok(());
+        }
+        Err((
+            "PLAYBACK_STOPPING",
+            "测试集播放正在释放音频设备，请稍后开始录音".into(),
+        ))
+    }
+
+    pub(crate) fn release_dataset_for_auth(&mut self, timeout: Duration) -> bool {
+        self.reap();
+        let Some(worker) = self
+            .worker
+            .as_ref()
+            .filter(|worker| matches!(&worker.job.source, Source::DatasetSample { .. }))
+        else {
+            return true;
+        };
+        worker.job.stop.store(true, Ordering::Release);
+        self.wait_for_worker(timeout)
     }
 
     fn wait_for_worker(&mut self, timeout: Duration) -> bool {
@@ -707,6 +812,60 @@ fn play_develop(
     observe_playback(job, playback, output, || false)
 }
 
+fn open_dataset_wav(path: &Path, channel: u16) -> Result<(File, u64), String> {
+    let parent = AnchoredDirectory::open(path.parent().expect("scanned WAV parent"))
+        .map_err(|e| e.to_string())?;
+    let path = parent
+        .resolved_guid_directory()
+        .join(path.file_name().expect("scanned WAV leaf"));
+    let mut file = OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .map_err(|e| e.to_string())?;
+    let meta = file.metadata().map_err(|e| e.to_string())?;
+    if !meta.is_file()
+        || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+        || unsafe { GetFileType(file.as_raw_handle()) } != FILE_TYPE_DISK
+    {
+        return Err("测试集录音不是普通 WAV 文件".into());
+    }
+    let info = WavStream::open(&mut file)
+        .map_err(|e| e.to_string())?
+        .info();
+    if channel >= info.channels {
+        return Err("测试集录音通道已变化".into());
+    }
+    file.rewind().map_err(|e| e.to_string())?;
+    Ok((file, info.frames))
+}
+
+fn play_dataset(
+    job: &Job,
+    path: &Path,
+    channel: u16,
+    output: &SharedOutput,
+) -> Result<Phase, String> {
+    if job.stop_requested() {
+        return Ok(Phase::Stopped);
+    }
+    let opened = open_dataset_wav(path, channel);
+    if job.stop_requested() {
+        return Ok(Phase::Stopped);
+    }
+    let (file, frames) = opened?;
+    let handle = PlaybackHandle::start_run_with_stop(
+        file,
+        vec![channel],
+        0..frames,
+        0.0,
+        OutputRoute::DefaultWasapi,
+        Arc::clone(&job.stop),
+    )?;
+    observe_playback(job, handle, output, || false)
+}
+
 fn play_clip(job: &Job, clip: &ImportedClip, output: &SharedOutput) -> Result<Phase, String> {
     if job.stop_requested() || clip.revoked() {
         return Ok(Phase::Stopped);
@@ -809,6 +968,148 @@ fn open_recording(path: &Path) -> Result<File, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dataset_capture_preemption_retains_worker_until_lease_is_released() {
+        let resources = Arc::new(RuntimeResources::default());
+        let output = crate::shared_output(std::io::sink());
+        let mut playback = PlaybackJobs::default();
+        let lease = playback.admit(&resources).unwrap();
+        let (release, wait) = std::sync::mpsc::channel();
+        playback
+            .launch(
+                "dataset".into(),
+                dataset_test_source(),
+                lease,
+                None,
+                &output,
+                move |job, _| {
+                    wait.recv().unwrap();
+                    assert!(job.stop_requested());
+                    Ok(Phase::Stopped)
+                },
+            )
+            .unwrap();
+        let stopping = playback.release_dataset_for_capture(Duration::ZERO);
+        let auth_pending = !playback.release_dataset_for_auth(Duration::ZERO);
+        let blocked_capture = resources.begin(Work::Capture).is_err();
+        release.send(()).unwrap();
+        let released = playback.release_dataset_for_capture(Duration::from_secs(3));
+        assert_eq!(stopping.unwrap_err().0, "PLAYBACK_STOPPING");
+        assert!(auth_pending);
+        assert!(blocked_capture);
+        assert!(released.is_ok());
+        assert!(resources.begin(Work::Capture).is_ok());
+    }
+
+    fn dataset_test_source() -> Source {
+        Source::DatasetSample {
+            epoch: 7,
+            job_id: "evaluation".into(),
+            sample_id: 3,
+            channel_index: 1,
+        }
+    }
+
+    #[test]
+    fn dataset_status_keeps_timing_with_session_sample_and_channel_until_revocation() {
+        let resources = Arc::new(RuntimeResources::default());
+        let output = crate::shared_output(std::io::sink());
+        let mut playback = PlaybackJobs::default();
+        let lease = playback.admit(&resources).unwrap();
+        let (started, visible) = std::sync::mpsc::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        let ack = playback
+            .launch(
+                "dataset".into(),
+                dataset_test_source(),
+                lease,
+                None,
+                &output,
+                move |job, output| {
+                    job.observe_timing(&PlaybackSnapshot {
+                        phase: PlaybackPhase::Playing,
+                        error: None,
+                        source_sample_rate: 8000,
+                        device_sample_rate: 48000,
+                        source_frames: 800,
+                        device_frames: 4800,
+                        copied_device_frames: 400,
+                    });
+                    job.publish(Phase::Playing, None, output).unwrap();
+                    started.send(()).unwrap();
+                    wait.recv().unwrap();
+                    assert!(job.stop_requested());
+                    Ok(Phase::Stopped)
+                },
+            )
+            .unwrap();
+        visible.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_eq!(ack["job_id"], "evaluation");
+        assert_eq!(ack["sample_id"], 3);
+        assert_eq!(ack["channel_index"], 1);
+        let status = |jobs: &mut PlaybackJobs, epoch| {
+            jobs.call_dataset_sample(
+                "ai.dataset_eval_playback_status",
+                epoch,
+                &json!({}),
+                None,
+                &resources,
+                &output,
+            )
+            .unwrap()
+        };
+        let current = status(&mut playback, 7);
+        assert_eq!(current["phase"], "playing");
+        assert_eq!(current["timing"]["copied_device_frames"], "400");
+        assert_eq!(status(&mut playback, 8)["phase"], "idle");
+        let stop = playback
+            .call_dataset_sample(
+                "ai.dataset_eval_stop_playback",
+                7,
+                &json!({"playback_id":"dataset"}),
+                None,
+                &resources,
+                &output,
+            )
+            .unwrap();
+        assert_eq!(stop["stopped"], true);
+        assert_eq!(status(&mut playback, 7)["phase"], "stopping");
+        playback.revoke_session();
+        assert!(playback.worker.as_ref().unwrap().job.stop_requested());
+        assert_eq!(status(&mut playback, 7)["phase"], "idle");
+        release.send(()).unwrap();
+        playback.shutdown();
+    }
+
+    #[test]
+    fn dataset_release_leaves_other_playback_owners_alone() {
+        let resources = Arc::new(RuntimeResources::default());
+        let output = crate::shared_output(std::io::sink());
+        let mut playback = PlaybackJobs::default();
+        let lease = playback.admit(&resources).unwrap();
+        let (release, wait) = std::sync::mpsc::channel();
+        playback
+            .launch(
+                "record".into(),
+                Source::Record("record".into()),
+                lease,
+                None,
+                &output,
+                move |job, _| {
+                    wait.recv().unwrap();
+                    assert!(!job.stop_requested());
+                    Ok(Phase::Completed)
+                },
+            )
+            .unwrap();
+        assert!(playback.release_dataset_for_auth(Duration::ZERO));
+        assert!(playback.release_dataset_for_capture(Duration::ZERO).is_ok());
+        assert!(!playback.worker.as_ref().unwrap().job.stop_requested());
+        release.send(()).unwrap();
+        assert!(playback.wait_for_worker(Duration::from_secs(3)));
+        assert_eq!(playback.record.unwrap().status()["phase"], "completed");
+    }
 
     #[test]
     fn clip_timing_keeps_exact_device_frame_counts_after_completion() {

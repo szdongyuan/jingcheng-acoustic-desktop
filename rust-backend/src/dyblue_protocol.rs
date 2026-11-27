@@ -16,6 +16,7 @@ pub const DYBLUE_DEFAULT_IP: &str = "192.168.1.199";
 pub const DYBLUE_DEFAULT_PORT: u16 = 30431;
 pub const DYBLUE_OPEN_TIMEOUT: Duration = Duration::from_millis(1200);
 pub const DYBLUE_OPEN_RESOLVE_BUDGET: Duration = Duration::from_millis(600);
+pub const DYBLUE_SETUP_TIMEOUT: Duration = Duration::from_secs(5);
 pub const DYBLUE_START_TIMEOUT: Duration = Duration::from_millis(1200);
 pub const DYBLUE_STREAM_STALL_TIMEOUT: Duration = Duration::from_millis(2000);
 pub const DYBLUE_SAMPLE_RATE_MIN: u32 = 4000;
@@ -420,9 +421,11 @@ fn probe_single_endpoint(
         .read_attribute("Model", deadline)?
         .filter(|s| {
             printable_ascii(s, 64)
-                && ["VE", "VP", "VK"]
-                    .iter()
-                    .any(|prefix| s.starts_with(prefix))
+                && s.get(..2).is_some_and(|prefix| {
+                    ["VE", "VP", "VK"]
+                        .iter()
+                        .any(|expected| prefix.eq_ignore_ascii_case(expected))
+                })
         })
         .ok_or_else(|| invalid_data("网口设备 Model 无效"))?;
     shared_identities
@@ -760,13 +763,13 @@ pub(crate) mod tests {
         line.trim_end_matches(['\r', '\n']).to_owned()
     }
 
-    fn serve_identity(listener: &TcpListener) -> BufReader<TcpStream> {
+    fn serve_identity(listener: &TcpListener, model: &str) -> BufReader<TcpStream> {
         let (socket, _) = listener.accept().unwrap();
         socket
             .set_read_timeout(Some(Duration::from_secs(3)))
             .unwrap();
         let mut reader = BufReader::new(socket);
-        for (attribute, value) in [("MachineId", "TEST-42"), ("Model", "VE3668N")] {
+        for (attribute, value) in [("MachineId", "TEST-42"), ("Model", model)] {
             assert_eq!(
                 read_command(&mut reader),
                 format!("READ iio:device0 {attribute}")
@@ -778,7 +781,7 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn serve_probe_with_silent_status(listener: &TcpListener) {
-        let mut reader = serve_identity(listener);
+        let mut reader = serve_identity(listener, "VE3668N");
         // Hold the optional reply until the probe gives up. No geometry query
         // may follow an incomplete status reply.
         assert_eq!(read_command(&mut reader), "");
@@ -789,7 +792,16 @@ pub(crate) mod tests {
         status: Option<&str>,
         geometry_delay: Duration,
     ) {
-        let mut reader = serve_identity(listener);
+        serve_probe_with_model(listener, "VE3668N", status, geometry_delay);
+    }
+
+    fn serve_probe_with_model(
+        listener: &TcpListener,
+        model: &str,
+        status: Option<&str>,
+        geometry_delay: Duration,
+    ) {
+        let mut reader = serve_identity(listener, model);
         match status {
             Some(value) => reply_attribute(reader.get_mut(), value),
             None => reader.get_mut().write_all(b"-2\n").unwrap(),
@@ -811,6 +823,21 @@ pub(crate) mod tests {
             "READ iio:device0 INPUT voltage1 InputRange"
         );
         reader.get_mut().write_all(b"-2\n").unwrap();
+    }
+
+    #[test]
+    fn dyblue_probe_accepts_lowercase_model_prefix() {
+        let (listener, endpoint) = local_listener();
+        let server = thread::spawn(move || {
+            serve_probe_with_model(&listener, "vp3668", Some("Available"), Duration::ZERO)
+        });
+        let catalog = probe_endpoints_detailed(
+            std::slice::from_ref(&endpoint),
+            Instant::now() + DYBLUE_OPEN_TIMEOUT,
+        );
+        let card = resolve_dyblue_endpoint(&catalog, "dyblue:TEST-42").unwrap();
+        assert_eq!(card.model, "vp3668");
+        server.join().unwrap();
     }
 
     #[test]

@@ -462,7 +462,9 @@ async function runElectron(executable, root, scratch, settings, configs, station
     await expect(chooser).toHaveCount(0);
     await navigation.getByRole('button', { name: '硬件', exact: true }).click();
     await page.getByRole('menuitem', { name: 'PLC硬件', exact: true }).click();
-    const connect = page.getByRole('button', { name: '连接所选工位', exact: true });
+    const production = page.locator('.develop-plc-production');
+    const connect = production.getByRole('button', { name: '连接 PLC', exact: true });
+    const disconnect = production.getByRole('button', { name: '断开连接', exact: true });
     await expect(connect).toBeEnabled();
     expect(await status()).toMatchObject({ phase: 'idle', arm_id: null });
     assert.deepEqual(stations.map(station => station.writes), [[], []], 'selecting configs and visiting hardware must not write PLC data');
@@ -491,12 +493,12 @@ async function runElectron(executable, root, scratch, settings, configs, station
     });
     assert.match(ready.arm_id, /^[a-zA-Z0-9_-]{1,128}$/);
     await navigation.getByRole('button', { name: '测试', exact: true }).click();
-    await expect(page.locator('.control-panel').getByRole('button', { name: '断开检测连接', exact: true })).toHaveCount(0);
+    await expect(page.locator('.control-panel').getByRole('button', { name: '断开连接', exact: true })).toHaveCount(0);
     if (alternating) {
       const observed = await runAlternating({ page, root, scratch, configs, geometry, stations, ready, status });
       await navigation.getByRole('button', { name: '硬件', exact: true }).click();
       await page.getByRole('menuitem', { name: 'PLC硬件', exact: true }).click();
-      await page.getByRole('button', { name: '断开检测连接', exact: true }).click();
+      await disconnect.click();
       await expect.poll(status, { timeout: 20000 }).toMatchObject({ phase: 'idle', arm_id: null, stations: [] });
       const proof = await verifyAlternating({ page, root, scratch, observed });
       evidence = { ...prepared, profile, backend, ready, ...observed, ...proof,
@@ -599,7 +601,7 @@ async function runElectron(executable, root, scratch, settings, configs, station
 
       await navigation.getByRole('button', { name: '硬件', exact: true }).click();
       await page.getByRole('menuitem', { name: 'PLC硬件', exact: true }).click();
-      await page.getByRole('button', { name: '断开检测连接', exact: true }).click();
+      await disconnect.click();
       let idle;
       await expect.poll(async () => {
         idle = await status();
@@ -608,7 +610,7 @@ async function runElectron(executable, root, scratch, settings, configs, station
         phase: 'idle', arm_id: null, can_disarm: false, can_local_capture: false, detail: null, stations: [],
       });
       await expect(page.getByRole('status', { name: 'PLC 工厂状态' })).toHaveCount(0);
-      await expect(page.getByRole('button', { name: '连接所选工位', exact: true })).toBeEnabled();
+      await expect(connect).toBeEnabled();
       assert.equal(stations[0].bit(0), true);
       assert.deepEqual(stations.map(station => station.writes.length), previousWrites);
       evidence = { ...prepared, profile, backend, ready, confirmed, idle, connectionsAtTrigger, interleave, resultReadbacks,

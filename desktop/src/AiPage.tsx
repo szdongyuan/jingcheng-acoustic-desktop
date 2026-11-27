@@ -1,5 +1,7 @@
-import { useEffect, useRef, useState, type FormEvent, type MutableRefObject } from 'react';
+import { useEffect, useMemo, useRef, useState, type FormEvent, type MutableRefObject } from 'react';
 import { dictionary } from './analysisData';
+import { AiDatasetEvalTab, datasetEvalTransport } from './AiDatasetEvalTab';
+import { useDatasetExportSession, type DatasetExportSession } from './AiDatasetExportView';
 import { newToolchainDraft, readToolchainStatus, toolchainRecipe, type ToolchainDraft, type ToolchainStatus } from './aiRegistryData';
 import { errorMessage, invoke, invokeAiRegistry } from './backend';
 import './DevelopManagementPages.css';
@@ -20,13 +22,23 @@ function display(value: unknown): string {
   return typeof value === 'object' ? JSON.stringify(value) : String(value);
 }
 
-export function AiPage({ canManage = false, canWrite = false, leaveGuard, onDialogChange, onUncertain }: {
+export function AiPage({ canManage = false, canWrite = false, datasetEvalSupported = false, canDatasetEval = false, captureActive = false,
+  exportSession, leaveGuard, onDialogChange, onUncertain }: {
   canManage?: boolean;
   canWrite?: boolean;
+  datasetEvalSupported?: boolean;
+  canDatasetEval?: boolean;
+  captureActive?: boolean;
+  exportSession?: DatasetExportSession;
   leaveGuard?: MutableRefObject<((proceed: () => void) => void) | null>;
   onDialogChange?: (open: boolean) => void;
   onUncertain?: () => void;
 } = {}) {
+  const [activeWorkspace, setActiveWorkspace] = useState<'toolchain' | 'dataset'>('toolchain');
+  const showDataset = datasetEvalSupported && activeWorkspace === 'dataset';
+  const ownsExportSession = exportSession === undefined;
+  const localExportScope = useMemo(() => ({}), [ownsExportSession]);
+  const localExportSession = useDatasetExportSession(ownsExportSession && datasetEvalSupported && canDatasetEval, datasetEvalTransport, localExportScope);
   const [rows, setRows] = useState<Toolchain[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [creating, setCreating] = useState(false);
@@ -267,14 +279,30 @@ export function AiPage({ canManage = false, canWrite = false, leaveGuard, onDial
     <section className="panel develop-ai-page" aria-labelledby="ai-management-heading" inert={confirmation !== null}>
       <div className="section-title">
         <h2 id="ai-management-heading">AI管理</h2>
-        {(error || notice) && <div className="develop-ai-header-notices">
+        {datasetEvalSupported && <>
+          <div className="ai-eval-top-tabs" role="group" aria-label="AI管理工作区">
+            <button type="button" className="secondary compact" aria-pressed={!showDataset} onClick={() => setActiveWorkspace('toolchain')}>工具链管理</button>
+            <button type="button" className="secondary compact" aria-pressed={showDataset} disabled={navLocked} onClick={() => {
+              if (showDataset) return;
+              discardThen(() => {
+                if (dirty) {
+                  if (creating) changeSelection(selectedId ?? rows[0]?.toolchain_id ?? null);
+                  else if (editor?.saved) setEditor({ draft: editor.saved.draft, saved: editor.saved });
+                }
+                setActiveWorkspace('dataset');
+              });
+            }}>测试集推理</button>
+          </div>
+          <span className="ai-eval-badge ai-eval-offline">测试集评估 · 不写入产线数据库</span>
+        </>}
+        {!showDataset && (error || notice) && <div className="develop-ai-header-notices">
           {error && <span className="error-banner inline-banner" role="alert">读取 AI 工具链失败：{error}{' '}
             <button type="button" className="secondary compact" disabled={lockSelection} onClick={refresh}>重新读取</button>
           </span>}
           {notice && <span className="success-banner inline-banner" role="status">{notice}</span>}
         </div>}
       </div>
-      <div className="develop-ai-layout">
+      {showDataset ? <AiDatasetEvalTab canDatasetEval={canDatasetEval} captureActive={captureActive} exportSession={exportSession ?? localExportSession} /> : <div className="develop-ai-layout">
       <div className="develop-ai-sidebar">
         <div className="develop-management-actions">
           <button className="primary" disabled={!writable || lockSelection || creating} onClick={create}>新建</button>
@@ -349,7 +377,7 @@ export function AiPage({ canManage = false, canWrite = false, leaveGuard, onDial
         </div> : !error && <div className="detail-empty">{loading || detailLoading ? '正在读取工具链…'
           : page > 1 ? '本页暂无工具链，请返回上一页' : canManage ? '暂无 AI 工具链，请点击「新建」创建' : '暂无 AI 工具链'}</div>}
       </section>
-      </div>
+      </div>}
     </section>
     {canManage && confirmation && <div className="modal-backdrop"><section className="user-modal" role="dialog" aria-modal="true" aria-labelledby="ai-confirm-title">
       <header className="modal-heading"><h2 id="ai-confirm-title">{confirmation.kind === 'delete' ? '删除 AI 工具链' : '放弃未保存的修改'}</h2></header>

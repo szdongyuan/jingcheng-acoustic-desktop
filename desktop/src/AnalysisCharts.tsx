@@ -823,7 +823,6 @@ export function AnalysisHeatmap({ times, frequencies, levels, levelUnit, colorSc
           <HeatmapRange range={selected} visible={visible.x} />
         </div> : undefined} />
     <figcaption className="analysis-scale">幅值 {levelUnit}{caption && <> · {caption}</>}
-      {colorScaleDb && <> · <span data-testid="stft-color-scale">固定色阶 {colorScaleDb[0]} 至 {colorScaleDb[1]} {levelUnit}</span></>}
       {latestReading && latestReading.value !== null && <> · <span aria-label="最近电流读数">
         最近电流 {Number(latestReading.value.toPrecision(8))}{current?.unit && ` ${current.unit}`}
         {` · ${Number(latestReading.time.toPrecision(8))} s（时频窗口外）`}

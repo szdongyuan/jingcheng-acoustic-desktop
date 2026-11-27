@@ -6,8 +6,8 @@ import { isFactoryConfigId } from './useFactory';
 import { parseLiveMonitor, type LiveMonitorTelemetry } from './DevelopManualRecorder';
 
 const labels = {
-  idle: '未待命', preparing: '正在准备待命', armed: '产线待命中',
-  disarming: '正在解除待命', faulted: '产线待命故障',
+  idle: '未连接', preparing: '连接中', armed: '已连接',
+  disarming: '正在断开', faulted: '连接异常',
 } as const;
 type Phase = keyof typeof labels;
 type Workorder = {
@@ -132,6 +132,15 @@ function free(snapshot: Snapshot | null): boolean {
   return !!snapshot && snapshot.armId === null && (snapshot.phase === 'idle' || snapshot.phase === 'faulted');
 }
 
+function factoryLabel({ phase, stations }: Snapshot) {
+  if (phase !== 'armed') return labels[phase];
+  if (stations.some(station => station.phase === 'faulted' || station.phase === 'stopped')) return labels.faulted;
+  if (stations.some(station => station.phase === 'preparing' || station.phase === 'handoff' || station.phase === 'connecting')) {
+    return labels.preparing;
+  }
+  return labels.armed;
+}
+
 export function useDevelopFactory(owner: object | null, enabled: boolean) {
   const session = useRef<Session | null>(null);
   const [rendered, setRendered] = useState<{ owner: object; view: View } | null>(null);
@@ -222,7 +231,7 @@ export function useDevelopFactory(owner: object | null, enabled: boolean) {
 
   const locked = enabled && (!view.confirmed || view.command || !free(view.snapshot));
   const permitsLocalCapture = enabled && view.confirmed && !view.command && view.snapshot?.canLocalCapture === true;
-  const label = view.command ? '等待确认工厂指令' : view.confirmed && view.snapshot ? labels[view.snapshot.phase] : '工厂状态待核对';
+  const label = view.command ? '处理中' : view.confirmed && view.snapshot ? factoryLabel(view.snapshot) : '状态待核对';
   return { view, label, locked, permitsLocalCapture, refresh, arm, armStartup, disarm, reconcilePending };
 }
 
@@ -240,7 +249,7 @@ const runPhases: Record<string, string> = {
 };
 
 export function isWaitingForPlcFinish(stations: readonly DevelopFactoryStation[]) {
-  return stations.some(station => station.detail?.includes('等待 PLC 复位完成位'));
+  return stations.some(station => station.phase !== 'faulted' && station.detail === '等待 PLC 复位完成位');
 }
 
 export function DevelopFactoryStatus({ factory, configs, canDisconnect = false }: {
@@ -259,12 +268,12 @@ export function DevelopFactoryStatus({ factory, configs, canDisconnect = false }
     {view.statusError && <p className="statistics-error" role="status">{view.statusError}</p>}
     {canDisconnect && (connected || canRecheck) && <div className="factory-status-actions">
       {connected && <button type="button" className="secondary compact" data-testid="test-factory-disarm"
-        disabled={!view.confirmed || view.command || !snapshot.canDisarm} onClick={factory.disarm}>断开检测连接</button>}
+        disabled={!view.confirmed || view.command || !snapshot.canDisarm} onClick={factory.disarm}>断开连接</button>}
       {canRecheck && <button type="button" className="secondary compact" data-testid="test-factory-recheck"
         onClick={() => void factory.refresh()}>核对 PLC 状态</button>}
     </div>}
     {canDisconnect && connected && view.confirmed && !snapshot.canDisarm && !view.command && <p className="disabled-hint">
-      {isWaitingForPlcFinish(stations) ? '等待 PLC 复位完成位，完成后可断开检测连接。' : '录音、分析或结果回传结束后可断开检测连接。'}
+      {isWaitingForPlcFinish(stations) ? '等待 PLC 复位完成位，完成后可断开连接。' : '录音、分析或结果回传结束后可断开连接。'}
     </p>}
     {stations.length > 0 && <ul className="factory-stations" aria-label="PLC 工位状态">{stations.map(station =>
       <li key={station.configId}>
