@@ -560,13 +560,24 @@ impl<'path> CaptureStore<'path> {
         Ok(stored.receipt(Disposition::Applied))
     }
 
-    /// Replay an exact already indexed fact regardless of subsequent run
-    /// progress. A new publication always requires the expected ACTIVE state.
+    #[cfg(test)]
     pub(crate) fn publish_audio(
         &self,
         run: &AcceptedCapture,
         expected_revision: i64,
         audio: &VerifiedCaptureAudio<'_>,
+    ) -> Result<MutationReceipt> {
+        self.publish_audio_with_current_trace(run, expected_revision, audio, None)
+    }
+
+    /// Replay an exact already indexed fact regardless of subsequent run
+    /// progress. A new publication always requires the expected ACTIVE state.
+    pub(crate) fn publish_audio_with_current_trace(
+        &self,
+        run: &AcceptedCapture,
+        expected_revision: i64,
+        audio: &VerifiedCaptureAudio<'_>,
+        current_trace_json: Option<&str>,
     ) -> Result<MutationReceipt> {
         if expected_revision < 0
             || run.run_id != audio.seal.run_id
@@ -616,6 +627,19 @@ impl<'path> CaptureStore<'path> {
             .map_err(db_error)?;
         if inserted != 1 || !index_is_present(&tx, audio, &verified_at)? {
             return Err(conflict("录音登记后的数据库事实不一致"));
+        }
+        if let Some(trace) = current_trace_json {
+            // The complete trace is bounded by the sampler's fixed capacity.
+            debug_assert!(trace.len() <= MAX_SNAPSHOT_BYTES);
+            if has_run_current_trace(&tx).map_err(db_error)? {
+                let updated = tx.execute(
+                    "UPDATE main.run SET current_trace_json=?1 WHERE run_id=?2 COLLATE BINARY",
+                    params![trace, run.run_id],
+                ).map_err(db_error)?;
+                if updated != 1 {
+                    return Err(conflict("无法保存本次录音的电流采样"));
+                }
+            }
         }
         commit(tx)?;
         Ok(stored.receipt(Disposition::Applied))
@@ -710,6 +734,14 @@ impl<'path> CaptureStore<'path> {
             .map_err(db_error)?;
         Ok(conn)
     }
+}
+
+pub(super) fn has_run_current_trace(conn: &Connection) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('run','main') WHERE name='current_trace_json' COLLATE NOCASE)",
+        [],
+        |row| row.get(0),
+    )
 }
 
 fn index_is_present(
@@ -1281,6 +1313,54 @@ pub(crate) mod tests {
                 Err(error) if !matches => assert_eq!(error.0, "CAPTURE_STORE_WAV"),
                 _ => panic!("held verification disagreed with byte-exact trailer comparison"),
             }
+        }
+    }
+
+    #[test]
+    fn current_trace_is_optional_and_cannot_be_overwritten_by_publication_replay() {
+        let trace = r#"{"schema":"run-current-trace/v1","unit":"A","samples":[[0,1]]}"#;
+        for (version, current) in [(2, Some(trace)), (3, None), (3, Some(trace))] {
+            let (directory, path, conn) = fixture(version);
+            if version == 2 {
+                conn.execute_batch("ALTER TABLE run DROP COLUMN current_trace_json").unwrap();
+            }
+            let store = CaptureStore::new(&path);
+            let run = accepted(directory.path(), RUN_A, WavEncoding::Pcm);
+            let (mut reader, seal) = sealed_wav(directory.path(), &run, AUDIO_A, SAVE_A);
+            let proof = VerifiedCaptureAudio::verify_held(&mut reader, seal, &[]).unwrap();
+            store.accept(&run).unwrap();
+            assert_eq!(store.publish_audio_with_current_trace(&run, 0, &proof, current).unwrap().disposition,
+                Disposition::Applied);
+            assert_eq!(store.publish_audio_with_current_trace(&run, 0, &proof, Some("{}")).unwrap().disposition,
+                Disposition::AlreadyApplied);
+            if version == 3 {
+                let saved: Option<String> = conn.query_row("SELECT current_trace_json FROM run", [], |row| row.get(0)).unwrap();
+                assert_eq!(saved.as_deref(), current);
+                if current.is_some() {
+                    use crate::develop_run_data_export::{export_authorized, RunDataExportOptions};
+                    use std::io::Read;
+
+                    // A saved WAV does not itself make the run exportable.
+                    // Export the retained trace after a terminal outcome.
+                    store.finish(&run, 0, &CaptureTerminal {
+                        state: NonAnalysisTerminalState::Failed,
+                        code: "FIXTURE_NO_ANALYSIS".into(),
+                        summary: None,
+                        terminal_at: SystemTime::now().max(run.accepted_at),
+                    }).unwrap();
+                    let target = directory.path().join("current.zip");
+                    export_authorized(&path, &[RUN_A.into()], RunDataExportOptions {
+                        include_excel: false, include_audio: false,
+                        include_database: false, include_current_csv: true,
+                    }, &target, || false, || Ok(())).unwrap();
+                    let mut zip = zip::ZipArchive::new(fs::File::open(target).unwrap()).unwrap();
+                    let name = zip.file_names().find(|name| name.ends_with("/current.csv")).unwrap().to_owned();
+                    let mut csv = String::new();
+                    zip.by_name(&name).unwrap().read_to_string(&mut csv).unwrap();
+                    assert_eq!(csv, "time_sec,current_a\n0,1\n");
+                }
+            }
+            assert_eq!(count(&conn, "audio"), 1);
         }
     }
 

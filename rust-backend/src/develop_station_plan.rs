@@ -318,6 +318,7 @@ impl StationPlan {
             config_snapshot,
             calibration_snapshot: self.capture.calibration_snapshot.clone(),
             frozen_output: self.capture.frozen_output.clone(),
+            current_meter: self.capture.current_meter.clone(),
         };
         Ok(StationRunPlan {
             plc: self.plc.clone(),

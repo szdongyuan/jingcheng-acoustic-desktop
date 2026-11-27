@@ -198,6 +198,8 @@ pub(super) struct View {
     registered: AtomicBool,
     full_requested: AtomicBool,
     full_interested: AtomicBool,
+    first_read_seen: AtomicBool,
+    startup_until: OnceLock<Instant>,
     metrics_requested: AtomicBool,
     metrics_interested: AtomicBool,
     finished: AtomicBool,
@@ -218,6 +220,8 @@ impl View {
             registered: AtomicBool::new(false),
             full_requested: AtomicBool::new(false),
             full_interested: AtomicBool::new(false),
+            first_read_seen: AtomicBool::new(false),
+            startup_until: OnceLock::new(),
             metrics_requested: AtomicBool::new(false),
             metrics_interested: AtomicBool::new(false),
             finished: AtomicBool::new(false),
@@ -230,12 +234,19 @@ impl View {
     }
 
     pub(super) fn configure(&self, plan: &CapturePlan, generation: u64, start: u64) {
-        if self.registered.load(Ordering::Acquire) {
+        if self.registered.load(Ordering::Acquire) && self.setup.get().is_none() {
             let setup = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 Setup::from_plan(plan, generation, start)
             })).unwrap_or(Err("preview_panic"));
+            // A worker that observes setup must also see the initial offer window.
+            self.startup_until.get_or_init(|| Instant::now() + INTEREST);
             let _ = self.setup.set(setup);
         }
+    }
+
+    fn startup_active(&self, now: Instant) -> bool {
+        !self.first_read_seen.load(Ordering::Acquire)
+            && self.startup_until.get().is_some_and(|until| now < *until)
     }
 
     pub(super) fn offer(&self, block: &ProjectedBlock) {
@@ -248,11 +259,12 @@ impl View {
     }
 
     fn offer_inner(&self, block: &ProjectedBlock) {
-        if !(self.full_interested.load(Ordering::Relaxed) || self.metrics_interested.load(Ordering::Relaxed))
+        if !matches!(self.setup.get(), Some(Ok(_)))
+            || !(self.startup_active(Instant::now()) || self.full_interested.load(Ordering::Acquire)
+                || self.metrics_interested.load(Ordering::Relaxed))
             || self.finished.load(Ordering::Acquire)
             || !self.registered.load(Ordering::Acquire)
             || !self.worker_alive.get().is_some_and(|alive| alive.load(Ordering::Acquire))
-            || !matches!(self.setup.get(), Some(Ok(_)))
         {
             return;
         }
@@ -326,6 +338,7 @@ impl View {
         }
         self.full_interested.store(true, Ordering::Release);
         self.full_requested.store(true, Ordering::Release);
+        self.first_read_seen.store(true, Ordering::Release);
         let latest = self.latest.try_lock().ok().and_then(|value| value.clone());
         let loss = self.loss.load(Ordering::Acquire);
         let stale = latest.as_ref().is_some_and(|value| is_stale(value.loss, loss, value.at));
@@ -444,11 +457,15 @@ impl Slot {
     }
 
     fn poll(&mut self, view: &View, now: Instant, dsp: &mut DspEngine) {
+        let Some(Ok(setup)) = view.setup.get() else { return };
+        // Sample startup before consuming the read pulse. A concurrent first
+        // read is covered either by startup or by the pulse that renews interest.
+        let startup = view.startup_active(now);
         let full_preview = update_interest(
-            &view.full_requested, &view.full_interested, &mut self.last_full_request, now,
+            &view.full_requested, &view.full_interested, &mut self.last_full_request, now, startup,
         );
         let metrics = update_interest(
-            &view.metrics_requested, &view.metrics_interested, &mut self.last_metrics_request, now,
+            &view.metrics_requested, &view.metrics_interested, &mut self.last_metrics_request, now, false,
         );
         if !full_preview {
             if let Ok(mut latest) = view.latest.try_lock() { *latest = None; }
@@ -461,7 +478,6 @@ impl Slot {
             self.summary_dirty = false;
             return;
         }
-        let Some(Ok(setup)) = view.setup.get() else { return };
         if self.input.is_none() {
             self.input = Rolling::new(setup);
         }
@@ -528,13 +544,22 @@ fn update_interest(
     interested: &AtomicBool,
     last_request: &mut Option<Instant>,
     now: Instant,
+    startup: bool,
 ) -> bool {
     if requested.swap(false, Ordering::AcqRel) {
         *last_request = Some(now);
     }
-    let active = last_request.is_some_and(|last| now.duration_since(last) <= INTEREST);
-    interested.store(active, Ordering::Release);
-    active
+    if last_request.is_some_and(|last| now.duration_since(last) <= INTEREST) {
+        interested.store(true, Ordering::Release);
+    } else if !startup {
+        interested.store(false, Ordering::Release);
+        // Don't erase a read that arrived between the first swap and expiry.
+        if requested.swap(false, Ordering::AcqRel) {
+            *last_request = Some(now);
+            interested.store(true, Ordering::Release);
+        }
+    }
+    interested.load(Ordering::Acquire) || startup
 }
 
 fn run(shared: Arc<Shared>) {
@@ -1094,6 +1119,7 @@ mod tests {
             ]}}),
             calibration_snapshot: Value::Null,
             frozen_output: None,
+            current_meter: Ok(None),
         }
     }
 
@@ -1117,6 +1143,64 @@ mod tests {
     fn publish(view: &View, rolling: &Rolling, revision: u64) {
         *view.latest.lock().unwrap() = Some(Arc::new(rolling.snapshot(revision, 0).unwrap()));
         *view.latest_summary.lock().unwrap() = rolling.live_summary(0);
+    }
+
+    #[test]
+    fn configure_primes_stft_before_the_first_read_or_worker_tick() {
+        let view = Arc::new(View::new());
+        view.worker_alive.set(Arc::new(AtomicBool::new(true))).unwrap();
+        view.registered.store(true, Ordering::Release);
+        let mut slot = Slot::new(Arc::downgrade(&view), Instant::now());
+        let mut dsp = DspEngine::new();
+        slot.poll(&view, Instant::now(), &mut dsp);
+        let plan = loudness_plan();
+        view.configure(&plan, 73, 1000);
+        let deadline = *view.startup_until.get().unwrap();
+        view.configure(&plan, 74, 2000);
+        assert_eq!(*view.startup_until.get().unwrap(), deadline);
+        let packet = packet(1000, 4096);
+        view.offer_inner(&ProjectedBlock { start_frame: 1000, frames: packet.frames, samples: packet.samples });
+        assert_eq!(view.packets.lock().unwrap().len(), 1);
+        slot.poll(&view, Instant::now(), &mut dsp);
+        let reply = view.read("run", 5, None, true);
+        assert_eq!(reply["snapshot"]["end_frame"], "5096");
+        assert!(reply["snapshot"]["channels"][0]["stft"]["times_sec"].is_array());
+        assert!(!view.startup_active(Instant::now()));
+        slot.poll(&view, deadline + IDLE, &mut dsp);
+        assert!(slot.last_full_request.is_some());
+        assert!(slot.input.is_some());
+    }
+
+    #[test]
+    fn startup_priming_expires_without_a_reader() {
+        let view = Arc::new(View::new());
+        view.worker_alive.set(Arc::new(AtomicBool::new(true))).unwrap();
+        view.registered.store(true, Ordering::Release);
+        let mut slot = Slot::new(Arc::downgrade(&view), Instant::now());
+        let mut dsp = DspEngine::new();
+        view.configure(&loudness_plan(), 73, 1000);
+        slot.poll(&view, Instant::now(), &mut dsp);
+        assert!(slot.input.is_some());
+        let deadline = *view.startup_until.get().unwrap();
+        slot.poll(&view, deadline + IDLE, &mut dsp);
+        assert!(slot.input.is_none());
+        assert!(!view.full_interested.load(Ordering::Acquire));
+        assert!(slot.last_full_request.is_none());
+    }
+
+    #[test]
+    fn pre_setup_worker_does_not_consume_first_read_pulse() {
+        let view = Arc::new(View::new());
+        view.worker_alive.set(Arc::new(AtomicBool::new(true))).unwrap();
+        view.registered.store(true, Ordering::Release);
+        let mut slot = Slot::new(Arc::downgrade(&view), Instant::now());
+        let mut dsp = DspEngine::new();
+        view.read("run", 5, None, true);
+        slot.poll(&view, Instant::now(), &mut dsp);
+        assert!(view.full_requested.load(Ordering::Acquire));
+        view.configure(&loudness_plan(), 73, 1000);
+        slot.poll(&view, Instant::now(), &mut dsp);
+        assert!(slot.last_full_request.is_some());
     }
 
     #[test]

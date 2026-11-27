@@ -50,6 +50,7 @@ struct DbSnapshot {
     config: Value,
     hardware: Value,
     calibration: Value,
+    current_trace_json: Option<String>,
     audio: AudioStatus,
     audio_for_run_exists: bool,
     audio_verified_at: Option<String>,
@@ -141,10 +142,15 @@ where
         .map_err(db_error)?;
     let schema_version =
         schema_version(&tx).map_err(|(_, detail)| ("CAPTURE_RECOVERY_SCHEMA", detail))?;
-    // SQL inspects the type and UTF-8 byte length before copying large fields
+    let trace_projection = if crate::develop_capture_store::has_run_current_trace(&tx).map_err(db_error)? {
+        "CASE WHEN typeof(current_trace_json)='text' AND octet_length(current_trace_json)<=?2 THEN current_trace_json END"
+    } else {
+        "NULL"
+    };
+    // SQL inspects the type and byte length before copying large fields
     // into Rust. No path or WAV is opened while this transaction is held.
     let row = tx.query_row(
-        "SELECT
+        &format!("SELECT
           CASE WHEN typeof(ingress_kind)='text' AND length(CAST(ingress_kind AS BLOB))<=32 THEN ingress_kind END,
           CASE WHEN typeof(trigger_source)='text' AND length(CAST(trigger_source AS BLOB))<=32 THEN trigger_source END,
           CASE WHEN typeof(state)='text' AND length(CAST(state AS BLOB))<=64 THEN state END,
@@ -154,16 +160,26 @@ where
           CASE WHEN typeof(hardware_snapshot_json)='text' AND length(CAST(hardware_snapshot_json AS BLOB))<=?2
                THEN hardware_snapshot_json END,
           CASE WHEN typeof(calibration_snapshot_json)='text' AND length(CAST(calibration_snapshot_json AS BLOB))<=?2
-               THEN calibration_snapshot_json END
-         FROM main.run WHERE run_id=?1 COLLATE BINARY",
+               THEN calibration_snapshot_json END,
+          {trace_projection}
+         FROM main.run WHERE run_id=?1 COLLATE BINARY"),
         params![run_id, MAX_SNAPSHOT_BYTES],
-        |row| Ok((
-            row.get::<_,Option<String>>(0)?, row.get::<_,Option<String>>(1)?, row.get::<_,Option<String>>(2)?,
-            row.get::<_,i64>(3)?, row.get::<_,i64>(4)?, row.get::<_,Option<i64>>(5)?,
-            row.get::<_,Option<String>>(6)?, row.get::<_,Option<String>>(7)?, row.get::<_,Option<String>>(8)?,
-        )),
+        |row| {
+            let current_trace_json = match row.get_ref(9)? {
+                rusqlite::types::ValueRef::Text(bytes) if bytes.len() <= MAX_SNAPSHOT_BYTES as usize => {
+                    std::str::from_utf8(bytes).ok().map(str::to_owned)
+                }
+                _ => None,
+            };
+            Ok((
+                row.get::<_,Option<String>>(0)?, row.get::<_,Option<String>>(1)?, row.get::<_,Option<String>>(2)?,
+                row.get::<_,i64>(3)?, row.get::<_,i64>(4)?, row.get::<_,Option<i64>>(5)?,
+                row.get::<_,Option<String>>(6)?, row.get::<_,Option<String>>(7)?, row.get::<_,Option<String>>(8)?,
+                current_trace_json,
+            ))
+        },
     ).optional().map_err(db_error)?;
-    let (ingress, trigger, state, revision, config_id, hardware_id, config, hardware, calibration) =
+    let (ingress, trigger, state, revision, config_id, hardware_id, config, hardware, calibration, current_trace_json) =
         row.ok_or(("CAPTURE_RECOVERY_NOT_FOUND", "未找到指定运行".into()))?;
     let ingress = ingress.ok_or_else(|| invalid("运行入口字段无效"))?;
     let trigger = trigger.ok_or_else(|| invalid("运行触发字段无效"))?;
@@ -347,6 +363,7 @@ where
         config,
         hardware,
         calibration,
+        current_trace_json,
         audio,
         audio_for_run_exists,
         audio_verified_at,
@@ -418,6 +435,7 @@ pub(crate) struct AnalysisCaptureInput {
     config_json: String,
     calibration_json: String,
     recovery: DevelopRecovery,
+    current_trace_json: Option<String>,
 }
 
 impl AnalysisCaptureInput {
@@ -448,6 +466,10 @@ impl AnalysisCaptureInput {
 
     pub(crate) fn calibration_json(&self) -> &str {
         &self.calibration_json
+    }
+
+    pub(crate) fn current_trace_json(&self) -> Option<&str> {
+        self.current_trace_json.as_deref()
     }
 
     pub(crate) fn golden_references(&self) -> Option<&Value> {
@@ -623,6 +645,8 @@ pub(crate) fn open_analysis_capture(
         config_json: before.config_json,
         calibration_json: before.calibration_json,
         recovery,
+        // Telemetry is not PCM identity or judgment evidence.
+        current_trace_json: after.current_trace_json,
     })
 }
 
@@ -1328,6 +1352,22 @@ mod tests {
                 .0,
             "CANCELLED"
         );
+    }
+
+    #[test]
+    fn analysis_input_isolates_optional_current_trace_and_supports_v2() {
+        let (fixture, audio) = sealed_fixture();
+        let read = || open_analysis_capture(&fixture.path, &audio, || false).unwrap();
+        assert!(read().current_trace_json().is_none());
+        let db = &fixture.db;
+        db.execute_batch("ALTER TABLE run ADD COLUMN current_trace_json TEXT").unwrap();
+        let trace = r#"{"schema":"run-current-trace/v1","unit":"A","samples":[[0,1]]}"#;
+        db.execute("UPDATE run SET current_trace_json=?1", [trace]).unwrap();
+        assert_eq!(read().current_trace_json(), Some(trace));
+        for sql in ["CAST(X'FF' AS TEXT)", "X'7B7D'", "'{}' || printf('%4194304s','')"] {
+            db.execute_batch(&format!("UPDATE run SET current_trace_json={sql}")).unwrap();
+            assert!(read().current_trace_json().is_none(), "{sql}");
+        }
     }
 
     #[test]

@@ -672,6 +672,7 @@ mod tests {
             }),
             calibration_snapshot: json!({}),
             frozen_output: None,
+            current_meter: Ok(None),
         }
     }
 

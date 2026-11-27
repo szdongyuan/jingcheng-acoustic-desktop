@@ -1,6 +1,7 @@
 //! Manual capture windows from a resident CPAL source, with independent
 //! durable storage and cancellation for each configuration.
 
+use crate::current_meter_rpc::CurrentView;
 use crate::develop_capture_plan::{
     capture_source_identity, fit_capture_ai_context, frozen_golden_references,
     unavailable_golden_references, CapturePlan, GoldenReferenceTiming, GOLDEN_REFERENCES,
@@ -273,6 +274,15 @@ struct Control {
     volatile_recovery: Mutex<Option<Arc<PendingRecovery>>>,
     preparation_custody: Mutex<Option<PreparationCustody>>,
     preview: Arc<preview::View>,
+    current: Arc<CurrentView>,
+}
+
+struct CurrentStopGuard<'a>(&'a CurrentView);
+
+impl Drop for CurrentStopGuard<'_> {
+    fn drop(&mut self) {
+        self.0.stop();
+    }
 }
 
 #[derive(Default)]
@@ -396,7 +406,22 @@ impl Control {
             volatile_recovery: Mutex::new(None),
             preparation_custody: Mutex::new(None),
             preview: Arc::new(preview::View::new()),
+            current: Arc::default(),
         }
+    }
+
+    fn start_current(
+        &self,
+        observation: ResidentTicketObservation,
+        plan: &CapturePlan,
+    ) -> CurrentStopGuard<'_> {
+        self.current.observe_develop_start(
+            observation.observation_end,
+            plan.spec.sample_rate,
+            plan.spec.expected_frames,
+        );
+        self.current.start_detached(plan.current_meter.clone());
+        CurrentStopGuard(&self.current)
     }
 
     fn update(&self, edit: impl FnOnce(&mut Status)) {
@@ -754,6 +779,7 @@ impl ManualRecorder {
                     perform(job_run, &job_control, &fleet)
                 }))
                 .unwrap_or_else(|_| Err(("CAPTURE_WORKER", "录音工作线程异常结束".into())));
+                job_control.current.stop();
                 job_control.preview.finish();
                 if let Err((code, detail)) = outcome {
                     job_control.update(|status| {
@@ -818,7 +844,13 @@ impl ManualRecorder {
         let job = self.jobs.iter()
             .find(|job| job.session == session && run_id.as_str() == Some(job.run_id.as_str()))
             .ok_or(("CAPTURE_STALE", "这条录音已停止或录音编号已变化".into()))?;
-        Ok(job.control.preview.read(&job.run_id, job.config_id, after, !job.worker.is_finished()))
+        let mut reply = job.control.preview.read(&job.run_id, job.config_id, after, !job.worker.is_finished());
+        if reply["phase"] != "ended" {
+            if let Some(current) = job.control.current.live_full_snapshot() {
+                reply["current"] = current;
+            }
+        }
+        Ok(reply)
     }
 
     fn status_for(&self, session: u64, focus: Option<&Job>) -> Result<Value> {
@@ -849,6 +881,7 @@ impl ManualRecorder {
         }
         if !job.worker.is_finished() {
             job.control.canceled.store(true, Ordering::Release);
+            job.control.current.stop();
         }
         self.status_for(session, Some(job))
     }
@@ -857,6 +890,7 @@ impl ManualRecorder {
         for job in &self.jobs {
             if !job.worker.is_finished() {
                 job.control.canceled.store(true, Ordering::Release);
+                job.control.current.stop();
             }
         }
         self.live_monitor.stop_all();
@@ -1086,7 +1120,8 @@ fn capture(
             format!("无法读取驻留源游标 ({error:?})"),
         )
     })?;
-    if scanner.is_some() && ticket.observation().generation != generation {
+    let observation = ticket.observation();
+    if scanner.is_some() && observation.generation != generation {
         return Err((
             "CAPTURE_SOURCE_FAULT",
             "扫码后的驻留源代次已变化，请核对本次请求".into(),
@@ -1109,6 +1144,7 @@ fn capture(
         }
         Err(error) => return Err(error),
     };
+    let _current_guard = control.start_current(observation, &plan);
     write_window(
         CaptureWrite {
             data: &data,
@@ -1157,6 +1193,7 @@ fn capture_plc(
         Arc::clone(&control.writer_failed),
         monitor_sender,
     )?;
+    let _current_guard = control.start_current(observation, base_plan);
     control.preview.configure(base_plan, generation, window.source_start);
     let base = CaptureWrite {
         data,
@@ -1187,7 +1224,7 @@ fn capture_plc(
             capture: base_plan,
             binding,
         },
-        |wait| receive_preview(&window, &control.preview, Some(wait)),
+        |wait| receive_preview(&window, control, Some(wait)),
     );
     match order {
         Ok(order) => write_window(
@@ -1274,11 +1311,14 @@ enum MetadataWait {
 
 fn receive_preview(
     window: &ResidentWindow,
-    preview: &preview::View,
+    control: &Control,
     wait: Option<Duration>,
 ) -> std::result::Result<ProjectedBlock, RecvTimeoutError> {
     let block = window.receive(wait)?;
-    preview.offer(&block);
+    control.current.advance_frames(
+        block.start_frame.saturating_add(block.frames).saturating_sub(window.source_start),
+    );
+    control.preview.offer(&block);
     Ok(block)
 }
 
@@ -1443,7 +1483,7 @@ fn capture_golden_references(
     // Keep draining the exact window while the optional reference is hashed.
     // WAV registration proceeds after a bounded wait even if the file stalls.
     let reference = receive_window_metadata(&receiver, &control.canceled, buffered, CHECKPOINT_PERIOD,
-        |wait| receive_preview(window, &control.preview, Some(wait)),
+        |wait| receive_preview(window, control, Some(wait)),
     );
     canceled.store(true, Ordering::Release);
     Some(reference.unwrap_or_else(|failure| unavailable_golden_references(match failure {
@@ -1517,7 +1557,7 @@ fn write_window(
         &control.writer_failed,
         &mut buffered,
         (PENDING_AUDIO_BYTES, MAX_PREPARATION_BLOCKS),
-        |wait| receive_preview(window, &control.preview, Some(wait)),
+        |wait| receive_preview(window, control, Some(wait)),
         || window.result().is_some(),
         || DevelopRunWriter::prepare(data, plan, binding, run_id, generation, origin, golden_references),
     ) {
@@ -1598,6 +1638,7 @@ fn write_window(
         raw_tail: None,
         history: None,
     });
+    control.current.stop();
     control.update(|status| {
         status.phase = "saving";
         status.native_accepted = ended.accepted_frames;
@@ -1615,7 +1656,7 @@ fn write_window(
         }
     };
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        settle_writer(&mut run, control, conclusion)
+        settle_writer(&mut run, control, conclusion, Some(&control.current))
     }))
     .unwrap_or_else(|_| Err(internal("录音收尾异常中断，保留未确认的样本")));
     if result.is_ok()
@@ -1957,22 +1998,32 @@ impl DevelopRunWriter {
         &mut self.writer
     }
 
-    pub(crate) fn finish(
+    #[cfg(test)]
+    pub(crate) fn finish(&mut self, conclusion: RunWriterConclusion) -> Result<RunWriterSettlement> {
+        self.finish_with_current(conclusion, None)
+    }
+
+    fn finish_with_current(
         &mut self,
         conclusion: RunWriterConclusion,
+        current: Option<&CurrentView>,
     ) -> Result<RunWriterSettlement> {
         match conclusion {
-            RunWriterConclusion::Complete => self.finish_complete(),
+            RunWriterConclusion::Complete => self.finish_complete(current),
             RunWriterConclusion::Canceled(detail) => self.finish_partial(true, detail),
             RunWriterConclusion::Failed(detail) => self.finish_partial(false, detail),
         }
     }
 
-    fn finish_complete(&mut self) -> Result<RunWriterSettlement> {
+    fn finish_complete(&mut self, current: Option<&CurrentView>) -> Result<RunWriterSettlement> {
         let sealed = match self.writer.seal_complete() {
             Ok(sealed) => sealed,
             Err(detail) => return self.finish_partial(false, detail),
         };
+        let current_trace_json = current.and_then(|current| {
+            current.seal(sealed.digest.frames);
+            current.run_current_trace_v1().map(|trace| trace.to_string())
+        });
         let store = CaptureStore::new(&self.run_path);
         let identity = &sealed.identity;
         let publication = CaptureWavSeal {
@@ -1999,7 +2050,9 @@ impl DevelopRunWriter {
                     publication,
                     &self.calibration_trailer,
                 )?;
-                retry_store(|| store.publish_audio(&self.accepted, 0, &verified))
+                retry_store(|| store.publish_audio_with_current_trace(
+                    &self.accepted, 0, &verified, current_trace_json.as_deref(),
+                ))
             })
             .map_err(|detail| ("CAPTURE_STORE_WAV", detail))
             .and_then(|result| result);
@@ -2153,7 +2206,7 @@ fn copy_blocks(
                 .then(|| CHECKPOINT_PERIOD.saturating_sub(last_checkpoint.elapsed()));
             let block = match buffered
                 .pop_front()
-                .map_or_else(|| receive_preview(window, &control.preview, wait), Ok)
+                .map_or_else(|| receive_preview(window, control, wait), Ok)
             {
                 Ok(block) => block,
                 Err(RecvTimeoutError::Disconnected) => break,
@@ -2253,8 +2306,9 @@ fn settle_writer(
     run: &mut DevelopRunWriter,
     control: &Control,
     conclusion: RunWriterConclusion,
+    current: Option<&CurrentView>,
 ) -> Result<()> {
-    let result = run.finish(conclusion);
+    let result = run.finish_with_current(conclusion, current);
     control.progress(run.progress());
     control.update(|status| match result.as_ref() {
         Ok(RunWriterSettlement::Saved {
@@ -2473,10 +2527,7 @@ pub(crate) mod tests {
         }
     }
 
-    fn plc_run_plan() -> StationRunPlan {
-        use crate::develop_plc_trigger_input::ObservedWorkorder;
-        use jingchen_backend::cpal_input::HostKind;
-
+    fn plc_config_db() -> rusqlite::Connection {
         let conn = rusqlite::Connection::open_in_memory().unwrap();
         conn.execute_batch(
             "CREATE TABLE test_config_table(config_id INTEGER,config_name TEXT,plc_id INTEGER,
@@ -2503,6 +2554,51 @@ pub(crate) mod tests {
             "INSERT INTO managed_audio_input_table VALUES(31,'Fixture',1,NULL,'Input','Windows WASAPI',48000,3,1,?1,'2026','2026')",
             [calibration],
         ).unwrap();
+        conn
+    }
+
+    #[test]
+    fn capture_plan_freezes_modbus_and_exact_plc_without_making_meter_required() {
+        let conn = plc_config_db();
+        let tx = conn.unchecked_transaction().unwrap();
+        let read = || CapturePlan::read(&tx, 7, &json!({})).unwrap();
+        assert!(matches!(read().current_meter, Ok(None)));
+        tx.execute_batch("ALTER TABLE test_config_table ADD COLUMN current_meter_enabled;
+            ALTER TABLE test_config_table ADD COLUMN current_meter_source;
+            ALTER TABLE test_config_table ADD COLUMN current_meter_host;
+            ALTER TABLE test_config_table ADD COLUMN current_meter_scale;
+            ALTER TABLE test_config_table ADD COLUMN result_dashboard_layout;
+            ALTER TABLE plc_field_offset_table ADD COLUMN current_value_offset;
+            UPDATE test_config_table SET current_meter_enabled=1,current_meter_host='127.0.0.1';").unwrap();
+        let mut layout = jingchen_backend::dashboard_layout::default_develop_layout();
+        layout["rows"] = json!(3);
+        let padded = format!("{}{}", layout, " ".repeat(32 * 1024));
+        tx.execute("UPDATE test_config_table SET result_dashboard_layout=?1", [&padded]).unwrap();
+        let modbus = read();
+        assert_eq!(modbus.config_snapshot["config"]["result_dashboard_layout"], layout);
+        assert_eq!(modbus.config_snapshot["config"]["current_meter"]["host"], "127.0.0.1");
+        assert_eq!(modbus.current_meter.unwrap().unwrap().unit(), Some("mA"));
+        tx.execute_batch("UPDATE test_config_table SET current_meter_source='plc',plc_id=9007199254740993;
+            UPDATE plc_table SET id=9007199254740993;
+            UPDATE plc_field_offset_table SET plc_id=9007199254740993,current_value_offset='100.0';").unwrap();
+        let plc = read();
+        assert_eq!(plc.config_snapshot["config"]["plc_id"].as_i64(), Some(9007199254740993));
+        assert_eq!(plc.config_snapshot["config"]["current_meter"]["source"], "plc");
+        assert_eq!(plc.current_meter.unwrap().unwrap().unit(), Some("A"));
+        for malformed in ["1.5", "NULL", "zeroblob(3145728)", "'not-an-id'", "CAST(X'FF' AS TEXT)", "1e100"] {
+            tx.execute_batch(&format!("UPDATE test_config_table SET plc_id={malformed}")).unwrap();
+            let plan = read();
+            assert!(matches!(plan.current_meter, Err(ref detail) if detail.contains("plc_id")), "{malformed}");
+            assert_eq!(plan.config_snapshot["config"]["current_meter"]["enabled"], false);
+            assert_eq!(plan.spec.expected_frames, 48_000);
+        }
+    }
+
+    fn plc_run_plan() -> StationRunPlan {
+        use crate::develop_plc_trigger_input::ObservedWorkorder;
+        use jingchen_backend::cpal_input::HostKind;
+
+        let conn = plc_config_db();
         let plc = FrozenPlcInput::load(&conn, 7, None).unwrap();
         let tx = conn.unchecked_transaction().unwrap();
         let capture = CapturePlan::read(
@@ -2536,6 +2632,79 @@ pub(crate) mod tests {
             torque_status: None,
         };
         StationRunPlan { plc, capture, binding, workorder, observed_at: Instant::now(), output: None }
+    }
+
+    #[test]
+    fn settle_writer_includes_current_observed_after_the_last_checkpoint() {
+        use crate::current_meter_io::MeterPlan;
+        use crate::current_meter_rpc::Submitter;
+        use jingchen_backend::audio::{CaptureBounds, TimingQuality};
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let (directory, db_path, conn) = crate::develop_capture_store::tests::fixture(3);
+        let StationRunPlan { capture, binding, .. } = plc_run_plan();
+        let run_id = new_uuid().unwrap();
+        let mut writer = DevelopRunWriter::prepare(directory.path(), &capture, &binding, run_id.clone(),
+            42, CaptureOrigin::FreshStream, None).unwrap();
+        writer.bind_window(0).unwrap();
+        let target = capture.spec.expected_frames;
+        for (start, frames) in [(0, 1), (1, target - 1)] {
+            writer.writer_mut().append_projected(ProjectedChunk { source_generation: 42,
+                first_source_frame: start, samples: [0.5, -0.5].repeat(frames as usize).into() }, &|| false).unwrap();
+            if start == 0 { writer.writer_mut().checkpoint().unwrap(); }
+        }
+        assert_eq!(writer.progress().durable_frames, 1);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let meter = MeterPlan::load(&conn, &json!({"current_meter":{
+            "enabled":true,"source":"modbus_tcp","host":"127.0.0.1","port":port,"unit_id":1,
+            "register_type":"input","register_address":0,"register_count":1,"data_type":"uint16",
+            "byte_order":"big","word_order":"big","scale":0.001,"offset":0.0,
+            "poll_interval_ms":20,"timeout_ms":5000,
+        }})).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let control = Control::new(Arc::default());
+        let worker = Submitter::spawn().unwrap();
+        let bounds = CaptureBounds { requested_monotonic_seconds: 0.0, attach_sample: 0,
+            attach_monotonic_seconds: 0.0, timing_quality: TimingQuality::FreshSourceStart,
+            warmup_frames: 0, target_frames: target, retained_start: 0, retained_end: target };
+        assert!(control.current.start(Ok(meter), Some(&worker)));
+        let until = Instant::now() + Duration::from_secs(5);
+        let mut stream = loop {
+            match listener.accept() {
+                Ok((stream, _)) => break stream,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    assert!(Instant::now() < until, "meter never connected");
+                    thread::sleep(Duration::from_millis(2));
+                }
+                Err(e) => panic!("{e}"),
+            }
+        };
+        stream.set_nonblocking(false).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let mut request = [0; 12];
+        stream.read_exact(&mut request).unwrap();
+        let origin = Instant::now() - Duration::from_millis(100);
+        control.current.observe_capture(origin, capture.spec.sample_rate, bounds, target);
+        stream.write_all(&[request[0], request[1], 0, 0, 0, 5, 1, 4, 2, 0, 42]).unwrap();
+        let until = Instant::now() + Duration::from_millis(800);
+        while control.current.snapshot().unwrap()["phase"] != "sampling" {
+            assert!(Instant::now() < until, "meter never published a reading");
+            thread::sleep(Duration::from_millis(2));
+        }
+        control.current.observe_capture(origin, capture.spec.sample_rate, bounds, 1);
+        control.current.stop();
+        settle_writer(&mut writer, &control, RunWriterConclusion::Complete, Some(&control.current)).unwrap();
+        assert_eq!(control.status.lock().unwrap().phase, "saved");
+        let trace: Option<String> = conn.query_row("SELECT current_trace_json FROM run WHERE run_id=?1",
+            [&run_id], |row| row.get(0)).unwrap();
+        let trace: Value = serde_json::from_str(&trace.expect("sealed trace")).unwrap();
+        assert_eq!(trace["schema"], "run-current-trace/v1");
+        assert_eq!(trace["unit"], "mA");
+        assert!(trace["samples"][0][0].as_f64().unwrap() >= 0.1);
+        assert_eq!(trace["samples"][0][1], 0.042);
+        assert_eq!(CaptureStore::new(&db_path).check_encoding(WavEncoding::Pcm), Ok(()));
     }
 
     #[test]

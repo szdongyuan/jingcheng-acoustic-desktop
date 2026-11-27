@@ -2,7 +2,7 @@
 //! wait for the meter thread, its socket, or its sample buffer.
 
 use std::io;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::thread::{self, Thread};
 use std::time::{Duration, Instant};
@@ -16,14 +16,24 @@ const MAX_STORED: usize = 4096;
 const MAX_POINTS: usize = 512;
 const RAW_TAIL: usize = 256;
 const LIVE_SECONDS: f64 = 4.0;
+const MAX_DETACHED_SAMPLERS: usize = 16;
+static ACTIVE_DETACHED_SAMPLERS: AtomicUsize = AtomicUsize::new(0);
 
 #[derive(Default)]
 pub(crate) struct CurrentView {
+    // Mirrors the committed stop bit for lock-free socket cancellation checks.
     stopping: AtomicBool,
     clock: OnceLock<Timeline>,
     sampler: OnceLock<Thread>,
     retained_frames: AtomicU64,
     trace: Mutex<Option<Trace>>,
+    committed: Mutex<CommitState>,
+}
+
+#[derive(Default)]
+struct CommitState {
+    stopped: bool,
+    latest: Option<Arc<Trace>>,
 }
 
 #[derive(Clone)]
@@ -60,16 +70,21 @@ impl Timeline {
         })
     }
 
-    fn position(&self, observed: Instant, retained_frames: u64) -> Option<f64> {
+    fn from_develop(first_frame: Instant, sample_rate: u32, target_frames: u64) -> Option<Self> {
+        (sample_rate != 0 && target_frames != 0).then_some(Self {
+            first_frame,
+            sample_rate,
+            target_frames,
+        })
+    }
+
+    fn position(&self, observed: Instant, retained_frames: u64, inclusive_end: bool) -> Option<f64> {
         let elapsed = observed.checked_duration_since(self.first_frame)?;
-        // Compare the actual half-open sample interval before converting the
-        // timestamp to floating point for display.
-        let frames = retained_frames.min(self.target_frames);
-        (elapsed
-            .as_nanos()
-            .saturating_mul(u128::from(self.sample_rate))
-            < u128::from(frames) * 1_000_000_000)
-            .then(|| elapsed.as_secs_f64())
+        // Compare exact bounds before converting to floating point. Only the
+        // sealed develop trace includes a reading exactly at the end.
+        let position = elapsed.as_nanos() * u128::from(self.sample_rate);
+        let end = u128::from(retained_frames.min(self.target_frames)) * 1_000_000_000;
+        (position < end || (inclusive_end && position == end)).then(|| elapsed.as_secs_f64())
     }
 }
 
@@ -78,6 +93,32 @@ impl CurrentView {
         self: &Arc<Self>,
         plan: Result<Option<MeterPlan>, String>,
         worker: Option<&Submitter>,
+    ) -> bool {
+        self.start_with(plan, |task| {
+            worker.is_some_and(|worker| worker.0.try_send(task).is_ok())
+        })
+    }
+
+    pub(crate) fn start_detached(self: &Arc<Self>, plan: Result<Option<MeterPlan>, String>) -> bool {
+        self.start_with(plan, |task| {
+            let Some(slot) = DetachedSlot::acquire() else {
+                return false;
+            };
+            thread::Builder::new()
+                .name("develop-current-meter".into())
+                .spawn(move || {
+                    let _slot = slot;
+                    lower_thread_priority();
+                    run_task(&task);
+                })
+                .is_ok()
+        })
+    }
+
+    fn start_with(
+        self: &Arc<Self>,
+        plan: Result<Option<MeterPlan>, String>,
+        submit: impl FnOnce(Task) -> bool,
     ) -> bool {
         let plan = match plan {
             Ok(Some(plan)) => plan,
@@ -96,7 +137,7 @@ impl CurrentView {
             plan,
             view: Arc::clone(self),
         };
-        if worker.is_some_and(|worker| worker.0.try_send(task).is_ok()) {
+        if submit(task) {
             true
         } else {
             self.initialize(unit, Some("电流采样线程当前不可用".into()));
@@ -105,11 +146,29 @@ impl CurrentView {
     }
 
     fn initialize(&self, unit: Option<&'static str>, detail: Option<String>) {
-        *self.trace.lock().unwrap_or_else(|error| error.into_inner()) = Some(Trace {
+        let initial = Trace {
             unit,
             detail: detail.map(bounded_detail),
             samples: Vec::new(),
-        });
+        };
+        *self.trace.lock().unwrap_or_else(|error| error.into_inner()) = Some(initial.clone());
+        self.commit_trace(Arc::new(initial));
+    }
+
+    fn commit_trace(&self, next: Arc<Trace>) {
+        let previous = {
+            let mut state = self.committed.lock().unwrap_or_else(|error| error.into_inner());
+            if state.stopped {
+                return;
+            }
+            state.latest.replace(next)
+        };
+        drop(previous);
+    }
+
+    fn committed_trace(&self) -> Option<(bool, Arc<Trace>)> {
+        let state = self.committed.lock().unwrap_or_else(|error| error.into_inner());
+        Some((state.stopped, state.latest.clone()?))
     }
 
     pub(crate) fn observe_capture(
@@ -129,7 +188,12 @@ impl CurrentView {
     }
 
     pub(crate) fn stop(&self) {
-        if !self.stopping.swap(true, Ordering::AcqRel) {
+        let was_stopping = {
+            let mut state = self.committed.lock().unwrap_or_else(|error| error.into_inner());
+            state.stopped = true;
+            self.stopping.swap(true, Ordering::AcqRel)
+        };
+        if !was_stopping {
             if let Some(thread) = self.sampler.get() {
                 thread.unpark();
             }
@@ -169,22 +233,62 @@ impl CurrentView {
                 None
             }
         };
-        if trace.samples.last().is_some_and(|last| {
+        if !trace.samples.last().is_some_and(|last| {
             last.observed >= observed || (last.value.is_none() && value.is_none())
         }) {
-            return;
+            if trace.samples.len() == MAX_STORED {
+                let (history, tail) = trace.samples.split_at(MAX_STORED - RAW_TAIL);
+                let mut compact = reduce(
+                    history,
+                    MAX_STORED / 2 - RAW_TAIL,
+                    self.clock.get().map(|clock| (clock, clock.target_frames)),
+                );
+                compact.extend_from_slice(tail);
+                trace.samples = compact;
+            }
+            trace.samples.push(Sample { observed, value });
         }
-        if trace.samples.len() == MAX_STORED {
-            let (history, tail) = trace.samples.split_at(MAX_STORED - RAW_TAIL);
-            let mut compact = reduce(
-                history,
-                MAX_STORED / 2 - RAW_TAIL,
-                self.clock.get().map(|clock| (clock, clock.target_frames)),
-            );
-            compact.extend_from_slice(tail);
-            trace.samples = compact;
+        let next = Arc::new(trace.clone());
+        drop(current);
+        self.commit_trace(next);
+    }
+
+    pub(crate) fn observe_develop_start(
+        &self,
+        first_frame: Instant,
+        sample_rate: u32,
+        target_frames: u64,
+    ) {
+        if let Some(clock) = Timeline::from_develop(first_frame, sample_rate, target_frames) {
+            let _ = self.clock.set(clock);
         }
-        trace.samples.push(Sample { observed, value });
+    }
+
+    pub(crate) fn advance_frames(&self, frames: u64) {
+        self.retained_frames.fetch_max(frames, Ordering::Release);
+    }
+
+    pub(crate) fn live_full_snapshot(&self) -> Option<Value> {
+        self.project(false)
+    }
+
+    pub(crate) fn run_current_trace_v1(&self) -> Option<Value> {
+        let (_, trace) = self.committed_trace()?;
+        let clock = self.clock.get()?;
+        let frames = self.retained_frames.load(Ordering::Acquire);
+        let mut samples: Vec<[f64; 2]> = Vec::new();
+        for sample in &trace.samples {
+            let Some(value) = sample.value else { continue };
+            let Some(time) = clock.position(sample.observed, frames, true) else {
+                continue;
+            };
+            if samples.last().is_none_or(|last| time > last[0]) {
+                samples.push([time, value]);
+            }
+        }
+        (!samples.is_empty()).then(|| {
+            json!({"schema":"run-current-trace/v1","unit":trace.unit,"samples":samples})
+        })
     }
 
     pub(crate) fn snapshot(&self) -> Option<Value> {
@@ -196,14 +300,9 @@ impl CurrentView {
     }
 
     fn project(&self, live: bool) -> Option<Value> {
-        // Copy only the bounded trace. No socket is borrowed or held here.
-        let trace = self
-            .trace
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .clone()?;
+        let (stopped, trace) = self.committed_trace()?;
         let frames = self.retained_frames.load(Ordering::Acquire);
-        let mut samples = trace.samples;
+        let mut samples = trace.samples.clone();
         let points: Vec<Value> = if let Some(clock) = self.clock.get() {
             let frames = frames.min(clock.target_frames);
             let start = if live {
@@ -213,14 +312,14 @@ impl CurrentView {
             };
             samples.retain(|sample| {
                 clock
-                    .position(sample.observed, frames)
+                    .position(sample.observed, frames, false)
                     .is_some_and(|time| time >= start)
             });
             reduce(&samples, MAX_POINTS, (!live).then_some((clock, frames)))
                 .iter()
                 .filter_map(|sample| {
                     clock
-                        .position(sample.observed, frames)
+                        .position(sample.observed, frames, false)
                         .map(|time_sec| json!({"time_sec":time_sec,"value":sample.value}))
                 })
                 .collect()
@@ -229,8 +328,7 @@ impl CurrentView {
         };
         let has_reading =
             self.clock.get().is_some() && samples.iter().any(|sample| sample.value.is_some());
-        let stopped = self.stopping.load(Ordering::Acquire);
-        let (phase, detail) = match (stopped, has_reading, trace.detail) {
+        let (phase, detail) = match (stopped, has_reading, trace.detail.clone()) {
             (true, true, detail) => ("finished", detail),
             (true, false, detail) => (
                 "unavailable",
@@ -323,6 +421,25 @@ struct Task {
     view: Arc<CurrentView>,
 }
 
+struct DetachedSlot;
+
+impl DetachedSlot {
+    fn acquire() -> Option<Self> {
+        ACTIVE_DETACHED_SAMPLERS
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |active| {
+                (active < MAX_DETACHED_SAMPLERS).then_some(active + 1)
+            })
+            .ok()
+            .map(|_| Self)
+    }
+}
+
+impl Drop for DetachedSlot {
+    fn drop(&mut self) {
+        ACTIVE_DETACHED_SAMPLERS.fetch_sub(1, Ordering::Release);
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct Submitter(mpsc::SyncSender<Task>);
 
@@ -332,25 +449,30 @@ impl Submitter {
         thread::Builder::new()
             .name("current-meter".into())
             .spawn(move || {
-                use windows_sys::Win32::System::Threading::{
-                    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
-                };
-                // SAFETY: this pseudo-handle is for the calling thread only.
-                unsafe {
-                    let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-                }
+                lower_thread_priority();
                 for task in tasks {
-                    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&task)))
-                        .is_err()
-                    {
-                        task.view
-                            .observe(Instant::now(), Err("电流采样异常退出".into()));
-                    }
+                    run_task(&task);
                 }
             })?;
         // Dropping the sender eventually closes the worker. Optional socket
         // teardown is independent of every recording owner and of shutdown.
         Ok(Self(sender))
+    }
+}
+
+fn lower_thread_priority() {
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+    };
+    // SAFETY: this pseudo-handle is for the calling thread only.
+    unsafe {
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    }
+}
+
+fn run_task(task: &Task) {
+    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(task))).is_err() {
+        task.view.observe(Instant::now(), Err("电流采样异常退出".into()));
     }
 }
 
@@ -413,6 +535,145 @@ mod tests {
         };
         view.observe_capture(origin, 1000, bounds, frames);
         origin + Duration::from_millis(150)
+    }
+
+    #[test]
+    fn develop_clock_streams_the_full_window_and_persists_only_readings_including_the_end() {
+        let view = CurrentView::default();
+        let start = Instant::now();
+        view.initialize(Some("A"), None);
+        view.observe_develop_start(start, 1000, 6000);
+        view.observe(start - Duration::from_millis(1), Ok(99.0));
+        view.observe(start, Ok(2.0));
+        view.observe(start + Duration::from_millis(1), Err("timeout".into()));
+        view.observe(start + Duration::from_millis(2), Ok(3.0));
+        view.observe(start + Duration::from_secs(5), Ok(4.0));
+        view.observe(start + Duration::from_millis(5001), Ok(99.0));
+        view.advance_frames(5000);
+        view.advance_frames(1000);
+        assert_eq!(view.live_full_snapshot().unwrap()["points"], json!([
+            {"time_sec":0.0,"value":2.0}, {"time_sec":0.001,"value":null},
+            {"time_sec":0.002,"value":3.0},
+        ]));
+        assert_eq!(view.live_snapshot().unwrap()["points"], json!([]));
+        view.seal(5000);
+        assert_eq!(view.run_current_trace_v1().unwrap(), json!({
+            "schema":"run-current-trace/v1", "unit":"A", "samples":[[0.0,2.0],[0.002,3.0],[5.0,4.0]],
+        }));
+    }
+
+    #[test]
+    fn detached_stations_sample_independently_and_release_workers_on_stop() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let meters = [(); 2].map(|()| {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let conn = rusqlite::Connection::open_in_memory().unwrap();
+            let plan = MeterPlan::load(&conn, &json!({"current_meter":{
+                "enabled":true,"source":"modbus_tcp","host":"127.0.0.1","port":port,"unit_id":1,
+                "register_type":"input","register_address":0,"register_count":1,"data_type":"uint16",
+                "byte_order":"big","word_order":"big","scale":1.0,"offset":0.0,
+                "poll_interval_ms":20,"timeout_ms":5000
+            }})).unwrap();
+            let view = Arc::new(CurrentView::default());
+            view.observe_develop_start(Instant::now(), 1000, 60_000);
+            view.advance_frames(60_000);
+            assert!(view.start_detached(Ok(plan.clone())));
+            (view, listener, plan.unwrap())
+        });
+        // The shared connector may reject overlapping dial submissions;
+        // a short poll interval lets the sampler retry without serializing I/O.
+        let wait_for = |stage: &str, ready: &mut dyn FnMut() -> bool| {
+            let until = Instant::now() + Duration::from_secs(5);
+            while !ready() {
+                assert!(Instant::now() < until, "meter operation timed out: {stage}");
+                thread::sleep(Duration::from_millis(2));
+            }
+        };
+        let read_request = |listener: &TcpListener| {
+            let mut accepted = None;
+            wait_for("TCP accept", &mut || match listener.accept() {
+                Ok((stream, _)) => { accepted = Some(stream); true }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => false,
+                Err(error) => panic!("{error}"),
+            });
+            let mut stream = accepted.unwrap();
+            stream.set_nonblocking(false).unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let mut request = [0; 12];
+            stream.read_exact(&mut request).unwrap();
+            (stream, request)
+        };
+        let (_held, _) = read_request(&meters[0].1);
+        let (mut stream, request) = read_request(&meters[1].1);
+        stream.write_all(&[request[0], request[1], 0, 0, 0, 5, 1, 4, 2, 0, 42]).unwrap();
+        wait_for("second station reading", &mut || {
+            meters[1].0.live_full_snapshot().unwrap()["points"]
+                .as_array().unwrap().iter().any(|point| point["value"] == 42.0)
+        });
+        assert!(meters[0].0.snapshot().unwrap()["points"]
+            .as_array().unwrap().iter().all(|point| point["value"].is_null()));
+
+        let reservations: Vec<_> = (2..MAX_DETACHED_SAMPLERS)
+            .map(|_| DetachedSlot::acquire().unwrap())
+            .collect();
+        let rejected = Arc::new(CurrentView::default());
+        assert!(!rejected.start_detached(Ok(Some(meters[0].2.clone()))));
+        assert_eq!(rejected.live_full_snapshot().unwrap()["phase"], "unavailable");
+        let failed_submit = Arc::new(CurrentView::default());
+        assert!(!failed_submit.start_with(Ok(Some(meters[0].2.clone())), |_| false));
+        assert_eq!(failed_submit.live_full_snapshot().unwrap()["phase"], "unavailable");
+        drop(reservations);
+        for (view, _, _) in meters {
+            view.stop();
+            let weak = Arc::downgrade(&view);
+            drop(view);
+            wait_for("detached sampler exit", &mut || weak.upgrade().is_none());
+        }
+        wait_for("slot release", &mut || ACTIVE_DETACHED_SAMPLERS.load(Ordering::Acquire) == 0);
+    }
+
+    #[test]
+    fn readers_and_stop_do_not_wait_for_a_sampler_holding_the_working_trace() {
+        let view = Arc::new(CurrentView::default());
+        view.initialize(Some("A"), None);
+        let start = clock(&view, 5000);
+        view.observe(start, Ok(3.0));
+        let locked = view.trace.lock().unwrap();
+        let mut candidate = locked.as_ref().unwrap().clone();
+        candidate.samples.push(Sample { observed: start + Duration::from_millis(1), value: Some(9.0) });
+        let reader = Arc::clone(&view);
+        let (ready, result) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            reader.stop();
+            ready.send(reader.snapshot().unwrap()).unwrap();
+        });
+        let snapshot = result.recv_timeout(Duration::from_secs(1));
+        drop(locked);
+        let snapshot = snapshot.unwrap();
+        assert_eq!(snapshot["points"][0]["value"], 3.0);
+        worker.join().unwrap();
+        // A sampler that prepared an Arc before stop cannot publish it after stop.
+        view.commit_trace(Arc::new(candidate));
+        assert_eq!(view.snapshot().unwrap(), snapshot);
+    }
+
+    #[test]
+    fn stopped_initialization_cannot_replace_the_last_committed_trace() {
+        let view = CurrentView::default();
+        view.initialize(Some("A"), Some("invalid plan".into()));
+        assert_eq!(view.snapshot().unwrap()["detail"], "invalid plan");
+        view.stop();
+        view.initialize(None, None);
+        assert_eq!(view.snapshot().unwrap()["detail"], "invalid plan");
+        let stopped = CurrentView::default();
+        stopped.stop();
+        stopped.initialize(Some("A"), None);
+        assert!(stopped.committed.lock().unwrap().stopped);
+        assert!(stopped.snapshot().is_none());
     }
 
     #[test]
