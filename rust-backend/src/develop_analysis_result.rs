@@ -350,6 +350,7 @@ fn project_result(
     let mut checks = BTreeMap::new();
     let mut ai_position = None;
     let mut has_unavailable_non_ai = false;
+    let steady_failure = analysis.judgment.has_steady_segment_failure();
     for (position, check) in analysis.judgment.checks.iter().enumerate() {
         if check.metric == JudgmentMetric::Ai {
             if ai.is_none()
@@ -362,7 +363,7 @@ fn project_result(
             continue;
         }
         if check.status == CheckStatus::Unavailable {
-            if !analysis.judgment.has_steady_segment_failure() {
+            if !steady_failure {
                 return Ok(None);
             }
             has_unavailable_non_ai = true;
@@ -377,7 +378,7 @@ fn project_result(
         if !lane.judged || lane.measured.role == ChannelRole::Vibration {
             continue;
         }
-        for metric in required_metrics(lane)? {
+        for metric in required_metrics(lane, steady_failure.then_some(&checks))? {
             required += 1;
             if !checks.contains_key(&(lane.measured.source_channel, metric as u8)) {
                 return Ok(None);
@@ -761,7 +762,10 @@ fn validate_lanes<'a>(
         .collect()
 }
 
-fn required_metrics(lane: &Lane<'_>) -> Result<Vec<JudgmentMetric>, &'static str> {
+fn required_metrics(
+    lane: &Lane<'_>,
+    steady_ng_checks: Option<&Checks<'_>>,
+) -> Result<Vec<JudgmentMetric>, &'static str> {
     let mut required = Vec::new();
     let steady = lane.measured.steady_segment.as_ref();
     let separate = steady.is_some_and(|steady| {
@@ -780,8 +784,23 @@ fn required_metrics(lane: &Lane<'_>) -> Result<Vec<JudgmentMetric>, &'static str
                     required.push(segments[index].kind);
                 }
             }
-        } else if metric_required(metric, lane.settings)? {
-            required.push(metric.kind);
+        } else {
+            let enabled = match metric_required(metric, lane.settings) {
+                Err(_)
+                    if metric.spectrum_limits.is_some()
+                        && steady_ng_checks
+                            .and_then(|checks| {
+                                checks.get(&(lane.measured.source_channel, metric.kind as u8))
+                            })
+                            .is_some_and(|check| check.status == CheckStatus::Unavailable) =>
+                {
+                    true
+                }
+                result => result?,
+            };
+            if enabled {
+                required.push(metric.kind);
+            }
         }
     }
     Ok(required)
@@ -1608,6 +1627,57 @@ mod tests {
         .unwrap();
         assert_eq!(resolved.judgment, "FAIL");
         assert_eq!(resolved.result["judgment_payload"]["ai_pass"], true);
+    }
+
+    #[test]
+    fn review_round1_verified_steady_ng_can_publish_with_an_invalid_fft_table() {
+        let mut envelope = envelope();
+        let sound = &mut envelope["config"]["channels"][0];
+        assert_eq!(sound["channel_index"], 3);
+        sound["steady_segment_config"] = json!({"enabled":true});
+        sound["fft_golden_mode"] = json!("delta");
+        sound["fft_band_limits"] = serde_json::from_str("[{}]").unwrap();
+        for uses_ai in [false, true] {
+            envelope["analysis"]["toolchain"] = if uses_ai { json!({}) } else { Value::Null };
+            let mut analysis = measure(&envelope);
+            assert!(analysis.judgment.has_steady_segment_failure());
+            assert!(analysis
+                .judgment
+                .checks
+                .iter()
+                .any(|check| check.source_channel == Some(3)
+                    && check.metric == JudgmentMetric::Fft
+                    && check.status == CheckStatus::Unavailable));
+            let ai = uses_ai.then(|| {
+                (
+                    VerifiedAiVerdict {
+                        passed: true,
+                        score: Some(0.95),
+                        channel_index: Some(3),
+                    },
+                    json!({"status":"success"}),
+                )
+            });
+            let project = |analysis: &RecordAnalysis| {
+                project_result(
+                    analysis,
+                    CONFIG_ID,
+                    &envelope,
+                    DURATION,
+                    ai.clone(),
+                    None,
+                    None,
+                )
+            };
+            let published = project(&analysis).unwrap().unwrap();
+            assert_eq!(published.judgment, "FAIL");
+            assert_eq!(published.result["judgment_payload"]["limit_pass"], false);
+            analysis
+                .judgment
+                .checks
+                .retain(|check| check.metric != JudgmentMetric::Fft);
+            assert!(matches!(project(&analysis), Err("冻结频带限值无效")));
+        }
     }
 
     #[test]

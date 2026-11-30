@@ -8,7 +8,7 @@ use crate::dsp::Spectrum;
 use crate::legacy_channel::float_value;
 use crate::limit_judgment::{self, GoldenMode, LimitTable, Metric, ReferenceBins};
 
-use super::loudness_input::{configured_unit, LoudnessStatistics, Measurement};
+use super::loudness_input::{LoudnessStatistics, Measurement};
 use super::{golden, AggregationMode, SegmentSelection, SteadySpl};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -242,8 +242,8 @@ pub(super) fn evaluate_channel(
         }
     };
     use JudgmentMetric::*;
-    let unit = configured_unit(Some(config));
-    let failed = if let SegmentSelection::Enabled(_, Err(reason)) = selection {
+    let unit = selection.loudness_unit(Some(config));
+    let failed = if let SegmentSelection::Enabled(_, Err(reason), _) = selection {
         push(SteadySegment, Some(Ok(Some(reason.to_string()))));
         true
     } else {
@@ -286,7 +286,7 @@ pub(super) fn evaluate_channel(
         .loudness
         .map_or([None; 2], |loudness| loudness.segments);
     match selection {
-        SegmentSelection::Enabled(steady, _)
+        SegmentSelection::Enabled(steady, ..)
             if steady.aggregation_mode == AggregationMode::SeparateSegments =>
         {
             for (i, (limits, metrics)) in [
@@ -331,7 +331,7 @@ pub(super) fn evaluate_channel(
                 .and_then(|loudness| loudness.statistics);
             let mut average = headline.map(|stats| [stats.average_sone; 2]);
             let mut leq = measurements.spl_average.map(|leq| [leq; 2]);
-            if matches!(selection, SegmentSelection::Enabled(steady, Ok(_)) if steady.aggregation_mode == AggregationMode::MaxOfSegments)
+            if matches!(selection, SegmentSelection::Enabled(steady, Ok(_), _) if steady.aggregation_mode == AggregationMode::MaxOfSegments)
             {
                 leq = steady_spl.leq[0]
                     .zip(steady_spl.leq[1])

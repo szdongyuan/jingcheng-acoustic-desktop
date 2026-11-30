@@ -287,7 +287,7 @@ fn measure_decoded_archive(
         };
         let steady =
             long_window::detect(&mut wav, selection.column, &window, &context, &cancelled)?;
-        if let SegmentSelection::Enabled(_, Err(reason)) = &steady {
+        if let SegmentSelection::Enabled(_, Err(reason), _) = &steady {
             result.issue(&context, None, false, reason.to_string());
         } else {
             let mut lane = LaneMeasurements::new(&context, frames, offline, &steady);

@@ -19,6 +19,7 @@ use crate::dsp::{
 };
 use crate::legacy_channel::float_value;
 use crate::limit_judgment::{self, GoldenMode, Metric};
+use crate::loudness_units::LoudnessUnit;
 use crate::offline_dsp::{Lane as OfflineLane, Source as OfflineSource};
 use crate::playback_wav::{WavInfo, WavStream, WavStreamError};
 use crate::steady_segment::{
@@ -1273,10 +1274,11 @@ struct ChannelContext<'a> {
 enum SegmentSelection {
     #[default]
     Legacy,
-    Disabled(SteadySegmentConfig),
+    Disabled(SteadySegmentConfig, LoudnessUnit),
     Enabled(
         SteadySegmentConfig,
         Result<SteadySegmentDetection, SteadySegmentError>,
+        LoudnessUnit,
     ),
 }
 
@@ -1293,16 +1295,27 @@ impl SegmentSelection {
         }
         match context
             .settings
-            .map(steady_segment::resolve_mode)
+            .map(steady_segment::resolve_config_and_unit)
             .transpose()
             .map_err(AnalysisError::SteadySegmentConfig)?
+            .flatten()
         {
-            Some(SteadySegmentMode::ExplicitlyDisabled(config)) => Ok(Self::Disabled(config)),
-            Some(SteadySegmentMode::Enabled(config)) if context.sensitivity.is_some() => {
+            Some((config, unit)) if !config.enabled => Ok(Self::Disabled(config, unit)),
+            Some((config, unit)) if context.sensitivity.is_some() => {
                 let detection = detect(&config)?;
-                Ok(Self::Enabled(config, detection))
+                Ok(Self::Enabled(config, detection, unit))
             }
             _ => Ok(Self::Legacy),
+        }
+    }
+
+    fn loudness_unit(&self, settings: Option<&Value>) -> Option<LoudnessUnit> {
+        match self {
+            Self::Disabled(_, unit) | Self::Enabled(_, _, unit) => Some(*unit),
+            Self::Legacy => steady_segment::channel_loudness_unit(
+                settings.and_then(|settings| settings.get("loudness_unit")),
+            )
+            .ok(),
         }
     }
 
@@ -1331,7 +1344,7 @@ impl SegmentSelection {
     }
 
     fn ranges(&self) -> Option<[Range<usize>; 2]> {
-        let Self::Enabled(_, Ok(detection)) = self else {
+        let Self::Enabled(_, Ok(detection), _) = self else {
             return None;
         };
         Some(
@@ -1388,7 +1401,7 @@ impl SteadySpl {
     }
 
     fn headline(&self, selection: &SegmentSelection) -> (Option<f64>, Option<[f64; 2]>) {
-        let SegmentSelection::Enabled(config, Ok(detection)) = selection else {
+        let SegmentSelection::Enabled(config, Ok(detection), _) = selection else {
             return (None, None);
         };
         let counts = [&detection.segment3, &detection.segment4]
@@ -1900,8 +1913,7 @@ fn finish_channel(
         )
     });
     check_cancelled(is_cancelled)?;
-    let steady_segment =
-        steady_segment_payload(selection, &steady_spl, loudness.as_ref(), config, &checks);
+    let steady_segment = steady_segment_payload(selection, &steady_spl, loudness.as_ref(), &checks);
     let (loudness, stft_score) = loudness.map_or((None, None), |measured| {
         (Some(measured.trace), measured.score)
     });
@@ -1934,49 +1946,48 @@ fn steady_segment_payload(
     selection: SegmentSelection,
     spl: &SteadySpl,
     loudness: Option<&loudness_input::Measurement>,
-    settings: Option<&Value>,
     checks: &[JudgmentCheck],
 ) -> Option<ChannelSteadySegmentAnalysis> {
     use JudgmentMetric::*;
-    let segment =
-        |window: DetectedWindow, i: usize, [peak, leq, loud, average]: [JudgmentMetric; 4]| {
-            let passed = |metric| {
-                checks
-                    .iter()
-                    .find(|check| check.metric == metric)
-                    .and_then(|check| match check.status {
-                        CheckStatus::Ok => Some(true),
-                        CheckStatus::Ng => Some(false),
-                        CheckStatus::Unavailable => None,
-                    })
-            };
-            let unit = loudness_input::configured_unit(settings)
-                .expect("validated steady-segment loudness unit");
-            let stats = loudness.and_then(|measurement| measurement.segments[i]);
-            SegmentMeasurement {
-                start_sec: window.start_sec,
-                end_sec: window.end_sec,
-                offset_from_onset_sec: window.offset_from_onset_sec,
-                spl_min_db: spl.extrema[i].and_then(|bounds| finite(bounds[0])),
-                spl_max_db: spl.extrema[i].and_then(|bounds| finite(bounds[1])),
-                spl_leq_db: spl.leq[i].and_then(finite),
-                loudness_min: stats.and_then(|stats| unit.from_sone(stats.min_sone)),
-                loudness_max: stats.and_then(|stats| unit.from_sone(stats.max_sone)),
-                loudness_average: stats.and_then(|stats| unit.from_sone(stats.average_sone)),
-                loudness_min_sone: stats.map(|stats| stats.min_sone),
-                loudness_max_sone: stats.map(|stats| stats.max_sone),
-                loudness_average_sone: stats.map(|stats| stats.average_sone),
-                loudness_unit: unit.as_str().to_owned(),
-                spl_pass: passed(peak),
-                spl_average_pass: passed(leq),
-                loudness_pass: passed(loud),
-                loudness_average_pass: passed(average),
-            }
+    let segment = |window: DetectedWindow,
+                   i: usize,
+                   unit: LoudnessUnit,
+                   [peak, leq, loud, average]: [JudgmentMetric; 4]| {
+        let passed = |metric| {
+            checks
+                .iter()
+                .find(|check| check.metric == metric)
+                .and_then(|check| match check.status {
+                    CheckStatus::Ok => Some(true),
+                    CheckStatus::Ng => Some(false),
+                    CheckStatus::Unavailable => None,
+                })
         };
+        let stats = loudness.and_then(|measurement| measurement.segments[i]);
+        SegmentMeasurement {
+            start_sec: window.start_sec,
+            end_sec: window.end_sec,
+            offset_from_onset_sec: window.offset_from_onset_sec,
+            spl_min_db: spl.extrema[i].and_then(|bounds| finite(bounds[0])),
+            spl_max_db: spl.extrema[i].and_then(|bounds| finite(bounds[1])),
+            spl_leq_db: spl.leq[i].and_then(finite),
+            loudness_min: stats.and_then(|stats| unit.from_sone(stats.min_sone)),
+            loudness_max: stats.and_then(|stats| unit.from_sone(stats.max_sone)),
+            loudness_average: stats.and_then(|stats| unit.from_sone(stats.average_sone)),
+            loudness_min_sone: stats.map(|stats| stats.min_sone),
+            loudness_max_sone: stats.map(|stats| stats.max_sone),
+            loudness_average_sone: stats.map(|stats| stats.average_sone),
+            loudness_unit: unit.as_str().to_owned(),
+            spl_pass: passed(peak),
+            spl_average_pass: passed(leq),
+            loudness_pass: passed(loud),
+            loudness_average_pass: passed(average),
+        }
+    };
     let (config, status, failure_reason, detected_segment_count, segment3, segment4) =
         match selection {
             SegmentSelection::Legacy => return None,
-            SegmentSelection::Disabled(config) => (
+            SegmentSelection::Disabled(config, _) => (
                 config,
                 SteadySegmentStatus::Disabled,
                 None,
@@ -1984,7 +1995,7 @@ fn steady_segment_payload(
                 None,
                 None,
             ),
-            SegmentSelection::Enabled(config, Err(reason)) => (
+            SegmentSelection::Enabled(config, Err(reason), _) => (
                 config,
                 SteadySegmentStatus::Failed,
                 Some(reason.to_string()),
@@ -1992,7 +2003,7 @@ fn steady_segment_payload(
                 None,
                 None,
             ),
-            SegmentSelection::Enabled(config, Ok(detected)) => (
+            SegmentSelection::Enabled(config, Ok(detected), unit) => (
                 config,
                 SteadySegmentStatus::Ok,
                 None,
@@ -2000,6 +2011,7 @@ fn steady_segment_payload(
                 Some(segment(
                     detected.segment3,
                     0,
+                    unit,
                     [
                         SplSegment3,
                         SplAverageSegment3,
@@ -2010,6 +2022,7 @@ fn steady_segment_payload(
                 Some(segment(
                     detected.segment4,
                     1,
+                    unit,
                     [
                         SplSegment4,
                         SplAverageSegment4,

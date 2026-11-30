@@ -5,8 +5,6 @@ use std::f64::consts::PI;
 use std::io::{Read, Seek};
 use std::ops::Range;
 
-use serde_json::Value;
-
 use crate::loudness::{LoudnessMeter, LOUDNESS_SAMPLE_RATE, LOUDNESS_TRACE_RATE};
 use crate::loudness_units::LoudnessUnit;
 use crate::playback_wav::{WavInfo, WavStream};
@@ -54,14 +52,6 @@ pub(super) fn archive_scan_unavailable(error: &AnalysisError) -> bool {
     matches!(error, AnalysisError::Unavailable(reason) if matches!(*reason, CAPACITY_REASON | UNSUPPORTED_RATE))
 }
 
-pub(super) fn configured_unit(settings: Option<&Value>) -> Option<LoudnessUnit> {
-    match settings.and_then(|settings| settings.get("loudness_unit")) {
-        None | Some(Value::Null) => Some(LoudnessUnit::Sone),
-        Some(Value::String(unit)) => LoudnessUnit::parse(unit),
-        Some(_) => None,
-    }
-}
-
 pub(super) struct ScanBudget {
     frames: u64,
     bytes: u64,
@@ -83,7 +73,7 @@ enum StatisticsScope {
 impl StatisticsScope {
     fn new(selection: &SegmentSelection, start: u64) -> Self {
         match selection {
-            SegmentSelection::Enabled(config, Ok(_)) => Self::Segments(
+            SegmentSelection::Enabled(config, Ok(_), _) => Self::Segments(
                 config.aggregation_mode,
                 selection
                     .ranges()
@@ -93,7 +83,7 @@ impl StatisticsScope {
                         (start + bounds.start as u64) * RATE..(start + bounds.end as u64) * RATE
                     }),
             ),
-            SegmentSelection::Enabled(_, Err(_)) => Self::Failed,
+            SegmentSelection::Enabled(_, Err(_), _) => Self::Failed,
             _ => Self::FullWindow,
         }
     }
@@ -151,8 +141,9 @@ impl ScanBudget {
         else {
             return Ok(None);
         };
-        let unit =
-            configured_unit(context.settings).ok_or(AnalysisError::Unavailable("响度单位无效"))?;
+        let unit = selection
+            .loudness_unit(context.settings)
+            .ok_or(AnalysisError::Unavailable("响度单位无效"))?;
         self.reserve(info, window.end)?;
         let projection = Projection {
             unit,

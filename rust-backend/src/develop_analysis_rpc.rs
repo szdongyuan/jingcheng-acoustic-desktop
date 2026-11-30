@@ -1085,6 +1085,9 @@ fn worker_error(error: impl std::fmt::Display) -> (&'static str, String) {
     ("ANALYSIS_WORKER", error.to_string())
 }
 
+#[cfg(all(test, feature = "production-audio"))]
+pub(crate) mod publication_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -837,6 +837,45 @@ mod tests {
     }
 
     #[test]
+    fn review_round1_enabled_import_uses_sones_for_an_empty_legacy_unit() {
+        let rate = 8_000;
+        let frames = 8 * rate as usize;
+        let mut wav = pcm_wav(rate, frames, &[1_500.0]);
+        for second in [1, 3, 5, 7] {
+            let end = second * rate as usize + 6_400;
+            let next = (second + 1) * rate as usize;
+            wav[44 + 2 * end..44 + 2 * next].fill(0);
+        }
+        let config = json!({"selected_channels":[5], "channels":[{"channel_index":5,
+            "loudness_unit":"", "steady_segment_config":{"enabled":true}}]});
+        let request = ImportRequest {
+            start_seconds: 0.0,
+            duration_seconds: 8.0,
+            frame_range: None,
+            use_calibration: true,
+            assignments: vec![ChannelAssignment::Config {
+                wav_channel: 0,
+                config_channel: 5,
+            }],
+        };
+        let imported = analyze_wav(
+            Cursor::new(wav),
+            &config,
+            &json!({"In6":{"deviation_value":0.1}}),
+            &request,
+            None,
+            || false,
+        )
+        .unwrap();
+        let channel = &imported.channels[0];
+        let steady = channel.steady_segment.as_ref().unwrap();
+        assert_eq!(steady.status, super::super::SteadySegmentStatus::Ok);
+        assert_eq!(steady.segment3.as_ref().unwrap().loudness_unit, "sone");
+        assert_eq!(channel.loudness.as_ref().unwrap().unit, "sone");
+        assert!(channel.loudness.as_ref().unwrap().max_sone.is_some());
+    }
+
+    #[test]
     fn loudness_uses_only_mapped_calibrated_sound_and_ignores_tail_after_exact_end() {
         let rate = 8_000;
         let end = 6_421;

@@ -263,28 +263,40 @@ pub fn parse_stored_config(
 }
 
 pub fn resolve_mode(channel: &Value) -> Result<SteadySegmentMode, String> {
-    let channel = channel
+    Ok(match resolve_config_and_unit(channel)? {
+        None => SteadySegmentMode::LegacyAbsent,
+        Some((config, _)) if config.enabled => SteadySegmentMode::Enabled(config),
+        Some((config, _)) => SteadySegmentMode::ExplicitlyDisabled(config),
+    })
+}
+
+pub(crate) fn resolve_config_and_unit(
+    channel: &Value,
+) -> Result<Option<(SteadySegmentConfig, LoudnessUnit)>, String> {
+    let fields = channel
         .as_object()
         .ok_or("channel configuration must be an object")?;
-    let Some(raw) = channel.get(CONFIG_KEY) else {
-        return Ok(SteadySegmentMode::LegacyAbsent);
+    let Some(raw) = fields.get(CONFIG_KEY) else {
+        return Ok(None);
     };
-    let config =
-        parse_and_validate_config(raw, channel_loudness_unit(channel.get("loudness_unit"))?)?;
-    Ok(if config.enabled {
-        SteadySegmentMode::Enabled(config)
-    } else {
-        SteadySegmentMode::ExplicitlyDisabled(config)
-    })
+    let unit = channel_loudness_unit(fields.get("loudness_unit"))?;
+    Ok(Some((parse_and_validate_config(raw, unit)?, unit)))
 }
 
 /// Freeze active configuration without changing the provenance of stored values.
 pub fn materialize_channel_config(channel: &mut Value) -> Result<(), String> {
-    if resolve_mode(channel)? == SteadySegmentMode::LegacyAbsent {
-        channel
-            .as_object_mut()
-            .expect("validated channel object")
-            .insert(CONFIG_KEY.into(), default_enabled_config());
+    let fields = channel
+        .as_object_mut()
+        .ok_or("channel configuration must be an object")?;
+    let unit = channel_loudness_unit(fields.get("loudness_unit"))?;
+    if let Some(raw) = fields.get(CONFIG_KEY) {
+        parse_and_validate_config(raw, unit)?;
+    } else {
+        let resolved = default_enabled_config();
+        // Validate the resolved default under the actual channel unit before
+        // publishing it, so an invalid legacy unit cannot slip into a freeze.
+        parse_and_validate_config(&resolved, unit)?;
+        fields.insert(CONFIG_KEY.into(), resolved);
     }
     Ok(())
 }
@@ -694,6 +706,23 @@ mod tests {
             assert_eq!(channel["steady_segment_config"], raw);
         }
         assert!(materialize_channel_config(&mut json!([])).is_err());
+    }
+
+    #[test]
+    fn review_round1_default_materialization_rejects_an_invalid_unit_before_freeze() {
+        let mut channel = json!({"channel_index":0,"loudness_unit":"bogus"});
+        let before = channel.clone();
+        assert_eq!(
+            resolve_mode(&channel).unwrap(),
+            SteadySegmentMode::LegacyAbsent
+        );
+        assert!(materialize_channel_config(&mut channel)
+            .unwrap_err()
+            .contains("响度单位"));
+        assert_eq!(
+            channel, before,
+            "a rejected freeze must not change the channel"
+        );
     }
 
     #[test]

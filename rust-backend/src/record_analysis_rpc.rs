@@ -1110,6 +1110,9 @@ fn save_automatic_judgment(
     Ok(Some(label))
 }
 
+#[cfg(all(test, feature = "production-audio"))]
+mod publication_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
