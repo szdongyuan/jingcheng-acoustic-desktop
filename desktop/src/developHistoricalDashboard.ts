@@ -1,7 +1,7 @@
 import type { ComponentProps } from 'react';
 import type { AnalysisHeatmap, AnalysisLines } from './AnalysisCharts';
 import { axis, dictionary, finite, parseStft, samples } from './analysisData';
-import { resolveDefaultPlaybackChannel, verifiedChannelIds, type DevelopPlaybackTarget } from './developPlayback';
+import { importedPrimaryAcousticChannel, resolveDefaultPlaybackChannel, verifiedChannelIds, type DevelopPlaybackTarget } from './developPlayback';
 import {
   dashboardPanelTitles, parseDashboardLayout, parseDevelopDashboardLayout, resolveDashboardChannel,
   type DashboardLayout, type DashboardPanel, type DashboardPhysicalChannel,
@@ -70,10 +70,13 @@ function playbackTarget(
     || typeof audio.audio_id !== 'string' || !audio.audio_id || audio.audio_id.length > 128
     || !finite(audio.channel_count) || !Number.isSafeInteger(audio.channel_count) || audio.channel_count <= 0) return null;
   const channels = audio.channel_count;
-  const channelIds = verifiedChannelIds(data.ingress_kind, frozen.selected_channels, channels);
-  const defaultChannelId = resolveDefaultPlaybackChannel(
-    data.ingress_kind, channels, channelIds, frozen.vibration_view_channel_index, data.default_playback_channel,
-  );
+  const ingressKind = data.ingress_kind;
+  const vibrationChannel = frozen.vibration_view_channel_index;
+  const channelIds = verifiedChannelIds(ingressKind, frozen.selected_channels, channels);
+  const defaultHint = data.default_playback_channel ?? (ingressKind === 'IMPORTED'
+    ? importedPrimaryAcousticChannel(data.frozen_channel_mapping, frozen.selected_channels, vibrationChannel, channels)
+    : undefined);
+  const defaultChannelId = resolveDefaultPlaybackChannel(ingressKind, channels, channelIds, vibrationChannel, defaultHint);
   return { runId, audioId: audio.audio_id, channels, channelIds, defaultChannelId };
 }
 

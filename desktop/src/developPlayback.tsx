@@ -40,6 +40,50 @@ export function primaryAcousticChannelId(channelIds: readonly number[] | undefin
   return channelIds?.find(id => id !== vibration) ?? channelIds?.[0];
 }
 
+function validChannelIndex(value: unknown): value is number {
+  return validNonNegInt(value) && value <= 0xffff;
+}
+
+export function importedPrimaryAcousticChannel(
+  channelMapping: unknown, selectedChannels: unknown, vibrationChannelId: unknown, channelCount: number,
+): number | undefined {
+  const mapping = dictionary(channelMapping);
+  if (!validChannelIndex(channelCount) || mapping?.schema !== 'audio-import-map/v2'
+    || mapping.source_channel_count !== channelCount || !Array.isArray(mapping.assignments)) return undefined;
+
+  const wavChannels = new Set<number>();
+  const configToWav = new Map<number, number>();
+  let chartChannel: number | undefined;
+  for (const raw of mapping.assignments) {
+    const assignment = dictionary(raw);
+    if (!assignment || Object.keys(assignment).length !== 3) return undefined;
+    const { wav_channel_index: wav, channel_index: target, mode } = assignment;
+    if (!validNonNegInt(wav) || wav >= channelCount || wavChannels.has(wav)) return undefined;
+    wavChannels.add(wav);
+    if (mode === 'config') {
+      if (!validChannelIndex(target) || configToWav.has(target)) return undefined;
+      configToWav.set(target, wav);
+    } else if ((mode === 'chart' || mode === 'ignore') && target === null) {
+      if (mode === 'chart') chartChannel = Math.min(chartChannel ?? wav, wav);
+    } else {
+      return undefined;
+    }
+  }
+
+  if (!Array.isArray(selectedChannels) || selectedChannels.length > 256) return chartChannel;
+  const selected = new Set<number>();
+  for (const channel of selectedChannels) {
+    if (!validChannelIndex(channel) || selected.has(channel)) return chartChannel;
+    selected.add(channel);
+  }
+  for (const channel of selected) {
+    if (channel === vibrationChannelId) continue;
+    const wav = configToWav.get(channel);
+    if (wav !== undefined) return wav;
+  }
+  return chartChannel;
+}
+
 export function resolveDefaultPlaybackChannel(
   ingressKind: unknown, channelCount: number, channelIds: readonly number[] | undefined,
   vibrationChannelId: unknown, backendDefaultChannel: unknown,

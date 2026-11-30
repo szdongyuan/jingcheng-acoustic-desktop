@@ -9060,7 +9060,7 @@ test('DevelopPlaybackControls defaults to one acoustic channel and preserves man
   });
 });
 
-test('historical dashboard playback uses frozen captured channels and verified defaults', async () => {
+test('historical dashboard playback uses frozen captured channels and import mappings', async () => {
   const { parseDevelopHistoricalDashboard } = await server.ssrLoadModule('/src/developHistoricalDashboard.ts');
   const fixture = require('./fixtures/develop-historical-dashboard.json');
   const selection = {
@@ -9077,10 +9077,46 @@ test('historical dashboard playback uses frozen captured channels and verified d
   assert.equal(playback({ ...captured, default_playback_channel: 7 }).defaultChannelId, 7);
   assert.equal(playback({ ...captured, default_playback_channel: 0 }).defaultChannelId, 4);
   assert.equal(playback({ ...captured, frozen_config: { ...captured.frozen_config, vibration_view_channel_index: '7' } }).defaultChannelId, 7);
-  const imported = { ...captured, ingress_kind: 'IMPORTED', default_playback_channel: 1 };
-  assert.equal(playback(imported).channelIds, undefined);
-  assert.equal(playback(imported).defaultChannelId, 1);
-  assert.equal(playback({ ...imported, default_playback_channel: 4 }).defaultChannelId, 0);
+
+  const imported = { ...captured, ingress_kind: 'IMPORTED' };
+  const row = (wav, mode, channel = null) => ({ wav_channel_index: wav, mode, channel_index: channel });
+  const withMapping = (assignments, overrides) => ({ ...imported, frozen_channel_mapping: {
+    schema: 'audio-import-map/v2', source_channel_count: 2, assignments, ...overrides,
+  } });
+  const acoustic = row(1, 'config', 4);
+  const vibration = row(0, 'config', 7);
+  const chart = row(1, 'chart');
+  const mapped = playback(withMapping([vibration, acoustic]));
+  assert.equal(mapped.channelIds, undefined);
+  assert.equal(mapped.defaultChannelId, 1);
+  const partial = withMapping([row(0, 'chart'), acoustic]);
+  partial.frozen_config = { ...partial.frozen_config, selected_channels: [7, 9, 4] };
+  assert.equal(playback(partial).defaultChannelId, 1, 'skip the unmapped acoustic channel and prefer config to chart');
+  assert.equal(playback(withMapping([row(0, 'ignore'), chart])).defaultChannelId, 1, 'chart-only fallback');
+  assert.equal(playback(withMapping([chart, row(0, 'chart')])).defaultChannelId, 0, 'smallest chart index');
+  assert.equal(playback(withMapping([vibration, row(1, 'ignore')])).defaultChannelId, 0, 'no eligible assignment');
+  assert.equal(playback(imported).defaultChannelId, 0, 'missing mapping');
+  for (const [invalid, reason] of [
+    [withMapping([acoustic], { schema: 'audio-import-map/v1' }), 'unsupported schema'],
+    [withMapping([acoustic], { source_channel_count: 3 }), 'mismatched source channel count'],
+    [withMapping([acoustic], { source_channel_count: '2' }), 'non-numeric source channel count'],
+    [withMapping(acoustic), 'assignments are not an array'],
+    [withMapping([acoustic, row(2, 'chart')]), 'out-of-range source channel'],
+    [withMapping([acoustic, row(1, 'ignore')]), 'duplicate source channel'],
+    [withMapping([acoustic, row(0, 'config', 4)]), 'duplicate target channel'],
+    [withMapping([acoustic, row(0, 'config', 65536)]), 'out-of-range target channel'],
+    [withMapping([acoustic, row(0, 'chart', 7)]), 'chart assignment has a target'],
+    [withMapping([acoustic, { wav_channel_index: 0, mode: 'ignore' }]), 'missing channel_index'],
+    [withMapping([acoustic, { ...row(0, 'chart'), extra: true }]), 'unknown assignment field'],
+  ]) {
+    assert.equal(playback(invalid).defaultChannelId, 0, reason);
+  }
+});
+
+test('imported playback honors an in-range default from history and archive', async () => {
+  const { resolveDefaultPlaybackChannel } = await server.ssrLoadModule('/src/developPlayback.tsx');
+  assert.equal(resolveDefaultPlaybackChannel('IMPORTED', 2, undefined, undefined, 1), 1);
+  assert.equal(resolveDefaultPlaybackChannel('IMPORTED', 2, undefined, undefined, 4), 0);
 });
 
 test('AiPage uses leaveGuard confirmation for dirty edits instead of locking navigation', async () => {

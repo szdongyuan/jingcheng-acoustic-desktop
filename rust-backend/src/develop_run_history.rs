@@ -764,7 +764,8 @@ impl ProjectedRun {
                             .or_else(|| channels.first().copied())
                     }),
                 "IMPORTED" => frozen.import_primary_acoustic_channel
-                    .filter(|&channel| channel < audio.channel_count),
+                    .filter(|&channel| channel < audio.channel_count)
+                    .or(Some(0)),
                 _ => None,
             });
         let fault_label = match run.judgment.as_deref() {
@@ -1579,32 +1580,34 @@ pub(crate) mod tests {
              INSERT INTO audio VALUES('audio-import','imported','IMPORTED_AUDIO','WAV_PCM',48000,2,
              48000,1000,'2026-11-22T00:00:02.000000Z','fixture.wav');",
         ).unwrap();
-        for (assignments, count, expected) in [
-            (json!([vibration, acoustic]), 2, Some(1)),
-            (json!([assignment(0, "config", Some(4)), acoustic]), 2, Some(1)),
-            (json!([first_chart, acoustic]), 2, Some(1)),
-            (json!([vibration, chart]), 2, Some(1)),
-            (json!([chart, first_chart]), 2, Some(0)),
-            (json!([chart, assignment(0, "ignore", None)]), 2, Some(1)),
-            (json!([vibration, assignment(1, "ignore", None)]), 2, None),
-            (json!([acoustic, assignment(2, "chart", None)]), 2, None),
-            (json!([acoustic, assignment(1, "ignore", None)]), 2, None),
-            (json!([acoustic, assignment(0, "config", Some(1))]), 2, None),
-            (json!([acoustic, assignment(0, "chart", Some(3))]), 2, None),
-            (json!([acoustic, {"wav_channel_index":0,"mode":"chart"}]), 2, None),
-            (json!([acoustic, {"wav_channel_index":0,"mode":"ignore","channel_index":null,"extra":true}]), 2, None),
-            (json!([acoustic, false]), 2, None),
-            (json!([assignment(2, "config", Some(1))]), 3, None),
-            (json!([acoustic]), 65536, None),
+        for (assignments, count, inferred, projected) in [
+            (json!([vibration, acoustic]), 2, Some(1), 1),
+            (json!([assignment(0, "config", Some(4)), acoustic]), 2, Some(1), 1),
+            (json!([assignment(0, "config", Some(4)), chart]), 2, Some(0), 0),
+            (json!([first_chart, acoustic]), 2, Some(1), 1),
+            (json!([vibration, chart]), 2, Some(1), 1),
+            (json!([chart, first_chart]), 2, Some(0), 0),
+            (json!([chart, assignment(0, "ignore", None)]), 2, Some(1), 1),
+            (json!([vibration, assignment(1, "ignore", None)]), 2, None, 0),
+            (json!([acoustic, assignment(2, "chart", None)]), 2, None, 0),
+            (json!([acoustic, assignment(1, "ignore", None)]), 2, None, 0),
+            (json!([acoustic, assignment(0, "config", Some(1))]), 2, None, 0),
+            (json!([acoustic, assignment(0, "chart", Some(3))]), 2, None, 0),
+            (json!([acoustic, {"wav_channel_index":0,"mode":"chart"}]), 2, None, 0),
+            (json!([acoustic, {"wav_channel_index":0,"mode":"ignore","channel_index":null,"extra":true}]), 2, None, 0),
+            (json!([acoustic, false]), 2, None, 0),
+            (json!([assignment(2, "config", Some(1))]), 3, Some(2), 0),
+            (json!([acoustic]), 65536, None, 0),
         ] {
             snapshot["channel_mapping"]["assignments"] = assignments;
             snapshot["channel_mapping"]["source_channel_count"] = json!(count);
-            conn.execute("UPDATE run SET config_snapshot_json=?1", [snapshot.to_string()])
-                .unwrap();
+            let stored = snapshot.to_string();
+            assert_eq!(frozen_fields(Some(&stored), 7).0.import_primary_acoustic_channel, inferred, "{snapshot}");
+            conn.execute("UPDATE run SET config_snapshot_json=?1", [stored]).unwrap();
             let archive = archive_with_cancellation(&path, &json!({}), || false).unwrap();
             let entry = &archive["entries"][0];
             assert_eq!(entry.get("vibration_view_channel_index"), Some(&Value::Null));
-            assert_eq!(entry["default_playback_channel"], json!(expected), "{snapshot}");
+            assert_eq!(entry["default_playback_channel"], json!(projected), "{snapshot}");
         }
     }
 
