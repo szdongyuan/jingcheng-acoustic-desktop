@@ -3,8 +3,10 @@
 use std::collections::BTreeSet;
 
 use jingchen_backend::{
-    legacy_channel::normalize_channel, legacy_config::normalize_config,
+    legacy_channel::normalize_channel,
+    legacy_config::normalize_config,
     loudness_units::LoudnessUnit,
+    steady_segment::{self, AggregationMode, SegmentLimitSet, CONFIG_COLUMN},
 };
 use rusqlite::{types::ValueRef, Connection, OptionalExtension, Row};
 use serde_json::{json, Map, Number, Value};
@@ -236,7 +238,7 @@ fn read_acoustic_lane(
     let fields = BOUNDS
         .iter()
         .flat_map(|&(_, enabled, limit)| [enabled, limit])
-        .chain(["loudness_unit"])
+        .chain(["loudness_unit", CONFIG_COLUMN])
         .map(|field| column_or_null(&columns, field))
         .collect::<Vec<_>>()
         .join(",");
@@ -254,7 +256,7 @@ fn read_acoustic_lane(
         let Some(row) = rows.next().map_err(read_error)? else {
             continue;
         };
-        let channel = normalized_bounds(row)?;
+        let channel = normalized_bounds(row, columns.contains(CONFIG_COLUMN))?;
         if rows.next().map_err(read_error)?.is_some() {
             return Err(format!("旧库存在重复的物理通道 {index} 配置"));
         }
@@ -263,20 +265,71 @@ fn read_acoustic_lane(
     Ok(None)
 }
 
-fn normalized_bounds(row: &Row<'_>) -> Result<Value, String> {
+fn normalized_bounds(row: &Row<'_>, has_steady_column: bool) -> Result<Value, String> {
     let mut settings = Map::new();
+    let unit_col = 2 * BOUNDS.len();
+    if has_steady_column {
+        let raw_unit = scalar(row, unit_col, "loudness_unit")?;
+        // Absent/SQL NULL is the enabled max-of-segments default, which uses
+        // the channel's single limit set. Stored JSON null is not a default.
+        let text = match row.get_ref(unit_col + 1).map_err(read_error)? {
+            ValueRef::Null => None,
+            ValueRef::Text(bytes) | ValueRef::Blob(bytes) => Some(
+                std::str::from_utf8(bytes)
+                    .map_err(|error| read_error(format!("{CONFIG_COLUMN}: {error}")))?,
+            ),
+            _ => return Err(read_error(format!("{CONFIG_COLUMN} must be JSON text"))),
+        };
+        if let Some(text) = text {
+            let unit =
+                steady_segment::channel_loudness_unit(Some(&raw_unit)).map_err(read_error)?;
+            let (_, config) =
+                steady_segment::parse_stored_config(text, unit).map_err(read_error)?;
+            if config.enabled && config.aggregation_mode == AggregationMode::SeparateSegments {
+                let segment_bounds = |limits: &SegmentLimitSet| {
+                    [
+                        limits.spl_upper_enabled.then_some(limits.spl_upper_limit),
+                        limits.spl_lower_enabled.then_some(limits.spl_lower_limit),
+                        limits
+                            .loudness_upper_enabled
+                            .then_some(limits.loudness_upper_limit),
+                        limits
+                            .loudness_lower_enabled
+                            .then_some(limits.loudness_lower_limit),
+                    ]
+                };
+                let left = segment_bounds(&config.segment3_limits);
+                let right = segment_bounds(&config.segment4_limits);
+                settings.insert("loudness_unit".into(), json!(unit.as_str()));
+                for (index, &(_, enabled, limit)) in BOUNDS.iter().enumerate() {
+                    let stricter = if index % 2 == 0 { f64::min } else { f64::max };
+                    if let Some(bound) = [left[index], right[index]]
+                        .into_iter()
+                        .flatten()
+                        .reduce(stricter)
+                    {
+                        settings.insert(enabled.into(), Value::Bool(true));
+                        settings.insert(limit.into(), json!(bound));
+                    }
+                }
+                return Ok(Value::Object(settings));
+            }
+        }
+        settings.insert("loudness_unit".into(), raw_unit);
+    }
     for (index, &(_, enabled, limit)) in BOUNDS.iter().enumerate() {
         if row.get::<_, Option<bool>>(2 * index).map_err(read_error)? == Some(true) {
             settings.insert(enabled.into(), Value::Bool(true));
             settings.insert(limit.into(), scalar(row, 2 * index + 1, limit)?);
         }
     }
-    if settings.contains_key("loudness_upper_enabled")
-        || settings.contains_key("loudness_lower_enabled")
+    if !has_steady_column
+        && (settings.contains_key("loudness_upper_enabled")
+            || settings.contains_key("loudness_lower_enabled"))
     {
         settings.insert(
             "loudness_unit".into(),
-            scalar(row, 2 * BOUNDS.len(), "loudness_unit")?,
+            scalar(row, unit_col, "loudness_unit")?,
         );
     }
     normalize_channel(&settings).map_err(read_error)
@@ -350,6 +403,66 @@ mod tests {
         )
         .unwrap();
         conn
+    }
+
+    #[test]
+    fn plc_limit_values_sql_null_defaults_but_invalid_stored_steady_configs_fail() {
+        let db = config_fixture();
+        let prior = load(&db, CONFIG_ID).unwrap().unwrap();
+        db.execute_batch(
+            "ALTER TABLE channel_config_table ADD COLUMN steady_segment_config_json TEXT",
+        )
+        .unwrap();
+        assert_eq!(load(&db, CONFIG_ID).unwrap().unwrap(), prior);
+        for cell in [
+            "null",
+            "{",
+            "[]",
+            r#"{"segment4_limits":{"typo":2}}"#,
+            r#"{"duration_sec":0.1}"#,
+        ] {
+            db.execute("UPDATE channel_config_table SET steady_segment_config_json=?1 WHERE config_id=?2 AND channel_index=3", (cell, CONFIG_ID)).unwrap();
+            assert!(
+                load(&db, CONFIG_ID)
+                    .unwrap_err()
+                    .contains("steady_segment_config"),
+                "{cell}"
+            );
+        }
+    }
+
+    #[test]
+    fn plc_limit_values_use_stricter_separate_bounds_and_convert_segment_only_phons() {
+        let db = config_fixture();
+        db.execute_batch("ALTER TABLE channel_config_table ADD COLUMN steady_segment_config_json TEXT;
+            UPDATE channel_config_table SET loudness_upper_enabled=0, spl_upper_limit='unused' WHERE channel_index=3;").unwrap();
+        let mut config = json!({"aggregation_mode":"separate_segments",
+            "segment3_limits":{"spl_lower_enabled":true,"spl_lower_limit":50,"loudness_upper_enabled":true,"loudness_upper_limit":45},
+            "segment4_limits":{"spl_lower_enabled":true,"spl_lower_limit":55,"spl_upper_enabled":true,"spl_upper_limit":82,"loudness_upper_enabled":true,"loudness_upper_limit":43}
+        });
+        let save = |config: &Value| {
+            db.execute("UPDATE channel_config_table SET steady_segment_config_json=?1 WHERE config_id=?2 AND channel_index=3", (config.to_string(), CONFIG_ID)).unwrap()
+        };
+        save(&config);
+        let values = load(&db, CONFIG_ID)
+            .unwrap()
+            .unwrap()
+            .reals
+            .map(|(_, number)| number);
+        assert_eq!(values, [82.0, 55.0, 0.3_f32.exp2(), -1.0, -1.0, -1.0, -1.0]);
+        db.execute(
+            "UPDATE channel_config_table SET spl_upper_limit=91.25 WHERE channel_index=3",
+            [],
+        )
+        .unwrap();
+        config["enabled"] = json!(false);
+        save(&config);
+        let values = load(&db, CONFIG_ID)
+            .unwrap()
+            .unwrap()
+            .reals
+            .map(|(_, number)| number);
+        assert_eq!(values, [91.25, -12.5, -1.0, -1.0, -1.0, -1.0, -1.0]);
     }
 
     #[test]
