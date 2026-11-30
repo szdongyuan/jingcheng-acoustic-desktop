@@ -42,6 +42,7 @@ export type DevelopHistoricalDashboard = {
   summary: Record<string, unknown> | null;
   steadySegment?: ChannelSteadySegmentAnalysis;
   steadySegmentChannelLabel: string | null;
+  steadySegmentFailures: { channelLabel: string; reason: string | null }[];
   analysisWindow: readonly [number, number] | null;
   currentJudgment: Verdict;
   originalJudgment: Verdict;
@@ -53,12 +54,12 @@ export type DevelopHistoricalDashboard = {
   playback: DevelopPlaybackTarget | null;
 };
 
-function text(value: unknown): string | null {
-  return typeof value === 'string' && value.length <= 4096 && !value.includes('\0') ? value.trim() || null : null;
+function text(value: unknown, maxLength = 4096): string | null {
+  return typeof value === 'string' && value.length <= maxLength && !value.includes('\0') ? value.trim() || null : null;
 }
 
-function savedChannelLabel(raw: unknown): string | null {
-  const label = text(raw);
+function savedChannelLabel(raw: unknown, maxLength?: number): string | null {
+  const label = text(raw, maxLength);
   return label === '--' ? null : label;
 }
 
@@ -72,6 +73,23 @@ export function readSavedSummaryRows(raw: unknown) {
       status: text(row.status), detail: text(row.detail), unconstrained: row.constrained === false,
       measurement: text(row.actual_display) ?? (finite(row.actual_value) ? String(row.actual_value) : '--') }];
   });
+}
+
+function readSavedSteadySegmentFailures(summary: DevelopHistoricalDashboard['summary']) {
+  const raw = summary?.steady_segment_failures;
+  const candidates = raw == null ? readSavedSummaryRows(summary?.rows)
+    .filter(row => row.key === 'steady_segment' && /^(NG|FAIL)$/i.test(row.status ?? ''))
+    .map(row => ({ channel_label: row.channelLabel, reason: row.detail }))
+    : Array.isArray(raw) ? raw : [];
+  const reasons = new Map<string, string | null>();
+  for (const candidate of candidates) {
+    const item = dictionary(candidate);
+    const channelLabel = savedChannelLabel(item?.channel_label, 128);
+    if (!channelLabel || reasons.has(channelLabel)) continue;
+    reasons.set(channelLabel, text(item?.reason));
+    if (reasons.size === 16) break;
+  }
+  return Array.from(reasons, ([channelLabel, reason]) => ({ channelLabel, reason }));
 }
 
 function isSavedState(value: unknown): value is SavedState {
@@ -338,7 +356,7 @@ export function parseDevelopHistoricalDashboard(
     configName: text(frozen.config_name) ?? text(frozen.name),
     workorder: { sn: text(workorder.sn) ?? text(workorder.sn_code), model: text(workorder.model) ?? text(workorder.product_model) },
     layout, panels, summary, steadySegment, steadySegmentChannelLabel,
-    analysisWindow,
+    steadySegmentFailures: readSavedSteadySegmentFailures(summary), analysisWindow,
     currentJudgment: data.judgment, originalJudgment: data.original_analysis_judgment, faultType: text(data.fault_type),
     resultState: data.result_state, chartsState: data.charts_state,
     resultMessage: text(data.result_message), chartsMessage: text(data.charts_message),

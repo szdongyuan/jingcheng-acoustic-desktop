@@ -484,10 +484,16 @@ for (const index of [3, 4]) {
 function SavedAnalysisSummary({ snapshot }: { snapshot: DevelopHistoricalDashboard }) {
   const rows = readSavedSummaryRows(snapshot.summary?.rows);
   const steady = snapshot.steadySegment;
-  if (!steady && rows.length === 0) return null;
+  const primaryFailedChannel = steady?.status === 'failed' ? snapshot.steadySegmentChannelLabel : null;
+  const otherFailures = snapshot.steadySegmentFailures.filter(failure => failure.channelLabel !== primaryFailedChannel);
+  if (!steady && rows.length === 0 && otherFailures.length === 0) return null;
   return <section className="historical-saved-summary" aria-label="历史结果摘要" tabIndex={0}>
     <h2>历史结果摘要</h2>
     {steady && <SteadySegmentSummary steady={steady} channelLabel={snapshot.steadySegmentChannelLabel} />}
+    {otherFailures.map(({ channelLabel, reason }) => <div className="steady-summary steady-secondary-failure" key={channelLabel}>
+      <strong>{channelLabel} 4 段分段失败</strong>
+      <SteadySegmentFailureNotice reason={reason} />
+    </div>)}
     {rows.length > 0 && <table aria-label="限值判定明细">
       <thead><tr><th scope="col">项目</th><th scope="col">实测值</th><th scope="col">结果</th></tr></thead>
       <tbody>{rows.map((row, index) => {

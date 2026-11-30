@@ -911,26 +911,6 @@ fn scalar_for(kind: JudgmentMetric, channel: &ChannelAnalysis) -> Option<(f64, &
 }
 
 fn summary_row(metric: Metric, lanes: &[Lane<'_>], checks: &Checks<'_>) -> Value {
-    let matching = |lane: &Lane<'_>| {
-        checks
-            .get(&(lane.measured.source_channel, metric.kind as u8))
-            .copied()
-    };
-    let preferred = lanes
-        .iter()
-        .find(|lane| matching(lane).is_some_and(|check| check.status == CheckStatus::Ng))
-        .or_else(|| lanes.iter().find(|lane| matching(lane).is_some()))
-        .or_else(|| {
-            lanes.iter().find(|lane| {
-                lane.judged
-                    && lane.measured.role == ChannelRole::Sound
-                    && scalar_for(metric.kind, lane.measured).is_some_and(|(value, _)| value.is_finite())
-            })
-        });
-    let measured = preferred.map(|lane| lane.measured);
-    let actual = measured
-        .and_then(|channel| scalar_for(metric.kind, channel))
-        .filter(|(value, _)| value.is_finite());
     let scalar = matches!(
         metric.kind,
         JudgmentMetric::Spl
@@ -938,7 +918,36 @@ fn summary_row(metric: Metric, lanes: &[Lane<'_>], checks: &Checks<'_>) -> Value
             | JudgmentMetric::Loudness
             | JudgmentMetric::LoudnessAverage
     );
-    // A check still determines the outcome, even when it has no displayable scalar.
+    let matching = |lane: &Lane<'_>| {
+        checks
+            .get(&(lane.measured.source_channel, metric.kind as u8))
+            .copied()
+    };
+    let is_ng = |lane: &Lane<'_>| matching(lane).is_some_and(|check| check.status == CheckStatus::Ng);
+    let has_finite = |lane: &Lane<'_>| {
+        scalar_for(metric.kind, lane.measured).is_some_and(|(value, _)| value.is_finite())
+    };
+    let measured_lane = || {
+        lanes.iter().find(|lane| lane.judged && lane.measured.role == ChannelRole::Sound && has_finite(lane))
+    };
+    let checked_lane = || {
+        lanes.iter().find(|lane| is_ng(lane))
+            .or_else(|| lanes.iter().find(|lane| matching(lane).is_some()))
+    };
+    let preferred = if scalar {
+        // Report a real limit breach first, but don't let an NG without a measurement hide another lane's reading.
+        lanes.iter().find(|lane| is_ng(lane) && has_finite(lane))
+            .or_else(|| lanes.iter().find(|lane| matching(lane).is_some() && has_finite(lane)))
+            .or_else(measured_lane)
+            .or_else(checked_lane)
+    } else {
+        checked_lane().or_else(measured_lane)
+    };
+    let measured = preferred.map(|lane| lane.measured);
+    let actual = measured
+        .and_then(|channel| scalar_for(metric.kind, channel))
+        .filter(|(value, _)| value.is_finite());
+    // Preserve the check outcome when no scalar is available, without assigning a measurement channel.
     let channel_index = measured
         .filter(|_| !scalar || actual.is_some())
         .map(|channel| channel.source_channel);
@@ -1557,6 +1566,11 @@ mod tests {
         assert_eq!(ok_row["status"], "OK");
         assert_eq!(ok_row["constrained"], true);
 
+        let primary_ok = check(3, JudgmentMetric::Spl, CheckStatus::Ok);
+        checks.insert((3, primary_ok.metric as u8), &primary_ok);
+        checks.insert((1, ng.metric as u8), &ng);
+        assert_eq!(summary_row(METRICS[0], &lanes, &checks), ng_row);
+
         let fft = check(1, JudgmentMetric::Fft, CheckStatus::Ok);
         let octave = check(1, JudgmentMetric::Octave, CheckStatus::Ok);
         for (metric, check) in [(METRICS[4], &fft), (METRICS[5], &octave)] {
@@ -1581,35 +1595,46 @@ mod tests {
         }
     }
 
-    #[test]
-    fn steady_segment_summary_attributes_primary_secondary_and_multiple_failures() {
+    fn project_steady_pair(failed_channels: [bool; 2], check_failed_channels: bool) -> (RecordAnalysis, ProjectedResult) {
         let duration = 8;
         let frame_count = u64::from(RATE) * duration;
         let calibration = r#"{"hardware_id":7,"calibration_revision":1,"channels":[[0,true,1,94.0],[1,true,1,94.0]]}"#;
-        for failed_channels in [[true, false], [false, true], [true, true]] {
-            let mut envelope = envelope();
-            envelope["config"]["selected_channels"] = json!([0, 1]);
-            envelope["config"].as_object_mut().unwrap().remove("vibration_view_channel_index");
-            envelope["channel_mapping"]["channel_order"] = json!([0, 1]);
-            envelope["analysis"]["window_start_seconds"] = json!(0);
-            envelope["analysis"]["window_end_seconds"] = json!(duration);
-            envelope["config"]["channels"] = json!(failed_channels.iter().enumerate().map(|(index, failed)| {
-                let mut settings = json!({"channel_index":index,"fft_nfft":128,"stft_nfft":128,
-                    "stft_score_enabled":false,"steady_segment_config":{"enabled":true}});
-                if !failed {
-                    settings["spl_upper_enabled"] = json!(true);
-                    settings["spl_upper_limit"] = json!(140.0);
+        let mut envelope = envelope();
+        envelope["config"]["selected_channels"] = json!([0, 1]);
+        envelope["config"].as_object_mut().unwrap().remove("vibration_view_channel_index");
+        envelope["channel_mapping"]["channel_order"] = json!([0, 1]);
+        envelope["analysis"]["window_start_seconds"] = json!(0);
+        envelope["analysis"]["window_end_seconds"] = json!(duration);
+        envelope["config"]["channels"] = json!(failed_channels.iter().enumerate().map(|(index, failed)| {
+            let mut settings = json!({"channel_index":index,"fft_nfft":128,"stft_nfft":128,
+                "stft_score_enabled":false,"steady_segment_config":{"enabled":true}});
+            if !failed || check_failed_channels {
+                settings["spl_upper_enabled"] = json!(true);
+                settings["spl_upper_limit"] = json!(140.0);
+            }
+            if check_failed_channels {
+                for (metric, upper) in [("spl_average", 140.0), ("loudness", 1e6), ("loudness_average", 1e6)] {
+                    settings[format!("{metric}_upper_enabled")] = json!(true);
+                    settings[format!("{metric}_upper_limit")] = json!(upper);
                 }
-                settings
-            }).collect::<Vec<_>>());
-            let frames = (0..frame_count).map(|frame| {
-                let t = frame as f64 / f64::from(RATE);
-                let tone = (8000.0 * (TAU * 1600.0 * t).sin()).round() as i16;
-                let burst = t % 2.0 < 1.8;
-                failed_channels.map(|failed| if failed || burst { tone } else { 0 })
-            });
-            let analysis = measure_pcm(&envelope, calibration, frame_count, frames);
-            let projected = project(&analysis, CONFIG_ID, &envelope, duration as f64).unwrap().unwrap();
+            }
+            settings
+        }).collect::<Vec<_>>());
+        let frames = (0..frame_count).map(|frame| {
+            let t = frame as f64 / f64::from(RATE);
+            let tone = (8000.0 * (TAU * 1600.0 * t).sin()).round() as i16;
+            let burst = t % 2.0 < 1.8;
+            failed_channels.map(|failed| if failed || burst { tone } else { 0 })
+        });
+        let analysis = measure_pcm(&envelope, calibration, frame_count, frames);
+        let projected = project(&analysis, CONFIG_ID, &envelope, duration as f64).unwrap().unwrap();
+        (analysis, projected)
+    }
+
+    #[test]
+    fn steady_segment_summary_attributes_primary_secondary_and_multiple_failures() {
+        for failed_channels in [[true, false], [false, true], [true, true]] {
+            let (analysis, projected) = project_steady_pair(failed_channels, false);
             let summary = &projected.result["summary_payload"];
             assert_eq!(projected.judgment, "FAIL");
             assert_eq!(summary["steady_segment_channel_label"], "CH1");
@@ -1627,6 +1652,38 @@ mod tests {
                 assert_eq!(spl["status"], "OK");
                 assert_eq!(spl["constrained"], true);
                 assert!(spl["actual_value"].as_f64().is_some_and(f64::is_finite));
+            }
+        }
+    }
+
+    #[test]
+    fn steady_segment_summary_prefers_measured_checks_over_segmentation_ng_in_both_orders() {
+        for (failed, healthy) in [(0_usize, 1_usize), (1, 0)] {
+            let (analysis, projected) = project_steady_pair([failed == 0, failed == 1], true);
+            let summary = &projected.result["summary_payload"];
+            let checks = &projected.result["judgment_payload"]["checks"];
+            assert_eq!(projected.judgment, "FAIL");
+            assert_eq!(summary["steady_segment_failures"], json!([{
+                "channel_label": format!("CH{}", failed + 1),
+                "reason": analysis.channels[failed].steady_segment.as_ref().unwrap().failure_reason,
+            }]));
+            assert_eq!(*checks, json!(analysis.judgment.checks));
+            let checks = checks.as_array().unwrap();
+            assert!(checks.iter().any(|check| check["source_channel"] == failed
+                && check["metric"] == "steady_segment" && check["status"] == "ng"));
+            for metric in &METRICS[..4] {
+                for (channel, status) in [(failed, "ng"), (healthy, "ok")] {
+                    assert!(checks.iter().any(|check| check["source_channel"] == channel
+                        && check["metric"] == metric.key && check["status"] == status));
+                }
+                let row = summary["rows"].as_array().unwrap().iter()
+                    .find(|row| row["item_key"] == metric.key).unwrap();
+                assert_eq!(row["channel_label"], format!("CH{}", healthy + 1), "{}", metric.key);
+                assert_eq!(row["status"], "OK");
+                assert_eq!(row["constrained"], true);
+                let (value, _) = scalar_for(metric.kind, &analysis.channels[healthy]).unwrap();
+                assert!(value.is_finite());
+                assert_eq!(row["actual_value"], value);
             }
         }
     }

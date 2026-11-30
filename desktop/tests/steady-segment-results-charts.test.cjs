@@ -351,6 +351,48 @@ test('saved mixed results distinguish the passing primary CH1 breakdown from the
   assert.ok(!section.textContent.includes('-- · 第 4 段响度'));
 }));
 
+test('saved dashboard shows both channel failure reasons without duplicating the primary alert', async () => mount(async ({ render, document }) => {
+  const data = fixture('failed');
+  const { saved } = data;
+  const secondaryReason = '第 4 段在起始偏移后剩余长度不足 1.20 s';
+  saved.frozen_config = { ...saved.frozen_config, selected_channels: [0, 1], vibration_view_channel_index: null };
+  const primaryCharts = saved.review.chart_payload[4];
+  const secondaryCharts = structuredClone(primaryCharts);
+  for (const plot of Object.values(secondaryCharts)) plot.steady_segment.failure_reason = secondaryReason;
+  saved.review.chart_payload = { 0: primaryCharts, 1: secondaryCharts };
+  const summary = saved.review.summary_payload;
+  summary.steady_segment_channel_label = 'CH1';
+  summary.steady_segment_failures = [{ channel_label: 'CH1', reason }, { channel_label: 'CH2', reason: secondaryReason }];
+  summary.rows.find(row => row.item_key === 'steady_segment').channel_label = 'CH1';
+  await render(historical(data));
+  const section = document.querySelector('[aria-label="历史结果摘要"]');
+  assert.match(section.querySelector('.steady-scope').textContent, /主通道 CH1/);
+  const alerts = [...section.querySelectorAll('[role="alert"]')];
+  assert.equal(alerts.length, 2);
+  assert.equal(alerts.filter(alert => alert.textContent.includes(reason)).length, 1);
+  const secondaryAlert = alerts.find(alert => alert.textContent.includes(secondaryReason));
+  assert.ok(secondaryAlert);
+  assert.match(secondaryAlert.parentElement.textContent, /CH2 4 段分段失败/);
+  assert.match(section.querySelector('table').textContent, /CH1 · 4 段平稳段.*不通过/);
+}));
+
+test('saved failure attribution reads legacy failing rows and bounds modern lists', () => {
+  const { saved } = fixture('max_of_segments');
+  const summary = saved.review.summary_payload;
+  summary.rows.push({ item_key: 'steady_segment', channel_label: 'CH1', status: 'OK', detail: '不应判为失败' },
+    { item_key: 'steady_segment', channel_label: ' CH2 ', status: 'NG', detail: ` ${reason} ` });
+  assert.deepEqual(parseDevelopHistoricalDashboard(saved, selection).steadySegmentFailures, [{ channelLabel: 'CH2', reason }]);
+  summary.steady_segment_failures = [null, { channel_label: '--' }, { channel_label: 'x'.repeat(129) },
+    { channel_label: ' CH1 ', reason: '\0' }, { channel_label: 'CH1', reason: '重复' },
+    ...Array.from({ length: 17 }, (_, i) => ({ channel_label: `CH${i + 2}`, reason: `原因 ${i + 2}` }))];
+  const failures = parseDevelopHistoricalDashboard(saved, selection).steadySegmentFailures;
+  assert.equal(failures.length, 16);
+  assert.deepEqual(failures[0], { channelLabel: 'CH1', reason: null });
+  assert.deepEqual(failures.at(-1), { channelLabel: 'CH16', reason: '原因 16' });
+  summary.steady_segment_failures = [];
+  assert.deepEqual(parseDevelopHistoricalDashboard(saved, selection).steadySegmentFailures, []);
+});
+
 test('historical channel attribution prefers explicit metadata, then STFT and the first acoustic channel', () => {
   const { saved } = fixture('max_of_segments');
   const summary = saved.review.summary_payload;
