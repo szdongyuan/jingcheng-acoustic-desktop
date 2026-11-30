@@ -799,6 +799,58 @@ mod tests {
     }
 
     #[test]
+    fn steady_segment_selects_later_stable_window_and_breaks_exact_ties_earliest() {
+        const RATE: u32 = 8_000;
+        const HOP: usize = 80;
+        const FFT_LEN: usize = 512;
+        const WINDOW_HOPS: usize = 120;
+        const STABLE_START: usize = 312;
+        // Each score uses a centered five-frame average. Keep exactly the
+        // raw samples needed by the 120 smoothed frames at STABLE_START flat.
+        let flat_start = (STABLE_START - 2) * HOP;
+        let flat_end = (STABLE_START + WINDOW_HOPS - 1 + 2) * HOP + FFT_LEN;
+        let runs = [20..100, 140..220, 260..460, 500..700];
+        let samples: Vec<_> = (0..750 * HOP)
+            .map(|frame| {
+                let hop = frame / HOP;
+                let gain = if ((294 * HOP..flat_start).contains(&frame) && hop % 2 == 1)
+                    || (flat_end..460 * HOP).contains(&frame)
+                {
+                    0.375
+                } else if runs.iter().any(|run| run.contains(&hop)) {
+                    0.25
+                } else {
+                    0.0
+                };
+                // Every hop is a multiple of the tone's period, so every
+                // wholly flat FFT frame has bit-identical input and score.
+                gain * [0.0, 1.0, 0.0, -1.0][frame % 4]
+            })
+            .collect();
+
+        // With zero allowed offset the detector returns the two run onsets,
+        // independent of which candidates the stability optimizer prefers.
+        let onsets = detect_in_samples(
+            &samples,
+            RATE,
+            &SteadySegmentConfig {
+                start_offset_min_sec: 0.0,
+                start_offset_max_sec: 0.0,
+                ..SteadySegmentConfig::default()
+            },
+        )
+        .unwrap();
+        let selected = detect_in_samples(&samples, RATE, &SteadySegmentConfig::default()).unwrap();
+        let seg3_earliest = onsets.segment3.start_frame_in_window + 40 * HOP;
+        assert!(selected.segment3.start_frame_in_window > seg3_earliest);
+        assert_eq!(selected.segment3.start_frame_in_window, STABLE_START * HOP);
+        assert_eq!(
+            selected.segment4.start_frame_in_window,
+            onsets.segment4.start_frame_in_window + 40 * HOP
+        );
+    }
+
+    #[test]
     fn steady_segment_reports_contrast_run_count_and_usable_length_failures() {
         let rate = 8_000;
         let config = SteadySegmentConfig::default();

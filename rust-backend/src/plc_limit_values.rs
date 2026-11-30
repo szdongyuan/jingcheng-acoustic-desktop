@@ -256,7 +256,7 @@ fn read_acoustic_lane(
         let Some(row) = rows.next().map_err(read_error)? else {
             continue;
         };
-        let channel = normalized_bounds(row, columns.contains(CONFIG_COLUMN))?;
+        let channel = normalized_bounds(row)?;
         if rows.next().map_err(read_error)?.is_some() {
             return Err(format!("旧库存在重复的物理通道 {index} 配置"));
         }
@@ -265,55 +265,51 @@ fn read_acoustic_lane(
     Ok(None)
 }
 
-fn normalized_bounds(row: &Row<'_>, has_steady_column: bool) -> Result<Value, String> {
+fn normalized_bounds(row: &Row<'_>) -> Result<Value, String> {
     let mut settings = Map::new();
     let unit_col = 2 * BOUNDS.len();
-    if has_steady_column {
+    // Absent/SQL NULL is the enabled max-of-segments default, which uses
+    // the channel's single limit set. Stored JSON null is not a default.
+    let text = match row.get_ref(unit_col + 1).map_err(read_error)? {
+        ValueRef::Null => None,
+        ValueRef::Text(bytes) | ValueRef::Blob(bytes) => Some(
+            std::str::from_utf8(bytes)
+                .map_err(|error| read_error(format!("{CONFIG_COLUMN}: {error}")))?,
+        ),
+        _ => return Err(read_error(format!("{CONFIG_COLUMN} must be JSON text"))),
+    };
+    if let Some(text) = text {
         let raw_unit = scalar(row, unit_col, "loudness_unit")?;
-        // Absent/SQL NULL is the enabled max-of-segments default, which uses
-        // the channel's single limit set. Stored JSON null is not a default.
-        let text = match row.get_ref(unit_col + 1).map_err(read_error)? {
-            ValueRef::Null => None,
-            ValueRef::Text(bytes) | ValueRef::Blob(bytes) => Some(
-                std::str::from_utf8(bytes)
-                    .map_err(|error| read_error(format!("{CONFIG_COLUMN}: {error}")))?,
-            ),
-            _ => return Err(read_error(format!("{CONFIG_COLUMN} must be JSON text"))),
-        };
-        if let Some(text) = text {
-            let unit =
-                steady_segment::channel_loudness_unit(Some(&raw_unit)).map_err(read_error)?;
-            let (_, config) =
-                steady_segment::parse_stored_config(text, unit).map_err(read_error)?;
-            if config.enabled && config.aggregation_mode == AggregationMode::SeparateSegments {
-                let segment_bounds = |limits: &SegmentLimitSet| {
-                    [
-                        limits.spl_upper_enabled.then_some(limits.spl_upper_limit),
-                        limits.spl_lower_enabled.then_some(limits.spl_lower_limit),
-                        limits
-                            .loudness_upper_enabled
-                            .then_some(limits.loudness_upper_limit),
-                        limits
-                            .loudness_lower_enabled
-                            .then_some(limits.loudness_lower_limit),
-                    ]
-                };
-                let left = segment_bounds(&config.segment3_limits);
-                let right = segment_bounds(&config.segment4_limits);
-                settings.insert("loudness_unit".into(), json!(unit.as_str()));
-                for (index, &(_, enabled, limit)) in BOUNDS.iter().enumerate() {
-                    let stricter = if index % 2 == 0 { f64::min } else { f64::max };
-                    if let Some(bound) = [left[index], right[index]]
-                        .into_iter()
-                        .flatten()
-                        .reduce(stricter)
-                    {
-                        settings.insert(enabled.into(), Value::Bool(true));
-                        settings.insert(limit.into(), json!(bound));
-                    }
+        let unit = steady_segment::channel_loudness_unit(Some(&raw_unit)).map_err(read_error)?;
+        let (_, config) = steady_segment::parse_stored_config(text, unit).map_err(read_error)?;
+        if config.enabled && config.aggregation_mode == AggregationMode::SeparateSegments {
+            let segment_bounds = |limits: &SegmentLimitSet| {
+                [
+                    limits.spl_upper_enabled.then_some(limits.spl_upper_limit),
+                    limits.spl_lower_enabled.then_some(limits.spl_lower_limit),
+                    limits
+                        .loudness_upper_enabled
+                        .then_some(limits.loudness_upper_limit),
+                    limits
+                        .loudness_lower_enabled
+                        .then_some(limits.loudness_lower_limit),
+                ]
+            };
+            let left = segment_bounds(&config.segment3_limits);
+            let right = segment_bounds(&config.segment4_limits);
+            settings.insert("loudness_unit".into(), json!(unit.as_str()));
+            for (index, &(_, enabled, limit)) in BOUNDS.iter().enumerate() {
+                let stricter = if index % 2 == 0 { f64::min } else { f64::max };
+                if let Some(bound) = [left[index], right[index]]
+                    .into_iter()
+                    .flatten()
+                    .reduce(stricter)
+                {
+                    settings.insert(enabled.into(), Value::Bool(true));
+                    settings.insert(limit.into(), json!(bound));
                 }
-                return Ok(Value::Object(settings));
             }
+            return Ok(Value::Object(settings));
         }
         settings.insert("loudness_unit".into(), raw_unit);
     }
@@ -323,7 +319,7 @@ fn normalized_bounds(row: &Row<'_>, has_steady_column: bool) -> Result<Value, St
             settings.insert(limit.into(), scalar(row, 2 * index + 1, limit)?);
         }
     }
-    if !has_steady_column
+    if !settings.contains_key("loudness_unit")
         && (settings.contains_key("loudness_upper_enabled")
             || settings.contains_key("loudness_lower_enabled"))
     {
@@ -429,6 +425,28 @@ mod tests {
                 "{cell}"
             );
         }
+    }
+
+    #[test]
+    fn plc_limit_values_ignore_dormant_blob_loudness_unit_after_schema_migration() {
+        let db = config_fixture();
+        db.execute(
+            "UPDATE channel_config_table SET loudness_unit=X'70686f6e',
+                 loudness_upper_enabled=0, loudness_lower_enabled=0
+             WHERE config_id=?1 AND channel_index=3",
+            [CONFIG_ID],
+        )
+        .unwrap();
+        let legacy = load(&db, CONFIG_ID).unwrap().unwrap();
+        assert_eq!(
+            legacy.reals.map(|(_, number)| number),
+            [91.25, -12.5, -1.0, -1.0, -1.0, -1.0, -1.0]
+        );
+        db.execute_batch(
+            "ALTER TABLE channel_config_table ADD COLUMN steady_segment_config_json TEXT",
+        )
+        .unwrap();
+        assert_eq!(load(&db, CONFIG_ID).unwrap().unwrap(), legacy);
     }
 
     #[test]
