@@ -504,11 +504,18 @@ mod tests {
         (control, socket(&listener))
     }
 
+    #[derive(Clone, Copy)]
+    struct ReadbackOverride {
+        attribute: &'static str,
+        reported: &'static str,
+        reject: bool,
+    }
+
     fn serve_setup_control(
         listener: &TcpListener,
         ack_delay: Duration,
         requested_range: &str,
-        readback_override: Option<(&str, &str)>,
+        readback_override: Option<ReadbackOverride>,
     ) -> BufReader<TcpStream> {
         serve_probe(listener, Some("Available"), Duration::ZERO);
         let mut control = socket(listener);
@@ -534,12 +541,15 @@ mod tests {
                     read_command(&mut control),
                     format!("READ iio:device0 INPUT voltage0 {attribute}")
                 );
-                if let Some((_, reported)) = readback_override.filter(|&(name, _)| name == attribute) {
-                    reply_attribute(control.get_mut(), reported);
+                let readback = readback_override.filter(|readback| readback.attribute == attribute);
+                reply_attribute(
+                    control.get_mut(),
+                    readback.map_or(value.as_str(), |readback| readback.reported),
+                );
+                if readback.is_some_and(|readback| readback.reject) {
                     assert_eq!(read_command(&mut control), "");
                     return control;
                 }
-                reply_attribute(control.get_mut(), &value);
             }
             command = read_command(&mut control);
         }
@@ -743,16 +753,31 @@ mod tests {
         assert_eq!(divisor, 1_000_000.0);
     }
 
-    fn setup_readback_error(attribute: &'static str, reported: &'static str) -> String {
+    fn open_with_readback(
+        range_v: f64,
+        attribute: &'static str,
+        reported: &'static str,
+        reject: bool,
+    ) -> (Result<(), String>, Option<InputFault>) {
         let _serial = serialize();
         let (listener, endpoint) = local_listener();
+        let requested_range = super::canonical_range(range_v).unwrap();
         let server = thread::spawn(move || {
-            serve_setup_control(&listener, Duration::ZERO, "0.1", Some((attribute, reported)));
-            // Keep the port bound until open returns, even if it skips the readback.
+            serve_setup_control(
+                &listener,
+                Duration::ZERO,
+                requested_range,
+                Some(ReadbackOverride {
+                    attribute,
+                    reported,
+                    reject,
+                }),
+            );
+            // Keep the port bound until open returns, even if it accepts the readback.
             listener
         });
         let mut config = config(vec![endpoint]);
-        config.dyblue.as_mut().unwrap().channel_ranges_v[0] = 0.1;
+        config.dyblue.as_mut().unwrap().channel_ranges_v[0] = range_v;
         let mut fault = None;
         let result = DyblueStream::open_with_budgets(
             &config,
@@ -762,7 +787,12 @@ mod tests {
             |value| fault = Some(value),
         );
         server.join().unwrap();
-        let error = result.err().expect("invalid channel readback must fail open");
+        (result.map(drop), fault)
+    }
+
+    fn setup_readback_error(attribute: &'static str, reported: &'static str) -> String {
+        let (result, fault) = open_with_readback(0.1, attribute, reported, true);
+        let error = result.expect_err("invalid channel readback must fail open");
         assert_eq!(fault, Some(InputFault::DeviceError));
         assert!(error.contains(&format!("校验 INPUT voltage0 {attribute}")), "{error}");
         error
@@ -778,6 +808,55 @@ mod tests {
     fn dyblue_setup_rejects_an_accel_sensitivity_readback_mismatch() {
         let error = setup_readback_error("AccelSensitivity", "0.0500000000");
         assert!(error.contains("设置值 1.0") && error.contains("读回 0.05"), "{error}");
+    }
+
+    fn assert_readback_tolerance(
+        range_v: f64,
+        attribute: &'static str,
+        inside: [&'static str; 2],
+        outside: [&'static str; 2],
+    ) {
+        for reported in inside {
+            let (result, fault) = open_with_readback(range_v, attribute, reported, false);
+            assert!(
+                result.is_ok(),
+                "{attribute} {reported} should be within tolerance: {result:?}"
+            );
+            assert_eq!(fault, None);
+        }
+        for reported in outside {
+            let (result, fault) = open_with_readback(range_v, attribute, reported, true);
+            let error = result.expect_err(&format!("{attribute} {reported} should exceed tolerance"));
+            assert_eq!(fault, Some(InputFault::DeviceError));
+            assert!(error.contains(&format!("校验 INPUT voltage0 {attribute}")), "{error}");
+        }
+    }
+
+    #[test]
+    fn dyblue_setup_enforces_the_relative_input_range_tolerance() {
+        // The tolerance scales with the requested range: 0.0001 V and 0.0025 V.
+        assert_readback_tolerance(
+            0.1,
+            "InputRange",
+            ["0.0999001", "0.1000999"],
+            ["0.0998999", "0.1001001"],
+        );
+        assert_readback_tolerance(
+            2.5,
+            "InputRange",
+            ["2.4975001", "2.5024999"],
+            ["2.4974999", "2.5025001"],
+        );
+    }
+
+    #[test]
+    fn dyblue_setup_enforces_the_absolute_accel_sensitivity_tolerance() {
+        assert_readback_tolerance(
+            0.1,
+            "AccelSensitivity",
+            ["0.9999001", "1.0000999"],
+            ["0.9998999", "1.0001001"],
+        );
     }
 
     #[test]

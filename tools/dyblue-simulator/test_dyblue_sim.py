@@ -1,5 +1,6 @@
 """Black-box tests for the standalone simulator CLI and its TCP wire protocol."""
 
+import errno
 import json
 import math
 from pathlib import Path
@@ -122,7 +123,8 @@ class SimulatorTests(unittest.TestCase):
             for attr, value in [("DeviceMode", "Master"), ("TransferMode", "Online"),
                                 ("TriggerMode", "Default"), ("SamplingSize", "4294967295"),
                                 ("SamplingFrequency", "51200"), ("INPUT voltage0 InputType", "IEPE"),
-                                ("INPUT voltage0 InputRange", "2.5")]:
+                                ("INPUT voltage0 InputRange", "2.5"),
+                                ("INPUT voltage0 AccelSensitivity", "1.0")]:
                 with self.subTest(attr=attr):
                     self.assertEqual(control.write(attr, value.encode()), len(value))
                     self.assertEqual(probe.read(attr), value)
@@ -132,6 +134,35 @@ class SimulatorTests(unittest.TestCase):
             self.assertEqual(probe.read("INPUT voltage0 InputRange"), "2.5")
             self.assertEqual(probe.read("SamplingFrequency"), "51200")
             self.assertLess(probe.read("INPUT voltage1 InputRange"), 0)
+
+    def test_accel_sensitivity_updates_only_its_channels_scale_divisor(self):
+        ready = self.start("--channels", "2", "--channel-scales", "2:800000,3:1200000")
+        sensitivity = "INPUT voltage0 AccelSensitivity"
+        divisor = "INPUT voltage0 ScaleDivisor"
+        with self.connect(ready) as control, self.connect(ready) as probe:
+            for k, configured_divisor in enumerate([800_000.0, 1_200_000.0]):
+                self.assertEqual(probe.read(f"INPUT voltage{k} AccelSensitivity"), "1.0")
+                self.assertEqual(probe.read(f"INPUT voltage{k} ScaleDivisor"), str(configured_divisor))
+            self.assertEqual(control.write(sensitivity, b"0.0500"), 6)
+            self.assertEqual(probe.read(sensitivity), "0.05")
+            self.assertEqual(probe.read(divisor), str(800_000.0 * 0.05))
+            self.assertEqual(probe.read("INPUT voltage0 ScaleMultiplier"), "2.0")
+            self.assertEqual(probe.read("INPUT voltage1 AccelSensitivity"), "1.0")
+            self.assertEqual(probe.read("INPUT voltage1 ScaleDivisor"), "1200000.0")
+            self.assertEqual(control.write(sensitivity, b"1.0"), 3)
+            self.assertEqual(probe.read(sensitivity), "1.0")
+            self.assertEqual(probe.read(divisor), "800000.0")
+
+    def test_accel_sensitivity_rejects_invalid_values_without_changing_scale(self):
+        ready = self.start()
+        sensitivity = "INPUT voltage0 AccelSensitivity"
+        with self.connect(ready) as wire:
+            self.assertEqual(wire.write(sensitivity, b"0.5"), 3)
+            for invalid in [b"", b"bad", b"\xff", b"0", b"-0.0", b"-1", b"nan", b"inf", b"-inf", b"1e999"]:
+                with self.subTest(invalid=invalid):
+                    self.assertEqual(wire.write(sensitivity, invalid), -errno.EINVAL)
+                    self.assertEqual(wire.read(sensitivity), "0.5")
+                    self.assertEqual(wire.read("INPUT voltage0 ScaleDivisor"), "500000.0")
 
     def test_signed_adc_scaling_rms_and_multichannel_lifecycle(self):
         ready = self.start("--channels", "2", "--channel-ranges", "2.5,0.5",
@@ -252,6 +283,26 @@ class SimulatorTests(unittest.TestCase):
             samples = [adc_voltage(word, 1e-6) / 5 for word, _ in frames]
             self.assertGreaterEqual(max(samples), 1.0)
             self.assertLessEqual(min(samples), -1.0)
+
+    def test_clip_uses_the_sensitivity_adjusted_divisor(self):
+        ready = self.start("--fault-mode", "clip", "--channel-scales", "1:1000000")
+        with self.connect(ready) as control, self.connect(ready) as data:
+            self.assertEqual(int(data.open("00000201")), -errno.ERANGE)
+            self.assertEqual(control.write("INPUT voltage0 AccelSensitivity", b"0.5"), 3)
+            self.assertEqual(data.open("00000201"), b"0\n")
+            frames = data.block(8 * 2, b"00000201", 1)
+            volts_per_count = 1.0 / float(control.read("INPUT voltage0 ScaleDivisor"))
+            self.assertEqual(len(frames), 2)
+            for (word, _), rail in zip(frames, [10.0, -10.0]):
+                self.assertAlmostEqual(adc_voltage(word, volts_per_count), rail, delta=volts_per_count)
+
+    def test_clip_rejects_sensitivities_that_make_the_effective_scale_unusable(self):
+        for divisor, sensitivity in [(0.5, b"5e-324"), (2.0, b"5e-324"), (2.0, b"1e308")]:
+            with self.subTest(divisor=divisor, sensitivity=sensitivity):
+                ready = self.start("--fault-mode", "clip", "--channel-scales", f"1:{divisor}")
+                with self.connect(ready) as wire:
+                    self.assertEqual(wire.write("INPUT voltage0 AccelSensitivity", sensitivity), len(sensitivity))
+                    self.assertEqual(int(wire.open("00000201")), -errno.ERANGE)
 
     def test_clip_validates_each_enabled_channel_but_not_inactive_channels(self):
         ready = self.start("--fault-mode", "clip", "--channels", "2", "--channel-ranges", "5,10",

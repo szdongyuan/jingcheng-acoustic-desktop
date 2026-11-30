@@ -115,6 +115,7 @@ class Card:
         })
         for k, ((mult, div), voltage_range) in enumerate(zip(options.channel_scales, options.channel_ranges)):
             for key, value in [(b"InputType", "IEPE"), (b"InputRange", voltage_range),
+                               (b"AccelSensitivity", "1.0"),
                                (b"ScaleMultiplier", str(mult)), (b"ScaleDivisor", str(div))]:
                 self.attributes[self.channel_key(k, key)] = value
 
@@ -152,6 +153,14 @@ class Card:
                         return -errno.EINVAL
                 elif key[-1] == b"InputRange":
                     value = RANGES[float(value)]
+                elif key[-1] == b"AccelSensitivity":
+                    sensitivity = float(value)
+                    if not 0.0 < sensitivity < math.inf:
+                        return -errno.EINVAL
+                    k = int(key[1][len(b"voltage"):])
+                    _, divisor = self.options.channel_scales[k]
+                    self.attributes[self.channel_key(k, b"ScaleDivisor")] = str(divisor * sensitivity)
+                    value = str(sensitivity)
                 else:
                     return -errno.EACCES
             except (KeyError, ValueError):
@@ -164,24 +173,31 @@ class Card:
             for channels in range(1, self.options.channels + 1):
                 if mask == f"{DIN1 | ((1 << channels) - 1):08x}".encode("ascii"):
                     ranges = [float(self.attributes[self.channel_key(k, b"InputRange")]) for k in range(channels)]
-                    if self.options.fault_mode == "clip" and any(
-                        MAX_WORD * (mult / div) < range_v
-                        for range_v, (mult, div) in zip(ranges, self.options.channel_scales)
-                    ):
-                        return -errno.ERANGE, None
+                    clip = self.options.fault_mode == "clip"
+                    volts_per_count = []
+                    for k, (mult, div) in enumerate(self.options.channel_scales[:channels]):
+                        # Sensitivity changes the reported scale, not the physical ADC.
+                        # The clip fault targets the rails the client decodes.
+                        if clip:
+                            div = float(self.attributes[self.channel_key(k, b"ScaleDivisor")])
+                            if not 0.0 < div < math.inf:
+                                return -errno.ERANGE, None
+                        lsb = mult / div
+                        if clip and (not 0.0 < lsb < math.inf or MAX_WORD * lsb < ranges[k]):
+                            return -errno.ERANGE, None
+                        volts_per_count.append(lsb)
                     rate = int(self.attributes[(b"SamplingFrequency",)])
-                    return 0, Capture(self.options, mask, rate, ranges)
+                    return 0, Capture(self.options, mask, rate, ranges, volts_per_count)
             return -errno.EINVAL, None
 
 
 class Capture:
-    def __init__(self, options, mask, rate, ranges):
+    def __init__(self, options, mask, rate, ranges, volts_per_count):
         self.options = options
         self.mask = mask
         self.rate = rate
         self.words = struct.Struct("<" + "I" * (len(ranges) + 1))
-        self.signal = [(volts, rms, mult / div) for volts, rms, (mult, div) in
-                       zip(ranges, options.channel_rms_v, options.channel_scales)]
+        self.signal = list(zip(ranges, options.channel_rms_v, volts_per_count))
         self.step = math.tau * (options.signal_freq_hz % rate) / rate
         self.sent = 0
         self.due = time.monotonic()
