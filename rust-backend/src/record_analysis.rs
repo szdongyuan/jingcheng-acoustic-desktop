@@ -23,8 +23,8 @@ use crate::loudness_units::LoudnessUnit;
 use crate::offline_dsp::{Lane as OfflineLane, Source as OfflineSource};
 use crate::playback_wav::{WavInfo, WavStream, WavStreamError};
 use crate::steady_segment::{
-    self, AggregationMode, DetectedWindow, SteadySegmentConfig, SteadySegmentDetection,
-    SteadySegmentError, SteadySegmentMode,
+    self, AggregationMode, DetectedWindow, SegmentLimitSet, SteadySegmentConfig,
+    SteadySegmentDetection, SteadySegmentError, SteadySegmentMode,
 };
 use crate::vibration_payload::{build_vibration_payload, VibrationPayload};
 
@@ -232,6 +232,14 @@ pub struct SegmentMeasurement {
     pub spl_average_pass: Option<bool>,
     pub loudness_pass: Option<bool>,
     pub loudness_average_pass: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spl_lower_limit: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spl_upper_limit: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loudness_lower_limit: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loudness_upper_limit: Option<f64>,
 }
 
 #[derive(Debug, Serialize)]
@@ -1952,7 +1960,8 @@ fn steady_segment_payload(
     let segment = |window: DetectedWindow,
                    i: usize,
                    unit: LoudnessUnit,
-                   [peak, leq, loud, average]: [JudgmentMetric; 4]| {
+                   [peak, leq, loud, average]: [JudgmentMetric; 4],
+                   limits: Option<&SegmentLimitSet>| {
         let passed = |metric| {
             checks
                 .iter()
@@ -1982,6 +1991,12 @@ fn steady_segment_payload(
             spl_average_pass: passed(leq),
             loudness_pass: passed(loud),
             loudness_average_pass: passed(average),
+            spl_lower_limit: limits.and_then(|l| l.spl_lower_enabled.then_some(l.spl_lower_limit)),
+            spl_upper_limit: limits.and_then(|l| l.spl_upper_enabled.then_some(l.spl_upper_limit)),
+            loudness_lower_limit: limits
+                .and_then(|l| l.loudness_lower_enabled.then_some(l.loudness_lower_limit)),
+            loudness_upper_limit: limits
+                .and_then(|l| l.loudness_upper_enabled.then_some(l.loudness_upper_limit)),
         }
     };
     let (config, status, failure_reason, detected_segment_count, segment3, segment4) =
@@ -2003,12 +2018,10 @@ fn steady_segment_payload(
                 None,
                 None,
             ),
-            SegmentSelection::Enabled(config, Ok(detected), unit) => (
-                config,
-                SteadySegmentStatus::Ok,
-                None,
-                Some(detected.detected_segment_count),
-                Some(segment(
+            SegmentSelection::Enabled(config, Ok(detected), unit) => {
+                let separate =
+                    config.enabled && config.aggregation_mode == AggregationMode::SeparateSegments;
+                let segment3 = segment(
                     detected.segment3,
                     0,
                     unit,
@@ -2018,8 +2031,9 @@ fn steady_segment_payload(
                         LoudnessSegment3,
                         LoudnessAverageSegment3,
                     ],
-                )),
-                Some(segment(
+                    separate.then_some(&config.segment3_limits),
+                );
+                let segment4 = segment(
                     detected.segment4,
                     1,
                     unit,
@@ -2029,8 +2043,17 @@ fn steady_segment_payload(
                         LoudnessSegment4,
                         LoudnessAverageSegment4,
                     ],
-                )),
-            ),
+                    separate.then_some(&config.segment4_limits),
+                );
+                (
+                    config,
+                    SteadySegmentStatus::Ok,
+                    None,
+                    Some(detected.detected_segment_count),
+                    Some(segment3),
+                    Some(segment4),
+                )
+            }
         };
     Some(ChannelSteadySegmentAnalysis {
         enabled: config.enabled,
@@ -2633,9 +2656,10 @@ mod tests {
             .has_steady_segment_failure());
     }
 
-    #[test]
-    fn steady_segment_tail_exclusion_and_44100_hz_path_parity() {
-        let rate = 44_100;
+    const STEADY_FIXTURE_RATE: u32 = 44_100;
+
+    fn steady_segment_recording() -> (tempfile::TempDir, Range<u64>, Value) {
+        let rate = STEADY_FIXTURE_RATE;
         let offset = u64::from(rate) / 4;
         let frames = offset + 9 * u64::from(rate);
         let dir = tempfile::tempdir().unwrap();
@@ -2668,29 +2692,40 @@ mod tests {
         wav.append(&samples).unwrap();
         assert_eq!(wav.finish(FinishMode::Complete).durable_frames, frames);
         drop(wav);
-        let mut config = json!({"analysis_duration":9.0,"analysis_window_offset_ms":250,"selected_channels":[0],
+        let config = json!({"analysis_duration":9.0,"analysis_window_offset_ms":250,"selected_channels":[0],
             "channels":[{"channel_index":0,"stft_score_enabled":false,"stft_nfft":512,"fft_nfft":512,
             "spl_weighting":"C","steady_segment_config":{"enabled":true}}]});
+        (dir, offset..frames, config)
+    }
+
+    fn analyze_steady_fixture(path: &Path, config: &Value, window: Range<u64>) -> RecordAnalysis {
+        analyze_acoustic_facts(
+            WavStream::open(File::open(path).unwrap()).unwrap(),
+            AcousticFacts {
+                audio_id: "steady",
+                sample_rate: STEADY_FIXTURE_RATE,
+                source_channels: &[0],
+                config,
+                calibration: &json!({"In1":{"deviation_value":1.0}}),
+            },
+            window,
+            &mut GoldenSamples::new(None),
+            Some(false),
+            &OfflineSource::default(),
+            || false,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn steady_segment_tail_exclusion_and_44100_hz_path_parity() {
+        let (dir, window, mut config) = steady_segment_recording();
+        let path = dir.path().join("steady.wav");
+        let rate = STEADY_FIXTURE_RATE;
+        let (offset, frames) = (window.start, window.end);
         let calibration = json!({"In1":{"deviation_value":1.0}});
         let open = || File::open(&path).unwrap();
-        let run = |config: &Value| {
-            analyze_acoustic_facts(
-                WavStream::open(open()).unwrap(),
-                AcousticFacts {
-                    audio_id: "steady",
-                    sample_rate: rate,
-                    source_channels: &[0],
-                    config,
-                    calibration: &calibration,
-                },
-                offset..frames,
-                &mut GoldenSamples::new(None),
-                Some(false),
-                &OfflineSource::default(),
-                || false,
-            )
-            .unwrap()
-        };
+        let run = |config: &Value| analyze_steady_fixture(&path, config, window.clone());
         for mode in ["max_of_segments", "combined_average", "separate_segments"] {
             let settings = &mut config["channels"][0]["steady_segment_config"];
             settings["aggregation_mode"] = json!(mode);
@@ -2834,6 +2869,48 @@ mod tests {
             legacy.channels[0].spl_max_db
         );
         assert!(legacy.channels[0].spl_max_db.unwrap() > 70.0);
+    }
+
+    #[test]
+    fn separate_steady_segment_results_serialize_enabled_bounds_on_all_pass() {
+        let (dir, window, mut config) = steady_segment_recording();
+        let path = dir.path().join("steady.wav");
+        let run = |config: &Value| analyze_steady_fixture(&path, config, window.clone());
+        config["channels"][0]["loudness_unit"] = json!("phon");
+        let settings = &mut config["channels"][0]["steady_segment_config"];
+        settings["aggregation_mode"] = json!("separate_segments");
+        settings["segment3_limits"] = json!({"spl_lower_enabled":true,"spl_lower_limit":40.0,
+            "spl_upper_enabled":true,"spl_upper_limit":90.0,"loudness_upper_enabled":true,"loudness_upper_limit":95.0});
+        settings["segment4_limits"] = json!({"spl_upper_enabled":true,"spl_upper_limit":91.0,
+            "loudness_lower_enabled":true,"loudness_lower_limit":20.0,"loudness_upper_enabled":true,"loudness_upper_limit":96.0});
+        let passing = run(&config);
+        assert_eq!(passing.judgment.status, JudgmentStatus::Ok);
+        let steady = serde_json::to_value(&passing.channels[0].steady_segment).unwrap();
+        let (a, b) = (&steady["segment3"], &steady["segment4"]);
+        assert_eq!(a["spl_lower_limit"], 40.0);
+        assert_eq!(a["spl_upper_limit"], 90.0);
+        assert!(a.get("loudness_lower_limit").is_none());
+        assert_eq!(a["loudness_upper_limit"], 95.0);
+        assert!(b.get("spl_lower_limit").is_none());
+        assert_eq!(b["spl_upper_limit"], 91.0);
+        assert_eq!(b["loudness_lower_limit"], 20.0);
+        assert_eq!(b["loudness_upper_limit"], 96.0);
+        assert_eq!(b["loudness_unit"], "phon");
+        config["channels"][0]["steady_segment_config"]["aggregation_mode"] =
+            json!("max_of_segments");
+        let max = run(&config);
+        let steady = serde_json::to_value(&max.channels[0].steady_segment).unwrap();
+        for segment in ["segment3", "segment4"] {
+            for key in [
+                "spl_lower_limit",
+                "spl_upper_limit",
+                "loudness_lower_limit",
+                "loudness_upper_limit",
+            ] {
+                assert!(steady[segment].get(key).is_none());
+            }
+        }
+        serde_json::from_value::<ChannelSteadySegmentAnalysis>(steady).unwrap();
     }
 
     #[test]

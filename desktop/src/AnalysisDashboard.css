@@ -58,3 +58,25 @@
   background: rgba(254, 242, 242, 0.96);
 }
 .dashboard-floating-notice > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+.steady-summary { display: grid; justify-items: start; gap: 6px; margin-block: 6px; font-size: 12px; }
+.steady-scope { padding: 2px 8px; border-radius: 999px; background: #e8f0fe; color: #174da7; font-weight: 600; }
+.steady-scope[data-status="disabled"] { background: #f1f5f9; color: #475569; }
+.steady-scope[data-status="failed"], .steady-failure { background: #fef2f2; color: #991b1b; }
+.steady-failure { margin: 0 0 4px; padding: 5px 8px; border: 1px solid #fecaca; border-radius: 4px; font-size: 12px; overflow-wrap: anywhere; }
+.steady-ranges { display: flex; flex-wrap: wrap; gap: 4px 14px; color: #475569; }
+.steady-segments { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr)); gap: 6px; width: 100%; }
+.steady-segment-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 3px 8px; padding: 5px 8px;
+  border: 1px solid #c7dcff; border-radius: 4px; background: #f3f7ff; overflow-wrap: anywhere; }
+.steady-segment-row > span:not(.steady-segment-verdict) { grid-column: 1 / -1; }
+.steady-segment-row[data-result="ok"] .steady-segment-verdict { color: #15803d; }
+.steady-segment-row[data-result="ng"] { border-color: #fecaca; background: #fff5f5; }
+.steady-segment-row[data-result="ng"] .steady-segment-verdict { color: #b91c1c; font-weight: 600; }
+.steady-plc-note { margin: 0; color: #475569; font-size: 11px; }
+.analysis-legend i.steady-legend-swatch { height: 8px; border: 1px dashed currentColor; }
+.analysis-hover { position: absolute; inset: 0; pointer-events: none; z-index: 1; }
+.analysis-hover-crosshair { position: absolute; border-left: 1px dashed #334155; }
+.analysis-hover-dot { position: absolute; transform: translate(-50%, -50%); width: 8px; height: 8px;
+  border-radius: 50%; border: 1px solid #fff; background: #1d5fd6; }
+.analysis-hover-tooltip { position: absolute; max-width: calc(50% - 22px); padding: 4px 8px; border: 1px solid #cbd5e1;
+  border-radius: 4px; background: #fff; color: #152033; box-shadow: 0 2px 6px #0f172a26; font-size: 11px; overflow-wrap: anywhere; }

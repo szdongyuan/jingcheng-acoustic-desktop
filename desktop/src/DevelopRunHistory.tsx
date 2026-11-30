@@ -1,5 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type MutableRefObject } from 'react';
 import { dictionary } from './analysisData';
+import { parseSteadySegment, type ChannelSteadySegmentAnalysis } from './analysisResult';
+import { SteadySegmentSummary } from './AnalysisDashboard';
 import { errorMessage, invoke, isBackendBusyError, retryReadOnBackendBusy } from './backend';
 import type { DevelopCaptureSession, LiveMetrics, LiveRun } from './DevelopManualRecorder';
 import { DevelopCaptureRecovery } from './DevelopCaptureRecovery';
@@ -32,6 +34,7 @@ type HistoryEntry = {
   recoverable: boolean;
   audio: DevelopPlaybackTarget | null;
   summary: Map<string, Record<string, unknown>>;
+  steadySegment?: ChannelSteadySegmentAnalysis;
 };
 type HistoryPage = { available: boolean; reason: string | null; entries: HistoryEntry[]; next: Cursor | null };
 type ManualTarget = {
@@ -61,13 +64,17 @@ const metrics = [
 
 function readSummary(raw: unknown) {
   const summary = new Map<string, Record<string, unknown>>();
-  const rows = dictionary(raw)?.rows;
-  if (!Array.isArray(rows) || rows.length > 6) return summary;
-  for (const value of rows) {
-    const row = dictionary(value);
-    if (row && typeof row.item_key === 'string') summary.set(row.item_key, row);
+  const data = dictionary(raw);
+  const steadySegment = parseSteadySegment(data?.steady_segment);
+  if (steadySegment === null) throw new Error('运行历史平稳段结果无效。');
+  const rows = data?.rows;
+  if (Array.isArray(rows) && rows.length <= 6) {
+    for (const value of rows) {
+      const row = dictionary(value);
+      if (row && typeof row.item_key === 'string') summary.set(row.item_key, row);
+    }
   }
-  return summary;
+  return { summary, steadySegment };
 }
 
 function measurement(value: unknown): string | null {
@@ -124,12 +131,16 @@ export function LiveRunStatusPanel({ run }: { run: LiveRun }) {
 
 function HistoryMeasurements({ entry }: { entry: HistoryEntry }) {
   if (entry.state === 'ACTIVE') return <div className="develop-run-measurements"><LiveMeasurements /></div>;
+  const steady = entry.steadySegment;
+  const failed = steady?.status === 'failed';
   const average = (key: string) => {
+    if (failed) return '--';
     const value = measurement(entry.summary.get(key)?.actual_display);
     return value && value !== '-' ? value : '--';
   };
   return <div className="develop-run-measurements">
-    <dl className="develop-run-averages">
+    {steady && <SteadySegmentSummary steady={steady} />}
+    <dl className={`develop-run-averages${failed ? ' steady-averages-failed' : ''}`}>
       <div><dt>平均声压级</dt><dd>{average('spl_average')}</dd></div>
       <div><dt>平均响度</dt><dd>{average('loudness_average')}</dd></div>
     </dl>
@@ -137,11 +148,12 @@ function HistoryMeasurements({ entry }: { entry: HistoryEntry }) {
       <thead><tr><th scope="col">项目</th><th scope="col">实测值</th><th scope="col">电流</th><th scope="col">结果</th></tr></thead>
       <tbody>{metrics.map(([key, label]) => {
         const row = entry.summary.get(key);
-        const result = metricResult(row, key === 'ai');
-        const status = text(row?.status)?.toUpperCase();
+        const failedAcoustic = failed && (key === 'spl' || key === 'loudness');
+        const result = failedAcoustic ? '不通过' : metricResult(row, key === 'ai');
+        const status = failedAcoustic ? 'NG' : text(row?.status)?.toUpperCase();
         const tone = status === 'PASS' || status === 'OK' ? 'pass' : status === 'FAIL' || status === 'NG' || status === 'NO_RESULT' ? 'fail' : undefined;
         return <tr key={key}><th scope="row">{label}</th>
-          <td>{measurement(row?.actual_display) ?? measurement(row?.actual_value) ?? '-'}</td>
+          <td>{failedAcoustic ? '--' : measurement(row?.actual_display) ?? measurement(row?.actual_value) ?? '-'}</td>
           <td>{currentMeasurement(row)}</td><td className={tone}>{result}</td>
         </tr>;
       })}</tbody>
@@ -246,7 +258,7 @@ function readPage(value: unknown, configIds: readonly string[], previous: Cursor
       successfulAttemptId: attemptId(row.latest_successful_attempt),
       recoverable: row.ingress_kind === 'CAPTURED' && row.trigger_source === 'MANUAL' && row.audio === null,
       audio: readAudio(runId, state, row),
-      summary: readSummary(row.summary_payload) };
+      ...readSummary(row.summary_payload) };
   });
   return { available: page.available, reason, entries, next };
 }

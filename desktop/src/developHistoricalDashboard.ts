@@ -1,6 +1,7 @@
 import type { ComponentProps } from 'react';
 import type { AnalysisHeatmap, AnalysisLines } from './AnalysisCharts';
 import { axis, dictionary, finite, parseStft, samples } from './analysisData';
+import { parseSteadyHighlight, parseSteadySegment, type ChannelSteadySegmentAnalysis } from './analysisResult';
 import { importedPrimaryAcousticChannel, resolveDefaultPlaybackChannel, verifiedChannelIds, type DevelopPlaybackTarget } from './developPlayback';
 import {
   dashboardPanelTitles, parseDashboardLayout, parseDevelopDashboardLayout, resolveDashboardChannel,
@@ -18,7 +19,8 @@ export type HistoricalDashboardSelection = {
 
 type SavedState = 'saved' | 'not_saved' | 'unavailable';
 type Verdict = 'PASS' | 'FAIL' | null;
-type LineProps = Pick<ComponentProps<typeof AnalysisLines>, 'label' | 'x' | 'series' | 'xUnit' | 'yUnit' | 'logFrequency' | 'viewportKey'>;
+type AcousticPlotOptions = Pick<ComponentProps<typeof AnalysisLines>, 'steadyHighlight' | 'hoverUnit' | 'lowerLimit' | 'upperLimit'>;
+type LineProps = Pick<ComponentProps<typeof AnalysisLines>, 'label' | 'x' | 'series' | 'xUnit' | 'yUnit' | 'logFrequency' | 'viewportKey'> & AcousticPlotOptions;
 type HeatmapProps = Pick<ComponentProps<typeof AnalysisHeatmap>, 'label' | 'times' | 'frequencies' | 'levels' | 'levelUnit' | 'colorScaleDb' | 'current' | 'viewportKey' | 'timeRangeSec'>;
 
 export type HistoricalDashboardPlot = { kind: 'lines'; props: LineProps } | { kind: 'heatmap'; props: HeatmapProps };
@@ -38,6 +40,8 @@ export type DevelopHistoricalDashboard = {
   layout: DashboardLayout | null;
   panels: HistoricalDashboardPanel[];
   summary: Record<string, unknown> | null;
+  steadySegment?: ChannelSteadySegmentAnalysis;
+  channelResults: { channelIndex: number; steadySegment?: ChannelSteadySegmentAnalysis }[];
   analysisWindow: readonly [number, number] | null;
   currentJudgment: Verdict;
   originalJudgment: Verdict;
@@ -109,12 +113,29 @@ function lineSeries(x: readonly number[], traces: readonly Trace[]): LineProps['
 }
 
 function timePlot(
-  title: string, times: unknown, traces: readonly Trace[], yUnit: string,
+  title: string, times: unknown, traces: readonly Trace[], yUnit: string, options?: AcousticPlotOptions,
 ): HistoricalDashboardPlot | null {
   const x = orderedAxis(times);
   if (!x) return null;
   const series = lineSeries(x, traces);
-  return series.length ? { kind: 'lines', props: { label: title, x, series, xUnit: '时间 (s)', yUnit } } : null;
+  return series.length ? { kind: 'lines', props: { label: title, x, series, xUnit: '时间 (s)', yUnit, ...options } } : null;
+}
+
+function acousticPlot(title: string, raw: unknown, metric: 'spl' | 'loudness'): HistoricalDashboardPlot | null {
+  const chart = dictionary(raw);
+  if (!chart) return null;
+  const soundPressure = metric === 'spl';
+  const unit = soundPressure ? 'dB SPL' : chart.unit === 'sone' || chart.unit === 'phon' ? chart.unit : null;
+  if (unit === null) return null;
+  const steadyHighlight = parseSteadyHighlight(chart.steady_segment);
+  if (steadyHighlight === null) return null;
+  const lower = chart[soundPressure ? 'lower_limit_db' : 'lower_limit'];
+  const upper = chart[soundPressure ? 'upper_limit_db' : 'upper_limit'];
+  return timePlot(title, chart.times_sec, [{ label: soundPressure ? '声压级' : '响度', data: chart[soundPressure ? 'values_db' : 'values'] }],
+    soundPressure ? 'dB SPL' : `响度 (${unit})`, {
+      steadyHighlight, hoverUnit: unit, lowerLimit: steadyHighlight && finite(lower) ? lower : undefined,
+      upperLimit: steadyHighlight && finite(upper) ? upper : undefined,
+    });
 }
 
 function frequencyPlot(
@@ -191,16 +212,9 @@ function plotFor(
     case 'octave':
     case 'vibration_octave':
       return frequencyPlot(title, charts.octave, 'center_freqs_hz');
-    case 'spl': {
-      const spl = dictionary(charts.spl);
-      return spl ? timePlot(title, spl.times_sec, [{ label: '声压级', data: spl.values_db }], 'dB SPL') : null;
-    }
-    case 'loudness': {
-      const loudness = dictionary(charts.loudness);
-      const unit = loudness?.unit;
-      return loudness && (unit === 'sone' || unit === 'phon')
-        ? timePlot(title, loudness.times_sec, [{ label: '响度', data: loudness.values }], '响度 (' + unit + ')') : null;
-    }
+    case 'spl':
+    case 'loudness':
+      return acousticPlot(title, charts[panel.type], panel.type);
     case 'vibration_frequency_stability': {
       const vibration = dictionary(charts.vibration);
       if (!vibration) return null;
@@ -282,6 +296,20 @@ export function parseDevelopHistoricalDashboard(
   const labels = dictionary(importDetails?.display_channel_labels);
   const charts = data.charts_state === 'saved' ? dictionary(review?.chart_payload) : null;
   const analysisWindow = timeWindow(review?.analysis_window);
+  const summary = dictionary(review?.summary_payload);
+  const steadySegment = parseSteadySegment(summary?.steady_segment);
+  if (steadySegment === null) return null;
+  const channelResults: DevelopHistoricalDashboard['channelResults'] = [];
+  if (review?.channel_results != null) {
+    if (!Array.isArray(review.channel_results)) return null;
+    for (const value of review.channel_results) {
+      const channel = dictionary(value);
+      const channelIndex = channel?.channel_index;
+      const steady = parseSteadySegment(channel?.steady_segment);
+      if (!finite(channelIndex) || !Number.isSafeInteger(channelIndex) || channelIndex < 0 || steady === null) return null;
+      channelResults.push({ channelIndex, steadySegment: steady });
+    }
+  }
   const panels: HistoricalDashboardPanel[] = (layout?.panels ?? []).map(panel => {
     const title = dashboardPanelTitles[panel.type];
     const channel = resolveDashboardChannel(panel, physical) ?? null;
@@ -298,7 +326,7 @@ export function parseDevelopHistoricalDashboard(
     runId: expected.runId, configId: expected.configId,
     configName: text(frozen.config_name) ?? text(frozen.name),
     workorder: { sn: text(workorder.sn) ?? text(workorder.sn_code), model: text(workorder.model) ?? text(workorder.product_model) },
-    layout, panels, summary: dictionary(review?.summary_payload),
+    layout, panels, summary, steadySegment, channelResults,
     analysisWindow,
     currentJudgment: data.judgment, originalJudgment: data.original_analysis_judgment, faultType: text(data.fault_type),
     resultState: data.result_state, chartsState: data.charts_state,
