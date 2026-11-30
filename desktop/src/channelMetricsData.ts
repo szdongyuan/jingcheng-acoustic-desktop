@@ -1,8 +1,7 @@
 import { dictionary } from './analysisData';
 
-const splNumericFields = [
-  'spl_time_constant', 'spl_lower_limit', 'spl_upper_limit', 'spl_average_lower_limit', 'spl_average_upper_limit',
-] as const;
+const splLimitFields = ['spl_lower_limit', 'spl_upper_limit', 'spl_average_lower_limit', 'spl_average_upper_limit'] as const;
+const splNumericFields = ['spl_time_constant', ...splLimitFields] as const;
 const splFlagFields = [
   'spl_lower_enabled', 'spl_upper_enabled', 'spl_average_lower_enabled', 'spl_average_upper_enabled',
 ] as const;
@@ -53,13 +52,84 @@ export type CurveKind = 'lower' | 'upper';
 export type CurvePoint = { id: number; frequency: string; limit: string };
 export type Curve = { id: number; kind: CurveKind | ''; points: CurvePoint[] };
 type SavedCurve = { kind: CurveKind; points: { freq: number; limit: number }[] };
-type SettingsPatch = Partial<Record<TextField | FlagField, string | number | boolean> & Record<CurveField, SavedCurve[]>>;
+const limitFields = [...splLimitFields, ...loudnessNumericFields] as const;
+const limitFlags = [...splFlagFields, ...loudnessFlagFields] as const;
+export type LimitField = typeof limitFields[number];
+export type LimitFlag = typeof limitFlags[number];
+export type LimitDraft = { text: Record<LimitField, string>; flags: Record<LimitFlag, boolean> };
+type LimitSet = Record<LimitField, number> & LimitDraft['flags'];
+export type LimitErrors = Partial<Record<LimitField, string>>;
+
+export const steadyNumberFields = {
+  duration_sec: { label: '平稳段时长（秒）', min: 0.2, max: 10, error: '平稳段时长须在 0.2–10.0 秒之间。' },
+  start_offset_min_sec: { label: '起始偏移下限（秒）', min: 0, max: 5, error: '起始偏移下限须在 0.0–5.0 秒之间。' },
+  start_offset_max_sec: { label: '起始偏移上限（秒）', min: 0, max: 5, error: '起始偏移上限须在 0.0–5.0 秒之间。' },
+} as const;
+export type SteadyNumberField = keyof typeof steadyNumberFields;
+export const steadyGeometryFields = Object.keys(steadyNumberFields) as SteadyNumberField[];
+export const steadyModeOptions = [
+  ['max_of_segments', '取第 3、4 段平稳段较大值'],
+  ['combined_average', '第 3、4 段平稳段合并平均'],
+  ['separate_segments', '第 3、4 段分别判定（独立上下限）'],
+] as const;
+type SteadyMode = typeof steadyModeOptions[number][0];
+const segments = ['segment3_limits', 'segment4_limits'] as const;
+type Segment = typeof segments[number];
+type SteadyModeState = { enabled: boolean; aggregation_mode: SteadyMode };
+type SteadyConfig = SteadyModeState & Record<SteadyNumberField, number> & Record<Segment, LimitSet>;
+export type SteadyDraft = SteadyModeState & Record<SteadyNumberField, string> & Record<Segment, LimitDraft>;
+type GeometryErrors = Partial<Record<SteadyNumberField, string>>;
+export type SteadyErrors = { geometry: GeometryErrors } & Record<Segment, LimitErrors>;
+type SteadyPatch = Partial<Omit<SteadyConfig, Segment> & Record<Segment, Partial<LimitSet>>>;
+type SettingsPatch = Partial<Record<TextField | FlagField, string | number | boolean> & Record<CurveField, SavedCurve[]> & {
+  steady_segment_config: SteadyPatch;
+}>;
+type MetricSettings = Record<string, unknown> & { steady_segment_config?: SteadyConfig | null };
+
+const defaultLimits: LimitSet = {
+  spl_lower_enabled: false, spl_lower_limit: 40, spl_upper_enabled: false, spl_upper_limit: 85,
+  spl_average_lower_enabled: false, spl_average_lower_limit: 40, spl_average_upper_enabled: false, spl_average_upper_limit: 85,
+  loudness_lower_enabled: false, loudness_lower_limit: 0, loudness_upper_enabled: false, loudness_upper_limit: 60,
+  loudness_average_lower_enabled: false, loudness_average_lower_limit: 0, loudness_average_upper_enabled: false, loudness_average_upper_limit: 60,
+};
+const defaultSteadyConfig: SteadyConfig = {
+  enabled: true, duration_sec: 1.2, start_offset_min_sec: 0.4, start_offset_max_sec: 0.6, aggregation_mode: 'max_of_segments',
+  segment3_limits: defaultLimits, segment4_limits: defaultLimits,
+};
+
+function mapFields<K extends string, T>(keys: readonly K[], value: (key: K) => T): Record<K, T> {
+  return Object.fromEntries(keys.map(key => [key, value(key)])) as Record<K, T>;
+}
+
+function steadyDraft(config: SteadyConfig): SteadyDraft {
+  return {
+    enabled: config.enabled, aggregation_mode: config.aggregation_mode,
+    ...mapFields(steadyGeometryFields, field => String(config[field])),
+    ...mapFields(segments, segment => ({
+      text: mapFields(limitFields, field => String(config[segment][field])),
+      flags: mapFields(limitFlags, field => config[segment][field]),
+    })),
+  };
+}
+
+export function defaultSteadyDraft(): SteadyDraft {
+  return steadyDraft(defaultSteadyConfig);
+}
+
+export function copySegment3LimitsToSegment4(draft: SteadyDraft): SteadyDraft {
+  const { text, flags } = draft.segment3_limits;
+  return { ...draft, segment4_limits: { text: { ...text }, flags: { ...flags } } };
+}
+
+export function enabledRuleCount(draft: LimitDraft): number {
+  return limitFlags.filter(field => draft.flags[field]).length;
+}
 
 export type MetricChannel = {
   channel_index: number;
   recording: boolean;
   revision: string;
-  settings: Record<string, unknown>;
+  settings: MetricSettings;
   fft_golden_mode: GoldenMode;
   oct_golden_mode: GoldenMode;
   has_golden_sample: boolean;
@@ -70,6 +140,7 @@ export type MetricsDraft = {
   flags: Record<FlagField, boolean>;
   curves: Record<CurveField, Curve[] | null>;
   editedCurves: ReadonlySet<CurveField>;
+  steady: SteadyDraft | null | undefined;
 };
 
 export function hasLoudnessSettings(settings: MetricChannel['settings']): boolean {
@@ -97,8 +168,39 @@ export function readMetricChannel(value: unknown): MetricChannel | null {
   const settings = dictionary(data.settings);
   if (!settings || ![...splNumericFields, ...splFlagFields, ...Object.keys(acousticChoices), ...curveFields]
     .every(key => Object.hasOwn(settings, key))) return null;
+  let parsed: MetricSettings = settings;
+  const raw = settings.steady_segment_config;
+  if (Object.hasOwn(settings, 'steady_segment_config') && raw !== null) {
+    // Stored JSON may omit fields covered by the backend's serde defaults.
+    const steady = readWithDefaults(raw, defaultSteadyConfig);
+    const unit = settings.loudness_unit;
+    if (!steady || !steadyModeOptions.some(([mode]) => mode === steady.aggregation_mode)
+      || (unit != null && unit !== '' && unit !== 'sone' && unit !== 'phon')
+      || validateSteadyDraft(steadyDraft(steady), unit === 'phon' ? 'phon' : 'sone').error) return null;
+    parsed = { ...settings, steady_segment_config: steady };
+  }
   const { channel_index, recording, revision, fft_golden_mode, oct_golden_mode, has_golden_sample } = data;
-  return { channel_index, recording, revision, settings, fft_golden_mode, oct_golden_mode, has_golden_sample };
+  return { channel_index, recording, revision, settings: parsed, fft_golden_mode, oct_golden_mode, has_golden_sample };
+}
+
+function readWithDefaults<T extends object>(value: unknown, defaults: T): T | null {
+  const raw = dictionary(value);
+  if (!raw) return null;
+  const parsed = { ...defaults };
+  for (const [name, field] of Object.entries(raw)) {
+    if (!Object.hasOwn(defaults, name)) return null;
+    const key = name as keyof T;
+    const fallback = defaults[key];
+    if (typeof fallback === 'object' && fallback !== null) {
+      const nested = readWithDefaults(field, fallback);
+      if (!nested) return null;
+      parsed[key] = nested;
+    } else {
+      if (typeof field !== typeof fallback || (typeof field === 'number' && !Number.isFinite(field))) return null;
+      parsed[key] = field as T[keyof T];
+    }
+  }
+  return parsed;
 }
 
 export function readMetricChannels(value: unknown, configId: string): MetricChannel[] | null {
@@ -186,6 +288,7 @@ export function metricsDraft(settings: MetricChannel['settings'], nextId: () => 
       oct_band_limits: draftCurves(settings.oct_band_limits, nextId),
     },
     editedCurves: new Set(),
+    steady: settings.steady_segment_config ? steadyDraft(settings.steady_segment_config) : settings.steady_segment_config,
   };
 }
 
@@ -199,6 +302,79 @@ function loudnessLimitError(value: number | null, unit: string): string {
   if (value === null || value < 0) return '响度限值须为有限非负数。';
   return unit === 'phon' && value >= 40 && !Number.isFinite(2 ** ((value - 40) / 10))
     ? '该 phon 限值超出可换算范围。' : '';
+}
+
+function validateBounds(draft: LimitDraft, unit: string, patch?: SettingsPatch): LimitErrors {
+  const errors: LimitErrors = {};
+  for (const [prefix, label] of [
+    ['spl', 'SPL'], ['spl_average', 'Leq'], ['loudness', '响度'], ['loudness_average', '平均响度'],
+  ] as const) {
+    const lowerEnabled = `${prefix}_lower_enabled` as const;
+    const upperEnabled = `${prefix}_upper_enabled` as const;
+    const lowerLimit = `${prefix}_lower_limit` as const;
+    const upperLimit = `${prefix}_upper_limit` as const;
+    const loudness = prefix.startsWith('loudness');
+    if (patch && !(loudness && Object.hasOwn(patch, 'loudness_unit'))
+      && ![lowerEnabled, upperEnabled, lowerLimit, upperLimit].some(name => Object.hasOwn(patch, name))) continue;
+    const lower = parseNumber(draft.text[lowerLimit]);
+    const upper = parseNumber(draft.text[upperLimit]);
+    const errorFor = (value: number | null) => loudness ? loudnessLimitError(value, unit) : value === null ? '请输入有限的声压级限值。' : '';
+    for (const [flag, field, number] of [[lowerEnabled, lowerLimit, lower], [upperEnabled, upperLimit, upper]] as const) {
+      if (patch && !draft.flags[flag]) continue; // Inactive legacy values need not be repaired unless edited.
+      const error = loudness && patch && !unit ? '请选择响度单位。' : errorFor(number);
+      if (error) errors[field] = error;
+    }
+    if (draft.flags[lowerEnabled] && draft.flags[upperEnabled] && lower !== null && upper !== null && lower >= upper
+      && !errors[lowerLimit] && !errors[upperLimit]) {
+      errors[lowerLimit] = errors[upperLimit] = `${label} 下限须小于上限。`;
+    }
+  }
+  return errors;
+}
+
+function validateSteadyDraft(draft: SteadyDraft, unit: string): { config: SteadyConfig; error: '' } | { errors: SteadyErrors; error: string } {
+  const geometry: GeometryErrors = {};
+  const numbers = mapFields(steadyGeometryFields, field => {
+    const value = parseNumber(draft[field]);
+    const rule = steadyNumberFields[field];
+    if (value === null || value < rule.min || value > rule.max) geometry[field] = rule.error;
+    return value;
+  });
+  const { start_offset_min_sec: min, start_offset_max_sec: max } = numbers;
+  if (!geometry.start_offset_min_sec && !geometry.start_offset_max_sec && min !== null && max !== null && min > max) {
+    geometry.start_offset_min_sec = geometry.start_offset_max_sec = '起始偏移上限不得小于下限。';
+  }
+  const errors = { geometry, ...mapFields(segments, segment => validateBounds(draft[segment], unit)) };
+  const third = Object.values(errors.segment3_limits)[0];
+  const fourth = Object.values(errors.segment4_limits)[0];
+  const error = Object.values(geometry)[0] || (third ? `第 3 段：${third}` : fourth ? `第 4 段：${fourth}` : '');
+  if (error) return { errors, error };
+  // All fields have passed the finite-number and range checks above.
+  return { error: '', config: {
+    enabled: draft.enabled, aggregation_mode: draft.aggregation_mode, ...numbers as Record<SteadyNumberField, number>,
+    ...mapFields(segments, segment => ({
+      ...draft[segment].flags, ...mapFields(limitFields, field => Number(draft[segment].text[field])),
+    })),
+  } };
+}
+
+function changedFields<T extends object>(before: T, after: T): Partial<T> {
+  const patch: Partial<T> = {};
+  for (const key of Object.keys(after) as (keyof T)[]) {
+    if (before[key] !== after[key]) patch[key] = after[key];
+  }
+  return patch;
+}
+
+function steadyDiff(before: SteadyConfig, after: SteadyConfig): SteadyPatch {
+  const { segment3_limits, segment4_limits, ...main } = before;
+  const { segment3_limits: third, segment4_limits: fourth, ...next } = after;
+  const patch: SteadyPatch = changedFields(main, next);
+  const thirdPatch = changedFields(segment3_limits, third);
+  const fourthPatch = changedFields(segment4_limits, fourth);
+  if (Object.keys(thirdPatch).length) patch.segment3_limits = thirdPatch;
+  if (Object.keys(fourthPatch).length) patch.segment4_limits = fourthPatch;
+  return patch;
 }
 
 function savedCurves(curves: Curve[]): SavedCurve[] | null {
@@ -219,11 +395,16 @@ function savedCurves(curves: Curve[]): SavedCurve[] | null {
   return result;
 }
 
-type PatchResult = { dirty: boolean; patch: SettingsPatch; error: string };
+type PatchResult = {
+  dirty: boolean; patch: SettingsPatch; error: string;
+  limitErrors?: LimitErrors; steadyErrors?: SteadyErrors; expectedSteady?: SteadyConfig;
+};
 
 export function metricsPatch(settings: MetricChannel['settings'], draft: MetricsDraft): PatchResult {
   const patch: SettingsPatch = {};
-  const invalid = (error: string): PatchResult => ({ dirty: true, patch: {}, error });
+  const invalid = (error: string, fields?: Pick<PatchResult, 'limitErrors' | 'steadyErrors'>): PatchResult => (
+    { dirty: true, patch: {}, error, ...fields }
+  );
   for (const name of numericFields) {
     const text = draft.text[name];
     if (text === numericText(settings[name])) continue;
@@ -231,13 +412,16 @@ export function metricsPatch(settings: MetricChannel['settings'], draft: Metrics
     if (name === 'spl_time_constant' && (value === null || value <= 0)) return invalid('SPL 时间常数须为大于零的有限数值。');
     if (name.startsWith('loudness')) {
       const error = loudnessLimitError(value, draft.text.loudness_unit);
-      if (error) return invalid(error);
+      if (error) return invalid(error, { limitErrors: { [name]: error } });
     }
     if (Object.hasOwn(stftNumberRules, name)) {
       const rule = stftNumberRules[name as StftNumberField];
       if (value === null || !rule.accepts(value)) return invalid(rule.error);
     }
-    if (value === null) return invalid('声压级限值须为有限数值。');
+    if (value === null) {
+      const error = '声压级限值须为有限数值。';
+      return invalid(error, { limitErrors: { [name]: error } });
+    }
     if (value !== settings[name]) patch[name] = value;
   }
   for (const name of Object.keys(choiceFields) as ChoiceField[]) {
@@ -263,27 +447,25 @@ export function metricsPatch(settings: MetricChannel['settings'], draft: Metrics
     const end = parseNumber(draft.text.stft_score_harmonic_end_order);
     if (start === null || end === null || start > end) return invalid('起始谐波阶次须小于或等于结束阶次。');
   }
-  for (const [prefix, label] of [
-    ['spl', 'SPL'], ['spl_average', 'Leq'], ['loudness', '响度'], ['loudness_average', '平均响度'],
-  ] as const) {
-    const lowerEnabled = `${prefix}_lower_enabled` as const;
-    const upperEnabled = `${prefix}_upper_enabled` as const;
-    const lowerLimit = `${prefix}_lower_limit` as const;
-    const upperLimit = `${prefix}_upper_limit` as const;
-    const loudness = prefix.startsWith('loudness');
-    if (!(loudness && Object.hasOwn(patch, 'loudness_unit'))
-      && ![lowerEnabled, upperEnabled, lowerLimit, upperLimit].some(name => Object.hasOwn(patch, name))) continue;
-    const lower = parseNumber(draft.text[lowerLimit]);
-    const upper = parseNumber(draft.text[upperLimit]);
-    const unit = draft.text.loudness_unit;
-    if (loudness && !unit) return invalid('请选择响度单位。');
-    const errorFor = (value: number | null) => loudness ? loudnessLimitError(value, unit) : value === null ? '请输入已启用的声压级限值。' : '';
-    const error = (draft.flags[lowerEnabled] && errorFor(lower)) || (draft.flags[upperEnabled] && errorFor(upper));
-    if (error) return invalid(error);
-    if (draft.flags[lowerEnabled] && draft.flags[upperEnabled] && lower !== null && upper !== null && lower >= upper) {
-      return invalid(`${label} 下限须小于上限。`);
-    }
+  const unit = draft.text.loudness_unit;
+  const limitErrors = validateBounds(draft, unit, patch);
+  const boundError = Object.values(limitErrors)[0];
+  const savedSteady = settings.steady_segment_config;
+  const steady = draft.steady;
+  let expectedSteady: SteadyConfig | undefined;
+  if (steady) {
+    // Turning off never commits edits to the disabled fields. Re-check the stored
+    // segment limits under the selected unit, even when those limits are hidden.
+    const effective = !steady.enabled && savedSteady ? { ...steadyDraft(savedSteady), enabled: false } : steady;
+    const checked = validateSteadyDraft(effective, unit);
+    if ('errors' in checked) return invalid(checked.error, { steadyErrors: checked.errors, limitErrors });
+    const edit = savedSteady ? steadyDiff(savedSteady, checked.config) : checked.config;
+    if (Object.keys(edit).length) patch.steady_segment_config = edit;
+    if (patch.steady_segment_config || patch.loudness_unit) expectedSteady = checked.config;
+  } else if (steady === null && patch.loudness_unit) {
+    return invalid('平稳段设置已损坏，请修复后再更改响度单位。', { limitErrors });
   }
+  if (boundError) return invalid(boundError, { limitErrors });
   for (const field of draft.editedCurves) {
     const curves = draft.curves[field];
     const saved = curves && savedCurves(curves);
@@ -294,11 +476,14 @@ export function metricsPatch(settings: MetricChannel['settings'], draft: Metrics
     const original = draftCurves(settings[field], () => 0);
     if (!original || JSON.stringify(savedCurves(original)) !== JSON.stringify(saved)) patch[field] = saved;
   }
-  return { dirty: Object.keys(patch).length > 0, patch, error: '' };
+  return { dirty: Object.keys(patch).length > 0, patch, error: '', expectedSteady };
 }
 
-export function confirmsMetricsPatch(settings: MetricChannel['settings'], patch: SettingsPatch): boolean {
+export function confirmsMetricsPatch(settings: MetricChannel['settings'], { patch, expectedSteady }: PatchResult): boolean {
+  const actualSteady = settings.steady_segment_config;
+  if (expectedSteady && (!actualSteady || Object.keys(steadyDiff(actualSteady, expectedSteady)).length)) return false;
   return Object.entries(patch).every(([name, value]) => {
+    if (name === 'steady_segment_config') return true; // Verified against the full merged config above.
     if (!Array.isArray(value)) return settings[name] === value;
     const saved = settings[name];
     if (!Array.isArray(saved) || saved.length !== value.length) return false;
