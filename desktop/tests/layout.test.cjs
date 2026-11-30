@@ -9000,48 +9000,123 @@ test('DevelopRunHistory unfollows during live capture, submits manual judgment, 
   );
 });
 
-test('DevelopPlaybackControls sends selected physical channel_indices or omits for all channels', async () => {
+test('DevelopPlaybackControls defaults to one acoustic channel and preserves manual channel choices', async () => {
   const { DevelopPlaybackControls, useDevelopPlayback } = await server.ssrLoadModule('/src/developPlayback.tsx');
   const startCalls = [];
   const owner = { id: 1 };
-  const target = { runId: 'r1', audioId: 'a1', channels: 3, channelIds: [0, 2, 5] };
-  function Harness() {
+  const target = { runId: 'r1', audioId: 'a1', channels: 2, channelIds: [3, 1], defaultChannelId: 1 };
+  function Harness({ target }) {
     const controller = useDevelopPlayback(owner, true);
     return React.createElement(DevelopPlaybackControls, { target, controller, available: true, compact: true });
   }
   const backend = async (method, params) => {
     if (method === 'develop.playback_start') {
       startCalls.push(params);
-      return { run_id: 'r1', audio_id: 'a1', playback_id: `pb-${startCalls.length}` };
+      return { ...params, playback_id: `pb-${startCalls.length}` };
     }
     if (method === 'develop.playback_status') {
-      return { phase: 'completed', playback_id: params.playback_id, run_id: 'r1', audio_id: 'a1', message: '' };
+      return { ...startCalls.at(-1), phase: 'completed', playback_id: params.playback_id };
     }
     if (method === 'develop.playback_stop') return { stopped: true };
     throw new Error(`unexpected method ${method}`);
   };
-  await withMountedPage(React.createElement(Harness), backend, async (document, window) => {
+  await withMountedPage(React.createElement(Harness, { target }), backend, async (document, window, root) => {
     const select = document.querySelector('select[aria-label="回放声道"]');
     assert.ok(select);
     assert.deepEqual([...select.querySelectorAll('option')].map(opt => [opt.value, opt.textContent]), [
-      ['', '全部通道'], ['0', '通道 1'], ['2', '通道 3'], ['5', '通道 6'],
+      ['', '全部通道'], ['3', '通道 4'], ['1', '通道 2'],
     ]);
-
-    await React.act(async () => {
-      select.value = '2';
+    const play = () => React.act(async () => { goldenButton(document, '播放录音').click(); });
+    const choose = value => React.act(async () => {
+      select.value = value;
       select.dispatchEvent(new window.Event('change', { bubbles: true }));
     });
-    await React.act(async () => { goldenButton(document, '播放录音').click(); });
-    assert.deepEqual(startCalls[0], { run_id: 'r1', audio_id: 'a1', channel_indices: [2] });
+    const render = target => React.act(async () => { root.render(React.createElement(Harness, { target })); });
 
-    await React.act(async () => {
-      select.value = '';
-      select.dispatchEvent(new window.Event('change', { bubbles: true }));
-    });
-    await React.act(async () => { goldenButton(document, '播放录音').click(); });
-    assert.deepEqual(startCalls[1], { run_id: 'r1', audio_id: 'a1' });
-    assert.equal(Object.prototype.hasOwnProperty.call(startCalls[1], 'channel_indices'), false);
+    assert.equal(select.value, '1');
+    await play();
+    assert.deepEqual(startCalls[0], { run_id: 'r1', audio_id: 'a1', channel_indices: [1] });
+
+    await choose('3');
+    await play();
+    assert.deepEqual(startCalls[1], { run_id: 'r1', audio_id: 'a1', channel_indices: [3] });
+
+    await choose('');
+    await play();
+    assert.deepEqual(startCalls[2], { run_id: 'r1', audio_id: 'a1' });
+    assert.equal(Object.prototype.hasOwnProperty.call(startCalls[2], 'channel_indices'), false);
+
+    await render({ ...target, runId: 'r2', audioId: 'a2' });
+    assert.equal(select.value, '1', 'reset on a different recording with the same default');
+    await render({ ...target, runId: 'r2', audioId: 'a2', defaultChannelId: undefined });
+    assert.equal(select.value, '3', 'use the first physical channel if no default is supplied');
+    await play();
+    assert.deepEqual(startCalls[3], { run_id: 'r2', audio_id: 'a2', channel_indices: [3] });
+
+    await render({ runId: 'r3', audioId: 'a3', channels: 1, defaultChannelId: 0 });
+    assert.equal(document.querySelector('select[aria-label="回放声道"]'), null);
+    await play();
+    assert.deepEqual(startCalls[4], { run_id: 'r3', audio_id: 'a3' });
   });
+});
+
+test('historical dashboard playback uses frozen captured channels and import mappings', async () => {
+  const { parseDevelopHistoricalDashboard } = await server.ssrLoadModule('/src/developHistoricalDashboard.ts');
+  const fixture = require('./fixtures/develop-historical-dashboard.json');
+  const selection = {
+    runId: fixture.run_id, configId: fixture.config_id, causalRevision: fixture.causal_revision,
+    manualRevision: fixture.manual_judgment_revision, successfulAttemptId: fixture.latest_successful_attempt_id,
+  };
+  const captured = { ...fixture,
+    frozen_config: { ...fixture.frozen_config, selected_channels: [7, 4] },
+    audio: { audio_id: 'recorded-audio', channel_count: 2, container_format: 'WAV_PCM' },
+  };
+  const playback = data => parseDevelopHistoricalDashboard(data, selection).playback;
+  assert.deepEqual(playback(captured).channelIds, [7, 4]);
+  assert.equal(playback(captured).defaultChannelId, 4);
+  assert.equal(playback({ ...captured, default_playback_channel: 7 }).defaultChannelId, 7);
+  assert.equal(playback({ ...captured, default_playback_channel: 0 }).defaultChannelId, 4);
+  assert.equal(playback({ ...captured, frozen_config: { ...captured.frozen_config, vibration_view_channel_index: '7' } }).defaultChannelId, 7);
+
+  const imported = { ...captured, ingress_kind: 'IMPORTED' };
+  const row = (wav, mode, channel = null) => ({ wav_channel_index: wav, mode, channel_index: channel });
+  const withMapping = (assignments, overrides) => ({ ...imported, frozen_channel_mapping: {
+    schema: 'audio-import-map/v2', source_channel_count: 2, assignments, ...overrides,
+  } });
+  const acoustic = row(1, 'config', 4);
+  const vibration = row(0, 'config', 7);
+  const chart = row(1, 'chart');
+  const mapped = playback(withMapping([vibration, acoustic]));
+  assert.equal(mapped.channelIds, undefined);
+  assert.equal(mapped.defaultChannelId, 1);
+  const partial = withMapping([row(0, 'chart'), acoustic]);
+  partial.frozen_config = { ...partial.frozen_config, selected_channels: [7, 9, 4] };
+  assert.equal(playback(partial).defaultChannelId, 1, 'skip the unmapped acoustic channel and prefer config to chart');
+  assert.equal(playback(withMapping([row(0, 'ignore'), chart])).defaultChannelId, 1, 'chart-only fallback');
+  assert.equal(playback(withMapping([chart, row(0, 'chart')])).defaultChannelId, 0, 'smallest chart index');
+  assert.equal(playback(withMapping([vibration, row(1, 'ignore')])).defaultChannelId, 0, 'no eligible assignment');
+  assert.equal(playback(imported).defaultChannelId, 0, 'missing mapping');
+  for (const [invalid, reason] of [
+    [withMapping([acoustic], { schema: 'audio-import-map/v1' }), 'unsupported schema'],
+    [withMapping([acoustic], { source_channel_count: 3 }), 'mismatched source channel count'],
+    [withMapping([acoustic], { source_channel_count: '2' }), 'non-numeric source channel count'],
+    [withMapping(acoustic), 'assignments are not an array'],
+    [withMapping([acoustic, row(2, 'chart')]), 'out-of-range source channel'],
+    [withMapping([acoustic, row(1, 'ignore')]), 'duplicate source channel'],
+    [withMapping([acoustic, row(0, 'config', 4)]), 'duplicate target channel'],
+    [withMapping([acoustic, row(0, 'config', 65536)]), 'out-of-range target channel'],
+    [withMapping([acoustic, row(0, 'chart', 7)]), 'chart assignment has a target'],
+    [withMapping([acoustic, { wav_channel_index: 0, mode: 'ignore' }]), 'missing channel_index'],
+    [withMapping([acoustic, { ...row(0, 'chart'), extra: true }]), 'unknown assignment field'],
+  ]) {
+    assert.equal(playback(invalid).defaultChannelId, 0, reason);
+  }
+});
+
+test('imported playback honors an in-range default from history and archive', async () => {
+  const { resolveDefaultPlaybackChannel } = await server.ssrLoadModule('/src/developPlayback.tsx');
+  assert.equal(resolveDefaultPlaybackChannel('IMPORTED', 2, undefined, undefined, 1), 1);
+  assert.equal(resolveDefaultPlaybackChannel('IMPORTED', 2, undefined, undefined, 4), 0);
 });
 
 test('AiPage uses leaveGuard confirmation for dirty edits instead of locking navigation', async () => {

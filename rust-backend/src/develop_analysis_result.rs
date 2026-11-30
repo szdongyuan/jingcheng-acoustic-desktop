@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use jingchen_backend::develop_analysis_inputs::seconds_to_frame;
 use jingchen_backend::legacy_channel::float_value;
 use jingchen_backend::limit_judgment::parse_json_tables;
 use jingchen_backend::record_analysis::{
@@ -229,7 +230,11 @@ fn imported_frame_range(attempt: &InitialAttempt, envelope: &Value) -> Result<(u
         { return Err(invalid); }
         (a,b)
     } else {
-        ((start * rate) as u64, ((end * rate) as u64).min(attempt.audio.frame_count))
+        // Match the historical original-WAV analysis for SHA-only imports.
+        (
+            (start * rate) as u64,
+            ((end * rate) as u64).min(attempt.audio.frame_count),
+        )
     };
     if range.0 >= range.1 || range.1 > attempt.audio.frame_count { return Err(invalid); }
     Ok(range)
@@ -524,8 +529,9 @@ fn validate_window(
         || end <= start
         || end > captured_duration_sec
         || analysis.end_frame <= analysis.start_frame
-        || analysis.start_frame != (start * rate) as u64
-        || analysis.end_frame != ((end * rate) as u64).min(capture_frames.round() as u64)
+        || analysis.start_frame != seconds_to_frame(start, analysis.sample_rate)
+        || analysis.end_frame
+            != seconds_to_frame(end, analysis.sample_rate).min(capture_frames.round() as u64)
     {
         return Err(invalid);
     }
@@ -1061,6 +1067,26 @@ mod tests {
         frozen
             .analyze_verified_pcm(Cursor::new(wav), || false)
             .unwrap()
+    }
+
+    #[test]
+    fn validate_window_corrects_drift_but_preserves_fractional_truncation() {
+        let mut analysis = measure(&envelope());
+        for (start, end, rate, captured_duration, start_frame, end_frame) in [
+            (0.1, 0.1 + 8.85, 48_000, 9.0, 4800, 429_600),
+            (0.02005, 0.22995, 1000, 1.0, 20, 229),
+        ] {
+            let execution = json!({"window_start_seconds":start,"window_end_seconds":end});
+            analysis.sample_rate = rate;
+            analysis.start_frame = start_frame;
+            analysis.end_frame = end_frame;
+            assert_eq!(
+                validate_window(&analysis, &execution, captured_duration),
+                Ok([start, end])
+            );
+            analysis.end_frame = end_frame + 1;
+            assert!(validate_window(&analysis, &execution, captured_duration).is_err());
+        }
     }
 
     #[test]

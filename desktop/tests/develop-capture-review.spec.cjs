@@ -259,6 +259,7 @@ test('develop 在途录音期间可查看并人工判定历史记录且支持零
     await run1Card.getByRole('button', { name: `选择运行 ${run1Id}`, exact: true }).click();
     const playbackSelect = run1Card.getByLabel('回放声道', { exact: true });
     await expect(playbackSelect).toBeVisible();
+    await expect(playbackSelect).toHaveValue('0');
     await expect(playbackSelect.locator('option')).toHaveText(['全部通道', '通道 1', '通道 3']);
 
     // Step B: Update timing to 6.0s without restarting backend, start Run 2, and judge Run 1 during active capture.
@@ -340,8 +341,10 @@ test('develop 在途录音期间可查看并人工判定历史记录且支持零
     const toolbar = modal.locator('.develop-archive-review-toolbar');
     await expect(toolbar).toBeVisible();
     await expect(toolbar.getByRole('button', { name: '修改故障类型', exact: true })).toBeVisible();
-    await expect(toolbar.getByLabel('回放声道', { exact: true })).toBeVisible();
-    await expect(toolbar.getByLabel('回放声道', { exact: true }).locator('option')).toHaveText(['全部通道', '通道 1', '通道 3']);
+    const archivePlaybackSelect = toolbar.getByLabel('回放声道', { exact: true });
+    await expect(archivePlaybackSelect).toBeVisible();
+    await expect(archivePlaybackSelect).toHaveValue('0');
+    await expect(archivePlaybackSelect.locator('option')).toHaveText(['全部通道', '通道 1', '通道 3']);
 
     await toolbar.getByRole('button', { name: '下一条', exact: true }).click();
     await expect(toolbar).toContainText('NG');

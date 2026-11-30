@@ -7,7 +7,7 @@ import { parseAnalysisResult, type AnalysisState } from './analysisResult';
 import { errorMessage, exportDevelopRunAudio, exportDevelopRunData, invoke, type RunDataExportOptions } from './backend';
 import { DevelopOfflineImport } from './DevelopOfflineImport';
 import type { HistoricalDashboardSelection } from './developHistoricalDashboard';
-import { DevelopPlaybackControls, verifiedChannelIds, type DevelopPlayback, type DevelopPlaybackTarget } from './developPlayback';
+import { DevelopPlaybackControls, resolveDefaultPlaybackChannel, verifiedChannelIds, type DevelopPlayback, type DevelopPlaybackTarget } from './developPlayback';
 import type { HistoricalAnalysisCache } from './historicalAnalysisCache';
 import './DevelopManagementPages.css';
 
@@ -18,6 +18,8 @@ type Row = {
   accepted_at: string; state: string; judgment: 'PASS' | 'FAIL' | null; judgment_source: string; fault_label: string | null;
   fault_type?: string | null;
   selected_channels?: number[] | null;
+  vibration_view_channel_index?: number | null;
+  default_playback_channel?: number | null;
   ingress_kind: string; causal_revision: string; manual_judgment_revision: string | null;
   latest_successful_attempt: { attempt_id: string; audio_matches_run: boolean } | null;
   audio: { audio_id: string; source_kind: string; container_format: string; sample_rate_hz: number; channel_count: number } | null;
@@ -76,10 +78,12 @@ function currentChinaTime() {
 function replayTarget(row: Row): DevelopPlaybackTarget | null {
   if (!row.audio || !uuid.test(row.run_id) || !uuid.test(row.audio.audio_id) || !terminal.has(row.state)
     || !Number.isInteger(row.audio.channel_count) || row.audio.channel_count < 1) return null;
-  const channelIds = verifiedChannelIds(row.ingress_kind, row.selected_channels, row.audio.channel_count);
-  return channelIds
-    ? { runId: row.run_id, audioId: row.audio.audio_id, channels: row.audio.channel_count, channelIds }
-    : { runId: row.run_id, audioId: row.audio.audio_id, channels: row.audio.channel_count };
+  const channels = row.audio.channel_count;
+  const channelIds = verifiedChannelIds(row.ingress_kind, row.selected_channels, channels);
+  const defaultChannelId = resolveDefaultPlaybackChannel(
+    row.ingress_kind, channels, channelIds, row.vibration_view_channel_index, row.default_playback_channel,
+  );
+  return { runId: row.run_id, audioId: row.audio.audio_id, channels, channelIds, defaultChannelId };
 }
 
 function historicalTarget(row: Row): HistoricalDashboardSelection | null {

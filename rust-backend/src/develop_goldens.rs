@@ -477,23 +477,16 @@ impl DevelopGoldens {
         cancelled: &impl Fn() -> bool,
     ) -> Result<Self, AnalysisError> {
         check_cancelled(cancelled)?;
-        let (scope_sha256, requests) = scope(config, source_channels, sample_rate, window_frames)?;
+        let (scope_sha256, requests) =
+            scope(config, source_channels, sample_rate, window_frames, expected)?;
         if !requests.is_empty() && !managed_root.is_absolute() {
             return Err(unavailable("黄金样本受管目录必须使用可信绝对路径"));
         }
-        if let Some(expected) = expected {
-            if expected.version != 1
-                || expected.scope_sha256 != scope_sha256
-                || expected.sample_rate != sample_rate
-                || expected.window_frames != window_frames
-                || expected.source_channels != source_channels
-                || expected.references.len() > usize::from(MAX_CHANNELS)
-            {
-                return Err(unavailable("黄金样本凭据与冻结配置或窗口不一致"));
-            }
-        }
         let mut remaining = BTreeMap::new();
         if let Some(expected) = expected {
+            if expected.references.len() > usize::from(MAX_CHANNELS) {
+                return Err(unavailable("黄金样本凭据与冻结配置或窗口不一致"));
+            }
             for item in &expected.references {
                 if item.file_bytes == 0
                     || item.file_bytes > MAX_FILE_BYTES
@@ -507,7 +500,7 @@ impl DevelopGoldens {
             version: 1,
             scope_sha256,
             sample_rate,
-            window_frames,
+            window_frames: expected.map_or(window_frames, |evidence| evidence.window_frames),
             source_channels: source_channels.to_vec(),
             references: Vec::new(),
         };
@@ -567,15 +560,7 @@ impl DevelopGoldens {
         sample_rate: u32,
         window_frames: u64,
     ) -> Result<(), AnalysisError> {
-        let (scope_sha256, _) = scope(config, source_channels, sample_rate, window_frames)?;
-        if self.evidence.version != 1
-            || self.evidence.scope_sha256 != scope_sha256
-            || self.evidence.sample_rate != sample_rate
-            || self.evidence.window_frames != window_frames
-            || self.evidence.source_channels != source_channels
-        {
-            return Err(unavailable("黄金样本与当前冻结分析不一致"));
-        }
+        scope(config, source_channels, sample_rate, window_frames, Some(&self.evidence))?;
         Ok(())
     }
 
@@ -777,10 +762,29 @@ fn scope<'a>(
     source_channels: &[u16],
     sample_rate: u32,
     window_frames: u64,
+    expected: Option<&DevelopGoldenEvidence>,
 ) -> Result<([u8; 32], Vec<Request<'a>>), AnalysisError> {
     if sample_rate == 0 || window_frames == 0 {
         return Err(unavailable("黄金样本分析窗口无效"));
     }
+    let invalid = || unavailable("黄金样本凭据与冻结配置或窗口不一致");
+    let window_frames = if let Some(expected) = expected {
+        if expected.version != 1
+            || expected.sample_rate != sample_rate
+            || expected.source_channels != source_channels
+            || (expected.window_frames != window_frames
+                && (record_analysis::legacy_truncated_window_frames(config, sample_rate)
+                    != Some(expected.window_frames)
+                    || record_analysis::corrected_window_frames(config, sample_rate)
+                        != Some(window_frames)))
+        {
+            return Err(invalid());
+        }
+        // Verify the original scope, not a new digest over the corrected window.
+        expected.window_frames
+    } else {
+        window_frames
+    };
     let requests = requests(config, source_channels, true)?;
     let channels = golden_channel_rows(&requests);
     let value = json!({"schema":"develop-golden-scope/v1","sample_rate":sample_rate,
@@ -795,7 +799,11 @@ fn scope<'a>(
     let mut hash = Sha256::new();
     hash.update(b"jingchen/develop-golden-scope/v1\0");
     hash.update(bytes);
-    Ok((hash.finalize().into(), requests))
+    let scope_sha256 = hash.finalize().into();
+    if expected.is_some_and(|expected| expected.scope_sha256 != scope_sha256) {
+        return Err(invalid());
+    }
+    Ok((scope_sha256, requests))
 }
 
 fn import_scope(
@@ -985,7 +993,10 @@ mod tests {
     use super::*;
 
     fn wav16(samples: &[i16]) -> Vec<u8> {
-        let rate = 8_000u32;
+        wav16_at_rate(samples, 8_000)
+    }
+
+    fn wav16_at_rate(samples: &[i16], rate: u32) -> Vec<u8> {
         let bytes = (samples.len() * 2) as u32;
         let mut wav = b"RIFF".to_vec();
         wav.extend_from_slice(&(36 + bytes).to_le_bytes());
@@ -1066,6 +1077,85 @@ mod tests {
         assert!(
             DevelopGoldens::reopen(root.path(), &compacted, &[0], 8000, 8, &evidence, &|| false)
                 .is_err()
+        );
+    }
+
+    fn legacy_window_fixture(path: &Path, rate: u32, legacy: u64) -> Value {
+        let mut cfg = config(path);
+        cfg["input_device_samplerate"] = json!(rate);
+        cfg["record_duration"] = json!(9.0);
+        cfg["analysis_duration"] = json!(8.7);
+        cfg["analysis_window_offset_ms"] = json!(100);
+        cfg["channels"][0]["golden_sample_num_samples"] = json!(legacy);
+        cfg["channels"][0]["golden_sample_duration_ms"] = json!(8700);
+        cfg["channels"][0]["golden_sample_sample_rate"] = json!(rate);
+        let wav = wav16_at_rate(&vec![16_384; legacy as usize], rate);
+        std::fs::write(path, wav).unwrap();
+        cfg
+    }
+
+    #[test]
+    fn pending_legacy_window_evidence_reopens_for_corrected_measurements() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("REFERENCE.WAV");
+        let rate = 48_000;
+        let legacy = 417_599;
+        let corrected = 417_600;
+        let cfg = legacy_window_fixture(&path, rate, legacy);
+        let frozen =
+            DevelopGoldens::freeze(root.path(), &cfg, &[0], rate, legacy, &|| false).unwrap();
+        let evidence = frozen.evidence().clone();
+        assert_eq!(evidence.window_frames, legacy);
+        frozen
+            .validate_context(&cfg, &[0], rate, corrected)
+            .unwrap();
+        drop(frozen);
+
+        let reopen = |evidence: &DevelopGoldenEvidence| {
+            DevelopGoldens::reopen(root.path(), &cfg, &[0], rate, corrected, evidence, &|| false)
+        };
+        let mut reopened = reopen(&evidence).unwrap();
+        assert_eq!(reopened.evidence(), &evidence);
+        reopened
+            .validate_context(&cfg, &[0], rate, corrected)
+            .unwrap();
+        let samples = reopened
+            .load(&cfg["channels"][0], &cfg, rate, corrected as usize, &|| false)
+            .unwrap();
+        assert_eq!(samples.len() as u64, legacy);
+        assert_eq!(samples[0], 16_384.0 / 32_767.0);
+        drop(reopened);
+
+        let mut invalid = evidence.clone();
+        invalid.window_frames -= 1;
+        assert!(reopen(&invalid).is_err());
+        invalid = evidence.clone();
+        invalid.scope_sha256[0] ^= 1;
+        assert!(reopen(&invalid).is_err());
+        let mut tampered = std::fs::read(&path).unwrap();
+        *tampered.last_mut().unwrap() ^= 1;
+        std::fs::write(&path, tampered).unwrap();
+        assert!(reopen(&evidence).is_err());
+    }
+
+    #[test]
+    fn pending_legacy_window_evidence_rejects_unrelated_measurements() {
+        let root = tempfile::tempdir().unwrap();
+        let rate = 48_000;
+        let legacy = 417_599;
+        let unrelated = 384_000;
+        let cfg = legacy_window_fixture(&root.path().join("REFERENCE.WAV"), rate, legacy);
+        let frozen =
+            DevelopGoldens::freeze(root.path(), &cfg, &[0], rate, legacy, &|| false).unwrap();
+        let evidence = frozen.evidence().clone();
+        let context = frozen.validate_context(&cfg, &[0], rate, unrelated);
+        drop(frozen);
+        let reopened =
+            DevelopGoldens::reopen(root.path(), &cfg, &[0], rate, unrelated, &evidence, &|| false);
+        assert_eq!(
+            (reopened.is_err(), context.is_err()),
+            (true, true),
+            "reopen and validate_context must both reject an unrelated window"
         );
     }
 

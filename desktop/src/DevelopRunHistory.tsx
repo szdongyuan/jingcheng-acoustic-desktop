@@ -4,7 +4,7 @@ import { errorMessage, invoke, isBackendBusyError, retryReadOnBackendBusy } from
 import type { DevelopCaptureSession, LiveMetrics, LiveRun } from './DevelopManualRecorder';
 import { DevelopCaptureRecovery } from './DevelopCaptureRecovery';
 import type { HistoricalDashboardSelection } from './developHistoricalDashboard';
-import { DevelopPlaybackControls, verifiedChannelIds, type DevelopPlayback, type DevelopPlaybackTarget } from './developPlayback';
+import { DevelopPlaybackControls, resolveDefaultPlaybackChannel, verifiedChannelIds, type DevelopPlayback, type DevelopPlaybackTarget } from './developPlayback';
 import type { HistoricalAnalysisCache } from './historicalAnalysisCache';
 import { isTestConfigId } from './TestConfigSelector';
 import './DevelopRunHistory.css';
@@ -197,7 +197,10 @@ function readAudio(runId: string, state: string, row: Record<string, unknown>): 
   const channels = raw?.channel_count;
   if (!audioId || typeof channels !== 'number' || !Number.isInteger(channels) || channels < 1) return null;
   const channelIds = verifiedChannelIds(row.ingress_kind, row.selected_channels, channels);
-  return channelIds ? { runId, audioId, channels, channelIds } : { runId, audioId, channels };
+  const defaultChannelId = resolveDefaultPlaybackChannel(
+    row.ingress_kind, channels, channelIds, row.vibration_view_channel_index, row.default_playback_channel,
+  );
+  return { runId, audioId, channels, channelIds, defaultChannelId };
 }
 
 function attemptId(value: unknown): string | null {

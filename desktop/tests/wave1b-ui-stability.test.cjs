@@ -130,7 +130,7 @@ test('Test page history playback starts during PLC armed standby', async () => {
     const play = button(controls, '播放录音');
     assert.equal(play.disabled, false);
     await click(play);
-    assert.deepEqual(starts, [{ run_id: head.run_id, audio_id: head.audio.audio_id }]);
+    assert.deepEqual(starts, [{ run_id: head.run_id, audio_id: head.audio.audio_id, channel_indices: [0] }]);
     assert.match(controls.textContent, /播放结束/);
   });
 });

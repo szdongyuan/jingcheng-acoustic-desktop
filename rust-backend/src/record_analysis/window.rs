@@ -8,6 +8,7 @@ use super::{analysis_window_frames, value_number, AnalysisError};
 pub struct GoldenFrameOptions {
     preferred: u64,
     analysis_window: u64,
+    legacy_window: Option<u64>,
 }
 
 impl GoldenFrameOptions {
@@ -16,7 +17,10 @@ impl GoldenFrameOptions {
     }
 
     pub fn accepts(self, frames: u64) -> bool {
-        frames != 0 && (frames == self.preferred || frames == self.analysis_window)
+        frames != 0
+            && (frames == self.preferred
+                || frames == self.analysis_window
+                || self.legacy_window == Some(frames))
     }
 
     pub(super) fn for_window(
@@ -34,11 +38,25 @@ impl GoldenFrameOptions {
                 "黄金样本的分析窗口为空或超出范围",
             ));
         }
+        let preferred = preferred as u64;
+        let legacy_window = legacy_truncated_window_frames(config, sample_rate)
+            .filter(|&legacy| legacy != preferred && legacy != window_frames);
         Ok(Self {
-            preferred: preferred as u64,
+            preferred,
             analysis_window: window_frames,
+            legacy_window,
         })
     }
+}
+
+/// The historical analysis length from independently truncated endpoint products.
+/// Returns `None` for invalid timing or a window containing no whole frames.
+pub fn legacy_truncated_window_frames(config: &Value, sample_rate: u32) -> Option<u64> {
+    // The legacy analyzer still truncates its endpoints. Use its timing
+    // validation without imposing a particular WAV's frame limit.
+    let frames = analysis_window_frames(config, sample_rate, u64::MAX).ok()?;
+    let length = frames.end - frames.start;
+    (length > 0).then_some(length)
 }
 
 /// The frame counts accepted for a reference attached to this configuration.
@@ -76,5 +94,19 @@ mod tests {
         assert!(options.accepts(4675));
         assert!(options.accepts(4674));
         assert!(!options.accepts(4673));
+    }
+
+    #[test]
+    fn accepts_legacy_truncated_clip_with_corrected_measurement_length() {
+        let config = json!({
+            "record_duration": 9.0,
+            "analysis_duration": 8.7,
+            "analysis_window_offset_ms": 100,
+        });
+        let options = GoldenFrameOptions::for_window(&config, 48_000, 417_600).unwrap();
+        assert_eq!(options.preferred(), 417_600);
+        assert!(options.accepts(417_600));
+        assert!(options.accepts(417_599));
+        assert!(!options.accepts(417_598));
     }
 }

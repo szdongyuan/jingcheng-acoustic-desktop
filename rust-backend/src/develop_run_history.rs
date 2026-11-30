@@ -20,7 +20,7 @@ use serde::{
     de::{IgnoredAny, MapAccess, SeqAccess, Visitor},
     Deserialize, Deserializer, Serialize,
 };
-use serde_json::{json, Value};
+use serde_json::{json, value::RawValue, Value};
 
 use crate::develop_run_judgment::{develop_uuid, read_saved_result};
 
@@ -747,6 +747,27 @@ impl ProjectedRun {
         let selected_channels = (run.ingress_kind == "CAPTURED")
             .then_some(frozen.selected_channels)
             .flatten();
+        let vibration_view_channel_index = (run.ingress_kind == "CAPTURED")
+            .then_some(frozen.vibration_view_channel_index)
+            .flatten();
+        let default_playback_channel = self
+            .audio
+            .as_ref()
+            .filter(|audio| audio.channel_count > 1)
+            .and_then(|audio| match run.ingress_kind.as_str() {
+                "CAPTURED" => selected_channels
+                    .as_ref()
+                    .filter(|channels| channels.len() == usize::from(audio.channel_count))
+                    .and_then(|channels| {
+                        channels.iter().copied()
+                            .find(|&channel| Some(channel) != vibration_view_channel_index)
+                            .or_else(|| channels.first().copied())
+                    }),
+                "IMPORTED" => frozen.import_primary_acoustic_channel
+                    .filter(|&channel| channel < audio.channel_count)
+                    .or(Some(0)),
+                _ => None,
+            });
         let fault_label = match run.judgment.as_deref() {
             Some("PASS") => Some("良品"),
             Some("FAIL") => Some(run.fault_type.as_deref().unwrap_or("不良")),
@@ -758,6 +779,8 @@ impl ProjectedRun {
             "torque":frozen.torque,"torque_source":frozen.torque_source,"torque_status":frozen.torque_status,
             "config_snapshot_available":frozen.available,"fault_types":frozen.fault_types,
             "selected_channels":selected_channels,
+            "vibration_view_channel_index":vibration_view_channel_index,
+            "default_playback_channel":default_playback_channel,
             "manual_judgment_buttons_visible":frozen.manual_judgment_buttons_visible,
             "manual_judgment_target_available":flags.0,"manual_judgment_allowed":flags.1,
             "ingress_kind":run.ingress_kind,"trigger_source":run.trigger_source,
@@ -788,6 +811,8 @@ struct FrozenFields {
     torque_status: Option<String>,
     fault_types: Option<Vec<String>>,
     selected_channels: Option<Vec<u16>>,
+    vibration_view_channel_index: Option<u16>,
+    import_primary_acoustic_channel: Option<u16>,
     manual_judgment_buttons_visible: Option<bool>,
 }
 
@@ -798,6 +823,7 @@ struct CompactConfig {
     label: Option<Value>,
     fault_types: Option<Value>,
     selected_channels: Option<Value>,
+    vibration_view_channel_index: Option<Value>,
     manual_judgment_buttons_visible: Option<Value>,
 }
 
@@ -823,7 +849,7 @@ struct CompactSnapshot {
     config: CompactConfig,
     workorder_is_object: bool,
     workorder: Option<CompactWorkorder>,
-    has_channel_mapping_object: bool,
+    channel_mapping: Option<CompactChannelMapping>,
     has_analysis_object: bool,
     unknown_top_level: bool,
     root_config: CompactConfig,
@@ -849,7 +875,7 @@ impl<'de> Deserialize<'de> for CompactSnapshotSeed {
                     config: CompactConfig::default(),
                     workorder_is_object: false,
                     workorder: None,
-                    has_channel_mapping_object: false,
+                    channel_mapping: None,
                     has_analysis_object: false,
                     unknown_top_level: false,
                     root_config: CompactConfig::default(),
@@ -873,7 +899,7 @@ impl<'de> Deserialize<'de> for CompactSnapshotSeed {
                             }
                         }
                         "channel_mapping" => {
-                            state.has_channel_mapping_object = map.next_value::<ObjectOnly>().is_ok();
+                            state.channel_mapping = map.next_value::<CompactChannelMapping>().ok();
                         }
                         "analysis" => {
                             state.has_analysis_object = map.next_value::<ObjectOnly>().is_ok();
@@ -898,6 +924,10 @@ impl<'de> Deserialize<'de> for CompactSnapshotSeed {
                             state.unknown_top_level = true;
                             state.root_config.selected_channels = map.next_value::<Option<Value>>()?;
                         }
+                        "vibration_view_channel_index" => {
+                            state.unknown_top_level = true;
+                            state.root_config.vibration_view_channel_index = map.next_value::<Option<Value>>()?;
+                        }
                         "manual_judgment_buttons_visible" => {
                             state.unknown_top_level = true;
                             state.root_config.manual_judgment_buttons_visible = map.next_value::<Option<Value>>()?;
@@ -912,6 +942,85 @@ impl<'de> Deserialize<'de> for CompactSnapshotSeed {
             }
         }
         deserializer.deserialize_any(RootVisitor).or(Ok(CompactSnapshotSeed(None)))
+    }
+}
+
+#[derive(Default)]
+struct CompactChannelMapping {
+    schema: Option<Value>,
+    source_channel_count: Option<Value>,
+    assignments: Option<Value>,
+}
+
+impl<'de> Deserialize<'de> for CompactChannelMapping {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        struct MappingVisitor;
+        impl<'de> Visitor<'de> for MappingVisitor {
+            type Value = CompactChannelMapping;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a JSON object")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> std::result::Result<Self::Value, A::Error> {
+                let mut mapping = CompactChannelMapping::default();
+                while let Some(key) = map.next_key::<String>()? {
+                    let field = match key.as_str() {
+                        "schema" => &mut mapping.schema,
+                        "source_channel_count" => &mut mapping.source_channel_count,
+                        "assignments" => &mut mapping.assignments,
+                        _ => {
+                            map.next_value::<IgnoredAny>()?;
+                            continue;
+                        }
+                    };
+                    // Like IgnoredAny, RawValue consumes even JSON that Value cannot
+                    // represent (e.g. 1e400). Only playback hints need parsed values.
+                    let raw = map.next_value::<&'de RawValue>()?;
+                    *field = serde_json::from_str(raw.get()).ok();
+                }
+                Ok(mapping)
+            }
+        }
+        deserializer.deserialize_map(MappingVisitor)
+    }
+}
+
+impl CompactChannelMapping {
+    fn primary_acoustic_channel(&self, selected: &[u16], vibration: Option<u16>) -> Option<u16> {
+        if self.schema.as_ref()?.as_str() != Some("audio-import-map/v2") {
+            return None;
+        }
+        let count = parse_channel_index(self.source_channel_count.as_ref()?)?;
+        let mut wav_channels = BTreeSet::new();
+        let mut config_to_wav = HashMap::new();
+        let mut chart_channel: Option<u16> = None;
+        for assignment in self.assignments.as_ref()?.as_array()? {
+            if assignment.as_object()?.len() != 3 {
+                return None;
+            }
+            let wav = parse_channel_index(assignment.get("wav_channel_index")?)?;
+            if wav >= count || !wav_channels.insert(wav) {
+                return None;
+            }
+            let target = assignment.get("channel_index")?;
+            match assignment.get("mode")?.as_str()? {
+                "config" => {
+                    if config_to_wav.insert(parse_channel_index(target)?, wav).is_some() {
+                        return None;
+                    }
+                }
+                "chart" if target.is_null() => {
+                    chart_channel = Some(chart_channel.map_or(wav, |previous| previous.min(wav)));
+                }
+                "ignore" if target.is_null() => {}
+                _ => return None,
+            }
+        }
+        selected.iter().copied()
+            .filter(|&channel| Some(channel) != vibration)
+            .find_map(|channel| config_to_wav.get(&channel).copied())
+            .or(chart_channel)
     }
 }
 
@@ -962,6 +1071,14 @@ fn frozen_fields(source: Option<&str>, config_id: i64) -> (FrozenFields, bool) {
         .selected_channels
         .as_ref()
         .and_then(parse_selected_channels);
+    let vibration_view_channel_index = config.vibration_view_channel_index.as_ref()
+        .and_then(parse_channel_index);
+    let import_primary_acoustic_channel = parsed.channel_mapping.as_ref().and_then(|mapping| {
+        mapping.primary_acoustic_channel(
+            selected_channels.as_deref().unwrap_or_default(),
+            vibration_view_channel_index,
+        )
+    });
     let visible_bool = config
         .manual_judgment_buttons_visible
         .as_ref()
@@ -972,7 +1089,7 @@ fn frozen_fields(source: Option<&str>, config_id: i64) -> (FrozenFields, bool) {
         && parsed.config_present
         && parsed.config_valid_object
         && parsed.workorder_is_object
-        && parsed.has_channel_mapping_object
+        && parsed.channel_mapping.is_some()
         && parsed.has_analysis_object
         && config_id > 0
         && config.config_id.as_ref().and_then(Value::as_i64) == Some(config_id)
@@ -995,9 +1112,15 @@ fn frozen_fields(source: Option<&str>, config_id: i64) -> (FrozenFields, bool) {
         torque_status: workorder.and_then(|w| pick_value_text(w.torque_status.as_ref(), w.torque_status_camel.as_ref())),
         fault_types,
         selected_channels,
+        vibration_view_channel_index,
+        import_primary_acoustic_channel,
         manual_judgment_buttons_visible: visible_bool,
     };
     (fields, judgment_permitted)
+}
+
+fn parse_channel_index(value: &Value) -> Option<u16> {
+    value.as_u64().and_then(|n| u16::try_from(n).ok())
 }
 
 fn parse_selected_channels(value: &Value) -> Option<Vec<u16>> {
@@ -1008,7 +1131,7 @@ fn parse_selected_channels(value: &Value) -> Option<Vec<u16>> {
     let mut seen = BTreeSet::new();
     let mut channels = Vec::with_capacity(items.len());
     for item in items {
-        let ch = item.as_u64().and_then(|n| u16::try_from(n).ok())?;
+        let ch = parse_channel_index(item)?;
         if !seen.insert(ch) {
             return None;
         }
@@ -1394,6 +1517,115 @@ pub(crate) mod tests {
             params![id, config, time, snapshot.to_string()],
         )
         .unwrap();
+    }
+
+    #[test]
+    fn projects_captured_playback_defaults_in_history_and_archive() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("run_v2.db");
+        let conn = run_fixture(&path);
+        let frozen = |channels: &[u16], vibration: Option<u64>| {
+            json!({"selected_channels":channels,"vibration_view_channel_index":vibration})
+        };
+        let cases = [
+            ("acoustic-first", json!({"config":frozen(&[1, 3], None)}), Some(2), None, Some(1)),
+            ("vibration-first", json!({"config":frozen(&[3, 1], Some(3))}), Some(2), Some(3), Some(1)),
+            ("legacy-root", frozen(&[3, 1], Some(3)), Some(2), Some(3), Some(1)),
+            ("invalid-vibration", json!({"config":frozen(&[3, 1], Some(65536))}), Some(2), None, Some(3)),
+            ("mono", json!({"config":frozen(&[0], None)}), Some(1), None, None),
+            ("mismatched-count", json!({"config":frozen(&[1], None)}), Some(2), None, None),
+            ("no-audio", json!({"config":frozen(&[3, 1], Some(3))}), None, Some(3), None),
+        ];
+        for (id, snapshot, count, _, _) in &cases {
+            record(&conn, id, 7, "2026-11-22T00:00:01.000000Z", snapshot);
+            if let Some(count) = count {
+                conn.execute(
+                    "INSERT INTO audio VALUES(?1,?2,'CAPTURED_AUDIO','WAV_PCM',48000,?3,
+                     48000,1000,'2026-11-22T00:00:02.000000Z','fixture.wav')",
+                    params![format!("audio-{id}"), id, count],
+                ).unwrap();
+            }
+        }
+        for reply in [
+            list(&path, &json!({"config_ids":["7"]})).unwrap(),
+            archive_with_cancellation(&path, &json!({}), || false).unwrap(),
+        ] {
+            let entries = reply["entries"].as_array().unwrap();
+            for (id, _, _, vibration, expected) in &cases {
+                let entry = entries.iter().find(|row| row["run_id"] == *id).unwrap();
+                assert_eq!(entry.get("vibration_view_channel_index"), Some(&json!(vibration)), "{id}");
+                assert_eq!(entry.get("default_playback_channel"), Some(&json!(expected)), "{id}");
+            }
+        }
+    }
+
+    #[test]
+    fn projects_imported_playback_defaults_from_valid_wav_assignments_only() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("run_v2.db");
+        let conn = run_fixture(&path);
+        let mut snapshot = json!({"schema":"analysis-input/v1",
+            "config":{"selected_channels":[3,1,4],"vibration_view_channel_index":3},
+            "channel_mapping":{"schema":"audio-import-map/v2","source_channel_count":2}});
+        let assignment = |wav, mode, target: Option<u16>| json!({
+            "wav_channel_index":wav,"mode":mode,"channel_index":target
+        });
+        let vibration = assignment(0, "config", Some(3));
+        let acoustic = assignment(1, "config", Some(1));
+        let chart = assignment(1, "chart", None);
+        let first_chart = assignment(0, "chart", None);
+        record(&conn, "imported", 7, "2026-11-22T00:00:01.000000Z", &snapshot);
+        conn.execute_batch(
+            "UPDATE run SET ingress_kind='IMPORTED';
+             INSERT INTO audio VALUES('audio-import','imported','IMPORTED_AUDIO','WAV_PCM',48000,2,
+             48000,1000,'2026-11-22T00:00:02.000000Z','fixture.wav');",
+        ).unwrap();
+        for (assignments, count, inferred, projected) in [
+            (json!([vibration, acoustic]), 2, Some(1), 1),
+            (json!([assignment(0, "config", Some(4)), acoustic]), 2, Some(1), 1),
+            (json!([assignment(0, "config", Some(4)), chart]), 2, Some(0), 0),
+            (json!([first_chart, acoustic]), 2, Some(1), 1),
+            (json!([vibration, chart]), 2, Some(1), 1),
+            (json!([chart, first_chart]), 2, Some(0), 0),
+            (json!([chart, assignment(0, "ignore", None)]), 2, Some(1), 1),
+            (json!([vibration, assignment(1, "ignore", None)]), 2, None, 0),
+            (json!([acoustic, assignment(2, "chart", None)]), 2, None, 0),
+            (json!([acoustic, assignment(1, "ignore", None)]), 2, None, 0),
+            (json!([acoustic, assignment(0, "config", Some(1))]), 2, None, 0),
+            (json!([acoustic, assignment(0, "chart", Some(3))]), 2, None, 0),
+            (json!([acoustic, {"wav_channel_index":0,"mode":"chart"}]), 2, None, 0),
+            (json!([acoustic, {"wav_channel_index":0,"mode":"ignore","channel_index":null,"extra":true}]), 2, None, 0),
+            (json!([acoustic, false]), 2, None, 0),
+            (json!([assignment(2, "config", Some(1))]), 3, Some(2), 0),
+            (json!([acoustic]), 65536, None, 0),
+        ] {
+            snapshot["channel_mapping"]["assignments"] = assignments;
+            snapshot["channel_mapping"]["source_channel_count"] = json!(count);
+            let stored = snapshot.to_string();
+            assert_eq!(frozen_fields(Some(&stored), 7).0.import_primary_acoustic_channel, inferred, "{snapshot}");
+            conn.execute("UPDATE run SET config_snapshot_json=?1", [stored]).unwrap();
+            let archive = archive_with_cancellation(&path, &json!({}), || false).unwrap();
+            let entry = &archive["entries"][0];
+            assert_eq!(entry.get("vibration_view_channel_index"), Some(&Value::Null));
+            assert_eq!(entry["default_playback_channel"], json!(projected), "{snapshot}");
+        }
+    }
+
+    #[test]
+    fn only_channel_mapping_object_shape_affects_judgment_permission() {
+        let envelope = r#"{"schema":"analysis-input/v1","config":{"config_id":7,"config_name":"冻结配置",
+            "fault_types":[],"manual_judgment_buttons_visible":true},"workorder":{},"analysis":{},"channel_mapping":MAPPING}"#;
+        for (mapping, permitted) in [
+            ("null", false), ("[]", false), ("false", false), (r#""mapping""#, false),
+            ("{}", true), (r#"{"other":[1,false,{}]}"#, true),
+            (r#"{"schema":[],"source_channel_count":false,"assignments":{"not":"a list"}}"#, true),
+            (r#"{"schema":null,"schema":"audio-import-map/v2","assignments":1e400}"#, true),
+        ] {
+            let snapshot = envelope.replace("MAPPING", mapping);
+            assert_eq!(frozen_fields(Some(&snapshot), 7).1, permitted, "{mapping}");
+        }
+        let snapshot = envelope.replace("MAPPING", "{},\"vibration_view_channel_index\":3");
+        assert!(!frozen_fields(Some(&snapshot), 7).1, "root config keys are not envelope keys");
     }
 
     #[test]
