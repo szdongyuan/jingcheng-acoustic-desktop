@@ -1,0 +1,1 @@
+- **[Review/Pre-existing]** `rust-backend/src/develop_station_worker.rs:555` — imports a module gated behind `production-audio` when compiling default-feature binary tests — default-feature test builds fail unless `--features production-audio` is enabled — gate or provide a fallback stub in `develop_station_worker.rs`.
