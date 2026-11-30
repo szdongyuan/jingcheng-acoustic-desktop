@@ -133,6 +133,7 @@ function HistoryMeasurements({ entry }: { entry: HistoryEntry }) {
   if (entry.state === 'ACTIVE') return <div className="develop-run-measurements"><LiveMeasurements /></div>;
   const steady = entry.steadySegment;
   const failed = steady?.status === 'failed';
+  const separate = steady?.status === 'ok' && steady.aggregation_mode === 'separate_segments';
   const average = (key: string) => {
     if (failed) return '--';
     const value = measurement(entry.summary.get(key)?.actual_display);
@@ -148,9 +149,11 @@ function HistoryMeasurements({ entry }: { entry: HistoryEntry }) {
       <thead><tr><th scope="col">项目</th><th scope="col">实测值</th><th scope="col">电流</th><th scope="col">结果</th></tr></thead>
       <tbody>{metrics.map(([key, label]) => {
         const row = entry.summary.get(key);
-        const failedAcoustic = failed && (key === 'spl' || key === 'loudness');
-        const result = failedAcoustic ? '不通过' : metricResult(row, key === 'ai');
-        const status = failedAcoustic ? 'NG' : text(row?.status)?.toUpperCase();
+        const acousticPeak = key === 'spl' || key === 'loudness';
+        const failedAcoustic = failed && acousticPeak;
+        const reportOnly = separate && acousticPeak;
+        const result = failedAcoustic ? '不通过' : reportOnly ? '见分段判定' : metricResult(row, key === 'ai');
+        const status = failedAcoustic ? 'NG' : reportOnly ? undefined : text(row?.status)?.toUpperCase();
         const tone = status === 'PASS' || status === 'OK' ? 'pass' : status === 'FAIL' || status === 'NG' || status === 'NO_RESULT' ? 'fail' : undefined;
         return <tr key={key}><th scope="row">{label}</th>
           <td>{failedAcoustic ? '--' : measurement(row?.actual_display) ?? measurement(row?.actual_value) ?? '-'}</td>

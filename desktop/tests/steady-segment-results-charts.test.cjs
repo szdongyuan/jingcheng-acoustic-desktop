@@ -24,6 +24,8 @@ const times = [0, 1, 2.25, 3, 4.25, 5, 6, 8];
 const spl = [41, 42, 60.25, 61, 63.5, 63, 43, 77];
 const loud = [1, 2, 12.25, 13, 16.5, 16, 3, 25];
 const reason = '仅检测到 1 段连续音频，需要至少 4 段';
+const splBreach = '最高声压 63.50 dB SPL 高于上限 62.00 dB SPL';
+const loudnessBreach = '响度 16.50 sone 高于上限 16.00 sone';
 const selection = { runId: savedFixture.run_id, configId: savedFixture.config_id, causalRevision: savedFixture.causal_revision,
   manualRevision: savedFixture.manual_judgment_revision, successfulAttemptId: savedFixture.latest_successful_attempt_id };
 const acousticPanels = ['spl', 'loudness'].map((type, column) => ({
@@ -75,11 +77,21 @@ function fixture(mode, ng = false) {
       status: s[`${metric}_pass`] === false ? 'ng' : 'ok',
       ...(separate && { lower_limit: s[`${metric}_lower_limit`], upper_limit: s[`${metric}_upper_limit`] }) }] : []),
   } };
+  // The card wire forwards only its six summary metrics, without `constrained` or `detail`.
   const summary = { ...payload, rows: [['spl', '63.50 dB SPL'], ['spl_average', '63.25 dB SPL'], ['loudness', '16.50 sone'],
-    ['loudness_average', '16.25 sone'], ['stft_score', '0.91'], ['ai', '0.08']].map(([item_key, actual_display]) => ({ item_key, actual_display, status: 'PASS' })) };
+    ['loudness_average', '16.25 sone'], ['stft_score', '0.91'], ['ai', '0.08']].map(([item_key, actual_display]) => ({ item_key, actual_display, status: 'OK' })) };
+  const savedRows = summary.rows.map(row => ({ ...row, constrained: row.item_key === 'ai' || (!separate && row.item_key !== 'stft_score'),
+    ...(failed && /^(spl|loudness)/.test(row.item_key) && { actual_display: '--', status: 'NG' }),
+  }));
+  if (failed) savedRows.push({ item_key: 'steady_segment', actual_display: '--', constrained: true, status: 'NG', detail: reason });
+  if (separate) savedRows.push(
+    { item_key: 'spl_segment3', actual_display: '61.00 dB SPL', constrained: true, status: 'OK' },
+    { item_key: 'spl_segment4', actual_display: '63.50 dB SPL', constrained: true, status: ng ? 'NG' : 'OK', detail: ng ? splBreach : null },
+    { item_key: 'loudness_segment4', actual_display: '16.50 sone', constrained: true, status: ng ? 'NG' : 'OK', detail: ng ? loudnessBreach : null },
+  );
   const saved = { ...savedFixture, judgment: verdict, original_analysis_judgment: verdict,
     frozen_config: { ...savedFixture.frozen_config, result_dashboard_layout: savedLayout },
-    review: { ...savedFixture.review, summary_payload: summary, chart_payload: { 4: {
+    review: { ...savedFixture.review, summary_payload: { ...summary, rows: savedRows }, chart_payload: { 4: {
       spl: { times_sec: times, values_db: spl, ...chart('spl') }, loudness: { times_sec: times, values: loud, unit: 'sone', ...chart('loudness') },
     } } } };
   const history = { available: true, entries: [{ run_id: 'steady', config_id: '7', accepted_at: '2026-11-30', state: 'SUCCEEDED',
@@ -198,12 +210,63 @@ for (const ng of [false, true]) test(`separate segments (${ng ? 'Seg 4 NG' : 'al
   assert.match(savedLoudness.parentElement.querySelector('[role="tooltip"]').textContent, /4\.25 s.*16\.5 sone.*第 4 段平稳段/);
 }));
 
+test('history reports aggregate peaks without pass styling when segment 4 fails', async () => mount(async ({ render, document, window }) => {
+  const data = fixture('separate_segments', true);
+  window.backend = { invoke: async method => { assert.equal(method, 'runs.history'); return data.history; } };
+  await render(history());
+  const card = document.querySelector('.develop-run-card');
+  assert.match(card.querySelector('.steady-segment-row[data-result="ng"]').textContent, /第 4 段.*不通过/);
+  const rows = [...card.querySelectorAll('tbody tr')];
+  const rowFor = label => rows.find(row => row.querySelector('th').textContent === label);
+  for (const [label, measured] of [['峰值声压级', '63.50 dB SPL'], ['峰值响度', '16.50 sone']]) {
+    const row = rowFor(label);
+    assert.equal(row.cells[1].textContent, measured);
+    assert.equal(row.cells[3].textContent, '见分段判定');
+    assert.equal(row.cells[3].className, '');
+  }
+  for (const label of ['频谱得分', 'AI 分析']) {
+    assert.equal(rowFor(label).cells[3].textContent, 'OK');
+    assert.equal(rowFor(label).cells[3].className, 'pass');
+  }
+}));
+
+test('selecting a saved Develop run displays its scope and localized breach details outside the chart grid', async () => mount(async ({ render, document }) => {
+  const legacy = fixture('legacy');
+  const ng = fixture('separate_segments', true);
+  const nextSelection = { ...selection, runId: 'saved-segment-ng' };
+  let finishRead;
+  const pending = new Promise(resolve => { finishRead = resolve; });
+  ng.saved.review.summary_payload.rows.push(null, { item_key: {}, label: '无效行', detail: '不可显示' });
+  const cache = new HistoricalAnalysisCache(async expected => expected.runId === selection.runId ? legacy.saved : pending);
+  const load = selected => render(h(HistoricalAnalysisDashboard, { available: true, selection: selected, cache }));
+  await load(selection);
+  const section = () => document.querySelector('[aria-label="历史结果摘要"]');
+  assert.ok(section());
+  assert.ok(!section().querySelector('.steady-scope'));
+  assert.match(section().textContent, /63\.50 dB SPL/);
+  await load(nextSelection);
+  assert.equal(section(), null, 'do not attribute retained rows to the newly selected run');
+  assert.equal(document.querySelectorAll('.configured-dashboard-grid canvas').length, 2, 'retained charts stay mounted while loading');
+  await act(async () => finishRead({ ...ng.saved, run_id: nextSelection.runId }));
+  assert.match(section().querySelector('.steady-scope').textContent, /第 3\/4 段分别判定/);
+  const table = section().querySelector('[aria-label="限值判定明细"]');
+  assert.match(table.textContent, /第 3 段声压级.*61\.00 dB SPL.*通过/);
+  assert.match(table.textContent, /第 4 段声压级.*不通过/);
+  assert.match(table.textContent, /第 4 段响度.*不通过/);
+  assert.ok(table.textContent.includes(splBreach));
+  assert.ok(table.textContent.includes(loudnessBreach));
+  assert.ok(!table.textContent.includes('_segment'));
+  assert.ok(!table.textContent.includes('无效行'));
+  const grid = document.querySelector('.configured-dashboard-grid');
+  assert.equal(section().parentElement, grid.parentElement);
+  assert.equal(grid.querySelectorAll(':scope > [data-dashboard-panel] canvas').length, 2);
+}));
+
 test('validates present persisted metadata without mistaking a corrupt status for legacy', () => {
   const data = fixture('separate_segments');
   const steady = data.raw.channels[0].steady_segment;
-  data.saved.review.channel_results = [{ channel_index: 4, steady_segment: steady }];
   const view = parseDevelopHistoricalDashboard(data.saved, selection);
-  assert.equal(view.channelResults[0].steadySegment.segment3.spl_upper_limit, 87);
+  assert.equal(view.steadySegment.segment3.spl_upper_limit, 87);
   assert.equal(view.steadySegment.aggregation_mode, 'separate_segments');
   assert.equal(parseAnalysisResult(data.raw).channels[0].steadySegment.segment4.loudness_upper_limit, 33);
   steady.status = 'unknown';
@@ -246,11 +309,16 @@ test('failed segmentation shows NG, reason and no scalar fallback while both cur
   for (const section of document.querySelectorAll('.analysis-summary, .develop-run-card')) {
     assert.match(section.textContent, /4 段分段失败 · 直接判 NG/);
     assert.match(section.textContent, /不通过/);
+    assert.match(section.querySelector('.steady-plc-note')?.textContent ?? '', /PLC.*若.*寄存器已映射.*通道均因分段失败而无实测值.*写入 -1\.0.*正常 NG/);
     assert.ok(section.querySelector('[role="alert"]').textContent.includes(reason));
     assert.ok((section.textContent.match(/--/g) || []).length >= 4);
     assert.ok(!section.textContent.includes('63.50'));
   }
   assert.match(document.querySelector('[aria-label="限值判定明细"]').textContent, /4 段平稳段.*不通过/);
+  const savedSummary = document.querySelector('[aria-label="历史结果摘要"]');
+  assert.match(savedSummary?.textContent ?? '', /4 段平稳段.*不通过/);
+  assert.ok(savedSummary.textContent.includes(reason));
+  assert.match(savedSummary.querySelector('.steady-plc-note').textContent, /写入 -1\.0/);
   const charts = [...document.querySelectorAll('canvas')];
   assert.equal(charts.length, 4);
   for (const canvas of charts) {
@@ -258,6 +326,27 @@ test('failed segmentation shows NG, reason and no scalar fallback while both cur
     assert.ok(canvas.closest('figure').querySelector('[role="alert"]').textContent.includes(reason));
     assert.equal(commands.filter(c => c.kind === 'rect').length, 0);
     assert.ok(commands.some(c => c.kind === 'stroke' && c.points.length === times.length && c.color === '#1d5fd6'));
+  }
+}));
+
+test('SPL includes the exact band endpoint in hover, but loudness excludes it in both dashboards', async () => mount(async ({ render, document, window }) => {
+  const data = fixture('max_of_segments');
+  const end = data.raw.channels[0].steady_segment.segment3.end_sec;
+  const samples = times.map(time => time === 3 ? end : time);
+  data.raw.channels[0].spl_trace.times_sec = samples;
+  data.raw.channels[0].loudness.times_sec = samples;
+  data.saved.review.chart_payload[4].spl.times_sec = samples;
+  data.saved.review.chart_payload[4].loudness.times_sec = samples;
+  await render(h('div', null, current(data), historical(data)));
+  const charts = [...document.querySelectorAll('[data-dashboard-type="spl"] canvas, [data-dashboard-type="loudness"] canvas')];
+  assert.equal(charts.length, 4);
+  for (const canvas of charts) {
+    await act(async () => canvas.dispatchEvent(new window.PointerEvent('pointermove', { bubbles: true,
+      clientX: 20 + 45 + (end / 8) * 400, clientY: 100 })));
+    const tooltip = canvas.parentElement.querySelector('[role="tooltip"]').textContent;
+    assert.ok(tooltip.startsWith(`${end} s`));
+    if (canvas.closest('[data-dashboard-type]').dataset.dashboardType === 'spl') assert.match(tooltip, /第 3 段平稳段（计入统计）/);
+    else assert.match(tooltip, /非统计区（启停\/间隔\/末尾冲击）/);
   }
 }));
 

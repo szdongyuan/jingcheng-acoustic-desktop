@@ -495,10 +495,11 @@ const steadyColor = (band: SteadyChartBand) => band.status === 'ng' ? '#dc2626' 
 const steadyDuration = (band: SteadyChartBand) => `第${band.segment_index}段 ${(band.end_sec - band.start_sec).toFixed(2)}s`;
 
 export function AnalysisLines({ label, x, series, xUnit, yUnit, yBounds, logFrequency = false, selection, figureLabel, caption, viewportKey,
-  nativeSpectrum, steadyHighlight, hoverUnit, lowerLimit, upperLimit }: {
+  nativeSpectrum, steadyHighlight, hoverUnit, hoverEndInclusive = true, lowerLimit, upperLimit }: {
   label: string; x: readonly number[]; series: readonly Series[]; xUnit: string; yUnit: string; logFrequency?: boolean;
   yBounds?: Span; selection?: WindowSelection; figureLabel?: string; caption?: ReactNode; viewportKey?: string | number;
-  nativeSpectrum?: NativeSpectrumCsv | null; steadyHighlight?: SteadyHighlight; hoverUnit?: string; lowerLimit?: number; upperLimit?: number;
+  nativeSpectrum?: NativeSpectrumCsv | null; steadyHighlight?: SteadyHighlight;
+  hoverUnit?: string; hoverEndInclusive?: boolean; lowerLimit?: number; upperLimit?: number;
 }) {
   const log = logFrequency && x.every(value => value > 0);
   const axis = useMemo(() => log ? x.map(Math.log10) : x, [x, log]);
@@ -530,7 +531,7 @@ export function AnalysisLines({ label, x, series, xUnit, yUnit, yBounds, logFreq
     if (!closest) return null;
     const { index, value } = closest;
     const time = x[index];
-    const band = bands.find(band => time >= band.start_sec && time <= band.end_sec);
+    const band = bands.find(band => time >= band.start_sec && (hoverEndInclusive ? time <= band.end_sec : time < band.end_sec));
     const region = band ? `第 ${band.segment_index} 段平稳段（计入统计）`
       : !steadyHighlight || steadyHighlight.status === 'disabled' ? '全窗口统计区' : '非统计区（启停/间隔/末尾冲击）';
     return { x: axis[index], y: value, text: `${time} s · ${value} ${hoverUnit}`, region };
