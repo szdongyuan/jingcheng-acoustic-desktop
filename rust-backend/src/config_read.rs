@@ -362,7 +362,43 @@ pub fn get_consistent_recording_config_with<T, E>(
 where
     E: From<String>,
 {
-    get_consistent_config_with_hooks(conn, config_id, || Ok(()), inspect, true)
+    let (mut snapshot, inspected) =
+        get_consistent_config_with_hooks(conn, config_id, || Ok(()), inspect, true)?;
+    materialize_steady_segments(&mut snapshot["normalized"])?;
+    Ok((snapshot, inspected))
+}
+
+/// Materialize active settings only. Historical snapshots never call this.
+/// A selected physical channel can exist without its own stored settings row.
+pub fn materialize_steady_segments(config: &mut Value) -> Result<(), String> {
+    let vibration = config["vibration_view_channel_index"].as_u64();
+    let selected: std::collections::BTreeSet<_> = config["selected_channels"]
+        .as_array()
+        .ok_or("配置的选定通道无效")?
+        .iter()
+        .filter_map(Value::as_u64)
+        .filter(|index| Some(*index) != vibration)
+        .collect();
+    let channels = config["channels"]
+        .as_array_mut()
+        .ok_or("配置的通道行无效")?;
+    let mut missing = selected.clone();
+    for channel in channels.iter_mut() {
+        if let Some(index) = channel["channel_index"]
+            .as_u64()
+            .filter(|index| selected.contains(index))
+        {
+            crate::steady_segment::materialize_channel_config(channel)?;
+            missing.remove(&index);
+        }
+    }
+    for index in missing {
+        let row = Map::from_iter([("channel_index".to_owned(), json!(index))]);
+        let mut channel = crate::legacy_channel::normalize_channel(&row)?;
+        crate::steady_segment::materialize_channel_config(&mut channel)?;
+        channels.push(channel);
+    }
+    Ok(())
 }
 
 /// Read the recording configuration and its dependencies in the caller's
@@ -407,7 +443,9 @@ impl ConsistentConfigSnapshot {
     }
 
     pub fn normalize_recording(self) -> Result<Value, String> {
-        self.normalize(true, true, DashboardLayoutMode::Runtime)
+        let mut snapshot = self.normalize(true, true, DashboardLayoutMode::Runtime)?;
+        materialize_steady_segments(&mut snapshot["normalized"])?;
+        Ok(snapshot)
     }
 
     pub(crate) fn normalize_package(self) -> Result<Value, String> {

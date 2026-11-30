@@ -620,6 +620,8 @@ struct SavedCardReview {
 struct HistoryCardSummary {
     #[serde(default, deserialize_with = "card_metric_rows")]
     rows: Vec<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    steady_segment: Option<jingchen_backend::record_analysis::ChannelSteadySegmentAnalysis>,
 }
 
 fn card_metric_rows<'de, D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Vec<Value>, D::Error> {

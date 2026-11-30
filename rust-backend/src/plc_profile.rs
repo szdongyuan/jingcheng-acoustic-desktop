@@ -228,8 +228,8 @@ pub(crate) struct PublishedResult {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct ResultMetrics {
     pub(crate) stft_score: StftScore,
-    pub(crate) max_spl_db: Option<f64>,
-    pub(crate) max_loudness_sone: Option<f64>,
+    pub(crate) max_spl_db: AcousticPeak,
+    pub(crate) max_loudness_sone: AcousticPeak,
     pub(crate) vibration_rms: Option<f64>,
     pub(crate) ai_score: Option<f64>,
 }
@@ -240,6 +240,43 @@ pub(crate) enum StftScore {
     Unavailable,
     Disabled,
     Measured(f64),
+}
+
+/// Provenance for a single PLC acoustic register, before REAL encoding.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum AcousticPeak {
+    Measured(f64),
+    SegmentationFailed,
+    #[default]
+    Unavailable,
+}
+
+impl AcousticPeak {
+    pub(crate) fn reduce(channels: impl Iterator<Item = (Option<f64>, bool)>) -> Self {
+        let (mut measured, mut failed, mut unavailable) = (None, false, false);
+        for (value, segmentation_failed) in channels {
+            match value {
+                Some(value) if value.is_finite() => {
+                    measured = Some(measured.map_or(value, |old: f64| old.max(value)))
+                }
+                None if segmentation_failed => failed = true,
+                _ => unavailable = true,
+            }
+        }
+        match measured {
+            Some(peak) => Self::Measured(peak),
+            None if failed && !unavailable => Self::SegmentationFailed,
+            None => Self::Unavailable,
+        }
+    }
+
+    pub(crate) fn register_value(self, is_ng: bool) -> Option<f64> {
+        match self {
+            Self::Measured(value) => Some(value),
+            Self::SegmentationFailed if is_ng => Some(-1.0),
+            Self::SegmentationFailed | Self::Unavailable => None,
+        }
+    }
 }
 
 pub(crate) struct ResultValues {
@@ -936,6 +973,7 @@ impl PlcProtocol {
                 }
             }
         }
+        let is_ng = values.summary.outcome == "ng" && values.summary.error_code == "0";
         let real_value = |field| {
             match field {
                 Field::Score => match values.metrics.stft_score {
@@ -944,8 +982,8 @@ impl PlcProtocol {
                     StftScore::Disabled => Some(-1.0),
                     StftScore::Unavailable => None,
                 },
-                Field::Spl => values.metrics.max_spl_db,
-                Field::Loudness => values.metrics.max_loudness_sone,
+                Field::Spl => values.metrics.max_spl_db.register_value(is_ng),
+                Field::Loudness => values.metrics.max_loudness_sone.register_value(is_ng),
                 Field::Vibration => values.metrics.vibration_rms,
                 Field::AiScore => values.metrics.ai_score,
                 _ => None,
@@ -1157,7 +1195,7 @@ mod tests {
                 error_code: "0",
             },
             metrics: ResultMetrics {
-                max_spl_db: Some(65.0),
+                max_spl_db: AcousticPeak::Measured(65.0),
                 ..ResultMetrics::default()
             },
         }
@@ -1226,7 +1264,7 @@ mod tests {
         let mut io = Memory::new();
         let protocol = profile.bind(&mut io, || false).unwrap();
         let mut values = ok();
-        values.metrics.max_loudness_sone = Some(2.75);
+        values.metrics.max_loudness_sone = AcousticPeak::Measured(2.75);
         let result = protocol
             .publish(&mut io, &order(), values, || false)
             .unwrap();
@@ -1235,6 +1273,51 @@ mod tests {
             .writes
             .contains(&Operation::Bytes(120, 2.75_f32.to_be_bytes().to_vec())));
         assert_eq!(io.writes.last(), Some(&Operation::Bit(0, 1, true)));
+    }
+
+    #[test]
+    fn steady_segment_failed_outputs_are_ng_not_equipment_errors() {
+        let conn = fixture();
+        conn.execute_batch(
+            "ALTER TABLE plc_field_offset_table ADD COLUMN res_spl_offset TEXT;
+            UPDATE plc_field_offset_table SET res_loudness_offset='120',res_spl_offset='124';",
+        )
+        .unwrap();
+        let profile = Profile::load(&conn, 2).unwrap();
+        for (other, expected) in [
+            (None, ("ng", "0")),
+            (Some(Some(72.0)), ("ng", "0")),
+            (Some(None), ("error", "2")),
+        ] {
+            let mut io = Memory::new();
+            let protocol = profile.bind(&mut io, || false).unwrap();
+            let mut values = ok();
+            values.summary.outcome = "ng";
+            let peak = AcousticPeak::reduce(
+                std::iter::once((None, true)).chain(other.map(|value| (value, false))),
+            );
+            values.metrics.max_loudness_sone = peak;
+            values.metrics.max_spl_db = peak;
+            let result = protocol
+                .publish(&mut io, &order(), values, || false)
+                .unwrap();
+            assert_eq!((result.outcome, result.error_code), expected);
+            if let Some(value) = match other {
+                None => Some(-1.0_f32),
+                Some(Some(value)) => Some(value as f32),
+                _ => None,
+            } {
+                assert_eq!(io.bytes[120..124], value.to_be_bytes());
+                assert_eq!(io.bytes[124..128], value.to_be_bytes());
+            } else {
+                assert!(!io
+                    .writes
+                    .iter()
+                    .any(|write| matches!(write, Operation::Bytes(120 | 124, _))));
+            }
+            assert!(io.writes.contains(&Operation::Bit(0, 2, false)));
+            assert_eq!(io.writes.last(), Some(&Operation::Bit(0, 1, true)));
+        }
     }
 
     #[test]

@@ -15,8 +15,8 @@ use super::{
     acoustic_weighting, check_cancelled, fft_size, fft_weighting, finish_channel, loudness_input,
     project_pressure_trace, spl_time_constant, stft_color_scale, stft_hop, stft_parameters,
     weighted_leq, AnalysisError, ChannelAnalysis, ChannelContext, ChannelRole, DspEngine,
-    JudgmentCheck, MeasuredChannel, VibrationPayload, WavStream, WaveformPoint, SPL_POINTS,
-    STFT_TIME_BINS, WAVEFORM_POINTS,
+    JudgmentCheck, MeasuredChannel, SegmentSelection, VibrationPayload, WavStream, WaveformPoint,
+    SPL_POINTS, STFT_TIME_BINS, WAVEFORM_POINTS,
 };
 
 // One octave calculation retains the lane plus a reflected FFT-independent
@@ -178,12 +178,31 @@ pub(super) fn analyze(
     dsp: &mut DspEngine,
     input: (u16, Range<u64>, Option<&OfflineSource>),
     context: ChannelContext<'_>,
-    loudness: Result<Option<loudness_input::Measurement>, AnalysisError>,
+    loudness_budget: &mut loudness_input::ScanBudget,
     load_reference: impl FnOnce(&serde_json::Value) -> Result<Vec<f64>, AnalysisError>,
     cancelled: &impl Fn() -> bool,
 ) -> Result<(ChannelAnalysis, Vec<JudgmentCheck>), AnalysisError> {
     let bank = OctaveFilterBank::new(f64::from(context.sample_rate)).ok();
-    let measurements = measure(wav, input, &context, dsp, bank.as_ref(), cancelled)?;
+    let (column, window, _) = &input;
+    let selection = detect(wav, *column, window, &context, cancelled)?;
+    let loudness = loudness_budget.read(
+        wav,
+        *column,
+        &context,
+        window.clone(),
+        &selection,
+        cancelled,
+    );
+    let mut measurements = measure(
+        wav,
+        input,
+        &context,
+        &selection,
+        dsp,
+        bank.as_ref(),
+        cancelled,
+    )?;
+    measurements.selection = selection;
     finish_channel(
         dsp,
         context,
@@ -195,10 +214,103 @@ pub(super) fn analyze(
     )
 }
 
+pub(super) fn detect(
+    wav: &mut WavStream<impl Read + Seek>,
+    column: u16,
+    window: &Range<u64>,
+    context: &ChannelContext<'_>,
+    cancelled: &impl Fn() -> bool,
+) -> Result<SegmentSelection, AnalysisError> {
+    SegmentSelection::detect(context, |config| {
+        let mut extractor =
+            match crate::steady_segment::FrameFeatureExtractor::new(context.sample_rate) {
+                Ok(extractor) => extractor,
+                Err(error) => return Ok(Err(error)),
+            };
+        wav.seek_frame(window.start)?;
+        let mut buffer = [0.0; DECODE_BLOCK];
+        while wav.frames_read() < window.end {
+            check_cancelled(cancelled)?;
+            let wanted = (window.end - wav.frames_read()).min(DECODE_BLOCK as u64) as usize;
+            let count = wav.read_channel(column, &mut buffer[..wanted])?;
+            if count == 0 {
+                return Err(AnalysisError::Unavailable("WAV 在配置的分析窗口内提前结束"));
+            }
+            if let Err(error) = extractor.push(&buffer[..count]) {
+                return Ok(Err(error));
+            }
+        }
+        let start = usize::try_from(window.start)
+            .map_err(|_| AnalysisError::Unavailable("分析偏移超出范围"))?;
+        let selection = extractor.finish(config, start);
+        check_cancelled(cancelled)?;
+        Ok(selection)
+    })
+}
+
+pub(super) fn measure_steady_leq(
+    wav: &mut WavStream<impl Read + Seek>,
+    lane: &offline_dsp::Lane,
+    offline: Option<&OfflineSource>,
+    weighting: &str,
+    ranges: &[Range<usize>; 2],
+    warnings: &mut Vec<String>,
+    cancelled: &impl Fn() -> bool,
+) -> Result<[Option<f64>; 2], AnalysisError> {
+    let mut result = [None; 2];
+    for (bounds, leq) in ranges.iter().zip(&mut result) {
+        let slice = super::steady_lane(lane, bounds);
+        let rate = f64::from(slice.info.sample_rate);
+        if weighting == "Z" {
+            let mut energy = Energy::default();
+            let mut buffer = [0.0; DECODE_BLOCK];
+            wav.seek_frame(slice.frames.start)?;
+            while wav.frames_read() < slice.frames.end {
+                check_cancelled(cancelled)?;
+                let wanted =
+                    (slice.frames.end - wav.frames_read()).min(DECODE_BLOCK as u64) as usize;
+                let count = wav.read_channel(slice.column, &mut buffer[..wanted])?;
+                if count == 0 {
+                    return Err(AnalysisError::Unavailable("WAV 在配置的分析窗口内提前结束"));
+                }
+                let samples = &mut buffer[..count];
+                for sample in &mut *samples {
+                    *sample *= slice.gain;
+                }
+                energy.extend(samples);
+            }
+            *leq = dsp_result(
+                energy.leq(slice.frames.end - slice.frames.start),
+                "等效声压级",
+                warnings,
+            )?;
+        } else if let Some(source) = offline {
+            *leq = offline_result(
+                source.weighted_leq(&slice, weighting, cancelled),
+                "等效声压级",
+                warnings,
+            )?;
+        } else if weighted_leq::supported_frames(slice.frames.end - slice.frames.start).is_some() {
+            let mut samples = super::read_mono_window(wav, slice.column, slice.frames, cancelled)?;
+            for sample in &mut samples {
+                *sample *= slice.gain;
+                if !sample.is_finite() {
+                    return Err(AnalysisError::Unavailable("校准后的样本无法计算"));
+                }
+            }
+            *leq = super::slice_leq(&samples, rate, weighting, None, warnings, cancelled)?;
+        } else {
+            warnings.push(format!("{weighting} 计权等效声压级超出平稳段频域计算容量"));
+        }
+    }
+    Ok(result)
+}
+
 fn measure(
     wav: &mut WavStream<impl Read + Seek>,
     (column, window, offline): (u16, Range<u64>, Option<&OfflineSource>),
     context: &ChannelContext<'_>,
+    selection: &SegmentSelection,
     dsp: &mut DspEngine,
     octave_bank: Option<&OctaveFilterBank>,
     cancelled: &impl Fn() -> bool,
@@ -236,7 +348,8 @@ fn measure(
     };
     let mut spl_times = Vec::new();
     let mut spl_levels = Vec::new();
-    let mut energy = (sound && weighting == "Z").then(Energy::default);
+    let ranges = selection.ranges();
+    let mut energy = (sound && selection.full_window() && weighting == "Z").then(Energy::default);
     let mut vibration_streams = if vibration {
         Some(VibrationStreams::new(
             frames,
@@ -253,7 +366,7 @@ fn measure(
     if !octave {
         warnings.push("倍频程整窗滤波超出计算容量或采样率无效".into());
     }
-    let weighted_average = sound && weighting != "Z";
+    let weighted_average = sound && selection.full_window() && weighting != "Z";
     let weighted_in_process =
         offline.is_none() && weighted_average && weighted_leq::supported_frames(frames).is_some();
     if offline.is_none() && weighted_average && !weighted_in_process {
@@ -315,6 +428,7 @@ fn measure(
             let result = detector.extend(
                 block,
                 |position, level| {
+                    measured.steady_spl.observe(&ranges, position, level);
                     spl_times.push(position as f64 / rate);
                     spl_levels.push(level);
                 },
@@ -325,6 +439,7 @@ fn measure(
                 spl = None;
                 spl_times.clear();
                 spl_levels.clear();
+                measured.steady_spl.extrema = [None; 2];
             }
         }
         if let Some(streams) = &mut vibration_streams {
@@ -361,6 +476,10 @@ fn measure(
         source_channel: context.index,
         gain,
     };
+    if let Some(ranges) = &ranges {
+        measured.steady_spl.leq =
+            measure_steady_leq(wav, &lane, offline, weighting, ranges, warnings, cancelled)?;
+    }
     measured.spl_average = if let Some(energy) = energy {
         dsp_result(energy.leq(frames), "等效声压级", warnings)?
     } else if let Some(offline) = offline.filter(|_| weighted_average) {

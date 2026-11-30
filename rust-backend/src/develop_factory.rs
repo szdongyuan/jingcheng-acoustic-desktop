@@ -1625,6 +1625,8 @@ mod tests {
              ALTER TABLE channel_config_table ADD stft_score_enabled INTEGER NOT NULL DEFAULT 0;
              ALTER TABLE channel_config_table ADD spl_average_lower_enabled INTEGER NOT NULL DEFAULT 1;
              ALTER TABLE channel_config_table ADD spl_average_lower_limit REAL NOT NULL DEFAULT 40.0;
+             ALTER TABLE channel_config_table ADD steady_segment_config_json TEXT;
+             UPDATE channel_config_table SET steady_segment_config_json='{\"enabled\":false}';
              UPDATE managed_audio_input_table SET calibration_json=json_set(calibration_json,
                  '$.channels[0].correction_db', 94.0, '$.channels[1].correction_db', 94.0);
              ALTER TABLE test_config_ai_binding_table ADD enabled INTEGER;

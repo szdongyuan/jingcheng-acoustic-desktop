@@ -8,8 +8,8 @@ use crate::dsp::Spectrum;
 use crate::legacy_channel::float_value;
 use crate::limit_judgment::{self, GoldenMode, LimitTable, Metric, ReferenceBins};
 
-use super::golden;
-use super::loudness_input::{configured_unit, LoudnessStatistics};
+use super::loudness_input::{configured_unit, LoudnessStatistics, Measurement};
+use super::{golden, AggregationMode, SegmentSelection, SteadySpl};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -38,6 +38,15 @@ pub enum JudgmentMetric {
     Loudness,
     LoudnessAverage,
     Ai,
+    SteadySegment,
+    SplSegment3,
+    SplSegment4,
+    SplAverageSegment3,
+    SplAverageSegment4,
+    LoudnessSegment3,
+    LoudnessSegment4,
+    LoudnessAverageSegment3,
+    LoudnessAverageSegment4,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -103,9 +112,25 @@ impl RecordJudgment {
         })
     }
 
+    pub fn has_steady_segment_failure(&self) -> bool {
+        Self::steady_segment_failed(&self.checks)
+    }
+
+    fn steady_segment_failed(checks: &[JudgmentCheck]) -> bool {
+        checks.iter().any(|check| {
+            check.metric == JudgmentMetric::SteadySegment && check.status == CheckStatus::Ng
+        })
+    }
+
     fn status_for(checks: &[JudgmentCheck]) -> JudgmentStatus {
         if checks.is_empty() {
             JudgmentStatus::NotConfigured
+        } else if checks.iter().any(|check| {
+            check.metric == JudgmentMetric::Ai && check.status == CheckStatus::Unavailable
+        }) {
+            JudgmentStatus::Unavailable
+        } else if Self::steady_segment_failed(checks) {
+            JudgmentStatus::Ng
         } else if checks
             .iter()
             .any(|check| check.status == CheckStatus::Unavailable)
@@ -127,7 +152,7 @@ pub(super) struct ChannelMeasurements<'a> {
     pub octave: Option<&'a Spectrum>,
     pub fft_golden: Option<&'a Spectrum>,
     pub octave_golden: Option<&'a Spectrum>,
-    pub loudness: Option<LoudnessStatistics>,
+    pub loudness: Option<&'a Measurement>,
 }
 
 type Outcome = Result<Option<String>, String>;
@@ -136,33 +161,36 @@ type Outcome = Result<Option<String>, String>;
 /// DSP. The full parser still owns limit validity and automatic outcomes.
 #[cfg(windows)]
 pub(super) fn has_supported_limit_candidate(config: &Value) -> bool {
-    config["channels"].as_array().is_some_and(|channels| {
-        channels.iter().any(|channel| {
-            [
-                "spl_lower_enabled",
-                "spl_upper_enabled",
-                "spl_average_lower_enabled",
-                "spl_average_upper_enabled",
-                "loudness_lower_enabled",
-                "loudness_upper_enabled",
-                "loudness_average_lower_enabled",
-                "loudness_average_upper_enabled",
-            ]
-            .iter()
-            .any(|key| channel[*key].as_bool() == Some(true))
-                || ["fft_band_limits", "oct_band_limits"].iter().any(|key| {
-                    channel[*key]
-                        .as_array()
-                        .is_some_and(|limits| !limits.is_empty())
-                })
+    super::has_steady_segment_candidate(config)
+        || config["channels"].as_array().is_some_and(|channels| {
+            channels.iter().any(|channel| {
+                [
+                    "spl_lower_enabled",
+                    "spl_upper_enabled",
+                    "spl_average_lower_enabled",
+                    "spl_average_upper_enabled",
+                    "loudness_lower_enabled",
+                    "loudness_upper_enabled",
+                    "loudness_average_lower_enabled",
+                    "loudness_average_upper_enabled",
+                ]
+                .iter()
+                .any(|key| channel[*key].as_bool() == Some(true))
+                    || ["fft_band_limits", "oct_band_limits"].iter().any(|key| {
+                        channel[*key]
+                            .as_array()
+                            .is_some_and(|limits| !limits.is_empty())
+                    })
+            })
         })
-    })
 }
 
 pub(super) fn evaluate_channel(
     source_channel: u16,
     config: Option<&Value>,
     measurements: ChannelMeasurements<'_>,
+    selection: &SegmentSelection,
+    steady_spl: &SteadySpl,
     reference_db: f64,
 ) -> Vec<JudgmentCheck> {
     let Some(config) = config else {
@@ -172,22 +200,6 @@ pub(super) fn evaluate_channel(
     };
 
     let checks = [
-        (
-            JudgmentMetric::Spl,
-            scalar(config, "spl", |limits| {
-                compare_scalar(limits, measurements.spl_trace, measurements.calibrated)
-            }),
-        ),
-        (
-            JudgmentMetric::SplAverage,
-            scalar(config, "spl_average", |limits| {
-                compare_scalar(
-                    limits,
-                    Some(measurements.spl_average.as_slice()),
-                    measurements.calibrated,
-                )
-            }),
-        ),
         (
             JudgmentMetric::Fft,
             spectral(
@@ -212,35 +224,140 @@ pub(super) fn evaluate_channel(
                 Metric::Octave,
             ),
         ),
-        (
-            JudgmentMetric::Loudness,
-            scalar(config, "loudness", |limits| {
-                compare_loudness(limits, config, &measurements, false)
-            }),
-        ),
-        (
-            JudgmentMetric::LoudnessAverage,
-            scalar(config, "loudness_average", |limits| {
-                compare_loudness(limits, config, &measurements, true)
-            }),
-        ),
     ];
-    checks
-        .into_iter()
-        .filter_map(|(metric, verdict)| {
-            let (status, detail) = match verdict? {
+    let mut result = Vec::new();
+    let mut push = |metric, verdict: Option<Outcome>| {
+        if let Some(verdict) = verdict {
+            let (status, detail) = match verdict {
                 Ok(None) => (CheckStatus::Ok, None),
                 Ok(Some(detail)) => (CheckStatus::Ng, Some(detail)),
                 Err(detail) => (CheckStatus::Unavailable, Some(detail)),
             };
-            Some(JudgmentCheck {
+            result.push(JudgmentCheck {
                 source_channel: Some(source_channel),
                 metric,
                 status,
                 detail,
-            })
-        })
-        .collect()
+            });
+        }
+    };
+    use JudgmentMetric::*;
+    let unit = configured_unit(Some(config));
+    let failed = if let SegmentSelection::Enabled(_, Err(reason)) = selection {
+        push(SteadySegment, Some(Ok(Some(reason.to_string()))));
+        true
+    } else {
+        false
+    };
+    let mut scalars = |settings: &Value,
+                       metrics: [JudgmentMetric; 4],
+                       spl: Option<&[f64]>,
+                       leq: &[f64],
+                       loudness: Option<LoudnessStatistics>,
+                       average: Option<[f64; 2]>| {
+        for (i, (metric, key)) in metrics
+            .into_iter()
+            .zip(["spl", "spl_average", "loudness", "loudness_average"])
+            .enumerate()
+        {
+            let verdict = if failed
+                && ["lower", "upper"]
+                    .iter()
+                    .any(|side| settings[format!("{key}_{side}_enabled")] == true)
+            {
+                Some(Ok(Some("4段平稳段分段失败".into())))
+            } else {
+                scalar(settings, key, |limits| match i {
+                    0 => compare_scalar(limits, spl, measurements.calibrated),
+                    1 => compare_scalar(limits, Some(leq), measurements.calibrated),
+                    2 => compare_loudness(
+                        limits,
+                        unit,
+                        measurements.calibrated,
+                        loudness.map(|stats| [stats.min_sone, stats.max_sone]),
+                    ),
+                    _ => compare_loudness(limits, unit, measurements.calibrated, average),
+                })
+            };
+            push(metric, verdict);
+        }
+    };
+    let segments = measurements
+        .loudness
+        .map_or([None; 2], |loudness| loudness.segments);
+    match selection {
+        SegmentSelection::Enabled(steady, _)
+            if steady.aggregation_mode == AggregationMode::SeparateSegments =>
+        {
+            for (i, (limits, metrics)) in [
+                (
+                    &steady.segment3_limits,
+                    [
+                        SplSegment3,
+                        SplAverageSegment3,
+                        LoudnessSegment3,
+                        LoudnessAverageSegment3,
+                    ],
+                ),
+                (
+                    &steady.segment4_limits,
+                    [
+                        SplSegment4,
+                        SplAverageSegment4,
+                        LoudnessSegment4,
+                        LoudnessAverageSegment4,
+                    ],
+                ),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let limits = serde_json::to_value(limits).expect("validated finite segment limits");
+                scalars(
+                    &limits,
+                    metrics,
+                    steady_spl.extrema[i]
+                        .as_ref()
+                        .map(|bounds| bounds.as_slice()),
+                    steady_spl.leq[i].as_slice(),
+                    segments[i],
+                    segments[i].map(|stats| [stats.average_sone; 2]),
+                );
+            }
+        }
+        _ => {
+            let headline = measurements
+                .loudness
+                .and_then(|loudness| loudness.statistics);
+            let mut average = headline.map(|stats| [stats.average_sone; 2]);
+            let mut leq = measurements.spl_average.map(|leq| [leq; 2]);
+            if matches!(selection, SegmentSelection::Enabled(steady, Ok(_)) if steady.aggregation_mode == AggregationMode::MaxOfSegments)
+            {
+                leq = steady_spl.leq[0]
+                    .zip(steady_spl.leq[1])
+                    .map(|(a, b)| [a.min(b), a.max(b)]);
+                average = segments[0].zip(segments[1]).map(|(a, b)| {
+                    [
+                        a.average_sone.min(b.average_sone),
+                        a.average_sone.max(b.average_sone),
+                    ]
+                });
+            }
+            scalars(
+                config,
+                [Spl, SplAverage, Loudness, LoudnessAverage],
+                measurements.spl_trace,
+                leq.as_ref().map_or(&[], |bounds| bounds.as_slice()),
+                headline,
+                average,
+            );
+        }
+    }
+    for (metric, verdict) in checks {
+        push(metric, verdict);
+    }
+    result.sort_by_key(|check| check.metric as u8);
+    result
 }
 
 struct Bounds {
@@ -315,14 +432,14 @@ fn compare_scalar(limits: Bounds, samples: Option<&[f64]>, calibrated: bool) -> 
 
 fn compare_loudness(
     limits: Bounds,
-    config: &Value,
-    measurements: &ChannelMeasurements<'_>,
-    average: bool,
+    unit: Option<crate::loudness_units::LoudnessUnit>,
+    calibrated: bool,
+    extrema: Option<[f64; 2]>,
 ) -> Outcome {
-    if !measurements.calibrated {
+    if !calibrated {
         return Err("缺少有效的麦克风校准值，无法比较响度限值".into());
     }
-    let unit = configured_unit(Some(config)).ok_or("响度限值单位无效")?;
+    let unit = unit.ok_or("响度限值单位无效")?;
     let convert = |bound: Option<f64>| {
         bound
             .map(|bound| unit.to_sone(bound).ok_or("响度限值无法换算成 sone"))
@@ -330,12 +447,7 @@ fn compare_loudness(
     };
     let lower = convert(limits.lower)?;
     let upper = convert(limits.upper)?;
-    let stats = measurements.loudness.ok_or("没有可评估的响度值")?;
-    let (minimum, maximum) = if average {
-        (stats.average_sone, stats.average_sone)
-    } else {
-        (stats.min_sone, stats.max_sone)
-    };
+    let [minimum, maximum] = extrema.ok_or("没有可评估的响度值")?;
     if let Some(bound) = lower.filter(|&bound| minimum < bound) {
         return Ok(Some(format!(
             "响度 {minimum:.2} sone 低于下限 {bound:.2} sone"

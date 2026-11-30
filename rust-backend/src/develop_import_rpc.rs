@@ -144,6 +144,7 @@ impl ImportSession {
         {
             config["selected_channels"] = json!([]);
         }
+        jingchen_backend::config_read::materialize_steady_segments(&mut config).map_err(invalid)?;
         let config_name = config["config_name"]
             .as_str()
             .filter(|name| !name.trim().is_empty())
@@ -742,6 +743,78 @@ pub(crate) mod tests {
             })
             .unwrap();
         serde_json::from_str(&text).unwrap()
+    }
+
+    #[test]
+    fn steady_segment_import_projects_only_ng_with_unverified_golden() {
+        use crate::develop_analysis_store::{AnalysisStore, InitialAttempt};
+        use jingchen_backend::record_analysis::JudgmentStatus;
+        for enabled in [false, true] {
+            let fixture = fixture();
+            let conn = Connection::open(&fixture.config).unwrap();
+            conn.execute_batch(
+                "ALTER TABLE channel_config_table ADD COLUMN steady_segment_config_json TEXT;
+                ALTER TABLE channel_config_table ADD COLUMN fft_golden_mode TEXT;
+                ALTER TABLE channel_config_table ADD COLUMN fft_band_limits TEXT;
+                UPDATE channel_config_table SET fft_golden_mode='delta';",
+            )
+            .unwrap();
+            conn.execute("UPDATE channel_config_table SET fft_band_limits=?1,steady_segment_config_json=?2", [
+                json!([{"kind":"upper","points":[{"freq":100.0,"limit":60.0},{"freq":3000.0,"limit":60.0}]}]).to_string(),
+                json!({"enabled":enabled}).to_string(),
+            ]).unwrap();
+            fixture.write_calibration_comment(PYTHON_DEVELOP_COMMENT);
+            let editor = ImportSession::default();
+            let view = fixture.open_selection(&editor);
+            let mut request = save_request(&view);
+            request["request"]["use_calibration"] = json!(true);
+            request["request"]["assignments"] = json!([
+                {"kind":"config","wav_channel":0,"config_channel":7},{"kind":"chart","wav_channel":1}
+            ]);
+            editor
+                .save(&fixture.run, 7, &request, &|| false, || Ok(()))
+                .unwrap();
+            let (run_id, audio_id) = (
+                view["run_id"].as_str().unwrap(),
+                view["audio_id"].as_str().unwrap(),
+            );
+            let audio = AnalysisStore::new(&fixture.run)
+                .registered_imported_audio(run_id, audio_id)
+                .unwrap();
+            let envelope = serde_json::from_str(audio.frozen_inputs().0).unwrap();
+            let attempt = InitialAttempt {
+                attempt_id: new_uuid().unwrap(),
+                audio,
+                queued_at: std::time::SystemTime::now(),
+            };
+            let mut source =
+                crate::develop_import_analysis::open(&fixture.run, run_id, audio_id, &|| false)
+                    .unwrap();
+            let measured = source.analyze(&|| false).unwrap();
+            assert_eq!(measured.unverified_golden_channels, [7]);
+            assert_eq!(
+                measured.analysis.judgment.status,
+                if enabled {
+                    JudgmentStatus::Ng
+                } else {
+                    JudgmentStatus::Unavailable
+                }
+            );
+            let projected = crate::develop_analysis_result::project_imported_with_ai(
+                measured, &attempt, &envelope, None,
+            )
+            .unwrap();
+            if enabled {
+                let projected = projected.unwrap();
+                assert_eq!(projected.judgment, "FAIL");
+                assert_eq!(
+                    projected.result["summary_payload"]["steady_segment"]["status"],
+                    "failed"
+                );
+            } else {
+                assert!(projected.is_none());
+            }
+        }
     }
 
     #[test]

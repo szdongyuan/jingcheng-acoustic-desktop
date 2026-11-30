@@ -159,6 +159,7 @@ impl CapturePlan {
         {
             return Err(invalid("配置与受管输入身份不一致"));
         }
+        jingchen_backend::config_read::materialize_steady_segments(&mut config).map_err(invalid)?;
         freeze_channel_order(&mut config, &columns)?;
         let start = config["analysis_window_offset_ms"]
             .as_u64()
@@ -654,6 +655,22 @@ mod tests {
             plan.calibration_snapshot["channels"][2],
             json!([2, true, 3, 1.5])
         );
+    }
+
+    #[test]
+    fn steady_segment_capture_freezes_channels_without_rows_and_rejects_text_null() {
+        let (mut raw, hardware) = inputs();
+        raw["channels"] = json!([{"channel_index":0,"steady_segment_config_json":null}]);
+        let plan =
+            CapturePlan::freeze(raw.clone(), 1, hardware.clone(), &Value::Null, None).unwrap();
+        for row in plan.config_snapshot["config"]["channels"]
+            .as_array()
+            .unwrap()
+        {
+            assert_eq!(row["steady_segment_config"]["enabled"], true);
+        }
+        raw["channels"][0]["steady_segment_config_json"] = json!("null");
+        assert!(CapturePlan::freeze(raw, 1, hardware, &Value::Null, None).is_err());
     }
 
     #[test]

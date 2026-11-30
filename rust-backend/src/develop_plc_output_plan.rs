@@ -200,8 +200,8 @@ pub(crate) enum Verdict {
 pub(crate) struct OutputValues {
     pub(crate) sn: Option<String>,
     pub(crate) score: Option<f64>,
-    pub(crate) spl: Option<f64>,
-    pub(crate) loudness: Option<f64>,
+    pub(crate) spl: crate::plc_profile::AcousticPeak,
+    pub(crate) loudness: crate::plc_profile::AcousticPeak,
     pub(crate) vibration: Option<f64>,
     pub(crate) ai_score: Option<f64>,
 }
@@ -575,10 +575,13 @@ impl FrozenPlcOutput {
             self.bit_write(Field::Result, verdict == Verdict::Pass)
                 .ok_or("PLC 结果位缺失")?,
         );
+        let peak = |value: crate::plc_profile::AcousticPeak| {
+            value.register_value(verdict == Verdict::Fail)
+        };
         for (field, value) in [
             (Field::Score, values.score),
-            (Field::Spl, values.spl),
-            (Field::Loudness, values.loudness),
+            (Field::Spl, peak(values.spl)),
+            (Field::Loudness, peak(values.loudness)),
             (Field::Vibration, values.vibration),
             (Field::AiScore, values.ai_score),
         ] {
@@ -895,6 +898,7 @@ fn string_write(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::plc_profile::AcousticPeak;
     use std::collections::BTreeMap;
 
     use rusqlite::Connection;
@@ -946,8 +950,8 @@ mod tests {
         OutputValues {
             sn: Some("SN-1".into()),
             score: Some(90.5),
-            spl: Some(70.0),
-            loudness: Some(1.5),
+            spl: AcousticPeak::Measured(70.0),
+            loudness: AcousticPeak::Measured(1.5),
             vibration: Some(-0.0),
             ai_score: Some(99.25),
         }
@@ -1319,21 +1323,71 @@ mod tests {
     }
 
     #[test]
+    fn steady_segment_failed_writes_both_real_sentinels_and_finishes_ng() {
+        let plan = load(&fixture(), contract()).unwrap();
+        let mut data = values();
+        data.spl = AcousticPeak::SegmentationFailed;
+        data.loudness = AcousticPeak::SegmentationFailed;
+        let writes = plan.completion(Verdict::Fail, &data).unwrap();
+        assert!(plan.completion(Verdict::Pass, &data).is_err());
+        for field in [Field::Spl, Field::Loudness] {
+            assert!(writes.iter().any(
+                |write| matches!(write, S7Write::Real32 {field: output, big_endian, ..}
+                if *output == field && *big_endian == (-1.0_f32).to_be_bytes())
+            ));
+        }
+        assert!(matches!(
+            writes[0],
+            S7Write::Int16 {
+                field: Field::Error,
+                big_endian: [0, 0],
+                ..
+            }
+        ));
+        assert!(matches!(
+            writes[2],
+            S7Write::Bit {
+                field: Field::Result,
+                value: false,
+                ..
+            }
+        ));
+        assert!(matches!(
+            writes[writes.len() - 2],
+            S7Write::Bit {
+                field: Field::Finish,
+                value: true,
+                ..
+            }
+        ));
+        assert!(matches!(
+            writes.last(),
+            Some(S7Write::Bit {
+                field: Field::Testing,
+                value: false,
+                ..
+            })
+        ));
+        data.loudness = AcousticPeak::Unavailable;
+        assert!(plan.completion(Verdict::Fail, &data).is_err());
+    }
+
+    #[test]
     fn missing_or_unrepresentable_values_never_generate_a_sequence() {
         let plan = load(&fixture(), contract()).unwrap();
         let mut data = values();
-        data.spl = None;
+        data.spl = AcousticPeak::Unavailable;
         assert!(plan.completion(Verdict::Pass, &data).is_err());
         assert!(plan
             .completion(Verdict::Error(NonZeroU16::new(1).unwrap()), &data)
             .is_err());
-        data.spl = Some(f64::NAN);
+        data.spl = AcousticPeak::Measured(f64::NAN);
         assert!(plan.completion(Verdict::Pass, &data).is_err());
-        data.spl = Some(f64::INFINITY);
+        data.spl = AcousticPeak::Measured(f64::INFINITY);
         assert!(plan.completion(Verdict::Pass, &data).is_err());
-        data.spl = Some(f64::MIN_POSITIVE);
+        data.spl = AcousticPeak::Measured(f64::MIN_POSITIVE);
         assert!(plan.completion(Verdict::Pass, &data).is_err());
-        data.spl = Some(70.0);
+        data.spl = AcousticPeak::Measured(70.0);
         data.sn = None;
         assert!(plan.completion(Verdict::Pass, &data).is_err());
         data.sn = Some("0123456789abcdef".into());

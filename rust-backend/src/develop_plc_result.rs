@@ -13,6 +13,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use jingchen_backend::record_analysis::SteadySegmentStatus;
 use rusqlite::{params, OptionalExtension};
 use serde::{
     de::{Error as _, MapAccess, SeqAccess, Visitor},
@@ -30,6 +31,7 @@ use crate::{
     develop_run_history::{open_read_only, schema_version},
     develop_run_judgment::{develop_uuid, read_saved_result, VerifiedSavedResult},
     develop_station_plan::StationRunPlan,
+    plc_profile::AcousticPeak,
 };
 
 type Result<T> = std::result::Result<T, (&'static str, String)>;
@@ -37,7 +39,8 @@ const MAX_ARTIFACT_BYTES: u64 = 12 * 1024 * 1024;
 const MAX_REFERENCE_BYTES: i64 = 16 * 1024;
 const MAX_CHANNELS: usize = 256;
 const MAX_SUMMARY_ROWS: usize = 64;
-const MAX_JUDGMENT_CHECKS: usize = MAX_CHANNELS * 6 + 1;
+// Eight independent segment limits, two spectral limits, and one detector check per lane.
+const MAX_JUDGMENT_CHECKS: usize = MAX_CHANNELS * 11 + 1;
 const DB_WINDOW: Duration = Duration::from_secs(2);
 
 /// This owns the native recording and result attachment pins; it is evidence,
@@ -421,6 +424,15 @@ struct ChannelResult {
     spl_max_db: Option<f64>,
     #[serde(default)]
     loudness_max_sone: Option<f64>,
+    #[serde(default)]
+    calibrated: Option<bool>,
+    #[serde(default)]
+    steady_segment: Option<ChannelSteady>,
+}
+
+#[derive(Deserialize)]
+struct ChannelSteady {
+    status: SteadySegmentStatus,
 }
 
 #[derive(Default, Deserialize)]
@@ -683,27 +695,40 @@ fn extract_metrics(
         .copied()
         .filter(|index| vibration != Some(u64::from(*index)))
         .collect::<BTreeSet<_>>();
-    let mut spl: Option<f64> = None;
-    let mut loudness: Option<f64> = None;
-    for channel in &result.judgment_payload.channel_results.0 {
+    let channels = &result.judgment_payload.channel_results.0;
+    for channel in channels {
         if !expected_sound.remove(&channel.channel_index) {
             return Err(invalid("分析通道与原录音不一致"));
         }
-        for (value, output) in [
-            (channel.spl_max_db, &mut spl),
-            (channel.loudness_max_sone, &mut loudness),
-        ] {
-            if let Some(value) = value {
-                if !value.is_finite() {
-                    return Err(invalid("分析指标不是有限数"));
-                }
-                *output = Some(output.map_or(value, |old| old.max(value)));
-            }
+        if [channel.spl_max_db, channel.loudness_max_sone]
+            .into_iter()
+            .flatten()
+            .any(|value| !value.is_finite())
+        {
+            return Err(invalid("分析指标不是有限数"));
         }
     }
     if !expected_sound.is_empty() {
         return Err(invalid("分析缺少原声学通道"));
     }
+    // Older artifacts did not serialize the calibration flag. Preserve their
+    // scalar behavior and treat absent legacy measurements as unavailable.
+    let acoustic = channels
+        .iter()
+        .filter(|channel| channel.calibrated != Some(false));
+    let failed = |channel: &ChannelResult| {
+        channel
+            .steady_segment
+            .as_ref()
+            .is_some_and(|steady| steady.status == SteadySegmentStatus::Failed)
+    };
+    let spl = AcousticPeak::reduce(
+        acoustic
+            .clone()
+            .map(|channel| (channel.spl_max_db, failed(channel))),
+    );
+    let loudness =
+        AcousticPeak::reduce(acoustic.map(|channel| (channel.loudness_max_sone, failed(channel))));
     let mut previous_position = None;
     let mut chart_score = None;
     let mut vibration_rms: Option<f64> = None;
@@ -861,8 +886,8 @@ mod tests {
             extract_metrics(&result, &[0, 1, 2], Some(2), Some("SN-1".into()), None).unwrap();
         assert_eq!(values.sn.as_deref(), Some("SN-1"));
         assert_eq!(values.score, Some(88.5));
-        assert_eq!(values.spl, Some(75.0));
-        assert_eq!(values.loudness, Some(2.5));
+        assert_eq!(values.spl, AcousticPeak::Measured(75.0));
+        assert_eq!(values.loudness, AcousticPeak::Measured(2.5));
         assert_eq!(values.vibration, Some(0.25));
         assert_eq!(values.ai_score, None);
 
@@ -879,8 +904,58 @@ mod tests {
         missing["chart_payload"]["2"]["vibration"]["overall_rms"] = Value::Null;
         let missing: NativeResult = serde_json::from_value(missing).unwrap();
         let values = extract_metrics(&missing, &[0, 1, 2], Some(2), None, None).unwrap();
-        assert!(values.score.is_none() && values.spl.is_none() && values.loudness.is_none());
+        assert!(values.score.is_none());
+        assert_eq!(values.spl, AcousticPeak::Unavailable);
+        assert_eq!(values.loudness, AcousticPeak::Unavailable);
         assert!(values.vibration.is_none() && values.ai_score.is_none() && values.sn.is_none());
+    }
+
+    #[test]
+    fn steady_segment_plc_provenance_is_reduced_per_register() {
+        let mut artifact = result_json();
+        let channels = &mut artifact["judgment_payload"]["channel_results"];
+        channels[0] =
+            json!({"channel_index":0,"calibrated":true,"steady_segment":{"status":"failed"}});
+        let failed = channels.clone();
+        let mut only_failed = artifact.clone();
+        only_failed["judgment_payload"]["channel_results"] = json!([failed[0]]);
+        only_failed["chart_payload"]
+            .as_object_mut()
+            .unwrap()
+            .remove("1");
+        let single: NativeResult = serde_json::from_value(only_failed).unwrap();
+        let values = extract_metrics(&single, &[0, 2], Some(2), None, None).unwrap();
+        assert_eq!(
+            (values.spl, values.loudness),
+            (
+                AcousticPeak::SegmentationFailed,
+                AcousticPeak::SegmentationFailed
+            )
+        );
+
+        artifact["chart_payload"]["1"]["spl"] = json!({"values_db":[170.0]});
+        artifact["chart_payload"]["1"]["loudness"] = json!({"values":[90.0]});
+        let mixed = |artifact: &Value| {
+            let result: NativeResult = serde_json::from_value(artifact.clone()).unwrap();
+            extract_metrics(&result, &[0, 1, 2], Some(2), None, None).unwrap()
+        };
+        let measured = mixed(&artifact);
+        assert_eq!(
+            (measured.spl, measured.loudness),
+            (AcousticPeak::Measured(75.0), AcousticPeak::Measured(1.0))
+        );
+        artifact["judgment_payload"]["channel_results"][1]["loudness_max_sone"] = Value::Null;
+        let split = mixed(&artifact);
+        assert_eq!(
+            (split.spl, split.loudness),
+            (AcousticPeak::Measured(75.0), AcousticPeak::Unavailable)
+        );
+        artifact["judgment_payload"]["channel_results"][1]["spl_max_db"] = Value::Null;
+        let missing = mixed(&artifact);
+        assert_eq!(
+            (missing.spl, missing.loudness),
+            (AcousticPeak::Unavailable, AcousticPeak::Unavailable)
+        );
     }
 
     #[test]
@@ -978,8 +1053,8 @@ mod tests {
         let mut values = OutputValues {
             sn: Some("SN-1".into()),
             score: None,
-            spl: Some(68.0),
-            loudness: Some(2.1),
+            spl: AcousticPeak::Measured(68.0),
+            loudness: AcousticPeak::Measured(2.1),
             vibration: None,
             ai_score: None,
         };
@@ -995,14 +1070,14 @@ mod tests {
         assert_eq!(values.score, Some(-1.0));
         assert_eq!(values.vibration, Some(-1.0));
         assert_eq!(values.ai_score, Some(-1.0));
-        assert_eq!(values.spl, Some(68.0));
-        assert_eq!(values.loudness, Some(2.1));
+        assert_eq!(values.spl, AcousticPeak::Measured(68.0));
+        assert_eq!(values.loudness, AcousticPeak::Measured(2.1));
 
         let mut enabled_missing = OutputValues {
             sn: Some("SN-2".into()),
             score: None,
-            spl: Some(68.0),
-            loudness: Some(2.1),
+            spl: AcousticPeak::Measured(68.0),
+            loudness: AcousticPeak::Measured(2.1),
             vibration: None,
             ai_score: None,
         };

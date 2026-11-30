@@ -120,6 +120,7 @@ pub(crate) fn freeze(
     {
         config["selected_channels"] = json!([]);
     }
+    config_read::materialize_steady_segments(&mut config).map_err(invalid)?;
     let selected = jingchen_backend::record_analysis::imported::selected_channels(&config);
     let (mapping, mapping_pairs) = import_mapping(&request.assignments, info.channels, &selected)?;
     let (range, notices) =
@@ -1134,6 +1135,40 @@ mod tests {
                 ChannelAssignment::Ignore { wav_channel: 1 },
             ],
         }
+    }
+
+    #[test]
+    fn steady_segment_import_freezes_missing_channel_rows_and_rejects_sql_text_null() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap();
+        let (config, _) = databases(&root, 3);
+        let path = root.join("original.wav");
+        make_wav(&path, false);
+        let original = ImportedSource::open(&path).unwrap();
+        config.execute_batch("DELETE FROM channel_config_table; ALTER TABLE channel_config_table ADD COLUMN steady_segment_config_json TEXT;").unwrap();
+        let freeze_config = || {
+            let tx = config.unchecked_transaction().unwrap();
+            freeze(
+                &tx,
+                &root,
+                1,
+                None,
+                original.info(),
+                &request(),
+                &Ok(None),
+                &|| false,
+            )
+        };
+        let frozen = freeze_config().unwrap();
+        assert_eq!(frozen.config["config"]["channels"][0]["channel_index"], 7);
+        assert_eq!(
+            frozen.config["config"]["channels"][0]["steady_segment_config"]["enabled"],
+            true
+        );
+        config
+            .execute("INSERT INTO channel_config_table VALUES(1,1,7,'null')", [])
+            .unwrap();
+        assert!(freeze_config().is_err());
     }
 
     #[test]

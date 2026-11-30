@@ -15,12 +15,12 @@ use jingchen_backend::record_analysis::imported::RecordedReview;
 use jingchen_backend::record_analysis::{
     analyze_reserved_recording_for_execution_with_golden, ChannelRole, CheckStatus,
     CommittedAnalysis, JudgmentStatus, RecordAnalysis, ReservedRecordAnalysis,
-    VerifiedCommittedRecording,
+    SteadySegmentStatus, VerifiedCommittedRecording,
 };
 use serde::Serialize;
 use serde_json::{json, Value};
 
-use crate::plc_profile::{ResultMetrics, StftScore};
+use crate::plc_profile::{AcousticPeak, ResultMetrics, StftScore};
 use crate::runtime_resources::{RuntimeResources, Work};
 use crate::{ai_inference, ai_runtime};
 
@@ -164,20 +164,23 @@ impl Progress {
                 let acoustic = channels
                     .clone()
                     .filter(|channel| channel.role == ChannelRole::Sound);
-                // The displayed trace reduction retains the maximum in each
-                // bucket, so this includes the full analysis window's peak.
-                let max_spl_db = acoustic
-                    .clone()
-                    .filter_map(|channel| channel.spl_trace.as_ref())
-                    .flat_map(|trace| trace.levels_db.iter().copied().flatten())
-                    .filter(|level| level.is_finite())
-                    .max_by(f64::total_cmp);
-                let max_loudness_sone = acoustic
-                    .clone()
-                    .filter_map(|channel| channel.loudness.as_ref())
-                    .map(|trace| trace.max_sone)
-                    .filter(|value| value.is_finite() && *value >= 0.0)
-                    .max_by(f64::total_cmp);
+                let failed = |channel: &jingchen_backend::record_analysis::ChannelAnalysis| {
+                    channel
+                        .steady_segment
+                        .as_ref()
+                        .is_some_and(|steady| steady.status == SteadySegmentStatus::Failed)
+                };
+                let max_spl_db = AcousticPeak::reduce(
+                    acoustic
+                        .clone()
+                        .map(|channel| (channel.spl_max_db, failed(channel))),
+                );
+                let max_loudness_sone = AcousticPeak::reduce(acoustic.clone().map(|channel| {
+                    (
+                        channel.loudness.as_ref().and_then(|trace| trace.max_sone),
+                        failed(channel),
+                    )
+                }));
                 // The frozen channel order gives the primary acoustic lane.
                 // Use the next scored acoustic lane if that lane has no score.
                 let stft_score = acoustic
@@ -812,7 +815,10 @@ fn run(
     match analysis {
         Ok(Ok(CommittedAnalysis::Complete(mut analysis))) => {
             let judgment = if let Some(recording) = analysis.ai_recording() {
-                if analysis.result().judgment.has_unavailable_acoustic_checks() {
+                let judgment = &analysis.result().judgment;
+                if judgment.has_unavailable_acoustic_checks()
+                    && !judgment.has_steady_segment_failure()
+                {
                     task.progress.set(Phase::AcousticUnavailable);
                 }
                 let trial = execute_configured_ai(
@@ -1030,7 +1036,11 @@ fn save_ai_judgment(
         .database_path
         .canonicalize()
         .map_err(|error| format!("无法定位录音数据库：{error}"))?;
-    if analysis.result().judgment.has_unavailable_acoustic_checks() {
+    let judgment = &analysis.result().judgment;
+    if judgment.has_unavailable_acoustic_checks()
+        && !(judgment.has_steady_segment_failure()
+            && analysis.verified_status() == Some(JudgmentStatus::Ng))
+    {
         let recording = analysis.ai_recording().ok_or("录音缺少已核验的 AI 任务")?;
         let cancelled = receipt_cancellation(task, resources, control);
         let saved = publish_ai_receipt(control, resources, &cancelled, || {
@@ -1254,40 +1264,43 @@ mod tests {
 
     #[test]
     fn factory_publish_requires_a_persisted_label_and_calibrated_metrics() {
-        let channel = |source_channel, role, calibrated, levels_db, maximum| ChannelAnalysis {
-            source_channel,
-            role,
-            calibrated,
-            waveform: Vec::new(),
-            fft: None,
-            stft: None,
-            stft_score: None,
-            stft_score_enabled: role == ChannelRole::Sound,
-            octave: None,
-            spl_leq_db: Some(150.0),
-            spl_min_db: None,
-            spl_max_db: None,
-            spl_trace: Some(LevelTrace {
-                times_sec: vec![0.0, 0.1],
-                levels_db,
-            }),
-            loudness: Some(LoudnessTrace {
-                times_sec: vec![0.1],
-                values: vec![60.0],
-                unit: "phon",
-                max: 65.0,
-                average: 60.0,
-                max_sone: maximum,
-                average_sone: 4.0,
-            }),
-            vibration: None,
-            warnings: Vec::new(),
-        };
+        let channel =
+            |source_channel, role, calibrated, levels_db, spl_max_db, maximum| ChannelAnalysis {
+                source_channel,
+                role,
+                calibrated,
+                waveform: Vec::new(),
+                fft: None,
+                stft: None,
+                stft_score: None,
+                stft_score_enabled: role == ChannelRole::Sound,
+                octave: None,
+                spl_leq_db: Some(150.0),
+                spl_min_db: None,
+                spl_max_db: Some(spl_max_db),
+                spl_trace: Some(LevelTrace {
+                    times_sec: vec![0.0, 0.1],
+                    levels_db,
+                }),
+                loudness: Some(LoudnessTrace {
+                    times_sec: vec![0.1],
+                    values: vec![60.0],
+                    unit: "phon",
+                    max: Some(65.0),
+                    average: Some(60.0),
+                    max_sone: Some(maximum),
+                    average_sone: Some(4.0),
+                }),
+                steady_segment: None,
+                vibration: None,
+                warnings: Vec::new(),
+            };
         let mut vibration = channel(
             2,
             ChannelRole::Vibration,
             true,
             vec![Some(111.0), None],
+            111.0,
             100.0,
         );
         vibration.vibration = build_vibration_payload(2, &[0.25; 1024], 8000.0, Some(1.0)).unwrap();
@@ -1300,9 +1313,23 @@ mod tests {
                 percentile: None,
             })
         };
-        let mut primary = channel(4, ChannelRole::Sound, true, vec![None, Some(89.0)], 6.0);
+        let mut primary = channel(
+            4,
+            ChannelRole::Sound,
+            true,
+            vec![None, Some(139.0)],
+            89.0,
+            6.0,
+        );
         primary.stft_score = score(73.125);
-        let mut secondary = channel(1, ChannelRole::Sound, true, vec![None, Some(70.0)], 2.75);
+        let mut secondary = channel(
+            1,
+            ChannelRole::Sound,
+            true,
+            vec![None, Some(144.0)],
+            70.0,
+            2.75,
+        );
         secondary.stft_score = score(20.0);
         let result = Arc::new(RecordAnalysis {
             audio_data_id: "fixture".into(),
@@ -1312,7 +1339,14 @@ mod tests {
             dashboard_layout: Value::Null,
             channels: vec![
                 primary,
-                channel(0, ChannelRole::Sound, false, vec![None, Some(140.0)], 150.0),
+                channel(
+                    0,
+                    ChannelRole::Sound,
+                    false,
+                    vec![None, Some(140.0)],
+                    140.0,
+                    150.0,
+                ),
                 vibration,
                 secondary,
             ],
@@ -1353,8 +1387,8 @@ mod tests {
                 label: JudgmentLabel::Ok,
                 metrics: ResultMetrics {
                     stft_score: StftScore::Measured(73.125),
-                    max_spl_db: Some(89.0),
-                    max_loudness_sone: Some(6.0),
+                    max_spl_db: AcousticPeak::Measured(89.0),
+                    max_loudness_sone: AcousticPeak::Measured(6.0),
                     vibration_rms: Some(0.25),
                     ai_score: None,
                 },

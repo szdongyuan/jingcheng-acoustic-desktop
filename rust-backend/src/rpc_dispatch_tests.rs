@@ -1511,8 +1511,10 @@ fn init_capture_fixture(fixture: &Fixture, hardware_id: &Value, record_seconds: 
         ALTER TABLE channel_config_table ADD COLUMN spl_average_upper_enabled INTEGER;
         ALTER TABLE channel_config_table ADD COLUMN spl_average_upper_limit REAL;
         ALTER TABLE channel_config_table ADD COLUMN spl_weighting TEXT;
+        ALTER TABLE channel_config_table ADD COLUMN steady_segment_config_json TEXT;
         UPDATE channel_config_table SET spl_upper_enabled=1,spl_upper_limit=150.0,
-            spl_average_upper_enabled=1,spl_average_upper_limit=150.0,spl_weighting='Z';
+            spl_average_upper_enabled=1,spl_average_upper_limit=150.0,spl_weighting='Z',
+            steady_segment_config_json='{\"enabled\":false}';
         ALTER TABLE test_config_ai_binding_table ADD COLUMN enabled INTEGER;
         ALTER TABLE test_config_ai_binding_table ADD COLUMN toolchain_id TEXT;
         ALTER TABLE test_config_ai_binding_table ADD COLUMN timeout_ms INTEGER;",

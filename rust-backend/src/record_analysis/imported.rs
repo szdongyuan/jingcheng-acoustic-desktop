@@ -23,7 +23,7 @@ use super::{
     analyze_channel, check_cancelled, configured_channel, configured_role, mic_sensitivity,
     stft_color_scale, stft_parameters, supports_configured_window, value_number, AnalysisError,
     ChannelAnalysis, ChannelContext, ChannelRole, CheckStatus, JudgmentCheck, JudgmentMetric,
-    RecordJudgment, MAX_ANALYSIS_SAMPLES,
+    RecordJudgment, SegmentSelection, MAX_ANALYSIS_SAMPLES,
 };
 
 #[cfg(windows)]
@@ -507,13 +507,6 @@ fn analyze_stream(
             warn_missing_calibration: mapped.is_some() && request.use_calibration,
             plot_reduction,
         };
-        let loudness = loudness_budget.read(
-            wav,
-            wav_channel,
-            &context,
-            start_frame..end_frame,
-            is_cancelled,
-        );
         let load_reference = |settings: &Value| match golden.load_imported(
             settings,
             config,
@@ -550,11 +543,22 @@ fn analyze_stream(
             let samples = lanes
                 .next()
                 .expect("buffered analysis has one lane per assignment");
+            let selection =
+                SegmentSelection::buffered(&context, &samples, start_frame, is_cancelled)?;
+            let loudness = loudness_budget.read(
+                wav,
+                wav_channel,
+                &context,
+                window.clone(),
+                &selection,
+                is_cancelled,
+            );
             analyze_channel(
                 &mut dsp,
                 context,
                 &samples,
                 start_frame,
+                selection,
                 offline.map(|source| (source, info, wav_channel)),
                 loudness,
                 load_reference,
@@ -566,7 +570,7 @@ fn analyze_stream(
                 &mut dsp,
                 (wav_channel, window.clone(), offline),
                 context,
-                loudness,
+                &mut loudness_budget,
                 load_reference,
                 is_cancelled,
             )?
@@ -881,7 +885,7 @@ mod tests {
         assert!(original.channels[2].stft_score.is_none());
         let original_score = original.channels[1].stft_score.as_ref().unwrap();
         let measured = original.channels[1].loudness.as_ref().unwrap();
-        assert!((measured.average_sone - 4.018).abs() < 0.3);
+        assert!((measured.average_sone.unwrap() - 4.018).abs() < 0.3);
         assert!(measured
             .times_sec
             .iter()

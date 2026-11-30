@@ -928,7 +928,9 @@ mod tests {
                 .execute_batch(
                     "UPDATE test_config_table SET selected_channels='[1]',input_hardware_device_id=1;
                      UPDATE channel_config_table SET channel_index=1;
-                     ALTER TABLE channel_config_table ADD COLUMN spl_weighting TEXT DEFAULT 'Z';",
+                     ALTER TABLE channel_config_table ADD COLUMN spl_weighting TEXT DEFAULT 'Z';
+                     ALTER TABLE channel_config_table ADD COLUMN steady_segment_config_json TEXT;
+                     UPDATE channel_config_table SET steady_segment_config_json='{\"enabled\":false}';",
                 )
                 .unwrap();
             let comment = json!({"recorded_channels":[{
@@ -1075,7 +1077,7 @@ mod tests {
                fft_golden_mode TEXT, fft_show_golden_overlay INTEGER, fft_band_limits TEXT,
                golden_sample_path TEXT, golden_sample_source_channel INTEGER, golden_sample_start_sample INTEGER,
                golden_sample_num_samples INTEGER, golden_sample_start_ms INTEGER, golden_sample_duration_ms INTEGER,
-               golden_sample_sample_rate REAL);
+               golden_sample_sample_rate REAL, steady_segment_config_json TEXT);
              CREATE TABLE test_config_ai_binding_table(config_id INTEGER, enabled INTEGER);"
         ).unwrap();
         cfg.execute(
@@ -1083,8 +1085,8 @@ mod tests {
             [&cal_json],
         ).unwrap();
         cfg.execute(
-            "INSERT INTO channel_config_table VALUES(1,1,7,'delta',0,?1,?2,0,0,4000,0,500,8000.0)",
-            [limits, golden_path.to_string_lossy().as_ref()],
+            "INSERT INTO channel_config_table VALUES(1,1,7,'delta',0,?1,?2,0,0,4000,0,500,8000.0,?3)",
+            [limits, golden_path.to_string_lossy().as_ref(), r#"{"enabled":false}"#],
         ).unwrap();
 
         // 16 kHz 24-bit PCM stereo WAV (different rate from 8 kHz golden).
