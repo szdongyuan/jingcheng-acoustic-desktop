@@ -244,6 +244,117 @@ test('geometry, both segment limit sets, and single-set bounds validate live and
   });
 });
 
+test('a legacy invalid loudness unit does not block either channel and can be repaired', async () => {
+  for (const unit of ['sone', 'phon']) {
+    const legacy = channel(defaults(), { loudness_unit: 'dB' });
+    // A missing or SQL NULL column is normally projected as defaults; older replies may omit the key.
+    if (unit === 'phon') delete legacy.settings.steady_segment_config;
+    const healthy = { ...channel(defaults(), { loudness_unit: 'phon' }), channel_index: 3 };
+    const steadyEdit = unit === 'sone' ? { duration_sec: 2 } : null;
+    const writes = [];
+    await mount((method, params) => {
+      if (method === readMethod) return { ok: true, value: { config_id: configId, channels: [legacy, healthy] } };
+      assert.equal(method, saveMethod);
+      writes.push(params);
+      return updated(channel({ ...defaults(), ...steadyEdit }, { loudness_unit: unit, loudness_upper_limit: 64 }));
+    }, async (dialog, saved) => {
+      assert.equal(alert(dialog)?.textContent, undefined);
+      const selector = field(dialog, '物理通道');
+      assert.deepEqual([...selector.options].map(option => option.value), ['1', '3']);
+      assert.equal(selector.value, '1');
+      assert.equal(field(dialog, '响度单位').value, '');
+      await type(dialog, '物理通道', '3');
+      assert.equal(selector.value, '3');
+      assert.equal(field(dialog, '响度单位').value, 'phon');
+      await type(dialog, '物理通道', '1');
+      assert.equal(field(dialog, '响度单位').selectedOptions[0].textContent, '请选择');
+      await type(dialog, 'SPL 计权', 'C');
+      assert.equal(button(dialog, '保存').disabled, false, 'unrelated edits do not require a unit');
+      await click(button(dialog, '撤销本通道修改'));
+      if (steadyEdit) {
+        await type(dialog, duration, '2');
+        assert.match(alert(dialog)?.textContent ?? '', /请选择响度单位/);
+        assert.equal(button(dialog, '保存').disabled, true);
+        await act(async () => submit(dialog));
+        await click(button(dialog, '撤销本通道修改'));
+      }
+      assert.equal(field(dialog, '启用 响度 上限').checked, false);
+      await type(dialog, '响度 上限', '64');
+      assert.match(alert(dialog)?.textContent ?? '', /请选择响度单位/);
+      assert.equal(button(dialog, '保存').disabled, true);
+      await act(async () => submit(dialog));
+      assert.deepEqual(writes, []);
+      if (steadyEdit) await type(dialog, duration, '2');
+      await type(dialog, '响度单位', unit);
+      assert.equal(alert(dialog), null);
+      assert.equal(button(dialog, '保存').disabled, false);
+      await click(button(dialog, '保存'));
+      const expected = { loudness_unit: unit, loudness_upper_limit: 64 };
+      if (steadyEdit) expected.steady_segment_config = steadyEdit;
+      assert.deepEqual(writes, [write(expected)]);
+      assert.deepEqual(saved, [true]);
+    });
+  }
+});
+
+test('independent acoustic field errors stay visible until each field is fixed', async () => {
+  await mount(fixture(channel()), async dialog => {
+    const upper = 'SPL 上限（dB SPL）';
+    const assertFieldError = (label, message) => {
+      const input = field(dialog, label);
+      assert.equal(input.classList.contains('invalid'), Boolean(message), label);
+      if (message) {
+        assert.equal(input.getAttribute('aria-invalid'), 'true');
+        const feedback = dialog.ownerDocument.getElementById(input.getAttribute('aria-describedby'));
+        assert.ok(feedback?.classList.contains('channel-metric-field-error'));
+        assert.match(feedback.textContent, message);
+      } else {
+        assert.equal(input.hasAttribute('aria-describedby'), false);
+      }
+    };
+    const durationError = /0\.2–10\.0/;
+    const upperError = /声压级限值须为有限数值/;
+    await type(dialog, duration, '12');
+    await type(dialog, upper, '');
+    assertFieldError(duration, durationError);
+    assertFieldError(upper, upperError);
+    assert.equal(button(dialog, '保存').disabled, true);
+    await type(dialog, duration, '2');
+    assertFieldError(duration, null);
+    assertFieldError(upper, upperError);
+    assert.equal(button(dialog, '保存').disabled, true);
+    await type(dialog, duration, '12');
+    await type(dialog, upper, '84');
+    assertFieldError(duration, durationError);
+    assertFieldError(upper, null);
+    assert.equal(button(dialog, '保存').disabled, true);
+    await type(dialog, 'STFT 重叠率', '1');
+    assertFieldError(duration, durationError);
+    await type(dialog, duration, '2');
+    assertFieldError(duration, null);
+    assert.match(alert(dialog)?.textContent ?? '', /STFT 重叠率/);
+    assert.equal(button(dialog, '保存').disabled, true);
+    await type(dialog, 'STFT 重叠率', '0.5');
+    assert.equal(alert(dialog), null);
+    assert.equal(button(dialog, '保存').disabled, false);
+  });
+});
+
+test('an invalid FFT curve blocks Save and explains why in the sticky footer', async () => {
+  await mount(fixture(channel()), async dialog => {
+    const footer = dialog.querySelector('.modal-actions.channel-metrics-actions');
+    const feedback = () => footer.querySelector('.hardware-warning[role="status"]');
+    await type(dialog, 'FFT 计权', 'C');
+    assert.equal(button(footer, '保存').disabled, false);
+    await click(button(dialog, '添加 FFT 下限曲线'));
+    assert.equal(button(footer, '保存').disabled, true);
+    assert.match(feedback()?.textContent ?? '', /FFT 每条曲线须包含至少两个不同的正频率/);
+    await click(button(dialog, '删除曲线'));
+    assert.equal(feedback(), null);
+    assert.equal(button(footer, '保存').disabled, false);
+  });
+});
+
 test('unit-only changes revalidate hidden segment bounds even while disabled', async () => {
   const steady = { ...defaults(), enabled: false };
   steady.segment4_limits.loudness_average_upper_limit = 999999;

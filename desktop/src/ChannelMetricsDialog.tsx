@@ -431,6 +431,7 @@ export function ChannelMetricsDialog({ configId, canEdit, initialChannel, onClos
         </fieldset>
       </>}
       <div className="modal-actions channel-metrics-actions">
+        {changes?.error && !error && <p className="hardware-warning" role="status">{changes.error}</p>}
         <button className="secondary" type="button" disabled={operation === 'save'} onClick={close}>{uncertain ? '关闭并刷新' : '取消'}</button>
         <button className="primary" type="submit" disabled={!canSave}>{operation === 'save' ? '正在保存…' : '保存'}</button>
       </div>

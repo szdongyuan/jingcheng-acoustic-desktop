@@ -11,6 +11,7 @@ const loudnessNumericFields = [
 const loudnessFlagFields = [
   'loudness_lower_enabled', 'loudness_upper_enabled', 'loudness_average_lower_enabled', 'loudness_average_upper_enabled',
 ] as const;
+const loudnessFields = [...loudnessNumericFields, ...loudnessFlagFields] as const;
 const stftNumbers = {
   stft_overlap: { accepts: (value: number) => value >= 0 && value < 1, error: 'STFT 重叠率须大于等于 0 且小于 1。' },
   stft_color_scale_min_db: { accepts: Number.isFinite, error: 'STFT 色阶下限须为有限数值。' },
@@ -144,7 +145,7 @@ export type MetricsDraft = {
 };
 
 export function hasLoudnessSettings(settings: MetricChannel['settings']): boolean {
-  return ['loudness_unit', ...loudnessNumericFields, ...loudnessFlagFields].every(name => Object.hasOwn(settings, name));
+  return ['loudness_unit', ...loudnessFields].every(name => Object.hasOwn(settings, name));
 }
 
 export function hasStftSettings(settings: MetricChannel['settings']): boolean {
@@ -173,10 +174,11 @@ export function readMetricChannel(value: unknown): MetricChannel | null {
   if (Object.hasOwn(settings, 'steady_segment_config') && raw !== null) {
     // Stored JSON may omit fields covered by the backend's serde defaults.
     const steady = readWithDefaults(raw, defaultSteadyConfig);
-    const unit = settings.loudness_unit;
+    // An invalid legacy unit remains unset in the draft. Check the bounds here,
+    // but defer unit-specific conversion until there is a valid selected unit.
+    const unit = choiceText('loudness_unit', settings.loudness_unit);
     if (!steady || !steadyModeOptions.some(([mode]) => mode === steady.aggregation_mode)
-      || (unit != null && unit !== '' && unit !== 'sone' && unit !== 'phon')
-      || validateSteadyDraft(steadyDraft(steady), unit === 'phon' ? 'phon' : 'sone').error) return null;
+      || validateSteadyDraft(steadyDraft(steady), unit).error) return null;
     parsed = { ...settings, steady_segment_config: steady };
   }
   const { channel_index, recording, revision, fft_golden_mode, oct_golden_mode, has_golden_sample } = data;
@@ -304,7 +306,7 @@ function loudnessLimitError(value: number | null, unit: string): string {
     ? '该 phon 限值超出可换算范围。' : '';
 }
 
-function validateBounds(draft: LimitDraft, unit: string, patch?: SettingsPatch): LimitErrors {
+function validateBounds(draft: LimitDraft, unit: string, edited?: (field: LimitField | LimitFlag) => boolean): LimitErrors {
   const errors: LimitErrors = {};
   for (const [prefix, label] of [
     ['spl', 'SPL'], ['spl_average', 'Leq'], ['loudness', '响度'], ['loudness_average', '平均响度'],
@@ -314,14 +316,13 @@ function validateBounds(draft: LimitDraft, unit: string, patch?: SettingsPatch):
     const lowerLimit = `${prefix}_lower_limit` as const;
     const upperLimit = `${prefix}_upper_limit` as const;
     const loudness = prefix.startsWith('loudness');
-    if (patch && !(loudness && Object.hasOwn(patch, 'loudness_unit'))
-      && ![lowerEnabled, upperEnabled, lowerLimit, upperLimit].some(name => Object.hasOwn(patch, name))) continue;
+    if (edited && ![lowerEnabled, upperEnabled, lowerLimit, upperLimit].some(edited)) continue;
     const lower = parseNumber(draft.text[lowerLimit]);
     const upper = parseNumber(draft.text[upperLimit]);
     const errorFor = (value: number | null) => loudness ? loudnessLimitError(value, unit) : value === null ? '请输入有限的声压级限值。' : '';
     for (const [flag, field, number] of [[lowerEnabled, lowerLimit, lower], [upperEnabled, upperLimit, upper]] as const) {
-      if (patch && !draft.flags[flag]) continue; // Inactive legacy values need not be repaired unless edited.
-      const error = loudness && patch && !unit ? '请选择响度单位。' : errorFor(number);
+      if (edited && !draft.flags[flag]) continue; // Inactive legacy values need not be repaired unless edited.
+      const error = errorFor(number);
       if (error) errors[field] = error;
     }
     if (draft.flags[lowerEnabled] && draft.flags[upperEnabled] && lower !== null && upper !== null && lower >= upper
@@ -402,33 +403,34 @@ type PatchResult = {
 
 export function metricsPatch(settings: MetricChannel['settings'], draft: MetricsDraft): PatchResult {
   const patch: SettingsPatch = {};
-  const invalid = (error: string, fields?: Pick<PatchResult, 'limitErrors' | 'steadyErrors'>): PatchResult => (
-    { dirty: true, patch: {}, error, ...fields }
-  );
+  const unit = choiceText('loudness_unit', draft.text.loudness_unit);
+  const numericLimitErrors: LimitErrors = {};
+  let error = '';
   for (const name of numericFields) {
     const text = draft.text[name];
     if (text === numericText(settings[name])) continue;
     const value = parseNumber(text);
-    if (name === 'spl_time_constant' && (value === null || value <= 0)) return invalid('SPL 时间常数须为大于零的有限数值。');
-    if (name.startsWith('loudness')) {
-      const error = loudnessLimitError(value, draft.text.loudness_unit);
-      if (error) return invalid(error, { limitErrors: { [name]: error } });
+    const rule = stftNumberRules[name as StftNumberField];
+    let issue = '';
+    if (rule) {
+      if (value === null || !rule.accepts(value)) issue = rule.error;
+    } else if (name === 'spl_time_constant') {
+      if (value === null || value <= 0) issue = 'SPL 时间常数须为大于零的有限数值。';
+    } else {
+      issue = name.startsWith('loudness') ? loudnessLimitError(value, unit) : value === null ? '声压级限值须为有限数值。' : '';
+      if (issue) numericLimitErrors[name as LimitField] = issue;
     }
-    if (Object.hasOwn(stftNumberRules, name)) {
-      const rule = stftNumberRules[name as StftNumberField];
-      if (value === null || !rule.accepts(value)) return invalid(rule.error);
-    }
-    if (value === null) {
-      const error = '声压级限值须为有限数值。';
-      return invalid(error, { limitErrors: { [name]: error } });
-    }
-    if (value !== settings[name]) patch[name] = value;
+    if (issue) error ||= issue;
+    else if (value !== null && value !== settings[name]) patch[name] = value;
   }
   for (const name of Object.keys(choiceFields) as ChoiceField[]) {
     const value = draft.text[name];
     if (value === choiceText(name, settings[name])) continue;
-    if (!(choiceFields[name] as readonly string[]).includes(value)) return invalid(name === 'loudness_unit'
-      ? '请选择响度单位。' : name.startsWith('stft_') ? '请选择有效的 STFT 点数和评分汇总方式。' : '请选择有效的计权、FFT 点数和横轴。');
+    if (!(choiceFields[name] as readonly string[]).includes(value)) {
+      error ||= name === 'loudness_unit' ? '请选择响度单位。' : name.startsWith('stft_')
+        ? '请选择有效的 STFT 点数和评分汇总方式。' : '请选择有效的计权、FFT 点数和横轴。';
+      continue;
+    }
     patch[name] = name === 'fft_nfft' || name === 'stft_nfft' ? Number(value) : value;
   }
   for (const name of flagFields) {
@@ -439,43 +441,53 @@ export function metricsPatch(settings: MetricChannel['settings'], draft: Metrics
     const lower = parseNumber(draft.text.stft_color_scale_min_db);
     const upper = parseNumber(draft.text.stft_color_scale_max_db);
     if (lower === null || upper === null || !Number.isFinite(upper - lower) || lower >= upper) {
-      return invalid('固定色阶须使用有限数值，且下限小于上限。');
+      error ||= '固定色阶须使用有限数值，且下限小于上限。';
     }
   }
   if (Object.hasOwn(patch, 'stft_score_harmonic_start_order') || Object.hasOwn(patch, 'stft_score_harmonic_end_order')) {
     const start = parseNumber(draft.text.stft_score_harmonic_start_order);
     const end = parseNumber(draft.text.stft_score_harmonic_end_order);
-    if (start === null || end === null || start > end) return invalid('起始谐波阶次须小于或等于结束阶次。');
+    if (start === null || end === null || start > end) error ||= '起始谐波阶次须小于或等于结束阶次。';
   }
-  const unit = draft.text.loudness_unit;
-  const limitErrors = validateBounds(draft, unit, patch);
-  const boundError = Object.values(limitErrors)[0];
+  const boundErrors = validateBounds(draft, unit, name => Object.hasOwn(patch, name)
+    || Object.hasOwn(numericLimitErrors, name) || (patch.loudness_unit !== undefined && name.startsWith('loudness')));
+  const limitErrors = { ...boundErrors, ...numericLimitErrors };
   const savedSteady = settings.steady_segment_config;
   const steady = draft.steady;
+  let steadyErrors: SteadyErrors | undefined;
   let expectedSteady: SteadyConfig | undefined;
   if (steady) {
     // Turning off never commits edits to the disabled fields. Re-check the stored
     // segment limits under the selected unit, even when those limits are hidden.
     const effective = !steady.enabled && savedSteady ? { ...steadyDraft(savedSteady), enabled: false } : steady;
     const checked = validateSteadyDraft(effective, unit);
-    if ('errors' in checked) return invalid(checked.error, { steadyErrors: checked.errors, limitErrors });
-    const edit = savedSteady ? steadyDiff(savedSteady, checked.config) : checked.config;
-    if (Object.keys(edit).length) patch.steady_segment_config = edit;
-    if (patch.steady_segment_config || patch.loudness_unit) expectedSteady = checked.config;
+    if ('errors' in checked) {
+      steadyErrors = checked.errors;
+      error ||= checked.error;
+    } else {
+      const edit = savedSteady ? steadyDiff(savedSteady, checked.config) : checked.config;
+      if (Object.keys(edit).length) patch.steady_segment_config = edit;
+      if (patch.steady_segment_config || patch.loudness_unit) expectedSteady = checked.config;
+    }
   } else if (steady === null && patch.loudness_unit) {
-    return invalid('平稳段设置已损坏，请修复后再更改响度单位。', { limitErrors });
+    error ||= '平稳段设置已损坏，请修复后再更改响度单位。';
   }
-  if (boundError) return invalid(boundError, { limitErrors });
+  if (!unit && (patch.steady_segment_config || loudnessFields.some(name => Object.hasOwn(patch, name)))) {
+    error ||= '请选择响度单位。';
+  }
+  error ||= Object.values(limitErrors)[0] ?? '';
   for (const field of draft.editedCurves) {
     const curves = draft.curves[field];
     const saved = curves && savedCurves(curves);
     if (!saved) {
       const metric = field === 'fft_band_limits' ? 'FFT' : '倍频程';
-      return invalid(`${metric} 每条曲线须包含至少两个不同的正频率及相应有限限值。`);
+      error ||= `${metric} 每条曲线须包含至少两个不同的正频率及相应有限限值。`;
+      continue;
     }
     const original = draftCurves(settings[field], () => 0);
     if (!original || JSON.stringify(savedCurves(original)) !== JSON.stringify(saved)) patch[field] = saved;
   }
+  if (error) return { dirty: true, patch: {}, error, limitErrors, steadyErrors };
   return { dirty: Object.keys(patch).length > 0, patch, error: '', expectedSteady };
 }
 

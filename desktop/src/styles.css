@@ -597,6 +597,7 @@ td input[type=checkbox], th input[type=checkbox] { accent-color: var(--ind-accen
 .channel-metric-curve td input { width: 100%; }
 .channel-metric-point-actions, .channel-metric-new-curves { display: flex; gap: 6px; flex-wrap: wrap; }
 .channel-metrics-actions { position: sticky; bottom: 0; z-index: 1; margin: 0 -20px -20px; padding: 12px 20px; align-items: center; background: var(--ind-surface); border-top: 1px solid var(--ind-border); }
+.channel-metrics-actions .hardware-warning { margin: 0 auto 0 0; }
 @media (max-width: 720px) {
   .channel-metrics-acoustic { grid-template-columns: minmax(0, 1fr); }
 }
