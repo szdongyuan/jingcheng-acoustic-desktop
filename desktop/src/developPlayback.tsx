@@ -7,6 +7,7 @@ export type DevelopPlaybackTarget = {
   audioId: string;
   channels: number;
   channelIds?: readonly number[];
+  defaultChannelId?: number | null;
 };
 
 export function verifiedChannelIds(ingressKind: unknown, selectedChannels: unknown, channelCount: number): number[] | undefined {
@@ -16,13 +17,47 @@ export function verifiedChannelIds(ingressKind: unknown, selectedChannels: unkno
   const seen = new Set<number>();
   const valid: number[] = [];
   for (const value of selectedChannels) {
-    if (typeof value !== 'number' || !Number.isInteger(value) || value < 0 || seen.has(value)) {
+    if (!validNonNegInt(value) || seen.has(value)) {
       return undefined;
     }
     seen.add(value);
     valid.push(value);
   }
   return valid;
+}
+
+function validNonNegInt(value: unknown): value is number {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 0;
+}
+
+function isPlaybackOption(id: unknown, channelCount: number, channelIds: readonly number[] | undefined): id is number {
+  return typeof id === 'number' && Number.isInteger(id)
+    && (channelIds ? channelIds.includes(id) : id >= 0 && id < channelCount);
+}
+
+export function primaryAcousticChannelId(channelIds: readonly number[] | undefined, vibrationChannelId: unknown): number | undefined {
+  const vibration = validNonNegInt(vibrationChannelId) ? vibrationChannelId : undefined;
+  return channelIds?.find(id => id !== vibration) ?? channelIds?.[0];
+}
+
+export function resolveDefaultPlaybackChannel(
+  ingressKind: unknown, channelCount: number, channelIds: readonly number[] | undefined,
+  vibrationChannelId: unknown, backendDefaultChannel: unknown,
+): number | undefined {
+  if (!Number.isInteger(channelCount) || channelCount <= 1) return undefined;
+  const options = channelIds?.length === channelCount ? channelIds : undefined;
+  if (isPlaybackOption(backendDefaultChannel, channelCount, options) && backendDefaultChannel >= 0) {
+    return backendDefaultChannel;
+  }
+  if (ingressKind === 'CAPTURED' && options) return primaryAcousticChannelId(options, vibrationChannelId);
+  return options ? options[0] : 0;
+}
+
+export function defaultPlaybackChannelValue(target: DevelopPlaybackTarget): string {
+  const { channels, channelIds, defaultChannelId } = target;
+  if (!Number.isInteger(channels) || channels <= 1) return '';
+  const options = channelIds?.length === channels ? channelIds : undefined;
+  return String(isPlaybackOption(defaultChannelId, channels, options) ? defaultChannelId : options ? options[0] : 0);
 }
 
 const labels = {
@@ -193,11 +228,12 @@ export function DevelopPlaybackControls({ target, controller, available, compact
   const { state, play, stop, refresh, release } = controller;
   const { runId, audioId, channels } = target;
   const targetKey = `${runId}:${audioId}`;
-  const [channelState, setChannelState] = useState<{ key: string; value: string }>({ key: targetKey, value: '' });
-  const selectedChannel = channelState.key === targetKey ? channelState.value : '';
+  const defaultValue = defaultPlaybackChannelValue(target);
+  const [channelState, setChannelState] = useState({ key: targetKey, value: defaultValue });
+  const selectedChannel = channelState.key === targetKey ? channelState.value : defaultValue;
   useEffect(() => {
-    setChannelState({ key: targetKey, value: '' });
-  }, [targetKey]);
+    setChannelState({ key: targetKey, value: defaultValue });
+  }, [targetKey, defaultValue]);
   useEffect(() => () => release({ runId, audioId, channels }), [runId, audioId, channels, release]);
   const selected = sameTarget(state.target, target);
   const busy = activePhases.has(state.phase);

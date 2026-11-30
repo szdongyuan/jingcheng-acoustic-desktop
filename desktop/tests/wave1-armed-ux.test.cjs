@@ -983,7 +983,7 @@ test('capture disables playback in an already open dedicated dialog without clos
     await render(h(ArchiveWithPlayback));
     assert.equal(play.disabled, false);
     await click(play);
-    assert.deepEqual(starts, [{ run_id: run.run_id, audio_id: run.audio.audio_id }]);
+    assert.deepEqual(starts, [{ run_id: run.run_id, audio_id: run.audio.audio_id, channel_indices: [0] }]);
     await click(control(dialog(doc), '关闭'));
   });
 });

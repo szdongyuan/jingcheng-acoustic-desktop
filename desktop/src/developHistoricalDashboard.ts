@@ -1,7 +1,7 @@
 import type { ComponentProps } from 'react';
 import type { AnalysisHeatmap, AnalysisLines } from './AnalysisCharts';
 import { axis, dictionary, finite, parseStft, samples } from './analysisData';
-import type { DevelopPlaybackTarget } from './developPlayback';
+import { resolveDefaultPlaybackChannel, verifiedChannelIds, type DevelopPlaybackTarget } from './developPlayback';
 import {
   dashboardPanelTitles, parseDashboardLayout, parseDevelopDashboardLayout, resolveDashboardChannel,
   type DashboardLayout, type DashboardPanel, type DashboardPhysicalChannel,
@@ -61,13 +61,20 @@ function isVerdict(value: unknown): value is Verdict {
   return value === 'PASS' || value === 'FAIL' || value === null;
 }
 
-function playbackTarget(data: Record<string, unknown>, runId: string): DevelopPlaybackTarget | null {
+function playbackTarget(
+  data: Record<string, unknown>, runId: string, frozen: Record<string, unknown>,
+): DevelopPlaybackTarget | null {
   const audio = dictionary(data.audio);
   if (!['SUCCEEDED', 'NO_RESULT', 'FAILED', 'CANCELED', 'INTERRUPTED'].includes(String(data.state)) || !audio
     || (audio.container_format !== 'WAV_PCM' && audio.container_format !== 'WAV_IEEE_FLOAT')
     || typeof audio.audio_id !== 'string' || !audio.audio_id || audio.audio_id.length > 128
     || !finite(audio.channel_count) || !Number.isSafeInteger(audio.channel_count) || audio.channel_count <= 0) return null;
-  return { runId, audioId: audio.audio_id, channels: audio.channel_count };
+  const channels = audio.channel_count;
+  const channelIds = verifiedChannelIds(data.ingress_kind, frozen.selected_channels, channels);
+  const defaultChannelId = resolveDefaultPlaybackChannel(
+    data.ingress_kind, channels, channelIds, frozen.vibration_view_channel_index, data.default_playback_channel,
+  );
+  return { runId, audioId: audio.audio_id, channels, channelIds, defaultChannelId };
 }
 
 function selectedChannels(config: Record<string, unknown>): number[] {
@@ -293,6 +300,6 @@ export function parseDevelopHistoricalDashboard(
     currentJudgment: data.judgment, originalJudgment: data.original_analysis_judgment, faultType: text(data.fault_type),
     resultState: data.result_state, chartsState: data.charts_state,
     resultMessage: text(data.result_message), chartsMessage: text(data.charts_message),
-    playback: playbackTarget(data, expected.runId),
+    playback: playbackTarget(data, expected.runId, frozen),
   };
 }
