@@ -1,0 +1,1626 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Brownfield Diff Mockup · 4段平稳段声压级与响度计算</title>
+<style>
+  :root {
+    --ind-bg: #e8edf3;
+    --ind-surface: #ffffff;
+    --ind-surface-subtle: #f4f7fb;
+    --ind-surface-hover: #e7eef7;
+    --ind-border: #c5d1df;
+    --ind-border-subtle: #dce4ee;
+    --ind-ink: #0f172a;
+    --ind-ink-secondary: #273449;
+    --ind-muted: #475569;
+    --ind-accent: #1d5fd6;
+    --ind-accent-hover: #164eb5;
+    --ind-accent-soft: #e8f0fe;
+    --ind-ok: #15803d;
+    --ind-ok-soft: #eaf7ef;
+    --ind-ok-border: #86efac;
+    --ind-ng: #dc2626;
+    --ind-ng-soft: #fef2f2;
+    --ind-ng-border: #fca5a5;
+    --ind-warn: #d97706;
+    --ind-warn-soft: #fffbeb;
+    --ind-radius: 4px;
+    --proto-bg: #0f172a;
+    --proto-card: #1e293b;
+    --proto-border: #334155;
+    --wf-bg: #f1f5f9;
+    --wf-border: #cbd5e1;
+    --wf-ink: #64748b;
+  }
+
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font-family: 'Segoe UI', 'Microsoft YaHei UI', 'Microsoft YaHei', sans-serif;
+    background: var(--ind-bg);
+    color: var(--ind-ink);
+    font-size: 13px;
+    line-height: 1.45;
+  }
+  button, input, select { font: inherit; }
+  button { cursor: pointer; }
+  button:disabled, input:disabled, select:disabled { cursor: not-allowed; opacity: .55; }
+  h1, h2, h3, h4, p { margin: 0; }
+
+  /* ================= PROTOTYPE TOOLBAR (NOT PART OF PRODUCTION UI) ================= */
+  .proto-bar {
+    position: sticky;
+    top: 0;
+    z-index: 100;
+    background: var(--proto-bg);
+    color: #e2e8f0;
+    border-bottom: 2px solid #3b82f6;
+    padding: 8px 14px;
+    box-shadow: 0 4px 16px rgba(15, 23, 42, .25);
+  }
+  .proto-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+  }
+  .proto-row + .proto-row { margin-top: 7px; padding-top: 7px; border-top: 1px solid var(--proto-border); }
+  .proto-tag {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 2px 7px;
+    border-radius: 3px;
+    background: #7c3aed;
+    color: #fff;
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: .04em;
+    text-transform: uppercase;
+    white-space: nowrap;
+  }
+  .proto-title { font-weight: 700; font-size: 12px; color: #f8fafc; margin-right: 4px; }
+  .proto-group {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    background: var(--proto-card);
+    border: 1px solid var(--proto-border);
+    border-radius: 4px;
+    padding: 2px;
+  }
+  .proto-btn {
+    border: 1px solid transparent;
+    background: transparent;
+    color: #cbd5e1;
+    padding: 4px 9px;
+    border-radius: 3px;
+    font-size: 12px;
+    font-weight: 600;
+    white-space: nowrap;
+  }
+  .proto-btn:hover { background: #334155; color: #fff; }
+  .proto-btn.active { background: #2563eb; border-color: #60a5fa; color: #fff; }
+  .proto-btn.diff-before.active { background: #475569; border-color: #94a3b8; }
+  .proto-btn.highlight-on { background: #065f46; border-color: #34d399; color: #ecfdf5; }
+  .proto-label { font-size: 11px; color: #94a3b8; font-weight: 600; margin-right: 2px; }
+  .proto-states { display: flex; flex-wrap: wrap; gap: 4px; flex: 1; }
+  .proto-state-btn {
+    border: 1px solid #475569;
+    background: #1e293b;
+    color: #cbd5e1;
+    border-radius: 3px;
+    padding: 3px 8px;
+    font-size: 11px;
+    font-weight: 600;
+  }
+  .proto-state-btn:hover { background: #334155; color: #fff; }
+  .proto-state-btn.active { background: #0284c7; border-color: #7dd3fc; color: #fff; }
+  .proto-state-btn.danger.active { background: #b91c1c; border-color: #fca5a5; }
+  .proto-state-btn.warn.active { background: #b45309; border-color: #fcd34d; }
+
+  .manifest-drawer {
+    margin-top: 8px;
+    background: #172033;
+    border: 1px solid #334155;
+    border-radius: 4px;
+    padding: 10px 12px;
+    display: grid;
+    grid-template-columns: 1.35fr 1fr;
+    gap: 12px;
+    font-size: 12px;
+  }
+  .manifest-drawer.hidden { display: none; }
+  .manifest-col h4 { font-size: 12px; color: #f8fafc; margin-bottom: 6px; }
+  .manifest-list { list-style: none; padding: 0; margin: 0; display: flex; flex-direction: column; gap: 5px; }
+  .manifest-item {
+    display: flex;
+    align-items: flex-start;
+    gap: 7px;
+    padding: 5px 8px;
+    border-radius: 4px;
+    background: #0f172a;
+    border: 1px solid #293548;
+    cursor: pointer;
+    text-align: left;
+    color: #e2e8f0;
+    width: 100%;
+  }
+  .manifest-item:hover { border-color: #60a5fa; background: #1e293b; }
+  .badge-new, .badge-mod, .badge-rem, .badge-keep {
+    display: inline-block;
+    padding: 1px 5px;
+    border-radius: 3px;
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: .04em;
+    flex: none;
+  }
+  .badge-new { background: #15803d; color: #fff; }
+  .badge-mod { background: #d97706; color: #fff; }
+  .badge-rem { background: #dc2626; color: #fff; }
+  .badge-keep { background: #64748b; color: #f8fafc; }
+  .unchanged-box {
+    background: #0f172a;
+    border: 1px solid #293548;
+    border-radius: 4px;
+    padding: 8px 10px;
+    color: #cbd5e1;
+    font-size: 11.5px;
+  }
+  .unchanged-box ul { margin: 5px 0 0 16px; padding: 0; }
+  .unchanged-box li { margin-bottom: 3px; }
+
+  /* ================= DIFF OVERLAYS & GRAYSCALE SHELL ================= */
+  .highlight-changes [data-change-kind="NEW"] {
+    outline: 2px dashed #15803d;
+    outline-offset: 2px;
+    position: relative;
+    background-image: linear-gradient(135deg, rgba(21, 128, 61, .035) 0%, rgba(21, 128, 61, .01) 100%);
+  }
+  .highlight-changes [data-change-kind="MODIFIED"] {
+    outline: 2px dashed #d97706;
+    outline-offset: 2px;
+    position: relative;
+    background-image: linear-gradient(135deg, rgba(217, 119, 6, .04) 0%, rgba(217, 119, 6, .01) 100%);
+  }
+  .highlight-changes .change-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 1px 6px;
+    border-radius: 3px;
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: .04em;
+    vertical-align: middle;
+    margin-left: 6px;
+  }
+  body:not(.highlight-changes) .change-pill { display: none; }
+  .change-pill.new { background: #15803d; color: #fff; }
+  .change-pill.mod { background: #d97706; color: #fff; }
+  .pulse-target { animation: pulseTarget 1.4s ease-out; }
+  @keyframes pulseTarget {
+    0% { box-shadow: 0 0 0 0 rgba(37, 99, 235, .65); }
+    70% { box-shadow: 0 0 0 10px rgba(37, 99, 235, 0); }
+    100% { box-shadow: 0 0 0 0 rgba(37, 99, 235, 0); }
+  }
+
+  .wf-shell {
+    background: var(--wf-bg);
+    border: 1px dashed var(--wf-border);
+    border-radius: var(--ind-radius);
+    color: var(--wf-ink);
+    padding: 10px 12px;
+    filter: grayscale(100%);
+    opacity: .84;
+  }
+  .wf-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    font-size: 12px;
+    font-weight: 700;
+    margin-bottom: 6px;
+  }
+  .wf-badge {
+    font-size: 10px;
+    padding: 1px 6px;
+    border-radius: 3px;
+    background: #cbd5e1;
+    color: #334155;
+    font-weight: 700;
+    letter-spacing: .03em;
+  }
+  .wf-bars {
+    display: flex;
+    gap: 8px;
+    flex-wrap: wrap;
+    font-size: 11px;
+  }
+  .wf-chip {
+    background: #e2e8f0;
+    border: 1px solid #cbd5e1;
+    border-radius: 3px;
+    padding: 3px 8px;
+  }
+
+  /* ================= PRODUCTION APP THEME TOKENS & COMPONENTS ================= */
+  .app-shell {
+    max-width: 1320px;
+    margin: 14px auto 36px;
+    padding: 0 16px;
+  }
+  .legacy-topbar {
+    min-height: 42px;
+    background: #142132;
+    border-bottom: 2px solid #2563eb;
+    color: #cbd5e1;
+    border-radius: 6px 6px 0 0;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 6px 14px;
+    font-size: 12px;
+  }
+  .legacy-brand { display: flex; align-items: center; gap: 8px; font-weight: 700; color: #f8fafc; }
+  .brand-mark {
+    display: grid; place-items: center; width: 24px; height: 24px; border-radius: 4px;
+    background: var(--ind-accent); color: #fff; font-weight: 700; font-size: 13px;
+  }
+  .mount-note {
+    font-size: 11.5px;
+    color: #93c5fd;
+    background: rgba(37, 99, 235, .18);
+    border: 1px solid rgba(96, 165, 250, .4);
+    border-radius: 3px;
+    padding: 2px 8px;
+  }
+  .app-body {
+    background: var(--ind-bg);
+    border: 1px solid var(--ind-border);
+    border-top: 0;
+    border-radius: 0 0 6px 6px;
+    padding: 14px;
+  }
+
+  .view-pane { display: none; }
+  .view-pane.active { display: block; }
+
+  .primary {
+    background: var(--ind-accent);
+    color: #fff;
+    border: 1px solid var(--ind-accent-hover);
+    border-radius: var(--ind-radius);
+    padding: 6px 14px;
+    font-weight: 600;
+  }
+  .primary:hover:not(:disabled) { background: var(--ind-accent-hover); }
+  .secondary {
+    background: var(--ind-surface);
+    color: var(--ind-ink);
+    border: 1px solid var(--ind-border);
+    border-radius: var(--ind-radius);
+    padding: 5px 12px;
+    font-weight: 600;
+  }
+  .secondary:hover:not(:disabled) { background: var(--ind-surface-hover); }
+  .compact { padding: 3px 9px; font-size: 12px; }
+
+  .error-banner {
+    background: var(--ind-ng-soft);
+    border: 1px solid var(--ind-ng-border);
+    color: var(--ind-ng);
+    border-radius: var(--ind-radius);
+    padding: 8px 11px;
+    font-size: 12.5px;
+    font-weight: 600;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+  }
+  .hardware-warning {
+    background: var(--ind-warn-soft);
+    border: 1px solid #fcd34d;
+    color: #92400e;
+    border-radius: var(--ind-radius);
+    padding: 7px 10px;
+    font-size: 12px;
+    font-weight: 600;
+  }
+  .status-banner {
+    background: var(--ind-accent-soft);
+    border: 1px solid #93c5fd;
+    color: #1e3a8a;
+    border-radius: var(--ind-radius);
+    padding: 7px 10px;
+    font-size: 12px;
+    font-weight: 600;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .spinner {
+    width: 14px; height: 14px; border-radius: 50%;
+    border: 2px solid #93c5fd; border-top-color: var(--ind-accent);
+    animation: spin .8s linear infinite; display: inline-block;
+  }
+  @keyframes spin { to { transform: rotate(360deg); } }
+
+  /* ================= VIEW 1: CHANNEL METRICS MODAL ================= */
+  .modal-sandbox {
+    display: grid;
+    grid-template-columns: 280px minmax(0, 1fr);
+    gap: 14px;
+    align-items: start;
+  }
+  .modal-backdrop-sim {
+    background: rgba(15, 23, 42, .12);
+    border: 1px solid var(--ind-border);
+    border-radius: 6px;
+    padding: 14px;
+  }
+  .user-modal {
+    background: var(--ind-surface);
+    border: 1px solid var(--ind-border);
+    border-radius: 6px;
+    box-shadow: 0 10px 28px rgba(15, 23, 42, .14);
+    overflow: hidden;
+  }
+  .modal-heading {
+    background: var(--ind-surface-subtle);
+    border-bottom: 1px solid var(--ind-border-subtle);
+    padding: 10px 14px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+  .modal-heading h2 { font-size: 15px; }
+  .user-form { padding: 12px 14px; display: flex; flex-direction: column; gap: 12px; }
+  .channel-metrics-selection {
+    display: flex;
+    align-items: flex-end;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+  .field-row { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--ind-muted); font-weight: 700; }
+  .field-row input[type="number"], .field-row select {
+    height: 32px; border: 1px solid var(--ind-border); border-radius: var(--ind-radius);
+    background: var(--ind-surface); padding: 0 8px; color: var(--ind-ink); font-weight: 400;
+  }
+  .field-row input.invalid, .field-row select.invalid {
+    border-color: var(--ind-ng);
+    background: var(--ind-ng-soft);
+  }
+  .field-err { font-size: 11px; color: var(--ind-ng); font-weight: 600; }
+  .checkbox-label {
+    display: inline-flex; flex-direction: row; align-items: center; gap: 6px;
+    font-size: 12.5px; color: var(--ind-ink); font-weight: 600; cursor: pointer;
+  }
+  .channel-metric-group {
+    border: 1px solid var(--ind-border);
+    border-radius: 5px;
+    padding: 10px 12px;
+    margin: 0;
+    background: #fff;
+  }
+  .channel-metric-group legend {
+    padding: 0 6px;
+    font-weight: 700;
+    font-size: 12.5px;
+    color: var(--ind-ink-secondary);
+  }
+  .channel-metric-hint {
+    font-size: 11.5px;
+    color: var(--ind-muted);
+    margin: 4px 0 8px;
+    font-weight: 400;
+  }
+  .channel-metrics-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+    gap: 10px;
+  }
+  .channel-metrics-acoustic {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
+  }
+  .channel-metrics-bound { display: flex; flex-direction: column; gap: 6px; padding-top: 4px; }
+  .seg-tabs {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-bottom: 10px;
+    padding-bottom: 8px;
+    border-bottom: 1px solid var(--ind-border-subtle);
+  }
+  .seg-tab-btns { display: flex; gap: 6px; }
+  .seg-tab-btn {
+    padding: 5px 12px;
+    border-radius: 4px;
+    border: 1px solid var(--ind-border);
+    background: var(--ind-surface-subtle);
+    color: var(--ind-ink-secondary);
+    font-weight: 600;
+    font-size: 12px;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .seg-tab-btn.active {
+    background: var(--ind-accent);
+    border-color: var(--ind-accent-hover);
+    color: #fff;
+  }
+  .seg-count-pill {
+    font-size: 10.5px;
+    padding: 0 5px;
+    border-radius: 99px;
+    background: rgba(15, 23, 42, .12);
+  }
+  .seg-tab-btn.active .seg-count-pill { background: rgba(255, 255, 255, .24); }
+  .modal-actions {
+    display: flex;
+    justify-content: flex-end;
+    align-items: center;
+    gap: 8px;
+    padding-top: 8px;
+    border-top: 1px solid var(--ind-border-subtle);
+  }
+
+  /* ================= VIEW 2: RUN HISTORY CARD & SUMMARY ================= */
+  .history-layout {
+    display: grid;
+    grid-template-columns: 370px minmax(0, 1fr);
+    gap: 14px;
+    align-items: start;
+  }
+  .develop-run-card {
+    background: #fff;
+    border: 1px solid var(--ind-border);
+    border-left: 4px solid var(--ind-ok);
+    border-radius: 5px;
+    overflow: hidden;
+    box-shadow: 0 2px 8px rgba(15, 23, 42, .06);
+  }
+  .develop-run-card.fail { border-left-color: var(--ind-ng); background: #fffafa; }
+  .develop-run-select {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    padding: 8px 10px;
+    border-bottom: 1px solid var(--ind-border-subtle);
+  }
+  .develop-run-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .develop-run-conclusion {
+    font-size: 19px;
+    font-weight: 700;
+    font-variant-numeric: tabular-nums;
+  }
+  .develop-run-conclusion.pass { color: var(--ind-ok); }
+  .develop-run-conclusion.fail { color: var(--ind-ng); }
+  .develop-run-measurements { padding: 8px 10px; }
+  .develop-run-averages {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 6px;
+    margin: 0 0 6px;
+    text-align: center;
+    font-size: 12px;
+    font-variant-numeric: tabular-nums;
+  }
+  .develop-run-averages dt { color: var(--ind-muted); font-size: 11px; }
+  .develop-run-averages dd { margin: 0; font-weight: 700; font-size: 13px; color: var(--ind-ink); }
+  .scope-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 1px 6px;
+    border-radius: 3px;
+    font-size: 10.5px;
+    font-weight: 600;
+    background: var(--ind-accent-soft);
+    color: var(--ind-accent);
+    border: 1px solid #bfdbfe;
+  }
+  .scope-pill.fail { background: var(--ind-ng-soft); color: var(--ind-ng); border-color: var(--ind-ng-border); }
+  .scope-pill.muted { background: #f1f5f9; color: #475569; border-color: #cbd5e1; }
+  .seg-pair-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 6px;
+    margin: 6px 0;
+  }
+  .seg-mini-box {
+    background: var(--ind-surface-subtle);
+    border: 1px solid var(--ind-border-subtle);
+    border-radius: 4px;
+    padding: 5px 7px;
+    font-size: 11.5px;
+    font-variant-numeric: tabular-nums;
+  }
+  .seg-mini-box.ng { background: var(--ind-ng-soft); border-color: var(--ind-ng-border); }
+  .seg-mini-box.ok { background: var(--ind-ok-soft); border-color: var(--ind-ok-border); }
+  .develop-run-summary {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 12px;
+    background: #fff;
+    border: 1px solid var(--ind-border);
+    font-variant-numeric: tabular-nums;
+  }
+  .develop-run-summary th, .develop-run-summary td {
+    padding: 4px 5px;
+    border-bottom: 1px solid var(--ind-border-subtle);
+    text-align: center;
+  }
+  .develop-run-summary thead th { background: var(--ind-surface-subtle); font-weight: 600; }
+  .develop-run-summary tbody th { text-align: left; font-weight: 500; }
+  .develop-run-summary td.pass { color: var(--ind-ok); font-weight: 700; }
+  .develop-run-summary td.fail { color: var(--ind-ng); font-weight: 700; }
+
+  .summary-panel {
+    background: #fff;
+    border: 1px solid var(--ind-border);
+    border-radius: 5px;
+    padding: 12px 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .summary-panel-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    border-bottom: 1px solid var(--ind-border-subtle);
+    padding-bottom: 8px;
+  }
+  .kv-grid {
+    display: grid;
+    grid-template-columns: 140px minmax(0, 1fr);
+    gap: 5px 12px;
+    font-size: 12.5px;
+    margin: 0;
+  }
+  .kv-grid dt { color: var(--ind-muted); font-weight: 600; }
+  .kv-grid dd { margin: 0; font-variant-numeric: tabular-nums; font-weight: 600; }
+  .check-list {
+    margin: 0;
+    padding-left: 18px;
+    font-size: 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+  .check-list li.ng { color: var(--ind-ng); font-weight: 600; }
+  .check-list li.ok { color: var(--ind-ok); }
+
+  /* ================= VIEW 3: SPL & LOUDNESS CHARTS ================= */
+  .dashboard-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 12px;
+  }
+  .chart-card {
+    background: #fff;
+    border: 1px solid var(--ind-border);
+    border-radius: 5px;
+    padding: 10px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .chart-card.full-span { grid-column: 1 / -1; }
+  .chart-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+  .chart-head h3 { font-size: 13.5px; }
+  .chart-pills { display: flex; flex-wrap: wrap; gap: 6px; font-size: 11px; }
+  .metric-pill {
+    padding: 2px 7px;
+    border-radius: 3px;
+    background: var(--ind-surface-subtle);
+    border: 1px solid var(--ind-border-subtle);
+    font-variant-numeric: tabular-nums;
+    font-weight: 600;
+  }
+  .metric-pill.ok { background: var(--ind-ok-soft); border-color: var(--ind-ok-border); color: var(--ind-ok); }
+  .metric-pill.ng { background: var(--ind-ng-soft); border-color: var(--ind-ng-border); color: var(--ind-ng); }
+  .svg-wrap { position: relative; width: 100%; }
+  .chart-svg { width: 100%; height: 245px; display: block; background: #fcfdff; border: 1px solid var(--ind-border-subtle); border-radius: 4px; }
+  .chart-tooltip {
+    position: absolute;
+    pointer-events: none;
+    background: rgba(15, 23, 42, .92);
+    color: #f8fafc;
+    padding: 5px 8px;
+    border-radius: 4px;
+    font-size: 11px;
+    white-space: nowrap;
+    display: none;
+    z-index: 20;
+    box-shadow: 0 4px 12px rgba(0, 0, 0, .2);
+  }
+  .chart-legend {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 12px;
+    font-size: 11px;
+    color: var(--ind-muted);
+  }
+  .legend-item { display: inline-flex; align-items: center; gap: 5px; }
+  .legend-swatch { width: 12px; height: 10px; border-radius: 2px; display: inline-block; }
+
+  @media (max-width: 960px) {
+    .modal-sandbox, .history-layout, .dashboard-grid, .manifest-drawer { grid-template-columns: 1fr; }
+    .channel-metrics-acoustic { grid-template-columns: 1fr; }
+  }
+</style>
+</head>
+<body class="highlight-changes">
+
+  <!-- ==================== PROTOTYPE TOOLBAR (NOT PART OF PRODUCTION UI) ==================== -->
+  <aside class="proto-bar" aria-label="原型演示控制栏">
+    <div class="proto-row">
+      <span class="proto-tag">PROTOTYPE-ONLY</span>
+      <span class="proto-title">Brownfield 改造差异预览</span>
+
+      <div class="proto-group" role="tablist" aria-label="视图切换">
+        <button class="proto-btn active" data-view-btn="config" onclick="setView('config')">① 声学参数配置弹窗</button>
+        <button class="proto-btn" data-view-btn="history" onclick="setView('history')">② 运行结果与判定卡</button>
+        <button class="proto-btn" data-view-btn="charts" onclick="setView('charts')">③ 声压级/响度曲线图</button>
+      </div>
+
+      <div class="proto-group" aria-label="改造前后对比">
+        <button class="proto-btn diff-before" id="btn-before" onclick="setDiff('before')">Before (现状近似)</button>
+        <button class="proto-btn active" id="btn-after" onclick="setDiff('after')">After (改造方案)</button>
+      </div>
+
+      <button class="proto-btn highlight-on" id="btn-highlight" onclick="toggleHighlight()">Highlight Changes: ON</button>
+      <button class="proto-btn" id="btn-manifest" onclick="toggleManifest()">变更清单与不动范围 ▼</button>
+    </div>
+
+    <div class="proto-row">
+      <span class="proto-label">产品状态切换:</span>
+      <div class="proto-states" id="state-buttons">
+        <button class="proto-state-btn active" data-state="max" onclick="setScenario('max')">正常 · 取3/4段较大值（默认）</button>
+        <button class="proto-state-btn" data-state="combined" onclick="setScenario('combined')">正常 · 合并平均</button>
+        <button class="proto-state-btn warn" data-state="separate_ng" onclick="setScenario('separate_ng')">正常 · 3/4段分别判定（第4段超限NG）</button>
+        <button class="proto-state-btn" data-state="disabled_full" onclick="setScenario('disabled_full')">关闭平稳段开关（回退全窗口）</button>
+        <button class="proto-state-btn danger" data-state="seg_fail" onclick="setScenario('seg_fail')">异常 · 分段失败直接判NG</button>
+        <button class="proto-state-btn danger" data-state="validation_err" onclick="setScenario('validation_err')">校验错误（配置表单）</button>
+        <button class="proto-state-btn" data-state="loading" onclick="setScenario('loading')">加载 / 保存中</button>
+        <button class="proto-state-btn danger" data-state="io_error" onclick="setScenario('io_error')">后端读取失败（可重试）</button>
+      </div>
+    </div>
+
+    <div class="manifest-drawer hidden" id="manifest-drawer">
+      <div class="manifest-col">
+        <h4>变更清单（点击可跳转并高亮定位元素）</h4>
+        <ul class="manifest-list">
+          <li><button class="manifest-item" onclick="focusChange('config','cm-steady-group')"><span class="badge-new">NEW</span><span><strong>声学参数弹窗 · 4 段平稳段参数组</strong>：新增启用开关（默认开）、平稳时长（默认 1.2 s）、起始偏移下限/上限（默认 0.4–0.6 s）、汇总模式选择（默认“取第 3、4 段较大值”）。</span></button></li>
+          <li><button class="manifest-item" onclick="focusChange('config','cm-limits-group')"><span class="badge-mod">MODIFIED</span><span><strong>声学参数弹窗 · SPL/响度限值区</strong>：选为“第 3、4 段分别判定”时切换为“第 3 段限值 | 第 4 段限值”独立页签，支持一键复制第 3 段限值到第 4 段。</span></button></li>
+          <li><button class="manifest-item" onclick="focusChange('history','history-metrics')"><span class="badge-mod">MODIFIED</span><span><strong>运行历史卡与分析详情摘要</strong>：平均/峰值与 PLC 上报峰值改用平稳段结果并标注区间来源；“分别判定”时拆行显示第 3、4 段实测与 OK/NG；分段失败直接判 NG 并写明原因。</span></button></li>
+          <li><button class="manifest-item" onclick="focusChange('charts','chart-spl')"><span class="badge-mod">MODIFIED</span><span><strong>声压级 / 响度全窗口曲线图</strong>：保留完整时间轴，用半透明色带与起止标注高亮第 3、4 段实际截取的平稳段；“分别判定”时按段显示各自限值线，悬停提示标注所属区段。</span></button></li>
+        </ul>
+      </div>
+      <div class="manifest-col">
+        <h4>Unchanged / Do-Not-Touch UI Boundaries（保持不变区域）</h4>
+        <div class="unchanged-box">
+          以下现有 UI 区域完全保留原样式、结构与交互，禁止在实现中意外改动：
+          <ul>
+            <li><strong>顶部导航栏与权限壳</strong>（<code>legacy-topbar</code>）及测试/历史/归档整体多栏布局。</li>
+            <li><strong>声学参数弹窗其余区域</strong>：物理通道下拉、撤销本通道修改、STFT 参数与评分、FFT / 倍频程限值、底部取消/保存按钮栏。</li>
+            <li><strong>运行历史卡其余行</strong>：SN/型号/扭矩标题、音频回放通道切换、频谱得分、AI 分析、人工复判按钮组。</li>
+            <li><strong>其他分析面板与导出</strong>：STFT 声谱图、FFT、1/3 倍频程、振动面板、实时预览瞬时读数、<code>检测记录.xlsx</code> 10 列格式。</li>
+          </ul>
+        </div>
+      </div>
+    </div>
+  </aside>
+
+  <!-- ==================== PRODUCTION APP SHELL ==================== -->
+  <div class="app-shell">
+    <header class="legacy-topbar">
+      <div class="legacy-brand"><span class="brand-mark">声</span>精诚电机声学检测系统</div>
+      <span class="mount-note" id="mount-note">挂载位置：配置管理 &gt; 输入 N 声学参数</span>
+    </header>
+
+    <main class="app-body">
+
+      <!-- ==================== VIEW 1: 声学参数配置弹窗 ==================== -->
+      <section class="view-pane active" id="view-config" aria-label="声学参数配置弹窗">
+        <div class="modal-sandbox">
+          <aside class="wf-shell">
+            <div class="wf-head"><span>配置管理页面（背景入口）</span><span class="wf-badge">EXISTING · UNCHANGED</span></div>
+            <p style="font-size:11.5px;margin-bottom:8px;">当前配置：#2 工位 2 产线产测 · 48 kHz · 录音 8.85 s · 分析窗口 0.10–8.80 s</p>
+            <div class="wf-bars" style="flex-direction:column;">
+              <div class="wf-chip">通道 1 · 声学（CH1） → [输入 1 声学参数]</div>
+              <div class="wf-chip" style="border-color:#64748b;font-weight:700;">通道 2 · 声学（CH2） → [输入 2 声学参数] ← 当前编辑</div>
+              <div class="wf-chip">通道 4 · 振动通道（跳过声学平稳段）</div>
+              <div class="wf-chip">批量操作 → [声学参数（应用到所选声学通道）]</div>
+            </div>
+          </aside>
+
+          <div class="modal-backdrop-sim">
+            <section class="user-modal" role="dialog" aria-labelledby="cm-title">
+              <header class="modal-heading">
+                <h2 id="cm-title">声学参数 · 通道 2（CH2 声学通道）</h2>
+                <button class="secondary compact" type="button" onclick="setScenario('max')">重置示例</button>
+              </header>
+
+              <form class="user-form" onsubmit="event.preventDefault(); simulateSave();">
+                <!-- Banner area for loading / error / validation -->
+                <div id="cm-banner-slot"></div>
+
+                <!-- UNCHANGED Channel Selector -->
+                <div class="wf-shell">
+                  <div class="wf-head"><span>通道选择与撤销修改</span><span class="wf-badge">EXISTING · UNCHANGED</span></div>
+                  <div class="channel-metrics-selection">
+                    <div class="wf-chip">物理通道：通道 2 · 参与录音</div>
+                    <div class="wf-chip">SPL 计权：A · 时间常数：0.125 s · 响度单位：sone</div>
+                  </div>
+                </div>
+
+                <!-- NEW: 4段平稳段参数组 -->
+                <fieldset class="channel-metric-group" id="cm-steady-group" data-change-id="cm-steady-group" data-change-kind="NEW">
+                  <legend>4 段平稳段计算（声压级 &amp; 响度）<span class="change-pill new">NEW</span></legend>
+                  <label class="checkbox-label">
+                    <input type="checkbox" id="inp-steady-enabled" checked onchange="onFormEdit()" />
+                    启用 4 段平稳段计算（自动识别第 3、4 段）
+                  </label>
+                  <p class="channel-metric-hint">
+                    开启后，声压级（平均/峰/谷）、响度（平均/峰/谷）及 PLC 上报峰值均仅基于自动识别出的第 3、4 段平稳段计算；若无法分出 4 段或段长不足将直接判 NG。关闭开关则回退为全分析窗口计算。
+                  </p>
+                  <div class="channel-metrics-grid" id="steady-inputs-grid">
+                    <label class="field-row">平稳段时长（秒）
+                      <input type="number" id="inp-steady-dur" step="0.1" value="1.2" oninput="onFormEdit()" />
+                      <span class="field-err" id="err-dur"></span>
+                    </label>
+                    <label class="field-row">起始偏移下限（秒）
+                      <input type="number" id="inp-off-min" step="0.05" value="0.4" oninput="onFormEdit()" />
+                      <span class="field-err" id="err-off-min"></span>
+                    </label>
+                    <label class="field-row">起始偏移上限（秒）
+                      <input type="number" id="inp-off-max" step="0.05" value="0.6" oninput="onFormEdit()" />
+                      <span class="field-err" id="err-off-max"></span>
+                    </label>
+                    <label class="field-row">第 3、4 段汇总与判定方式
+                      <select id="inp-steady-mode" onchange="onModeSelect()">
+                        <option value="max">取第 3、4 段较大值（默认）</option>
+                        <option value="combined">合并第 3、4 段平均（约 2.4 s）</option>
+                        <option value="separate">第 3、4 段分别判定（独立上下限）</option>
+                      </select>
+                    </label>
+                  </div>
+                </fieldset>
+
+                <!-- MODIFIED: 声压级 & 响度限值区 -->
+                <div id="cm-limits-group" data-change-id="cm-limits-group" data-change-kind="MODIFIED">
+                  <div class="seg-tabs" id="seg-tabs-bar" style="display:none;">
+                    <div class="seg-tab-btns">
+                      <button type="button" class="seg-tab-btn active" id="tab-seg3" onclick="switchLimitTab(3)">
+                        第 3 段独立限值 <span class="seg-count-pill" id="cnt-seg3">已启 2 项</span>
+                      </button>
+                      <button type="button" class="seg-tab-btn" id="tab-seg4" onclick="switchLimitTab(4)">
+                        第 4 段独立限值 <span class="seg-count-pill" id="cnt-seg4">已启 2 项</span>
+                      </button>
+                    </div>
+                    <button type="button" class="secondary compact" onclick="copySeg3ToSeg4()">复制第 3 段限值到第 4 段</button>
+                  </div>
+
+                  <p class="channel-metric-hint" id="limits-scope-caption" style="margin-top:0;">
+                    当前生效限值范围：<strong>取第 3、4 段平稳段较大值</strong>（下限校验取较小值）<span class="change-pill mod">MODIFIED</span>
+                  </p>
+
+                  <div class="channel-metrics-acoustic">
+                    <fieldset class="channel-metric-group" id="fs-spl">
+                      <legend id="leg-spl">声压级（SPL 峰值）</legend>
+                      <div class="channel-metrics-grid">
+                        <div class="channel-metrics-bound">
+                          <label class="checkbox-label"><input type="checkbox" id="chk-spl-lo" onchange="onFormEdit()" /> 启用 SPL 下限</label>
+                          <label class="field-row">下限（dB SPL）<input type="number" id="val-spl-lo" step="0.5" value="40" oninput="onFormEdit()" /></label>
+                        </div>
+                        <div class="channel-metrics-bound">
+                          <label class="checkbox-label"><input type="checkbox" id="chk-spl-hi" checked onchange="onFormEdit()" /> 启用 SPL 上限</label>
+                          <label class="field-row">上限（dB SPL）<input type="number" id="val-spl-hi" step="0.5" value="72" oninput="onFormEdit()" /><span class="field-err" id="err-spl-bound"></span></label>
+                        </div>
+                      </div>
+                    </fieldset>
+
+                    <fieldset class="channel-metric-group" id="fs-spl-avg">
+                      <legend id="leg-spl-avg">等效声压级（Leq 平均）</legend>
+                      <div class="channel-metrics-grid">
+                        <div class="channel-metrics-bound">
+                          <label class="checkbox-label"><input type="checkbox" id="chk-leq-lo" onchange="onFormEdit()" /> 启用 Leq 下限</label>
+                          <label class="field-row">下限（dB SPL）<input type="number" id="val-leq-lo" step="0.5" value="40" oninput="onFormEdit()" /></label>
+                        </div>
+                        <div class="channel-metrics-bound">
+                          <label class="checkbox-label"><input type="checkbox" id="chk-leq-hi" checked onchange="onFormEdit()" /> 启用 Leq 上限</label>
+                          <label class="field-row">上限（dB SPL）<input type="number" id="val-leq-hi" step="0.5" value="68" oninput="onFormEdit()" /><span class="field-err" id="err-leq-bound"></span></label>
+                        </div>
+                      </div>
+                    </fieldset>
+
+                    <fieldset class="channel-metric-group" id="fs-loud">
+                      <legend id="leg-loud">响度（峰值）</legend>
+                      <div class="channel-metrics-grid">
+                        <div class="channel-metrics-bound">
+                          <label class="checkbox-label"><input type="checkbox" id="chk-loud-lo" onchange="onFormEdit()" /> 启用响度下限</label>
+                          <label class="field-row">下限（sone）<input type="number" id="val-loud-lo" step="0.5" value="0" oninput="onFormEdit()" /></label>
+                        </div>
+                        <div class="channel-metrics-bound">
+                          <label class="checkbox-label"><input type="checkbox" id="chk-loud-hi" onchange="onFormEdit()" /> 启用响度上限</label>
+                          <label class="field-row">上限（sone）<input type="number" id="val-loud-hi" step="0.5" value="25" oninput="onFormEdit()" /></label>
+                        </div>
+                      </div>
+                    </fieldset>
+
+                    <fieldset class="channel-metric-group" id="fs-loud-avg">
+                      <legend id="leg-loud-avg">平均响度</legend>
+                      <div class="channel-metrics-grid">
+                        <div class="channel-metrics-bound">
+                          <label class="checkbox-label"><input type="checkbox" id="chk-lavg-lo" onchange="onFormEdit()" /> 启用平均响度下限</label>
+                          <label class="field-row">下限（sone）<input type="number" id="val-lavg-lo" step="0.5" value="0" oninput="onFormEdit()" /></label>
+                        </div>
+                        <div class="channel-metrics-bound">
+                          <label class="checkbox-label"><input type="checkbox" id="chk-lavg-hi" onchange="onFormEdit()" /> 启用平均响度上限</label>
+                          <label class="field-row">上限（sone）<input type="number" id="val-lavg-hi" step="0.5" value="22" oninput="onFormEdit()" /></label>
+                        </div>
+                      </div>
+                    </fieldset>
+                  </div>
+                </div>
+
+                <!-- UNCHANGED STFT / FFT / Octave -->
+                <div class="wf-shell">
+                  <div class="wf-head"><span>STFT 参数、STFT 评分、FFT、倍频程与保存按钮栏</span><span class="wf-badge">EXISTING · UNCHANGED</span></div>
+                  <div class="wf-bars">
+                    <span class="wf-chip">STFT 点数 / 色阶 / 评分参考值</span>
+                    <span class="wf-chip">FFT 频带限值曲线</span>
+                    <span class="wf-chip">倍频程限值曲线</span>
+                  </div>
+                </div>
+
+                <div class="modal-actions">
+                  <span id="cm-save-feedback" style="font-size:12px;color:var(--ind-ok);font-weight:600;margin-right:auto;"></span>
+                  <button class="secondary" type="button" id="btn-cm-cancel">取消</button>
+                  <button class="primary" type="submit" id="btn-cm-save">保存</button>
+                </div>
+              </form>
+            </section>
+          </div>
+        </div>
+      </section>
+
+      <!-- ==================== VIEW 2: 运行结果与判定卡 ==================== -->
+      <section class="view-pane" id="view-history" aria-label="运行结果与判定卡">
+        <div class="history-layout">
+          <!-- Left: DevelopRunHistory Card -->
+          <article class="develop-run-card" id="hist-card">
+            <div class="wf-shell" style="border-radius:0;border-width:0 0 1px 0;">
+              <div class="wf-head"><span>运行记录头部 &amp; 回放条</span><span class="wf-badge">EXISTING · UNCHANGED</span></div>
+              <div style="display:flex;justify-content:space-between;align-items:center;">
+                <span><strong>SN：MD3726090904292</strong> · 工位 2 · CH2</span>
+                <span class="develop-run-conclusion pass" id="hist-conclusion" style="filter:none;">OK</span>
+              </div>
+              <div style="font-size:11px;margin-top:4px;">默认回放通道：CH2 · [▶ 播放] [下载 WAV]</div>
+            </div>
+
+            <!-- MODIFIED Metrics Area -->
+            <div class="develop-run-measurements" id="history-metrics" data-change-id="history-metrics" data-change-kind="MODIFIED">
+              <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px;">
+                <span class="scope-pill" id="hist-scope-pill">第 3/4 段较大值 · 1.20 s</span>
+                <span class="change-pill mod">MODIFIED</span>
+              </div>
+
+              <div id="hist-averages-wrap"></div>
+
+              <table class="develop-run-summary" aria-label="检测结果明细">
+                <thead><tr><th>项目</th><th>实测值</th><th>电流</th><th>结果</th></tr></thead>
+                <tbody id="hist-table-body"></tbody>
+              </table>
+
+              <div id="hist-seg-note" style="margin-top:6px;font-size:11px;color:var(--ind-muted);"></div>
+            </div>
+
+            <div class="wf-shell" style="border-radius:0;border-width:1px 0 0 0;">
+              <div class="wf-head" style="margin-bottom:4px;"><span>人工复判操作区</span><span class="wf-badge">EXISTING · UNCHANGED</span></div>
+              <div class="wf-bars">
+                <span class="wf-chip">标为 OK</span>
+                <span class="wf-chip">异音 NG</span>
+                <span class="wf-chip">杂音 NG</span>
+              </div>
+            </div>
+          </article>
+
+          <!-- Right: AnalysisDashboard Detail Summary -->
+          <section class="summary-panel">
+            <div class="summary-panel-head">
+              <div>
+                <strong id="detail-heading">分析已完成 · 通道 2（CH2 声学）</strong>
+                <span class="change-pill mod">MODIFIED</span>
+              </div>
+              <button class="secondary compact" onclick="setView('charts')">查看曲线图中的高亮段 →</button>
+            </div>
+
+            <div id="detail-alert-slot"></div>
+
+            <dl class="kv-grid" id="detail-kv"></dl>
+
+            <div>
+              <strong style="font-size:12.5px;">限值判定明细：</strong>
+              <ul class="check-list" id="detail-checks"></ul>
+            </div>
+
+            <div class="wf-shell">
+              <div class="wf-head"><span>实时监控面板与通道列表说明</span><span class="wf-badge">EXISTING · UNCHANGED</span></div>
+              <p style="font-size:11.5px;">录制过程中的实时瞬时声压级、实时响度及实时 STFT 保持不变；仅录音结束后的分段统计、判定与 PLC 上报峰值采用 4 段平稳段规则。</p>
+            </div>
+          </section>
+        </div>
+      </section>
+
+      <!-- ==================== VIEW 3: 声压级 & 响度曲线图 ==================== -->
+      <section class="view-pane" id="view-charts" aria-label="声压级与响度曲线图">
+        <div class="dashboard-grid">
+          <div class="wf-shell" style="grid-column:1 / -1;">
+            <div class="wf-head">
+              <span>其余分析面板（STFT 声谱图 · FFT · 1/3 倍频程 · 振动脉冲）</span>
+              <span class="wf-badge">EXISTING · UNCHANGED</span>
+            </div>
+            <div class="wf-bars">
+              <span class="wf-chip">STFT 时频声谱图（160×96 + 电流叠加）</span>
+              <span class="wf-chip">FFT 频谱图</span>
+              <span class="wf-chip">1/3 倍频程柱状图</span>
+              <span class="wf-chip">振动分析面板（CH4）</span>
+            </div>
+          </div>
+
+          <div id="chart-fail-banner" class="full-span" style="display:none;"></div>
+
+          <!-- SPL Chart -->
+          <section class="chart-card" id="chart-spl" data-change-id="chart-spl" data-change-kind="MODIFIED">
+            <div class="chart-head">
+              <h3>声压级曲线 · CH2（dB SPL）<span class="change-pill mod">MODIFIED</span></h3>
+              <div class="chart-pills" id="spl-pills"></div>
+            </div>
+            <div class="svg-wrap">
+              <svg class="chart-svg" id="svg-spl" viewBox="0 0 640 245" preserveAspectRatio="none"></svg>
+              <div class="chart-tooltip" id="tip-spl"></div>
+            </div>
+            <div class="chart-legend" id="legend-spl"></div>
+          </section>
+
+          <!-- Loudness Chart -->
+          <section class="chart-card" id="chart-loudness" data-change-id="chart-loudness" data-change-kind="MODIFIED">
+            <div class="chart-head">
+              <h3>响度曲线 · CH2（sone）<span class="change-pill mod">MODIFIED</span></h3>
+              <div class="chart-pills" id="loud-pills"></div>
+            </div>
+            <div class="svg-wrap">
+              <svg class="chart-svg" id="svg-loud" viewBox="0 0 640 245" preserveAspectRatio="none"></svg>
+              <div class="chart-tooltip" id="tip-loud"></div>
+            </div>
+            <div class="chart-legend" id="legend-loud"></div>
+          </section>
+        </div>
+      </section>
+
+    </main>
+  </div>
+
+<script>
+(function () {
+  // Real 174-point CH2 (000001_MD3726090904292) SPL profile (0.10s..8.80s, step 0.05s)
+  const REAL_CH2_SPL = [
+    60.8, 60.9, 61.0, 60.9, 61.3, 60.7, 60.3, 60.3, 60.5, 61.9, 60.9, 60.9, 61.5, 61.6, 60.6, 64.4, 62.5, 61.9,
+    62.2, 62.9, 62.7, 62.6, 62.3, 61.9, 63.4, 61.8, 62.1, 61.2, 62.3, 62.1, 61.1, 60.8, 46.6, 47.5, 67.7, 61.6,
+    62.2, 61.0, 61.0, 61.2, 60.6, 64.8, 62.0, 62.0, 62.4, 62.3, 63.6, 61.5, 61.2, 61.9, 60.5, 61.1, 63.5, 63.4,
+    61.8, 62.4, 63.0, 64.0, 62.5, 61.5, 61.7, 61.5, 59.9, 60.9, 62.6, 62.5, 51.5, 45.5, 47.6, 69.0, 63.2, 62.1,
+    61.6, 61.6, 61.3, 61.5, 61.4, 61.4, 61.4, 61.6, 61.7, 61.5, 61.2, 61.4, 61.9, 62.2, 62.0, 62.1, 62.1, 62.4,
+    62.1, 62.0, 62.1, 62.0, 62.0, 62.1, 62.0, 61.9, 62.3, 62.3, 62.1, 62.2, 62.0, 62.0, 62.0, 62.0, 62.5, 62.5,
+    62.5, 62.6, 59.5, 55.0, 51.1, 49.1, 63.9, 62.2, 62.7, 62.8, 63.0, 62.9, 62.9, 62.9, 62.8, 63.0, 62.8, 63.0,
+    63.0, 62.9, 62.9, 63.1, 63.2, 62.7, 62.9, 63.0, 63.0, 62.8, 63.0, 63.1, 63.2, 63.2, 63.2, 63.3, 63.4, 63.3,
+    63.2, 63.3, 63.3, 63.3, 63.2, 63.0, 63.0, 63.1, 63.0, 63.0, 63.2, 58.3, 51.7, 49.7, 45.5, 45.8, 45.1, 44.7,
+    44.0, 43.6, 44.4, 97.1, 102.0, 83.3, 96.9, 85.7, 80.9, 88.8, 77.5, 72.0
+  ];
+  // Matched Zwicker sone curve derived from SPL profile for realistic visualization
+  const REAL_CH2_LOUD = REAL_CH2_SPL.map((db, idx) => {
+    const t = 0.1 + idx * 0.05;
+    if (t >= 8.3) return Number((16.0 * Math.pow(2, (db - 62.5) / 11.2)).toFixed(1));
+    if (db < 52) return Number((4.2 + (db - 43) * 0.45).toFixed(1));
+    return Number((15.2 + (db - 62.0) * 1.45).toFixed(1));
+  });
+  // Unsegmented continuous curve for seg_fail demo
+  const UNSEG_SPL = Array.from({ length: 60 }, (_, i) => Number((61.8 + Math.sin(i * 0.35) * 0.6).toFixed(1)));
+  const UNSEG_LOUD = Array.from({ length: 60 }, (_, i) => Number((15.3 + Math.sin(i * 0.35) * 0.4).toFixed(1)));
+
+  let currentView = 'config';
+  let currentDiff = 'after';
+  let currentScenario = 'max';
+  let highlightOn = true;
+  let activeLimitTab = 3;
+
+  // Separate mode editable limit store
+  const separateLimits = {
+    3: { splLoOn: false, splLo: '40', splHiOn: true, splHi: '63.5', leqLoOn: false, leqLo: '40', leqHiOn: true, leqHi: '63.0', loudLoOn: false, loudLo: '0', loudHiOn: true, loudHi: '18.5', lavgLoOn: false, lavgLo: '0', lavgHiOn: false, lavgHi: '17.0' },
+    4: { splLoOn: false, splLo: '40', splHiOn: true, splHi: '62.5', leqLoOn: false, leqLo: '40', leqHiOn: true, leqHi: '62.5', loudLoOn: false, loudLo: '0', loudHiOn: true, loudHi: '17.0', lavgLoOn: false, lavgLo: '0', lavgHiOn: false, lavgHi: '16.5' }
+  };
+  const sharedLimits = {
+    splLoOn: false, splLo: '40', splHiOn: true, splHi: '72.0', leqLoOn: false, leqLo: '40', leqHiOn: true, leqHi: '68.0', loudLoOn: false, loudLo: '0', loudHiOn: false, loudHi: '25.0', lavgLoOn: false, lavgLo: '0', lavgHiOn: false, lavgHi: '22.0'
+  };
+
+  window.setView = function (view) {
+    currentView = view;
+    document.querySelectorAll('[data-view-btn]').forEach(btn => {
+      btn.classList.toggle('active', btn.getAttribute('data-view-btn') === view);
+    });
+    document.querySelectorAll('.view-pane').forEach(p => p.classList.remove('active'));
+    document.getElementById('view-' + view).classList.add('active');
+    const mounts = {
+      config: '挂载位置：配置管理 > 输入 N 声学参数',
+      history: '挂载位置：生产测试 > 运行历史 & 当前分析详情',
+      charts: '挂载位置：分析面板 > 声压级曲线 & 响度曲线'
+    };
+    document.getElementById('mount-note').textContent = mounts[view];
+    if (view === 'charts') renderCharts();
+  };
+
+  window.setDiff = function (diff) {
+    currentDiff = diff;
+    document.getElementById('btn-before').classList.toggle('active', diff === 'before');
+    document.getElementById('btn-after').classList.toggle('active', diff === 'after');
+    renderAll();
+  };
+
+  window.toggleHighlight = function () {
+    highlightOn = !highlightOn;
+    document.body.classList.toggle('highlight-changes', highlightOn);
+    const btn = document.getElementById('btn-highlight');
+    btn.classList.toggle('highlight-on', highlightOn);
+    btn.textContent = 'Highlight Changes: ' + (highlightOn ? 'ON' : 'OFF');
+  };
+
+  window.toggleManifest = function () {
+    const el = document.getElementById('manifest-drawer');
+    const open = el.classList.toggle('hidden');
+    document.getElementById('btn-manifest').textContent = open ? '变更清单与不动范围 ▼' : '变更清单与不动范围 ▲';
+  };
+
+  window.focusChange = function (view, id) {
+    setView(view);
+    const target = document.querySelector('[data-change-id="' + id + '"]');
+    if (target) {
+      target.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      target.classList.remove('pulse-target');
+      void target.offsetWidth;
+      target.classList.add('pulse-target');
+    }
+  };
+
+  window.setScenario = function (sc) {
+    currentScenario = sc;
+    document.querySelectorAll('[data-state]').forEach(b => b.classList.toggle('active', b.getAttribute('data-state') === sc));
+    // Reset interactive config controls to match scenario cleanly
+    const en = document.getElementById('inp-steady-enabled');
+    const dur = document.getElementById('inp-steady-dur');
+    const oMin = document.getElementById('inp-off-min');
+    const oMax = document.getElementById('inp-off-max');
+    const mode = document.getElementById('inp-steady-mode');
+    document.getElementById('cm-save-feedback').textContent = '';
+
+    if (sc === 'max' || sc === 'seg_fail' || sc === 'loading' || sc === 'io_error') {
+      en.checked = true; dur.value = '1.2'; oMin.value = '0.4'; oMax.value = '0.6'; mode.value = 'max';
+    } else if (sc === 'combined') {
+      en.checked = true; dur.value = '1.2'; oMin.value = '0.4'; oMax.value = '0.6'; mode.value = 'combined';
+    } else if (sc === 'separate_ng') {
+      en.checked = true; dur.value = '1.2'; oMin.value = '0.4'; oMax.value = '0.6'; mode.value = 'separate';
+      activeLimitTab = 4;
+    } else if (sc === 'disabled_full') {
+      en.checked = false; dur.value = '1.2'; oMin.value = '0.4'; oMax.value = '0.6'; mode.value = 'max';
+    } else if (sc === 'validation_err') {
+      en.checked = true; dur.value = '12.0'; oMin.value = '0.8'; oMax.value = '0.5'; mode.value = 'max';
+    }
+    loadLimitFields();
+    renderAll();
+  };
+
+  function getActiveLimitObj() {
+    const mode = document.getElementById('inp-steady-mode').value;
+    const enabled = document.getElementById('inp-steady-enabled').checked;
+    return (currentDiff === 'after' && enabled && mode === 'separate') ? separateLimits[activeLimitTab] : sharedLimits;
+  }
+
+  function loadLimitFields() {
+    const d = getActiveLimitObj();
+    document.getElementById('chk-spl-lo').checked = d.splLoOn;
+    document.getElementById('val-spl-lo').value = d.splLo;
+    document.getElementById('chk-spl-hi').checked = d.splHiOn;
+    document.getElementById('val-spl-hi').value = d.splHi;
+    document.getElementById('chk-leq-lo').checked = d.leqLoOn;
+    document.getElementById('val-leq-lo').value = d.leqLo;
+    document.getElementById('chk-leq-hi').checked = d.leqHiOn;
+    document.getElementById('val-leq-hi').value = d.leqHi;
+    document.getElementById('chk-loud-lo').checked = d.loudLoOn;
+    document.getElementById('val-loud-lo').value = d.loudLo;
+    document.getElementById('chk-loud-hi').checked = d.loudHiOn;
+    document.getElementById('val-loud-hi').value = d.loudHi;
+    document.getElementById('chk-lavg-lo').checked = d.lavgLoOn;
+    document.getElementById('val-lavg-lo').value = d.lavgLo;
+    document.getElementById('chk-lavg-hi').checked = d.lavgHiOn;
+    document.getElementById('val-lavg-hi').value = d.lavgHi;
+  }
+
+  function persistLimitFields() {
+    const d = getActiveLimitObj();
+    d.splLoOn = document.getElementById('chk-spl-lo').checked;
+    d.splLo = document.getElementById('val-spl-lo').value;
+    d.splHiOn = document.getElementById('chk-spl-hi').checked;
+    d.splHi = document.getElementById('val-spl-hi').value;
+    d.leqLoOn = document.getElementById('chk-leq-lo').checked;
+    d.leqLo = document.getElementById('val-leq-lo').value;
+    d.leqHiOn = document.getElementById('chk-leq-hi').checked;
+    d.leqHi = document.getElementById('val-leq-hi').value;
+    d.loudLoOn = document.getElementById('chk-loud-lo').checked;
+    d.loudLo = document.getElementById('val-loud-lo').value;
+    d.loudHiOn = document.getElementById('chk-loud-hi').checked;
+    d.loudHi = document.getElementById('val-loud-hi').value;
+    d.lavgLoOn = document.getElementById('chk-lavg-lo').checked;
+    d.lavgLo = document.getElementById('val-lavg-lo').value;
+    d.lavgHiOn = document.getElementById('chk-lavg-hi').checked;
+    d.lavgHi = document.getElementById('val-lavg-hi').value;
+  }
+
+  window.switchLimitTab = function (seg) {
+    persistLimitFields();
+    activeLimitTab = seg;
+    loadLimitFields();
+    renderConfigForm();
+  };
+
+  window.copySeg3ToSeg4 = function () {
+    persistLimitFields();
+    separateLimits[4] = Object.assign({}, separateLimits[3]);
+    loadLimitFields();
+    renderConfigForm();
+    document.getElementById('cm-save-feedback').textContent = '已将第 3 段限值复制到第 4 段（尚未保存）';
+  };
+
+  window.onModeSelect = function () {
+    loadLimitFields();
+    renderConfigForm();
+  };
+
+  window.onFormEdit = function () {
+    persistLimitFields();
+    if (currentScenario === 'validation_err') {
+      // Allow live recovery when user fixes fields
+      currentScenario = 'max';
+      document.querySelectorAll('[data-state]').forEach(b => b.classList.remove('active'));
+    }
+    document.getElementById('cm-save-feedback').textContent = '';
+    renderConfigForm();
+  };
+
+  window.simulateSave = function () {
+    const fb = document.getElementById('cm-save-feedback');
+    fb.textContent = '正在保存…';
+    setTimeout(() => { fb.textContent = '✓ 已保存到通道 2 配置'; }, 350);
+  };
+
+  function validateForm() {
+    const errors = { dur: '', offMin: '', offMax: '', spl: '', leq: '' };
+    const en = document.getElementById('inp-steady-enabled').checked;
+    const dur = parseFloat(document.getElementById('inp-steady-dur').value);
+    const oMin = parseFloat(document.getElementById('inp-off-min').value);
+    const oMax = parseFloat(document.getElementById('inp-off-max').value);
+    if (en) {
+      if (!Number.isFinite(dur) || dur < 0.2 || dur > 10.0) errors.dur = '平稳段时长须在 0.2–10.0 秒之间';
+      if (!Number.isFinite(oMin) || oMin < 0 || oMin > 5.0) errors.offMin = '须在 0.0–5.0 秒之间';
+      if (!Number.isFinite(oMax) || oMax < 0 || oMax > 5.0) errors.offMax = '须在 0.0–5.0 秒之间';
+      else if (Number.isFinite(oMin) && oMin > oMax) errors.offMax = '起始偏移上限不得小于下限';
+    }
+    if (document.getElementById('chk-spl-lo').checked && document.getElementById('chk-spl-hi').checked) {
+      if (parseFloat(document.getElementById('val-spl-lo').value) >= parseFloat(document.getElementById('val-spl-hi').value)) {
+        errors.spl = 'SPL 下限必须小于上限';
+      }
+    }
+    if (document.getElementById('chk-leq-lo').checked && document.getElementById('chk-leq-hi').checked) {
+      if (parseFloat(document.getElementById('val-leq-lo').value) >= parseFloat(document.getElementById('val-leq-hi').value)) {
+        errors.leq = 'Leq 下限必须小于上限';
+      }
+    }
+    const msgs = Object.values(errors).filter(Boolean);
+    return { errors, first: msgs[0] || '' };
+  }
+
+  function countEnabled(d) {
+    return [d.splLoOn, d.splHiOn, d.leqLoOn, d.leqHiOn, d.loudLoOn, d.loudHiOn, d.lavgLoOn, d.lavgHiOn].filter(Boolean).length;
+  }
+
+  function renderConfigForm() {
+    const isBefore = currentDiff === 'before';
+    const steadyGroup = document.getElementById('cm-steady-group');
+    steadyGroup.style.display = isBefore ? 'none' : '';
+
+    const en = document.getElementById('inp-steady-enabled').checked;
+    const mode = document.getElementById('inp-steady-mode').value;
+    const loading = currentScenario === 'loading' && !isBefore;
+    const ioErr = currentScenario === 'io_error' && !isBefore;
+
+    document.getElementById('inp-steady-dur').disabled = !en || loading || ioErr;
+    document.getElementById('inp-off-min').disabled = !en || loading || ioErr;
+    document.getElementById('inp-off-max').disabled = !en || loading || ioErr;
+    document.getElementById('inp-steady-mode').disabled = !en || loading || ioErr;
+
+    const showSegTabs = !isBefore && en && mode === 'separate';
+    document.getElementById('seg-tabs-bar').style.display = showSegTabs ? 'flex' : 'none';
+    document.getElementById('tab-seg3').classList.toggle('active', activeLimitTab === 3);
+    document.getElementById('tab-seg4').classList.toggle('active', activeLimitTab === 4);
+    document.getElementById('cnt-seg3').textContent = '已启 ' + countEnabled(separateLimits[3]) + ' 项';
+    document.getElementById('cnt-seg4').textContent = '已启 ' + countEnabled(separateLimits[4]) + ' 项';
+
+    const cap = document.getElementById('limits-scope-caption');
+    if (isBefore) {
+      cap.innerHTML = '当前生效限值范围：<strong>整个分析窗口（默认现状）</strong>';
+    } else if (!en) {
+      cap.innerHTML = '当前生效限值范围：<strong>全分析窗口（已关闭平稳段模式）</strong><span class="change-pill mod">MODIFIED</span>';
+    } else if (mode === 'max') {
+      cap.innerHTML = '当前生效限值范围：<strong>取第 3、4 段平稳段较大值</strong>（下限校验取较小值）<span class="change-pill mod">MODIFIED</span>';
+    } else if (mode === 'combined') {
+      cap.innerHTML = '当前生效限值范围：<strong>第 3、4 段平稳段合并平均（约 2.4 s）</strong><span class="change-pill mod">MODIFIED</span>';
+    } else {
+      cap.innerHTML = '当前正在编辑：<strong>第 ' + activeLimitTab + ' 段独立上下限</strong>（第 3、4 段分别校验）<span class="change-pill mod">MODIFIED</span>';
+    }
+
+    const prefix = showSegTabs ? ('第 ' + activeLimitTab + ' 段 · ') : '';
+    document.getElementById('leg-spl').textContent = prefix + '声压级（SPL 峰值）';
+    document.getElementById('leg-spl-avg').textContent = prefix + '等效声压级（Leq 平均）';
+    document.getElementById('leg-loud').textContent = prefix + '响度（峰值）';
+    document.getElementById('leg-loud-avg').textContent = prefix + '平均响度';
+
+    const v = validateForm();
+    document.getElementById('err-dur').textContent = v.errors.dur;
+    document.getElementById('inp-steady-dur').classList.toggle('invalid', !!v.errors.dur);
+    document.getElementById('err-off-min').textContent = v.errors.offMin;
+    document.getElementById('inp-off-min').classList.toggle('invalid', !!v.errors.offMin);
+    document.getElementById('err-off-max').textContent = v.errors.offMax;
+    document.getElementById('inp-off-max').classList.toggle('invalid', !!v.errors.offMax);
+    document.getElementById('err-spl-bound').textContent = v.errors.spl;
+    document.getElementById('err-leq-bound').textContent = v.errors.leq;
+
+    const slot = document.getElementById('cm-banner-slot');
+    if (ioErr) {
+      slot.innerHTML = '<div class="error-banner" role="alert"><span>读取/保存声学参数失败：后端服务暂不可达（IPC 超时）。请重试读取。</span><button type="button" class="secondary compact" onclick="setScenario(\'max\')">重新读取声学参数</button></div>';
+    } else if (loading) {
+      slot.innerHTML = '<div class="status-banner" role="status"><span class="spinner"></span><span>正在读取通道声学参数并校验修订号…</span></div>';
+    } else if (v.first && !isBefore) {
+      slot.innerHTML = '<div class="error-banner" role="alert"><span>参数校验未通过：' + v.first + '</span></div>';
+    } else {
+      slot.innerHTML = '';
+    }
+
+    const allDisabled = loading || ioErr;
+    document.querySelectorAll('#cm-limits-group input, #cm-limits-group select').forEach(el => { el.disabled = allDisabled; });
+    const saveBtn = document.getElementById('btn-cm-save');
+    saveBtn.disabled = allDisabled || (!isBefore && !!v.first);
+    saveBtn.textContent = loading ? '正在读取…' : '保存';
+  }
+
+  function effectiveHistoryScenario() {
+    if (currentDiff === 'before') return 'before';
+    if (currentScenario === 'validation_err' || currentScenario === 'loading' || currentScenario === 'io_error') return 'max';
+    return currentScenario;
+  }
+
+  function renderHistoryAndDetail() {
+    const sc = effectiveHistoryScenario();
+    const card = document.getElementById('hist-card');
+    const conc = document.getElementById('hist-conclusion');
+    const pill = document.getElementById('hist-scope-pill');
+    const avgWrap = document.getElementById('hist-averages-wrap');
+    const tbody = document.getElementById('hist-table-body');
+    const note = document.getElementById('hist-seg-note');
+
+    const alertSlot = document.getElementById('detail-alert-slot');
+    const kv = document.getElementById('detail-kv');
+    const checks = document.getElementById('detail-checks');
+
+    const isNg = (sc === 'separate_ng' || sc === 'seg_fail' || sc === 'before' || sc === 'disabled_full');
+    card.classList.toggle('fail', isNg);
+    conc.className = 'develop-run-conclusion ' + (isNg ? 'fail' : 'pass');
+    conc.textContent = isNg ? 'NG' : 'OK';
+
+    if (sc === 'before' || sc === 'disabled_full') {
+      pill.className = 'scope-pill muted';
+      pill.textContent = sc === 'before' ? '全分析窗口 · 0.10–8.80 s（改造前）' : '全分析窗口 · 已关闭平稳段开关';
+      avgWrap.innerHTML = '<dl class="develop-run-averages"><div><dt>平均声压级</dt><dd style="color:var(--ind-ng);">91.20 dB SPL</dd></div><div><dt>平均响度</dt><dd style="color:var(--ind-ng);">48.60 sone</dd></div></dl>';
+      tbody.innerHTML =
+        '<tr><th>峰值声压级</th><td>102.00 dB SPL</td><td>2.81 A</td><td class="fail">不通过</td></tr>' +
+        '<tr><th>峰值响度</th><td>84.30 sone</td><td>2.81 A</td><td class="fail">不通过</td></tr>' +
+        '<tr><th>频谱得分</th><td>0.94</td><td>-</td><td class="pass">通过</td></tr>' +
+        '<tr><th>AI 分析</th><td>0.08</td><td>-</td><td class="pass">通过</td></tr>';
+      note.textContent = '说明：末尾 8.35–8.80 s 机械冲击被计入全窗口平均与峰值（比平稳电机声偏高 ~29 dB）。';
+      alertSlot.innerHTML = '<div class="hardware-warning">当前未启用 4 段平稳段过滤，末尾 8.35–8.80 s 机械冲击已计入全窗口统计并上报 PLC。</div>';
+      kv.innerHTML =
+        '<dt>分析窗口</dt><dd>0.10–8.80 s（全窗口）</dd>' +
+        '<dt>等效声压级（Leq）</dt><dd style="color:var(--ind-ng);">91.20 dB SPL</dd>' +
+        '<dt>峰值 / 谷值声压级</dt><dd>102.00 / 43.60 dB SPL</dd>' +
+        '<dt>平均 / 峰值响度</dt><dd>48.60 / 84.30 sone</dd>' +
+        '<dt>PLC 上报峰值</dt><dd>SPL 102.00 dB / 响度 84.30 sone</dd>';
+      checks.innerHTML =
+        '<li class="ng">CH2 · 声压级峰值 · 不通过 · 102.00 dB SPL 超过上限 72.00 dB SPL</li>' +
+        '<li class="ng">CH2 · 等效声压级 · 不通过 · 91.20 dB SPL 超过上限 68.00 dB SPL</li>';
+      return;
+    }
+
+    if (sc === 'max') {
+      pill.className = 'scope-pill';
+      pill.textContent = '第 3/4 段较大值 · 1.20 s';
+      avgWrap.innerHTML = '<dl class="develop-run-averages"><div><dt>平均声压级</dt><dd>63.02 dB SPL</dd></div><div><dt>平均响度</dt><dd>16.40 sone</dd></div></dl>';
+      tbody.innerHTML =
+        '<tr><th>峰值声压级</th><td>63.40 dB SPL</td><td>2.81 A</td><td class="pass">通过</td></tr>' +
+        '<tr><th>峰值响度</th><td>17.20 sone</td><td>2.81 A</td><td class="pass">通过</td></tr>' +
+        '<tr><th>频谱得分</th><td>0.94</td><td>-</td><td class="pass">通过</td></tr>' +
+        '<tr><th>AI 分析</th><td>0.08</td><td>-</td><td class="pass">通过</td></tr>';
+      note.textContent = '已选区段：第 3 段 3.95–5.15 s（+0.50 s）· 第 4 段 6.20–7.40 s（+0.48 s）';
+      alertSlot.innerHTML = '';
+      kv.innerHTML =
+        '<dt>计算模式</dt><dd>4 段平稳段 · 取第 3、4 段较大值（1.20 s）</dd>' +
+        '<dt>第 3 段平稳区间</dt><dd>3.95–5.15 s（均值 62.02 / 峰值 62.60 dB SPL · 15.25 sone）</dd>' +
+        '<dt>第 4 段平稳区间</dt><dd>6.20–7.40 s（均值 63.02 / 峰值 63.40 dB SPL · 16.40 sone）</dd>' +
+        '<dt>汇总输出</dt><dd>平均 63.02 dB SPL / 峰值 63.40 dB SPL · 平均 16.40 / 峰值 17.20 sone</dd>' +
+        '<dt>PLC 上报峰值</dt><dd>SPL 63.40 dB / 响度 17.20 sone（已避开 8.35 s 末尾冲击）</dd>';
+      checks.innerHTML =
+        '<li class="ok">CH2 · 声压级（取较大值） · 通过 · 峰值 63.40 ≤ 72.00 dB SPL</li>' +
+        '<li class="ok">CH2 · 等效声压级（取较大值） · 通过 · 63.02 ≤ 68.00 dB SPL</li>';
+      return;
+    }
+
+    if (sc === 'combined') {
+      pill.className = 'scope-pill';
+      pill.textContent = '第 3/4 段合并平均 · 2.40 s';
+      avgWrap.innerHTML = '<dl class="develop-run-averages"><div><dt>平均声压级</dt><dd>62.55 dB SPL</dd></div><div><dt>平均响度</dt><dd>15.83 sone</dd></div></dl>';
+      tbody.innerHTML =
+        '<tr><th>峰值声压级</th><td>63.40 dB SPL</td><td>2.81 A</td><td class="pass">通过</td></tr>' +
+        '<tr><th>峰值响度</th><td>17.20 sone</td><td>2.81 A</td><td class="pass">通过</td></tr>' +
+        '<tr><th>频谱得分</th><td>0.94</td><td>-</td><td class="pass">通过</td></tr>' +
+        '<tr><th>AI 分析</th><td>0.08</td><td>-</td><td class="pass">通过</td></tr>';
+      note.textContent = '合并区间：3.95–5.15 s 与 6.20–7.40 s（共 2.40 s 能量平均 Leq）';
+      alertSlot.innerHTML = '';
+      kv.innerHTML =
+        '<dt>计算模式</dt><dd>4 段平稳段 · 合并平均（共 2.40 s）</dd>' +
+        '<dt>选中第 3 / 4 段</dt><dd>3.95–5.15 s 与 6.20–7.40 s</dd>' +
+        '<dt>合并平均声压级</dt><dd>62.55 dB SPL（峰值 63.40 / 谷值 61.30 dB SPL）</dd>' +
+        '<dt>合并平均响度</dt><dd>15.83 sone（峰值 17.20 sone）</dd>' +
+        '<dt>PLC 上报峰值</dt><dd>SPL 63.40 dB / 响度 17.20 sone</dd>';
+      checks.innerHTML =
+        '<li class="ok">CH2 · 声压级（合并 2.40 s） · 通过 · 峰值 63.40 ≤ 72.00 dB SPL</li>' +
+        '<li class="ok">CH2 · 等效声压级（合并 2.40 s） · 通过 · 62.55 ≤ 68.00 dB SPL</li>';
+      return;
+    }
+
+    if (sc === 'separate_ng') {
+      pill.className = 'scope-pill fail';
+      pill.textContent = '第 3/4 段分别判定 · 第 4 段 NG';
+      avgWrap.innerHTML =
+        '<div class="seg-pair-grid">' +
+          '<div class="seg-mini-box ok"><strong>第 3 段 · 通过</strong><br/>平均 62.02 dB / 15.25 sone<br/>峰值 62.60 dB / 16.00 sone</div>' +
+          '<div class="seg-mini-box ng"><strong>第 4 段 · 不通过</strong><br/>平均 63.02 dB / 16.40 sone<br/>峰值 63.40 dB / 17.20 sone</div>' +
+        '</div>';
+      tbody.innerHTML =
+        '<tr><th>第 3 段 SPL</th><td>62.60 / 62.02</td><td>2.80 A</td><td class="pass">通过</td></tr>' +
+        '<tr><th>第 4 段 SPL</th><td>63.40 / 63.02</td><td>2.82 A</td><td class="fail">不通过</td></tr>' +
+        '<tr><th>频谱得分</th><td>0.94</td><td>-</td><td class="pass">通过</td></tr>' +
+        '<tr><th>AI 分析</th><td>0.08</td><td>-</td><td class="pass">通过</td></tr>';
+      note.textContent = 'PLC 上报峰值取两段较大值：63.40 dB SPL / 17.20 sone（阈值同步更严格边界）';
+      alertSlot.innerHTML = '<div class="error-banner" role="alert">第 4 段平稳段（6.20–7.40 s）超出第 4 段独立限值：Leq 63.02 dB SPL &gt; 62.50，峰值 63.40 dB SPL &gt; 62.50。</div>';
+      kv.innerHTML =
+        '<dt>计算模式</dt><dd>4 段平稳段 · 第 3/4 段独立上下限分别判定</dd>' +
+        '<dt>第 3 段（3.95–5.15 s）</dt><dd style="color:var(--ind-ok);">Leq 62.02 / 峰 62.60 dB SPL · 均响 15.25 / 峰 16.00 sone（通过）</dd>' +
+        '<dt>第 4 段（6.20–7.40 s）</dt><dd style="color:var(--ind-ng);">Leq 63.02 / 峰 63.40 dB SPL · 均响 16.40 / 峰 17.20 sone（不通过）</dd>' +
+        '<dt>PLC 上报峰值</dt><dd>SPL 63.40 dB / 响度 17.20 sone（两段较大值）</dd>';
+      checks.innerHTML =
+        '<li class="ok">CH2 · 第 3 段声压级 &amp; 响度 · 通过（峰值 62.60 ≤ 63.50，Leq 62.02 ≤ 63.00）</li>' +
+        '<li class="ng">CH2 · 第 4 段声压级峰值 · 不通过 · 63.40 dB SPL 超过第 4 段上限 62.50 dB SPL</li>' +
+        '<li class="ng">CH2 · 第 4 段等效声压级 · 不通过 · 63.02 dB SPL 超过第 4 段上限 62.50 dB SPL</li>' +
+        '<li class="ng">CH2 · 第 4 段响度峰值 · 不通过 · 17.20 sone 超过第 4 段上限 17.00 sone</li>';
+      return;
+    }
+
+    // seg_fail
+    pill.className = 'scope-pill fail';
+    pill.textContent = '4 段分段失败 · 直接判 NG';
+    avgWrap.innerHTML = '<dl class="develop-run-averages"><div><dt>平均声压级</dt><dd style="color:var(--ind-ng);">--</dd></div><div><dt>平均响度</dt><dd style="color:var(--ind-ng);">--</dd></div></dl>';
+    tbody.innerHTML =
+      '<tr><th>4 段分段</th><td>仅检测到 1 段</td><td>-</td><td class="fail">不通过</td></tr>' +
+      '<tr><th>峰值声压级</th><td>--</td><td>-</td><td class="fail">不通过</td></tr>' +
+      '<tr><th>峰值响度</th><td>--</td><td>-</td><td class="fail">不通过</td></tr>' +
+      '<tr><th>频谱得分</th><td>0.91</td><td>-</td><td class="pass">通过</td></tr>';
+    note.textContent = '分段失败直接判 NG（不回退全窗口，即使未启用任何声压级/响度限值也判 NG）。';
+    alertSlot.innerHTML = '<div class="error-banner" role="alert">4 段平稳段分段失败：录音时长 3.00 s，仅检测到 1 段连续音频，无法提取第 3、4 段 1.20 s 平稳段，已直接判 NG（不回退全窗口）。</div>';
+    kv.innerHTML =
+      '<dt>计算模式</dt><dd>4 段平稳段（强制要求识别第 3、4 段）</dd>' +
+      '<dt>分段结果</dt><dd style="color:var(--ind-ng);">失败（需要 4 段，仅识别到 1 段连续区间 0.05–2.95 s）</dd>' +
+      '<dt>声压级 / 响度</dt><dd>未出具（禁止回退全窗口）</dd>';
+    checks.innerHTML =
+      '<li class="ng">CH2 · 4 段平稳段识别 · 不通过 · 仅检测到 1 段，无法提取第 3、4 段 1.20 s 平稳段</li>';
+  }
+
+  function renderCharts() {
+    const sc = effectiveHistoryScenario();
+    const failBanner = document.getElementById('chart-fail-banner');
+    const splPills = document.getElementById('spl-pills');
+    const loudPills = document.getElementById('loud-pills');
+
+    if (sc === 'seg_fail') {
+      failBanner.style.display = 'flex';
+      failBanner.className = 'error-banner full-span';
+      failBanner.innerHTML = '<span>4 段平稳段识别失败（仅检测到 1 段连续音频 0.05–2.95 s）：未生成第 3、4 段高亮区间，整条记录已直接判定为 NG。</span>';
+      splPills.innerHTML = '<span class="metric-pill ng">分段失败 · 直接判 NG</span>';
+      loudPills.innerHTML = '<span class="metric-pill ng">分段失败 · 直接判 NG</span>';
+      drawCurve('svg-spl', 'tip-spl', 'legend-spl', UNSEG_SPL, 0.05, 0.05, 40, 105, 'dB SPL', null, sc);
+      drawCurve('svg-loud', 'tip-loud', 'legend-loud', UNSEG_LOUD, 0.05, 0.05, 0, 90, 'sone', null, sc);
+      return;
+    }
+
+    failBanner.style.display = 'none';
+    const bands = (sc === 'before' || sc === 'disabled_full') ? null : [
+      { label: '第 3 段平稳段 (3.95–5.15s)', start: 3.95, end: 5.15, color: 'rgba(29, 95, 214, 0.14)', border: '#1d5fd6', limitSpl: sc === 'separate_ng' ? 63.5 : 72.0, limitLoud: sc === 'separate_ng' ? 18.5 : null, status: 'OK' },
+      { label: '第 4 段平稳段 (6.20–7.40s)', start: 6.20, end: 7.40, color: sc === 'separate_ng' ? 'rgba(220, 38, 38, 0.16)' : 'rgba(21, 128, 61, 0.14)', border: sc === 'separate_ng' ? '#dc2626' : '#15803d', limitSpl: sc === 'separate_ng' ? 62.5 : 72.0, limitLoud: sc === 'separate_ng' ? 17.0 : null, status: sc === 'separate_ng' ? 'NG' : 'OK' }
+    ];
+
+    if (sc === 'before' || sc === 'disabled_full') {
+      splPills.innerHTML = '<span class="metric-pill ng">全窗口 Leq 91.2 dB</span><span class="metric-pill ng">峰值 102.0 dB（含末尾冲击）</span>';
+      loudPills.innerHTML = '<span class="metric-pill ng">平均 48.6 sone</span><span class="metric-pill ng">峰值 84.3 sone</span>';
+    } else if (sc === 'combined') {
+      splPills.innerHTML = '<span class="metric-pill ok">合并平均 62.55 dB SPL</span><span class="metric-pill ok">峰值 63.40 dB SPL</span>';
+      loudPills.innerHTML = '<span class="metric-pill ok">合并平均 15.83 sone</span><span class="metric-pill ok">峰值 17.20 sone</span>';
+    } else if (sc === 'separate_ng') {
+      splPills.innerHTML = '<span class="metric-pill ok">第3段 Leq 62.02 (≤63.0)</span><span class="metric-pill ng">第4段 峰63.40 (&gt;62.5) NG</span>';
+      loudPills.innerHTML = '<span class="metric-pill ok">第3段 15.25 sone</span><span class="metric-pill ng">第4段 峰17.20 (&gt;17.0) NG</span>';
+    } else {
+      splPills.innerHTML = '<span class="metric-pill ok">较大值 Leq 63.02 dB SPL</span><span class="metric-pill ok">峰值 63.40 dB SPL</span>';
+      loudPills.innerHTML = '<span class="metric-pill ok">较大值平均 16.40 sone</span><span class="metric-pill ok">峰值 17.20 sone</span>';
+    }
+
+    drawCurve('svg-spl', 'tip-spl', 'legend-spl', REAL_CH2_SPL, 0.10, 0.05, 40, 106, 'dB SPL', bands, sc);
+    drawCurve('svg-loud', 'tip-loud', 'legend-loud', REAL_CH2_LOUD, 0.10, 0.05, 0, 92, 'sone', bands, sc);
+  }
+
+  function drawCurve(svgId, tipId, legendId, data, t0, dt, yMin, yMax, unit, bands, sc) {
+    const svg = document.getElementById(svgId);
+    const tip = document.getElementById(tipId);
+    const legend = document.getElementById(legendId);
+    const W = 640, H = 245, padL = 44, padR = 14, padT = 26, padB = 28;
+    const plotW = W - padL - padR, plotH = H - padT - padB;
+    const tMax = t0 + (data.length - 1) * dt;
+    const xOf = t => padL + ((t - t0) / Math.max(tMax - t0, 0.1)) * plotW;
+    const yOf = v => padT + (1 - (Math.max(yMin, Math.min(yMax, v)) - yMin) / (yMax - yMin)) * plotH;
+
+    let parts = [];
+    // Grid lines
+    for (let i = 0; i <= 4; i++) {
+      const val = yMin + (yMax - yMin) * (i / 4);
+      const y = yOf(val).toFixed(1);
+      parts.push('<line x1="' + padL + '" y1="' + y + '" x2="' + (W - padR) + '" y2="' + y + '" stroke="#e2e8f0" stroke-width="1"/>');
+      parts.push('<text x="' + (padL - 6) + '" y="' + (parseFloat(y) + 3) + '" text-anchor="end" font-size="10" fill="#64748b">' + val.toFixed(0) + '</text>');
+    }
+    const ticks = sc === 'seg_fail' ? [0.5, 1.0, 1.5, 2.0, 2.5, 3.0] : [1, 2, 3, 4, 5, 6, 7, 8];
+    ticks.forEach(t => {
+      if (t >= t0 && t <= tMax) {
+        const x = xOf(t).toFixed(1);
+        parts.push('<line x1="' + x + '" y1="' + padT + '" x2="' + x + '" y2="' + (H - padB) + '" stroke="#f1f5f9" stroke-width="1"/>');
+        parts.push('<text x="' + x + '" y="' + (H - 10) + '" text-anchor="middle" font-size="10" fill="#64748b">' + t + 's</text>');
+      }
+    });
+
+    // Shaded steady bands
+    if (bands) {
+      bands.forEach((b, idx) => {
+        const x1 = xOf(b.start), x2 = xOf(b.end);
+        parts.push('<rect x="' + x1.toFixed(1) + '" y="' + padT + '" width="' + (x2 - x1).toFixed(1) + '" height="' + plotH + '" fill="' + b.color + '"/>');
+        parts.push('<line x1="' + x1.toFixed(1) + '" y1="' + padT + '" x2="' + x1.toFixed(1) + '" y2="' + (H - padB) + '" stroke="' + b.border + '" stroke-dasharray="4 3" stroke-width="1.5"/>');
+        parts.push('<line x1="' + x2.toFixed(1) + '" y1="' + padT + '" x2="' + x2.toFixed(1) + '" y2="' + (H - padB) + '" stroke="' + b.border + '" stroke-dasharray="4 3" stroke-width="1.5"/>');
+        const cx = ((x1 + x2) / 2).toFixed(1);
+        const tag = idx === 0 ? '第3段 1.2s' : (b.status === 'NG' ? '第4段 1.2s (NG)' : '第4段 1.2s');
+        parts.push('<rect x="' + (cx - 44) + '" y="4" width="88" height="17" rx="3" fill="' + b.border + '"/>');
+        parts.push('<text x="' + cx + '" y="16" text-anchor="middle" font-size="10" font-weight="700" fill="#ffffff">' + tag + '</text>');
+
+        // Separate limit segment lines
+        const limVal = unit === 'dB SPL' ? b.limitSpl : b.limitLoud;
+        if (limVal !== null && sc === 'separate_ng') {
+          const ly = yOf(limVal).toFixed(1);
+          parts.push('<line x1="' + x1.toFixed(1) + '" y1="' + ly + '" x2="' + x2.toFixed(1) + '" y2="' + ly + '" stroke="' + b.border + '" stroke-width="2" stroke-dasharray="3 2"/>');
+          parts.push('<text x="' + (x2 + 3).toFixed(1) + '" y="' + (parseFloat(ly) - 3) + '" font-size="9.5" font-weight="700" fill="' + b.border + '">' + limVal + '</text>');
+        }
+      });
+
+      // Annotate tail spike excluded region
+      if (tMax > 8.2) {
+        const sx1 = xOf(8.25);
+        parts.push('<text x="' + (sx1 - 6).toFixed(1) + '" y="' + (padT + 14) + '" text-anchor="end" font-size="10" font-weight="600" fill="#b45309">末尾冲击(不计入平稳段) →</text>');
+      }
+    }
+
+    // Main polyline
+    const pts = data.map((v, i) => xOf(t0 + i * dt).toFixed(1) + ',' + yOf(v).toFixed(1)).join(' ');
+    parts.push('<polyline fill="none" stroke="#1d5fd6" stroke-width="1.8" points="' + pts + '"/>');
+
+    // Crosshair line (updated on hover)
+    parts.push('<line id="' + svgId + '-xhair" x1="-10" y1="' + padT + '" x2="-10" y2="' + (H - padB) + '" stroke="#0f172a" stroke-dasharray="2 2" stroke-width="1" visibility="hidden"/>');
+    parts.push('<circle id="' + svgId + '-dot" cx="-10" cy="-10" r="3.5" fill="#1d5fd6" stroke="#fff" stroke-width="1.5" visibility="hidden"/>');
+
+    svg.innerHTML = parts.join('');
+
+    legend.innerHTML = bands
+      ? '<span class="legend-item"><span class="legend-swatch" style="background:#1d5fd6"></span>完整分析窗口曲线</span>' +
+        '<span class="legend-item"><span class="legend-swatch" style="background:rgba(29,95,214,.25);border:1px dashed #1d5fd6"></span>第 3 段平稳区间 (3.95–5.15 s)</span>' +
+        '<span class="legend-item"><span class="legend-swatch" style="background:' + (sc === 'separate_ng' ? 'rgba(220,38,38,.25);border:1px dashed #dc2626' : 'rgba(21,128,61,.25);border:1px dashed #15803d') + '"></span>第 4 段平稳区间 (6.20–7.40 s)</span>'
+      : '<span class="legend-item"><span class="legend-swatch" style="background:#1d5fd6"></span>完整分析窗口曲线（无平稳段高亮）</span>';
+
+    svg.onmousemove = function (evt) {
+      const rect = svg.getBoundingClientRect();
+      const relX = ((evt.clientX - rect.left) / rect.width) * W;
+      const t = t0 + ((relX - padL) / plotW) * (tMax - t0);
+      const idx = Math.max(0, Math.min(data.length - 1, Math.round((t - t0) / dt)));
+      const exactT = t0 + idx * dt;
+      const val = data[idx];
+      const cx = xOf(exactT), cy = yOf(val);
+      const xh = document.getElementById(svgId + '-xhair');
+      const dot = document.getElementById(svgId + '-dot');
+      if (xh && dot) {
+        xh.setAttribute('x1', cx); xh.setAttribute('x2', cx); xh.setAttribute('visibility', 'visible');
+        dot.setAttribute('cx', cx); dot.setAttribute('cy', cy); dot.setAttribute('visibility', 'visible');
+      }
+      let region = '非统计区（启停/间隔/末尾冲击）';
+      if (bands) {
+        if (exactT >= bands[0].start && exactT <= bands[0].end) region = '第 3 段平稳段（计入统计）';
+        else if (exactT >= bands[1].start && exactT <= bands[1].end) region = '第 4 段平稳段（计入统计）';
+      } else if (sc === 'before' || sc === 'disabled_full') {
+        region = '全窗口统计区';
+      }
+      tip.style.display = 'block';
+      tip.style.left = Math.min(rect.width - 175, Math.max(8, evt.clientX - rect.left + 10)) + 'px';
+      tip.style.top = Math.max(6, evt.clientY - rect.top - 42) + 'px';
+      tip.innerHTML = '<strong>' + exactT.toFixed(2) + ' s</strong> · ' + val.toFixed(1) + ' ' + unit + '<br/>' + region;
+    };
+    svg.onmouseleave = function () {
+      const xh = document.getElementById(svgId + '-xhair');
+      const dot = document.getElementById(svgId + '-dot');
+      if (xh) xh.setAttribute('visibility', 'hidden');
+      if (dot) dot.setAttribute('visibility', 'hidden');
+      tip.style.display = 'none';
+    };
+  }
+
+  function renderAll() {
+    renderConfigForm();
+    renderHistoryAndDetail();
+    renderCharts();
+  }
+
+  loadLimitFields();
+  renderAll();
+})();
+</script>
+</body>
+</html>
