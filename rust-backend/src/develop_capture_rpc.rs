@@ -2713,8 +2713,9 @@ pub(crate) mod tests {
         use crate::current_meter_io::MeterPlan;
         use jingchen_backend::{
             cpal_input::{DyblueOpenConfig, HostKind},
-            dyblue_protocol::DyblueEndpoint,
+            dyblue_protocol::{DyblueEndpoint, DYBLUE_MAX_CHANNELS},
         };
+        use std::collections::HashMap;
         use std::io::{self, BufRead, BufReader, Read, Write};
         use std::net::TcpListener;
 
@@ -2741,25 +2742,44 @@ pub(crate) mod tests {
                             let mut socket = BufReader::new(stream);
                             let mut line = String::new();
                             let mut mask = String::new();
+                            let mut channels = (0..DYBLUE_MAX_CHANNELS)
+                                .map(|index| (format!("voltage{index}"), ("10.0".to_owned(), 0.05_f64)))
+                                .collect::<HashMap<_, _>>();
                             while socket.read_line(&mut line)? != 0 {
                                 let tokens = line.split_ascii_whitespace().collect::<Vec<_>>();
                                 match tokens.as_slice() {
                                     ["READ", _, .., attr] => {
-                                        let value = match *attr {
-                                            "MachineId" => "current-history",
-                                            "Model" => "VE3668N",
-                                            "DeviceStatus" => "Available",
-                                            "InputRange" => "10V",
-                                            "SamplingFrequency" => "48000",
-                                            "ScaleMultiplier" => "1",
-                                            "ScaleDivisor" => "1000000",
+                                        let channel = tokens.get(3).and_then(|&name| channels.get(name));
+                                        let value = match (*attr, channel) {
+                                            ("MachineId", _) => "current-history".into(),
+                                            ("Model", _) => "VE3668N".into(),
+                                            ("DeviceStatus", _) => "Available".into(),
+                                            ("InputRange", Some((current_range, _))) => current_range.clone(),
+                                            ("SamplingFrequency", _) => "48000".into(),
+                                            ("ScaleMultiplier", Some(_)) => "1".into(),
+                                            ("AccelSensitivity", Some((_, accel_sensitivity))) => {
+                                                format!("{accel_sensitivity:.10}")
+                                            }
+                                            ("ScaleDivisor", Some((_, accel_sensitivity))) => {
+                                                (1_000_000.0 * accel_sensitivity).to_string()
+                                            }
                                             _ => { writeln!(socket.get_mut(), "-22")?; line.clear(); continue; }
                                         };
                                         write!(socket.get_mut(), "{}\n{value}\n", value.len())?;
                                     }
-                                    ["WRITE", _, .., _, len] => {
+                                    ["WRITE", _, .., attr, len] => {
                                         let mut bytes = vec![0; len.parse().unwrap()];
                                         socket.read_exact(&mut bytes)?;
+                                        let channel = tokens.get(3).and_then(|&name| channels.get_mut(name));
+                                        match (*attr, channel) {
+                                            ("InputRange", Some((current_range, _))) => {
+                                                *current_range = String::from_utf8(bytes).unwrap();
+                                            }
+                                            ("AccelSensitivity", Some((_, accel_sensitivity))) => {
+                                                *accel_sensitivity = std::str::from_utf8(&bytes).unwrap().parse().unwrap();
+                                            }
+                                            _ => {}
+                                        }
                                         writeln!(socket.get_mut(), "{len}")?;
                                     }
                                     ["OPEN2", _, _, channels, "CYCLIC"] => {

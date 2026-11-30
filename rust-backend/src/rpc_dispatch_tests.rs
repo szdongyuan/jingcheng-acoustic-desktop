@@ -1,7 +1,7 @@
 use super::*;
 use rusqlite::{Connection, TransactionBehavior};
 use std::cell::RefCell;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
 const DEADLINE: Duration = Duration::from_secs(10);
@@ -965,21 +965,28 @@ fn serve_card(
     let mut stream = BufReader::new(stream);
     let mut line = String::new();
     let mut frame = 0_u32;
+    let mut channels = HashMap::from([("voltage0", ("10.0".to_owned(), 0.05_f64))]);
     while stream.read_line(&mut line)? != 0 {
         let tokens: Vec<_> = line.split_ascii_whitespace().collect();
         match tokens.as_slice() {
             ["READ", _, .., attr] => {
-                let value = match *attr {
-                    "MachineId" => machine_id.to_owned(),
-                    "Model" => "VE3668N".into(),
-                    "DeviceStatus" => "Available".into(),
-                    "InputRange" if tokens.contains(&"voltage0") => {
-                        thread::sleep(geometry_delay);
-                        "10V".into()
+                let channel = tokens.get(3).and_then(|&name| channels.get(name));
+                let value = match (*attr, channel) {
+                    ("MachineId", _) => machine_id.to_owned(),
+                    ("Model", _) => "VE3668N".into(),
+                    ("DeviceStatus", _) => "Available".into(),
+                    ("InputRange", Some((current_range, _))) => {
+                        thread::sleep(geometry_delay); // The loopback has only voltage0.
+                        current_range.clone()
                     }
-                    "SamplingFrequency" => rate.load(Relaxed).to_string(),
-                    "ScaleMultiplier" => "1".into(),
-                    "ScaleDivisor" => LOOPBACK_SCALE_DIVISOR.to_string(),
+                    ("SamplingFrequency", _) => rate.load(Relaxed).to_string(),
+                    ("ScaleMultiplier", Some(_)) => "1".into(),
+                    ("AccelSensitivity", Some((_, accel_sensitivity))) => {
+                        format!("{accel_sensitivity:.10}")
+                    }
+                    ("ScaleDivisor", Some((_, accel_sensitivity))) => {
+                        (LOOPBACK_SCALE_DIVISOR * accel_sensitivity).to_string()
+                    }
                     _ => {
                         writeln!(stream.get_mut(), "-22")?;
                         line.clear();
@@ -991,16 +998,20 @@ fn serve_card(
             ["WRITE", _, .., attr, len] => {
                 let mut bytes = vec![0; len.parse().unwrap()];
                 stream.read_exact(&mut bytes)?;
-                if *attr == "SamplingFrequency" {
-                    rate.store(
+                let channel = tokens.get(3).and_then(|&name| channels.get_mut(name));
+                match (*attr, channel) {
+                    ("SamplingFrequency", _) => rate.store(
                         std::str::from_utf8(&bytes).unwrap().parse().unwrap(),
                         Relaxed,
-                    );
-                } else if *attr == "InputRange" {
-                    ranges
-                        .lock()
-                        .unwrap()
-                        .push(String::from_utf8(bytes).unwrap());
+                    ),
+                    ("InputRange", Some((current_range, _))) => {
+                        *current_range = String::from_utf8(bytes).unwrap();
+                        ranges.lock().unwrap().push(current_range.clone());
+                    }
+                    ("AccelSensitivity", Some((_, accel_sensitivity))) => {
+                        *accel_sensitivity = std::str::from_utf8(&bytes).unwrap().parse().unwrap();
+                    }
+                    _ => {}
                 }
                 writeln!(stream.get_mut(), "{len}")?;
             }
