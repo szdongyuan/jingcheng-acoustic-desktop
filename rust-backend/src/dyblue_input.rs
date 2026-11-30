@@ -117,6 +117,38 @@ impl DyblueStream {
                     setup_deadline,
                 )?;
 
+                // In IEPE mode the firmware folds sensitivity into ScaleDivisor.
+                // Unity sensitivity keeps the decoded samples in volts.
+                let accel_sensitivity = format!("{channel} AccelSensitivity");
+                step = format!("写入 {accel_sensitivity}");
+                control.write_attribute(&accel_sensitivity, "1.0", setup_deadline)?;
+
+                step = format!("校验 {input_range}");
+                let actual_range = read_positive_attribute(
+                    &mut control,
+                    &input_range,
+                    "量程",
+                    setup_deadline,
+                )?;
+                if (actual_range - range_v).abs() > (range_v * 1e-3).max(1e-6) {
+                    return Err(invalid_data(format!(
+                        "网口设备的 {input_range} 与设置值 {range_v} V 不一致（读回 {actual_range} V）"
+                    )));
+                }
+
+                step = format!("校验 {accel_sensitivity}");
+                let actual_sensitivity = read_positive_attribute(
+                    &mut control,
+                    &accel_sensitivity,
+                    "灵敏度",
+                    setup_deadline,
+                )?;
+                if (actual_sensitivity - 1.0).abs() > 1e-4 {
+                    return Err(invalid_data(format!(
+                        "网口设备的 {accel_sensitivity} 与设置值 1.0 不一致（读回 {actual_sensitivity}）"
+                    )));
+                }
+
                 let scale_multiplier = format!("{channel} ScaleMultiplier");
                 step = format!("读取 {scale_multiplier}");
                 let multiplier = read_scale(&mut control, &scale_multiplier, setup_deadline)?;
@@ -351,11 +383,20 @@ fn read_scale(
     attribute: &str,
     deadline: Instant,
 ) -> io::Result<f64> {
+    read_positive_attribute(socket, attribute, "比例系数", deadline)
+}
+
+fn read_positive_attribute(
+    socket: &mut BufferedDeadlineSocket,
+    attribute: &str,
+    label: &str,
+    deadline: Instant,
+) -> io::Result<f64> {
     socket
         .read_attribute(attribute, deadline)?
-        .and_then(|value| value.parse::<f64>().ok())
+        .and_then(|value| value.trim().parse::<f64>().ok())
         .filter(|value| value.is_finite() && *value > 0.0)
-        .ok_or_else(|| invalid_data(format!("网口设备的 {attribute} 比例系数无效")))
+        .ok_or_else(|| invalid_data(format!("网口设备的 {attribute} {label}无效")))
 }
 
 fn fault_from_io(error: &io::Error) -> InputFault {
@@ -388,6 +429,7 @@ mod tests {
     use crate::audio_process_lease::AudioProcessLease;
     use crate::cpal_input::{DyblueOpenConfig, HostKind, InputConfig, InputFault, InputStream};
     use crate::dyblue_protocol::{
+        decode_24bit_frames,
         tests::{local_listener, read_command, reply_attribute, serve_probe},
         DyblueEndpoint, DYBLUE_OPEN_RESOLVE_BUDGET,
     };
@@ -427,6 +469,10 @@ mod tests {
             read_command(control),
             format!("WRITE iio:device0 {attribute} {}", value.len())
         );
+        assert_write_payload(control, value);
+    }
+
+    fn assert_write_payload(control: &mut BufReader<TcpStream>, value: &str) {
         let mut payload = vec![0; value.len()];
         control.read_exact(&mut payload).unwrap();
         assert_eq!(payload, value.as_bytes());
@@ -454,27 +500,61 @@ mod tests {
         listener: TcpListener,
         ack_delay: Duration,
     ) -> (BufReader<TcpStream>, BufReader<TcpStream>) {
-        serve_probe(&listener, Some("Available"), Duration::ZERO);
-        let mut control = socket(&listener);
+        let control = serve_setup_control(&listener, ack_delay, "2.5", None);
+        (control, socket(&listener))
+    }
+
+    fn serve_setup_control(
+        listener: &TcpListener,
+        ack_delay: Duration,
+        requested_range: &str,
+        readback_override: Option<(&str, &str)>,
+    ) -> BufReader<TcpStream> {
+        serve_probe(listener, Some("Available"), Duration::ZERO);
+        let mut control = socket(listener);
         serve_device_settings(&mut control, ack_delay);
         for (attribute, value) in [
             ("INPUT voltage0 InputType", "IEPE"),
-            ("INPUT voltage0 InputRange", "2.5"),
+            ("INPUT voltage0 InputRange", requested_range),
         ] {
             read_setup_write(&mut control, attribute, value);
             writeln!(control.get_mut(), "{}", value.len()).unwrap();
         }
-        for (attribute, value) in [
-            ("ScaleMultiplier", "1.42045455"),
-            ("ScaleDivisor", "1000000"),
-        ] {
-            assert_eq!(
-                read_command(&mut control),
-                format!("READ iio:device0 INPUT voltage0 {attribute}")
-            );
-            reply_attribute(control.get_mut(), value);
+        let mut accel_sensitivity = 0.05;
+        let mut command = read_command(&mut control);
+        if command == "WRITE iio:device0 INPUT voltage0 AccelSensitivity 3" {
+            assert_write_payload(&mut control, "1.0");
+            accel_sensitivity = 1.0;
+            writeln!(control.get_mut(), "3").unwrap();
+            for (attribute, value) in [
+                ("InputRange", format!(" \t{requested_range} ")),
+                ("AccelSensitivity", format!(" \t{accel_sensitivity:.10} ")),
+            ] {
+                assert_eq!(
+                    read_command(&mut control),
+                    format!("READ iio:device0 INPUT voltage0 {attribute}")
+                );
+                if let Some((_, reported)) = readback_override.filter(|&(name, _)| name == attribute) {
+                    reply_attribute(control.get_mut(), reported);
+                    assert_eq!(read_command(&mut control), "");
+                    return control;
+                }
+                reply_attribute(control.get_mut(), &value);
+            }
+            command = read_command(&mut control);
         }
-        (control, socket(&listener))
+        assert_eq!(command, "READ iio:device0 INPUT voltage0 ScaleMultiplier");
+        // Test whitespace handling on the corrected path. Leave the legacy reply
+        // unpadded so a missing write fails on clipping rather than parsing.
+        let padding = if accel_sensitivity == 1.0 { " \t" } else { "" };
+        reply_attribute(control.get_mut(), &format!("{padding}1.42045455{padding}"));
+        assert_eq!(
+            read_command(&mut control),
+            "READ iio:device0 INPUT voltage0 ScaleDivisor"
+        );
+        let divisor = 1_000_000.0 * accel_sensitivity;
+        reply_attribute(control.get_mut(), &format!("{padding}{divisor}{padding}"));
+        control
     }
 
     fn serve_start(
@@ -631,6 +711,83 @@ mod tests {
         let mut input = InputStream::open(&config(vec![endpoint])).unwrap();
         assert!(input.stop(Duration::from_secs(1)).clean());
         server.join().unwrap();
+    }
+
+    #[test]
+    fn dyblue_setup_sets_unity_iepe_sensitivity_to_decode_true_volts() {
+        let _serial = serialize();
+        let (listener, endpoint) = local_listener();
+        let server = thread::spawn(move || {
+            let mut control = serve_setup_control(&listener, Duration::ZERO, "0.1", None);
+            assert_eq!(read_command(&mut control), "");
+        });
+        let mut config = config(vec![endpoint]);
+        config.dyblue.as_mut().unwrap().channel_ranges_v[0] = 0.1;
+        let sockets = DyblueStream::open_with_budgets(
+            &config,
+            Arc::new(AudioProcessLease::try_acquire().unwrap()),
+            DYBLUE_OPEN_RESOLVE_BUDGET,
+            Duration::from_secs(2),
+            |fault| panic!("unexpected setup fault: {fault:?}"),
+        )
+        .unwrap();
+        let mut output = [0.0];
+        // One raw analog word and one DIN1 word: about 36 mV, above the old ~5 mV clipping point.
+        let payload = [0x57, 0x63, 0, 0xec, 0xff, 0xff, 0xff, 0xff];
+        let clipped = decode_24bit_frames(&payload, &sockets.scales, &mut output).unwrap();
+        let divisor = sockets.scales[0].divisor;
+        drop(sockets);
+        server.join().unwrap();
+        assert!(!clipped, "36 mV clipped on the ±0.1 V range: {output:?}");
+        assert!((f64::from(output[0]) * 0.1 - 0.0361235797).abs() < 2e-9);
+        assert_eq!(divisor, 1_000_000.0);
+    }
+
+    fn setup_readback_error(attribute: &'static str, reported: &'static str) -> String {
+        let _serial = serialize();
+        let (listener, endpoint) = local_listener();
+        let server = thread::spawn(move || {
+            serve_setup_control(&listener, Duration::ZERO, "0.1", Some((attribute, reported)));
+            // Keep the port bound until open returns, even if it skips the readback.
+            listener
+        });
+        let mut config = config(vec![endpoint]);
+        config.dyblue.as_mut().unwrap().channel_ranges_v[0] = 0.1;
+        let mut fault = None;
+        let result = DyblueStream::open_with_budgets(
+            &config,
+            Arc::new(AudioProcessLease::try_acquire().unwrap()),
+            DYBLUE_OPEN_RESOLVE_BUDGET,
+            Duration::from_secs(2),
+            |value| fault = Some(value),
+        );
+        server.join().unwrap();
+        let error = result.err().expect("invalid channel readback must fail open");
+        assert_eq!(fault, Some(InputFault::DeviceError));
+        assert!(error.contains(&format!("校验 INPUT voltage0 {attribute}")), "{error}");
+        error
+    }
+
+    #[test]
+    fn dyblue_setup_rejects_an_input_range_readback_mismatch() {
+        let error = setup_readback_error("InputRange", "10.00000000");
+        assert!(error.contains("设置值 0.1 V") && error.contains("读回 10 V"), "{error}");
+    }
+
+    #[test]
+    fn dyblue_setup_rejects_an_accel_sensitivity_readback_mismatch() {
+        let error = setup_readback_error("AccelSensitivity", "0.0500000000");
+        assert!(error.contains("设置值 1.0") && error.contains("读回 0.05"), "{error}");
+    }
+
+    #[test]
+    fn dyblue_setup_rejects_invalid_positive_attribute_readbacks() {
+        for attribute in ["InputRange", "AccelSensitivity"] {
+            for reported in ["bad", "NaN", "inf", "0", "-1"] {
+                let error = setup_readback_error(attribute, reported);
+                assert!(error.ends_with("无效") && !error.contains("比例系数"), "{error}");
+            }
+        }
     }
 
     #[test]

@@ -74,6 +74,7 @@ fn loudness_window_frames(rate: u32) -> Option<usize> {
 struct StftSetup {
     nfft: usize,
     overlap: f64,
+    gain_pa_per_unit: f64,
     color_scale_db: Option<[f64; 2]>,
 }
 
@@ -175,6 +176,7 @@ impl Setup {
                 stft: StftSetup {
                     nfft,
                     overlap,
+                    gain_pa_per_unit: gain.filter(|v| v.is_finite() && *v != 0.0).unwrap_or(1.0),
                     color_scale_db,
                 },
             });
@@ -611,6 +613,7 @@ struct LiveStft {
     rate: u32,
     nfft: usize,
     hop: usize,
+    gain_pa_per_unit: f64,
     color_scale_db: Option<[f64; 2]>,
     pending: Vec<f64>,
     cursor_frame: u64,
@@ -637,6 +640,7 @@ impl LiveStft {
             rate,
             nfft: setup.nfft,
             hop,
+            gain_pa_per_unit: setup.gain_pa_per_unit,
             color_scale_db: setup.color_scale_db,
             pending: Vec::new(),
             cursor_frame: 0,
@@ -934,7 +938,11 @@ impl Rolling {
         for frame in packet.samples.chunks_exact(self.lanes.len()) {
             for (column, lane) in self.lanes.iter_mut().enumerate() {
                 if let Some(Ok(monitor)) = &mut lane.spl { monitor.detector.push(frame[column]); }
-                if self.stft_active { lane.stft.pending.push(f64::from(frame[column])); }
+                if self.stft_active {
+                    lane.stft
+                        .pending
+                        .push(f64::from(frame[column]) * lane.stft.gain_pa_per_unit);
+                }
             }
         }
         if let Some(dsp) = dsp {
@@ -1090,14 +1098,13 @@ mod tests {
     use jingchen_backend::develop_analysis_inputs::managed_correction_pa_per_v;
 
     fn setup() -> Setup {
-        let stft = StftSetup { nfft: 1024, overlap: 0.5, color_scale_db: None };
         let lanes = [(5, 94.0), (1, 0.0)].into_iter().map(|(source, correction)| {
             let gain_pa_per_unit = managed_correction_pa_per_v(correction).unwrap();
             LaneSetup {
                 source,
                 spl: Some(Ok(SplConfig { weighting: "Z", time_constant: 0.125, gain_pa_per_unit })),
                 loudness: Some(Ok(LoudnessSetup { unit: LoudnessUnit::Sone, gain_pa_per_unit })),
-                stft,
+                stft: StftSetup { nfft: 1024, overlap: 0.5, gain_pa_per_unit, color_scale_db: None },
             }
         }).collect();
         Setup { sample_rate: 48_000, generation: 73, start: 1000, lanes }
@@ -1573,6 +1580,53 @@ mod tests {
         assert_eq!(b["snapshot"]["start_frame"], "9000");
         assert!((a["snapshot"]["channels"][0]["spl"]["level_db"].as_f64().unwrap() - 94.0).abs() < 1e-8);
         assert!((b["snapshot"]["channels"][0]["spl"]["level_db"].as_f64().unwrap() - (94.0 - 20.0 * 2.0_f64.log10())).abs() < 1e-8);
+    }
+
+    #[test]
+    fn live_stft_matches_offline_with_calibration_and_defaults_to_unity() {
+        let mut plan = loudness_plan();
+        plan.hardware.calibration.channels[1].correction_db = Some(114.0);
+        plan.hardware.calibration.channels[0].trusted = false;
+        let setup = Setup::from_plan(&plan, 73, 1000).unwrap();
+        let mut rolling = Rolling::new(&setup).unwrap();
+        let packet = tone_packet(1000, 2048);
+        let mut dsp = DspEngine::new();
+        assert!(rolling.push(&packet, true, Some(&mut dsp)));
+        let snapshot = rolling.snapshot(1, 0).unwrap();
+        let gain = managed_correction_pa_per_v(114.0).unwrap();
+        for (column, expected_gain) in [(0, gain), (1, 1.0)] {
+            let live = snapshot.channels[column].stft.as_ref().unwrap();
+            let stft = setup.lanes[column].stft;
+            let samples = packet
+                .samples
+                .chunks_exact(2)
+                .map(|frame| f64::from(frame[column]) * expected_gain)
+                .collect::<Vec<_>>();
+            let offline = dsp
+                .stft(&samples, f64::from(setup.sample_rate), stft.nfft, stft.overlap)
+                .unwrap();
+            assert_eq!(live.times_sec, offline.times);
+            let groups = bin_groups(offline.levels_db.len(), MAX_STFT_FREQS);
+            assert_eq!(live.levels_db.len(), groups.len());
+            for (levels, group) in live.levels_db.iter().zip(groups) {
+                assert_eq!(levels.len(), offline.times.len());
+                for (time, &actual) in levels.iter().enumerate() {
+                    let expected = offline.levels_db[group.clone()]
+                        .iter()
+                        .map(|row| row[time])
+                        .fold(-140.0, f64::max);
+                    assert!((actual - expected).abs() < 1e-8, "lane {column}: {actual} vs {expected} dB");
+                }
+            }
+        }
+        let peak = |column: usize| {
+            snapshot.channels[column]
+                .stft.as_ref().unwrap()
+                .levels_db.iter()
+                .map(|level| level[0])
+                .fold(f64::NEG_INFINITY, f64::max)
+        };
+        assert!((peak(0) - peak(1) - 20.0 * gain.log10()).abs() < 1e-8);
     }
 
     #[test]
