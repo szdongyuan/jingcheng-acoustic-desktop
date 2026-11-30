@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type MutableRefObject } from 'react';
 import { dictionary } from './analysisData';
 import { parseSteadySegment, type ChannelSteadySegmentAnalysis } from './analysisResult';
-import { SteadySegmentSummary } from './AnalysisDashboard';
+import { SteadySegmentFailureNotice, SteadySegmentSummary } from './AnalysisDashboard';
 import { errorMessage, invoke, isBackendBusyError, retryReadOnBackendBusy } from './backend';
 import type { DevelopCaptureSession, LiveMetrics, LiveRun } from './DevelopManualRecorder';
 import { DevelopCaptureRecovery } from './DevelopCaptureRecovery';
@@ -36,6 +36,8 @@ type HistoryEntry = {
   audio: DevelopPlaybackTarget | null;
   summary: Map<string, HistorySummaryRow>;
   steadySegment?: ChannelSteadySegmentAnalysis;
+  steadySegmentChannelLabel: string | null;
+  steadySegmentFailures: { channelLabel: string; reason: string | null }[];
 };
 type HistoryPage = { available: boolean; reason: string | null; entries: HistoryEntry[]; next: Cursor | null };
 type ManualTarget = {
@@ -63,6 +65,11 @@ const metrics = [
   ['spl', '峰值声压级'], ['loudness', '峰值响度'], ['stft_score', '频谱得分'], ['ai', 'AI 分析'],
 ] as const;
 
+function historyChannelLabel(raw: unknown) {
+  const label = text(raw, 128)?.trim();
+  return label && label !== '--' ? label : null;
+}
+
 function readSummary(raw: unknown) {
   const summary = new Map<string, HistorySummaryRow>();
   const data = dictionary(raw);
@@ -77,7 +84,20 @@ function readSummary(raw: unknown) {
       }
     }
   }
-  return { summary, steadySegment };
+  const steadySegmentFailures: HistoryEntry['steadySegmentFailures'] = [];
+  if (Array.isArray(data?.steady_segment_failures)) {
+    for (const rawFailure of data.steady_segment_failures.slice(0, 16)) {
+      const failure = dictionary(rawFailure);
+      const channelLabel = historyChannelLabel(failure?.channel_label);
+      if (channelLabel && !steadySegmentFailures.some(item => item.channelLabel === channelLabel)) {
+        steadySegmentFailures.push({ channelLabel, reason: text(failure?.reason)?.trim() || null });
+      }
+    }
+  }
+  // Older summaries already labeled the primary lane on the STFT row.
+  const steadySegmentChannelLabel = historyChannelLabel(data?.steady_segment_channel_label)
+    ?? (steadySegment ? historyChannelLabel(summary.get('stft_score')?.channel_label) : null);
+  return { summary, steadySegment, steadySegmentChannelLabel, steadySegmentFailures };
 }
 
 function measurement(value: unknown): string | null {
@@ -134,35 +154,48 @@ export function LiveRunStatusPanel({ run }: { run: LiveRun }) {
 
 function HistoryMeasurements({ entry }: { entry: HistoryEntry }) {
   if (entry.state === 'ACTIVE') return <div className="develop-run-measurements"><LiveMeasurements /></div>;
-  const steady = entry.steadySegment;
-  const failed = steady?.status === 'failed';
+  const { steadySegment: steady, steadySegmentChannelLabel, steadySegmentFailures } = entry;
+  const primaryFailed = steady?.status === 'failed';
+  const primaryFailedChannel = primaryFailed ? steadySegmentChannelLabel : null;
+  const failedChannels = new Set(steadySegmentFailures.map(failure => failure.channelLabel));
+  if (primaryFailedChannel) failedChannels.add(primaryFailedChannel);
   const separate = steady?.status === 'ok' && steady.aggregation_mode === 'separate_segments';
-  const average = (key: string) => {
-    if (failed) return '--';
-    const value = measurement(entry.summary.get(key)?.actual_display);
-    return value && value !== '-' ? value : '--';
-  };
+  function acousticReading(row: HistorySummaryRow | undefined) {
+    const display = measurement(row?.actual_display);
+    const actual = measurement(row?.actual_value);
+    const real = [display, actual].find(value => value && value !== '-' && value !== '--');
+    const channel = historyChannelLabel(row?.channel_label);
+    const failed = (channel !== null && failedChannels.has(channel)) || (!real && (primaryFailed || failedChannels.size > 0));
+    return { failed, real, display: real ?? display ?? actual };
+  }
+  const splAverage = acousticReading(entry.summary.get('spl_average'));
+  const loudnessAverage = acousticReading(entry.summary.get('loudness_average'));
   return <div className="develop-run-measurements">
-    {steady && <SteadySegmentSummary steady={steady} />}
-    <dl className={`develop-run-averages${failed ? ' steady-averages-failed' : ''}`}>
-      <div><dt>平均声压级</dt><dd>{average('spl_average')}</dd></div>
-      <div><dt>平均响度</dt><dd>{average('loudness_average')}</dd></div>
+    {steady && <SteadySegmentSummary steady={steady} channelLabel={steadySegmentChannelLabel} />}
+    {steadySegmentFailures.filter(failure => failure.channelLabel !== primaryFailedChannel).map(({ channelLabel, reason }) =>
+      <div className="steady-summary" key={channelLabel}>
+        <span className="steady-scope" data-status="failed">{channelLabel} 4 段分段失败 · 直接判 NG</span>
+        <SteadySegmentFailureNotice reason={reason} />
+      </div>)}
+    <dl className="develop-run-averages">
+      <div><dt>平均声压级</dt><dd className={splAverage.failed ? 'steady-average-failed' : undefined}>{splAverage.failed ? '--' : splAverage.real ?? '--'}</dd></div>
+      <div><dt>平均响度</dt><dd className={loudnessAverage.failed ? 'steady-average-failed' : undefined}>{loudnessAverage.failed ? '--' : loudnessAverage.real ?? '--'}</dd></div>
     </dl>
     <table className="develop-run-summary" aria-label="检测结果明细">
       <thead><tr><th scope="col">项目</th><th scope="col">实测值</th><th scope="col">电流</th><th scope="col">结果</th></tr></thead>
       <tbody>{metrics.map(([key, label]) => {
         const row = entry.summary.get(key);
-        const acousticPeak = key === 'spl' || key === 'loudness';
-        const failedAcoustic = failed && acousticPeak;
+        const acoustic = key === 'spl' || key === 'loudness' ? acousticReading(row) : null;
         const savedStatus = text(row?.status)?.toUpperCase();
-        const reportOnly = separate && acousticPeak && (row?.constrained === false
+        const reportOnly = separate && acoustic && !acoustic.failed && (row?.constrained === false
           || (row?.constrained === undefined && !['NG', 'FAIL'].includes(savedStatus ?? '')));
-        const status = failedAcoustic ? 'NG' : reportOnly ? undefined : savedStatus;
-        const result = reportOnly ? '见分段判定' : acousticPeak && (status === 'NG' || status === 'FAIL')
-          ? '不通过' : metricResult(row, key === 'ai');
+        const status = acoustic?.failed ? 'NG' : reportOnly ? undefined : savedStatus;
+        const result = reportOnly ? '见分段判定' : acoustic && (status === 'NG' || status === 'FAIL') ? '不通过'
+          : acoustic && status === 'OK' && row?.constrained === true ? '通过' : metricResult(row, key === 'ai');
         const tone = status === 'PASS' || status === 'OK' ? 'pass' : status === 'FAIL' || status === 'NG' || status === 'NO_RESULT' ? 'fail' : undefined;
+        const display = acoustic ? (acoustic.failed ? '--' : acoustic.display) : measurement(row?.actual_display) ?? measurement(row?.actual_value);
         return <tr key={key}><th scope="row">{label}</th>
-          <td>{failedAcoustic ? '--' : measurement(row?.actual_display) ?? measurement(row?.actual_value) ?? '-'}</td>
+          <td>{display ?? '-'}</td>
           <td>{currentMeasurement(row)}</td><td className={tone}>{result}</td>
         </tr>;
       })}</tbody>

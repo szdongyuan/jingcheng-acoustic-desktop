@@ -29,7 +29,7 @@
 .develop-run-averages { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; margin: 0 0 5px; text-align: center; font-size: 12px; line-height: 1.4; font-variant-numeric: tabular-nums; }
 .develop-run-averages dd { margin: 0; font-weight: 600; }
 .develop-run-measurements .steady-summary { margin-block: 0 8px; }
-.develop-run-averages.steady-averages-failed dd { color: var(--ind-ng, #b91c1c); }
+.develop-run-averages .steady-average-failed { color: var(--ind-ng, #b91c1c); }
 .develop-run-summary { width: 100%; border-collapse: collapse; table-layout: fixed; background: #fff; border: 1px solid var(--ind-border, #d4dce6); color: var(--ind-ink, #152033); font-size: 12px; font-variant-numeric: tabular-nums; }
 .develop-run-summary th, .develop-run-summary td { padding: 4px 3px; text-align: center; overflow-wrap: anywhere; white-space: normal; }
 .develop-run-summary thead th { background: var(--ind-surface-subtle, #f5f7fa); font-weight: 600; }

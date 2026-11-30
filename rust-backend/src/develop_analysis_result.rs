@@ -405,6 +405,7 @@ fn project_result(
     let legacy_overall = if passed { "合格" } else { "不合格" };
     let mut charts = Map::new();
     let mut channel_results = Vec::new();
+    let mut steady_segment_failures = Vec::new();
     for lane in &lanes {
         let chart = chart_payload(lane, measured_window);
         if !chart.is_empty() {
@@ -414,6 +415,14 @@ fn project_result(
             );
         }
         if lane.judged && lane.measured.role == ChannelRole::Sound {
+            if let Some(steady) = lane.measured.steady_segment.as_ref()
+                .filter(|steady| steady.status == SteadySegmentStatus::Failed)
+            {
+                steady_segment_failures.push(json!({
+                    "channel_label": format!("CH{}", u32::from(lane.measured.source_channel) + 1),
+                    "reason": steady.failure_reason,
+                }));
+            }
             let mut result = channel_result(lane.measured, &checks);
             if imported.is_some() {
                 result["wav_channel_index"] = json!(lane.measured.source_channel);
@@ -505,6 +514,9 @@ fn project_result(
             result["summary_payload"]["steady_segment_channel_label"] =
                 json!(format!("CH{}", u32::from(lane.measured.source_channel) + 1));
         }
+    }
+    if !steady_segment_failures.is_empty() {
+        result["summary_payload"]["steady_segment_failures"] = json!(steady_segment_failures);
     }
     if imported.is_some() {
         result["review"]["import"] = json!({
@@ -1227,7 +1239,7 @@ mod tests {
     }
 
     fn measure_with_calibration(envelope: &Value, calibration: &str) -> RecordAnalysis {
-        measure_pcm(envelope, calibration, (0..FRAMES).map(|index| {
+        measure_pcm(envelope, calibration, FRAMES, (0..FRAMES).map(|index| {
             let phase = TAU * (index % 64) as f64 / 64.0;
             let vibration = (phase.sin() * 3000.0).round() as i16;
             let sound = ((3.0 * phase).sin() * 8000.0).round() as i16;
@@ -1238,6 +1250,7 @@ mod tests {
     fn measure_pcm(
         envelope: &Value,
         calibration: &str,
+        frame_count: u64,
         frames: impl Iterator<Item = [i16; 2]>,
     ) -> RecordAnalysis {
         let facts = RegisteredPcmFacts {
@@ -1246,11 +1259,11 @@ mod tests {
             hardware_id: 7,
             sample_rate: RATE,
             channel_count: 2,
-            frame_count: FRAMES,
+            frame_count,
         };
         let frozen =
             FrozenDevelopAnalysis::decode(facts, &envelope.to_string(), calibration).unwrap();
-        let bytes = FRAMES as u32 * 4;
+        let bytes = frame_count as u32 * 4;
         let mut wav = b"RIFF".to_vec();
         wav.extend((36 + bytes).to_le_bytes());
         wav.extend(b"WAVEfmt ");
@@ -1388,6 +1401,7 @@ mod tests {
         assert_eq!(result["analysis_window"], json!([0.02005, 0.22995]));
         assert_eq!(result["summary_payload"]["overall_status"], "pass");
         assert!(result["summary_payload"].get("steady_segment_channel_label").is_none());
+        assert!(result["summary_payload"].get("steady_segment_failures").is_none());
         let leq = &result["summary_payload"]["rows"][1];
         assert_eq!(leq["item_key"], "spl_average");
         assert_eq!(leq["channel_label"], "CH4");
@@ -1446,6 +1460,7 @@ mod tests {
         let analysis = measure_pcm(
             &envelope,
             CALIBRATION,
+            FRAMES,
             std::iter::repeat_n([0; 2], FRAMES as usize),
         );
         let sound = &analysis.channels[1];
@@ -1563,6 +1578,56 @@ mod tests {
         assert!(!lanes[0].measured.calibrated);
         for metric in &METRICS[..4] {
             assert_empty_summary_row(&summary_row(*metric, &lanes, &Checks::new()));
+        }
+    }
+
+    #[test]
+    fn steady_segment_summary_attributes_primary_secondary_and_multiple_failures() {
+        let duration = 8;
+        let frame_count = u64::from(RATE) * duration;
+        let calibration = r#"{"hardware_id":7,"calibration_revision":1,"channels":[[0,true,1,94.0],[1,true,1,94.0]]}"#;
+        for failed_channels in [[true, false], [false, true], [true, true]] {
+            let mut envelope = envelope();
+            envelope["config"]["selected_channels"] = json!([0, 1]);
+            envelope["config"].as_object_mut().unwrap().remove("vibration_view_channel_index");
+            envelope["channel_mapping"]["channel_order"] = json!([0, 1]);
+            envelope["analysis"]["window_start_seconds"] = json!(0);
+            envelope["analysis"]["window_end_seconds"] = json!(duration);
+            envelope["config"]["channels"] = json!(failed_channels.iter().enumerate().map(|(index, failed)| {
+                let mut settings = json!({"channel_index":index,"fft_nfft":128,"stft_nfft":128,
+                    "stft_score_enabled":false,"steady_segment_config":{"enabled":true}});
+                if !failed {
+                    settings["spl_upper_enabled"] = json!(true);
+                    settings["spl_upper_limit"] = json!(140.0);
+                }
+                settings
+            }).collect::<Vec<_>>());
+            let frames = (0..frame_count).map(|frame| {
+                let t = frame as f64 / f64::from(RATE);
+                let tone = (8000.0 * (TAU * 1600.0 * t).sin()).round() as i16;
+                let burst = t % 2.0 < 1.8;
+                failed_channels.map(|failed| if failed || burst { tone } else { 0 })
+            });
+            let analysis = measure_pcm(&envelope, calibration, frame_count, frames);
+            let projected = project(&analysis, CONFIG_ID, &envelope, duration as f64).unwrap().unwrap();
+            let summary = &projected.result["summary_payload"];
+            assert_eq!(projected.judgment, "FAIL");
+            assert_eq!(summary["steady_segment_channel_label"], "CH1");
+            assert_eq!(summary["steady_segment"]["status"], if failed_channels[0] { "failed" } else { "ok" });
+            let expected = analysis.channels.iter().zip(failed_channels).filter_map(|(lane, failed)| {
+                let steady = lane.steady_segment.as_ref().unwrap();
+                assert_eq!(steady.status, if failed { SteadySegmentStatus::Failed } else { SteadySegmentStatus::Ok });
+                failed.then(|| json!({"channel_label":format!("CH{}", lane.source_channel + 1),
+                    "reason":steady.failure_reason.as_deref().unwrap()}))
+            }).collect::<Vec<_>>();
+            assert_eq!(summary["steady_segment_failures"], json!(expected));
+            if let Some(passing) = failed_channels.iter().position(|failed| !failed) {
+                let spl = &summary["rows"][0];
+                assert_eq!(spl["channel_label"], format!("CH{}", passing + 1));
+                assert_eq!(spl["status"], "OK");
+                assert_eq!(spl["constrained"], true);
+                assert!(spl["actual_value"].as_f64().is_some_and(f64::is_finite));
+            }
         }
     }
 

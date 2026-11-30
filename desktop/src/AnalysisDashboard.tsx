@@ -507,6 +507,13 @@ function SavedAnalysisSummary({ snapshot }: { snapshot: DevelopHistoricalDashboa
   </section>;
 }
 
+export function SteadySegmentFailureNotice({ reason }: { reason: string | null }) {
+  return <>
+    <SteadySegmentFailure reason={reason ?? '未保存分段失败原因'} />
+    <p className="steady-plc-note">PLC 说明：若执行 PLC 结果上报且判定为 NG，已映射的声压级或响度寄存器在该项无其他有效通道实测值、且缺失仅由分段失败造成时，使用 -1.0 占位；该项分段失败本身不会触发缺项报错。</p>
+  </>;
+}
+
 export function SteadySegmentSummary({ steady, channelLabel }: { steady: ChannelSteadySegmentAnalysis; channelLabel?: string | null }) {
   const { status, aggregation_mode: mode, duration_sec: duration } = steady;
   const separate = mode === 'separate_segments';
@@ -519,10 +526,7 @@ export function SteadySegmentSummary({ steady, channelLabel }: { steady: Channel
   const range = (start: number, end: number) => `${start.toFixed(2)}–${end.toFixed(2)} s`;
   return <div className="steady-summary">
     <span className="steady-scope" data-status={status}>{channelLabel && `主通道 ${channelLabel} · `}{badge}</span>
-    {failed && <>
-      <SteadySegmentFailure reason={steady.failure_reason} />
-      <p className="steady-plc-note">PLC 说明：若执行 PLC 结果上报且判定为 NG，已映射的声压级或响度寄存器在该项无其他有效通道实测值、且缺失仅由分段失败造成时，使用 -1.0 占位；该项分段失败本身不会触发缺项报错。</p>
-    </>}
+    {failed && <SteadySegmentFailureNotice reason={steady.failure_reason} />}
     {status === 'ok' && (separate ? <>
       <div className="steady-segments">{segments.map(({ index, segment }) => {
         const { spl_pass, spl_average_pass, loudness_pass, loudness_average_pass, loudness_unit: unit } = segment;

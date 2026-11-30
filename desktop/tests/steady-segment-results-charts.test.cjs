@@ -79,7 +79,9 @@ function fixture(mode, ng = false) {
   } };
   // Legacy card summaries omit `constrained`; compact summaries never forward `detail`.
   const summary = { ...payload, rows: [['spl', '63.50 dB SPL'], ['spl_average', '63.25 dB SPL'], ['loudness', '16.50 sone'],
-    ['loudness_average', '16.25 sone'], ['stft_score', '0.91'], ['ai', '0.08']].map(([item_key, actual_display]) => ({ item_key, actual_display, status: 'OK' })) };
+    ['loudness_average', '16.25 sone'], ['stft_score', '0.91'], ['ai', '0.08']].map(([item_key, display]) => ({
+      item_key, actual_display: failed && /^(spl|loudness)/.test(item_key) ? '--' : display, status: 'OK',
+    })) };
   const savedRows = summary.rows.map(row => ({ ...row, constrained: row.item_key === 'ai' || (!separate && row.item_key !== 'stft_score'),
     ...(failed && /^(spl|loudness)/.test(row.item_key) && { actual_display: '--', status: 'NG' }),
   }));
@@ -252,6 +254,45 @@ for (const constrained of [true, undefined]) test(`mixed-mode history retains a 
   assert.equal(loudnessCells[1].textContent, '16.50 sone');
   assert.equal(loudnessCells[3].textContent, '见分段判定');
   assert.equal(loudnessCells[3].className, '');
+}));
+
+for (const [primaryFailed, legacyLabel] of [[true, false], [false, false], [true, true]]) test(`history attributes ${primaryFailed ? 'primary CH1' : 'secondary CH2'} segmentation failure${legacyLabel ? ' in a legacy summary' : ''} without masking the healthy channel`, async () => mount(async ({ render, document, window }) => {
+  const data = fixture(primaryFailed ? 'failed' : 'max_of_segments');
+  const entry = data.history.entries[0];
+  entry.selected_channels = [0, 1];
+  entry.judgment = 'FAIL';
+  const failureReason = primaryFailed ? reason : 'CH2 连续录音仅检测到两个区段';
+  const failed = primaryFailed ? 'CH1' : 'CH2';
+  const healthy = primaryFailed ? 'CH2' : 'CH1';
+  const summary = entry.summary_payload;
+  summary.steady_segment_failures = [{ channel_label: failed, reason: failureReason }];
+  const row = key => summary.rows.find(row => row.item_key === key);
+  if (legacyLabel) row('stft_score').channel_label = 'CH1';
+  else summary.steady_segment_channel_label = 'CH1';
+  Object.assign(row('spl'), { actual_display: '65.10 dB SPL', status: 'OK', constrained: true, channel_label: healthy });
+  Object.assign(row('spl_average'), { actual_display: '--', actual_value: 63.75, status: 'OK', constrained: true, channel_label: healthy });
+  // A placeholder without a value is missing; even a numeric reading is not usable if attributed to the failed lane.
+  Object.assign(row('loudness'), { actual_display: '17.50 sone', status: 'OK', channel_label: ` ${failed} ` });
+  Object.assign(row('loudness_average'), { actual_display: '--', channel_label: '--', status: 'OK' });
+  window.backend = { invoke: async method => { assert.equal(method, 'runs.history'); return data.history; } };
+  await render(history());
+  const card = document.querySelector('.develop-run-card');
+  const badges = [...card.querySelectorAll('.steady-scope')];
+  assert.equal(badges.filter(badge => badge.textContent.includes('4 段分段失败 · 直接判 NG')).length, 1);
+  assert.match(badges.find(badge => badge.dataset.status === 'failed').textContent, new RegExp(`${failed}.*4 段分段失败 · 直接判 NG`));
+  assert.match(badges[0].textContent, /主通道 CH1/);
+  assert.ok(card.querySelector('.steady-failure[role="alert"]').textContent.includes(failureReason));
+  assert.match(card.querySelector('.steady-failure[role="alert"]').parentElement.querySelector('.steady-plc-note').textContent, /若执行 PLC 结果上报.*使用 -1\.0 占位/);
+  const averages = [...card.querySelectorAll('.develop-run-averages dd')];
+  assert.deepEqual(averages.map(cell => cell.textContent), ['63.75', '--']);
+  assert.ok(!averages[0].classList.contains('steady-average-failed'));
+  const [splRow, loudnessRow] = card.querySelectorAll('.develop-run-summary tbody tr');
+  assert.equal(splRow.cells[1].textContent, '65.10 dB SPL');
+  assert.equal(splRow.cells[3].textContent, '通过');
+  assert.equal(splRow.cells[3].className, 'pass');
+  assert.equal(loudnessRow.cells[1].textContent, '--');
+  assert.equal(loudnessRow.cells[3].textContent, '不通过');
+  assert.equal(loudnessRow.cells[3].className, 'fail');
 }));
 
 test('selecting a saved Develop run displays its scope and localized breach details outside the chart grid', async () => mount(async ({ render, document }) => {
