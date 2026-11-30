@@ -764,7 +764,7 @@ impl ImportAudioEditor {
         let source =
             ImportedSource::open(path).map_err(|error| ("WAV_ERROR", error.to_string()))?;
         ensure_idle(resources)?;
-        let (snapshot, frozen_output) = {
+        let (mut snapshot, frozen_output) = {
             let _lease = resources.begin(Work::DatabaseRead)?;
             let db = database::open_config_check(db_path).map_err(database_error)?;
             let lookup = |conn: &rusqlite::Connection, _| {
@@ -776,6 +776,8 @@ impl ImportAudioEditor {
             get_consistent_config_with(&db, config_id, lookup).map_err(database_error)?
         };
         ensure_idle(resources)?;
+        jingchen_backend::config_read::materialize_steady_segments(&mut snapshot["normalized"])
+            .map_err(database_error)?;
         PreparedOpen::new(source, file_name, config_id, snapshot, frozen_output)
     }
 

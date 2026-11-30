@@ -23,7 +23,7 @@ use super::{
     analyze_channel, check_cancelled, configured_channel, configured_role, mic_sensitivity,
     stft_color_scale, stft_parameters, supports_configured_window, value_number, AnalysisError,
     ChannelAnalysis, ChannelContext, ChannelRole, CheckStatus, JudgmentCheck, JudgmentMetric,
-    RecordJudgment, MAX_ANALYSIS_SAMPLES,
+    RecordJudgment, SegmentSelection, MAX_ANALYSIS_SAMPLES,
 };
 
 #[cfg(windows)]
@@ -507,13 +507,6 @@ fn analyze_stream(
             warn_missing_calibration: mapped.is_some() && request.use_calibration,
             plot_reduction,
         };
-        let loudness = loudness_budget.read(
-            wav,
-            wav_channel,
-            &context,
-            start_frame..end_frame,
-            is_cancelled,
-        );
         let load_reference = |settings: &Value| match golden.load_imported(
             settings,
             config,
@@ -550,11 +543,22 @@ fn analyze_stream(
             let samples = lanes
                 .next()
                 .expect("buffered analysis has one lane per assignment");
+            let selection =
+                SegmentSelection::buffered(&context, &samples, start_frame, is_cancelled)?;
+            let loudness = loudness_budget.read(
+                wav,
+                wav_channel,
+                &context,
+                window.clone(),
+                &selection,
+                is_cancelled,
+            );
             analyze_channel(
                 &mut dsp,
                 context,
                 &samples,
                 start_frame,
+                selection,
                 offline.map(|source| (source, info, wav_channel)),
                 loudness,
                 load_reference,
@@ -566,7 +570,7 @@ fn analyze_stream(
                 &mut dsp,
                 (wav_channel, window.clone(), offline),
                 context,
-                loudness,
+                &mut loudness_budget,
                 load_reference,
                 is_cancelled,
             )?
@@ -833,6 +837,45 @@ mod tests {
     }
 
     #[test]
+    fn review_round1_enabled_import_uses_sones_for_an_empty_legacy_unit() {
+        let rate = 8_000;
+        let frames = 8 * rate as usize;
+        let mut wav = pcm_wav(rate, frames, &[1_500.0]);
+        for second in [1, 3, 5, 7] {
+            let end = second * rate as usize + 6_400;
+            let next = (second + 1) * rate as usize;
+            wav[44 + 2 * end..44 + 2 * next].fill(0);
+        }
+        let config = json!({"selected_channels":[5], "channels":[{"channel_index":5,
+            "loudness_unit":"", "steady_segment_config":{"enabled":true}}]});
+        let request = ImportRequest {
+            start_seconds: 0.0,
+            duration_seconds: 8.0,
+            frame_range: None,
+            use_calibration: true,
+            assignments: vec![ChannelAssignment::Config {
+                wav_channel: 0,
+                config_channel: 5,
+            }],
+        };
+        let imported = analyze_wav(
+            Cursor::new(wav),
+            &config,
+            &json!({"In6":{"deviation_value":0.1}}),
+            &request,
+            None,
+            || false,
+        )
+        .unwrap();
+        let channel = &imported.channels[0];
+        let steady = channel.steady_segment.as_ref().unwrap();
+        assert_eq!(steady.status, super::super::SteadySegmentStatus::Ok);
+        assert_eq!(steady.segment3.as_ref().unwrap().loudness_unit, "sone");
+        assert_eq!(channel.loudness.as_ref().unwrap().unit, "sone");
+        assert!(channel.loudness.as_ref().unwrap().max_sone.is_some());
+    }
+
+    #[test]
     fn loudness_uses_only_mapped_calibrated_sound_and_ignores_tail_after_exact_end() {
         let rate = 8_000;
         let end = 6_421;
@@ -881,7 +924,7 @@ mod tests {
         assert!(original.channels[2].stft_score.is_none());
         let original_score = original.channels[1].stft_score.as_ref().unwrap();
         let measured = original.channels[1].loudness.as_ref().unwrap();
-        assert!((measured.average_sone - 4.018).abs() < 0.3);
+        assert!((measured.average_sone.unwrap() - 4.018).abs() < 0.3);
         assert!(measured
             .times_sec
             .iter()

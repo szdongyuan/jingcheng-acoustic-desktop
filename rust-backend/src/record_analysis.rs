@@ -19,8 +19,13 @@ use crate::dsp::{
 };
 use crate::legacy_channel::float_value;
 use crate::limit_judgment::{self, GoldenMode, Metric};
+use crate::loudness_units::LoudnessUnit;
 use crate::offline_dsp::{Lane as OfflineLane, Source as OfflineSource};
 use crate::playback_wav::{WavInfo, WavStream, WavStreamError};
+use crate::steady_segment::{
+    self, AggregationMode, DetectedWindow, SegmentLimitSet, SteadySegmentConfig,
+    SteadySegmentDetection, SteadySegmentError, SteadySegmentMode,
+};
 use crate::vibration_payload::{build_vibration_payload, VibrationPayload};
 
 pub mod archive_metrics;
@@ -59,6 +64,7 @@ const MAX_CONFIGURED_WINDOW_SECONDS: u64 = 3_600;
 pub enum AnalysisError {
     Cancelled,
     Unavailable(&'static str),
+    SteadySegmentConfig(String),
     Wav(WavStreamError),
     #[cfg(windows)]
     Manifest(crate::capture_manifest::ManifestError),
@@ -69,6 +75,7 @@ impl fmt::Display for AnalysisError {
         match self {
             Self::Cancelled => f.write_str("分析已取消"),
             Self::Unavailable(reason) => f.write_str(reason),
+            Self::SteadySegmentConfig(reason) => write!(f, "冻结的平稳段配置无效：{reason}"),
             Self::Wav(error) => write!(f, "无法读取分析所需的 WAV：{error}"),
             #[cfg(windows)]
             Self::Manifest(error) => write!(f, "无法核对分析所需的录音：{error}"),
@@ -160,6 +167,8 @@ pub struct ChannelAnalysis {
     pub spl_max_db: Option<f64>,
     pub spl_trace: Option<LevelTrace>,
     pub loudness: Option<LoudnessTrace>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub steady_segment: Option<ChannelSteadySegmentAnalysis>,
     pub vibration: Option<VibrationPayload>,
     pub warnings: Vec<String>,
 }
@@ -176,10 +185,61 @@ pub struct LoudnessTrace {
     pub times_sec: Vec<f64>,
     pub values: Vec<f64>,
     pub unit: &'static str,
-    pub max: f64,
-    pub average: f64,
-    pub max_sone: f64,
-    pub average_sone: f64,
+    pub max: Option<f64>,
+    pub average: Option<f64>,
+    pub max_sone: Option<f64>,
+    pub average_sone: Option<f64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SteadySegmentStatus {
+    Ok,
+    Failed,
+    Disabled,
+}
+
+#[derive(Debug, Clone, serde::Deserialize, Serialize)]
+pub struct ChannelSteadySegmentAnalysis {
+    pub enabled: bool,
+    pub aggregation_mode: AggregationMode,
+    pub duration_sec: f64,
+    pub start_offset_min_sec: f64,
+    pub start_offset_max_sec: f64,
+    pub status: SteadySegmentStatus,
+    pub failure_reason: Option<String>,
+    pub detected_segment_count: Option<usize>,
+    pub segment3: Option<SegmentMeasurement>,
+    pub segment4: Option<SegmentMeasurement>,
+}
+
+#[derive(Debug, Clone, serde::Deserialize, Serialize)]
+pub struct SegmentMeasurement {
+    pub start_sec: f64,
+    pub end_sec: f64,
+    pub offset_from_onset_sec: f64,
+    pub spl_min_db: Option<f64>,
+    pub spl_max_db: Option<f64>,
+    pub spl_leq_db: Option<f64>,
+    pub loudness_min: Option<f64>,
+    pub loudness_max: Option<f64>,
+    pub loudness_average: Option<f64>,
+    pub loudness_min_sone: Option<f64>,
+    pub loudness_max_sone: Option<f64>,
+    pub loudness_average_sone: Option<f64>,
+    pub loudness_unit: String,
+    pub spl_pass: Option<bool>,
+    pub spl_average_pass: Option<bool>,
+    pub loudness_pass: Option<bool>,
+    pub loudness_average_pass: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spl_lower_limit: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spl_upper_limit: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loudness_lower_limit: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loudness_upper_limit: Option<f64>,
 }
 
 #[derive(Debug, Serialize)]
@@ -432,7 +492,24 @@ fn analyze_committed_source(
     capacity_policy: CapacityPolicy,
     is_cancelled: impl Fn() -> bool + Clone + Send + 'static,
 ) -> Result<CommittedAnalysis, AnalysisError> {
-    let (manifest, mut wav) = open_reserved_source(database_path, request_id, &is_cancelled)?;
+    let (manifest, wav) = open_reserved_source(database_path, request_id, &is_cancelled)?;
+    analyze_open_committed_source(
+        manifest,
+        wav,
+        managed_golden_root,
+        capacity_policy,
+        is_cancelled,
+    )
+}
+
+#[cfg(windows)]
+fn analyze_open_committed_source(
+    manifest: CaptureManifest,
+    mut wav: crate::anchored_wav::AnchoredReadWav,
+    managed_golden_root: Option<&Path>,
+    capacity_policy: CapacityPolicy,
+    is_cancelled: impl Fn() -> bool + Clone + Send + 'static,
+) -> Result<CommittedAnalysis, AnalysisError> {
     let offline = OfflineSource::for_pinned(&wav, manifest.durable_frames);
     let mut golden = GoldenSamples::new(managed_golden_root);
     let needs_ai = manifest.judgment_ai_required == Some(true);
@@ -878,10 +955,17 @@ fn analyze_acoustic_facts_inner(
                 warn_missing_calibration: true,
                 plot_reduction,
             };
+            let selection = SegmentSelection::buffered(
+                &context,
+                &prefixes[column][start_idx..end_idx],
+                window.start,
+                &is_cancelled,
+            )?;
             let loudness_plan = loudness_budget.prepare_slice(
                 wav_info,
                 &context,
                 window.clone(),
+                &selection,
                 &is_cancelled,
             );
             let preloaded_golden = if golden_requested(context.settings) {
@@ -894,14 +978,14 @@ fn analyze_acoustic_facts_inner(
             } else {
                 None
             };
-            prepared.push((column, context, loudness_plan, preloaded_golden));
+            prepared.push((column, context, selection, loudness_plan, preloaded_golden));
         }
         let abort = std::sync::atomic::AtomicBool::new(false);
         let octave_ref = shared_octave_bank.as_ref();
         let results: Vec<Result<(ChannelAnalysis, Vec<JudgmentCheck>), AnalysisError>> =
             std::thread::scope(|scope| {
                 let mut handles = Vec::with_capacity(prepared.len());
-                for (column, context, loudness_plan, preloaded_golden) in prepared {
+                for (column, context, selection, loudness_plan, preloaded_golden) in prepared {
                     let prefix = prefixes[column].as_slice();
                     let window_samples = &prefix[start_idx..end_idx];
                     let abort_ref = &abort;
@@ -921,6 +1005,7 @@ fn analyze_acoustic_facts_inner(
                                 &context,
                                 window_samples,
                                 window.start,
+                                selection,
                                 None,
                                 octave_ref,
                                 &check,
@@ -982,8 +1067,6 @@ fn analyze_acoustic_facts_inner(
                 plot_reduction,
             };
             let column = column as u16;
-            let loudness =
-                loudness_budget.read(&mut wav, column, &context, window.clone(), &is_cancelled);
             let load_reference = |settings: &Value| {
                 let count = usize::try_from(frames)
                     .map_err(|_| AnalysisError::Unavailable("黄金样本窗口长度超出范围"))?;
@@ -991,11 +1074,22 @@ fn analyze_acoustic_facts_inner(
             };
             let (channel, channel_checks) = if buffered {
                 let samples = read_mono_window(&mut wav, column, window.clone(), &is_cancelled)?;
+                let selection =
+                    SegmentSelection::buffered(&context, &samples, window.start, &is_cancelled)?;
+                let loudness = loudness_budget.read(
+                    &mut wav,
+                    column,
+                    &context,
+                    window.clone(),
+                    &selection,
+                    &is_cancelled,
+                );
                 analyze_channel_with_bank(
                     &mut dsp,
                     context,
                     &samples,
                     window.start,
+                    selection,
                     offline.map(|source| (source, wav.info(), column)),
                     loudness,
                     load_reference,
@@ -1009,7 +1103,7 @@ fn analyze_acoustic_facts_inner(
                     &mut dsp,
                     (column, window.clone(), offline),
                     context,
-                    loudness,
+                    &mut loudness_budget,
                     load_reference,
                     &is_cancelled,
                 )?
@@ -1185,6 +1279,152 @@ struct ChannelContext<'a> {
 }
 
 #[derive(Default)]
+enum SegmentSelection {
+    #[default]
+    Legacy,
+    Disabled(SteadySegmentConfig, LoudnessUnit),
+    Enabled(
+        SteadySegmentConfig,
+        Result<SteadySegmentDetection, SteadySegmentError>,
+        LoudnessUnit,
+    ),
+}
+
+impl SegmentSelection {
+    fn detect(
+        context: &ChannelContext<'_>,
+        detect: impl FnOnce(
+            &SteadySegmentConfig,
+        )
+            -> Result<Result<SteadySegmentDetection, SteadySegmentError>, AnalysisError>,
+    ) -> Result<Self, AnalysisError> {
+        if context.role != ChannelRole::Sound {
+            return Ok(Self::Legacy);
+        }
+        match context
+            .settings
+            .map(steady_segment::resolve_config_and_unit)
+            .transpose()
+            .map_err(AnalysisError::SteadySegmentConfig)?
+            .flatten()
+        {
+            Some((config, unit)) if !config.enabled => Ok(Self::Disabled(config, unit)),
+            Some((config, unit)) if context.sensitivity.is_some() => {
+                let detection = detect(&config)?;
+                Ok(Self::Enabled(config, detection, unit))
+            }
+            _ => Ok(Self::Legacy),
+        }
+    }
+
+    fn loudness_unit(&self, settings: Option<&Value>) -> Option<LoudnessUnit> {
+        match self {
+            Self::Disabled(_, unit) | Self::Enabled(_, _, unit) => Some(*unit),
+            Self::Legacy => steady_segment::channel_loudness_unit(
+                settings.and_then(|settings| settings.get("loudness_unit")),
+            )
+            .ok(),
+        }
+    }
+
+    fn buffered(
+        context: &ChannelContext<'_>,
+        samples: &[f64],
+        start: u64,
+        cancelled: &impl Fn() -> bool,
+    ) -> Result<Self, AnalysisError> {
+        Self::detect(context, |config| {
+            check_cancelled(cancelled)?;
+            let detection = steady_segment::detect_in_samples(samples, context.sample_rate, config)
+                .map(|mut detection| {
+                    let rate = f64::from(context.sample_rate);
+                    for segment in [&mut detection.segment3, &mut detection.segment4] {
+                        segment.start_sec =
+                            (start + segment.start_frame_in_window as u64) as f64 / rate;
+                        segment.end_sec =
+                            (start + segment.end_frame_in_window as u64) as f64 / rate;
+                    }
+                    detection
+                });
+            check_cancelled(cancelled)?;
+            Ok(detection)
+        })
+    }
+
+    fn ranges(&self) -> Option<[Range<usize>; 2]> {
+        let Self::Enabled(_, Ok(detection), _) = self else {
+            return None;
+        };
+        Some(
+            [&detection.segment3, &detection.segment4]
+                .map(|segment| segment.start_frame_in_window..segment.end_frame_in_window),
+        )
+    }
+
+    fn full_window(&self) -> bool {
+        !matches!(self, Self::Enabled(..))
+    }
+}
+
+/// Candidate only: this never grants verdict authority or bypasses WAV verification.
+#[cfg(windows)]
+pub fn has_steady_segment_candidate(config: &Value) -> bool {
+    config["selected_channels"]
+        .as_array()
+        .is_some_and(|channels| {
+            channels.iter().any(|value| {
+                value
+                    .as_u64()
+                    .and_then(|index| u16::try_from(index).ok())
+                    .is_some_and(|index| {
+                        configured_role(config, index) == ChannelRole::Sound
+                            && configured_channel(config, index).is_some_and(|settings| {
+                                matches!(
+                                    steady_segment::resolve_mode(settings),
+                                    Ok(SteadySegmentMode::Enabled(_))
+                                )
+                            })
+                    })
+            })
+        })
+}
+
+#[derive(Default)]
+struct SteadySpl {
+    leq: [Option<f64>; 2],
+    extrema: [Option<[f64; 2]>; 2],
+}
+
+impl SteadySpl {
+    fn observe(&mut self, ranges: &Option<[Range<usize>; 2]>, frame: u64, level: f64) {
+        if let Some(ranges) = ranges {
+            for (bounds, extrema) in ranges.iter().zip(&mut self.extrema) {
+                if (bounds.start as u64..=bounds.end as u64).contains(&frame) {
+                    *extrema = Some(
+                        extrema.map_or([level; 2], |[low, high]| [low.min(level), high.max(level)]),
+                    );
+                }
+            }
+        }
+    }
+
+    fn headline(&self, selection: &SegmentSelection) -> (Option<f64>, Option<[f64; 2]>) {
+        let SegmentSelection::Enabled(config, Ok(detection), _) = selection else {
+            return (None, None);
+        };
+        let counts = [&detection.segment3, &detection.segment4]
+            .map(|window| window.end_frame_in_window - window.start_frame_in_window);
+        let leq = self.leq[0].zip(self.leq[1]).and_then(|(a, b)| {
+            steady_segment::aggregate_leq(config.aggregation_mode, [a, b], counts)
+        });
+        let extrema = self.extrema[0]
+            .zip(self.extrema[1])
+            .map(|([a, b], [c, d])| [a.min(c), b.max(d)]);
+        (leq, extrema)
+    }
+}
+
+#[derive(Default)]
 struct MeasuredChannel {
     waveform: Vec<WaveformPoint>,
     fft: Option<Spectrum>,
@@ -1192,6 +1432,8 @@ struct MeasuredChannel {
     octave: Option<Spectrum>,
     spl_average: Option<f64>,
     spl_trace: Option<MeasuredPressureTrace>,
+    selection: SegmentSelection,
+    steady_spl: SteadySpl,
     vibration: Option<VibrationPayload>,
     warnings: Vec<String>,
 }
@@ -1233,6 +1475,7 @@ fn analyze_channel(
     context: ChannelContext<'_>,
     samples: &[f64],
     start_frame: u64,
+    selection: SegmentSelection,
     offline: Option<(&OfflineSource, WavInfo, u16)>,
     loudness: Result<Option<loudness_input::Measurement>, AnalysisError>,
     load_reference: impl FnOnce(&Value) -> Result<Vec<f64>, AnalysisError>,
@@ -1244,6 +1487,7 @@ fn analyze_channel(
         context,
         samples,
         start_frame,
+        selection,
         offline,
         loudness,
         load_reference,
@@ -1259,6 +1503,7 @@ fn analyze_channel_with_bank(
     context: ChannelContext<'_>,
     samples: &[f64],
     start_frame: u64,
+    selection: SegmentSelection,
     offline: Option<(&OfflineSource, WavInfo, u16)>,
     loudness: Result<Option<loudness_input::Measurement>, AnalysisError>,
     load_reference: impl FnOnce(&Value) -> Result<Vec<f64>, AnalysisError>,
@@ -1271,6 +1516,7 @@ fn analyze_channel_with_bank(
         &context,
         samples,
         start_frame,
+        selection,
         offline,
         octave_bank,
         is_cancelled,
@@ -1293,6 +1539,7 @@ fn analyze_channel_dsp(
     context: &ChannelContext<'_>,
     samples: &[f64],
     start_frame: u64,
+    selection: SegmentSelection,
     offline: Option<(&OfflineSource, WavInfo, u16)>,
     octave_bank: Result<&OctaveFilterBank, &DspError>,
     is_cancelled: &impl Fn() -> bool,
@@ -1393,8 +1640,18 @@ fn analyze_channel_dsp(
             None
         }
     };
+    let mut steady_spl = SteadySpl::default();
     let (spl_average, spl_trace) = if calibrated && context.role == ChannelRole::Sound {
-        sound_pressure(samples, rate, config, lane, &mut warnings, is_cancelled)?
+        sound_pressure(
+            samples,
+            rate,
+            config,
+            lane,
+            &selection,
+            &mut steady_spl,
+            &mut warnings,
+            is_cancelled,
+        )?
     } else {
         (None, None)
     };
@@ -1432,6 +1689,8 @@ fn analyze_channel_dsp(
         octave,
         spl_average,
         spl_trace,
+        selection,
+        steady_spl,
         vibration,
         warnings,
     })
@@ -1517,6 +1776,8 @@ fn finish_channel(
         octave,
         spl_average,
         spl_trace,
+        selection,
+        steady_spl,
         vibration,
         mut warnings,
     } = measured;
@@ -1592,20 +1853,27 @@ fn finish_channel(
         }
     }
     check_cancelled(is_cancelled)?;
+    let (spl_average, spl_extrema) = if selection.full_window() {
+        (spl_average, spl_trace.as_ref().map(|trace| trace.extrema))
+    } else {
+        steady_spl.headline(&selection)
+    };
     let checks = if role == ChannelRole::Sound {
         evaluate_channel(
             index,
             config,
             ChannelMeasurements {
                 calibrated,
-                spl_trace: spl_trace.as_ref().map(|trace| trace.extrema.as_slice()),
+                spl_trace: spl_extrema.as_ref().map(|bounds| bounds.as_slice()),
                 spl_average,
                 fft: fft.as_ref(),
                 octave: octave.as_ref(),
                 fft_golden: fft_golden.as_ref(),
                 octave_golden: octave_golden.as_ref(),
-                loudness: loudness.as_ref().map(|measured| measured.statistics),
+                loudness: loudness.as_ref(),
             },
+            &selection,
+            &steady_spl,
             20.0 * PRESSURE_REFERENCE.log10(),
         )
     } else {
@@ -1653,6 +1921,7 @@ fn finish_channel(
         )
     });
     check_cancelled(is_cancelled)?;
+    let steady_segment = steady_segment_payload(selection, &steady_spl, loudness.as_ref(), &checks);
     let (loudness, stft_score) = loudness.map_or((None, None), |measured| {
         (Some(measured.trace), measured.score)
     });
@@ -1669,19 +1938,135 @@ fn finish_channel(
                 && field("stft_score_enabled").and_then(Value::as_bool) != Some(false),
             octave,
             spl_leq_db: spl_average.and_then(finite),
-            spl_min_db: spl_trace
-                .as_ref()
-                .and_then(|trace| finite(trace.extrema[0])),
-            spl_max_db: spl_trace
-                .as_ref()
-                .and_then(|trace| finite(trace.extrema[1])),
+            spl_min_db: spl_extrema.and_then(|bounds| finite(bounds[0])),
+            spl_max_db: spl_extrema.and_then(|bounds| finite(bounds[1])),
             spl_trace: spl_trace.map(|trace| trace.plot),
             loudness,
+            steady_segment,
             vibration,
             warnings,
         },
         checks,
     ))
+}
+
+fn steady_segment_payload(
+    selection: SegmentSelection,
+    spl: &SteadySpl,
+    loudness: Option<&loudness_input::Measurement>,
+    checks: &[JudgmentCheck],
+) -> Option<ChannelSteadySegmentAnalysis> {
+    use JudgmentMetric::*;
+    let segment = |window: DetectedWindow,
+                   i: usize,
+                   unit: LoudnessUnit,
+                   [peak, leq, loud, average]: [JudgmentMetric; 4],
+                   limits: Option<&SegmentLimitSet>| {
+        let passed = |metric| {
+            checks
+                .iter()
+                .find(|check| check.metric == metric)
+                .and_then(|check| match check.status {
+                    CheckStatus::Ok => Some(true),
+                    CheckStatus::Ng => Some(false),
+                    CheckStatus::Unavailable => None,
+                })
+        };
+        let stats = loudness.and_then(|measurement| measurement.segments[i]);
+        SegmentMeasurement {
+            start_sec: window.start_sec,
+            end_sec: window.end_sec,
+            offset_from_onset_sec: window.offset_from_onset_sec,
+            spl_min_db: spl.extrema[i].and_then(|bounds| finite(bounds[0])),
+            spl_max_db: spl.extrema[i].and_then(|bounds| finite(bounds[1])),
+            spl_leq_db: spl.leq[i].and_then(finite),
+            loudness_min: stats.and_then(|stats| unit.from_sone(stats.min_sone)),
+            loudness_max: stats.and_then(|stats| unit.from_sone(stats.max_sone)),
+            loudness_average: stats.and_then(|stats| unit.from_sone(stats.average_sone)),
+            loudness_min_sone: stats.map(|stats| stats.min_sone),
+            loudness_max_sone: stats.map(|stats| stats.max_sone),
+            loudness_average_sone: stats.map(|stats| stats.average_sone),
+            loudness_unit: unit.as_str().to_owned(),
+            spl_pass: passed(peak),
+            spl_average_pass: passed(leq),
+            loudness_pass: passed(loud),
+            loudness_average_pass: passed(average),
+            spl_lower_limit: limits.and_then(|l| l.spl_lower_enabled.then_some(l.spl_lower_limit)),
+            spl_upper_limit: limits.and_then(|l| l.spl_upper_enabled.then_some(l.spl_upper_limit)),
+            loudness_lower_limit: limits
+                .and_then(|l| l.loudness_lower_enabled.then_some(l.loudness_lower_limit)),
+            loudness_upper_limit: limits
+                .and_then(|l| l.loudness_upper_enabled.then_some(l.loudness_upper_limit)),
+        }
+    };
+    let (config, status, failure_reason, detected_segment_count, segment3, segment4) =
+        match selection {
+            SegmentSelection::Legacy => return None,
+            SegmentSelection::Disabled(config, _) => (
+                config,
+                SteadySegmentStatus::Disabled,
+                None,
+                None,
+                None,
+                None,
+            ),
+            SegmentSelection::Enabled(config, Err(reason), _) => (
+                config,
+                SteadySegmentStatus::Failed,
+                Some(reason.to_string()),
+                Some(reason.detected_segment_count()),
+                None,
+                None,
+            ),
+            SegmentSelection::Enabled(config, Ok(detected), unit) => {
+                let separate =
+                    config.enabled && config.aggregation_mode == AggregationMode::SeparateSegments;
+                let segment3 = segment(
+                    detected.segment3,
+                    0,
+                    unit,
+                    [
+                        SplSegment3,
+                        SplAverageSegment3,
+                        LoudnessSegment3,
+                        LoudnessAverageSegment3,
+                    ],
+                    separate.then_some(&config.segment3_limits),
+                );
+                let segment4 = segment(
+                    detected.segment4,
+                    1,
+                    unit,
+                    [
+                        SplSegment4,
+                        SplAverageSegment4,
+                        LoudnessSegment4,
+                        LoudnessAverageSegment4,
+                    ],
+                    separate.then_some(&config.segment4_limits),
+                );
+                (
+                    config,
+                    SteadySegmentStatus::Ok,
+                    None,
+                    Some(detected.detected_segment_count),
+                    Some(segment3),
+                    Some(segment4),
+                )
+            }
+        };
+    Some(ChannelSteadySegmentAnalysis {
+        enabled: config.enabled,
+        aggregation_mode: config.aggregation_mode,
+        duration_sec: config.duration_sec,
+        start_offset_min_sec: config.start_offset_min_sec,
+        start_offset_max_sec: config.start_offset_max_sec,
+        status,
+        failure_reason,
+        detected_segment_count,
+        segment3,
+        segment4,
+    })
 }
 
 fn match_golden_spectrum(
@@ -1711,22 +2096,30 @@ fn match_golden_spectrum(
 
 type SoundPressure = (Option<f64>, Option<(Vec<f64>, Vec<f64>)>);
 
-fn sound_pressure(
+fn steady_lane(lane: &OfflineLane, bounds: &Range<usize>) -> OfflineLane {
+    OfflineLane {
+        info: lane.info,
+        frames: lane.frames.start + bounds.start as u64..lane.frames.start + bounds.end as u64,
+        column: lane.column,
+        source_channel: lane.source_channel,
+        gain: lane.gain,
+    }
+}
+
+fn slice_leq(
     samples: &[f64],
     rate: f64,
-    config: Option<&Value>,
+    weighting: &str,
     offline: Option<(&OfflineSource, &OfflineLane)>,
     warnings: &mut Vec<String>,
     cancelled: &impl Fn() -> bool,
-) -> Result<SoundPressure, AnalysisError> {
-    let field = |key| config.and_then(|config| config.get(key));
-    let weighting = acoustic_weighting(field("spl_weighting"));
-    let leq = if let Some((source, lane)) = offline.filter(|_| weighting != "Z") {
+) -> Result<Option<f64>, AnalysisError> {
+    if let Some((source, lane)) = offline.filter(|_| weighting != "Z") {
         long_window::offline_result(
             source.weighted_leq(lane, weighting, cancelled),
             "等效声压级",
             warnings,
-        )?
+        )
     } else {
         let leq = if weighting == "Z" {
             let mut energy = pressure::Energy::default();
@@ -1738,7 +2131,41 @@ fn sound_pressure(
         } else {
             weighted_leq::compute(samples, rate, weighting, cancelled)
         };
-        long_window::dsp_result(leq, "等效声压级", warnings)?
+        long_window::dsp_result(leq, "等效声压级", warnings)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sound_pressure(
+    samples: &[f64],
+    rate: f64,
+    config: Option<&Value>,
+    offline: Option<(&OfflineSource, &OfflineLane)>,
+    selection: &SegmentSelection,
+    steady: &mut SteadySpl,
+    warnings: &mut Vec<String>,
+    cancelled: &impl Fn() -> bool,
+) -> Result<SoundPressure, AnalysisError> {
+    let weighting = acoustic_weighting(config.and_then(|config| config.get("spl_weighting")));
+    let ranges = selection.ranges();
+    let leq = if selection.full_window() {
+        slice_leq(samples, rate, weighting, offline, warnings, cancelled)?
+    } else {
+        if let Some(ranges) = &ranges {
+            for (bounds, leq) in ranges.iter().zip(&mut steady.leq) {
+                let segment_lane =
+                    offline.map(|(source, lane)| (source, steady_lane(lane, bounds)));
+                *leq = slice_leq(
+                    &samples[bounds.clone()],
+                    rate,
+                    weighting,
+                    segment_lane.as_ref().map(|(source, lane)| (*source, lane)),
+                    warnings,
+                    cancelled,
+                )?;
+            }
+        }
+        None
     };
     let trace = match spl_time_constant(config) {
         Some(time_constant) => {
@@ -1750,6 +2177,7 @@ fn sound_pressure(
                         detector.extend(
                             samples,
                             |end, level| {
+                                steady.observe(&ranges, end, level);
                                 times.push(end as f64 / rate);
                                 levels.push(level);
                             },
@@ -1761,6 +2189,7 @@ fn sound_pressure(
                 Ok(trace) => Some(trace),
                 Err(DspError::Cancelled) => return Err(AnalysisError::Cancelled),
                 Err(error) => {
+                    steady.extrema = [None; 2];
                     warnings.push(format!("声压级轨迹未分析：{error}"));
                     None
                 }
@@ -2128,7 +2557,7 @@ mod tests {
             json!({
                 "selected_channels":[5], "analysis_window_offset_ms":400, "analysis_duration":0.5,
                 "channels":[{"channel_index":5, "fft_nfft":64, "stft_nfft":64,
-                    "loudness_unit":"phon", "loudness_lower_enabled":true,
+                    "steady_segment_config":{"enabled":false}, "loudness_unit":"phon", "loudness_lower_enabled":true,
                     "loudness_lower_limit":55.0, "loudness_average_upper_enabled":true,
                     "loudness_average_upper_limit":68.0}]
             }),
@@ -2145,6 +2574,343 @@ mod tests {
         manifest.durable_frames = frames;
         manifest.judgment_ai_required = Some(false);
         manifest
+    }
+
+    #[test]
+    fn steady_segment_failed_tone_retains_curves_without_headline_scalars() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut manifest = loudness_fixture(temp.path(), 44_100, 1_000.0, 65.0);
+        let config = &mut manifest.config_snapshot["channels"][0];
+        config["steady_segment_config"] = json!({"enabled":true});
+        config["loudness_lower_enabled"] = json!(false);
+        config["loudness_average_upper_enabled"] = json!(false);
+        let result =
+            analyze_recording(File::open(&manifest.wav_path).unwrap(), &manifest, || false)
+                .unwrap();
+        assert_eq!(result.judgment.status, JudgmentStatus::Ng);
+        let channel = serde_json::to_value(&result.channels[0]).unwrap();
+        assert_eq!(channel["steady_segment"]["status"], "failed");
+        for field in ["spl_leq_db", "spl_min_db", "spl_max_db"] {
+            assert!(channel[field].is_null());
+        }
+        for field in ["max", "average", "max_sone", "average_sone"] {
+            assert!(channel["loudness"][field].is_null());
+        }
+        assert!(!channel["loudness"]["values"].as_array().unwrap().is_empty());
+        assert!(!channel["spl_trace"]["levels_db"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn steady_segment_verified_ng_without_limits_and_after_required_ai() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut manifest = loudness_fixture(dir.path(), 44_100, 1_000.0, 65.0);
+        let channel = &mut manifest.config_snapshot["channels"][0];
+        channel["steady_segment_config"] = json!({"enabled":true});
+        channel["loudness_lower_enabled"] = json!(false);
+        channel["loudness_average_upper_enabled"] = json!(false);
+        let analyze = |manifest: &CaptureManifest| {
+            let wav = crate::anchored_wav::AnchoredDirectory::open_selected_wav(&manifest.wav_path)
+                .unwrap();
+            let CommittedAnalysis::Complete(analysis) = analyze_open_committed_source(
+                manifest.clone(),
+                wav,
+                None,
+                CapacityPolicy::Reject,
+                || false,
+            )
+            .unwrap() else {
+                panic!("expected analysis of the verified record")
+            };
+            analysis
+        };
+        let result = analyze(&manifest);
+        assert_eq!(result.verified_status(), Some(JudgmentStatus::Ng));
+        assert_eq!(result.result().judgment.checks.len(), 1);
+        drop(result);
+
+        manifest.judgment_ai_required = Some(true);
+        let channel = &mut manifest.config_snapshot["channels"][0];
+        channel["fft_golden_mode"] = json!("delta");
+        channel["fft_band_limits"] = json!([{"kind":"upper","points":[{"freq":100.0,"limit":6.0},{"freq":3000.0,"limit":6.0}]}]);
+        let mut pending = analyze(&manifest);
+        assert_eq!(pending.verified_status(), Some(JudgmentStatus::Unavailable));
+        assert!(pending.result().judgment.has_steady_segment_failure());
+        assert!(pending.result().judgment.has_unavailable_acoustic_checks());
+        pending.apply_ai_check(CheckStatus::Ok, None);
+        assert_eq!(pending.verified_status(), Some(JudgmentStatus::Ng));
+        drop(pending);
+        manifest.config_snapshot["channels"][0]["steady_segment_config"]["enabled"] = json!(false);
+        let mut no_steady_failure = analyze(&manifest);
+        no_steady_failure.apply_ai_check(CheckStatus::Ok, None);
+        assert_eq!(
+            no_steady_failure.verified_status(),
+            Some(JudgmentStatus::Unavailable)
+        );
+        assert!(!no_steady_failure
+            .result()
+            .judgment
+            .has_steady_segment_failure());
+    }
+
+    const STEADY_FIXTURE_RATE: u32 = 44_100;
+
+    fn steady_segment_recording() -> (tempfile::TempDir, Range<u64>, Value) {
+        let rate = STEADY_FIXTURE_RATE;
+        let offset = u64::from(rate) / 4;
+        let frames = offset + 9 * u64::from(rate);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("steady.wav");
+        let mut wav = WavStore::create_new(
+            &path,
+            WavSpec {
+                sample_rate: rate,
+                channels: 1,
+                expected_frames: frames,
+            },
+        )
+        .unwrap();
+        let samples = (0..frames)
+            .map(|i| {
+                let t = (i as f64 - offset as f64) / f64::from(rate);
+                let gain = [
+                    (0.05, 1.82, 0.016),
+                    (2.05, 3.82, 0.019),
+                    (4.05, 5.82, 0.023),
+                    (6.05, 7.82, 0.028),
+                    (8.10, 8.85, 0.25),
+                ]
+                .into_iter()
+                .find_map(|(start, end, gain)| (start..end).contains(&t).then_some(gain))
+                .unwrap_or(0.0);
+                (gain * (TAU * 1_600.0 * t).sin()) as f32
+            })
+            .collect::<Vec<_>>();
+        wav.append(&samples).unwrap();
+        assert_eq!(wav.finish(FinishMode::Complete).durable_frames, frames);
+        drop(wav);
+        let config = json!({"analysis_duration":9.0,"analysis_window_offset_ms":250,"selected_channels":[0],
+            "channels":[{"channel_index":0,"stft_score_enabled":false,"stft_nfft":512,"fft_nfft":512,
+            "spl_weighting":"C","steady_segment_config":{"enabled":true}}]});
+        (dir, offset..frames, config)
+    }
+
+    fn analyze_steady_fixture(path: &Path, config: &Value, window: Range<u64>) -> RecordAnalysis {
+        analyze_acoustic_facts(
+            WavStream::open(File::open(path).unwrap()).unwrap(),
+            AcousticFacts {
+                audio_id: "steady",
+                sample_rate: STEADY_FIXTURE_RATE,
+                source_channels: &[0],
+                config,
+                calibration: &json!({"In1":{"deviation_value":1.0}}),
+            },
+            window,
+            &mut GoldenSamples::new(None),
+            Some(false),
+            &OfflineSource::default(),
+            || false,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn steady_segment_tail_exclusion_and_44100_hz_path_parity() {
+        let (dir, window, mut config) = steady_segment_recording();
+        let path = dir.path().join("steady.wav");
+        let rate = STEADY_FIXTURE_RATE;
+        let (offset, frames) = (window.start, window.end);
+        let calibration = json!({"In1":{"deviation_value":1.0}});
+        let open = || File::open(&path).unwrap();
+        let run = |config: &Value| analyze_steady_fixture(&path, config, window.clone());
+        for mode in ["max_of_segments", "combined_average", "separate_segments"] {
+            let settings = &mut config["channels"][0]["steady_segment_config"];
+            settings["aggregation_mode"] = json!(mode);
+            if mode == "separate_segments" {
+                settings["segment3_limits"] =
+                    json!({"spl_upper_enabled":true,"spl_upper_limit":70.0});
+                settings["segment4_limits"] =
+                    json!({"spl_upper_enabled":true,"spl_upper_limit":50.0});
+            }
+            let result = run(&config);
+            let channel = &result.channels[0];
+            let steady = channel.steady_segment.as_ref().unwrap();
+            assert_eq!(steady.status, SteadySegmentStatus::Ok);
+            assert_eq!(steady.detected_segment_count, Some(5));
+            let (a, b) = (
+                steady.segment3.as_ref().unwrap(),
+                steady.segment4.as_ref().unwrap(),
+            );
+            assert!(a.start_sec > 4.5 && b.end_sec < 8.1);
+            let extrema = channel
+                .spl_trace
+                .as_ref()
+                .unwrap()
+                .levels_db
+                .iter()
+                .flatten()
+                .copied()
+                .reduce(f64::max)
+                .unwrap();
+            assert!(extrema > channel.spl_max_db.unwrap() + 12.0);
+            let trace = channel.loudness.as_ref().unwrap();
+            assert!(
+                trace.values.iter().copied().reduce(f64::max).unwrap() > trace.max.unwrap() * 2.0
+            );
+            assert_eq!(channel.spl_max_db, b.spl_max_db);
+            assert_eq!(trace.max_sone, b.loudness_max_sone);
+            let (a_db, b_db) = (a.spl_leq_db.unwrap(), b.spl_leq_db.unwrap());
+            let (a_sone, b_sone) = (
+                a.loudness_average_sone.unwrap(),
+                b.loudness_average_sone.unwrap(),
+            );
+            if mode == "combined_average" {
+                let expected = 10.0
+                    * ((10.0_f64.powf(a_db / 10.0) + 10.0_f64.powf(b_db / 10.0)) / 2.0).log10();
+                assert!((channel.spl_leq_db.unwrap() - expected).abs() < 1e-10);
+                assert!((trace.average_sone.unwrap() - (a_sone + b_sone) / 2.0).abs() < 1e-10);
+                let context = ChannelContext {
+                    index: 0,
+                    sample_rate: rate,
+                    role: ChannelRole::Sound,
+                    settings: Some(&config["channels"][0]),
+                    sensitivity: Some(1.0),
+                    warn_missing_calibration: true,
+                    plot_reduction: 1,
+                };
+                let (streamed, _) = long_window::analyze(
+                    &mut WavStream::open(open()).unwrap(),
+                    &mut DspEngine::new(),
+                    (0, offset..frames, None),
+                    context,
+                    &mut loudness_input::ScanBudget::new(),
+                    |_| unreachable!("no configured golden"),
+                    &|| false,
+                )
+                .unwrap();
+                let request = imported::ImportRequest {
+                    start_seconds: 0.25,
+                    duration_seconds: 9.0,
+                    frame_range: Some(imported::ImportFrameRange {
+                        start_frame: offset,
+                        end_frame: frames,
+                    }),
+                    use_calibration: true,
+                    assignments: vec![imported::ChannelAssignment::Config {
+                        wav_channel: 0,
+                        config_channel: 0,
+                    }],
+                };
+                let imported =
+                    imported::analyze_wav(open(), &config, &calibration, &request, None, || false)
+                        .unwrap();
+                let archived = archive_metrics::measure_archive(
+                    open(),
+                    rate,
+                    &[0],
+                    &config,
+                    &calibration,
+                    || false,
+                )
+                .unwrap();
+                for other in [&streamed, &imported.channels[0]] {
+                    assert_eq!(
+                        serde_json::to_value(&other.steady_segment).unwrap(),
+                        serde_json::to_value(steady).unwrap()
+                    );
+                    assert_eq!(other.spl_leq_db, channel.spl_leq_db);
+                    assert_eq!(
+                        serde_json::to_value(&other.loudness).unwrap(),
+                        serde_json::to_value(trace).unwrap()
+                    );
+                }
+                use archive_metrics::ArchiveMetric::*;
+                for (metric, expected) in [
+                    (SplPeak, channel.spl_max_db),
+                    (SplAverage, channel.spl_leq_db),
+                    (LoudnessPeak, trace.max_sone),
+                    (LoudnessAverage, trace.average_sone),
+                ] {
+                    let actual = archived
+                        .observations
+                        .iter()
+                        .find(|entry| entry.metric == metric)
+                        .map(|entry| entry.value);
+                    assert_eq!(actual, expected, "{metric:?}");
+                }
+            } else {
+                assert_eq!(channel.spl_leq_db, Some(a_db.max(b_db)));
+                assert_eq!(trace.average_sone, Some(a_sone.max(b_sone)));
+            }
+            if mode == "separate_segments" {
+                assert_eq!((a.spl_pass, b.spl_pass), (Some(true), Some(false)));
+                assert_eq!(result.judgment.status, JudgmentStatus::Ng);
+            } else {
+                assert_eq!(result.judgment.status, JudgmentStatus::NotConfigured);
+            }
+        }
+        config["channels"][0]["steady_segment_config"]["enabled"] = json!(false);
+        let disabled = run(&config);
+        assert_eq!(
+            disabled.channels[0].steady_segment.as_ref().unwrap().status,
+            SteadySegmentStatus::Disabled
+        );
+        config["channels"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("steady_segment_config");
+        let legacy = run(&config);
+        assert!(legacy.channels[0].steady_segment.is_none());
+        assert_eq!(
+            disabled.channels[0].spl_max_db,
+            legacy.channels[0].spl_max_db
+        );
+        assert!(legacy.channels[0].spl_max_db.unwrap() > 70.0);
+    }
+
+    #[test]
+    fn separate_steady_segment_results_serialize_enabled_bounds_on_all_pass() {
+        let (dir, window, mut config) = steady_segment_recording();
+        let path = dir.path().join("steady.wav");
+        let run = |config: &Value| analyze_steady_fixture(&path, config, window.clone());
+        config["channels"][0]["loudness_unit"] = json!("phon");
+        let settings = &mut config["channels"][0]["steady_segment_config"];
+        settings["aggregation_mode"] = json!("separate_segments");
+        settings["segment3_limits"] = json!({"spl_lower_enabled":true,"spl_lower_limit":40.0,
+            "spl_upper_enabled":true,"spl_upper_limit":90.0,"loudness_upper_enabled":true,"loudness_upper_limit":95.0});
+        settings["segment4_limits"] = json!({"spl_upper_enabled":true,"spl_upper_limit":91.0,
+            "loudness_lower_enabled":true,"loudness_lower_limit":20.0,"loudness_upper_enabled":true,"loudness_upper_limit":96.0});
+        let passing = run(&config);
+        assert_eq!(passing.judgment.status, JudgmentStatus::Ok);
+        let steady = serde_json::to_value(&passing.channels[0].steady_segment).unwrap();
+        let (a, b) = (&steady["segment3"], &steady["segment4"]);
+        assert_eq!(a["spl_lower_limit"], 40.0);
+        assert_eq!(a["spl_upper_limit"], 90.0);
+        assert!(a.get("loudness_lower_limit").is_none());
+        assert_eq!(a["loudness_upper_limit"], 95.0);
+        assert!(b.get("spl_lower_limit").is_none());
+        assert_eq!(b["spl_upper_limit"], 91.0);
+        assert_eq!(b["loudness_lower_limit"], 20.0);
+        assert_eq!(b["loudness_upper_limit"], 96.0);
+        assert_eq!(b["loudness_unit"], "phon");
+        config["channels"][0]["steady_segment_config"]["aggregation_mode"] =
+            json!("max_of_segments");
+        let max = run(&config);
+        let steady = serde_json::to_value(&max.channels[0].steady_segment).unwrap();
+        for segment in ["segment3", "segment4"] {
+            for key in [
+                "spl_lower_limit",
+                "spl_upper_limit",
+                "loudness_lower_limit",
+                "loudness_upper_limit",
+            ] {
+                assert!(steady[segment].get(key).is_none());
+            }
+        }
+        serde_json::from_value::<ChannelSteadySegmentAnalysis>(steady).unwrap();
     }
 
     #[test]
@@ -2170,12 +2936,10 @@ mod tests {
             .iter()
             .all(|&time| (0.4..0.9).contains(&time)));
         assert!((loudness.values[0] - 60.0648).abs() < 1.0);
-        assert!((loudness.average_sone - 4.018).abs() < 0.25);
+        assert!((loudness.average_sone.unwrap() - 4.018).abs() < 0.25);
         assert_eq!(
             loudness.average,
-            crate::loudness_units::LoudnessUnit::Phon
-                .from_sone(loudness.average_sone)
-                .unwrap()
+            crate::loudness_units::LoudnessUnit::Phon.from_sone(loudness.average_sone.unwrap())
         );
 
         manifest.config_snapshot["channels"][0]["loudness_average_upper_limit"] = json!(58.0);
@@ -2187,6 +2951,11 @@ mod tests {
         );
         assert_eq!(exceeded.judgment.checks[1].status, CheckStatus::Ng);
 
+        // Pre-feature snapshots can carry the legacy invalid loudness setting.
+        manifest.config_snapshot["channels"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("steady_segment_config");
         manifest.config_snapshot["channels"][0]["loudness_unit"] = json!("invalid");
         let invalid = analyze(&manifest);
         assert!(invalid.channels[0].loudness.is_none());
@@ -2209,7 +2978,7 @@ mod tests {
                     .unwrap();
             let loudness = result.channels[0].loudness.as_ref().unwrap();
             assert!(
-                (loudness.average_sone - 6.14847).abs() < 0.35,
+                (loudness.average_sone.unwrap() - 6.14847).abs() < 0.35,
                 "{rate} Hz: {loudness:?}"
             );
         }

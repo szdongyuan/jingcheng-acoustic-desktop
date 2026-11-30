@@ -7,9 +7,10 @@ use jingchen_backend::legacy_channel::float_value;
 use jingchen_backend::limit_judgment::parse_json_tables;
 use jingchen_backend::record_analysis::{
     ChannelAnalysis, ChannelRole, CheckStatus, FrequencySeries, JudgmentCheck, JudgmentMetric,
-    JudgmentStatus, RecordAnalysis,
+    JudgmentStatus, RecordAnalysis, SteadySegmentStatus,
 };
 use jingchen_backend::record_analysis::imported::ChannelAssignment;
+use jingchen_backend::steady_segment::{AggregationMode, CONFIG_KEY};
 use serde_json::{json, Map, Value};
 
 use crate::{
@@ -70,6 +71,59 @@ const METRICS: [Metric; 6] = [
         spectrum_limits: Some("oct_band_limits"),
     },
 ];
+
+const SEGMENT_METRICS: [[Metric; 4]; 2] = [
+    [
+        segment_metric(JudgmentMetric::SplSegment3, "spl_segment3", "第 3 段 SPL"),
+        segment_metric(
+            JudgmentMetric::SplAverageSegment3,
+            "spl_average_segment3",
+            "第 3 段平均 SPL",
+        ),
+        segment_metric(
+            JudgmentMetric::LoudnessSegment3,
+            "loudness_segment3",
+            "第 3 段 Loudness",
+        ),
+        segment_metric(
+            JudgmentMetric::LoudnessAverageSegment3,
+            "loudness_average_segment3",
+            "第 3 段平均 Loudness",
+        ),
+    ],
+    [
+        segment_metric(JudgmentMetric::SplSegment4, "spl_segment4", "第 4 段 SPL"),
+        segment_metric(
+            JudgmentMetric::SplAverageSegment4,
+            "spl_average_segment4",
+            "第 4 段平均 SPL",
+        ),
+        segment_metric(
+            JudgmentMetric::LoudnessSegment4,
+            "loudness_segment4",
+            "第 4 段 Loudness",
+        ),
+        segment_metric(
+            JudgmentMetric::LoudnessAverageSegment4,
+            "loudness_average_segment4",
+            "第 4 段平均 Loudness",
+        ),
+    ],
+];
+const STEADY_METRIC: Metric = segment_metric(
+    JudgmentMetric::SteadySegment,
+    "steady_segment",
+    "4 段平稳段",
+);
+
+const fn segment_metric(kind: JudgmentMetric, key: &'static str, label: &'static str) -> Metric {
+    Metric {
+        kind,
+        key,
+        label,
+        spectrum_limits: None,
+    }
+}
 
 #[cfg(test)]
 pub(crate) fn project(
@@ -169,9 +223,14 @@ pub(crate) fn project_imported_with_ai(
     if !measured.matches_registered_audio(&attempt.audio) {
         return Err(invalid);
     }
-    let expected: Value = serde_json::from_str(attempt.audio.frozen_inputs().0).map_err(|_| invalid)?;
-    if &expected != frozen_envelope { return Err(invalid); }
-    if !measured.unverified_golden_channels.is_empty() {
+    let expected: Value =
+        serde_json::from_str(attempt.audio.frozen_inputs().0).map_err(|_| invalid)?;
+    if &expected != frozen_envelope {
+        return Err(invalid);
+    }
+    if !measured.unverified_golden_channels.is_empty()
+        && !measured.analysis.judgment.has_steady_segment_failure()
+    {
         return Ok(None);
     }
     if measured.requires_ai && ai.is_none() {
@@ -290,6 +349,8 @@ fn project_result(
     };
     let mut checks = BTreeMap::new();
     let mut ai_position = None;
+    let mut has_unavailable_non_ai = false;
+    let steady_failure = analysis.judgment.has_steady_segment_failure();
     for (position, check) in analysis.judgment.checks.iter().enumerate() {
         if check.metric == JudgmentMetric::Ai {
             if ai.is_none()
@@ -302,7 +363,10 @@ fn project_result(
             continue;
         }
         if check.status == CheckStatus::Unavailable {
-            return Ok(None);
+            if !steady_failure {
+                return Ok(None);
+            }
+            has_unavailable_non_ai = true;
         }
         let source = check.source_channel.ok_or("分析结论缺少物理通道")?;
         if checks.insert((source, check.metric as u8), check).is_some() {
@@ -314,19 +378,18 @@ fn project_result(
         if !lane.judged || lane.measured.role == ChannelRole::Vibration {
             continue;
         }
-        for metric in METRICS {
-            if metric_required(metric, lane.settings)? {
-                required += 1;
-                if !checks.contains_key(&(lane.measured.source_channel, metric.kind as u8)) {
-                    return Ok(None);
-                }
+        for metric in required_metrics(lane, steady_failure.then_some(&checks))? {
+            required += 1;
+            if !checks.contains_key(&(lane.measured.source_channel, metric as u8)) {
+                return Ok(None);
             }
         }
     }
     if required == 0 && ai.is_none() {
         return Ok(None);
     }
-    let limit_pass = checks.values().all(|check| check.status == CheckStatus::Ok);
+    let limit_pass =
+        !has_unavailable_non_ai && checks.values().all(|check| check.status == CheckStatus::Ok);
     if checks.len() != required
         || measured_status.is_some_and(|passed| passed != limit_pass)
         || ai_position.is_some() != ai.is_some()
@@ -342,6 +405,7 @@ fn project_result(
     let legacy_overall = if passed { "合格" } else { "不合格" };
     let mut charts = Map::new();
     let mut channel_results = Vec::new();
+    let mut steady_segment_failures = Vec::new();
     for lane in &lanes {
         let chart = chart_payload(lane, measured_window);
         if !chart.is_empty() {
@@ -351,6 +415,14 @@ fn project_result(
             );
         }
         if lane.judged && lane.measured.role == ChannelRole::Sound {
+            if let Some(steady) = lane.measured.steady_segment.as_ref()
+                .filter(|steady| steady.status == SteadySegmentStatus::Failed)
+            {
+                steady_segment_failures.push(json!({
+                    "channel_label": format!("CH{}", u32::from(lane.measured.source_channel) + 1),
+                    "reason": steady.failure_reason,
+                }));
+            }
             let mut result = channel_result(lane.measured, &checks);
             if imported.is_some() {
                 result["wav_channel_index"] = json!(lane.measured.source_channel);
@@ -361,8 +433,15 @@ fn project_result(
     }
     attach_run_current_trace(&mut charts, current_trace_json, measured_window);
     let mut rows = METRICS
-        .iter()
-        .map(|&metric| summary_row(metric, &lanes, &checks))
+        .into_iter()
+        .chain(
+            SEGMENT_METRICS
+                .into_iter()
+                .flatten()
+                .chain([STEADY_METRIC])
+                .filter(|metric| checks.keys().any(|&(_, kind)| kind == metric.kind as u8)),
+        )
+        .map(|metric| summary_row(metric, &lanes, &checks))
         .collect::<Vec<_>>();
     let score_lane = lanes
         .iter()
@@ -429,6 +508,16 @@ fn project_result(
         },
         "chart_payload": charts,
     });
+    if let Some(lane) = score_lane {
+        if let Some(steady) = &lane.measured.steady_segment {
+            result["summary_payload"]["steady_segment"] = json!(steady);
+            result["summary_payload"]["steady_segment_channel_label"] =
+                json!(format!("CH{}", u32::from(lane.measured.source_channel) + 1));
+        }
+    }
+    if !steady_segment_failures.is_empty() {
+        result["summary_payload"]["steady_segment_failures"] = json!(steady_segment_failures);
+    }
     if imported.is_some() {
         result["review"]["import"] = json!({
             "channel_mapping":frozen_envelope["channel_mapping"], "current_available":false,
@@ -689,6 +778,50 @@ fn validate_lanes<'a>(
         .collect()
 }
 
+fn required_metrics(
+    lane: &Lane<'_>,
+    steady_ng_checks: Option<&Checks<'_>>,
+) -> Result<Vec<JudgmentMetric>, &'static str> {
+    let mut required = Vec::new();
+    let steady = lane.measured.steady_segment.as_ref();
+    let separate = steady.is_some_and(|steady| {
+        steady.enabled && steady.aggregation_mode == AggregationMode::SeparateSegments
+    });
+    if steady.is_some_and(|steady| steady.status == SteadySegmentStatus::Failed) {
+        required.push(JudgmentMetric::SteadySegment);
+    }
+    for (index, metric) in METRICS.into_iter().enumerate() {
+        if separate && index < 4 {
+            for (segments, key) in SEGMENT_METRICS
+                .iter()
+                .zip(["segment3_limits", "segment4_limits"])
+            {
+                if metric_required(metric, &lane.settings[CONFIG_KEY][key])? {
+                    required.push(segments[index].kind);
+                }
+            }
+        } else {
+            let enabled = match metric_required(metric, lane.settings) {
+                Err(_)
+                    if metric.spectrum_limits.is_some()
+                        && steady_ng_checks
+                            .and_then(|checks| {
+                                checks.get(&(lane.measured.source_channel, metric.kind as u8))
+                            })
+                            .is_some_and(|check| check.status == CheckStatus::Unavailable) =>
+                {
+                    true
+                }
+                result => result?,
+            };
+            if enabled {
+                required.push(metric.kind);
+            }
+        }
+    }
+    Ok(required)
+}
+
 fn metric_required(metric: Metric, channel: &Value) -> Result<bool, &'static str> {
     if let Some(limits) = metric.spectrum_limits {
         return parse_json_tables(channel.get(limits))
@@ -715,8 +848,9 @@ fn channel_result(channel: &ChannelAnalysis, checks: &Checks<'_>) -> Value {
             .map(|check| check.status == CheckStatus::Ok)
     };
     let loudness = channel.loudness.as_ref();
-    json!({
+    let mut result = json!({
         "channel_index": channel.source_channel,
+        "calibrated": channel.calibrated,
         "spl_min_db": channel.spl_min_db,
         "spl_max_db": channel.spl_max_db,
         "spl_average_db": channel.spl_leq_db,
@@ -731,44 +865,52 @@ fn channel_result(channel: &ChannelAnalysis, checks: &Checks<'_>) -> Value {
         "loudness_available": loudness.is_some(),
         "fft_available": channel.fft.is_some(),
         "octave_available": channel.octave.is_some(),
-    })
+    });
+    if let Some(steady) = &channel.steady_segment {
+        result["steady_segment"] = json!(steady);
+    }
+    result
 }
 
-// Full-window scalars, not reconstructed from plot peaks or reduced bins.
-fn scalar_for(kind: JudgmentMetric, channel: &ChannelAnalysis) -> Option<(f64, &'static str)> {
+// Report measured scalars, not plot peaks or reduced bins.
+fn scalar_for(kind: JudgmentMetric, channel: &ChannelAnalysis) -> Option<(f64, &str)> {
+    use JudgmentMetric::*;
     match kind {
-        JudgmentMetric::Spl => channel.spl_max_db.map(|value| (value, "dB SPL")),
-        JudgmentMetric::SplAverage => channel.spl_leq_db.map(|value| (value, "dB SPL")),
-        JudgmentMetric::Loudness => channel.loudness.as_ref().map(|trace| (trace.max, trace.unit)),
-        JudgmentMetric::LoudnessAverage => channel
+        Spl => channel.spl_max_db.map(|value| (value, "dB SPL")),
+        SplAverage => channel.spl_leq_db.map(|value| (value, "dB SPL")),
+        Loudness => channel
             .loudness
             .as_ref()
-            .map(|trace| (trace.average, trace.unit)),
-        JudgmentMetric::Fft | JudgmentMetric::Octave | JudgmentMetric::Ai => None,
+            .and_then(|trace| Some((trace.max?, trace.unit))),
+        LoudnessAverage => channel
+            .loudness
+            .as_ref()
+            .and_then(|trace| Some((trace.average?, trace.unit))),
+        Fft | Octave | Ai | SteadySegment => None,
+        _ => {
+            let steady = channel.steady_segment.as_ref()?;
+            let (segment, index) =
+                SEGMENT_METRICS
+                    .iter()
+                    .enumerate()
+                    .find_map(|(i, metrics)| {
+                        metrics
+                            .iter()
+                            .position(|metric| metric.kind == kind)
+                            .map(|j| (i, j))
+                    })?;
+            let segment = [steady.segment3.as_ref(), steady.segment4.as_ref()][segment]?;
+            match index {
+                0 => Some((segment.spl_max_db?, "dB SPL")),
+                1 => Some((segment.spl_leq_db?, "dB SPL")),
+                2 => Some((segment.loudness_max?, segment.loudness_unit.as_str())),
+                _ => Some((segment.loudness_average?, segment.loudness_unit.as_str())),
+            }
+        }
     }
 }
 
 fn summary_row(metric: Metric, lanes: &[Lane<'_>], checks: &Checks<'_>) -> Value {
-    let matching = |lane: &Lane<'_>| {
-        checks
-            .get(&(lane.measured.source_channel, metric.kind as u8))
-            .copied()
-    };
-    let preferred = lanes
-        .iter()
-        .find(|lane| matching(lane).is_some_and(|check| check.status == CheckStatus::Ng))
-        .or_else(|| lanes.iter().find(|lane| matching(lane).is_some()))
-        .or_else(|| {
-            lanes.iter().find(|lane| {
-                lane.judged
-                    && lane.measured.role == ChannelRole::Sound
-                    && scalar_for(metric.kind, lane.measured).is_some_and(|(value, _)| value.is_finite())
-            })
-        });
-    let measured = preferred.map(|lane| lane.measured);
-    let actual = measured
-        .and_then(|channel| scalar_for(metric.kind, channel))
-        .filter(|(value, _)| value.is_finite());
     let scalar = matches!(
         metric.kind,
         JudgmentMetric::Spl
@@ -776,7 +918,47 @@ fn summary_row(metric: Metric, lanes: &[Lane<'_>], checks: &Checks<'_>) -> Value
             | JudgmentMetric::Loudness
             | JudgmentMetric::LoudnessAverage
     );
-    // A check still determines the outcome, even when it has no displayable scalar.
+    let segment_scalar = matches!(
+        metric.kind,
+        JudgmentMetric::SplSegment3
+            | JudgmentMetric::SplSegment4
+            | JudgmentMetric::SplAverageSegment3
+            | JudgmentMetric::SplAverageSegment4
+            | JudgmentMetric::LoudnessSegment3
+            | JudgmentMetric::LoudnessSegment4
+            | JudgmentMetric::LoudnessAverageSegment3
+            | JudgmentMetric::LoudnessAverageSegment4
+    );
+    let matching = |lane: &Lane<'_>| {
+        checks
+            .get(&(lane.measured.source_channel, metric.kind as u8))
+            .copied()
+    };
+    let is_ng = |lane: &Lane<'_>| matching(lane).is_some_and(|check| check.status == CheckStatus::Ng);
+    let has_finite = |lane: &Lane<'_>| {
+        scalar_for(metric.kind, lane.measured).is_some_and(|(value, _)| value.is_finite())
+    };
+    let measured_lane = || {
+        lanes.iter().find(|lane| lane.judged && lane.measured.role == ChannelRole::Sound && has_finite(lane))
+    };
+    let checked_lane = || {
+        lanes.iter().find(|lane| is_ng(lane))
+            .or_else(|| lanes.iter().find(|lane| matching(lane).is_some()))
+    };
+    let preferred = if scalar || segment_scalar {
+        // Report a real limit breach first, but don't let an NG without a measurement hide another lane's reading.
+        lanes.iter().find(|lane| is_ng(lane) && has_finite(lane))
+            .or_else(|| lanes.iter().find(|lane| matching(lane).is_some() && has_finite(lane)))
+            .or_else(measured_lane)
+            .or_else(checked_lane)
+    } else {
+        checked_lane().or_else(measured_lane)
+    };
+    let measured = preferred.map(|lane| lane.measured);
+    let actual = measured
+        .and_then(|channel| scalar_for(metric.kind, channel))
+        .filter(|(value, _)| value.is_finite());
+    // Preserve the check outcome when no scalar is available, without assigning a measurement channel.
     let channel_index = measured
         .filter(|_| !scalar || actual.is_some())
         .map(|channel| channel.source_channel);
@@ -810,7 +992,9 @@ fn row(
     json!({
         "item_key": item_key, "label": label, "channel_index": channel_index,
         "channel_label": channel_index.map_or_else(|| "--".into(), |index| format!("CH{}", u32::from(index) + 1)),
-        "status": if check.is_some_and(|check| check.status == CheckStatus::Ng) {"NG"} else {"OK"},
+        "status": match check.map(|check| check.status) {
+            Some(CheckStatus::Ng) => "NG", Some(CheckStatus::Unavailable) => "UNAVAILABLE", _ => "OK",
+        },
         "constrained": check.is_some(),
         "actual_value": actual.map(|(value, _)| value), "actual_display": actual_display,
         "actual_frequency_hz": null, "deviation_value": null, "deviation_display": "--",
@@ -920,6 +1104,57 @@ fn chart_payload(lane: &Lane<'_>, measured_window: [f64; 2]) -> Map<String, Valu
             }),
         );
     }
+    if let Some(steady) = &channel.steady_segment {
+        let separate =
+            steady.enabled && steady.aggregation_mode == AggregationMode::SeparateSegments;
+        for key in ["spl", "loudness"] {
+            if let Some(chart) = result.get_mut(key) {
+                let mut segments = Vec::new();
+                for (segment, index, limits_key) in [
+                    (&steady.segment3, 3, "segment3_limits"),
+                    (&steady.segment4, 4, "segment4_limits"),
+                ] {
+                    if let Some(segment) = segment {
+                        let passes = if key == "spl" {
+                            [segment.spl_pass, segment.spl_average_pass]
+                        } else {
+                            [segment.loudness_pass, segment.loudness_average_pass]
+                        };
+                        let mut band = json!({"segment_index":index, "start_sec":segment.start_sec, "end_sec":segment.end_sec,
+                            "status": if passes.contains(&Some(false)) { "ng" } else { "ok" }});
+                        if separate {
+                            let limits = &lane.settings[CONFIG_KEY][limits_key];
+                            for (direction, field) in
+                                [("lower", "lower_limit"), ("upper", "upper_limit")]
+                            {
+                                if let Some(bound) =
+                                    chart_bound(limits, &format!("{key}_{direction}"))
+                                {
+                                    band[field] = json!(bound);
+                                }
+                            }
+                        }
+                        segments.push(band);
+                    }
+                }
+                if separate {
+                    for field in [
+                        "lower_limit",
+                        "upper_limit",
+                        "lower_limit_db",
+                        "upper_limit_db",
+                    ] {
+                        chart
+                            .as_object_mut()
+                            .expect("acoustic chart object")
+                            .remove(field);
+                    }
+                }
+                chart["steady_segment"] = json!({"status":steady.status, "failure_reason":steady.failure_reason,
+                    "aggregation_mode":steady.aggregation_mode, "segments":segments});
+            }
+        }
+    }
     if let Some(stft) = &channel.stft {
         result.insert("stft".into(), json!({
             "times_sec": stft.times_sec, "frequencies_hz": stft.frequencies_hz,
@@ -1024,7 +1259,7 @@ mod tests {
     }
 
     fn measure_with_calibration(envelope: &Value, calibration: &str) -> RecordAnalysis {
-        measure_pcm(envelope, calibration, (0..FRAMES).map(|index| {
+        measure_pcm(envelope, calibration, FRAMES, (0..FRAMES).map(|index| {
             let phase = TAU * (index % 64) as f64 / 64.0;
             let vibration = (phase.sin() * 3000.0).round() as i16;
             let sound = ((3.0 * phase).sin() * 8000.0).round() as i16;
@@ -1035,6 +1270,7 @@ mod tests {
     fn measure_pcm(
         envelope: &Value,
         calibration: &str,
+        frame_count: u64,
         frames: impl Iterator<Item = [i16; 2]>,
     ) -> RecordAnalysis {
         let facts = RegisteredPcmFacts {
@@ -1043,11 +1279,11 @@ mod tests {
             hardware_id: 7,
             sample_rate: RATE,
             channel_count: 2,
-            frame_count: FRAMES,
+            frame_count,
         };
         let frozen =
             FrozenDevelopAnalysis::decode(facts, &envelope.to_string(), calibration).unwrap();
-        let bytes = FRAMES as u32 * 4;
+        let bytes = frame_count as u32 * 4;
         let mut wav = b"RIFF".to_vec();
         wav.extend((36 + bytes).to_le_bytes());
         wav.extend(b"WAVEfmt ");
@@ -1184,6 +1420,8 @@ mod tests {
         assert_eq!(result["displayed_config_id"], CONFIG_ID);
         assert_eq!(result["analysis_window"], json!([0.02005, 0.22995]));
         assert_eq!(result["summary_payload"]["overall_status"], "pass");
+        assert!(result["summary_payload"].get("steady_segment_channel_label").is_none());
+        assert!(result["summary_payload"].get("steady_segment_failures").is_none());
         let leq = &result["summary_payload"]["rows"][1];
         assert_eq!(leq["item_key"], "spl_average");
         assert_eq!(leq["channel_label"], "CH4");
@@ -1242,6 +1480,7 @@ mod tests {
         let analysis = measure_pcm(
             &envelope,
             CALIBRATION,
+            FRAMES,
             std::iter::repeat_n([0; 2], FRAMES as usize),
         );
         let sound = &analysis.channels[1];
@@ -1271,8 +1510,8 @@ mod tests {
         let rows = &projected.result["summary_payload"]["rows"];
         for (index, key, value, unit) in [
             (0, "spl", sound.spl_max_db.unwrap(), "dB SPL"),
-            (2, "loudness", trace.max, "phon"),
-            (3, "loudness_average", trace.average, "phon"),
+            (2, "loudness", trace.max.unwrap(), "phon"),
+            (3, "loudness_average", trace.average.unwrap(), "phon"),
         ] {
             assert!(value.is_finite());
             assert_eq!(rows[index]["item_key"], key);
@@ -1338,6 +1577,11 @@ mod tests {
         assert_eq!(ok_row["status"], "OK");
         assert_eq!(ok_row["constrained"], true);
 
+        let primary_ok = check(3, JudgmentMetric::Spl, CheckStatus::Ok);
+        checks.insert((3, primary_ok.metric as u8), &primary_ok);
+        checks.insert((1, ng.metric as u8), &ng);
+        assert_eq!(summary_row(METRICS[0], &lanes, &checks), ng_row);
+
         let fft = check(1, JudgmentMetric::Fft, CheckStatus::Ok);
         let octave = check(1, JudgmentMetric::Octave, CheckStatus::Ok);
         for (metric, check) in [(METRICS[4], &fft), (METRICS[5], &octave)] {
@@ -1359,6 +1603,237 @@ mod tests {
         assert!(!lanes[0].measured.calibrated);
         for metric in &METRICS[..4] {
             assert_empty_summary_row(&summary_row(*metric, &lanes, &Checks::new()));
+        }
+    }
+
+    fn project_steady_pair(
+        failed_channels: [bool; 2],
+        check_failed_channels: bool,
+        aggregation_mode: AggregationMode,
+    ) -> (RecordAnalysis, ProjectedResult) {
+        let duration = 8;
+        let frame_count = u64::from(RATE) * duration;
+        let calibration = r#"{"hardware_id":7,"calibration_revision":1,"channels":[[0,true,1,94.0],[1,true,1,94.0]]}"#;
+        let mut envelope = envelope();
+        envelope["config"]["selected_channels"] = json!([0, 1]);
+        envelope["config"].as_object_mut().unwrap().remove("vibration_view_channel_index");
+        envelope["channel_mapping"]["channel_order"] = json!([0, 1]);
+        envelope["analysis"]["window_start_seconds"] = json!(0);
+        envelope["analysis"]["window_end_seconds"] = json!(duration);
+        envelope["config"]["channels"] = json!(failed_channels.iter().enumerate().map(|(index, failed)| {
+            let mut settings = json!({"channel_index":index,"fft_nfft":128,"stft_nfft":128,
+                "stft_score_enabled":false,"steady_segment_config":{"enabled":true,"aggregation_mode":aggregation_mode}});
+            let mut limits = Map::new();
+            for (metric, upper) in [("spl", 140.0), ("spl_average", 140.0), ("loudness", 1e6), ("loudness_average", 1e6)] {
+                if check_failed_channels || (!failed && metric == "spl") {
+                    limits.insert(format!("{metric}_upper_enabled"), json!(true));
+                    limits.insert(format!("{metric}_upper_limit"), json!(upper));
+                }
+            }
+            if aggregation_mode == AggregationMode::SeparateSegments {
+                settings[CONFIG_KEY]["segment3_limits"] = json!(limits);
+                settings[CONFIG_KEY]["segment4_limits"] = Value::Object(limits);
+            } else {
+                settings.as_object_mut().unwrap().extend(limits);
+            }
+            settings
+        }).collect::<Vec<_>>());
+        let frames = (0..frame_count).map(|frame| {
+            let t = frame as f64 / f64::from(RATE);
+            let tone = (8000.0 * (TAU * 1600.0 * t).sin()).round() as i16;
+            let burst = t % 2.0 < 1.8;
+            failed_channels.map(|failed| if failed || burst { tone } else { 0 })
+        });
+        let analysis = measure_pcm(&envelope, calibration, frame_count, frames);
+        let projected = project(&analysis, CONFIG_ID, &envelope, duration as f64).unwrap().unwrap();
+        (analysis, projected)
+    }
+
+    #[test]
+    fn steady_segment_summary_attributes_primary_secondary_and_multiple_failures() {
+        for failed_channels in [[true, false], [false, true], [true, true]] {
+            let (analysis, projected) =
+                project_steady_pair(failed_channels, false, AggregationMode::MaxOfSegments);
+            let summary = &projected.result["summary_payload"];
+            assert_eq!(projected.judgment, "FAIL");
+            assert_eq!(summary["steady_segment_channel_label"], "CH1");
+            assert_eq!(summary["steady_segment"]["status"], if failed_channels[0] { "failed" } else { "ok" });
+            let expected = analysis.channels.iter().zip(failed_channels).filter_map(|(lane, failed)| {
+                let steady = lane.steady_segment.as_ref().unwrap();
+                assert_eq!(steady.status, if failed { SteadySegmentStatus::Failed } else { SteadySegmentStatus::Ok });
+                failed.then(|| json!({"channel_label":format!("CH{}", lane.source_channel + 1),
+                    "reason":steady.failure_reason.as_deref().unwrap()}))
+            }).collect::<Vec<_>>();
+            assert_eq!(summary["steady_segment_failures"], json!(expected));
+            if let Some(passing) = failed_channels.iter().position(|failed| !failed) {
+                let spl = &summary["rows"][0];
+                assert_eq!(spl["channel_label"], format!("CH{}", passing + 1));
+                assert_eq!(spl["status"], "OK");
+                assert_eq!(spl["constrained"], true);
+                assert!(spl["actual_value"].as_f64().is_some_and(f64::is_finite));
+            }
+        }
+    }
+
+    #[test]
+    fn steady_segment_summary_prefers_measured_checks_over_segmentation_ng_in_both_orders() {
+        let segment_metrics = SEGMENT_METRICS.concat();
+        for (mode, metrics) in [
+            (AggregationMode::MaxOfSegments, &METRICS[..4]),
+            (AggregationMode::SeparateSegments, segment_metrics.as_slice()),
+        ] {
+            for (failed, healthy) in [(0_usize, 1_usize), (1, 0)] {
+                let (analysis, projected) = project_steady_pair([failed == 0, failed == 1], true, mode);
+                let summary = &projected.result["summary_payload"];
+                let checks = &projected.result["judgment_payload"]["checks"];
+                assert_eq!(projected.judgment, "FAIL");
+                assert_eq!(summary["steady_segment_failures"], json!([{
+                    "channel_label": format!("CH{}", failed + 1),
+                    "reason": analysis.channels[failed].steady_segment.as_ref().unwrap().failure_reason,
+                }]));
+                assert_eq!(*checks, json!(analysis.judgment.checks));
+                let checks = checks.as_array().unwrap();
+                assert!(checks.iter().any(|check| check["source_channel"] == failed
+                    && check["metric"] == "steady_segment" && check["status"] == "ng"));
+                for metric in metrics {
+                    for (channel, status) in [(failed, "ng"), (healthy, "ok")] {
+                        assert!(checks.iter().any(|check| check["source_channel"] == channel
+                            && check["metric"] == metric.key && check["status"] == status),
+                            "{mode:?} CH{} {} must be {status}", channel + 1, metric.key);
+                    }
+                    let row = summary["rows"].as_array().unwrap().iter()
+                        .find(|row| row["item_key"] == metric.key).unwrap();
+                    assert_eq!(row["channel_label"], format!("CH{}", healthy + 1), "{}", metric.key);
+                    assert_eq!(row["status"], "OK");
+                    assert_eq!(row["constrained"], true);
+                    let (value, _) = scalar_for(metric.kind, &analysis.channels[healthy]).unwrap();
+                    assert!(value.is_finite());
+                    assert_eq!(row["actual_value"], value);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn steady_segment_projects_failure_with_unavailable_golden_but_not_other_failures() {
+        let mut envelope = envelope();
+        let sound = envelope["config"]["channels"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|channel| channel["channel_index"] == 3)
+            .unwrap();
+        sound["fft_golden_mode"] = json!("delta");
+        sound["fft_band_limits"] = json!([{"kind":"upper","points":[{"freq":100.0,"limit":6.0},{"freq":3000.0,"limit":6.0}]}]);
+        sound["steady_segment_config"] = json!({"enabled":false});
+        assert!(project(&measure(&envelope), CONFIG_ID, &envelope, DURATION)
+            .unwrap()
+            .is_none());
+        envelope["config"]["channels"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|channel| channel["channel_index"] == 3)
+            .unwrap()["steady_segment_config"]["enabled"] = json!(true);
+        let projected = project(&measure(&envelope), CONFIG_ID, &envelope, DURATION)
+            .unwrap()
+            .unwrap();
+        assert_eq!(projected.judgment, "FAIL");
+        assert_eq!(
+            projected.result["summary_payload"]["steady_segment"]["status"],
+            "failed"
+        );
+        assert_eq!(
+            projected.result["summary_payload"]["steady_segment_channel_label"],
+            "CH4"
+        );
+        assert_eq!(
+            projected.result["chart_payload"]["3"]["spl"]["steady_segment"]["status"],
+            "failed"
+        );
+        assert!(projected.result["judgment_payload"]["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|check| check["metric"] == "fft" && check["status"] == "unavailable"));
+
+        envelope["analysis"]["toolchain"] = json!({});
+        let pending = measure(&envelope);
+        assert_eq!(pending.judgment.status, JudgmentStatus::Unavailable);
+        assert!(pending.judgment.has_steady_segment_failure());
+        assert!(project(&pending, CONFIG_ID, &envelope, DURATION)
+            .unwrap()
+            .is_none());
+        // The merge takes a verified verdict; the public projection verifies
+        // saved AI scope and evidence before passing it here.
+        let verified = VerifiedAiVerdict {
+            passed: true,
+            score: Some(0.95),
+            channel_index: Some(3),
+        };
+        let resolved = project_result(
+            &pending,
+            CONFIG_ID,
+            &envelope,
+            DURATION,
+            Some((verified, json!({"status":"success"}))),
+            None,
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(resolved.judgment, "FAIL");
+        assert_eq!(resolved.result["judgment_payload"]["ai_pass"], true);
+    }
+
+    #[test]
+    fn review_round1_verified_steady_ng_can_publish_with_an_invalid_fft_table() {
+        let mut envelope = envelope();
+        let sound = &mut envelope["config"]["channels"][0];
+        assert_eq!(sound["channel_index"], 3);
+        sound["steady_segment_config"] = json!({"enabled":true});
+        sound["fft_golden_mode"] = json!("delta");
+        sound["fft_band_limits"] = serde_json::from_str("[{}]").unwrap();
+        for uses_ai in [false, true] {
+            envelope["analysis"]["toolchain"] = if uses_ai { json!({}) } else { Value::Null };
+            let mut analysis = measure(&envelope);
+            assert!(analysis.judgment.has_steady_segment_failure());
+            assert!(analysis
+                .judgment
+                .checks
+                .iter()
+                .any(|check| check.source_channel == Some(3)
+                    && check.metric == JudgmentMetric::Fft
+                    && check.status == CheckStatus::Unavailable));
+            let ai = uses_ai.then(|| {
+                (
+                    VerifiedAiVerdict {
+                        passed: true,
+                        score: Some(0.95),
+                        channel_index: Some(3),
+                    },
+                    json!({"status":"success"}),
+                )
+            });
+            let project = |analysis: &RecordAnalysis| {
+                project_result(
+                    analysis,
+                    CONFIG_ID,
+                    &envelope,
+                    DURATION,
+                    ai.clone(),
+                    None,
+                    None,
+                )
+            };
+            let published = project(&analysis).unwrap().unwrap();
+            assert_eq!(published.judgment, "FAIL");
+            assert_eq!(published.result["judgment_payload"]["limit_pass"], false);
+            analysis
+                .judgment
+                .checks
+                .retain(|check| check.metric != JudgmentMetric::Fft);
+            assert!(matches!(project(&analysis), Err("冻结频带限值无效")));
         }
     }
 

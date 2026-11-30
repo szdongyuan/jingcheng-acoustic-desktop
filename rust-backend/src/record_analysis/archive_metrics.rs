@@ -1,6 +1,7 @@
 //! Scalar measurements for a report, without chart or golden-reference work.
 
 use std::io::{Read, Seek};
+use std::ops::Range;
 #[cfg(windows)]
 use std::path::Path;
 
@@ -9,8 +10,9 @@ use serde_json::Value;
 use super::pressure::{Energy, SplBlocks};
 use super::{
     acoustic_weighting, analysis_window_frames, check_cancelled, configured_channel,
-    configured_role, finite, loudness_input, mic_sensitivity, spl_time_constant, weighted_leq,
-    AnalysisError, ChannelContext, ChannelRole, WavStream,
+    configured_role, finite, long_window, loudness_input, mic_sensitivity, spl_time_constant,
+    weighted_leq, AnalysisError, ChannelContext, ChannelRole, SegmentSelection, SteadySpl,
+    WavStream,
 };
 use crate::dsp::DspError;
 use crate::offline_dsp::{self, Source as OfflineSource};
@@ -283,18 +285,40 @@ fn measure_decoded_archive(
             source_channel: index,
             gain: context.sensitivity.unwrap_or(1.0),
         };
-        let mut lane = LaneMeasurements::new(&context, frames, offline);
-        if !lane.read(&mut wav, &selection, &cancelled)? {
-            result.issue(&context, None, false, "校准后的样本包含非有限数值");
-            continue;
+        let steady =
+            long_window::detect(&mut wav, selection.column, &window, &context, &cancelled)?;
+        if let SegmentSelection::Enabled(_, Err(reason), _) = &steady {
+            result.issue(&context, None, false, reason.to_string());
+        } else {
+            let mut lane = LaneMeasurements::new(&context, frames, offline, &steady);
+            if !lane.read(&mut wav, &selection, &cancelled)? {
+                result.issue(&context, None, false, "校准后的样本包含非有限数值");
+                continue;
+            }
+            if let Some(ranges) = steady.ranges() {
+                let mut warnings = Vec::new();
+                lane.steady_spl.leq = long_window::measure_steady_leq(
+                    &mut wav,
+                    &selection,
+                    offline,
+                    lane.weighting,
+                    &ranges,
+                    &mut warnings,
+                    &cancelled,
+                )?;
+                for warning in warnings {
+                    result.issue(&context, Some(ArchiveMetric::SplAverage), false, warning);
+                }
+            }
+            lane.finish(&mut result, &context, &selection, &steady, &cancelled)?;
         }
-        lane.finish(&mut result, &context, &selection, &cancelled)?;
         if context.role == ChannelRole::Sound {
             let measurement = loudness.read_archive_sone(
                 &mut wav,
                 column as u16,
                 &context,
                 window.clone(),
+                &steady,
                 &cancelled,
             );
             loudness_metrics(&mut result, &context, measurement)?;
@@ -311,16 +335,14 @@ fn loudness_metrics(
 ) -> Result<(), AnalysisError> {
     match loudness {
         Ok(Some(measurement)) => {
-            result.observe(
-                context,
-                ArchiveMetric::LoudnessPeak,
-                measurement.statistics.max_sone,
-            );
-            result.observe(
-                context,
-                ArchiveMetric::LoudnessAverage,
-                measurement.statistics.average_sone,
-            );
+            if let Some(statistics) = measurement.statistics {
+                result.observe(context, ArchiveMetric::LoudnessPeak, statistics.max_sone);
+                result.observe(
+                    context,
+                    ArchiveMetric::LoudnessAverage,
+                    statistics.average_sone,
+                );
+            }
             if let Some(score) = measurement.score {
                 result.observe(context, ArchiveMetric::StftScore, score.summary_score);
             } else if let Some(reason) = measurement.archive_score_issue {
@@ -384,11 +406,19 @@ struct LaneMeasurements<'a> {
     energy: Option<Energy>,
     spl_peak: Option<Result<SplPeak, MetricProblem>>,
     whole_window: Option<(ArchiveMetric, WholeWindow<'a>)>,
+    ranges: Option<[Range<usize>; 2]>,
+    steady_spl: SteadySpl,
 }
 
 impl<'a> LaneMeasurements<'a> {
-    fn new(context: &ChannelContext<'_>, frames: u64, offline: Option<&'a OfflineSource>) -> Self {
+    fn new(
+        context: &ChannelContext<'_>,
+        frames: u64,
+        offline: Option<&'a OfflineSource>,
+        selection: &SegmentSelection,
+    ) -> Self {
         let sound = context.role == ChannelRole::Sound;
+        let ranges = selection.ranges();
         let weighting = acoustic_weighting(
             context
                 .settings
@@ -396,6 +426,7 @@ impl<'a> LaneMeasurements<'a> {
         );
         let whole_window = match (sound, weighting) {
             (true, "Z") => None,
+            (true, _) if ranges.is_some() => None,
             (true, _) => Some((
                 ArchiveMetric::SplAverage,
                 weighted_leq::supported_frames(frames),
@@ -416,8 +447,10 @@ impl<'a> LaneMeasurements<'a> {
         });
         Self {
             weighting,
-            energy: (!sound || weighting == "Z").then(Energy::default),
+            energy: (!sound || (weighting == "Z" && ranges.is_none())).then(Energy::default),
             spl_peak: sound.then(|| SplPeak::new(context, weighting, frames)),
+            ranges,
+            steady_spl: SteadySpl::default(),
             whole_window,
         }
     }
@@ -455,7 +488,13 @@ impl<'a> LaneMeasurements<'a> {
             }
             if let Some(peak) = &mut self.spl_peak {
                 if let Ok(detector) = peak {
-                    if let Err(error) = detector.extend(samples, cancelled) {
+                    if let Err(error) = detector.extend(
+                        samples,
+                        |position, level| {
+                            self.steady_spl.observe(&self.ranges, position, level);
+                        },
+                        cancelled,
+                    ) {
                         if error == DspError::Cancelled {
                             return Err(AnalysisError::Cancelled);
                         }
@@ -472,16 +511,30 @@ impl<'a> LaneMeasurements<'a> {
         result: &mut ArchiveMeasurements,
         context: &ChannelContext<'_>,
         lane: &offline_dsp::Lane,
+        selection: &SegmentSelection,
         cancelled: &impl Fn() -> bool,
     ) -> Result<(), AnalysisError> {
         check_cancelled(cancelled)?;
         let frames = lane.frames.end - lane.frames.start;
+        let (steady_average, steady_extrema) = self.steady_spl.headline(selection);
         if let Some(peak) = self.spl_peak {
             let value = peak.and_then(|peak| {
-                peak.maximum
-                    .ok_or_else(|| MetricProblem::skip("没有有限的声压级峰值"))
+                let maximum = if self.ranges.is_some() {
+                    steady_extrema.and_then(|bounds| finite(bounds[1]))
+                } else {
+                    peak.maximum
+                };
+                maximum.ok_or_else(|| MetricProblem::skip("没有有限的声压级峰值"))
             });
             publish_metric(result, context, ArchiveMetric::SplPeak, value);
+        }
+        if self.ranges.is_some() {
+            publish_metric(
+                result,
+                context,
+                ArchiveMetric::SplAverage,
+                steady_average.ok_or_else(|| MetricProblem::skip("没有有限的平稳段等效声压级")),
+            );
         }
         if let Some(energy) = self.energy {
             if context.role == ChannelRole::Sound {
@@ -613,11 +666,17 @@ impl SplPeak {
         })
     }
 
-    fn extend(&mut self, samples: &[f64], cancelled: &impl Fn() -> bool) -> Result<(), DspError> {
+    fn extend(
+        &mut self,
+        samples: &[f64],
+        mut observe: impl FnMut(u64, f64),
+        cancelled: &impl Fn() -> bool,
+    ) -> Result<(), DspError> {
         let maximum = &mut self.maximum;
         self.blocks.extend(
             samples,
-            |_, level| {
+            |position, level| {
+                observe(position, level);
                 if level.is_finite() {
                     *maximum = Some(maximum.map_or(level, |peak| peak.max(level)));
                 }
@@ -732,11 +791,51 @@ mod tests {
                 .reduce(f64::max);
                 let mut detector = SplPeak::new(&context, weighting, samples.len() as u64).unwrap();
                 for decoded in samples.chunks(4096) {
-                    detector.extend(decoded, &|| false).unwrap();
+                    detector.extend(decoded, |_, _| {}, &|| false).unwrap();
                 }
                 assert_eq!(detector.maximum, expected);
             }
         }
+    }
+
+    #[test]
+    fn steady_segment_archive_failure_preserves_independent_stft_score() {
+        let rate = 8_000;
+        let samples: Vec<_> = (0..rate)
+            .map(|i| (0.04 * (TAU * 1000.0 * f64::from(i) / f64::from(rate)).sin()) as f32)
+            .collect();
+        let (_directory, wav) = wave(rate, u64::from(rate), &samples);
+        let mut config = json!({"analysis_duration":1.0,"channels":[{"channel_index":0,"stft_score_enabled":true}]});
+        let calibration = json!({"In1":{"deviation_value":1.0}});
+        let legacy = measure_archive(
+            wav.try_clone().unwrap(),
+            rate,
+            &[0],
+            &config,
+            &calibration,
+            || false,
+        )
+        .unwrap();
+        config["channels"][0]["steady_segment_config"] = json!({"enabled":true});
+        let failed = measure_archive(wav, rate, &[0], &config, &calibration, || false).unwrap();
+        for metric in [
+            ArchiveMetric::SplPeak,
+            ArchiveMetric::SplAverage,
+            ArchiveMetric::LoudnessPeak,
+            ArchiveMetric::LoudnessAverage,
+        ] {
+            assert!(observation(&legacy, metric).is_some());
+            assert!(observation(&failed, metric).is_none(), "{metric:?}");
+        }
+        assert!(observation(&legacy, ArchiveMetric::StftScore).is_some());
+        assert_eq!(
+            observation(&failed, ArchiveMetric::StftScore),
+            observation(&legacy, ArchiveMetric::StftScore)
+        );
+        assert!(failed
+            .issues
+            .iter()
+            .any(|issue| issue.message.contains("段间停顿")));
     }
 
     #[test]
@@ -751,14 +850,14 @@ mod tests {
             warn_missing_calibration: false,
             plot_reduction: 1,
         };
-        let lane = LaneMeasurements::new(&context, 2_000_003, None);
+        let lane = LaneMeasurements::new(&context, 2_000_003, None, &SegmentSelection::Legacy);
         let (metric, buffer) = lane.whole_window.unwrap();
         assert_eq!(metric, ArchiveMetric::SplAverage);
         assert!(matches!(buffer, WholeWindow::Buffered(Err(problem)) if problem.skipped));
         let mut peak = lane.spl_peak.unwrap().unwrap();
-        peak.extend(&[0.0; 2399], &|| false).unwrap();
+        peak.extend(&[0.0; 2399], |_, _| {}, &|| false).unwrap();
         assert!(peak.maximum.is_none());
-        peak.extend(&[0.5], &|| false).unwrap();
+        peak.extend(&[0.5], |_, _| {}, &|| false).unwrap();
         assert!(peak.maximum.is_some_and(f64::is_finite));
         assert!(lane.energy.is_none());
     }

@@ -85,6 +85,7 @@ pub mod record_identity;
 pub mod recovery_spool;
 #[cfg(windows)]
 pub mod reserved_capture_session;
+pub mod steady_segment;
 pub mod stream_generation_registry;
 pub mod vibration;
 pub mod vibration_payload;

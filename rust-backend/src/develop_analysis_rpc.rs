@@ -772,10 +772,11 @@ fn run_analysis(
     };
     let computation =
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<Option<_>> {
+            let can_decide_segmentation = jingchen_backend::record_analysis::has_steady_segment_candidate(&envelope["config"]);
             let (source, frozen) = match &mut prepared {
                 PreparedInitialAnalysis::Captured { source, frozen } => (source, frozen),
                 PreparedInitialAnalysis::Imported(source) => {
-                    let mut goldens: Option<DevelopGoldens> = match source.golden_references() {
+                    let reopened = (|| -> Result<Option<DevelopGoldens>> { Ok(match source.golden_references() {
                         Some(reference) if reference["state"].as_str() == Some("frozen") => {
                             let data = path.parent().ok_or_else(|| golden_error("运行目录无效"))?;
                             let evidence: jingchen_backend::develop_goldens::ImportGoldenEvidence =
@@ -793,13 +794,19 @@ fn run_analysis(
                             )
                         }
                         _ => None,
-                    };
+                    }) })();
+                    let (mut goldens, missing_golden_error) = defer_golden_failure(reopened, can_decide_segmentation)?;
                     let measured = source.analyze_for_attempt_with_goldens(
                         revision,
                         goldens.as_mut(),
                         uses_ai,
                         &canceled,
                     )?;
+                    let missing_golden_error = missing_golden_error.or_else(|| {
+                        (can_decide_segmentation && !measured.unverified_golden_channels.is_empty())
+                            .then(|| golden_error("本次导入缺少已核验的黄金样本"))
+                    });
+                    require_golden_or_steady_ng(missing_golden_error, &measured.analysis.judgment)?;
                     let ai = if uses_ai {
                         let runs_root = path
                             .parent()
@@ -825,8 +832,9 @@ fn run_analysis(
                     .map_err(worker_error);
                 }
             };
-            let required_goldens = frozen.has_required_goldens().map_err(golden_error)?;
-            let mut goldens: Option<DevelopGoldens> = match source.golden_references() {
+            let reopened = (|| -> Result<Option<DevelopGoldens>> {
+                let required_goldens = frozen.has_required_goldens().map_err(golden_error)?;
+                Ok(match source.golden_references() {
                 Some(reference) if reference["state"].as_str() == Some("frozen") => {
                     let verified = (|| {
                         let data = path.parent().ok_or_else(|| golden_error("运行目录无效"))?;
@@ -848,8 +856,10 @@ fn run_analysis(
                         .unwrap_or("本次录音没有冻结的黄金样本凭据");
                     return Err(golden_error(detail));
                 }
-                _ => None,
-            };
+                    _ => None,
+                })
+            })();
+            let (mut goldens, missing_golden_error) = defer_golden_failure(reopened, can_decide_segmentation)?;
             let decoded = source
                 .with_verified_pcm(&canceled, |mut pcm| {
                     if let Some(goldens) = &mut goldens {
@@ -859,6 +869,7 @@ fn run_analysis(
                     }
                 })?
                 .map_err(worker_error)?;
+            require_golden_or_steady_ng(missing_golden_error, &decoded.judgment)?;
             let duration =
                 attempt.audio.frame_count as f64 / f64::from(attempt.audio.sample_rate_hz);
             let ai = if uses_ai {
@@ -972,6 +983,29 @@ fn run_analysis(
     Ok(())
 }
 
+type GoldenFailure = (&'static str, String);
+
+fn defer_golden_failure<T>(
+    goldens: Result<Option<T>>,
+    can_decide_segmentation: bool,
+) -> Result<(Option<T>, Option<GoldenFailure>)> {
+    match goldens {
+        Ok(value) => Ok((value, None)),
+        Err(error) if can_decide_segmentation => Ok((None, Some(error))),
+        Err(error) => Err(error),
+    }
+}
+
+fn require_golden_or_steady_ng(
+    error: Option<GoldenFailure>,
+    judgment: &jingchen_backend::record_analysis::RecordJudgment,
+) -> Result<()> {
+    match error {
+        Some(error) if !judgment.has_steady_segment_failure() => Err(error),
+        _ => Ok(()),
+    }
+}
+
 fn golden_error(error: impl std::fmt::Display) -> (&'static str, String) {
     ("ANALYSIS_GOLDEN_UNAVAILABLE", error.to_string())
 }
@@ -1050,6 +1084,9 @@ fn identifier(value: &Value) -> Result<String> {
 fn worker_error(error: impl std::fmt::Display) -> (&'static str, String) {
     ("ANALYSIS_WORKER", error.to_string())
 }
+
+#[cfg(all(test, feature = "production-audio"))]
+pub(crate) mod publication_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1209,6 +1246,46 @@ mod tests {
         assert_eq!(unknown["phase"], "outcome_unknown");
         assert!(unknown["judgment"].is_null());
         assert!(bounded_detail(&"校".repeat(5000)).len() <= MAX_ARCHIVED_DETAIL_BYTES + 3);
+    }
+
+    #[test]
+    fn steady_segment_failure_defers_missing_goldens_without_resolving_pending_ai() {
+        use jingchen_backend::record_analysis::{
+            CheckStatus, JudgmentCheck, JudgmentMetric, JudgmentStatus, RecordJudgment,
+        };
+        let missing = golden_error("required reference cannot be reopened");
+        assert!(defer_golden_failure::<()>(Err(missing.clone()), false).is_err());
+        let (goldens, error) = defer_golden_failure::<()>(Err(missing.clone()), true).unwrap();
+        assert!(goldens.is_none());
+        let mut judgment = RecordJudgment {
+            status: JudgmentStatus::Unavailable,
+            checks: vec![
+                JudgmentCheck {
+                    source_channel: None,
+                    metric: JudgmentMetric::Ai,
+                    status: CheckStatus::Unavailable,
+                    detail: None,
+                },
+                JudgmentCheck {
+                    source_channel: Some(0),
+                    metric: JudgmentMetric::Fft,
+                    status: CheckStatus::Unavailable,
+                    detail: None,
+                },
+            ],
+        };
+        assert_eq!(
+            require_golden_or_steady_ng(error.clone(), &judgment),
+            Err(missing)
+        );
+        judgment.checks.push(JudgmentCheck {
+            source_channel: Some(0),
+            metric: JudgmentMetric::SteadySegment,
+            status: CheckStatus::Ng,
+            detail: Some("4段平稳段分段失败".into()),
+        });
+        assert!(require_golden_or_steady_ng(error, &judgment).is_ok());
+        assert_eq!(judgment.status, JudgmentStatus::Unavailable);
     }
 
     #[test]

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, typ
 import { createPortal } from 'react-dom';
 import type { ImportedFrameRange } from './importedAudioData';
 import type { ColorScaleDb } from './analysisData';
+import type { SteadyChartBand, SteadyHighlight } from './analysisResult';
 import { currentAxisLabel, type CurrentPoint, type CurrentTrace } from './currentTrace';
 import { chartCsv, readSpectrumCsv, visibleFrequencyHz, writeChartImage, writeChartOutput, type NativeSpectrumCsv } from './chartOutput';
 import { formatTickLabel, linearTicks, logTicks } from './chartTicks';
@@ -16,6 +17,8 @@ type CanvasView = { plot: PlotArea; visible: ChartViewport; full: ChartViewport 
 type Drawing = (ctx: CanvasRenderingContext2D, view: CanvasView) => void;
 type ChartSelection = { start: (at: number) => void; move: (at: number) => void; finish: (at: number) => void; cancel: () => void };
 type Gesture = { kind: 'pan' | 'box' | 'selection'; id: number; start: ChartPoint; plot: PlotArea; visible: ChartViewport };
+type HoverSample = { x: number; y: number; text: string; region: string };
+type HoverReadout = (at: number, visible: ChartViewport) => HoverSample | null;
 
 const labelColor = '#475569';
 const gridColor = '#e2e8f0';
@@ -68,9 +71,9 @@ function ChartContextMenu({ point, actions, close }: { point: ChartPoint; action
   </div>, document.body);
 }
 
-function AnalysisCanvas({ label, draw, full, colorScale = false, extraRight = 0, minimumX = 0, drag, overlay, csv, resetKey }: {
+function AnalysisCanvas({ label, draw, full, colorScale = false, extraRight = 0, minimumX = 0, drag, overlay, csv, resetKey, hoverReadout }: {
   label: string; draw: Drawing; full: ChartViewport; colorScale?: boolean; extraRight?: number; minimumX?: number;
-  drag?: ChartSelection; overlay?: (visible: ChartViewport) => ReactNode; csv?: ChartCsvOutput; resetKey?: string;
+  drag?: ChartSelection; overlay?: (visible: ChartViewport) => ReactNode; csv?: ChartCsvOutput; resetKey?: string; hoverReadout?: HoverReadout;
 }) {
   const ref = useRef<HTMLCanvasElement>(null);
   const [manual, setManual] = useState<{ key: string | undefined; visible: ChartViewport; full: ChartViewport } | null>(null);
@@ -79,6 +82,10 @@ function AnalysisCanvas({ label, draw, full, colorScale = false, extraRight = 0,
   const drawing = useRef({ draw, full, visible, colorScale, extraRight, minimumX });
   const selection = useRef(drag);
   const gesture = useRef<Gesture | null>(null);
+  const [hover, setHover] = useState<{ point: ChartPoint; plot: PlotArea } | null>(null);
+  const hovered = hover && hoverReadout?.(chartValue(visible.x, chartPointFraction(hover.plot, hover.point).x), visible);
+  const hoverX = hover && hovered ? hover.plot.left + chartFraction(visible.x, hovered.x) * hover.plot.width : 0;
+  const hoverY = hover && hovered ? hover.plot.bottom - chartFraction(visible.y, hovered.y) * hover.plot.height : 0;
   const [rubberBand, setRubberBand] = useState<{ start: ChartPoint; end: ChartPoint } | null>(null);
   const [panning, setPanning] = useState(false);
   const [menu, setMenu] = useState<ChartPoint | null>(null);
@@ -121,6 +128,7 @@ function AnalysisCanvas({ label, draw, full, colorScale = false, extraRight = 0,
   const moveView = useCallback((next: ChartViewport | null) => {
     const current = drawing.current;
     if (next && equalChartViewport(next, current.visible)) return;
+    setHover(null);
     drawing.current = { ...current, visible: next ?? current.full };
     setManual(next ? { key: resetKeyRef.current, visible: next, full: current.full } : null);
   }, []);
@@ -137,6 +145,7 @@ function AnalysisCanvas({ label, draw, full, colorScale = false, extraRight = 0,
     setRubberBand(null);
     setPanning(false);
     setMenu(null);
+    setHover(null);
   }, [resetKey]);
   useLayoutEffect(() => {
     drawing.current = { draw, full, visible, colorScale, extraRight, minimumX };
@@ -294,6 +303,7 @@ function AnalysisCanvas({ label, draw, full, colorScale = false, extraRight = 0,
         const kind = event.button === 1 ? 'pan' : selection.current && !event.shiftKey ? 'selection' : 'box';
         const { visible } = drawing.current;
         gesture.current = { kind, id: event.pointerId, start: point, plot, visible };
+        setHover(null);
         event.preventDefault();
         event.currentTarget.setPointerCapture?.(event.pointerId);
         if (kind === 'pan') setPanning(true);
@@ -302,29 +312,49 @@ function AnalysisCanvas({ label, draw, full, colorScale = false, extraRight = 0,
       }}
       onPointerMove={event => {
         const active = gesture.current;
-        if (!active || active.id !== event.pointerId) return;
+        if (!active) {
+          if (hoverReadout && !menu) {
+            const { point, plot } = pointFor(event);
+            setHover(chartPointInside(plot, point) ? { point, plot } : null);
+          }
+          return;
+        }
+        if (active.id !== event.pointerId) return;
         const { point, plot } = pointFor(event);
         if (plot.width !== active.plot.width || plot.height !== active.plot.height) { clearGesture(event, false); return; }
         if (active.kind === 'pan') pan(active, point);
         else if (active.kind === 'box') setRubberBand({ start: active.start, end: clampChartPoint(active.plot, point) });
         else selection.current?.move(chartValue(active.visible.x, chartPointFraction(active.plot, point).x));
       }}
+      onPointerLeave={hoverReadout ? () => setHover(null) : undefined}
       onPointerUp={event => clearGesture(event, true)}
-      onPointerCancel={event => clearGesture(event, false)}
+      onPointerCancel={event => { setHover(null); clearGesture(event, false); }}
       onLostPointerCapture={event => clearGesture(event, false)}
       onAuxClick={event => { if (event.button === 1) event.preventDefault(); }}
       onDoubleClick={event => { if (event.button === 0 && (!selection.current || event.shiftKey)) moveView(null); }}
       onContextMenu={event => {
         event.preventDefault();
-        if (!gesture.current) setMenu({ x: event.clientX, y: event.clientY });
+        if (!gesture.current) {
+          setHover(null);
+          setMenu({ x: event.clientX, y: event.clientY });
+        }
       }}
       onKeyDown={event => {
         if (event.key !== 'ContextMenu' && !(event.key === 'F10' && event.shiftKey)) return;
         event.preventDefault();
         const bounds = event.currentTarget.getBoundingClientRect();
+        setHover(null);
         setMenu({ x: bounds.left + plotInset.left, y: bounds.top + plotInset.top });
       }} />
     {overlay?.(visible)}
+    {hover && hovered && <div className="analysis-hover">
+      <div className="analysis-hover-crosshair" style={{ left: hoverX, top: hover.plot.top, height: hover.plot.height }} />
+      {hoverY >= hover.plot.top && hoverY <= hover.plot.bottom && <div className="analysis-hover-dot" style={{ left: hoverX, top: hoverY }} />}
+      <div className="analysis-hover-tooltip" role="tooltip" style={{
+        ...(hoverX < hover.plot.left + hover.plot.width / 2 ? { left: hoverX + 9 } : { right: hover.plot.right + 21 - hoverX }),
+        top: Math.max(hover.plot.top, Math.min(hover.point.y - 42, hover.plot.bottom - 46)),
+      }}><strong>{hovered.text}</strong><br />{hovered.region}</div>
+    </div>}
     {rubberBand && <div className="analysis-chart-rubber-band" style={{
       left: Math.min(rubberBand.start.x, rubberBand.end.x), top: Math.min(rubberBand.start.y, rubberBand.end.y),
       width: Math.abs(rubberBand.start.x - rubberBand.end.x), height: Math.abs(rubberBand.start.y - rubberBand.end.y),
@@ -460,19 +490,52 @@ type Series = { label: string; values: readonly AnalysisSample[] };
 
 type WindowSelection = { domain: Span; start: number; end: number; onMove?: (start: number) => void };
 
-export function AnalysisLines({ label, x, series, xUnit, yUnit, yBounds, logFrequency = false, selection, figureLabel, caption, viewportKey, nativeSpectrum }: {
+const noSteadyBands: readonly SteadyChartBand[] = [];
+const steadyColor = (band: SteadyChartBand) => band.status === 'ng' ? '#dc2626' : band.segment_index === 3 ? palette[0] : '#15803d';
+const steadyDuration = (band: SteadyChartBand) => `第${band.segment_index}段 ${(band.end_sec - band.start_sec).toFixed(2)}s`;
+
+export function AnalysisLines({ label, x, series, xUnit, yUnit, yBounds, logFrequency = false, selection, figureLabel, caption, viewportKey,
+  nativeSpectrum, steadyHighlight, hoverUnit, hoverEndInclusive = true, lowerLimit, upperLimit }: {
   label: string; x: readonly number[]; series: readonly Series[]; xUnit: string; yUnit: string; logFrequency?: boolean;
   yBounds?: Span; selection?: WindowSelection; figureLabel?: string; caption?: ReactNode; viewportKey?: string | number;
-  nativeSpectrum?: NativeSpectrumCsv | null;
+  nativeSpectrum?: NativeSpectrumCsv | null; steadyHighlight?: SteadyHighlight;
+  hoverUnit?: string; hoverEndInclusive?: boolean; lowerLimit?: number; upperLimit?: number;
 }) {
   const log = logFrequency && x.every(value => value > 0);
   const axis = useMemo(() => log ? x.map(Math.log10) : x, [x, log]);
   const domainMin = selection?.domain.min;
   const domainMax = selection?.domain.max;
+  const bands = steadyHighlight?.status === 'ok' ? steadyHighlight.segments : noSteadyBands;
+  const separate = steadyHighlight?.status === 'ok' && steadyHighlight.aggregation_mode === 'separate_segments';
+  const chartLimits = useMemo(() => separate || steadyHighlight?.status === 'failed' ? []
+    : [lowerLimit, upperLimit].filter((value): value is number => value !== undefined && Number.isFinite(value)),
+  [lowerLimit, upperLimit, separate, steadyHighlight?.status]);
+  const segmentLimits = useMemo(() => bands.map(band => separate
+    ? [band.lower_limit, band.upper_limit].filter((value): value is number => value !== undefined && Number.isFinite(value)) : []), [bands, separate]);
   const full = useMemo(() => ({
     x: domainMin === undefined || domainMax === undefined ? extent([axis]) : { min: domainMin, max: domainMax },
-    y: yBounds ?? extent(series.map(trace => trace.values)),
-  }), [axis, domainMin, domainMax, yBounds, series]);
+    y: yBounds ?? extent([...series.map(trace => trace.values), chartLimits, ...segmentLimits]),
+  }), [axis, domainMin, domainMax, yBounds, series, chartLimits, segmentLimits]);
+  const hoverReadout: HoverReadout | undefined = hoverUnit === undefined ? undefined : (at, visible) => {
+    const values = series[0]?.values;
+    if (!values) return null;
+    let closest: { index: number; value: number } | null = null;
+    let distance = Infinity;
+    for (let i = 0; i < axis.length; i++) {
+      const coordinate = axis[i];
+      const value = values[i];
+      if (value === null || coordinate < visible.x.min || coordinate > visible.x.max) continue;
+      const next = Math.abs(coordinate - at);
+      if (next < distance) { closest = { index: i, value }; distance = next; }
+    }
+    if (!closest) return null;
+    const { index, value } = closest;
+    const time = x[index];
+    const band = bands.find(band => time >= band.start_sec && (hoverEndInclusive ? time <= band.end_sec : time < band.end_sec));
+    const region = band ? `第 ${band.segment_index} 段平稳段（计入统计）`
+      : !steadyHighlight || steadyHighlight.status === 'disabled' ? '全窗口统计区' : '非统计区（启停/间隔/末尾冲击）';
+    return { x: axis[index], y: value, text: `${time} s · ${value} ${hoverUnit}`, region };
+  };
   const { start, end, onMove } = selection ?? {};
   const offset = useRef<number | null>(null);
   const drag: ChartSelection | undefined = onMove && start !== undefined && end !== undefined ? {
@@ -504,6 +567,38 @@ export function AnalysisLines({ label, x, series, xUnit, yUnit, yBounds, logFreq
     drawAxes(ctx, plot, { span: visible.x, label: xUnit, log }, { span: visible.y, label: yUnit }, true);
     ctx.save();
     clipPlot(ctx, plot);
+    for (const [index, band] of bands.entries()) {
+      if (band.end_sec <= visible.x.min || band.start_sec >= visible.x.max) continue;
+      const left = toX(band.start_sec);
+      const right = toX(band.end_sec);
+      const color = steadyColor(band);
+      ctx.save();
+      ctx.fillStyle = `${color}22`;
+      ctx.fillRect(left, plot.top, right - left, plot.height);
+      ctx.strokeStyle = color;
+      ctx.lineWidth = 1.25;
+      ctx.setLineDash([4, 3]);
+      ctx.beginPath();
+      ctx.moveTo(left, plot.top); ctx.lineTo(left, plot.bottom);
+      ctx.moveTo(right, plot.top); ctx.lineTo(right, plot.bottom);
+      ctx.stroke();
+      ctx.lineWidth = 1.75;
+      for (const limit of segmentLimits[index]) {
+        const y = toY(limit);
+        ctx.beginPath(); ctx.moveTo(left, y); ctx.lineTo(right, y); ctx.stroke();
+      }
+      ctx.restore();
+    }
+    if (chartLimits.length) {
+      ctx.save();
+      ctx.strokeStyle = labelColor;
+      ctx.setLineDash([4, 3]);
+      for (const limit of chartLimits) {
+        const y = toY(limit);
+        ctx.beginPath(); ctx.moveTo(plot.left, y); ctx.lineTo(plot.right, y); ctx.stroke();
+      }
+      ctx.restore();
+    }
     for (const [index, line] of series.entries()) {
       const color = palette[index % palette.length];
       ctx.strokeStyle = color;
@@ -523,8 +618,20 @@ export function AnalysisLines({ label, x, series, xUnit, yUnit, yBounds, logFreq
       }
       ctx.stroke();
     }
+    for (const band of bands) {
+      if (band.end_sec <= visible.x.min || band.start_sec >= visible.x.max) continue;
+      const text = `${steadyDuration(band)}${band.status === 'ng' ? ' · NG' : ''}`;
+      ctx.font = '600 10px system-ui, sans-serif';
+      const width = ctx.measureText(text).width + 10;
+      const center = (Math.max(plot.left, toX(band.start_sec)) + Math.min(plot.right, toX(band.end_sec))) / 2;
+      const left = Math.min(plot.right - width, Math.max(plot.left, center - width / 2));
+      ctx.fillStyle = steadyColor(band);
+      ctx.beginPath(); ctx.roundRect(left, plot.top + 5, width, 16, 4); ctx.fill();
+      ctx.fillStyle = '#fff'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+      ctx.fillText(text, left + width / 2, plot.top + 13);
+    }
     ctx.restore();
-  }, [log, start, end, xUnit, yUnit, series, axis]);
+  }, [log, start, end, xUnit, yUnit, series, axis, bands, segmentLimits, chartLimits]);
   const identity = JSON.stringify([viewportKey, label, xUnit, yUnit, log, domainMin, domainMax]);
   const csv: ChartCsvOutput | undefined = nativeSpectrum === null ? undefined : nativeSpectrum ? {
     scope: {
@@ -533,13 +640,22 @@ export function AnalysisLines({ label, x, series, xUnit, yUnit, yBounds, logFreq
     },
     read: visible => readSpectrumCsv(nativeSpectrum, visible && visibleFrequencyHz(visible, x, axis, log)),
   } : { read: visible => chartCsv(x, xUnit, series.map(trace => ({ ...trace, label: `${trace.label} (${yUnit})` })), visible, axis) };
+  const showLegend = series.length > 1 || bands.length > 0;
   return <figure className="analysis-figure" aria-label={figureLabel}>
-    <AnalysisCanvas resetKey={identity} label={`${label}，横轴${xUnit}，纵轴${yUnit}`} draw={draw} full={full} drag={drag} csv={csv} />
-    {(series.length > 1 || caption) && <figcaption className={series.length > 1 ? 'analysis-legend' : 'analysis-scale'}>
-      {series.length > 1 && series.map((trace, index) => <span key={trace.label}><i style={{ backgroundColor: palette[index % palette.length] }} />{trace.label}</span>)}
+    {steadyHighlight?.status === 'failed' && <SteadySegmentFailure reason={steadyHighlight.failure_reason} />}
+    <AnalysisCanvas resetKey={identity} label={`${label}，横轴${xUnit}，纵轴${yUnit}`} draw={draw} full={full} drag={drag} csv={csv} hoverReadout={hoverReadout} />
+    {(showLegend || caption) && <figcaption className={showLegend ? 'analysis-legend' : 'analysis-scale'}>
+      {showLegend && series.map((trace, index) => <span key={trace.label}><i style={{ backgroundColor: palette[index % palette.length] }} />
+        {bands.length && series.length === 1 ? '完整分析窗口曲线' : trace.label}</span>)}
+      {bands.map(band => <span key={band.segment_index}><i className="steady-legend-swatch" style={{ color: steadyColor(band), backgroundColor: `${steadyColor(band)}22` }} />
+        第 {band.segment_index} 段平稳区间（{band.start_sec.toFixed(2)}–{band.end_sec.toFixed(2)} s）{band.status === 'ng' && ' · NG'}</span>)}
       {caption}
     </figcaption>}
   </figure>;
+}
+
+export function SteadySegmentFailure({ reason }: { reason: string | null }) {
+  return <p className="steady-failure" role="alert">4 段平稳段分段失败：{reason} · 不回退全分析窗口统计</p>;
 }
 
 const heatColors = [[20, 39, 67], [26, 91, 146], [34, 169, 174], [244, 220, 100]];

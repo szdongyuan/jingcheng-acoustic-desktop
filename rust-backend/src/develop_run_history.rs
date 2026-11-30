@@ -616,16 +616,95 @@ struct SavedCardReview {
     summary_payload: Option<HistoryCardSummary>,
 }
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Serialize)]
 struct HistoryCardSummary {
-    #[serde(default, deserialize_with = "card_metric_rows")]
     rows: Vec<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    steady_segment: Option<jingchen_backend::record_analysis::ChannelSteadySegmentAnalysis>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    steady_segment_channel_label: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    steady_segment_failures: Vec<SteadySegmentCardFailure>,
 }
 
-fn card_metric_rows<'de, D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Vec<Value>, D::Error> {
+#[derive(Clone, Serialize)]
+struct SteadySegmentCardFailure {
+    channel_label: String,
+    reason: Option<String>,
+}
+
+fn card_channel_label(raw: &Value) -> Option<String> {
+    let label = bounded_text(raw.as_str()?, 128)?.trim();
+    (label != "--").then(|| label.to_owned())
+}
+
+fn card_failure(raw: &Value, reason_field: &str) -> Option<SteadySegmentCardFailure> {
+    Some(SteadySegmentCardFailure {
+        channel_label: card_channel_label(raw.get("channel_label")?)?,
+        reason: pick_value_text(raw.get(reason_field), None),
+    })
+}
+
+struct CardFailures(Vec<SteadySegmentCardFailure>);
+
+impl<'de> Deserialize<'de> for CardFailures {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        struct Failures;
+        impl<'de> Visitor<'de> for Failures {
+            type Value = CardFailures;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("steady-segment failure list")
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut sequence: A) -> std::result::Result<Self::Value, A::Error> {
+                let mut failures = Vec::new();
+                while failures.len() < 16 {
+                    let Some(raw) = sequence.next_element::<Value>()? else { return Ok(CardFailures(failures)); };
+                    failures.extend(card_failure(&raw, "reason"));
+                }
+                while sequence.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(CardFailures(failures))
+            }
+        }
+        deserializer.deserialize_seq(Failures)
+    }
+}
+
+impl<'de> Deserialize<'de> for HistoryCardSummary {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct SavedSummary {
+            #[serde(default, deserialize_with = "card_metric_rows")]
+            rows: CardMetricRows,
+            steady_segment: Option<jingchen_backend::record_analysis::ChannelSteadySegmentAnalysis>,
+            steady_segment_channel_label: Option<Value>,
+            steady_segment_failures: Option<CardFailures>,
+        }
+        let saved = SavedSummary::deserialize(deserializer)?;
+        let CardMetricRows { metrics, legacy_failure } = saved.rows;
+        Ok(Self {
+            rows: metrics,
+            steady_segment: saved.steady_segment,
+            steady_segment_channel_label: saved.steady_segment_channel_label.as_ref().and_then(card_channel_label),
+            steady_segment_failures: match saved.steady_segment_failures {
+                Some(CardFailures(failures)) => failures,
+                None => legacy_failure.into_iter().collect(),
+            },
+        })
+    }
+}
+
+#[derive(Default)]
+struct CardMetricRows {
+    metrics: Vec<Value>,
+    legacy_failure: Option<SteadySegmentCardFailure>,
+}
+
+fn card_metric_rows<'de, D: Deserializer<'de>>(deserializer: D) -> std::result::Result<CardMetricRows, D::Error> {
     struct CardRows;
     impl<'de> Visitor<'de> for CardRows {
-        type Value = Vec<Value>;
+        type Value = CardMetricRows;
 
         fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
             formatter.write_str("history summary rows")
@@ -634,8 +713,14 @@ fn card_metric_rows<'de, D: Deserializer<'de>>(deserializer: D) -> std::result::
         fn visit_seq<A: SeqAccess<'de>>(self, mut sequence: A) -> std::result::Result<Self::Value, A::Error> {
             const KEYS: [&str; 6] = ["spl", "loudness", "stft_score", "ai", "spl_average", "loudness_average"];
             let mut metrics: [Option<Value>; KEYS.len()] = Default::default();
+            let mut legacy_failure = None;
             while let Some(row) = sequence.next_element::<Value>()? {
                 let Some(key) = row["item_key"].as_str() else { continue };
+                if key == "steady_segment" && legacy_failure.is_none()
+                    && row["status"].as_str().is_some_and(|status| matches!(status, "NG" | "FAIL"))
+                {
+                    legacy_failure = card_failure(&row, "detail");
+                }
                 let Some(index) = KEYS.iter().position(|entry| *entry == key) else { continue };
                 // The original cards use the first average and the last row
                 // for each table item. Keep only the fields rendered there.
@@ -649,9 +734,12 @@ fn card_metric_rows<'de, D: Deserializer<'de>>(deserializer: D) -> std::result::
                         compact.insert(field.into(), value.clone());
                     }
                 }
+                if let Some(constrained) = row.get("constrained").filter(|value| value.is_boolean()) {
+                    compact.insert("constrained".into(), constrained.clone());
+                }
                 metrics[index] = Some(Value::Object(compact));
             }
-            Ok(metrics.into_iter().flatten().collect())
+            Ok(CardMetricRows { metrics: metrics.into_iter().flatten().collect(), legacy_failure })
         }
     }
     deserializer.deserialize_seq(CardRows)
@@ -1487,6 +1575,68 @@ pub(crate) mod tests {
     use flate2::{write::ZlibEncoder, Compression};
     use sha2::{Digest, Sha256};
     use std::io::Write;
+
+    #[test]
+    fn card_summary_preserves_only_boolean_constraint_provenance() {
+        let summary: HistoryCardSummary = serde_json::from_value(json!({"rows":[
+            {"item_key":"spl","status":"NG","constrained":true,"detail":"not a compact field"},
+            {"item_key":"loudness","status":"OK","constrained":false},
+            {"item_key":"stft_score","constrained":"true"},
+            {"item_key":"ai","constrained":1},
+            {"item_key":"spl_average"},
+        ]})).unwrap();
+        assert_eq!(serde_json::to_value(summary).unwrap(), json!({"rows":[
+            {"item_key":"spl","status":"NG","constrained":true},
+            {"item_key":"loudness","status":"OK","constrained":false},
+            {"item_key":"stft_score"},
+            {"item_key":"ai"},
+            {"item_key":"spl_average"},
+        ]}));
+    }
+
+    #[test]
+    fn card_summary_forwards_failure_attribution_without_spending_metric_rows() {
+        for (failed, measured) in [("CH1", "CH2"), ("CH2", "CH1")] {
+            let mut saved = json!({
+                "steady_segment_channel_label":" CH1 ",
+                "steady_segment_failures":[{"channel_label":failed,"reason":"检测不到四段"}],
+                "rows":[
+                    {"item_key":"spl","channel_label":measured,"status":"OK","actual_display":"63.20 dB SPL","constrained":true},
+                    {"item_key":"loudness"},{"item_key":"stft_score"},{"item_key":"ai"},
+                    {"item_key":"spl_average"},{"item_key":"loudness_average"},
+                    {"item_key":"steady_segment","channel_label":failed,"status":"NG","detail":"旧版分段失败"},
+                ],
+            });
+            let card = |payload: &Value| serde_json::to_value(serde_json::from_value::<HistoryCardSummary>(payload.clone()).unwrap()).unwrap();
+            let projected = card(&saved);
+            assert_eq!(projected["steady_segment_channel_label"], "CH1");
+            assert_eq!(projected["steady_segment_failures"], json!([{"channel_label":failed,"reason":"检测不到四段"}]));
+            let rows = projected["rows"].as_array().unwrap();
+            assert_eq!(rows.len(), 6);
+            assert_eq!(rows[0], saved["rows"][0]);
+            saved.as_object_mut().unwrap().remove("steady_segment_failures");
+            let legacy = card(&saved);
+            assert_eq!(legacy["steady_segment_failures"], json!([{"channel_label":failed,"reason":"旧版分段失败"}]));
+            assert_eq!(legacy["rows"], projected["rows"]);
+        }
+    }
+
+    #[test]
+    fn card_summary_bounds_failure_fields_and_ignores_passing_legacy_rows() {
+        let too_long = "x".repeat(MAX_SHORT_TEXT_BYTES + 1);
+        let mut failures = vec![json!({"channel_label":too_long}), json!({"channel_label":" -- "})];
+        failures.extend((1..=18).map(|channel| json!({"channel_label":format!(" CH{channel} "),"reason":too_long})));
+        let saved = json!({"steady_segment_channel_label":"--","steady_segment_failures":failures});
+        let card = |payload| serde_json::to_value(serde_json::from_value::<HistoryCardSummary>(payload).unwrap()).unwrap();
+        let projected = card(saved);
+        assert!(projected.get("steady_segment_channel_label").is_none());
+        let failures = projected["steady_segment_failures"].as_array().unwrap();
+        assert_eq!(failures.len(), 16);
+        assert_eq!(failures[0], json!({"channel_label":"CH1","reason":null}));
+        assert_eq!(failures[15]["channel_label"], "CH16");
+        let passing = card(json!({"rows":[{"item_key":"steady_segment","channel_label":"CH2","status":"OK"}]}));
+        assert!(passing.get("steady_segment_failures").is_none());
+    }
 
     pub(crate) fn run_fixture(path: &Path) -> Connection {
         let conn = Connection::open(path).unwrap();

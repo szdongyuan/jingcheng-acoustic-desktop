@@ -8,11 +8,14 @@ use jingchen_backend::config_id_history::ConfigIdHistory;
 use jingchen_backend::config_read::{
     get_capture_config_in_transaction, get_import_dependencies_in_transaction,
 };
-use jingchen_backend::legacy_channel::{float_value, normalize_channel};
+use jingchen_backend::legacy_channel::{
+    float_value, normalize_channel, steady_segment_config_from_row,
+};
 use jingchen_backend::legacy_config::normalize_config;
 use jingchen_backend::limit_judgment::{self, LimitError};
 use jingchen_backend::loudness_units::LoudnessUnit;
-use rusqlite::{Connection, Transaction, TransactionBehavior};
+use jingchen_backend::steady_segment::{self, CONFIG_COLUMN, CONFIG_KEY};
+use rusqlite::{types::Value as SqlValue, Connection, Transaction, TransactionBehavior};
 use serde::Serialize;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
@@ -67,6 +70,7 @@ const FIELDS: &[&str] = &[
     "fft_band_limits",
     "oct_weighting",
     "oct_band_limits",
+    CONFIG_KEY,
 ];
 
 #[derive(Debug, Serialize)]
@@ -219,6 +223,7 @@ pub(crate) fn prepare_patch(settings: Value) -> Result<MetricsPatch> {
             "loudness_unit" if value.as_str().and_then(LoudnessUnit::parse).is_none() => {
                 return Err(invalid("响度单位须为 sone 或 phon"));
             }
+            CONFIG_KEY => steady_segment::validate_config_shape(value).map_err(invalid)?,
             "fft_band_limits" | "oct_band_limits" => {
                 validate_curves(
                     value,
@@ -277,12 +282,22 @@ pub(crate) fn update(
     validate_scalar_limits(&before.settings, &patch.0)?;
     validate_stft_color_scale(&before.settings, &patch.0)?;
     validate_harmonic_orders(&before.settings, &patch.0)?;
-
+    let steady = merged_steady_config(&before.settings, &patch.0)?;
+    let row = snapshot.rows.get(&channel_index);
     let mut changed = Vec::new();
     for (name, value) in &patch.0 {
-        if !same_setting(&before.settings[name], value) {
+        if name != CONFIG_KEY && !same_setting(&before.settings[name], value) {
             changed.push((name.as_str(), config_channel_write::sql_value(value)?));
         }
+    }
+    let write_steady = steady.as_ref().filter(|value| {
+        **value != before.settings[CONFIG_KEY]
+            || row
+                .and_then(|row| row.get(CONFIG_COLUMN))
+                .is_none_or(Value::is_null)
+    });
+    if let Some(value) = write_steady {
+        changed.push((CONFIG_COLUMN, config_channel_write::sql_value(value)?));
     }
     if changed.is_empty() {
         tx.commit().map_err(db_error)?;
@@ -293,7 +308,6 @@ pub(crate) fn update(
         });
     }
 
-    let row = snapshot.rows.get(&channel_index);
     if row.is_none() && !snapshot.explicit_selection {
         // The legacy reader infers recording inputs from ALL existing channel
         // rows when selected_channels is empty. Inserting dormant metrics in
@@ -310,30 +324,31 @@ pub(crate) fn update(
                 .ok_or(("INVALID_SCHEMA", "通道配置 ID 无效".into()))
         })
         .transpose()?;
-    let columns = config_channel_write::columns(&tx)?;
+    let mut columns = config_channel_write::columns(&tx)?;
+    let schema_added_steady_col = write_steady.is_some() && !columns.contains(CONFIG_COLUMN);
+    if schema_added_steady_col {
+        tx.execute_batch(
+            "ALTER TABLE main.channel_config_table ADD COLUMN steady_segment_config_json TEXT",
+        )
+        .map_err(db_error)?;
+        columns.insert(CONFIG_COLUMN.into());
+    }
     config_channel_write::write_fields(&tx, config_id, channel_index, row_id, &columns, &changed)?;
 
     let after = Snapshot::read(&tx, config_id)?;
-    let Some(saved) = after.rows.get(&channel_index) else {
-        return Err(side_effect());
-    };
     if snapshot.config != after.config
         || snapshot.config_generation != after.config_generation
         || snapshot.hardware != after.hardware
         || snapshot.recording_channels != after.recording_channels
         || after.rows.len() != snapshot.rows.len() + usize::from(row.is_none())
-        || snapshot
-            .rows
-            .iter()
-            .any(|(index, row)| *index != channel_index && after.rows.get(index) != Some(row))
-        || row.is_some_and(|row| {
-            row.as_object()
-                .expect("stored channel row")
-                .iter()
-                .any(|(key, value)| {
-                    !changed.iter().any(|(field, _)| *field == key.as_str())
-                        && saved.get(key) != Some(value)
-                })
+        || !after.rows.contains_key(&channel_index)
+        || snapshot.rows.iter().any(|(index, row)| {
+            let edits = if *index == channel_index {
+                changed.as_slice()
+            } else {
+                &[]
+            };
+            !matches_unedited_fields(row, after.rows.get(index), edits, schema_added_steady_col)
         })
     {
         return Err(side_effect());
@@ -341,7 +356,9 @@ pub(crate) fn update(
     let channel = after.channel(channel_index)?;
     if changed
         .iter()
+        .filter(|(name, _)| *name != CONFIG_COLUMN)
         .any(|(name, _)| !same_setting(&channel.settings[*name], &patch.0[*name]))
+        || steady.is_some_and(|value| channel.settings[CONFIG_KEY] != value)
     {
         return Err(side_effect());
     }
@@ -356,6 +373,67 @@ pub(crate) fn update(
         changed: true,
         channel,
     })
+}
+
+fn matches_unedited_fields(
+    before: &Value,
+    after: Option<&Value>,
+    changed: &[(&str, SqlValue)],
+    schema_added_steady_col: bool,
+) -> bool {
+    let Some(after) = after.and_then(Value::as_object) else {
+        return false;
+    };
+    let before = before.as_object().expect("stored channel row");
+    let was_edited = |key: &str| changed.iter().any(|(field, _)| *field == key);
+    after.len() == before.len() + usize::from(schema_added_steady_col)
+        && (!schema_added_steady_col
+            || (!before.contains_key(CONFIG_COLUMN)
+                && after
+                    .get(CONFIG_COLUMN)
+                    .is_some_and(|value| was_edited(CONFIG_COLUMN) || value.is_null())))
+        && before
+            .iter()
+            .all(|(key, value)| was_edited(key.as_str()) || after.get(key) == Some(value))
+}
+
+fn merged_steady_config(
+    current: &Map<String, Value>,
+    patch: &Map<String, Value>,
+) -> Result<Option<Value>> {
+    let edit = patch.get(CONFIG_KEY);
+    if edit.is_none() && !patch.contains_key("loudness_unit") {
+        return Ok(None);
+    }
+    let unit = steady_segment::channel_loudness_unit(
+        patch
+            .get("loudness_unit")
+            .or_else(|| current.get("loudness_unit")),
+    )
+    .map_err(invalid)?;
+    let before = &current[CONFIG_KEY];
+    let Some(edit) = edit else {
+        // Unit-only edits must not overwrite a corrupt cell or erase stored fields.
+        steady_segment::parse_and_validate_config(before, unit).map_err(invalid)?;
+        return Ok(Some(before.clone()));
+    };
+    // A repair explicitly replaces a corrupt object; a valid object is patched
+    // field by field (including the two independent sets of bounds).
+    let mut merged = before.as_object().cloned().unwrap_or_default();
+    for (key, value) in edit.as_object().expect("validated steady patch") {
+        if let Some((saved, edited)) = merged
+            .get_mut(key)
+            .and_then(Value::as_object_mut)
+            .zip(value.as_object())
+        {
+            saved.extend(edited.clone());
+        } else {
+            merged.insert(key.clone(), value.clone());
+        }
+    }
+    let validated =
+        steady_segment::parse_and_validate_config(&Value::Object(merged), unit).map_err(invalid)?;
+    serde_json::to_value(validated).map(Some).map_err(db_error)
 }
 
 impl Snapshot {
@@ -523,8 +601,9 @@ fn metric_projection(row: Option<&Value>) -> Map<String, Value> {
         })
         .collect();
     let normalized = normalize_channel(&raw);
-    FIELDS
+    let mut settings: Map<String, Value> = FIELDS
         .iter()
+        .filter(|&&key| key != CONFIG_KEY)
         .map(|&key| {
             let value = match &normalized {
                 Ok(normalized) => normalized[key].clone(),
@@ -545,7 +624,21 @@ fn metric_projection(row: Option<&Value>) -> Map<String, Value> {
                 editable_stft_value(key, raw.get(key), value),
             )
         })
-        .collect()
+        .collect();
+    let steady = match row {
+        None => steady_segment::default_enabled_config(),
+        Some(row) => match steady_segment_config_from_row(
+            row.as_object().expect("stored channel row"),
+            settings.get("loudness_unit"),
+        ) {
+            Ok(Some(raw)) => raw,
+            Ok(None) => steady_segment::default_enabled_config(),
+            // An explicit bad cell is editable, never an enabled default.
+            Err(_) => Value::Null,
+        },
+    };
+    settings.insert(CONFIG_KEY.into(), steady);
+    settings
 }
 
 fn editable_stft_value(key: &str, raw: Option<&Value>, normalized: Value) -> Value {
@@ -840,6 +933,181 @@ mod tests {
         )
         .unwrap();
         db
+    }
+
+    #[test]
+    fn config_channel_metrics_migrates_multi_row_configs_and_merges_nested_edits() {
+        let mut db = legacy_db();
+        let before = read_channel(&db, 3);
+        assert_eq!(before.settings["steady_segment_config"]["enabled"], true);
+        update(
+            &mut db,
+            1,
+            3,
+            &before.revision,
+            prepare_patch(json!({"stft_nfft":2048})).unwrap(),
+        )
+        .unwrap();
+        let before = read_channel(&db, 3);
+        let sibling = load_snapshot(&db, 1).unwrap().rows.remove(&5).unwrap();
+        assert!(sibling.get("steady_segment_config_json").is_none());
+        let edit = prepare_patch(json!({"steady_segment_config":{
+            "duration_sec":1.5, "start_offset_min_sec":0.25, "start_offset_max_sec":0.7,
+            "aggregation_mode":"separate_segments",
+            "segment3_limits":{"spl_upper_enabled":true,"spl_upper_limit":77.0},
+            "segment4_limits":{"loudness_average_lower_enabled":true,"loudness_average_lower_limit":2.0}
+        }})).unwrap();
+        let saved = update(&mut db, 1, 3, &before.revision, edit).unwrap();
+        assert!(saved.changed);
+        let mut expected = saved.channel.settings["steady_segment_config"].clone();
+        assert_eq!(expected["duration_sec"], 1.5);
+        assert_eq!(expected["segment3_limits"]["spl_upper_limit"], 77.0);
+        let mut sibling_after = load_snapshot(&db, 1).unwrap().rows.remove(&5).unwrap();
+        assert_eq!(
+            sibling_after
+                .as_object_mut()
+                .unwrap()
+                .remove("steady_segment_config_json"),
+            Some(Value::Null)
+        );
+        assert_eq!(sibling_after, sibling);
+
+        let toggle = || prepare_patch(json!({"steady_segment_config":{"enabled":false}})).unwrap();
+        assert_eq!(
+            update(&mut db, 1, 3, &before.revision, toggle())
+                .unwrap_err()
+                .0,
+            "STALE_CONFIG"
+        );
+        let saved = update(&mut db, 1, 3, &saved.channel.revision, toggle()).unwrap();
+        expected["enabled"] = json!(false);
+        assert_eq!(saved.channel.settings["steady_segment_config"], expected);
+        assert!(
+            !update(&mut db, 1, 3, &saved.channel.revision, toggle())
+                .unwrap()
+                .changed
+        );
+        let patch = prepare_patch(
+            json!({"steady_segment_config":{"segment3_limits":{"spl_upper_limit":79.0}}}),
+        )
+        .unwrap();
+        expected["segment3_limits"]["spl_upper_limit"] = json!(79.0);
+        assert_eq!(
+            update(&mut db, 1, 3, &saved.channel.revision, patch)
+                .unwrap()
+                .channel
+                .settings["steady_segment_config"],
+            expected
+        );
+    }
+
+    #[test]
+    fn config_channel_metrics_validates_steady_limits_on_unit_only_edits_and_repairs_invalid_cells()
+    {
+        let mut db = legacy_db();
+        db.execute_batch(
+            "ALTER TABLE channel_config_table ADD COLUMN steady_segment_config_json TEXT",
+        )
+        .unwrap();
+        let before = read_channel(&db, 5);
+        assert_eq!(before.settings["steady_segment_config"]["enabled"], true);
+        let sone = || prepare_patch(json!({"loudness_unit":"sone"})).unwrap();
+        assert!(
+            update(&mut db, 1, 5, &before.revision, sone())
+                .unwrap()
+                .changed
+        );
+        let raw: Option<String> = db
+            .query_row(
+                "SELECT steady_segment_config_json FROM channel_config_table",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(raw.is_some());
+        db.execute("UPDATE channel_config_table SET steady_segment_config_json=?1", [r#"{"segment4_limits":{"loudness_upper_enabled":true,"loudness_upper_limit":999999}}"#]).unwrap();
+        let before = read_channel(&db, 5);
+        assert_eq!(
+            before.settings["steady_segment_config"]["segment4_limits"]["loudness_upper_limit"],
+            999999
+        );
+        let phon = prepare_patch(json!({"loudness_unit":"phon"})).unwrap();
+        assert_eq!(
+            update(&mut db, 1, 5, &before.revision, phon).unwrap_err().0,
+            "INVALID_ARGUMENT"
+        );
+        assert_eq!(read_channel(&db, 5).revision, before.revision);
+
+        for corrupt in ["null", "{", r#"{"segment4_limits":{"typo":true}}"#] {
+            db.execute(
+                "UPDATE channel_config_table SET steady_segment_config_json=?1",
+                [corrupt],
+            )
+            .unwrap();
+            let before = read_channel(&db, 5);
+            assert_eq!(
+                before.settings.get("steady_segment_config"),
+                Some(&Value::Null)
+            );
+            assert_eq!(before.settings["spl_lower_limit"], 30.0);
+            let phon = prepare_patch(json!({"loudness_unit":"phon"})).unwrap();
+            assert_eq!(
+                update(&mut db, 1, 5, &before.revision, phon).unwrap_err().0,
+                "INVALID_ARGUMENT"
+            );
+            assert_eq!(read_channel(&db, 5).revision, before.revision);
+        }
+        let before = read_channel(&db, 5);
+        let repair = prepare_patch(json!({"steady_segment_config":{"enabled":false}})).unwrap();
+        assert_eq!(
+            update(&mut db, 1, 5, &before.revision, repair)
+                .unwrap()
+                .channel
+                .settings["steady_segment_config"]["enabled"],
+            false
+        );
+    }
+
+    #[test]
+    fn config_channel_metrics_rejects_invalid_steady_patches_and_rolls_back_the_schema() {
+        let mut db = legacy_db();
+        let before = read_channel(&db, 5);
+        for raw in [
+            Value::Null,
+            json!({"typo":true}),
+            json!({"segment3_limits":{"typo":2}}),
+            json!({"segment4_limits":null}),
+            json!({"duration_sec":0.19}),
+        ] {
+            let error = prepare_patch(json!({"steady_segment_config":raw}))
+                .and_then(|patch| update(&mut db, 1, 5, &before.revision, patch))
+                .unwrap_err();
+            assert_eq!(error.0, "INVALID_ARGUMENT", "{raw}");
+            assert!(load_snapshot(&db, 1).unwrap().rows[&5]
+                .get("steady_segment_config_json")
+                .is_none());
+        }
+        let patch =
+            || prepare_patch(json!({"steady_segment_config":{"duration_sec":2.0}})).unwrap();
+        db.execute_batch("CREATE TRIGGER reject_update BEFORE UPDATE ON channel_config_table BEGIN SELECT raise(ABORT, 'fixture abort'); END;").unwrap();
+        assert_eq!(
+            update(&mut db, 1, 5, &before.revision, patch())
+                .unwrap_err()
+                .0,
+            "DATABASE_ERROR"
+        );
+        assert_eq!(read_channel(&db, 5).revision, before.revision);
+        db.execute_batch("DROP TRIGGER reject_update; CREATE TRIGGER corrupt_update AFTER UPDATE ON channel_config_table BEGIN UPDATE channel_config_table SET steady_segment_config_json='null' WHERE channel_config_id=NEW.channel_config_id; END;").unwrap();
+        assert_eq!(
+            update(&mut db, 1, 5, &before.revision, patch())
+                .unwrap_err()
+                .0,
+            "UNEXPECTED_SIDE_EFFECT"
+        );
+        assert_eq!(read_channel(&db, 5).revision, before.revision);
+        assert!(load_snapshot(&db, 1).unwrap().rows[&5]
+            .get("steady_segment_config_json")
+            .is_none());
     }
 
     #[test]

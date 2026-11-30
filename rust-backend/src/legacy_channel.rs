@@ -8,6 +8,8 @@
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde_json::{json, Map, Number, Value};
 
+use crate::steady_segment::{self, CONFIG_COLUMN, CONFIG_KEY};
+
 fn unwrap_sqlite(value: &Value) -> Result<Value, &'static str> {
     if let Some(object) = value.as_object() {
         if object.len() == 1 {
@@ -60,6 +62,23 @@ pub(crate) fn json_storage_field(
         }
     }
     field(row, key, default)
+}
+
+/// Read the optional steady config without the legacy JSON fallback rules.
+pub fn steady_segment_config_from_row(
+    row: &Map<String, Value>,
+    loudness_unit: Option<&Value>,
+) -> Result<Option<Value>, String> {
+    let cell = json_storage_field(row, CONFIG_COLUMN, Value::Null)
+        .map_err(|error| format!("{CONFIG_COLUMN}: {error}"))?;
+    if cell.is_null() {
+        return Ok(None);
+    }
+    let text = cell
+        .as_str()
+        .ok_or("steady_segment_config_json must be JSON text")?;
+    let unit = steady_segment::channel_loudness_unit(loudness_unit)?;
+    steady_segment::parse_stored_config(text, unit).map(|(raw, _)| Some(raw))
 }
 
 pub(crate) fn python_truth(value: &Value) -> bool {
@@ -677,12 +696,58 @@ pub fn normalize_channel(row: &Map<String, Value>) -> Result<Value, &'static str
             },
         );
     }
+    if let Some(config) = steady_segment_config_from_row(row, output.get("loudness_unit"))
+        .map_err(|_| "invalid steady_segment_config_json")?
+    {
+        output.insert(CONFIG_KEY.into(), config);
+    }
     Ok(Value::Object(output))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_channel_omits_sql_null_but_accepts_valid_text_and_utf8_blobs() {
+        let row = json!({"steady_segment_config_json":null});
+        let mut normalized = normalize_channel(row.as_object().unwrap()).unwrap();
+        assert!(normalized.get("steady_segment_config").is_none());
+        crate::steady_segment::materialize_channel_config(&mut normalized).unwrap();
+        assert_eq!(normalized["steady_segment_config"]["enabled"], true);
+        let config = json!({"enabled":false,"duration_sec":1.7});
+        let text = config.to_string();
+        for cell in [
+            json!(text),
+            json!({"$sqlite_blob_base64":STANDARD.encode(text.as_bytes())}),
+        ] {
+            let row = json!({"steady_segment_config_json":cell});
+            assert_eq!(
+                normalize_channel(row.as_object().unwrap()).unwrap()["steady_segment_config"],
+                config
+            );
+        }
+    }
+
+    #[test]
+    fn legacy_channel_rejects_stored_json_null_and_invalid_steady_configs() {
+        for cell in [
+            json!("null"),
+            json!("{"),
+            json!("[]"),
+            json!("{\"duration_sec\":0}"),
+            json!("{\"segment4_limits\":{\"unexpected\":true}}"),
+            json!({"$sqlite_blob_base64":STANDARD.encode(b"null")}),
+            json!({"$sqlite_blob_base64":STANDARD.encode([0xff])}),
+            json!(4),
+        ] {
+            let row = json!({"steady_segment_config_json":cell});
+            assert!(
+                normalize_channel(row.as_object().unwrap()).is_err(),
+                "{row}"
+            );
+        }
+    }
 
     #[test]
     fn channel_fields_match_real_legacy_peewee_loader() {
