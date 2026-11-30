@@ -12,6 +12,7 @@ import { isTestConfigId } from './TestConfigSelector';
 import './DevelopRunHistory.css';
 
 type Cursor = { accepted_at: string; run_id: string };
+type HistorySummaryRow = Record<string, unknown> & { constrained?: boolean };
 type HistoryEntry = {
   runId: string;
   configId: string;
@@ -33,7 +34,7 @@ type HistoryEntry = {
   successfulAttemptId: string | null;
   recoverable: boolean;
   audio: DevelopPlaybackTarget | null;
-  summary: Map<string, Record<string, unknown>>;
+  summary: Map<string, HistorySummaryRow>;
   steadySegment?: ChannelSteadySegmentAnalysis;
 };
 type HistoryPage = { available: boolean; reason: string | null; entries: HistoryEntry[]; next: Cursor | null };
@@ -63,7 +64,7 @@ const metrics = [
 ] as const;
 
 function readSummary(raw: unknown) {
-  const summary = new Map<string, Record<string, unknown>>();
+  const summary = new Map<string, HistorySummaryRow>();
   const data = dictionary(raw);
   const steadySegment = parseSteadySegment(data?.steady_segment);
   if (steadySegment === null) throw new Error('运行历史平稳段结果无效。');
@@ -71,7 +72,9 @@ function readSummary(raw: unknown) {
   if (Array.isArray(rows) && rows.length <= 6) {
     for (const value of rows) {
       const row = dictionary(value);
-      if (row && typeof row.item_key === 'string') summary.set(row.item_key, row);
+      if (row && typeof row.item_key === 'string') {
+        summary.set(row.item_key, { ...row, constrained: typeof row.constrained === 'boolean' ? row.constrained : undefined });
+      }
     }
   }
   return { summary, steadySegment };
@@ -151,9 +154,12 @@ function HistoryMeasurements({ entry }: { entry: HistoryEntry }) {
         const row = entry.summary.get(key);
         const acousticPeak = key === 'spl' || key === 'loudness';
         const failedAcoustic = failed && acousticPeak;
-        const reportOnly = separate && acousticPeak;
-        const result = failedAcoustic ? '不通过' : reportOnly ? '见分段判定' : metricResult(row, key === 'ai');
-        const status = failedAcoustic ? 'NG' : reportOnly ? undefined : text(row?.status)?.toUpperCase();
+        const savedStatus = text(row?.status)?.toUpperCase();
+        const reportOnly = separate && acousticPeak && (row?.constrained === false
+          || (row?.constrained === undefined && !['NG', 'FAIL'].includes(savedStatus ?? '')));
+        const status = failedAcoustic ? 'NG' : reportOnly ? undefined : savedStatus;
+        const result = reportOnly ? '见分段判定' : acousticPeak && (status === 'NG' || status === 'FAIL')
+          ? '不通过' : metricResult(row, key === 'ai');
         const tone = status === 'PASS' || status === 'OK' ? 'pass' : status === 'FAIL' || status === 'NG' || status === 'NO_RESULT' ? 'fail' : undefined;
         return <tr key={key}><th scope="row">{label}</th>
           <td>{failedAcoustic ? '--' : measurement(row?.actual_display) ?? measurement(row?.actual_value) ?? '-'}</td>

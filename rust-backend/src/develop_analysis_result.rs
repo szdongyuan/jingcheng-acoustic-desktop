@@ -499,8 +499,12 @@ fn project_result(
         },
         "chart_payload": charts,
     });
-    if let Some(steady) = score_lane.and_then(|lane| lane.measured.steady_segment.as_ref()) {
-        result["summary_payload"]["steady_segment"] = json!(steady);
+    if let Some(lane) = score_lane {
+        if let Some(steady) = &lane.measured.steady_segment {
+            result["summary_payload"]["steady_segment"] = json!(steady);
+            result["summary_payload"]["steady_segment_channel_label"] =
+                json!(format!("CH{}", u32::from(lane.measured.source_channel) + 1));
+        }
     }
     if imported.is_some() {
         result["review"]["import"] = json!({
@@ -1383,6 +1387,7 @@ mod tests {
         assert_eq!(result["displayed_config_id"], CONFIG_ID);
         assert_eq!(result["analysis_window"], json!([0.02005, 0.22995]));
         assert_eq!(result["summary_payload"]["overall_status"], "pass");
+        assert!(result["summary_payload"].get("steady_segment_channel_label").is_none());
         let leq = &result["summary_payload"]["rows"][1];
         assert_eq!(leq["item_key"], "spl_average");
         assert_eq!(leq["channel_label"], "CH4");
@@ -1589,6 +1594,10 @@ mod tests {
         assert_eq!(
             projected.result["summary_payload"]["steady_segment"]["status"],
             "failed"
+        );
+        assert_eq!(
+            projected.result["summary_payload"]["steady_segment_channel_label"],
+            "CH4"
         );
         assert_eq!(
             projected.result["chart_payload"]["3"]["spl"]["steady_segment"]["status"],

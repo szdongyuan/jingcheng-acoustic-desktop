@@ -77,7 +77,7 @@ function fixture(mode, ng = false) {
       status: s[`${metric}_pass`] === false ? 'ng' : 'ok',
       ...(separate && { lower_limit: s[`${metric}_lower_limit`], upper_limit: s[`${metric}_upper_limit`] }) }] : []),
   } };
-  // The card wire forwards only its six summary metrics, without `constrained` or `detail`.
+  // Legacy card summaries omit `constrained`; compact summaries never forward `detail`.
   const summary = { ...payload, rows: [['spl', '63.50 dB SPL'], ['spl_average', '63.25 dB SPL'], ['loudness', '16.50 sone'],
     ['loudness_average', '16.25 sone'], ['stft_score', '0.91'], ['ai', '0.08']].map(([item_key, actual_display]) => ({ item_key, actual_display, status: 'OK' })) };
   const savedRows = summary.rows.map(row => ({ ...row, constrained: row.item_key === 'ai' || (!separate && row.item_key !== 'stft_score'),
@@ -230,6 +230,30 @@ test('history reports aggregate peaks without pass styling when segment 4 fails'
   }
 }));
 
+for (const constrained of [true, undefined]) test(`mixed-mode history retains a shared SPL failure (${constrained === true ? 'constrained' : 'legacy'})`, async () => mount(async ({ render, document, window }) => {
+  const data = fixture('separate_segments');
+  const [entry] = data.history.entries;
+  entry.judgment = 'FAIL';
+  entry.selected_channels = [0, 1];
+  const rows = entry.summary_payload.rows;
+  Object.assign(rows.find(row => row.item_key === 'spl'), { actual_display: '78.20 dB SPL', channel_label: 'CH2', status: 'NG',
+    ...(constrained !== undefined && { constrained }) });
+  Object.assign(rows.find(row => row.item_key === 'loudness'), { channel_label: 'CH1', constrained: false });
+  window.backend = { invoke: async () => data.history };
+  await render(history());
+  const card = document.querySelector('.develop-run-card');
+  assert.equal(card.querySelectorAll('.steady-segment-row[data-result="ok"]').length, 2);
+  const rowFor = label => [...card.querySelectorAll('tbody tr')].find(row => row.querySelector('th').textContent === label);
+  const splCells = rowFor('峰值声压级').cells;
+  assert.equal(splCells[1].textContent, '78.20 dB SPL');
+  assert.equal(splCells[3].textContent, '不通过');
+  assert.equal(splCells[3].className, 'fail');
+  const loudnessCells = rowFor('峰值响度').cells;
+  assert.equal(loudnessCells[1].textContent, '16.50 sone');
+  assert.equal(loudnessCells[3].textContent, '见分段判定');
+  assert.equal(loudnessCells[3].className, '');
+}));
+
 test('selecting a saved Develop run displays its scope and localized breach details outside the chart grid', async () => mount(async ({ render, document }) => {
   const legacy = fixture('legacy');
   const ng = fixture('separate_segments', true);
@@ -261,6 +285,44 @@ test('selecting a saved Develop run displays its scope and localized breach deta
   assert.equal(section().parentElement, grid.parentElement);
   assert.equal(grid.querySelectorAll(':scope > [data-dashboard-panel] canvas').length, 2);
 }));
+
+test('saved mixed results distinguish the passing primary CH1 breakdown from the failed CH2 check', async () => mount(async ({ render, document }) => {
+  const primary = fixture('separate_segments');
+  const secondary = fixture('separate_segments', true);
+  const { saved } = primary;
+  saved.judgment = saved.original_analysis_judgment = 'FAIL';
+  saved.frozen_config = { ...saved.frozen_config, selected_channels: [0, 1], vibration_view_channel_index: null };
+  saved.review.chart_payload = { 0: saved.review.chart_payload[4], 1: secondary.saved.review.chart_payload[4] };
+  const summary = saved.review.summary_payload;
+  summary.steady_segment_channel_label = 'CH1';
+  Object.assign(summary.rows.find(row => row.item_key === 'stft_score'), { channel_label: 'CH1' });
+  Object.assign(summary.rows.find(row => row.item_key === 'spl_segment4'), { channel_label: 'CH2', status: 'NG', detail: splBreach });
+  Object.assign(summary.rows.find(row => row.item_key === 'loudness_segment4'), { channel_label: '--' });
+  await render(historical(primary));
+  const section = document.querySelector('[aria-label="历史结果摘要"]');
+  const breakdown = section.querySelector('.steady-summary');
+  assert.match(breakdown.textContent, /主通道 CH1/);
+  assert.match(breakdown.querySelector('.steady-segment-row[data-result="ok"]:last-child').textContent, /第 4 段.*通过/);
+  const failingRow = section.querySelector('[data-verdict="ng"]').closest('tr');
+  assert.equal(failingRow.querySelector('th').textContent, 'CH2 · 第 4 段声压级');
+  assert.match(failingRow.textContent, /不通过/);
+  assert.ok(failingRow.textContent.includes(splBreach));
+  assert.ok(!section.textContent.includes('-- · 第 4 段响度'));
+}));
+
+test('historical channel attribution prefers explicit metadata, then STFT and the first acoustic channel', () => {
+  const { saved } = fixture('max_of_segments');
+  const summary = saved.review.summary_payload;
+  const stft = summary.rows.find(row => row.item_key === 'stft_score');
+  saved.frozen_config = { ...saved.frozen_config, selected_channels: [7, 4, 5], vibration_view_channel_index: 7 };
+  stft.channel_label = ' CH6 ';
+  summary.steady_segment_channel_label = ' CH5 ';
+  assert.equal(parseDevelopHistoricalDashboard(saved, selection).steadySegmentChannelLabel, 'CH5');
+  delete summary.steady_segment_channel_label;
+  assert.equal(parseDevelopHistoricalDashboard(saved, selection).steadySegmentChannelLabel, 'CH6');
+  stft.channel_label = ' -- ';
+  assert.equal(parseDevelopHistoricalDashboard(saved, selection).steadySegmentChannelLabel, 'CH5');
+});
 
 test('validates present persisted metadata without mistaking a corrupt status for legacy', () => {
   const data = fixture('separate_segments');
@@ -306,10 +368,13 @@ test('failed segmentation shows NG, reason and no scalar fallback while both cur
   assert.equal(parsed.loudness.average, null);
   assert.equal(parseDevelopHistoricalDashboard(data.saved, selection).steadySegment.status, 'failed');
   await render(h('div', null, current(data), historical(data), history()));
+  const plcNote = /若执行 PLC 结果上报.*已映射.*无其他有效通道实测值.*分段失败.*使用 -1\.0 占位.*不会触发缺项报错/;
   for (const section of document.querySelectorAll('.analysis-summary, .develop-run-card')) {
     assert.match(section.textContent, /4 段分段失败 · 直接判 NG/);
     assert.match(section.textContent, /不通过/);
-    assert.match(section.querySelector('.steady-plc-note')?.textContent ?? '', /PLC.*若.*寄存器已映射.*通道均因分段失败而无实测值.*写入 -1\.0.*正常 NG/);
+    const note = section.querySelector('.steady-plc-note')?.textContent ?? '';
+    assert.match(note, plcNote);
+    assert.doesNotMatch(note, /写入|正常.*完成/);
     assert.ok(section.querySelector('[role="alert"]').textContent.includes(reason));
     assert.ok((section.textContent.match(/--/g) || []).length >= 4);
     assert.ok(!section.textContent.includes('63.50'));
@@ -318,7 +383,7 @@ test('failed segmentation shows NG, reason and no scalar fallback while both cur
   const savedSummary = document.querySelector('[aria-label="历史结果摘要"]');
   assert.match(savedSummary?.textContent ?? '', /4 段平稳段.*不通过/);
   assert.ok(savedSummary.textContent.includes(reason));
-  assert.match(savedSummary.querySelector('.steady-plc-note').textContent, /写入 -1\.0/);
+  assert.match(savedSummary.querySelector('.steady-plc-note').textContent, plcNote);
   const charts = [...document.querySelectorAll('canvas')];
   assert.equal(charts.length, 4);
   for (const canvas of charts) {

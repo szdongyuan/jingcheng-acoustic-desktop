@@ -487,7 +487,7 @@ function SavedAnalysisSummary({ snapshot }: { snapshot: DevelopHistoricalDashboa
   if (!steady && rows.length === 0) return null;
   return <section className="historical-saved-summary" aria-label="历史结果摘要" tabIndex={0}>
     <h2>历史结果摘要</h2>
-    {steady && <SteadySegmentSummary steady={steady} />}
+    {steady && <SteadySegmentSummary steady={steady} channelLabel={snapshot.steadySegmentChannelLabel} />}
     {rows.length > 0 && <table aria-label="限值判定明细">
       <thead><tr><th scope="col">项目</th><th scope="col">实测值</th><th scope="col">结果</th></tr></thead>
       <tbody>{rows.map((row, index) => {
@@ -498,7 +498,7 @@ function SavedAnalysisSummary({ snapshot }: { snapshot: DevelopHistoricalDashboa
         const result = fail ? '不通过' : pass ? (row.unconstrained ? '未判定' : '通过')
           : status === 'UNAVAILABLE' ? '判定不可用' : row.status ?? '--';
         return <tr key={`${row.key}:${index}`}>
-          <th scope="row">{metricLabels.get(row.key) ?? row.label ?? row.key}</th>
+          <th scope="row">{row.channelLabel && `${row.channelLabel} · `}{metricLabels.get(row.key) ?? row.label ?? row.key}</th>
           <td>{row.measurement}</td>
           <td><span data-verdict={tone}>{result}</span>{row.detail && <div className="historical-check-detail">{row.detail}</div>}</td>
         </tr>;
@@ -507,7 +507,7 @@ function SavedAnalysisSummary({ snapshot }: { snapshot: DevelopHistoricalDashboa
   </section>;
 }
 
-export function SteadySegmentSummary({ steady }: { steady: ChannelSteadySegmentAnalysis }) {
+export function SteadySegmentSummary({ steady, channelLabel }: { steady: ChannelSteadySegmentAnalysis; channelLabel?: string | null }) {
   const { status, aggregation_mode: mode, duration_sec: duration } = steady;
   const separate = mode === 'separate_segments';
   const segments = steadyMeasurements(steady);
@@ -518,10 +518,10 @@ export function SteadySegmentSummary({ steady }: { steady: ChannelSteadySegmentA
   const format = (value: number | null, unit: string) => value === null ? '--' : `${value.toFixed(2)} ${unit}`;
   const range = (start: number, end: number) => `${start.toFixed(2)}–${end.toFixed(2)} s`;
   return <div className="steady-summary">
-    <span className="steady-scope" data-status={status}>{badge}</span>
+    <span className="steady-scope" data-status={status}>{channelLabel && `主通道 ${channelLabel} · `}{badge}</span>
     {failed && <>
       <SteadySegmentFailure reason={steady.failure_reason} />
-      <p className="steady-plc-note">PLC 说明：若该项声压级或响度寄存器已映射，且所有参与该项的声学通道均因分段失败而无实测值，判定为 NG 时将写入 -1.0，按正常 NG 完成（不触发缺项报错）。</p>
+      <p className="steady-plc-note">PLC 说明：若执行 PLC 结果上报且判定为 NG，已映射的声压级或响度寄存器在该项无其他有效通道实测值、且缺失仅由分段失败造成时，使用 -1.0 占位；该项分段失败本身不会触发缺项报错。</p>
     </>}
     {status === 'ok' && (separate ? <>
       <div className="steady-segments">{segments.map(({ index, segment }) => {

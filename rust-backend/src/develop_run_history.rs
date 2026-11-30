@@ -651,6 +651,9 @@ fn card_metric_rows<'de, D: Deserializer<'de>>(deserializer: D) -> std::result::
                         compact.insert(field.into(), value.clone());
                     }
                 }
+                if let Some(constrained) = row.get("constrained").filter(|value| value.is_boolean()) {
+                    compact.insert("constrained".into(), constrained.clone());
+                }
                 metrics[index] = Some(Value::Object(compact));
             }
             Ok(metrics.into_iter().flatten().collect())
@@ -1489,6 +1492,24 @@ pub(crate) mod tests {
     use flate2::{write::ZlibEncoder, Compression};
     use sha2::{Digest, Sha256};
     use std::io::Write;
+
+    #[test]
+    fn card_summary_preserves_only_boolean_constraint_provenance() {
+        let summary: HistoryCardSummary = serde_json::from_value(json!({"rows":[
+            {"item_key":"spl","status":"NG","constrained":true,"detail":"not a compact field"},
+            {"item_key":"loudness","status":"OK","constrained":false},
+            {"item_key":"stft_score","constrained":"true"},
+            {"item_key":"ai","constrained":1},
+            {"item_key":"spl_average"},
+        ]})).unwrap();
+        assert_eq!(serde_json::to_value(summary).unwrap(), json!({"rows":[
+            {"item_key":"spl","status":"NG","constrained":true},
+            {"item_key":"loudness","status":"OK","constrained":false},
+            {"item_key":"stft_score"},
+            {"item_key":"ai"},
+            {"item_key":"spl_average"},
+        ]}));
+    }
 
     pub(crate) fn run_fixture(path: &Path) -> Connection {
         let conn = Connection::open(path).unwrap();

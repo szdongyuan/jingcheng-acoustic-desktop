@@ -41,6 +41,7 @@ export type DevelopHistoricalDashboard = {
   panels: HistoricalDashboardPanel[];
   summary: Record<string, unknown> | null;
   steadySegment?: ChannelSteadySegmentAnalysis;
+  steadySegmentChannelLabel: string | null;
   analysisWindow: readonly [number, number] | null;
   currentJudgment: Verdict;
   originalJudgment: Verdict;
@@ -56,14 +57,19 @@ function text(value: unknown): string | null {
   return typeof value === 'string' && value.length <= 4096 && !value.includes('\0') ? value.trim() || null : null;
 }
 
+function savedChannelLabel(raw: unknown): string | null {
+  const label = text(raw);
+  return label === '--' ? null : label;
+}
+
 export function readSavedSummaryRows(raw: unknown) {
   if (!Array.isArray(raw)) return [];
   return raw.flatMap(value => {
     const row = dictionary(value);
     const key = text(row?.item_key);
     if (!row || !key) return [];
-    return [{ key, label: text(row.label), status: text(row.status), detail: text(row.detail),
-      unconstrained: row.constrained === false,
+    return [{ key, label: text(row.label), channelLabel: savedChannelLabel(row.channel_label),
+      status: text(row.status), detail: text(row.detail), unconstrained: row.constrained === false,
       measurement: text(row.actual_display) ?? (finite(row.actual_value) ? String(row.actual_value) : '--') }];
   });
 }
@@ -311,6 +317,10 @@ export function parseDevelopHistoricalDashboard(
   const summary = dictionary(review?.summary_payload);
   const steadySegment = parseSteadySegment(summary?.steady_segment);
   if (steadySegment === null) return null;
+  const primaryAcoustic = physical.find(channel => channel.kind === 'acoustic');
+  const steadySegmentChannelLabel = steadySegment ? savedChannelLabel(summary?.steady_segment_channel_label)
+    ?? readSavedSummaryRows(summary?.rows).find(row => row.key === 'stft_score')?.channelLabel
+    ?? (primaryAcoustic ? `CH${primaryAcoustic.source_channel + 1}` : null) : null;
   const panels: HistoricalDashboardPanel[] = (layout?.panels ?? []).map(panel => {
     const title = dashboardPanelTitles[panel.type];
     const channel = resolveDashboardChannel(panel, physical) ?? null;
@@ -327,7 +337,7 @@ export function parseDevelopHistoricalDashboard(
     runId: expected.runId, configId: expected.configId,
     configName: text(frozen.config_name) ?? text(frozen.name),
     workorder: { sn: text(workorder.sn) ?? text(workorder.sn_code), model: text(workorder.model) ?? text(workorder.product_model) },
-    layout, panels, summary, steadySegment,
+    layout, panels, summary, steadySegment, steadySegmentChannelLabel,
     analysisWindow,
     currentJudgment: data.judgment, originalJudgment: data.original_analysis_judgment, faultType: text(data.fault_type),
     resultState: data.result_state, chartsState: data.charts_state,
