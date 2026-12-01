@@ -344,9 +344,9 @@ pub(crate) fn apply<P>(
                 ));
             }
         }
-        // The STFT pair is representable without these absent columns.
-        // Keep the generic table writer strict for every other metric.
-        for name in ["stft_nfft", "stft_overlap", "stft_win_length", "stft_hop"] {
+        // Omit only derived fields that the legacy columns can reconstruct.
+        // The table writer must still reject missing nondefault legacy fields.
+        for name in stft_columns {
             if !channel_table.columns.contains(name) {
                 channel.remove(name);
             }
@@ -1548,14 +1548,19 @@ mod tests {
         )
     }
 
-    #[test]
-    fn legacy_stft_package_imports_losslessly_without_adding_columns() {
-        let mut conn = fixture();
+    fn stft_legacy_fixture() -> Connection {
+        let conn = fixture();
         conn.execute_batch(
             "ALTER TABLE channel_config_table ADD COLUMN stft_nfft INTEGER;
-                            ALTER TABLE channel_config_table ADD COLUMN stft_overlap REAL;",
+             ALTER TABLE channel_config_table ADD COLUMN stft_overlap REAL;",
         )
         .unwrap();
+        conn
+    }
+
+    #[test]
+    fn legacy_stft_package_imports_losslessly_without_adding_columns() {
+        let mut conn = stft_legacy_fixture();
         import_stft_package(&mut conn, json!({"stft_nfft":2048,"stft_overlap":0.75})).unwrap();
         let raw = get_config(&conn, 1).unwrap();
         let normalized = normalize_config(&raw, Some(0)).unwrap();
@@ -1567,6 +1572,8 @@ mod tests {
             .unwrap();
         assert_eq!(channel["stft_win_length"], 2048);
         assert_eq!(channel["stft_hop"], 512);
+        assert_eq!(channel["stft_nfft"], 2048);
+        assert_eq!(channel["stft_overlap"], 0.75);
         for row in raw["channels"].as_array().unwrap() {
             assert!(row.get("stft_win_length").is_none());
             assert!(row.get("stft_hop").is_none());
@@ -1574,26 +1581,16 @@ mod tests {
     }
 
     #[test]
-    fn stft_package_adds_columns_when_destination_cannot_reconstruct_the_pair() {
-        for (schema, settings, size, hop) in [
-            (
-                "ALTER TABLE channel_config_table ADD COLUMN stft_nfft INTEGER;
-              ALTER TABLE channel_config_table ADD COLUMN stft_overlap REAL;
-              ALTER TABLE channel_config_table ADD COLUMN stft_win_length INTEGER;",
-                json!({"stft_win_length":1024,"stft_hop":300}),
-                1024,
-                300,
-            ),
-            (
-                "ALTER TABLE channel_config_table ADD COLUMN stft_nfft INTEGER;",
-                json!({"stft_nfft":2048,"stft_overlap":0.75}),
-                2048,
-                512,
-            ),
-        ] {
-            let mut conn = fixture();
-            conn.execute_batch(schema).unwrap();
-            import_stft_package(&mut conn, settings).unwrap();
+    fn stft_package_adds_columns_for_custom_hops_in_legacy_schemas() {
+        for has_win_length in [false, true] {
+            let mut conn = stft_legacy_fixture();
+            if has_win_length {
+                conn.execute_batch(
+                    "ALTER TABLE channel_config_table ADD COLUMN stft_win_length INTEGER",
+                )
+                .unwrap();
+            }
+            import_stft_package(&mut conn, json!({"stft_win_length":1024,"stft_hop":300})).unwrap();
             let raw = get_config(&conn, 1).unwrap();
             let channel = raw["channels"]
                 .as_array()
@@ -1601,14 +1598,37 @@ mod tests {
                 .iter()
                 .find(|channel| channel["channel_index"] == 0)
                 .unwrap();
-            assert_eq!(channel["stft_win_length"], size);
-            assert_eq!(channel["stft_hop"], hop);
+            assert_eq!(channel["stft_win_length"], 1024);
+            assert_eq!(channel["stft_hop"], 300);
+        }
+    }
+
+    #[test]
+    fn import_rejects_missing_columns_for_nondefault_legacy_stft_settings() {
+        for (column, schema) in [
+            (
+                "stft_overlap",
+                "ALTER TABLE channel_config_table ADD COLUMN stft_nfft INTEGER",
+            ),
+            (
+                "stft_nfft",
+                "ALTER TABLE channel_config_table ADD COLUMN stft_overlap REAL",
+            ),
+        ] {
+            let mut conn = fixture();
+            conn.execute_batch(schema).unwrap();
+            let result =
+                import_stft_package(&mut conn, json!({"stft_nfft":2048,"stft_overlap":0.75}));
+            let error = result.expect_err("must not discard a nondefault legacy STFT setting");
+            assert_eq!(error.0, "INVALID_SCHEMA");
+            assert!(error.1.contains(column));
+            assert_stft_import_rolled_back(&conn);
         }
     }
 
     #[test]
     fn failed_stft_package_import_rolls_back_lazy_columns_and_rows() {
-        let mut conn = fixture();
+        let mut conn = stft_legacy_fixture();
         conn.execute_batch(
             "CREATE TRIGGER fail_second_channel BEFORE INSERT ON channel_config_table
             WHEN NEW.channel_index = 1 BEGIN SELECT RAISE(ABORT, 'fixture rejected channel'); END;",
@@ -1618,6 +1638,10 @@ mod tests {
             .unwrap_err();
         assert_eq!(error.0, "DATABASE_ERROR");
         assert!(error.1.contains("fixture rejected channel"));
+        assert_stft_import_rolled_back(&conn);
+    }
+
+    fn assert_stft_import_rolled_back(conn: &Connection) {
         let stft_columns: i64 = conn.query_row(
             "SELECT count(*) FROM pragma_table_info('channel_config_table') WHERE name IN ('stft_win_length', 'stft_hop')",
             [], |row| row.get(0),

@@ -524,11 +524,7 @@ pub fn compute_committed_recording_hd_stft(
         check_cancelled(&cancelled)?;
         let settings = configured_channel(config, source_channel);
         let (size, hop) = stft_parameters(settings);
-        let gain = if configured_role(config, source_channel) == ChannelRole::Sound {
-            mic_sensitivity(&manifest.calibration_snapshot, source_channel).unwrap_or(1.0)
-        } else {
-            1.0
-        };
+        let gain = mic_sensitivity(&manifest.calibration_snapshot, source_channel).unwrap_or(1.0);
         wav.seek_frame(window.start)?;
         let grid = dsp.quantized_stft_from_frames(
             frames,
@@ -3021,36 +3017,50 @@ mod tests {
         else {
             panic!("expected analysis of the verified record");
         };
-        let sound = &analysis.result().channels[0];
-        assert!(sound.calibrated);
-        let display = sound.stft.as_ref().unwrap();
+        let channels = &analysis.result().channels;
+        assert_eq!(channels[0].role, ChannelRole::Sound);
+        assert_eq!(channels[1].role, ChannelRole::Vibration);
         let scale = [-60.0, -20.0];
-        assert_eq!(display.color_scale_db, Some(scale));
-        let display_peak = display
-            .levels_db
+        assert_eq!(
+            channels[0].stft.as_ref().unwrap().color_scale_db,
+            Some(scale)
+        );
+        let display_peaks: Vec<_> = channels
             .iter()
-            .flatten()
-            .flatten()
-            .copied()
-            .reduce(f64::max)
-            .unwrap();
-        assert!((scale[0]..=scale[1]).contains(&display_peak));
+            .map(|channel| {
+                assert!(channel.calibrated);
+                let peak = channel
+                    .stft
+                    .as_ref()
+                    .unwrap()
+                    .levels_db
+                    .iter()
+                    .flatten()
+                    .flatten()
+                    .copied()
+                    .reduce(f64::max)
+                    .unwrap();
+                (channel.source_channel, peak)
+            })
+            .collect();
+        assert!((scale[0]..=scale[1]).contains(&display_peaks[0].1));
         drop(analysis);
 
         let full =
             compute_committed_recording_hd_stft(&db, "hd-request", 1_000_000, || false).unwrap();
-        let sound = &full[&5];
+        for (source_channel, display_peak) in display_peaks {
+            let channel = &full[&source_channel];
+            assert!(
+                (channel.tile.data_max_db - display_peak).abs() < 1e-10,
+                "channel {source_channel}: HD peak {} dB does not match display peak {display_peak} dB",
+                channel.tile.data_max_db
+            );
+            assert_eq!(channel.unit, "dB");
+        }
+        assert_eq!(full[&5].color_scale_db, Some(scale));
+        let expected_gain_db = 20.0 * (99.0_f64 / 2.0).log10();
         assert!(
-            (sound.tile.data_max_db - display_peak).abs() < 1e-10,
-            "HD peak {} dB does not match display peak {display_peak} dB",
-            sound.tile.data_max_db
-        );
-        assert_eq!(sound.color_scale_db, Some(scale));
-        assert_eq!(sound.unit, "dB");
-        assert_eq!(full[&0].unit, "dB");
-        let expected_gain_db = 20.0 * 2.0_f64.log10();
-        assert!(
-            (sound.tile.data_max_db - full[&0].tile.data_max_db - expected_gain_db).abs() < 1e-10
+            (full[&0].tile.data_max_db - full[&5].tile.data_max_db - expected_gain_db).abs() < 1e-10
         );
     }
 
