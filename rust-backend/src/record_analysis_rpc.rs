@@ -69,6 +69,8 @@ pub(crate) struct Progress {
     phase: Mutex<Phase>,
     ai: Mutex<Option<ai_inference::Review>>,
     stft: Mutex<DisplayStft>,
+    #[cfg(all(test, feature = "production-audio"))]
+    before_display_stft: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     cancelled: AtomicBool,
     yield_ai: AtomicBool,
 }
@@ -952,6 +954,13 @@ fn run(
                     let base_len = serde_json::to_vec(&baseline).map_err(|error| error.to_string())?.len();
                     let budget = HD_REPLY_LIMIT.checked_sub(base_len + STATUS_EXTRAS_BYTES)
                         .ok_or_else(|| "录音分析状态超过传输容量".to_owned())?;
+                    #[cfg(all(test, feature = "production-audio"))]
+                    {
+                        let before_compute = progress.before_display_stft.lock().unwrap().take();
+                        if let Some(before_compute) = before_compute {
+                            before_compute();
+                        }
+                    }
                     let channels = compute_committed_recording_hd_stft(&database_path, &request_id, budget, cancelled)
                         .map_err(|error| error.to_string())?;
                     if cancelled() {

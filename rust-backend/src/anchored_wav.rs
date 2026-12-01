@@ -85,7 +85,7 @@ impl AnchoredFileIdentity {
 }
 
 /// In-memory stamp for an already verified WAV, not a persisted custody ID.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AnchoredWavStamp {
     identity: AnchoredFileIdentity,
     len: u64,
@@ -668,7 +668,7 @@ impl AnchoredDirectory {
         parent.open_read_wav(name, None)
     }
 
-    fn open_read_wav(
+    pub(crate) fn open_read_wav(
         self,
         name: &str,
         expected_file_id: Option<&[u8; 16]>,
@@ -1411,6 +1411,21 @@ impl Seek for AnchoredRecovery {
     }
 }
 
+/// In-memory identity of a verified journal. Reopening checks the native
+/// file and directory anchors without scanning journal contents.
+#[derive(Clone)]
+pub struct AnchoredJournalStamp {
+    path: PathBuf,
+    directory: DirectoryIdentity,
+    file: AnchoredFileIdentity,
+}
+
+impl AnchoredJournalStamp {
+    pub fn revalidate(&self) -> Result<(), AnchorError> {
+        AnchoredDirectory::open_existing_recovery(&self.path, &self.directory, &self.file).map(drop)
+    }
+}
+
 /// Read-only JCR pinned together with the exact previously saved identities.
 /// It grants no acknowledgement authority and cannot be cloned or written.
 pub struct AnchoredReadRecovery {
@@ -1419,6 +1434,14 @@ pub struct AnchoredReadRecovery {
     file_identity: AnchoredFileIdentity,
 }
 impl AnchoredReadRecovery {
+    pub(crate) fn stamp(&self) -> AnchoredJournalStamp {
+        AnchoredJournalStamp {
+            path: self.resolved_guid_path().to_owned(),
+            directory: self.directory_identity.clone(),
+            file: self.file_identity.clone(),
+        }
+    }
+
     pub fn resolved_guid_path(&self) -> &Path {
         self.file.resolved_guid_path()
     }

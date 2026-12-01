@@ -271,12 +271,12 @@ pub(crate) fn open(
     open_for_stft(db_path, run_id, audio_id, canceled).map_err(AudioOpenError::into_inner)
 }
 
-pub(crate) fn open_for_stft(
+fn pin_registered_wav(
     db_path: &Path,
     run_id: &str,
     audio_id: &str,
     canceled: &impl Fn() -> bool,
-) -> std::result::Result<VerifiedImportInput, StftAudioOpenError> {
+) -> std::result::Result<(ImportedRegistration, AnchoredDirectory, ImportedSource), StftAudioOpenError> {
     check_cancel(canceled)?;
     if !develop_uuid(run_id) || !develop_uuid(audio_id) {
         return Err(invalid("请指定有效的离线导入运行及音频编号").into());
@@ -287,7 +287,7 @@ pub(crate) fn open_for_stft(
         .ok_or_else(|| invalid("缺少运行库目录"))?
         .join("run_audio");
     let directory = AnchoredDirectory::open(&run_audio).map_err(source_error)?;
-    let mut source = ImportedSource::open_typed(&registration.final_path).map_err(|error| {
+    let source = ImportedSource::open_typed(&registration.final_path).map_err(|error| {
         match error.map(source_error) {
             AudioOpenError::AudioMissing(error) => {
                 // A missing leaf is meaningful only at the verified managed
@@ -307,8 +307,36 @@ pub(crate) fn open_for_stft(
             other => other,
         }
     })?;
+    check_geometry(source.info(), &registration)?;
+    Ok((registration, directory, source))
+}
+
+/// Check the managed leaf is readable without hashing audio when there is
+/// no prior cache identity to affirm.
+pub(crate) fn probe_for_stft(
+    db_path: &Path,
+    run_id: &str,
+    audio_id: &str,
+    canceled: &impl Fn() -> bool,
+) -> std::result::Result<(), StftAudioOpenError> {
+    let (_, directory, mut source) = pin_registered_wav(db_path, run_id, audio_id, canceled)?;
+    source.with_original_wav(|path, _| {
+        if path.parent() != Some(directory.resolved_guid_directory()) {
+            return Err(invalid("已登记导入文件不在受管录音目录中"));
+        }
+        fixed_file_id(path).map(drop)
+    }).map_err(source_error)??;
+    Ok(())
+}
+
+pub(crate) fn open_for_stft(
+    db_path: &Path,
+    run_id: &str,
+    audio_id: &str,
+    canceled: &impl Fn() -> bool,
+) -> std::result::Result<VerifiedImportInput, StftAudioOpenError> {
+    let (registration, directory, mut source) = pin_registered_wav(db_path, run_id, audio_id, canceled)?;
     let info = source.info();
-    check_geometry(info, &registration)?;
     let hardware = parse_object(&registration.hardware_json)?;
     let proof = hardware
         .get("import_artifact")

@@ -148,6 +148,75 @@ fn register_committed(root: &Path, db_path: &Path, package: &Path, segmented: bo
 }
 
 #[test]
+fn production_run_persists_judgment_before_committed_wav_hd_stft() {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    use std::{io::Read, time::Instant};
+
+    let directory = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(directory.path()).unwrap();
+    let database_path = root.join("legacy.db");
+    let package = root.join("ai_pkg");
+    // Verified steady-segment failure takes the existing production AI path
+    // and produces a durable NG even without a frozen golden reference.
+    register_committed(&root, &database_path, &package, false);
+    fs::write(package.join("release"), "pass").unwrap();
+    let (entered, wait_for_hd) = mpsc::channel();
+    let (release, resume_hd) = mpsc::channel();
+    let progress = Arc::new(Progress {
+        before_display_stft: Mutex::new(Some(Box::new(move || {
+            entered.send(()).unwrap();
+            resume_hd.recv_timeout(Duration::from_secs(10)).unwrap();
+        }))),
+        ..Progress::default()
+    });
+    run(
+        Task { database_path: database_path.clone(), request_id: REQUEST.into(),
+            progress: Arc::clone(&progress), epoch: 0, receipt_revision: 0 },
+        &Arc::default(), &root.join("golden_samples"), &root.join("ai_runs"),
+        &Arc::default(), &mut ai_runtime::Supervisor::default(),
+    );
+    wait_for_hd.recv_timeout(Duration::from_secs(5)).unwrap_or_else(|error| {
+        panic!("production run did not reach HD handoff ({error}): {}", progress.snapshot("job", 1, "steady-audio"));
+    });
+    let db = Connection::open(&database_path).unwrap();
+    let persisted: (String, String) = db.query_row(
+        "SELECT labels,label_source FROM audio_data_table WHERE audio_data_id='steady-audio'",
+        [], |row| Ok((row.get(0)?, row.get(1)?)),
+    ).unwrap();
+    assert_eq!(persisted, ("NG".into(), JudgmentSource::Auto.as_str().into()));
+    assert!(matches!(progress.factory_judgment(), FactoryJudgment::Persisted {label: JudgmentLabel::Ng, ..}));
+    let status = || {
+        let wire = crate::encode_analysis_status(json!({"id":1,"result":progress.snapshot("job", 1, "steady-audio")})).unwrap();
+        assert!(wire.len() < HD_REPLY_LIMIT);
+        serde_json::from_slice::<Value>(&wire).unwrap()["result"].clone()
+    };
+    let loading = status();
+    assert_eq!(loading["phase"], "complete");
+    assert_eq!(loading["stft_state"], "loading");
+    assert!(loading.get("stft").is_none());
+    assert!(progress.completed_result().unwrap().channels.iter().all(|lane| lane.stft.is_none()));
+    release.send(()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let ready = loop {
+        let reply = status();
+        if reply["stft_state"] == "ready" { break reply; }
+        assert_eq!(reply["stft_state"], "loading");
+        assert!(Instant::now() < deadline, "HD STFT did not finish");
+        thread::sleep(Duration::from_millis(10));
+    };
+    assert_eq!(ready["phase"], "complete");
+    assert_eq!(ready["stft"]["0"]["unit"], "dB");
+    let tile = &ready["stft"]["0"]["tile"];
+    assert_eq!(tile["col_offset"], 0);
+    assert!(tile["next_col_offset"].is_null());
+    let compressed = STANDARD.decode(tile["levels_u8_zlib_b64"].as_str().unwrap()).unwrap();
+    let mut bytes = Vec::new();
+    flate2::read::ZlibDecoder::new(&compressed[..]).read_to_end(&mut bytes).unwrap();
+    assert_eq!(bytes.len() as u64, tile["rows"].as_u64().unwrap() * tile["cols"].as_u64().unwrap());
+    assert!(!bytes.is_empty());
+}
+
+#[test]
 fn review_round1_legacy_ai_persists_verified_steady_failure_but_only_receipts_for_success() {
     for segmented in [false, true] {
         let directory = tempfile::tempdir().unwrap();

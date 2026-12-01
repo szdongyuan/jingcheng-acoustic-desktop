@@ -457,6 +457,11 @@ impl AnalysisCaptureInput {
         self.recovery.wav_stamp().map_err(|detail| ("CAPTURE_ANALYSIS_SOURCE", detail))
     }
 
+    #[cfg(feature = "production-audio")]
+    pub(crate) fn journal_stamp(&self) -> jingchen_backend::anchored_wav::AnchoredJournalStamp {
+        self.recovery.journal_stamp()
+    }
+
     pub(crate) fn pcm_facts(&self) -> RegisteredPcmFacts<'_> {
         RegisteredPcmFacts {
             audio_id: &self.registered.audio_id,
@@ -582,6 +587,20 @@ pub(crate) fn open_analysis_capture(
     cancellation: impl Fn() -> bool + Send + 'static,
 ) -> Result<AnalysisCaptureInput> {
     open_analysis_capture_typed(db_path, registered, cancellation).map_err(AudioOpenError::into_inner)
+}
+
+#[cfg(feature = "production-audio")]
+pub(crate) fn probe_analysis_capture(
+    db_path: &Path,
+    registered: &RegisteredAudio,
+    cancellation: impl Fn() -> bool + Send + 'static,
+) -> std::result::Result<(), StftAudioOpenError> {
+    let snapshot = read_snapshot(db_path, &registered.run_id, Arc::new(Mutex::new(cancellation)))?;
+    if !registered_matches_snapshot(&snapshot, registered) {
+        return Err(("CAPTURE_ANALYSIS_CHANGED", "原生运行和已登记音频不一致".into()).into());
+    }
+    DevelopRecovery::probe_files(&snapshot.identity)
+        .map_err(|error| error.map(|detail| ("CAPTURE_ANALYSIS_SOURCE", detail)))
 }
 
 pub(crate) fn open_analysis_capture_typed(

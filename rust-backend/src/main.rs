@@ -3916,13 +3916,13 @@ fn serve(
         }
         #[cfg(windows)]
         if develop_configuration && method == "runs.historical_stft" {
-            let dispatched: Result<Option<io::Result<()>>, _> = authorize_test_configuration(&backend)
+            let dispatched: Result<(), (&'static str, String)> = authorize_test_configuration(&backend)
                 .and_then(|_| read_session_epoch(&read_epoch))
                 .and_then(|session| {
                     #[cfg(feature = "production-audio")]
                     {
                         historical_stft.dispatch(id.clone(), &params, &develop_run_db, &output,
-                            session, &device_write_gate, &input_closed, &resources)
+                            session, &device_write_gate, &read_epoch, &input_closed, &resources)
                     }
                     #[cfg(not(feature = "production-audio"))]
                     {
@@ -3930,12 +3930,8 @@ fn serve(
                         Err(("FEATURE_UNAVAILABLE", "当前构建未启用历史时频图".into()))
                     }
                 });
-            match dispatched {
-                Ok(Some(Err(_))) => break,
-                Ok(_) => {}
-                Err((code, detail)) => {
-                    if send_response(&output, &error_response(id, code, detail)).is_err() { break; }
-                }
+            if let Err((code, detail)) = dispatched {
+                if send_response(&output, &error_response(id, code, detail)).is_err() { break; }
             }
             continue;
         }

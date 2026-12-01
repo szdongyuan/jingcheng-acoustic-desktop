@@ -65,17 +65,38 @@ impl QuantizedStftGrid {
         max_reply_bytes: usize,
         serialize_envelope: impl Fn(QuantizedStftTile) -> serde_json::Value,
     ) -> Result<serde_json::Value, DspError> {
+        self.encode_tile_cancellable(col_offset, max_reply_bytes, serialize_envelope, || false)
+    }
+
+    pub fn encode_tile_cancellable(
+        &self,
+        col_offset: usize,
+        max_reply_bytes: usize,
+        serialize_envelope: impl Fn(QuantizedStftTile) -> serde_json::Value,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<serde_json::Value, DspError> {
         if col_offset >= self.total_cols {
             return Err(DspError::InvalidTileOffset);
         }
         let mut cols = self.total_cols - col_offset;
         loop {
-            let reply = serialize_envelope(self.encode_columns(col_offset..col_offset + cols)?);
-            if serde_json::to_vec(&reply)
+            if cancelled() {
+                return Err(DspError::Cancelled);
+            }
+            let reply = serialize_envelope(self.encode_columns_cancellable(
+                col_offset..col_offset + cols,
+                &cancelled,
+            )?);
+            if cancelled() {
+                return Err(DspError::Cancelled);
+            }
+            let fits = serde_json::to_vec(&reply)
                 .map_err(|_| DspError::StftEncodingFailed)?
-                .len()
-                <= max_reply_bytes
-            {
+                .len() <= max_reply_bytes;
+            if cancelled() {
+                return Err(DspError::Cancelled);
+            }
+            if fits {
                 return Ok(reply);
             }
             if cols == 1 {
@@ -86,6 +107,14 @@ impl QuantizedStftGrid {
     }
 
     pub(crate) fn encode_columns(&self, cols: Range<usize>) -> Result<QuantizedStftTile, DspError> {
+        self.encode_columns_cancellable(cols, &|| false)
+    }
+
+    fn encode_columns_cancellable(
+        &self,
+        cols: Range<usize>,
+        cancelled: &impl Fn() -> bool,
+    ) -> Result<QuantizedStftTile, DspError> {
         if !(1..=MAX_HD_STFT_WIN_LENGTH).contains(&self.win_length) {
             return Err(DspError::InvalidFftSize);
         }
@@ -99,18 +128,28 @@ impl QuantizedStftGrid {
             return Err(DspError::InputLengthMismatch);
         }
         let mut encoder = ZlibEncoder::new(Vec::new(), Compression::fast());
+        let mut write_chunk = |chunk: &[u8]| {
+            if cancelled() {
+                return Err(DspError::Cancelled);
+            }
+            encoder.write_all(chunk).map_err(|_| DspError::StftEncodingFailed)
+        };
         if cols == (0..self.total_cols) {
-            encoder
-                .write_all(&self.data)
-                .map_err(|_| DspError::StftEncodingFailed)?;
+            for chunk in self.data.chunks(64 * 1024) {
+                write_chunk(chunk)?;
+            }
         } else {
             for row in self.data.chunks_exact(self.total_cols) {
-                encoder
-                    .write_all(&row[cols.clone()])
-                    .map_err(|_| DspError::StftEncodingFailed)?;
+                write_chunk(&row[cols.clone()])?;
             }
         }
+        if cancelled() {
+            return Err(DspError::Cancelled);
+        }
         let compressed = encoder.finish().map_err(|_| DspError::StftEncodingFailed)?;
+        if cancelled() {
+            return Err(DspError::Cancelled);
+        }
         Ok(QuantizedStftTile {
             col_offset: cols.start,
             cols: cols.len(),
@@ -1689,6 +1728,42 @@ fn hd_stft_tiles_round_trip_exact_nine_second_grids_in_complete_replies() {
             }
         }
     }
+}
+
+#[test]
+fn quantized_tile_encoding_cancels_between_chunks_before_retrying_compression() {
+    use std::cell::Cell;
+    let rows = 2049;
+    let cols = 7137;
+    let mut seed = 0x87f6a2e9u32;
+    let grid = QuantizedStftGrid {
+        rows, total_cols: cols, time_start_sec: 0.0, time_step_sec: 0.001,
+        freq_start_hz: 0.0, freq_step_hz: 1.0, data_min_db: -90.0, data_max_db: 0.0,
+        win_length: 4096, hop: 64, data: (0..rows * cols).map(|_| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed as u8
+        }).collect(),
+    };
+    // Both contiguous tiles and sliced rows must stop before the envelope is
+    // built. Looking only at elapsed wall time would be flaky in CI.
+    for offset in [0, 1] {
+        let checks = Cell::new(0);
+        let result = grid.encode_tile_cancellable(offset, 1, |_| panic!("encoded after cancellation"), || {
+            checks.set(checks.get() + 1);
+            checks.get() >= 9
+        });
+        assert_eq!(result, Err(DspError::Cancelled));
+        assert_eq!(checks.get(), 9);
+    }
+    let attempts = Cell::new(0);
+    let result = grid.encode_tile_cancellable(0, 1, |tile| {
+        attempts.set(attempts.get() + 1);
+        serde_json::json!(tile)
+    }, || attempts.get() != 0);
+    assert_eq!(result, Err(DspError::Cancelled));
+    assert_eq!(attempts.get(), 1);
 }
 
 #[test]

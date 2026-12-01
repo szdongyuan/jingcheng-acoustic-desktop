@@ -2,7 +2,7 @@
 
 use std::{
     collections::VecDeque,
-    io,
+    io::{self, Write},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -13,7 +13,7 @@ use std::{
 };
 
 use jingchen_backend::{
-    anchored_wav::AnchoredWavStamp,
+    anchored_wav::{AnchoredJournalStamp, AnchoredWavStamp},
     develop_analysis_inputs::FrozenDevelopAnalysis,
     dsp::{QuantizedStftGrid, MAX_HD_STFT_COLS, MAX_HD_STFT_WIRE_BYTES},
 };
@@ -22,16 +22,19 @@ use serde_json::{json, Value};
 
 use crate::{
     develop_analysis_store::AnalysisStore,
-    develop_capture_recovery_rpc::{open_analysis_capture_typed, StftAudioOpenError},
+    develop_capture_recovery_rpc::{
+        open_analysis_capture_typed, probe_analysis_capture, StftAudioOpenError,
+    },
     develop_import_analysis,
     develop_run_history::{open_read_only, schema_version},
     develop_run_judgment::develop_uuid,
-    device_write_guard, encode_response, error_response, read_session_revoked,
+    device_write_guard, encode_response, error_response,
     runtime_resources::{BackgroundIo, RuntimeResources},
-    send_encoded_response, send_response, DeviceWriteGate, SharedOutput,
+    DeviceWriteGate, ReadSessionEpoch, SharedOutput,
 };
 
 const MAX_ENTRIES: usize = 16;
+const MAX_STAMPS: usize = 256;
 const MAX_CACHED_BYTES: usize = 64 * 1024 * 1024;
 type Error = (&'static str, String);
 type Result<T> = std::result::Result<T, Error>;
@@ -189,19 +192,26 @@ struct Authority {
 
 struct Entry {
     grid: Arc<QuantizedStftGrid>,
-    audio_path: PathBuf,
-    file_identity: AnchoredWavStamp,
+    stamp: Stamp,
     unit: String,
     color_scale_db: Option<[f64; 2]>,
 }
 
 type Key = (String, String, u16);
 
+#[derive(Clone)]
+struct Stamp {
+    audio_path: PathBuf,
+    file_identity: AnchoredWavStamp,
+    journal: Option<AnchoredJournalStamp>,
+}
+
 #[derive(Default)]
 pub(crate) struct HistoricalStftCache {
     db_path: PathBuf,
     // Oldest first. With up to 16 entries a linear scan is sufficient.
     entries: VecDeque<(Key, Entry)>,
+    stamps: VecDeque<(Key, Stamp)>,
     bytes: usize,
 }
 
@@ -222,7 +232,21 @@ impl HistoricalStftCache {
         Some(entry)
     }
 
+    fn remember_stamp(&mut self, key: Key, stamp: Stamp) {
+        self.take_stamp(&key);
+        self.stamps.push_back((key, stamp));
+        while self.stamps.len() > MAX_STAMPS {
+            self.stamps.pop_front();
+        }
+    }
+
+    fn take_stamp(&mut self, key: &Key) -> Option<Stamp> {
+        let index = self.stamps.iter().position(|(old, _)| old == key)?;
+        self.stamps.remove(index).map(|(_, stamp)| stamp)
+    }
+
     fn insert(&mut self, key: Key, entry: Entry) {
+        self.remember_stamp(key.clone(), entry.stamp.clone());
         let bytes = entry.grid.data.capacity();
         while self.entries.len() >= MAX_ENTRIES || self.bytes + bytes > MAX_CACHED_BYTES {
             let (_, oldest) = self
@@ -233,6 +257,28 @@ impl HistoricalStftCache {
         }
         self.bytes += bytes;
         self.entries.push_back((key, entry));
+    }
+}
+
+enum StampState {
+    MissingAudio,
+    Changed,
+    Valid,
+}
+
+fn validate_stamp(stamp: &Stamp) -> Result<StampState> {
+    // Journal failures take precedence, as on the cold captured path. Only
+    // absence of the final WAV leaf may trigger the archived-audio fallback.
+    if let Some(journal) = &stamp.journal {
+        journal
+            .revalidate()
+            .map_err(|error| unavailable(error.to_string()))?;
+    }
+    match stamp.file_identity.revalidate(&stamp.audio_path) {
+        Err(error) if error.is_not_found() => Ok(StampState::MissingAudio),
+        Err(error) => Err(unavailable(error.to_string())),
+        Ok(false) => Ok(StampState::Changed),
+        Ok(true) => Ok(StampState::Valid),
     }
 }
 
@@ -254,35 +300,52 @@ pub(crate) fn read_with_cancellation(
         authority.attempt_id.clone(),
         request.source_channel,
     );
-    let mut warm = cache.take(&key);
-    if let Some(entry) = warm.as_ref() {
-        let identity = entry.file_identity.revalidate(&entry.audio_path);
+    let warm = cache.take(&key);
+    let remembered = cache.take_stamp(&key);
+    let warm = if let Some(stamp) = warm
+        .as_ref()
+        .map(|entry| &entry.stamp)
+        .or(remembered.as_ref())
+    {
+        let state = validate_stamp(stamp);
         check_cancelled(&cancelled)?;
-        match identity {
-            Err(error) if error.is_not_found() => return Ok(request.reply("audio_missing")),
-            Err(error) => return Err(unavailable(error.to_string())),
-            Ok(false) if request.check_only => return Ok(request.reply("stale")),
-            Ok(false) => warm = None,
-            Ok(true) if request.check_only => {
-                cache.insert(key, warm.expect("revalidated entry"));
+        match state? {
+            StampState::MissingAudio => return Ok(request.reply("audio_missing")),
+            StampState::Changed if request.check_only => return Ok(request.reply("stale")),
+            StampState::Changed => None,
+            StampState::Valid if request.check_only => {
+                if let Some(entry) = warm {
+                    cache.insert(key, entry);
+                } else {
+                    cache.remember_stamp(key, stamp.clone());
+                }
                 return Ok(request.reply("valid"));
             }
-            Ok(true) => {}
+            StampState::Valid => warm,
         }
-    }
+    } else if request.check_only {
+        let result = probe_audio(db_path, request, &authority, &cancelled);
+        if request.select(&conn, &cancelled)? != authority {
+            return Err(stale());
+        }
+        return match result {
+            Ok(()) => Ok(request.reply("stale")),
+            Err(StftAudioOpenError::AudioMissing(_)) => Ok(request.reply("audio_missing")),
+            Err(StftAudioOpenError::Other(error)) => Err(source_error(error)),
+        };
+    } else {
+        None
+    };
     let entry = match warm {
         Some(entry) => entry,
         None => {
             let result = reopen(db_path, request, &authority, &cancelled);
             check_cancelled(&cancelled)?;
-            // Avoid publishing even a missing/valid result for a superseded
-            // attempt if the selection changed during cold WAV verification.
-            if !matches!(result, Ok(Some(_))) && request.select(&conn, &cancelled)? != authority {
+            if result.is_err() && request.select(&conn, &cancelled)? != authority {
                 return Err(stale());
             }
             match result {
-                Ok(Some(entry)) => entry,
-                Ok(None) => return Ok(request.reply("valid")),
+                Ok(entry) => entry,
                 Err(StftAudioOpenError::AudioMissing(_)) => {
                     return Ok(request.reply("audio_missing"))
                 }
@@ -290,9 +353,10 @@ pub(crate) fn read_with_cancellation(
             }
         }
     };
-    let reply = entry
-        .grid
-        .encode_tile(request.col_offset, request.reply_budget, |tile| {
+    let reply = entry.grid.encode_tile_cancellable(
+        request.col_offset,
+        request.reply_budget,
+        |tile| {
             let mut payload = json!(tile);
             payload["encoding"] = json!("u8_zlib_b64");
             payload["unit"] = json!(entry.unit);
@@ -300,7 +364,9 @@ pub(crate) fn read_with_cancellation(
             let mut reply = request.reply("ready");
             reply["stft"] = payload;
             reply
-        });
+        },
+        &cancelled,
+    );
     check_cancelled(&cancelled)?;
     // The attempt can be superseded while WAV verification, FFT or encoding runs.
     if request.select(&conn, &cancelled)? != authority {
@@ -313,55 +379,73 @@ pub(crate) fn read_with_cancellation(
     })
 }
 
+fn probe_audio(
+    db_path: &Path,
+    request: &Request,
+    authority: &Authority,
+    cancelled: &(impl Fn() -> bool + Clone + Send + 'static),
+) -> std::result::Result<(), StftAudioOpenError> {
+    check_cancelled(cancelled)?;
+    let run_id = &request.selection.run_id;
+    let audio_id = &authority.audio_id;
+    match authority.ingress.as_str() {
+        "CAPTURED" => {
+            let audio = AnalysisStore::new(db_path).registered_audio(run_id, audio_id)?;
+            probe_analysis_capture(db_path, &audio, cancelled.clone())
+        }
+        "IMPORTED" => develop_import_analysis::probe_for_stft(db_path, run_id, audio_id, cancelled),
+        _ => Err(unavailable("所选运行没有受支持的原始音频").into()),
+    }
+}
+
 fn reopen(
     db_path: &Path,
     request: &Request,
     authority: &Authority,
     cancelled: &(impl Fn() -> bool + Clone + Send + 'static),
-) -> std::result::Result<Option<Entry>, StftAudioOpenError> {
+) -> std::result::Result<Entry, StftAudioOpenError> {
     let run_id = &request.selection.run_id;
     let audio_id = &authority.audio_id;
-    let ((audio_path, file_identity), (grid, color_scale_db)) = match authority.ingress.as_str() {
-        "CAPTURED" => {
-            let audio = AnalysisStore::new(db_path).registered_audio(run_id, audio_id)?;
-            let mut source = open_analysis_capture_typed(db_path, &audio, cancelled.clone())?;
-            if request.check_only {
-                return Ok(None);
-            }
-            let frozen = FrozenDevelopAnalysis::decode(
-                source.pcm_facts(),
-                source.config_json(),
-                source.calibration_json(),
-            )
-            .map_err(|error| unavailable(error.to_string()))?;
-            let stamp = source.wav_stamp()?;
-            let grid = source
-                .with_verified_pcm(cancelled, |pcm| {
-                    frozen.compute_verified_pcm_hd_stft(pcm, request.source_channel, cancelled)
-                })?
+    let ((audio_path, file_identity), journal, (grid, color_scale_db)) =
+        match authority.ingress.as_str() {
+            "CAPTURED" => {
+                let audio = AnalysisStore::new(db_path).registered_audio(run_id, audio_id)?;
+                let mut source = open_analysis_capture_typed(db_path, &audio, cancelled.clone())?;
+                let frozen = FrozenDevelopAnalysis::decode(
+                    source.pcm_facts(),
+                    source.config_json(),
+                    source.calibration_json(),
+                )
                 .map_err(|error| unavailable(error.to_string()))?;
-            (stamp, grid)
-        }
-        "IMPORTED" => {
-            let mut source =
-                develop_import_analysis::open_for_stft(db_path, run_id, audio_id, cancelled)?;
-            if request.check_only {
-                return Ok(None);
+                let stamp = source.wav_stamp()?;
+                let grid = source
+                    .with_verified_pcm(cancelled, |pcm| {
+                        frozen.compute_verified_pcm_hd_stft(pcm, request.source_channel, cancelled)
+                    })?
+                    .map_err(|error| unavailable(error.to_string()))?;
+                (stamp, Some(source.journal_stamp()), grid)
             }
-            (
-                source.wav_stamp()?,
-                source.compute_hd_stft(request.source_channel, cancelled)?,
-            )
-        }
-        _ => return Err(unavailable("所选运行没有受支持的原始音频").into()),
-    };
-    Ok(Some(Entry {
+            "IMPORTED" => {
+                let mut source =
+                    develop_import_analysis::open_for_stft(db_path, run_id, audio_id, cancelled)?;
+                (
+                    source.wav_stamp()?,
+                    None,
+                    source.compute_hd_stft(request.source_channel, cancelled)?,
+                )
+            }
+            _ => return Err(unavailable("所选运行没有受支持的原始音频").into()),
+        };
+    Ok(Entry {
         grid: Arc::new(grid),
-        audio_path,
-        file_identity,
+        stamp: Stamp {
+            audio_path,
+            file_identity,
+            journal,
+        },
         unit: "dB".into(),
         color_scale_db,
-    }))
+    })
 }
 
 fn check_cancelled(cancelled: &impl Fn() -> bool) -> Result<()> {
@@ -452,17 +536,27 @@ impl Worker {
         output: &SharedOutput,
         session: u64,
         session_gate: &Arc<Mutex<DeviceWriteGate>>,
+        read_epoch: &Arc<ReadSessionEpoch>,
         input_closed: &Arc<AtomicBool>,
         resources: &Arc<RuntimeResources>,
-    ) -> Result<Option<io::Result<()>>> {
+    ) -> Result<()> {
         match params.get("cancel") {
             Some(Value::Bool(true)) => {
-                let _guard = device_write_guard(session_gate, session)?;
-                self.cancel();
-                return Ok(Some(send_response(
-                    output,
-                    &json!({"id": id, "result": {"status": "cancelled"}}),
-                )));
+                {
+                    let _guard = device_write_guard(session_gate, session)?;
+                    self.cancel();
+                }
+                // Abandon work at admission, not after stdout drains. Queue
+                // the acknowledgment so it cannot block the RPC dispatcher.
+                let output = Arc::clone(output);
+                let read_epoch = Arc::clone(read_epoch);
+                let input_closed = Arc::clone(input_closed);
+                return self.submit(Box::new(move |_| {
+                    let reply = json!({"id": id, "result": {"status": "cancelled"}});
+                    let _ = publish_ordered(&output, id, &reply, || {
+                        check_session(&read_epoch, &input_closed, session)
+                    });
+                }));
             }
             None | Some(Value::Bool(false)) => {}
             _ => return Err(invalid("时频图取消开关无效")),
@@ -476,12 +570,12 @@ impl Worker {
             .ok_or_else(|| invalid("时频图请求编号过大"))?;
         let request = Request::parse(params, budget)?;
         let selection = {
-            // Order selection changes and tile publication under the same gate.
             let _guard = device_write_guard(session_gate, session)?;
             self.select(session, request.selection.clone())
         };
         let control = Arc::new(RequestControl {
             session_gate: Arc::clone(session_gate),
+            read_epoch: Arc::clone(read_epoch),
             session,
             input_closed: Arc::clone(input_closed),
             selection_gen: Arc::clone(&self.stft_selection_gen),
@@ -503,8 +597,7 @@ impl Worker {
                 *cache = Default::default();
             }
             let _ = control.publish(&output, id, result);
-        }))?;
-        Ok(None)
+        }))
     }
 
     pub(crate) fn shutdown(&mut self) {
@@ -518,6 +611,7 @@ impl Worker {
 
 struct RequestControl {
     session_gate: Arc<Mutex<DeviceWriteGate>>,
+    read_epoch: Arc<ReadSessionEpoch>,
     session: u64,
     input_closed: Arc<AtomicBool>,
     selection_gen: Arc<AtomicU64>,
@@ -528,12 +622,12 @@ struct RequestControl {
 
 impl RequestControl {
     fn revoked(&self) -> bool {
-        self.input_closed.load(Ordering::Acquire)
-            || read_session_revoked(&self.session_gate, self.session)
+        check_session(&self.read_epoch, &self.input_closed, self.session).is_err()
     }
 
     fn check(&self) -> Result<()> {
-        if self.revoked() || self.selection_gen.load(Ordering::Acquire) != self.selection {
+        check_session(&self.read_epoch, &self.input_closed, self.session)?;
+        if self.selection_gen.load(Ordering::Acquire) != self.selection {
             return Err(("CANCELLED", "历史时频图读取已取消".into()));
         }
         self.check_capture()
@@ -550,32 +644,50 @@ impl RequestControl {
     }
 
     fn publish(&self, output: &SharedOutput, id: Value, result: Result<Value>) -> io::Result<()> {
-        let response = match self.check().and(result) {
+        // Admission is protected only briefly. The gate must be dropped before
+        // touching the potentially backpressured stdout pipe.
+        let authorized = device_write_guard(&self.session_gate, self.session).map(drop);
+        let response = match authorized.and_then(|()| self.check()).and(result) {
             Ok(value) => json!({"id": id, "result": value}),
             Err((code, detail)) => error_response(id.clone(), code, detail),
         };
-        let encoded =
-            encode_response(&response, MAX_HD_STFT_WIRE_BYTES - 1).map_err(io::Error::other)?;
-        // Do not hold the session gate while serializing a large tile. Do
-        // hold it until the already-serialized reply has been published.
-        match device_write_guard(&self.session_gate, self.session) {
-            Ok(_guard) => {
-                if self.input_closed.load(Ordering::Acquire)
-                    || self.selection_gen.load(Ordering::Acquire) != self.selection
-                {
-                    return send_response(
-                        output,
-                        &error_response(id, "CANCELLED", "历史时频图读取已取消"),
-                    );
-                }
-                if let Err((code, detail)) = self.check_capture() {
-                    return send_response(output, &error_response(id, code, detail));
-                }
-                send_encoded_response(output, &encoded)
-            }
-            Err((code, detail)) => send_response(output, &error_response(id, code, detail)),
-        }
+        publish_ordered(output, id, &response, || self.check())
     }
+}
+
+fn check_session(epoch: &ReadSessionEpoch, input_closed: &AtomicBool, session: u64) -> Result<()> {
+    let observed = crate::read_session_epoch(epoch)?;
+    if input_closed.load(Ordering::Acquire) {
+        return Err(("SHUTTING_DOWN", "应用正在关闭".into()));
+    }
+    if observed != session {
+        return Err(("AUTH_SESSION_CHANGED", "登录会话已变化，请重新操作".into()));
+    }
+    Ok(())
+}
+
+fn publish_ordered(
+    output: &SharedOutput,
+    id: Value,
+    reply: &Value,
+    check: impl FnOnce() -> Result<()>,
+) -> io::Result<()> {
+    let limit = MAX_HD_STFT_WIRE_BYTES - 1;
+    let encoded = encode_response(reply, limit).map_err(io::Error::other)?;
+    let mut writer = output
+        .lock()
+        .map_err(|_| io::Error::other("stdout lock poisoned"))?;
+    // Recheck under the output lock immediately before writing. This is
+    // deliberately lock-free with respect to DeviceWriteGate.
+    let encoded = match check() {
+        Ok(()) => encoded,
+        Err((code, detail)) => {
+            encode_response(&error_response(id, code, detail), limit).map_err(io::Error::other)?
+        }
+    };
+    writer.write_all(&encoded)?;
+    writer.write_all(b"\n")?;
+    writer.flush()
 }
 
 #[cfg(test)]
@@ -944,6 +1056,91 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn captured_warm_cache_revalidates_the_journal_for_check_only_and_tiles() {
+        for check_only in [true, false] {
+            for replace in [true, false] {
+                let f = fixture(true, false, 8000, 0.5, false);
+                let mut cache = HistoricalStftCache::default();
+                let mut params = request(3);
+                fetch(&f, &params, &mut cache).unwrap();
+                let journal = f.journal.as_ref().unwrap();
+                if replace {
+                    let previous = journal.with_extension("old");
+                    fs::rename(journal, &previous).unwrap();
+                    fs::copy(previous, journal).unwrap();
+                } else {
+                    fs::remove_file(journal).unwrap();
+                }
+                params["check_only"] = json!(check_only);
+                assert_eq!(
+                    fetch(&f, &params, &mut cache).unwrap_err().0,
+                    "RUN_STFT_UNAVAILABLE"
+                );
+                assert!(cache.entries.is_empty() && cache.stamps.is_empty());
+                fs::remove_file(&f.wav).unwrap();
+                assert_eq!(
+                    fetch(&f, &params, &mut cache).unwrap_err().0,
+                    "RUN_STFT_UNAVAILABLE"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn check_only_never_affirms_unknown_or_evicted_identity() {
+        let f = fixture(false, false, 8000, 0.5, false);
+        let mut request = request(0);
+        request["check_only"] = json!(true);
+        assert_eq!(
+            fetch(&f, &request, &mut HistoricalStftCache::default()).unwrap()["status"],
+            "stale"
+        );
+
+        request["check_only"] = json!(false);
+        let mut cache = HistoricalStftCache::default();
+        fetch(&f, &request, &mut cache).unwrap();
+        let stamp = cache.entries.back().unwrap().1.stamp.clone();
+        for index in 100..105u16 {
+            cache.insert(
+                (RUN.into(), ATTEMPT.into(), index),
+                Entry {
+                    grid: Arc::new(QuantizedStftGrid {
+                        rows: 2049,
+                        total_cols: 8000,
+                        time_start_sec: 0.0,
+                        time_step_sec: 0.001,
+                        freq_start_hz: 0.0,
+                        freq_step_hz: 1.0,
+                        data_min_db: -80.0,
+                        data_max_db: 0.0,
+                        win_length: 4096,
+                        hop: 64,
+                        data: vec![127; 2049 * 8000],
+                    }),
+                    stamp: stamp.clone(),
+                    unit: "dB".into(),
+                    color_scale_db: None,
+                },
+            );
+        }
+        assert!(cache.entries.len() < MAX_ENTRIES);
+        assert!(!cache.entries.iter().any(|(key, _)| key.2 == 0));
+        request["check_only"] = json!(true);
+        assert_eq!(fetch(&f, &request, &mut cache).unwrap()["status"], "valid");
+        let (latest, _) = cache.stamps.back().unwrap();
+        assert_eq!(latest.2, 0);
+        fs::rename(&f.wav, f.wav.with_extension("old")).unwrap();
+        fs::copy(f.wav.with_extension("old"), &f.wav).unwrap();
+        assert_eq!(fetch(&f, &request, &mut cache).unwrap()["status"], "stale");
+        assert!(!cache.stamps.iter().any(|(key, _)| key.2 == 0));
+        fs::remove_file(&f.wav).unwrap();
+        assert_eq!(
+            fetch(&f, &request, &mut HistoricalStftCache::default()).unwrap()["status"],
+            "audio_missing"
+        );
+    }
+
+    #[test]
     fn rejects_bad_parameters_and_stale_revisions_before_using_cache() {
         let f = fixture(false, false, 8000, 0.5, false);
         let mut cache = HistoricalStftCache::default();
@@ -968,6 +1165,25 @@ pub(crate) mod tests {
             fetch(&f, &p, &mut cache).unwrap_err().0,
             "RUN_HISTORY_STALE"
         );
+    }
+
+    #[test]
+    fn cold_check_only_uses_custody_but_does_not_rehash_pcm() {
+        use std::io::{Seek, SeekFrom};
+        let f = fixture(false, false, 8000, 0.5, false);
+        let mut file = fs::OpenOptions::new().write(true).open(&f.wav).unwrap();
+        file.seek(SeekFrom::End(-2)).unwrap();
+        file.write_all(&[0, 0]).unwrap();
+        drop(file);
+        let mut cache = HistoricalStftCache::default();
+        assert_eq!(
+            fetch(&f, &request(0), &mut cache).unwrap_err().0,
+            "RUN_STFT_UNAVAILABLE"
+        );
+        let mut params = request(0);
+        params["check_only"] = json!(true);
+        assert_eq!(fetch(&f, &params, &mut cache).unwrap()["status"], "stale");
+        assert!(cache.stamps.is_empty());
     }
 
     #[test]
@@ -999,8 +1215,11 @@ pub(crate) mod tests {
                 key(index),
                 Entry {
                     grid: Arc::clone(grid),
-                    audio_path,
-                    file_identity,
+                    stamp: Stamp {
+                        audio_path,
+                        file_identity,
+                        journal: None,
+                    },
                     unit: "dB".to_owned(),
                     color_scale_db: None,
                 },
@@ -1023,9 +1242,108 @@ pub(crate) mod tests {
         assert_eq!(cache.entries.len(), 4);
         assert_eq!(cache.entries.front().unwrap().0, key(21));
         assert!(cache.bytes <= MAX_CACHED_BYTES);
+        for i in 25..(MAX_STAMPS + 4) as u16 {
+            insert(&mut cache, i, &small);
+        }
+        assert_eq!(cache.stamps.len(), MAX_STAMPS);
+        assert!(cache.stamps.iter().all(|(k, _)| k.2 != 1));
         cache.select_database(&f.db.with_extension("new.db"));
-        assert!(cache.entries.is_empty());
+        assert!(cache.entries.is_empty() && cache.stamps.is_empty());
         assert_eq!(cache.bytes, 0);
+    }
+
+    #[test]
+    fn blocked_tile_output_does_not_hold_the_device_write_gate_or_block_admission() {
+        use std::time::Duration;
+        struct Blocked(Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>);
+        impl io::Write for Blocked {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                if let Some((entered, release)) = self.0.take() {
+                    entered.send(()).map_err(io::Error::other)?;
+                    release
+                        .recv_timeout(Duration::from_secs(8))
+                        .map_err(io::Error::other)?;
+                }
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let (entered, writing) = mpsc::channel();
+        let (release, resume) = mpsc::channel();
+        let output = crate::shared_output(Blocked(Some((entered, resume))));
+        let gate = Arc::new(Mutex::new(DeviceWriteGate::new().unwrap()));
+        let read_epoch = gate.lock().unwrap().read_epoch.clone();
+        let mut worker = Worker::default();
+        let control = Arc::new(RequestControl {
+            session_gate: Arc::clone(&gate),
+            read_epoch: Arc::clone(&read_epoch),
+            session: 0,
+            input_closed: Arc::default(),
+            selection_gen: Arc::clone(&worker.stft_selection_gen),
+            selection: 0,
+            resources: Arc::default(),
+            capture_gen: 0,
+        });
+        let tile_control = Arc::clone(&control);
+        let tile_output = Arc::clone(&output);
+        worker
+            .submit(Box::new(move |_| {
+                tile_control
+                    .publish(
+                        &tile_output,
+                        json!(1),
+                        Ok(json!({"stft":"x".repeat(2 * 1024 * 1024)})),
+                    )
+                    .unwrap();
+            }))
+            .unwrap();
+        writing.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(
+            gate.try_lock().is_ok(),
+            "stdout backpressure must not hold DeviceWriteGate"
+        );
+        let (admitted, wait) = mpsc::channel();
+        let f = fixture(false, false, 8000, 0.5, false);
+        let admissions = thread::spawn(move || {
+            let mut switched = request(0);
+            switched["expected"]["latest_successful_attempt_id"] = json!(SAVE);
+            worker
+                .dispatch(
+                    json!(2),
+                    &switched,
+                    &f.db,
+                    &output,
+                    0,
+                    &gate,
+                    &read_epoch,
+                    &control.input_closed,
+                    &control.resources,
+                )
+                .unwrap();
+            assert_eq!(control.selection_gen.load(Ordering::Acquire), 1);
+            worker
+                .dispatch(
+                    json!(3),
+                    &json!({"cancel":true}),
+                    &f.db,
+                    &output,
+                    0,
+                    &gate,
+                    &read_epoch,
+                    &control.input_closed,
+                    &control.resources,
+                )
+                .unwrap();
+            assert_eq!(control.selection_gen.load(Ordering::Acquire), 2);
+            admitted.send(()).unwrap();
+            worker.shutdown();
+        });
+        let admission_state = wait.recv_timeout(Duration::from_secs(3));
+        release.send(()).unwrap();
+        admissions.join().unwrap();
+        admission_state.expect("selection switch and cancel must not wait for the pipe");
     }
 
     fn output() -> (SharedOutput, mpsc::Receiver<Value>) {
@@ -1048,12 +1366,38 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn ordered_output_checks_revocation_under_the_writer_lock() {
+        let (output, rx) = output();
+        let gate = Mutex::new(DeviceWriteGate::new().unwrap());
+        let epoch = gate.lock().unwrap().read_epoch.clone();
+        let input_closed = AtomicBool::new(false);
+        publish_ordered(
+            &output,
+            json!(1),
+            &json!({"id":1,"result":{"stft":"prepared"}}),
+            || {
+                assert!(matches!(
+                    output.try_lock(),
+                    Err(std::sync::TryLockError::WouldBlock)
+                ));
+                gate.lock().unwrap().revoke_session().unwrap();
+                check_session(&epoch, &input_closed, 0)
+            },
+        )
+        .unwrap();
+        let reply = rx.recv_timeout(std::time::Duration::from_secs(3)).unwrap();
+        assert_eq!(reply["error"]["code"], "AUTH_SESSION_CHANGED");
+        assert!(reply.get("result").is_none());
+    }
+
+    #[test]
     fn worker_keeps_sibling_channels_and_tiles_and_cancels_only_abandoned_selections() {
         use std::time::Duration;
         let f = fixture(false, false, 8000, 0.5, false);
         let (output, rx) = output();
         let mut worker = Worker::default();
         let gate = Arc::new(Mutex::new(DeviceWriteGate::new().unwrap()));
+        let read_epoch = gate.lock().unwrap().read_epoch.clone();
         let input = Arc::default();
         let resources = Arc::new(RuntimeResources::default());
         let dispatch = |worker: &mut Worker, id, request: &Value| {
@@ -1065,6 +1409,7 @@ pub(crate) mod tests {
                     &output,
                     0,
                     &gate,
+                    &read_epoch,
                     &input,
                     &resources,
                 )
@@ -1105,17 +1450,13 @@ pub(crate) mod tests {
 
         let hold = pause(&mut worker);
         dispatch(&mut worker, 6, &request(0));
-        dispatch(&mut worker, 7, &json!({"cancel":true}))
-            .unwrap()
-            .unwrap();
-        assert_eq!(next()["result"]["status"], "cancelled");
+        dispatch(&mut worker, 7, &json!({"cancel":true}));
         hold.send(()).unwrap();
         assert_eq!(next()["error"]["code"], "CANCELLED");
+        assert_eq!(next()["result"]["status"], "cancelled");
 
         gate.lock().unwrap().revoke_session().unwrap();
         worker.revoke_session();
-        fs::rename(&f.wav, f.wav.with_extension("bak")).unwrap();
-        fs::copy(f.wav.with_extension("bak"), &f.wav).unwrap();
         let mut check = request(0);
         check["check_only"] = json!(true);
         worker
@@ -1126,13 +1467,14 @@ pub(crate) mod tests {
                 &output,
                 1,
                 &gate,
+                &read_epoch,
                 &input,
                 &resources,
             )
             .unwrap();
-        // No old-session identity survived: this is a cold verified check,
-        // not a "stale" response against the replaced previous-session WAV.
-        assert_eq!(next()["result"]["status"], "valid");
+        // The original WAV is unchanged. Returning stale proves that the
+        // prior session's identity was cleared, not merely its grid.
+        assert_eq!(next()["result"]["status"], "stale");
         worker.shutdown();
     }
 
@@ -1142,8 +1484,11 @@ pub(crate) mod tests {
         use std::{sync::atomic::AtomicUsize, time::Duration};
         for logout in [false, true] {
             let f = fixture(false, true, 51_200, 2.0, true);
+            let session_gate = Arc::new(Mutex::new(DeviceWriteGate::new().unwrap()));
+            let read_epoch = session_gate.lock().unwrap().read_epoch.clone();
             let control = Arc::new(RequestControl {
-                session_gate: Arc::new(Mutex::new(DeviceWriteGate::new().unwrap())),
+                session_gate,
+                read_epoch,
                 session: 0,
                 input_closed: Arc::default(),
                 selection_gen: Arc::default(),
