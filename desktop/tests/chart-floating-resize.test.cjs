@@ -286,9 +286,9 @@ const legacy = { job_id: 'job', audio_data_id: 'audio', config_id: '7', phase: '
 const legacyReady = { ...legacy, stft_state: 'ready', stft: { 4: { unit: 'dB', color_scale_db: null, tile } } };
 const legacyStftCard = document => [...document.querySelectorAll('.legacy-card')].find(card => card.querySelector('h2').textContent.startsWith('时频图'));
 const legacyHeatmap = card => card.querySelector('canvas[aria-label^="时频图"]');
-function Legacy() {
+function Legacy({ dashboard } = {}) {
   const analysis = useRecordingAnalysis({ enabled: true, jobId: legacy.job_id, audioId: legacy.audio_data_id, configId: legacy.config_id });
-  return h(AnalysisDashboard, { analysis, judgment: { label: 'OK', source: 'auto' }, judgmentPending: false });
+  return h(AnalysisDashboard, { analysis, dashboard, judgment: { label: 'OK', source: 'auto' }, judgmentPending: false });
 }
 
 test('floating an expanded legacy score card keeps the measured, unclamped slot across consecutive drags', async () => mount(async ({ window, document, render }) => {
@@ -305,7 +305,7 @@ test('floating an expanded legacy score card keeps the measured, unclamped slot 
   const sibling = document.querySelector('canvas[aria-label^="声压级"]');
   for (const edge of ['n', 'e']) {
     await dragCard(window, card, edge);
-    assert.deepEqual([slot().style.minWidth, slot().style.minHeight], ['265px', '620px']);
+    assert.deepEqual([slot().style.minWidth, slot().style.minHeight], ['', '620px']);
     assert.strictEqual(document.querySelector('canvas[aria-label^="声压级"]'), sibling);
   }
   await click([...card.querySelectorAll('button')].find(button => button.textContent === '还原'));
@@ -373,4 +373,68 @@ test('retrying a failed legacy STFT poll leaves completed judgment and sibling c
   await until(() => raster.some(([canvas, cols, rows]) => canvas === legacyHeatmap(card) && cols === 3 && rows === 2));
   assert.equal(card.querySelector('.stft-loading-box, [role="alert"]'), null);
   kept();
+}));
+
+test('retrying a truncated legacy HD tile leaves healthy STFT, sibling plots and judgment mounted', async () => mount(async ({ window, document, render, raster }) => {
+  const presentation = {
+    layout: { version: 1, rows: 2, columns: 2, panels: [
+      { id: 'summary', type: 'result_summary', channel: 'none' },
+      { id: 'sound-hd', type: 'stft', channel: 'primary_acoustic' },
+      { id: 'vibration-hd', type: 'vibration_stft', channel: 'vibration' },
+      { id: 'spl', type: 'spl', channel: 'primary_acoustic' },
+    ].map((entry, i) => ({ ...entry, row: Math.floor(i / 2), column: i % 2, row_span: 1, column_span: 1 })) },
+    channels: [{ source_channel: 4, kind: 'acoustic' }, { source_channel: 7, kind: 'vibration' }],
+  };
+  const healthy = legacyReady.stft[4];
+  const complete = { ...legacyReady, result: { ...legacyReady.result, channels: [
+    ...legacyReady.result.channels, { source_channel: 7, role: 'vibration' },
+  ] } };
+  const truncated = Buffer.from(tile.levels_u8_zlib_b64, 'base64').subarray(0, -3).toString('base64');
+  const malformed = { ...healthy, tile: { ...tile, levels_u8_zlib_b64: truncated } };
+  const failedRetry = deferred(), repaired = deferred();
+  let calls = 0;
+  window.backend = { invoke: async (method, params) => {
+    assert.equal(method, 'test.analysis_status');
+    assert.deepEqual(params, { job_id: legacy.job_id });
+    if (++calls === 1) return { ...complete, stft: { 4: malformed, 7: healthy } };
+    if (calls === 2) {
+      await failedRetry.promise;
+      throw new Error('暂时无法读取时频图');
+    }
+    await repaired.promise;
+    return { ...complete, stft: { 4: healthy, 7: malformed } };
+  } };
+  await render(h(Legacy, { dashboard: presentation }));
+  const failed = document.querySelector(panel('sound-hd'));
+  const healthyCard = document.querySelector(panel('vibration-hd'));
+  const alert = () => failed.querySelector('[role="alert"]');
+  await until(() => alert() && healthyCard.querySelector('canvas'));
+  const healthyCanvas = healthyCard.querySelector('canvas');
+  const otherCanvas = document.querySelector(`${panel('spl')} canvas`);
+  const judgment = document.querySelector(`${panel('summary')} .label-badge`);
+  assert.ok(otherCanvas && judgment);
+  const unchanged = () => {
+    assert.equal(healthyCard.querySelector('canvas') === healthyCanvas, true);
+    assert.equal(document.querySelector(`${panel('spl')} canvas`) === otherCanvas, true);
+    assert.equal(document.querySelector(`${panel('summary')} .label-badge`) === judgment, true);
+    assert.equal(judgment.textContent, '自动合格（OK）');
+  };
+  const retry = async () => {
+    const button = alert()?.querySelector('button');
+    assert.equal(button?.textContent, '重试');
+    await click(button);
+    assert.ok(failed.querySelector('.stft-loading-box'));
+    unchanged();
+  };
+  await retry();
+  assert.equal(calls, 2);
+  await act(async () => failedRetry.resolve());
+  assert.match(alert()?.textContent, /暂时无法读取时频图/);
+  unchanged();
+  await retry();
+  assert.equal(calls, 3);
+  await act(async () => repaired.resolve());
+  await until(() => raster.some(([canvas, cols, rows]) => canvas === legacyHeatmap(failed) && cols === 3 && rows === 2));
+  assert.equal(alert(), null);
+  unchanged();
 }));

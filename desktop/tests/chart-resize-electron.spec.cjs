@@ -120,8 +120,8 @@ test('scrolled custom grid floats in all eight directions without moving anchore
           top: rect.top - parent.top, right: parent.right - rect.right };
       })).toEqual({ parent: true, parentPosition: 'relative', top: 6, right: 10 });
     };
-    const drag = async edge => {
-      const handle = card.locator(`[data-edge="${edge}"]`);
+    const drag = async (edge, target = card) => {
+      const handle = target.locator(`[data-edge="${edge}"]`);
       const hit = await box(handle);
       const x = hit.left + hit.width / 2, y = hit.top + hit.height / 2;
       expect(await handle.evaluate((el, [x, y]) => document.elementFromPoint(x, y) === el, [x, y])).toBe(true);
@@ -130,7 +130,7 @@ test('scrolled custom grid floats in all eight directions without moving anchore
       await page.mouse.move(edge.includes('w') ? -100 : edge.includes('e') ? 1350 : x,
         edge.includes('n') ? -100 : edge.includes('s') ? 850 : y, { steps: 5 });
       await page.mouse.up();
-      await expect(card).toHaveAttribute('data-floating', 'true');
+      await expect(target).toHaveAttribute('data-floating', 'true');
     };
     const assertContained = async () => {
       const [b, floating] = await Promise.all([box(boundary), box(card)]);
@@ -188,6 +188,19 @@ test('scrolled custom grid floats in all eight directions without moving anchore
     await expect(placeholder).toHaveCount(0);
     await expect(card).not.toHaveAttribute('data-floating', 'true');
     await expect.poll(async () => (await stftMethods()).some(call => call.run_id === otherRun)).toBe(true);
+
+    const rightmost = grid.locator('[data-dashboard-panel="vibration_frequency_stability"]');
+    const noHorizontalOverflow = () => boundary.evaluate(el => el.scrollWidth <= el.clientWidth);
+    await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setContentSize(1200, 620));
+    await expect.poll(() => page.evaluate(() => innerWidth)).toBe(1200);
+    await boundary.evaluate(el => { el.scrollTop = 160; });
+    expect(await noHorizontalOverflow()).toBe(true);
+    await drag('e', rightmost);
+    await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setContentSize(1000, 620));
+    await expect.poll(() => page.evaluate(() => innerWidth)).toBe(1000);
+    await expect(rightmost).toHaveAttribute('data-floating', 'true');
+    await expect.poll(noHorizontalOverflow).toBe(true);
+
     const countCancels = async () => (await stftMethods()).filter(call => call.cancel).length;
     const cancels = await countCancels();
     await page.getByRole('navigation', { name: '主导航' }).getByRole('button', { name: '数据管理', exact: true }).click();

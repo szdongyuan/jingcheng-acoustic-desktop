@@ -93,7 +93,7 @@ function AnalysisCard({ title, children, action, panel, laneLabel, emptyLabel = 
   const resetKey = useContext(ChartResetKey);
   const cardRef = useRef<HTMLElement>(null);
   const drag = useRef<{ handle: HTMLSpanElement; id: number; x: number; y: number; edge: ResizeEdge; rect: FloatingRect } | null>(null);
-  const [floating, setFloating] = useState<{ rect: FloatingRect; slot: { minWidth: number; minHeight: number } } | null>(null);
+  const [floating, setFloating] = useState<{ rect: FloatingRect; slotHeight: number } | null>(null);
   const boundary = useCallback(() => {
     const card = cardRef.current!;
     return sharedBoundary?.current ?? card.closest<HTMLElement>('.historical-dashboard-stage') ?? card.parentElement!;
@@ -149,7 +149,7 @@ function AnalysisCard({ title, children, action, panel, laneLabel, emptyLabel = 
       owner.current = { card: cardRef, restore };
     }
     drag.current = { handle, id: event.pointerId, x: event.clientX, y: event.clientY, edge, rect };
-    setFloating({ rect, slot: floating?.slot ?? { minWidth: measured.width, minHeight: measured.height } });
+    setFloating({ rect, slotHeight: floating?.slotHeight ?? measured.height });
   }
   function moveResize(event: PointerEvent<HTMLSpanElement>) {
     const active = drag.current;
@@ -164,7 +164,7 @@ function AnalysisCard({ title, children, action, panel, laneLabel, emptyLabel = 
   const position = panel && { gridRow: `${panel.row + 1} / span ${panel.row_span}`, gridColumn: `${panel.column + 1} / span ${panel.column_span}` };
   const rect = floating?.rect;
   return <>
-    {floating && <div className="chart-card-placeholder" style={{ ...position, ...floating.slot }} aria-hidden="true" />}
+    {floating && <div className="chart-card-placeholder" style={{ ...position, minHeight: floating.slotHeight }} aria-hidden="true" />}
     <section ref={cardRef} className="panel legacy-card analysis-card" data-floating={floating ? 'true' : undefined}
       style={rect ? { ...rect, paddingInline: Math.min(12, rect.width / 2), paddingBlock: Math.min(10, rect.height / 2) } : position}
       data-dashboard-panel={panel?.id} data-dashboard-type={panel?.type}>
@@ -570,8 +570,9 @@ async function readPartialAnalysisStatus(jobId: string, requestId: string) {
   return reply.value;
 }
 
-type RecordingStft = { status: 'loading' } | { status: 'error'; message: string; onRetry?: () => void }
-  | { status: 'ready'; channels: ReadonlyMap<number, TimeFrequency | Error> };
+type RecordingStftLane = TimeFrequency | Error | 'loading';
+type DecodedRecordingStft = { status: 'ready'; channels: ReadonlyMap<number, RecordingStftLane>; retryLane(source: number): void };
+type RecordingStft = { status: 'loading' } | { status: 'error'; message: string; onRetry?: () => void } | DecodedRecordingStft;
 
 export function useRecordingAnalysis({ enabled, jobId, audioId, configId, partial }: {
   enabled: boolean; jobId: string | null; audioId: string | null; configId: string | undefined;
@@ -592,16 +593,42 @@ export function useRecordingAnalysis({ enabled, jobId, audioId, configId, partia
     const expected = { key, jobId, audioId, configId, requestId: partialRequestId };
     let active = true;
     let timer: number | undefined;
-    let decodedStft: RecordingStft | undefined;
+    let decodedStft: DecodedRecordingStft | undefined;
     const publish = (state: AnalysisState, current: CurrentTrace | null = null, ai: RecordingAi | null = null, stft?: RecordingStft) => {
       if (active) setSnapshot({ key: expected.key, state, current, ai, stft });
     };
     const pollAgain = () => { if (active) timer = window.setTimeout(readStatus, 400); };
+    const readRawStatus = async () => dictionary(await (expected.requestId
+      ? readPartialAnalysisStatus(expected.jobId, expected.requestId)
+      : invoke('test.analysis_status', { job_id: expected.jobId })));
+
+    async function retryLane(source: number) {
+      if (!active || !(decodedStft?.channels.get(source) instanceof Error)) return;
+      function publishLane(value: RecordingStftLane) {
+        // Merge into the latest decoded lanes; other cards may finish retrying in the meantime.
+        const previous = decodedStft!;
+        const stft = { ...previous, channels: new Map(previous.channels).set(source, value) };
+        decodedStft = stft;
+        setSnapshot(snapshot => snapshot?.key === expected.key && snapshot.stft?.status === 'ready' ? { ...snapshot, stft } : snapshot);
+      }
+      publishLane('loading');
+      try {
+        const raw = await readRawStatus();
+        if (!active) return;
+        if (raw?.job_id !== expected.jobId || raw.config_id !== expected.configId || raw.audio_data_id !== expected.audioId) {
+          throw new Error('时频图回执与本次录音不符。');
+        }
+        const stft = raw.phase === 'complete' ? await decodeLegacyAnalysisStft(raw, source) : null;
+        if (!stft) throw new Error('本次录音的通道时频图尚不可用。');
+        if (active) publishLane(stft);
+      } catch (error) {
+        if (active) publishLane(new Error(errorMessage(error)));
+      }
+    }
+
     async function readStatus() {
       try {
-        const raw = dictionary(await (expected.requestId
-          ? readPartialAnalysisStatus(expected.jobId, expected.requestId)
-          : invoke('test.analysis_status', { job_id: expected.jobId })));
+        const raw = await readRawStatus();
         if (!active) return;
         if (!raw || raw.job_id !== expected.jobId || typeof raw.config_id !== 'string'
           || (expected.requestId ? raw.request_id !== expected.requestId || raw.config_id !== expected.configId
@@ -641,7 +668,7 @@ export function useRecordingAnalysis({ enabled, jobId, audioId, configId, partia
                 }
                 if (!active) return;
               }
-              decodedStft = { status: 'ready', channels };
+              decodedStft = { status: 'ready', channels, retryLane };
             }
             const stft = expected.requestId ? undefined : raw.stft_state === 'loading' ? { status: 'loading' } as const
               : raw.stft_state === 'ready' ? decodedStft : raw.stft_state === 'error' ? { status: 'error', message: '未能生成本次录音的时频图。' } as const : undefined;
@@ -907,13 +934,18 @@ export function AnalysisDashboard({ analysis, judgment, judgmentPending, importe
   const rangeControl = imported && canShowRange ? <ImportedTimeFrequency key={`${key}:${channel?.source ?? 'range'}`}
     review={imported} wavChannel={channel?.source} windowStft={channel?.stft} current={current} showPlot={!configured || !!brushPanel} /> : null;
   const recordingStft = imported ? undefined : analysis.stft;
-  const stftLoading = recordingStft?.status === 'loading';
+  const stftLoading = (lane?: ChannelAnalysis) => recordingStft?.status === 'loading'
+    || (lane !== undefined && recordingStft?.status === 'ready' && recordingStft.channels.get(lane.source) === 'loading');
   function timeFrequency(lane: ChannelAnalysis | undefined, meter: CurrentTrace | null, viewportKey: string) {
-    if (stftLoading) return <StftLoading />;
+    if (recordingStft?.status === 'loading') return <StftLoading />;
     if (recordingStft?.status === 'error') return <StftError message={recordingStft.message} onRetry={recordingStft.onRetry} />;
-    const hd = lane && recordingStft?.status === 'ready' ? recordingStft.channels.get(lane.source) : undefined;
-    if (hd instanceof Error) return <StftError message={hd.message} />;
-    const stft = hd ?? lane?.stft;
+    let stft = lane?.stft;
+    if (lane && recordingStft?.status === 'ready') {
+      const hd = recordingStft.channels.get(lane.source);
+      if (hd === 'loading') return <StftLoading />;
+      if (hd instanceof Error) return <StftError message={hd.message} onRetry={() => recordingStft.retryLane(lane.source)} />;
+      stft = hd ?? stft;
+    }
     return stft || meter
       ? <RecordingTimeFrequency stft={stft} current={meter} viewportKey={viewportKey} label={imported ? '分析区间时频图' : undefined} />
       : null;
@@ -1013,14 +1045,14 @@ export function AnalysisDashboard({ analysis, judgment, judgmentPending, importe
     else if (panel.type === 'loudness') content = loudnessPlot(displayed, viewportKey);
     else if (panel.type === 'vibration_frequency_stability') content = vibrationFrequencyPlot(displayed?.vibration, viewportKey);
     else if (panel.type === 'vibration_pulse') content = vibrationPulsePlot(displayed?.vibration, viewportKey);
-    return <AnalysisCard key={panel.id} title={title} action={metricPillsAction(livePanelMetricPills(panel.type, displayed), isTimeFrequencyPanel(panel) && stftLoading)} {...position}>{content}</AnalysisCard>;
+    return <AnalysisCard key={panel.id} title={title} action={metricPillsAction(livePanelMetricPills(panel.type, displayed), isTimeFrequencyPanel(panel) && stftLoading(displayed))} {...position}>{content}</AnalysisCard>;
   }} />
   </ChartResetKey.Provider>;
 
   const stftBody = rangeControl ?? timeFrequency(channel, current, selectedViewport);
   return <ChartResetKey.Provider value={chartResetKey}><ChartGrid>
     <AnalysisCard title="检测结果" action={recordReviewAction}>{summary}</AnalysisCard>
-    <AnalysisCard title={timeFrequencyTitle} action={metricPillsAction(stftScoreMetrics(channel?.stftScore?.summary), stftLoading)}>
+    <AnalysisCard title={timeFrequencyTitle} action={metricPillsAction(stftScoreMetrics(channel?.stftScore?.summary), stftLoading(channel))}>
       {(stftBody || channel?.stftScore) && <>
         {stftBody}
         {channel?.stftScore && <StftScorePlot score={channel.stftScore} viewportKey={selectedViewport} />}
