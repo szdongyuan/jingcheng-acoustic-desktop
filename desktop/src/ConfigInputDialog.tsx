@@ -97,7 +97,7 @@ export function readInputStatus(value: unknown, configId: string, develop: boole
 export function inputDraftFrom(fields: InputFields, develop: boolean): InputDraft {
   return {
     ...fields,
-    selected_channels: develop || (fields.hardware_id !== null && fields.selected_channels.length <= 2) ? fields.selected_channels : [],
+    selected_channels: develop || fields.hardware_id !== null ? fields.selected_channels : [],
     monitor_gain_db: String(fields.monitor_gain_db),
     clear_incompatible_golden: false,
   };
@@ -168,6 +168,9 @@ export function ConfigInputFields({ snapshot, draft, develop, editing, onDraft, 
   inline?: boolean;
 }) {
   const { device, channels, hasChannel, incompatible, oversized, orphaned } = inputSelection(snapshot, draft, develop);
+  // Keep the saved Legacy selection for filter-only saves, but start the two-slot editor empty.
+  const visibleChannels = !develop && channels.length > 2 ? [] : channels;
+  const [firstChannel, secondChannel] = visibleChannels;
   const missingDevice = draft.hardware_id !== null && !device;
 
   function chooseDevice(value: string) {
@@ -184,8 +187,8 @@ export function ConfigInputFields({ snapshot, draft, develop, editing, onDraft, 
 
   function chooseChannel(position: 0 | 1, index: number | null) {
     if (oversized) return;
-    const first = position === 0 ? index : channels[0] ?? null;
-    const second = position === 1 ? index : channels[1] ?? null;
+    const first = position === 0 ? index : firstChannel ?? null;
+    const second = position === 1 ? index : secondChannel ?? null;
     changeChannels(first === null ? [] : second === null ? [first] : [first, second]);
   }
 
@@ -242,12 +245,12 @@ export function ConfigInputFields({ snapshot, draft, develop, editing, onDraft, 
         </div>}
       </> : <div className="config-input-grid">
         <label><span id="config-input-channel-first">录音通道 1</span><select aria-labelledby="config-input-channel-first"
-          value={channels[0] ?? ''} disabled={!editing || oversized} onChange={event => chooseChannel(0, selectedIndex(event.target.value))}>
-          <option value="">请选择</option>{channelOptions(channels[0], channels[1])}
+          value={firstChannel ?? ''} disabled={!editing || oversized} onChange={event => chooseChannel(0, selectedIndex(event.target.value))}>
+          <option value="">请选择</option>{channelOptions(firstChannel, secondChannel)}
         </select></label>
         <label><span id="config-input-channel-second">录音通道 2（可选）</span><select aria-labelledby="config-input-channel-second"
-          value={channels[1] ?? ''} disabled={!editing || oversized || channels.length === 0} onChange={event => chooseChannel(1, selectedIndex(event.target.value))}>
-          <option value="">不录制第 2 路</option>{channelOptions(channels[1], channels[0])}
+          value={secondChannel ?? ''} disabled={!editing || oversized || firstChannel === undefined} onChange={event => chooseChannel(1, selectedIndex(event.target.value))}>
+          <option value="">不录制第 2 路</option>{channelOptions(secondChannel, firstChannel)}
         </select></label>
       </div>}
       {!inline && channels.length === 2 && <button type="button" className="secondary" disabled={!editing}
@@ -255,15 +258,15 @@ export function ConfigInputFields({ snapshot, draft, develop, editing, onDraft, 
       {inline && channels.some(index => !hasChannel(index)) && <p className="hardware-warning">已保存的录音顺序包含当前硬件没有的通道。</p>}
       {inline && !oversized && channels.some(index => !hasChannel(index)) &&
         <button type="button" className="secondary" disabled={!editing} onClick={() => changeChannels(channels.filter(hasChannel))}>移除不可用的录音通道</button>}
-      {device.channels.some(channel => channels.includes(channel.index) && !channel.calibration_valid) &&
+      {device.channels.some(channel => visibleChannels.includes(channel.index) && !channel.calibration_valid) &&
         <p className="hardware-warning">所选通道的校准数据需要在硬件管理中检查。</p>}
       <div className="config-input-grid">
         <label>振动视图通道<select value={draft.vibration_view_channel_index ?? ''} disabled={!editing}
           onChange={event => onDraft({ ...draft, vibration_view_channel_index: selectedIndex(event.target.value) })}>
           <option value="">未指定</option>
-          {draft.vibration_view_channel_index !== null && !channels.includes(draft.vibration_view_channel_index) &&
+          {draft.vibration_view_channel_index !== null && !visibleChannels.includes(draft.vibration_view_channel_index) &&
             <option value={draft.vibration_view_channel_index} disabled>{channelLabel(draft.vibration_view_channel_index)}（未选为录音通道）</option>}
-          {[...new Set(channels)].filter(index => !inline || hasChannel(index)).map(index =>
+          {[...new Set(visibleChannels)].filter(index => !inline || hasChannel(index)).map(index =>
             <option key={index} value={index}>{inline ? `输入${index + 1}` : channelLabel(index)}</option>)}
         </select></label>
         <label>监听通道<select value={draft.monitor_channel_index ?? ''} disabled={!editing}

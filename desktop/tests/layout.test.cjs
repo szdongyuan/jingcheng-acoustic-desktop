@@ -3499,6 +3499,60 @@ test('legacy capture high-pass saves OFF and ON with unchanged channels after th
   });
 });
 
+test('legacy capture high-pass preserves three saved channels until the user reselects recording channels', async () => {
+  const current = { ...originalInput, selected_channels: [0, 1, 3], vibration_view_channel_index: 3 };
+  const [device] = inputConfigStatus().devices;
+  const devices = [{ ...device, channel_count: 4, channels: [...device.channels, { index: 3, calibration_valid: true }] }];
+  const writes = [];
+  let saved = current;
+  const backend = inputConfigFixture(async (method, params) => {
+    if (method === 'config.input_status') return { ok: true, value: inputConfigStatus({ current: saved, devices, revision: `rev-${writes.length}` }) };
+    assert.equal(method, 'config.update_input');
+    writes.push(params);
+    saved = params.input;
+    return { ok: true, value: { config_id: '7', changed: true, warnings: [] } };
+  });
+  await withMountedPage(inputConfigPage(), backend, async (document, window) => {
+    const click = element => React.act(async () => element.click());
+    const open = async () => {
+      await click(goldenButton(document, '录音输入'));
+      return document.querySelector('.config-input-modal');
+    };
+    const first = '录音通道 1';
+    const second = '录音通道 2（可选）';
+    let dialog = await open();
+    const save = () => goldenButton(dialog, '保存');
+    const highpass = assertCaptureHighpassControl(dialog, ['未指定', '通道 4（未选为录音通道）']);
+    assert.equal(inputControl(dialog, first).value, '');
+    assert.equal(inputControl(dialog, first).disabled, false);
+    assert.equal(inputControl(dialog, second).value, '');
+    assert.equal(inputControl(dialog, second).disabled, true);
+    assert.equal(save().disabled, true);
+    await click(highpass);
+    assert.equal(save().disabled, false, 'a filter-only change can save the untouched three-channel selection');
+    await click(save());
+    const preserved = { ...current, capture_highpass_20hz_enabled: false, clear_incompatible_golden: false };
+    assert.deepEqual(writes, [{ config_id: '7', revision: 'rev-0', input: preserved }]);
+
+    dialog = await open();
+    await click(inputControl(dialog, captureHighpassLabel));
+    await changeInputSelect(dialog, window, first, '0');
+    assert.equal(inputControl(dialog, first).value, '0');
+    assert.equal(inputControl(dialog, second).value, '', 'reselection does not inherit the saved second channel');
+    assert.equal(inputControl(dialog, second).disabled, false);
+    assert.equal(save().disabled, false);
+    await changeInputSelect(dialog, window, first, '');
+    assert.equal(save().disabled, true, 'a channel edit with no recording channels cannot be saved');
+    await changeInputSelect(dialog, window, first, '0');
+    await changeInputSelect(dialog, window, second, '3');
+    assert.equal(save().disabled, false);
+    await click(save());
+    assert.deepEqual(writes[1], { config_id: '7', revision: 'rev-1', input: {
+      ...preserved, selected_channels: [0, 3], vibration_view_channel_index: null, capture_highpass_20hz_enabled: true,
+    } });
+  });
+});
+
 test('recording input saves physical channel order, preserves the follow-first monitor choice, and confirms incompatible golden bindings', async () => {
   const writes = [];
   const backend = inputConfigFixture(async (method, params) => {
