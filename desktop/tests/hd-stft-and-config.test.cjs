@@ -1,4 +1,5 @@
 const assert = require('node:assert/strict');
+const { randomFillSync } = require('node:crypto');
 const { realpathSync } = require('node:fs');
 const path = require('node:path');
 const { after, before, test } = require('node:test');
@@ -175,6 +176,63 @@ test('bounded zlib decoding enforces exact length in both web-stream and Node fa
       await assert.rejects(decode(Buffer.concat([zlib, Buffer.from([0])]).toString('base64'), 3));
     }
   } finally { globalThis.DecompressionStream = ds; }
+});
+
+test('web inflation stops feeding compressed input at the first oversized output chunk', { timeout: 3000 }, async () => {
+  const expected = 256;
+  const zeros = 4 * 1024 * 1024;
+  // Keep a compressible prefix, but make the full wire payload larger than Node's native write buffer.
+  const payload = Buffer.alloc(zeros + 256 * 1024);
+  randomFillSync(payload.subarray(zeros));
+  const compressed = deflateSync(payload);
+  const NativeDecompressionStream = globalThis.DecompressionStream;
+  const inputChunks = [], outputChunks = [];
+  let inputAtOverflow, cancelled = false;
+  globalThis.DecompressionStream = class extends NativeDecompressionStream {
+    constructor(format) {
+      super(format);
+      const writer = super.writable.getWriter();
+      Object.defineProperty(this, 'writable', { value: new WritableStream({
+        write(chunk) { inputChunks.push(chunk.byteLength); return writer.write(chunk); },
+        close() { return writer.close(); },
+        abort(reason) { return writer.abort(reason); },
+      }) });
+      const output = super.readable;
+      const nativeGetReader = output.getReader.bind(output);
+      output.getReader = () => {
+        const reader = nativeGetReader();
+        const read = reader.read.bind(reader);
+        const cancel = reader.cancel.bind(reader);
+        reader.read = async () => {
+          const result = await read();
+          if (!result.done) {
+            outputChunks.push(result.value.byteLength);
+            if (inputAtOverflow === undefined && outputChunks.reduce((sum, size) => sum + size, 0) > expected) {
+              inputAtOverflow = inputChunks.reduce((sum, size) => sum + size, 0);
+            }
+          }
+          return result;
+        };
+        reader.cancel = reason => { cancelled = true; return cancel(reason); };
+        return reader;
+      };
+    }
+  };
+  try {
+    await assert.rejects(analysisData.decodeZlibBase64Bounded(compressed.toString('base64'), expected), /超过预期长度/);
+    assert.ok(cancelled, 'the decoder cancels before rejecting');
+    await tick();
+    const fed = inputChunks.reduce((sum, size) => sum + size, 0);
+    const largestWrite = Math.max(...inputChunks);
+    assert.ok(inputChunks.length > 0 && largestWrite <= 4096, `oversized input write: ${largestWrite} bytes`);
+    assert.ok(inputChunks[0] < deflateSync(payload.subarray(0, zeros)).length, 'a tiny output budget must split even the highly compressed prefix');
+    assert.ok(fed < compressed.byteLength, `fed all ${fed} compressed bytes`);
+    assert.ok(fed - inputAtOverflow <= largestWrite, `fed another ${fed - inputAtOverflow} bytes after detecting overflow`);
+    assert.ok(outputChunks.reduce((sum, size) => sum + size, 0) > expected);
+    assert.ok(outputChunks.slice(0, -1).reduce((sum, size) => sum + size, 0) <= expected, 'no reads after the first overflow');
+  } finally {
+    globalThis.DecompressionStream = NativeDecompressionStream;
+  }
 });
 
 test('historical and legacy decoders enforce the exact envelopes, dimensions, and offsets', async () => {
@@ -464,6 +522,37 @@ test('authoritative SPL and loudness fields produce their own primary and second
   assert.deepEqual(pills['loudness-0'], [scalar('全窗口'), scalar('均 1.2 / 峰 3.3 sone')]);
   assert.deepEqual(pills['spl-1'], [failure('仅检测到两段')]);
   assert.deepEqual(pills['loudness-1'], [failure('仅检测到两段')]);
+});
+
+test('archived CH2 nested steady scope takes precedence and uses only CH2 segment readings', () => {
+  const scope = { status: 'ok', aggregation_mode: 'separate_segments', failure_reason: null, segments: [
+    { segment_index: 3, start_sec: 1.5, end_sec: 2.7, status: 'ok' },
+    { segment_index: 4, start_sec: 3, end_sec: 4.2, status: 'ng' },
+  ] };
+  const spl = { times_sec: [1.5, 3], values_db: [48, 51], steady_segment: scope };
+  const loudness = { times_sec: [1.5, 3], values: [3.7, 6.2], unit: 'sone', steady_segment: scope };
+  const rows = [['spl_average_segment3', 48], ['spl_average_segment4', 51],
+    ['loudness_average_segment3', 3.7], ['loudness_average_segment4', 6.2]].flatMap(([item_key, actual_value]) => [
+    { item_key, channel_label: 'CH1', actual_value: 99 }, { item_key, channel_label: 'CH2', actual_value },
+  ]);
+  const summary = { rows, steady_segment_channel_label: 'CH1', steady_segment: {
+    enabled: false, status: 'disabled', aggregation_mode: 'max_of_segments', duration_sec: 1.2,
+    start_offset_min_sec: 0.4, start_offset_max_sec: 0.6, failure_reason: null, detected_segment_count: null,
+    segment3: null, segment4: null,
+  } };
+  const archived = dashboard({ 1: { spl, loudness } }, summary);
+  archived.frozen_config.selected_channels = [0, 1];
+  const lane = type => parseDashboard(archived, selection).panels.find(p => p.channel === 1 && p.panel.type === type);
+  assert.deepEqual(lane('spl').metricPills, [ok('第3/4段分判'), scalar('3段 48.0 / 4段 51.0 dB')]);
+  assert.deepEqual(lane('loudness').metricPills, [ok('第3/4段分判'), scalar('3段 3.7 / 4段 6.2 sone')]);
+
+  summary.steady_segment_failures = [{ channel_label: 'CH2', reason: '旧摘要原因' }];
+  spl.steady_segment = { ...scope, status: 'failed', failure_reason: 'CH2 仅检测到两段', segments: [] };
+  assert.deepEqual(lane('spl').metricPills, [failure('CH2 仅检测到两段')]);
+  spl.steady_status = 'disabled';
+  assert.deepEqual(lane('spl').metricPills, [scalar('全窗口')]);
+  loudness.steady_segment = { ...scope, aggregation_mode: 'unknown' };
+  assert.deepEqual(lane('loudness').metricPills, [failure('旧摘要原因')]);
 });
 
 test('archived summaries are used only for the matching CH label; current survives a missing STFT', () => {

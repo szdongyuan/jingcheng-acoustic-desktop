@@ -89,7 +89,19 @@ export async function decodeZlibBase64Bounded(b64: string, expectedBytes: number
     return new Uint8Array(buffer.buffer, buffer.byteOffset, buffer.byteLength);
   }
 
-  const reader = new Blob([compressed]).stream().pipeThrough(new DecompressionStream('deflate')).getReader();
+  // Even one input write can expand substantially. Use smaller slices for tiny output
+  // budgets and let the decompressor's backpressure pace the source.
+  const chunkBytes = Math.min(4096, Math.max(256, expectedBytes));
+  let offset = 0;
+  const input = new ReadableStream<BufferSource>({
+    pull(controller) {
+      const end = Math.min(offset + chunkBytes, compressed.length);
+      controller.enqueue(compressed.subarray(offset, end));
+      offset = end;
+      if (offset === compressed.length) controller.close();
+    },
+  }, { highWaterMark: 0 });
+  const reader = input.pipeThrough(new DecompressionStream('deflate')).getReader();
   const output = new Uint8Array(expectedBytes);
   let written = 0;
   try {

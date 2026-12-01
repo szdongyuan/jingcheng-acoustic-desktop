@@ -279,13 +279,17 @@ function acousticMetricPills(
 ): ChartMetricPill[] {
   const laneSteady = savedChannelLabel(summary?.steady_segment_channel_label) === lane ? steady : undefined;
   const failure = failures.find(item => item.channelLabel === lane);
-  const chartStatus = chart?.steady_status;
+  const nested = chart?.steady_status === undefined ? dictionary(chart?.steady_segment) : null;
+  const nestedMode = nested?.aggregation_mode;
+  const legacyScope = nestedMode === 'max_of_segments' || nestedMode === 'combined_average' || nestedMode === 'separate_segments' ? nested : null;
+  const chartScope = legacyScope ?? chart;
+  const chartStatus = chart?.steady_status ?? legacyScope?.status;
   const authoritative = chartStatus === 'ok' || chartStatus === 'failed' || chartStatus === 'disabled';
   const status = authoritative ? chartStatus : failure ? 'failed' : laneSteady?.status;
   if (status === 'failed') return [{ text: '4段分段失败 · NG', tone: 'ng',
-    title: (authoritative ? text(chart?.failure_reason) : failure?.reason ?? laneSteady?.failure_reason) ?? undefined }];
+    title: (authoritative ? text(chartScope?.failure_reason) : failure?.reason ?? laneSteady?.failure_reason) ?? undefined }];
 
-  const mode = authoritative ? chart?.aggregation_mode : laneSteady?.aggregation_mode;
+  const mode = authoritative ? chartScope?.aggregation_mode : laneSteady?.aggregation_mode;
   const separate = status === 'ok' && mode === 'separate_segments';
   const pills: ChartMetricPill[] = [];
   if (status === 'ok') pills.push({ text: separate ? '第3/4段分判' : mode === 'combined_average' ? '第3/4段合并' : '第3/4段平稳', tone: 'ok' });
