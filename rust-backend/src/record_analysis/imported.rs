@@ -10,6 +10,11 @@ use serde_json::{json, Value};
 
 use crate::config_timing::decimal_audio_window_frames;
 use crate::dsp::DspEngine;
+#[cfg(windows)]
+use crate::{
+    anchored_wav::{AnchoredWavStamp, AudioOpenError},
+    dsp::QuantizedStftGrid,
+};
 use crate::limit_judgment::{parse_json_tables, validate_tables, LimitKind};
 use crate::offline_dsp::Source as OfflineSource;
 use crate::playback_wav::{WavInfo, WavStream};
@@ -179,18 +184,23 @@ impl<R: Read + Seek> OriginalWavReader for R {}
 #[cfg(windows)]
 impl ImportedSource {
     pub fn open(path: &Path) -> Result<Self, AnalysisError> {
+        Self::open_typed(path).map_err(AudioOpenError::into_inner)
+    }
+
+    pub fn open_typed(path: &Path) -> Result<Self, AudioOpenError<AnalysisError>> {
         if !path
             .extension()
             .and_then(|value| value.to_str())
             .is_some_and(|value| value.eq_ignore_ascii_case("wav"))
         {
-            return Err(AnalysisError::Unavailable("请选择 WAV 文件"));
+            return Err(AnalysisError::Unavailable("请选择 WAV 文件").into());
         }
-        let file =
-            crate::anchored_wav::AnchoredDirectory::open_selected_wav(path).map_err(|_| {
+        let file = crate::anchored_wav::AnchoredDirectory::open_selected_wav(path).map_err(|error| {
+            error.into_audio_open_error(|_| {
                 AnalysisError::Unavailable("无法打开所选 WAV 文件，请确认本机文件可读且未被占用")
-            })?;
-        Self::from_anchored(file)
+            })
+        })?;
+        Ok(Self::from_anchored(file)?)
     }
 
     fn from_anchored(file: crate::anchored_wav::AnchoredReadWav) -> Result<Self, AnalysisError> {
@@ -223,6 +233,38 @@ impl ImportedSource {
         self.wav
             .with_raw_source(|source| action(&original, source))
             .map_err(AnalysisError::from)
+    }
+
+    pub fn wav_stamp(&self) -> Result<(std::path::PathBuf, AnchoredWavStamp), AnalysisError> {
+        if self.recorded.is_some() {
+            return Err(AnalysisError::Unavailable("需要单独选择要导入的原始 WAV"));
+        }
+        self.wav.get_ref().wav_stamp().map_err(|_| {
+            AnalysisError::Unavailable("无法取得原 WAV 的固定文件身份")
+        })
+    }
+
+    pub fn compute_hd_stft(
+        &mut self,
+        config: &Value,
+        calibration: &Value,
+        request: &ImportRequest,
+        source_channel: u16,
+        cancelled: &impl Fn() -> bool,
+    ) -> Result<(QuantizedStftGrid, Option<[f64; 2]>), AnalysisError> {
+        if self.recorded.is_some() {
+            return Err(AnalysisError::Unavailable("需要单独选择要导入的原始 WAV"));
+        }
+        let info = self.wav.info();
+        let assignment = active_assignments(request, info.channels, config)?
+            .into_iter()
+            .find(|assignment| assignment.wav_channel() == source_channel)
+            .ok_or(AnalysisError::Unavailable("原 WAV 没有所选分析通道"))?;
+        let (start, end) = window_frames(info, request, &mut Vec::new())?;
+        compute_wav_channel_hd_stft(
+            &mut self.wav, start..end, source_channel, assignment.config_channel(), config,
+            if request.use_calibration { calibration } else { &Value::Null }, cancelled,
+        )
     }
 
     pub(crate) fn wav_for_clip(&self) -> &WavStream<crate::anchored_wav::AnchoredReadWav> {
@@ -402,6 +444,75 @@ fn imported_sensitivity(
     } else {
         None
     }
+}
+
+/// Shared by the two Develop custody paths after they resolve the WAV column
+/// and apply the same frozen calibration as primary analysis.
+#[cfg(windows)]
+pub(crate) fn compute_wav_channel_hd_stft(
+    wav: &mut WavStream<impl Read + Seek>,
+    window: std::ops::Range<u64>,
+    column: u16,
+    config_channel: Option<u16>,
+    config: &Value,
+    calibration: &Value,
+    cancelled: &impl Fn() -> bool,
+) -> Result<(QuantizedStftGrid, Option<[f64; 2]>), AnalysisError> {
+    use crate::dsp::DspError;
+
+    check_cancelled(cancelled)?;
+    let rate = wav.info().sample_rate;
+    if window.is_empty() || window.end > wav.info().frames || !supports_configured_window(&window, rate) {
+        return Err(AnalysisError::Unavailable("原 WAV 分析帧范围无效或超出容量"));
+    }
+    let frames = usize::try_from(window.end - window.start)
+        .map_err(|_| AnalysisError::Unavailable("原 WAV 分析帧范围超出容量"))?;
+    let rate = f64::from(rate);
+    let origin = window.start as f64 / rate;
+    let settings = config_channel.and_then(|index| configured_channel(config, index));
+    let (size, hop) = stft_parameters(settings);
+    let gain = config_channel.and_then(|index| mic_sensitivity(calibration, index)).unwrap_or(1.0);
+    let read = |wav: &mut WavStream<_>, output: &mut [f64]| -> Result<(), AnalysisError> {
+        let mut filled = 0;
+        while filled < output.len() {
+            check_cancelled(cancelled)?;
+            let n = wav.read_channel(column, &mut output[filled..])?;
+            if n == 0 {
+                return Err(AnalysisError::Unavailable("WAV 在配置的分析窗口内提前结束"));
+            }
+            for value in &mut output[filled..filled + n] {
+                *value *= gain;
+                if !value.is_finite() {
+                    return Err(DspError::NumericalInstability.into());
+                }
+            }
+            filled += n;
+        }
+        Ok(())
+    };
+    wav.seek_frame(window.start)?;
+    let mut dsp = DspEngine::new();
+    let grid = if frames <= MAX_ANALYSIS_SAMPLES {
+        let mut samples = Vec::new();
+        samples.try_reserve_exact(frames).map_err(|_| DspError::AllocationFailed)?;
+        samples.resize(frames, 0.0);
+        read(wav, &mut samples)?;
+        dsp.compute_quantized_stft_grid_cancellable(&samples, rate, origin, size, hop, cancelled)?
+    } else {
+        // Very long windows use the same grid algorithm without buffering the
+        // entire lane; retain only the preceding frame's overlap.
+        dsp.quantized_stft_from_frames(
+            frames, rate, origin, size, hop,
+            |start, frame| {
+                let start = window.start + start as u64;
+                let overlap = wav.frames_read().saturating_sub(start) as usize;
+                frame.copy_within(size - overlap.., 0);
+                read(wav, &mut frame[overlap..])
+            },
+            cancelled,
+        )?
+    };
+    Ok((grid, stft_color_scale(settings)))
 }
 
 fn overview_lanes(

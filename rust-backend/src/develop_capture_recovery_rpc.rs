@@ -8,6 +8,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use jingchen_backend::anchored_wav::AudioOpenError;
 use jingchen_backend::develop_analysis_inputs::RegisteredPcmFacts;
 use jingchen_backend::develop_capture_audio::{
     DevelopArtifactIdentity, DevelopRecovery, DevelopRecoverySnapshot, HeldAudioReader,
@@ -24,7 +25,9 @@ use crate::develop_capture_store::PlcObservedCursor;
 use crate::develop_run_history::schema_version;
 use crate::develop_run_judgment::develop_uuid;
 
-type Result<T> = std::result::Result<T, (&'static str, String)>;
+type Error = (&'static str, String);
+type Result<T> = std::result::Result<T, Error>;
+pub(crate) type StftAudioOpenError = AudioOpenError<Error>;
 const MAX_SNAPSHOT_BYTES: i64 = 1024 * 1024;
 const SQL_WINDOW: Duration = Duration::from_millis(250);
 
@@ -449,6 +452,11 @@ impl AnalysisCaptureInput {
         &self.recovery.snapshot().identity.wav_guid_path
     }
 
+    #[cfg(feature = "production-audio")]
+    pub(crate) fn wav_stamp(&self) -> Result<(std::path::PathBuf, jingchen_backend::anchored_wav::AnchoredWavStamp)> {
+        self.recovery.wav_stamp().map_err(|detail| ("CAPTURE_ANALYSIS_SOURCE", detail))
+    }
+
     pub(crate) fn pcm_facts(&self) -> RegisteredPcmFacts<'_> {
         RegisteredPcmFacts {
             audio_id: &self.registered.audio_id,
@@ -573,8 +581,16 @@ pub(crate) fn open_analysis_capture(
     registered: &RegisteredAudio,
     cancellation: impl Fn() -> bool + Send + 'static,
 ) -> Result<AnalysisCaptureInput> {
+    open_analysis_capture_typed(db_path, registered, cancellation).map_err(AudioOpenError::into_inner)
+}
+
+pub(crate) fn open_analysis_capture_typed(
+    db_path: &Path,
+    registered: &RegisteredAudio,
+    cancellation: impl Fn() -> bool + Send + 'static,
+) -> std::result::Result<AnalysisCaptureInput, StftAudioOpenError> {
     if !develop_uuid(&registered.run_id) || !develop_uuid(&registered.audio_id) {
-        return Err(invalid("分析需要有效的运行和音频编号"));
+        return Err(invalid("分析需要有效的运行和音频编号").into());
     }
     let cancellation = Arc::new(Mutex::new(cancellation));
     let before =
@@ -598,17 +614,14 @@ pub(crate) fn open_analysis_capture(
         return Err((
             "CAPTURE_ANALYSIS_CHANGED",
             "原生运行和已登记音频不一致".into(),
-        ));
+        ).into());
     }
     let check = || cancellation_requested(&cancellation);
-    let mut recovery = DevelopRecovery::open(&before.identity, &check).map_err(|detail| {
+    let mut recovery = DevelopRecovery::open_typed(&before.identity, &check).map_err(|error| {
         if check() {
-            cancelled()
+            cancelled().into()
         } else {
-            (
-                "CAPTURE_ANALYSIS_SOURCE",
-                format!("无法固定原录音和日志：{detail}"),
-            )
+            error.map(|detail| ("CAPTURE_ANALYSIS_SOURCE", format!("无法固定原录音和日志：{detail}")))
         }
     })?;
     check_original_context(&before, recovery.snapshot())?;
@@ -632,10 +645,10 @@ pub(crate) fn open_analysis_capture(
         return Err((
             "CAPTURE_ANALYSIS_CHANGED",
             "核验期间运行或音频登记发生变化".into(),
-        ));
+        ).into());
     }
     if check() {
-        return Err(cancelled());
+        return Err(cancelled().into());
     }
     Ok(AnalysisCaptureInput {
         registered: registered.clone(),

@@ -12,10 +12,12 @@ use jingchen_backend::capture_manifest::{
     CommittedJudgment, JudgmentLabel, JudgmentSource, ManifestError, ManifestStore,
 };
 use jingchen_backend::record_analysis::imported::RecordedReview;
+#[cfg(all(test, feature = "production-audio"))]
+use jingchen_backend::record_analysis::analyze_reserved_recording_for_execution_with_golden;
 use jingchen_backend::record_analysis::{
-    analyze_reserved_recording_for_execution_with_golden, ChannelRole, CheckStatus,
-    CommittedAnalysis, JudgmentStatus, RecordAnalysis, ReservedRecordAnalysis,
-    SteadySegmentStatus, VerifiedCommittedRecording,
+    analyze_reserved_recording_for_execution_with_golden_options, compute_committed_recording_hd_stft,
+    AnalysisOptions, ChannelRole, CheckStatus, CommittedAnalysis, JudgmentStatus, RecordAnalysis,
+    ReservedRecordAnalysis, SteadySegmentStatus, VerifiedCommittedRecording,
 };
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -26,6 +28,17 @@ use crate::{ai_inference, ai_runtime};
 
 const ACOUSTIC_CAPACITY_DETAIL: &str = "录音声学分析窗口超出处理容量";
 const ACOUSTIC_UNAVAILABLE_DETAIL: &str = "必需的声学检查无法完成";
+pub(crate) const HD_REPLY_LIMIT: usize = jingchen_backend::dsp::MAX_HD_STFT_WIRE_BYTES;
+// IDs, JSON-RPC wrapper, and the bounded current-meter trace added by capture_rpc.
+const STATUS_EXTRAS_BYTES: usize = 128 * 1024;
+
+#[derive(Clone, Default)]
+enum DisplayStft {
+    #[default]
+    Loading,
+    Ready(Arc<Value>),
+    Error,
+}
 
 #[derive(Clone, Default)]
 enum Phase {
@@ -55,6 +68,7 @@ pub(crate) enum FactoryJudgment {
 pub(crate) struct Progress {
     phase: Mutex<Phase>,
     ai: Mutex<Option<ai_inference::Review>>,
+    stft: Mutex<DisplayStft>,
     cancelled: AtomicBool,
     yield_ai: AtomicBool,
 }
@@ -73,11 +87,12 @@ impl Progress {
     }
 
     pub(crate) fn cancel(&self) {
-        self.cancelled.store(true, Ordering::Relaxed);
+        self.cancelled.store(true, Ordering::Release);
+        *self.stft.lock().unwrap_or_else(|error| error.into_inner()) = DisplayStft::Error;
     }
 
     fn cancelled(&self) -> bool {
-        self.cancelled.load(Ordering::Relaxed)
+        self.cancelled.load(Ordering::Acquire)
     }
 
     fn set(&self, phase: Phase) {
@@ -221,6 +236,46 @@ impl Progress {
         }
     }
 
+    fn set_stft(&self, stft: DisplayStft) {
+        let mut state = self.stft.lock().unwrap_or_else(|error| error.into_inner());
+        if !self.cancelled() {
+            *state = stft;
+        }
+    }
+
+    fn spawn_display_stft(
+        self: &Arc<Self>,
+        compute: impl FnOnce(&Progress) -> Result<Value, String> + Send + 'static,
+    ) {
+        let progress = Arc::clone(self);
+        if let Err(error) = thread::Builder::new().name("legacy-hd-stft".into()).spawn(move || {
+            jingchen_backend::audio_output::lower_compute_thread_priority();
+            let _background = crate::runtime_resources::BackgroundIo::enter();
+            if progress.cancelled() {
+                return;
+            }
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| compute(&progress)));
+            if progress.cancelled() {
+                return;
+            }
+            let state = match result {
+                Ok(Ok(data)) => DisplayStft::Ready(Arc::new(data)),
+                Ok(Err(detail)) => {
+                    eprintln!("录音时频图不可用：{detail}");
+                    DisplayStft::Error
+                }
+                Err(_) => {
+                    eprintln!("录音时频图计算异常终止");
+                    DisplayStft::Error
+                }
+            };
+            progress.set_stft(state);
+        }) {
+            eprintln!("无法启动录音时频图线程：{error}");
+            self.set_stft(DisplayStft::Error);
+        }
+    }
+
     pub(crate) fn snapshot(&self, job_id: &str, config_id: i64, audio_data_id: &str) -> Value {
         // Keep result expansion out of the progress lock. Cancelling data
         // visualization must never wait on JSON or stdout.
@@ -245,6 +300,15 @@ impl Progress {
                 if let Err(detail) = judgment {
                     status["judgment_save_error"] = json!(detail);
                 }
+                let stft = self.stft.lock().unwrap_or_else(|error| error.into_inner()).clone();
+                status["stft_state"] = match stft {
+                    DisplayStft::Loading => json!("loading"),
+                    DisplayStft::Ready(data) => {
+                        status["stft"] = (*data).clone();
+                        json!("ready")
+                    }
+                    DisplayStft::Error => json!("error"),
+                };
             }
             Phase::AcousticCapacity => status["detail"] = json!(ACOUSTIC_CAPACITY_DETAIL),
             Phase::AcousticUnavailable => status["detail"] = json!(ACOUSTIC_UNAVAILABLE_DETAIL),
@@ -802,10 +866,11 @@ fn run(
         let progress = Arc::clone(&task.progress);
         let resources = Arc::clone(resources);
         let control = Arc::clone(control);
-        analyze_reserved_recording_for_execution_with_golden(
+        analyze_reserved_recording_for_execution_with_golden_options(
             &task.database_path,
             &task.request_id,
             golden_root,
+            AnalysisOptions { include_display_stft: false },
             move || progress.cancelled() || !control.active(epoch) || resources.capture_active(),
         )
     });
@@ -872,9 +937,27 @@ fn run(
                     .unwrap_or_else(|_| Err("自动判定提交结果待核对".into()))
             };
             if active() {
+                let capture_generation = resources.capture_generation();
                 task.progress.set(Phase::Complete {
                     result: Arc::new(analysis.into_result()),
                     judgment,
+                });
+                let resources = Arc::clone(resources);
+                let control = Arc::clone(control);
+                let Task { progress, database_path, request_id, .. } = task;
+                progress.spawn_display_stft(move |progress| {
+                    let cancelled = || progress.cancelled() || !control.active(epoch)
+                        || resources.capture_active() || resources.capture_generation() != capture_generation;
+                    let baseline = progress.snapshot("", 0, "");
+                    let base_len = serde_json::to_vec(&baseline).map_err(|error| error.to_string())?.len();
+                    let budget = HD_REPLY_LIMIT.checked_sub(base_len + STATUS_EXTRAS_BYTES)
+                        .ok_or_else(|| "录音分析状态超过传输容量".to_owned())?;
+                    let channels = compute_committed_recording_hd_stft(&database_path, &request_id, budget, cancelled)
+                        .map_err(|error| error.to_string())?;
+                    if cancelled() {
+                        return Err("录音时频图计算已取消".into());
+                    }
+                    serde_json::to_value(channels).map_err(|error| error.to_string())
                 });
             }
         }
@@ -1380,10 +1463,24 @@ mod tests {
             progress.snapshot("fixture-job", 1, "fixture")["judgment_save_error"],
             "核验待确认"
         );
+        assert_eq!(progress.snapshot("fixture-job", 1, "fixture")["stft_state"], "loading");
+        let progress = Arc::new(progress);
         progress.set(Phase::Complete {
             result,
             judgment: Ok(Some(JudgmentLabel::Ok)),
         });
+        let (release, wait) = mpsc::channel();
+        progress.spawn_display_stft(move |_| {
+            wait.recv_timeout(Duration::from_secs(3)).unwrap();
+            let mut dsp = jingchen_backend::dsp::DspEngine::new();
+            let grid = dsp.compute_quantized_stft_grid_cancellable(&[0.125; 512], 8000.0, 1.5, 256, 64, &|| false).unwrap();
+            grid.encode_tile(0, HD_REPLY_LIMIT, |tile| json!({"0":
+                jingchen_backend::record_analysis::QuantizedStftChannelPayload { unit: "dB".into(), color_scale_db: None, tile }
+            })).map_err(|error| error.to_string())
+        });
+        let status = || progress.snapshot("fixture-job", 1, "fixture");
+        assert_eq!(status()["phase"], "complete");
+        assert_eq!(status()["stft_state"], "loading");
         assert_eq!(
             progress.factory_judgment(),
             FactoryJudgment::Persisted {
@@ -1397,5 +1494,47 @@ mod tests {
                 },
             }
         );
+        release.send(()).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        let ready = loop {
+            let status = status();
+            if status["stft_state"] == "ready" { break status; }
+            assert!(std::time::Instant::now() < deadline, "{status}");
+            thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!(ready["stft"]["0"]["unit"], "dB");
+        assert_eq!(ready["stft"]["0"]["tile"]["time_start_sec"], 1.516);
+        let wire = crate::encode_analysis_status(json!({"id":1,"result":ready})).unwrap();
+        assert!(wire.len() < HD_REPLY_LIMIT);
+
+        // A large outer envelope must not discard completion or judgment when
+        // only the optional STFT pushes the real wire reply over the limit.
+        let over = json!({"id":"escaped\n".repeat(1000),"result":{
+            "phase":"complete","stft_state":"ready","stft":"x".repeat(HD_REPLY_LIMIT)}});
+        let wire = crate::encode_analysis_status(over).unwrap();
+        assert!(wire.len() < HD_REPLY_LIMIT);
+        let bounded: Value = serde_json::from_slice(&wire).unwrap();
+        assert_eq!(bounded["result"]["phase"], "complete");
+        assert_eq!(bounded["result"]["stft_state"], "error");
+        assert!(bounded["result"].get("stft").is_none());
+    }
+
+    #[test]
+    fn next_recording_cancels_legacy_hd_stft_without_a_late_publication() {
+        let old = Arc::new(Progress::default());
+        let (started, running) = mpsc::channel();
+        let (release, wait) = mpsc::channel();
+        let (cancelled, acknowledged) = mpsc::channel();
+        old.spawn_display_stft(move |progress| {
+            started.send(()).unwrap();
+            wait.recv_timeout(Duration::from_secs(3)).unwrap();
+            cancelled.send(progress.cancelled()).unwrap();
+            Ok(json!({"0":"late"}))
+        });
+        running.recv_timeout(Duration::from_secs(3)).unwrap();
+        old.cancel();
+        release.send(()).unwrap();
+        assert!(acknowledged.recv_timeout(Duration::from_secs(3)).unwrap());
+        assert!(matches!(*old.stft.lock().unwrap(), DisplayStft::Error));
     }
 }

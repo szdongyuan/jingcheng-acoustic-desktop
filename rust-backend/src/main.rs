@@ -39,6 +39,8 @@ mod develop_import_rpc;
 mod develop_import_analysis;
 #[cfg(windows)]
 mod develop_historical_dashboard;
+#[cfg(all(windows, feature = "production-audio"))]
+mod develop_historical_stft;
 #[cfg(windows)]
 mod develop_today_statistics;
 #[cfg(windows)]
@@ -1603,6 +1605,23 @@ fn send_response(output: &SharedOutput, response: &Value) -> io::Result<()> {
     send_encoded_response(output, &encoded)
 }
 
+#[cfg(windows)]
+fn encode_analysis_status(mut response: Value) -> serde_json::Result<Vec<u8>> {
+    let limit = record_analysis_rpc::HD_REPLY_LIMIT - 1;
+    let encoded = serde_json::to_vec(&response)?;
+    if encoded.len() <= limit {
+        return Ok(encoded);
+    }
+    // Keep judgment and sibling charts if the actual RPC id or meter trace
+    // exceeds the allowance reserved by the background grid encoder.
+    if let Some(status) = response.get_mut("result").and_then(Value::as_object_mut) {
+        if status.remove("stft").is_some() {
+            status.insert("stft_state".into(), json!("error"));
+        }
+    }
+    encode_response(&response, limit)
+}
+
 fn send_encoded_response(output: &SharedOutput, encoded: &[u8]) -> io::Result<()> {
     let mut writer = output.lock().map_err(|_| io::Error::other("stdout lock poisoned"))?;
     writer.write_all(encoded)?;
@@ -1764,7 +1783,7 @@ fn develop_method_available(method: &str) -> bool {
         | "fault_types.list" | "fault_types.add" | "fault_types.delete" | "config.fault_types" | "config.update_fault_types"
         | "runs.history" | "runs.archive" | "runs.archive_select_ids" | "runs.archive_delete" | "runs.manual_judgment_target" | "runs.judge_manual" | "runs.capture_recovery"
         | "runs.archive_fault_type_options" | "runs.archive_update_fault_type"
-        | "runs.capture_export_recovery" | "runs.historical_dashboard"
+        | "runs.capture_export_recovery" | "runs.historical_dashboard" | "runs.historical_stft"
         | "develop.export_run_audio_ticket" | "develop.export_run_audio"
         | "develop.export_run_data_ticket" | "develop.export_run_data"
         | "develop.import_audio_picker_ticket" | "develop.import_audio_open_source" | "develop.import_audio_save"
@@ -2907,6 +2926,8 @@ fn serve(
     let mut recovery_readers = SnapshotWorkers::default();
     #[cfg(windows)]
     let mut develop_dashboards = LatestDashboardWorker::<SharedOutput>::default();
+    #[cfg(all(windows, feature = "production-audio"))]
+    let mut historical_stft = develop_historical_stft::Worker::default();
     #[cfg(windows)]
     let mut develop_history_readers = SnapshotPool::new(3);
     #[cfg(windows)]
@@ -3894,6 +3915,31 @@ fn serve(
             continue;
         }
         #[cfg(windows)]
+        if develop_configuration && method == "runs.historical_stft" {
+            let dispatched: Result<Option<io::Result<()>>, _> = authorize_test_configuration(&backend)
+                .and_then(|_| read_session_epoch(&read_epoch))
+                .and_then(|session| {
+                    #[cfg(feature = "production-audio")]
+                    {
+                        historical_stft.dispatch(id.clone(), &params, &develop_run_db, &output,
+                            session, &device_write_gate, &input_closed, &resources)
+                    }
+                    #[cfg(not(feature = "production-audio"))]
+                    {
+                        let _guard = device_write_guard(&device_write_gate, session)?;
+                        Err(("FEATURE_UNAVAILABLE", "当前构建未启用历史时频图".into()))
+                    }
+                });
+            match dispatched {
+                Ok(Some(Err(_))) => break,
+                Ok(_) => {}
+                Err((code, detail)) => {
+                    if send_response(&output, &error_response(id, code, detail)).is_err() { break; }
+                }
+            }
+            continue;
+        }
+        #[cfg(windows)]
         if develop_configuration && matches!(method, "runs.historical_dashboard" | "runs.analyze_import_preview") {
             let session = match authorize_test_configuration(&backend)
                 .and_then(|_| read_session_epoch(&read_epoch)) {
@@ -4550,7 +4596,13 @@ fn serve(
                 Ok(value) => json!({"id":id,"result":value}),
                 Err((code, message)) => error_response(id, code, message),
             };
-            if send_response(&output, &response).is_err() { break; }
+            let sent = if method == "test.analysis_status" {
+                encode_analysis_status(response).map_err(io::Error::other)
+                    .and_then(|encoded| send_encoded_response(&output, &encoded))
+            } else {
+                send_response(&output, &response)
+            };
+            if sent.is_err() { break; }
             continue;
         }
         #[cfg(windows)]
@@ -5778,6 +5830,8 @@ fn serve(
             develop_judgment_workers.shutdown();
             #[cfg(windows)]
             develop_dashboards.shutdown();
+            #[cfg(all(windows, feature = "production-audio"))]
+            historical_stft.shutdown();
             #[cfg(windows)]
             develop_recovery_files.shutdown();
             #[cfg(windows)]
@@ -5859,6 +5913,8 @@ fn serve(
         }
         #[cfg(windows)]
         if matches!(method, "auth.login" | "auth.logout") {
+            #[cfg(feature = "production-audio")]
+            historical_stft.revoke_session();
             golden_editor.clear();
             package_editor.clear();
             import_audio_editor.clear();
@@ -5992,6 +6048,8 @@ fn serve(
     develop_judgment_workers.shutdown();
     #[cfg(windows)]
     develop_dashboards.shutdown();
+    #[cfg(all(windows, feature = "production-audio"))]
+    historical_stft.shutdown();
     #[cfg(windows)]
     develop_recovery_files.shutdown();
     #[cfg(windows)]
