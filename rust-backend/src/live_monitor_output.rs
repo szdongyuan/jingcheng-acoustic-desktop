@@ -20,6 +20,7 @@ use crate::playback_output::{prepare_wasapi_output_for_rate, WASAPI_MONITOR_BUFF
 const INPUT_WAIT_POLL: Duration = Duration::from_millis(5);
 const WORKER_POLL: Duration = Duration::from_millis(10);
 const CALLBACK_TIMEOUT: Duration = Duration::from_secs(3);
+const NATIVE_PLAYOUT_TAIL: Duration = Duration::from_millis(80);
 
 const SCRATCH_FRAMES: usize = 4096;
 const INCOMING_SLOTS: usize = 4;
@@ -164,32 +165,28 @@ impl MonitorCallbackSlot {
         self.collect_pending(frames);
         let active = &mut self.active.as_mut().expect("callback has an active slot").1;
         for chunk in output.chunks_mut(SCRATCH_FRAMES * self.channels) {
-            let written = active.fill_period_chunk(chunk, self.channels, frames);
+            active.fill_period_chunk(chunk, self.channels, frames);
             if let Some(fade) = self.crossfade.as_mut() {
                 let frames = (fade.total - fade.pos).min(chunk.len() / self.channels);
                 if frames == 0 {
                     continue;
                 }
                 let old = &mut self.scratch[..frames * self.channels];
-                let outgoing_written = fade.outgoing.1.fill(old, self.channels);
-                // If a side stops mid-handoff, don't attenuate the surviving side
-                // against silence from the stopped receiver.
+                fade.outgoing.1.fill(old, self.channels);
+                // Both fills pad with silence. Keep the same envelope even
+                // after either side runs out, rather than jumping to unity.
                 for (pos, (dest, source)) in chunk
                     .chunks_exact_mut(self.channels)
                     .zip(old.chunks_exact(self.channels))
                     .enumerate()
                 {
-                    if pos >= written {
-                        dest.copy_from_slice(source);
-                    } else if pos < outgoing_written {
-                        let t = if fade.total == 1 {
-                            1.0
-                        } else {
-                            (fade.pos + pos) as f32 / (fade.total - 1) as f32
-                        };
-                        for (new, &old) in dest.iter_mut().zip(source) {
-                            *new = (1.0 - t) * old + t * *new;
-                        }
+                    let t = if fade.total == 1 {
+                        1.0
+                    } else {
+                        (fade.pos + pos) as f32 / (fade.total - 1) as f32
+                    };
+                    for (new, &old) in dest.iter_mut().zip(source) {
+                        *new = (1.0 - t) * old + t * *new;
                     }
                 }
                 fade.pos += frames;
@@ -230,8 +227,12 @@ impl MonitorCallbackSlot {
         let Some((_, next)) = self.pending.as_mut() else {
             return;
         };
+        let keep_active = self
+            .active
+            .as_ref()
+            .is_some_and(|(_, rx)| !rx.is_stopped_or_drained());
+        let ready = !keep_active || next.is_ready_to_play(frames);
         let audible = self.active.as_ref().is_some_and(|(_, rx)| rx.is_playing());
-        let ready = !audible || next.is_ready_to_play(frames);
         if next.is_stopped_or_drained() {
             if !session.0.retired.is_full() {
                 return_to(
@@ -305,7 +306,8 @@ fn return_to<T>(queue: &ArrayQueue<T>, value: T) {
 /// endpoint's native mix rate. Callbacks supply silence when input lags.
 ///
 /// A return from this function means the native stream and callbacks have
-/// closed. Logical cancellation silences them before this close completes.
+/// closed. Graceful EOF waits for queued native audio; cancellation silences
+/// the output immediately.
 pub fn run_wasapi_monitor(
     route: OutputRoute,
     input_rate: u32,
@@ -507,10 +509,12 @@ fn run_monitor(
     // A managed stream accepts takeovers even before the initial tap has PCM.
     let started = !stopped() && (policy != StartPolicy::Eager || wait_for_input(&control, &events));
     let run = if started {
+        let standalone = (policy != StartPolicy::Managed)
+            .then(|| (&control, native_playout_tail(session.diagnostics())));
         stream
             .play()
             .map_err(|error| format!("无法启动 WASAPI 监听输出：{error}"))
-            .and_then(|()| watch_output(stopped, &events))
+            .and_then(|()| watch_output(stopped, &events, standalone))
     } else {
         Ok(())
     };
@@ -550,12 +554,37 @@ fn wait_for_input(control: &LiveMonitorControl, events: &OutputEvents) -> bool {
     !control.is_stopped() && control.has_input() && !events.fault.load(Ordering::Acquire)
 }
 
-fn watch_output(stopped: impl Fn() -> bool, events: &OutputEvents) -> Result<(), String> {
+/// Allow at least one granted native buffer to play after the software tap drains.
+pub fn native_playout_tail(diagnostics: Option<OutputDiagnosticsSnapshot>) -> Duration {
+    diagnostics.map_or(NATIVE_PLAYOUT_TAIL, |d| {
+        NATIVE_PLAYOUT_TAIL.max(Duration::from_secs_f64(
+            f64::from(d.granted_buffer_frames) / f64::from(d.client_sample_rate),
+        ))
+    })
+}
+
+fn watch_output(
+    stopped: impl Fn() -> bool,
+    events: &OutputEvents,
+    standalone: Option<(&LiveMonitorControl, Duration)>,
+) -> Result<(), String> {
     let mut last_callback = Instant::now();
-    while events.still_running(stopped(), Instant::now(), &mut last_callback)? {
+    let mut native_tail_end = None;
+    loop {
+        let now = Instant::now();
+        if !events.still_running(stopped(), now, &mut last_callback)? {
+            return Ok(());
+        }
+        if let Some((control, tail)) = standalone {
+            if control.is_sender_finished()
+                && control.is_software_drained()
+                && now >= *native_tail_end.get_or_insert(now + tail)
+            {
+                return Ok(());
+            }
+        }
         thread::sleep(WORKER_POLL);
     }
-    Ok(())
 }
 
 #[derive(Default)]
@@ -664,6 +693,96 @@ mod tests {
             .windows(2)
             .all(|pair| pair[1] > pair[0] && pair[1] - pair[0] < 0.06));
         assert_eq!(session.0.retired.pop().unwrap().0, 1);
+    }
+
+    #[test]
+    fn unready_takeover_waits_for_first_callback_eof_to_drain() {
+        let (mut a, rx_a, control_a) = station();
+        let (_b, rx_b, _) = station();
+        let session = MonitorSessionHandle::default();
+        let mut slot = MonitorCallbackSlot::new(session.clone(), (1, rx_a), 1000, 1);
+        a.publish(0, Instant::now(), &[0.25; 78]); // Shorter than the 120 ms prebuffer.
+        a.finish_gracefully();
+        assert!(session.try_swap(2, rx_b).is_ok());
+
+        let mut out = [0.0; 80];
+        slot.fill(&mut out);
+        assert!(
+            out.iter().any(|&sample| sample > 0.0),
+            "the first callback must play A's finite tail"
+        );
+        assert_eq!(control_a.snapshot().rendered_frames, 78);
+        assert!(control_a.is_software_drained());
+        assert_eq!(session.applied_id(), 1, "B was unready until A drained");
+        slot.fill(&mut out);
+        assert_eq!(session.applied_id(), 2);
+        assert_eq!(out, [0.0; 80]);
+    }
+
+    #[test]
+    fn short_outgoing_eof_keeps_the_full_crossfade_envelope() {
+        let station = || {
+            crate::capture_worker::live_monitor_channel_with_options(
+                48_000, 1, 0, 0.0, 1500, 120, 20,
+            )
+            .unwrap()
+        };
+        let (mut a, rx_a, control_a) = station();
+        let (mut b, rx_b, _) = station();
+        let session = MonitorSessionHandle::default();
+        let mut slot = MonitorCallbackSlot::new(session.clone(), (1, rx_a), 48_000, 1);
+        let now = Instant::now();
+        a.publish(0, now, &[0.25; 3840]);
+        a.publish(3840, now, &[0.25; 1920]);
+        a.finish_gracefully();
+        let mut prefix = [0.0; 5520];
+        slot.fill(&mut prefix);
+        assert_eq!(prefix[5519], 0.25);
+        assert!(!control_a.is_software_drained());
+        assert_eq!(control_a.snapshot().rendered_frames, 5520);
+
+        b.publish(0, now, &[0.75; 3840]);
+        b.publish(3840, now, &[0.75; 1920]);
+        assert!(session.try_swap(2, rx_b).is_ok());
+        let mut fade = [0.0; 480];
+        slot.fill(&mut fade);
+        assert_eq!(session.applied_id(), 2);
+        assert!(control_a.is_software_drained());
+        assert_eq!(control_a.snapshot().rendered_frames, 5760);
+        assert_eq!(fade[0], 0.25);
+        assert_eq!(fade[479], 0.75);
+        let max_step = fade
+            .windows(2)
+            .map(|pair| (pair[1] - pair[0]).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            max_step < 0.01,
+            "max step {max_step}; EOF boundary {:?}",
+            &fade[238..=242]
+        );
+        assert!(fade[239..].windows(2).all(|pair| pair[0] < pair[1]));
+    }
+
+    #[test]
+    fn short_incoming_eof_fades_out_the_remaining_outgoing_audio() {
+        let (mut a, rx_a, _) = station();
+        let (mut b, rx_b, control_b) = station();
+        let session = MonitorSessionHandle::default();
+        let mut slot = MonitorCallbackSlot::new(session.clone(), (1, rx_a), 1000, 1);
+        let now = Instant::now();
+        a.publish(0, now, &[0.25; 150]);
+        slot.fill(&mut [0.0; 20]);
+        b.publish(0, now, &[0.75; 5]);
+        b.finish_gracefully();
+        assert!(session.try_swap(2, rx_b).is_ok());
+        let mut fade = [0.0; 11];
+        slot.fill(&mut fade);
+        assert!(control_b.is_software_drained());
+        assert_eq!(fade[0], 0.25);
+        assert_eq!(fade[9..], [0.0; 2]);
+        assert!(fade[4..=9]
+            .windows(2)
+            .all(|pair| pair[0] > pair[1] && pair[0] - pair[1] < 0.03));
     }
 
     #[test]
@@ -851,6 +970,7 @@ mod tests {
         calls: mpsc::Sender<Call>,
         prepare: fn(&OutputRoute, u32) -> Result<(), String>,
         permit: Option<WasapiMonitorPermit>,
+        rendered: Option<mpsc::Sender<(Instant, Vec<f32>)>>,
     }
 
     impl MonitorBackend for TestBackend {
@@ -871,14 +991,16 @@ mod tests {
             _prepared: &(),
             slot: MonitorCallbackSlot,
             control: &LiveMonitorControl,
-            _events: &Arc<OutputEvents>,
+            events: &Arc<OutputEvents>,
         ) -> Result<TestStream, String> {
             self.calls.send(Call::Build).unwrap();
             Ok(TestStream {
                 calls: self.calls.clone(),
                 control: control.clone(),
-                _slot: slot,
+                slot: std::sync::Mutex::new(slot),
                 check_permit: self.permit.is_some(),
+                rendered: self.rendered.clone(),
+                events: events.clone(),
             })
         }
     }
@@ -886,9 +1008,10 @@ mod tests {
     struct TestStream {
         calls: mpsc::Sender<Call>,
         control: LiveMonitorControl,
-        // The native stream owns this through its callback; dropping it stops the tap.
-        _slot: MonitorCallbackSlot,
+        slot: std::sync::Mutex<MonitorCallbackSlot>,
         check_permit: bool,
+        rendered: Option<mpsc::Sender<(Instant, Vec<f32>)>>,
+        events: Arc<OutputEvents>,
     }
 
     impl StreamTrait for TestStream {
@@ -898,6 +1021,12 @@ mod tests {
                     has_input: self.control.has_input(),
                 })
                 .unwrap();
+            if let Some(rendered) = &self.rendered {
+                let mut samples = vec![0.0; 480 * 2];
+                self.slot.lock().unwrap().fill(&mut samples);
+                self.events.callback.store(true, Ordering::Release);
+                rendered.send((Instant::now(), samples)).unwrap();
+            }
             Ok(())
         }
 
@@ -952,6 +1081,7 @@ mod tests {
                         calls,
                         prepare,
                         permit: None,
+                        rendered: None,
                     };
                     let outcome = if wait_before_open {
                         run_wasapi_monitor_with_backend(
@@ -1041,6 +1171,7 @@ mod tests {
                 calls,
                 prepare: |_, _| Ok(()),
                 permit: None,
+                rendered: None,
             };
             let worker_control = control.clone();
             let worker = scope.spawn(move || {
@@ -1099,6 +1230,7 @@ mod tests {
                         calls,
                         prepare: |_, _| Ok(()),
                         permit: Some(permit),
+                        rendered: None,
                     },
                 )
             });
@@ -1110,6 +1242,112 @@ mod tests {
             assert_eq!(worker.join().unwrap(), Ok(()));
         });
         assert!(AudioProcessLease::try_acquire_wasapi_output().is_ok());
+    }
+
+    #[test]
+    fn standalone_monitor_exits_after_playing_nonempty_graceful_eof() {
+        for wait_before_open in [true, false] {
+            assert_standalone_eof_lifecycle(wait_before_open, false);
+        }
+    }
+
+    #[test]
+    fn standalone_monitor_can_cancel_during_the_native_tail() {
+        for wait_before_open in [true, false] {
+            assert_standalone_eof_lifecycle(wait_before_open, true);
+        }
+    }
+
+    fn assert_standalone_eof_lifecycle(wait_before_open: bool, cancel: bool) {
+        use crate::audio_process_lease::{AudioLeaseError, AudioProcessLease};
+        let input = AudioProcessLease::try_acquire_capture().unwrap();
+        let permit = input.try_share_wasapi_monitor().unwrap();
+        let (mut sender, receiver, control) = live_monitor_channel(48_000, 1, 0, 0.0).unwrap();
+        sender.publish(0, Instant::now(), &[0.25; 128]);
+        sender.finish_gracefully();
+        thread::scope(|scope| {
+            let (calls, observed) = mpsc::channel();
+            let (rendered, pcm) = mpsc::channel();
+            let (finished, result) = mpsc::channel();
+            let worker_control = control.clone();
+            let worker = scope.spawn(move || {
+                let outcome = run_wasapi_monitor_with_backend(
+                    wasapi_route(),
+                    48_000,
+                    receiver,
+                    worker_control,
+                    TestBackend {
+                        calls,
+                        prepare: |_, _| Ok(()),
+                        permit: Some(permit),
+                        rendered: Some(rendered),
+                    },
+                    wait_before_open,
+                );
+                finished.send((Instant::now(), outcome)).unwrap();
+            });
+            let played = pcm.recv_timeout(TEST_TIMEOUT);
+            let held_during_tail = matches!(
+                AudioProcessLease::try_acquire_wasapi_output(),
+                Err(AudioLeaseError::Busy)
+            );
+            if cancel {
+                control.stop();
+            }
+            let outcome = result.recv_timeout(if cancel {
+                Duration::from_millis(65)
+            } else {
+                Duration::from_millis(750)
+            });
+            control.stop(); // Unblock a regressed runner before the scoped join, even after graceful EOF.
+            worker.join().unwrap();
+            let (rendered_at, played) = played.unwrap();
+            assert!(played[..128 * 2].iter().any(|&sample| sample != 0.0));
+            assert!(control.is_software_drained());
+            assert!(held_during_tail);
+            let (finished_at, outcome) =
+                outcome.expect("standalone runner must return without a cleanup stop");
+            assert_eq!(outcome, Ok(()));
+            if !cancel {
+                assert!(finished_at.duration_since(rendered_at) >= Duration::from_millis(80));
+            }
+            assert_eq!(
+                observed.try_iter().collect::<Vec<_>>(),
+                [
+                    Call::Prepare,
+                    Call::Build,
+                    Call::Play { has_input: true },
+                    Call::Pause,
+                    Call::Drop
+                ]
+            );
+        });
+        assert!(AudioProcessLease::try_acquire_wasapi_output().is_ok());
+    }
+
+    #[test]
+    fn native_tail_is_at_least_one_granted_buffer_at_the_client_rate() {
+        let mut diagnostics = OutputDiagnosticsSnapshot {
+            granted_buffer_frames: 2880,
+            period_frames: 480,
+            mix_sample_rate: 44_100,
+            client_sample_rate: 48_000,
+            autoconvert_used: true,
+            callbacks: 0,
+            render_glitches: 0,
+            max_frames_requested: 0,
+            priority_fallback_warned: false,
+        };
+        assert_eq!(native_playout_tail(None), Duration::from_millis(80));
+        assert_eq!(
+            native_playout_tail(Some(diagnostics)),
+            Duration::from_millis(80)
+        );
+        diagnostics.granted_buffer_frames = 5760;
+        assert_eq!(
+            native_playout_tail(Some(diagnostics)),
+            Duration::from_millis(120)
+        );
     }
 
     #[test]

@@ -613,7 +613,7 @@ impl ManualRecorder {
             CaptureTrigger::Manual,
             resources,
             WorkorderSummary::from_json(&workorder),
-            move |run_id, control, fleet| {
+            move |run_id, control, fleet, monitor_order| {
                 capture(
                     data,
                     config_path,
@@ -624,6 +624,7 @@ impl ManualRecorder {
                     control,
                     fleet,
                     &live_monitor,
+                    monitor_order,
                 )
             },
         )
@@ -654,7 +655,7 @@ impl ManualRecorder {
             CaptureTrigger::Scanner,
             resources,
             WorkorderSummary::from_json(&workorder),
-            move |run_id, control, fleet| {
+            move |run_id, control, fleet, monitor_order| {
                 capture(
                     data,
                     config_path,
@@ -665,6 +666,7 @@ impl ManualRecorder {
                     control,
                     fleet,
                     &live_monitor,
+                    monitor_order,
                 )
             },
         );
@@ -708,7 +710,9 @@ impl ManualRecorder {
             CaptureTrigger::Plc,
             lease,
             WorkorderSummary::default(),
-            move |run_id, control, _| capture_plc(&data, request, run_id, control, &live_monitor),
+            move |run_id, control, _, monitor_order| {
+                capture_plc(&data, request, run_id, control, &live_monitor, monitor_order)
+            },
         )
         .map_err(|error| (None, error))
     }
@@ -750,7 +754,7 @@ impl ManualRecorder {
         trigger: CaptureTrigger,
         resources: &Arc<RuntimeResources>,
         workorder: WorkorderSummary,
-        perform: impl FnOnce(String, &Control, &ResidentFleet) -> Result<()> + Send + 'static,
+        perform: impl FnOnce(String, &Control, &ResidentFleet, u64) -> Result<()> + Send + 'static,
     ) -> Result<Value> {
         let lease = self.reserve_enqueue(config_id, resources)?;
         self.spawn_with_lease(config_id, session, trigger, lease, workorder, perform)
@@ -763,9 +767,11 @@ impl ManualRecorder {
         trigger: CaptureTrigger,
         lease: crate::runtime_resources::Lease,
         workorder: WorkorderSummary,
-        perform: impl FnOnce(String, &Control, &ResidentFleet) -> Result<()> + Send + 'static,
+        perform: impl FnOnce(String, &Control, &ResidentFleet, u64) -> Result<()> + Send + 'static,
     ) -> Result<Value> {
         let run_id = new_uuid()?;
+        // Reserve in admission order, before the writers can finish setup out of order.
+        let monitor_order = self.live_monitor.reserve_start_id();
         let control = Arc::new(Control::with_wake(
             Arc::clone(&self.saved_notify),
             self.wake_handle.clone(),
@@ -780,7 +786,7 @@ impl ManualRecorder {
             .spawn(move || {
                 let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     let _lease = lease;
-                    perform(job_run, &job_control, &fleet)
+                    perform(job_run, &job_control, &fleet, monitor_order)
                 }))
                 .unwrap_or_else(|_| Err(("CAPTURE_WORKER", "录音工作线程异常结束".into())));
                 job_control.current.stop();
@@ -1053,6 +1059,7 @@ impl Drop for MonitorRunGuard {
 
 fn attach_live_monitor(
     live_monitor: &Arc<DevelopLiveMonitor>,
+    monitor_order: u64,
     run_id: &str,
     plan: &CapturePlan,
     binding: &NativeBinding,
@@ -1063,7 +1070,8 @@ fn attach_live_monitor(
 ) {
     let guard = MonitorRunGuard::new(live_monitor, run_id);
     let monitor_source = Arc::clone(source);
-    let sender = live_monitor.start_for_window(
+    let sender = live_monitor.start_for_window_with_id(
+        monitor_order,
         run_id,
         plan.config_id,
         plan,
@@ -1089,6 +1097,7 @@ fn capture(
     control: &Control,
     fleet: &ResidentFleet,
     live_monitor: &Arc<DevelopLiveMonitor>,
+    monitor_order: u64,
 ) -> Result<()> {
     let run_path = data.join("run_v2.db");
     let store = CaptureStore::new(&run_path);
@@ -1147,6 +1156,7 @@ fn capture(
         ticket,
         control,
         live_monitor,
+        monitor_order,
     )
 }
 
@@ -1156,10 +1166,11 @@ fn capture_resident_window(
     ticket: ResidentTriggerTicket,
     control: &Control,
     live_monitor: &Arc<DevelopLiveMonitor>,
+    monitor_order: u64,
 ) -> Result<()> {
     let observation = ticket.observation();
     let (_monitor_guard, monitor_sender) =
-        attach_live_monitor(live_monitor, &run.run_id, run.plan, run.binding, source);
+        attach_live_monitor(live_monitor, monitor_order, &run.run_id, run.plan, run.binding, source);
     let window = match source.attach_with_monitor(
         ticket,
         run.plan.physical_columns.clone(),
@@ -1185,6 +1196,7 @@ fn capture_plc(
     run_id: String,
     control: &Control,
     live_monitor: &Arc<DevelopLiveMonitor>,
+    monitor_order: u64,
 ) -> Result<()> {
     let observation = request.ticket.observation();
     let generation = observation.generation;
@@ -1201,7 +1213,7 @@ fn capture_plc(
         ));
     }
     let (_monitor_guard, monitor_sender) =
-        attach_live_monitor(live_monitor, &run_id, base_plan, binding, &request.source);
+        attach_live_monitor(live_monitor, monitor_order, &run_id, base_plan, binding, &request.source);
     let window = request.source.attach_with_monitor(
         request.ticket,
         base_plan.physical_columns.clone(),
@@ -2871,10 +2883,11 @@ pub(crate) mod tests {
         let worker_control = Arc::clone(&control);
         let persisted_run = run_id.clone();
         let capture_worker = thread::spawn(move || {
+            let monitor = Arc::<DevelopLiveMonitor>::default();
             let result = capture_resident_window(CaptureWrite {
                 data: &path, plan: &capture, binding: &binding, run_id, generation,
                 origin: CaptureOrigin::ResidentCursor, checkpoint: None, golden_references: None,
-            }, &worker_source, ticket, &worker_control, &Arc::default());
+            }, &worker_source, ticket, &worker_control, &monitor, monitor.reserve_start_id());
             finished.send(result).unwrap();
         });
         let wait = Duration::from_secs(2);
@@ -3098,7 +3111,7 @@ pub(crate) mod tests {
         let (settled, completed_wait) = sync_channel(1);
         let receipt = recorder.enqueue(
             base_capture.config_id, 1, CaptureTrigger::Plc, &resources, WorkorderSummary::default(),
-            move |_, control, _| {
+            move |_, control, _, _| {
                 let mut buffered = VecDeque::new();
                 wait_plc_workorder(
                     &metadata,
@@ -3138,6 +3151,77 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn live_monitor_orders_real_starts_by_capture_admission_not_writer_setup() {
+        use jingchen_backend::live_monitor_output::MonitorCallbackSlot;
+
+        let resources = Arc::new(RuntimeResources::default());
+        let mut recorder = ManualRecorder::new(resources.resident_sources(), PathBuf::new());
+        let (opens, opened) = mpsc::channel();
+        let monitor = Arc::new(DevelopLiveMonitor::with_runner(Arc::new(move |_, rate, initial, _, _, session| {
+            let slot = MonitorCallbackSlot::new(session.clone(), initial, rate, 1);
+            opens.send((session.clone(), slot)).unwrap();
+            while !session.is_stopped() {
+                thread::sleep(Duration::from_millis(5));
+            }
+            Ok(())
+        })));
+        recorder.live_monitor = Arc::clone(&monitor);
+        let mut plan = plc_run_plan().capture;
+        plan.frozen_output = None;
+        let config = &mut plan.config_snapshot["config"];
+        config["output_device_name"] = json!("Speaker");
+        config["output_device_hostapi"] = json!("Windows WASAPI");
+        config["output_device_samplerate"] = json!(48_000);
+        config["monitor_channel_index"] = json!(0);
+        let plan = Arc::new(plan);
+
+        let timeout = Duration::from_secs(2);
+        let (allow_setup, delayed) = mpsc::channel();
+        let start = |gate: Option<Receiver<()>>| {
+            let (sender, tap) = mpsc::channel();
+            let monitor = Arc::clone(&monitor);
+            let plan = Arc::clone(&plan);
+            (tap, move |run_id: String, _: &Control, _: &ResidentFleet, order| {
+                if let Some(gate) = gate {
+                    gate.recv_timeout(timeout).unwrap();
+                }
+                let tx = monitor.start_for_window_with_id(order, &run_id, plan.config_id, &plan, 48_000, 1, || Ok(None)).unwrap();
+                sender.send((order, tx)).unwrap();
+                Ok(())
+            })
+        };
+        let (first_tap, first_writer) = start(Some(delayed));
+        recorder.enqueue(plan.config_id, 1, CaptureTrigger::Manual, &resources, WorkorderSummary::default(), first_writer).unwrap();
+        let (second_tap, second_writer) = start(None);
+        let lease = recorder.reserve_enqueue(plan.config_id, &resources).unwrap();
+        let second = recorder.spawn_with_lease(plan.config_id, 1, CaptureTrigger::Plc, lease, WorkorderSummary::default(), second_writer).unwrap();
+        let (new_order, mut newer) = second_tap.recv_timeout(timeout).unwrap();
+        let (session, mut slot) = opened.recv_timeout(timeout).unwrap();
+        let now = Instant::now();
+        newer.publish(0, now, &[0.75; 3840]);
+        newer.publish(3840, now, &[0.75; 2880]);
+        let mut out = [0.0; 961];
+        slot.fill(&mut out);
+        assert_eq!(out[960], 0.75);
+
+        allow_setup.send(()).unwrap();
+        let (old_order, older) = first_tap.recv_timeout(timeout).unwrap();
+        let deadline = Instant::now() + timeout;
+        while !older.is_stopped() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert!(older.is_stopped(), "the earlier admission finished setup last and must be rejected");
+        assert!(0 < old_order && old_order < new_order);
+        assert_eq!(session.applied_id(), new_order);
+        assert_eq!(monitor.snapshot()["run_id"], second["run_id"]);
+        assert!(!newer.is_stopped());
+        slot.fill(&mut out);
+        assert!(out.iter().all(|&sample| sample == 0.75));
+        assert!(opened.try_recv().is_err());
+        recorder.shutdown();
+    }
+
+    #[test]
     fn resident_writer_starts_without_waiting_for_an_existing_analysis_commit() {
         let resources = Arc::new(RuntimeResources::default());
         let commit = resources.begin(Work::AnalysisCommit).unwrap();
@@ -3145,7 +3229,7 @@ pub(crate) mod tests {
         let (entered, observed) = sync_channel(1);
         let (release, resume) = sync_channel(1);
         recorder
-            .enqueue(7, 1, CaptureTrigger::Manual, &resources, WorkorderSummary::default(), move |_, _, _| {
+            .enqueue(7, 1, CaptureTrigger::Manual, &resources, WorkorderSummary::default(), move |_, _, _, _| {
                 entered.send(()).unwrap();
                 resume.recv_timeout(Duration::from_secs(2)).unwrap();
                 Ok(())
@@ -3187,7 +3271,7 @@ pub(crate) mod tests {
         };
         let (entered, observed) = sync_channel(1);
         let (release, resume) = sync_channel(1);
-        recorder.enqueue(7, 1, CaptureTrigger::Manual, &resources, WorkorderSummary::default(), move |_, _, _| {
+        recorder.enqueue(7, 1, CaptureTrigger::Manual, &resources, WorkorderSummary::default(), move |_, _, _, _| {
             entered.send(()).unwrap();
             resume.recv_timeout(Duration::from_secs(2)).unwrap();
             Ok(())
@@ -3210,7 +3294,7 @@ pub(crate) mod tests {
             let (release_tx, release_rx) = sync_channel(1);
             let entered = entered_tx.clone();
             releases.push(release_tx);
-            recorder.enqueue(7, 1, CaptureTrigger::Manual, &resources, WorkorderSummary::default(), move |_, _, _| {
+            recorder.enqueue(7, 1, CaptureTrigger::Manual, &resources, WorkorderSummary::default(), move |_, _, _, _| {
                 let _ = entered.send(());
                 let _ = release_rx.recv_timeout(Duration::from_secs(2));
                 Ok(())
@@ -3219,7 +3303,7 @@ pub(crate) mod tests {
         for _ in 0..MAX_RECORDINGS {
             entered_rx.recv_timeout(Duration::from_secs(1)).unwrap();
         }
-        let err = recorder.enqueue(7, 1, CaptureTrigger::Manual, &resources, WorkorderSummary::default(), |_, _, _| Ok(()))
+        let err = recorder.enqueue(7, 1, CaptureTrigger::Manual, &resources, WorkorderSummary::default(), |_, _, _, _| Ok(()))
             .unwrap_err();
         assert_eq!(err.0, "CAPTURE_BUSY");
         for release in releases {

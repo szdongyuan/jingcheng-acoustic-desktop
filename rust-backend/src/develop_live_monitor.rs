@@ -19,7 +19,9 @@ use jingchen_backend::audio_process_lease::WasapiMonitorPermit;
 use jingchen_backend::capture_worker::{
     live_monitor_channel_with_options, LiveMonitorControl, LiveMonitorReceiver, LiveMonitorSender,
 };
-use jingchen_backend::live_monitor_output::{run_wasapi_monitor_session, MonitorSessionHandle};
+use jingchen_backend::live_monitor_output::{
+    native_playout_tail, run_wasapi_monitor_session, MonitorSessionHandle,
+};
 use serde_json::{json, Value};
 
 use crate::auth;
@@ -28,7 +30,6 @@ use crate::develop_capture_plan::CapturePlan;
 const MONITOR_CAPACITY_MS: usize = 1500;
 const MONITOR_PREBUFFER_MS: usize = 120;
 const MONITOR_FADE_IN_MS: usize = 20;
-const NATIVE_PLAYOUT_TAIL: Duration = Duration::from_millis(80);
 const REUSE_GRACE_WINDOW: Duration = Duration::from_millis(250);
 const SESSION_POLL: Duration = Duration::from_millis(5);
 const PERMIT_RETRY_BUDGET: Duration = Duration::from_millis(500);
@@ -235,8 +236,33 @@ impl DevelopLiveMonitor {
         }
     }
 
+    pub(crate) fn reserve_start_id(&self) -> u64 {
+        self.next_id.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
     pub(crate) fn start_for_window(
         &self,
+        run_id: &str,
+        config_id: i64,
+        plan: &CapturePlan,
+        input_rate: u32,
+        input_channels: usize,
+        share_permit: impl FnMut() -> Result<Option<WasapiMonitorPermit>, String> + Send + 'static,
+    ) -> Option<LiveMonitorSender> {
+        self.start_for_window_with_id(
+            self.reserve_start_id(),
+            run_id,
+            config_id,
+            plan,
+            input_rate,
+            input_channels,
+            share_permit,
+        )
+    }
+
+    pub(crate) fn start_for_window_with_id(
+        &self,
+        monitor_order: u64,
         run_id: &str,
         config_id: i64,
         plan: &CapturePlan,
@@ -282,10 +308,9 @@ impl DevelopLiveMonitor {
             }
         };
 
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
         self.send_command(Command::Start(MonitorRequest {
             run: RunSlot {
-                id,
+                id: monitor_order,
                 run_id: run_id.to_owned(),
                 config_id,
                 output_device: settings.output_device,
@@ -481,8 +506,6 @@ fn manager_loop(
                                     retry_permit: Some(share_permit),
                                 },
                             );
-                            worker.eof_observed_at = None;
-                            worker.native_tail_end = None;
                             state().accept(run);
                             continue;
                         }
@@ -646,35 +669,27 @@ impl ActiveWorker {
                 .expect("acknowledged monitor tap")
                 .retry_permit = None;
         }
-        if self
-            .taps
-            .range((Excluded(applied_id), Unbounded))
-            .any(|(_, tap)| !tap.control.is_stopped())
-        {
-            return false;
-        }
         let control = &self.taps[&applied_id].control;
-        if control.is_stopped() || !control.is_sender_finished() {
-            return control.is_stopped();
-        }
-        let now = Instant::now();
-        let grace_end = *self.eof_observed_at.get_or_insert(now) + REUSE_GRACE_WINDOW;
-        if now >= grace_end {
-            return true;
-        }
-        if control.is_software_drained() {
-            let playout_end = self.native_tail_end.get_or_insert_with(|| {
-                let native_buffer = diagnostics.map_or(Duration::ZERO, |d| {
-                    Duration::from_secs_f64(
-                        f64::from(d.granted_buffer_frames) / f64::from(d.client_sample_rate),
-                    )
-                });
-                (now + NATIVE_PLAYOUT_TAIL.max(native_buffer)).min(grace_end)
-            });
-            let playout_finished = now >= *playout_end;
-            return playout_finished && release_idle_grace;
-        }
-        false
+        let should_close = if control.is_stopped() {
+            true
+        } else if control.is_sender_finished() {
+            let now = Instant::now();
+            let grace_end = *self.eof_observed_at.get_or_insert(now) + REUSE_GRACE_WINDOW;
+            let playout_finished = control.is_software_drained()
+                && now
+                    >= *self.native_tail_end.get_or_insert_with(|| {
+                        (now + native_playout_tail(diagnostics)).min(grace_end)
+                    });
+            now >= grace_end || (release_idle_grace && playout_finished)
+        } else {
+            false
+        };
+        // A pending tap delays teardown, not the applied tap's EOF clock.
+        should_close
+            && !self
+                .taps
+                .range((Excluded(applied_id), Unbounded))
+                .any(|(_, tap)| !tap.control.is_stopped())
     }
 
     fn finish(
@@ -1114,6 +1129,50 @@ mod tests {
                 );
             }
             monitor.shutdown();
+        }
+    }
+
+    #[test]
+    fn canceled_unapplied_takeover_preserves_applied_eof_and_native_tail() {
+        for (eof_before_takeover, release) in [(true, true), (false, true), (false, false)] {
+            let (monitor, opens) = simulated_monitor();
+            let mut a = start_station(&monitor, "station-a", 11);
+            let stream = opens.recv_timeout(TEST_TIMEOUT).unwrap();
+            prime_station(&mut a, 0.25);
+            assert_eq!(stream.render(4800)[4799], 0.25);
+            let start_b = || {
+                let b = start_station(&monitor, "station-b", 22);
+                wait_until(|| monitor.snapshot()["run_id"] == "station-b");
+                b
+            };
+            let b = (!eof_before_takeover).then(start_b);
+            let eof = Instant::now();
+            a.finish_gracefully();
+            assert!(stream.render(2400).iter().any(|&sample| sample != 0.0));
+            assert_eq!(stream.session.applied_id(), 1, "B must not be acknowledged");
+            // For release, cancel during silent grace; for natural expiry,
+            // keep B pending beyond A's original deadline.
+            let cancel_after = if release {
+                Duration::from_millis(150)
+            } else {
+                Duration::from_millis(285)
+            };
+            thread::sleep(cancel_after.saturating_sub(eof.elapsed()));
+            let b = b.unwrap_or_else(start_b);
+            assert!(
+                monitor.is_active(),
+                "a live pending B protects the session from teardown"
+            );
+            drop(b);
+            if release {
+                monitor.release_idle_grace();
+            }
+            let deadline = Instant::now() + Duration::from_millis(65);
+            while monitor.is_active() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(2));
+            }
+            assert!(!monitor.is_active(), "a canceled takeover must not restart A's deadlines (EOF before takeover: {eof_before_takeover}; explicit release: {release})");
+            assert!(opens.try_recv().is_err());
         }
     }
 
