@@ -2,12 +2,14 @@
 //! capture window obtains its own retention and writer from the source actor.
 
 use crate::audio::{
-    AcceptedDevelopHistory, CaptureCoordinator, DevelopCursorError, DevelopCursorWindow,
+    AcceptedDevelopHistory, CaptureCoordinator, CaptureFilterPolicy, DevelopCursorError, DevelopCursorWindow,
     DevelopHistoryError, DevelopHistoryHandoff, DevelopHistoryReady, HistoryHandoffInfo,
     RetainedBlock,
 };
 use crate::cpal_input::{InputChunk, InputConfig, InputCursorObserver, InputStream, StopReport};
+use crate::dsp::{CaptureHighPassFilter, ChannelHighPassBank, CAPTURE_HIGHPASS_CUTOFF_HZ};
 use crate::pretrigger_ring::{PinId, PretriggerRing, RawPacketQpc, RingError};
+use std::mem::size_of;
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
@@ -16,7 +18,8 @@ use std::time::{Duration, Instant};
 const HISTORY_SECONDS: usize = 10;
 
 /// Shared by all resident sources in a process. It accounts for the boxed
-/// history, packet and retention storage and the native callback sample pool.
+/// history, packet and retention storage, filter state and scratch, and the
+/// native callback sample pool.
 pub struct ResidentMemory {
     limit: usize,
     reserved: AtomicUsize,
@@ -324,10 +327,19 @@ impl<'a> ResidentTicketHistory<'a> {
         self,
         channels: Box<[usize]>,
         samples: Arc<[f32]>,
+    ) -> Result<ResidentTicketReady<'a>, (Self, Box<[usize]>, Arc<[f32]>, DevelopHistoryError)> {
+        self.prepare_seed_with_policy(channels, CaptureFilterPolicy::disabled(), samples)
+    }
+
+    pub fn prepare_seed_with_policy(
+        self,
+        channels: Box<[usize]>,
+        policy: CaptureFilterPolicy,
+        samples: Arc<[f32]>,
     ) -> Result<ResidentTicketReady<'a>, (Self, Box<[usize]>, Arc<[f32]>, DevelopHistoryError)>
     {
         let Self { claim, history } = self;
-        match history.prepare_seed(channels, samples) {
+        match history.prepare_seed_with_policy(channels, policy, samples) {
             Ok(history) => Ok(ResidentTicketReady { claim, history }),
             Err((history, channels, samples, error)) => {
                 Err((Self { claim, history }, channels, samples, error))
@@ -445,6 +457,9 @@ pub struct DevelopResidentInput {
     ring: PretriggerRing,
     coordinator: CaptureCoordinator,
     inflight: Option<InputChunk>,
+    highpass: Option<ChannelHighPassBank>,
+    // When an in-flight packet exists, the matching prefix is already filtered.
+    filtered_scratch: Box<[f32]>,
     custody: PacketCustody,
     fault: Option<String>,
     stopping: bool,
@@ -461,7 +476,7 @@ impl DevelopResidentInput {
         limits: HistoryLimits,
         memory: &Arc<ResidentMemory>,
     ) -> Result<Self, String> {
-        Self::open_with(config, generation, limits, memory, |config| {
+        Self::open_with_hpf(config, generation, limits, memory, true, |config| {
             InputStream::open_resident(config, None)
         })
     }
@@ -473,11 +488,12 @@ impl DevelopResidentInput {
         memory: &Arc<ResidentMemory>,
         expected_formats: Vec<String>,
     ) -> Result<Self, String> {
-        Self::open_with(config, generation, limits, memory, |config| {
+        Self::open_with_hpf(config, generation, limits, memory, true, |config| {
             InputStream::open_resident(config, Some(expected_formats))
         })
     }
 
+    #[cfg(test)]
     fn open_with(
         config: &InputConfig,
         generation: u64,
@@ -485,33 +501,63 @@ impl DevelopResidentInput {
         memory: &Arc<ResidentMemory>,
         open: impl FnOnce(&InputConfig) -> Result<InputStream, String>,
     ) -> Result<Self, String> {
+        // Only the 10 Hz synthetic ring/timing fixtures run without DSP.
+        let disable_hpf_for_timing_test = config.sample_rate == 10;
+        Self::open_with_hpf(config, generation, limits, memory, !disable_hpf_for_timing_test, open)
+    }
+
+    fn open_with_hpf(
+        config: &InputConfig,
+        generation: u64,
+        limits: HistoryLimits,
+        memory: &Arc<ResidentMemory>,
+        enable_hpf: bool,
+        open: impl FnOnce(&InputConfig) -> Result<InputStream, String>,
+    ) -> Result<Self, String> {
+        if enable_hpf && f64::from(config.sample_rate) <= 2.0 * CAPTURE_HIGHPASS_CUTOFF_HZ {
+            return Err("驻留输入采样率必须高于 40 Hz 才能启用 20 Hz 高通滤波".into());
+        }
         let capacity = (config.sample_rate as usize)
             .checked_mul(HISTORY_SECONDS)
             .and_then(|frames| frames.checked_add(config.max_callback_frames))
             .ok_or("驻留采集容量溢出")?;
-        let history_bytes = PretriggerRing::required_allocation_bytes(
+        let history_bytes = PretriggerRing::required_dual_allocation_bytes(
             config.channels,
             capacity,
             limits.retained_packets,
             limits.concurrent_windows,
         )
         .map_err(|error| format!("驻留采集环的容量设置无效 ({error:?})"))?;
-        let tail_bytes = config
-            .queue_capacity
-            .checked_mul(std::mem::size_of::<RetainedSourcePacket>())
-            .ok_or("驻留采集内存计算溢出")?;
+        let channels = usize::from(config.channels);
+        let (scratch_samples, bank_bytes) = if enable_hpf {
+            (
+                config.max_callback_frames.checked_mul(channels).ok_or("驻留采集内存计算溢出")?,
+                channels.checked_mul(size_of::<CaptureHighPassFilter>()).ok_or("驻留采集内存计算溢出")?,
+            )
+        } else {
+            (0, 0)
+        };
         let bytes = history_bytes
             .checked_add(config.preallocated_sample_bytes()?)
-            .and_then(|bytes| bytes.checked_add(tail_bytes))
+            .and_then(|bytes| bytes.checked_add(config.queue_capacity.checked_mul(size_of::<RetainedSourcePacket>())?))
+            .and_then(|bytes| bytes.checked_add(scratch_samples.checked_mul(size_of::<f32>())?))
+            .and_then(|bytes| bytes.checked_add(bank_bytes))
             .ok_or("驻留采集内存计算溢出")?;
         let allocation = Arc::new(memory.reserve(bytes)?);
+        let highpass = enable_hpf
+            .then(|| ChannelHighPassBank::new(channels, CAPTURE_HIGHPASS_CUTOFF_HZ, f64::from(config.sample_rate)))
+            .transpose()
+            .map_err(|error| format!("无法创建驻留采集高通滤波器 ({error:?})"))?;
+        let mut filtered_scratch = Vec::new();
+        filtered_scratch.try_reserve_exact(scratch_samples).map_err(|error| error.to_string())?;
+        filtered_scratch.resize(scratch_samples, 0.0);
         // A raw tail contains at most the preallocated native pool, including
         // the inflight slot. Reserve its metadata before starting the stream.
         let mut tail_packets = Vec::new();
         tail_packets
             .try_reserve_exact(config.queue_capacity)
             .map_err(|error| error.to_string())?;
-        let ring = PretriggerRing::new(
+        let ring = PretriggerRing::new_dual(
             generation,
             config.sample_rate,
             config.channels,
@@ -542,6 +588,8 @@ impl DevelopResidentInput {
             ring,
             coordinator,
             inflight: None,
+            highpass,
+            filtered_scratch: filtered_scratch.into_boxed_slice(),
             custody: PacketCustody::BeforeHandoff,
             fault: None,
             stopping: false,
@@ -813,16 +861,23 @@ impl DevelopResidentInput {
             if self.inflight.is_none() {
                 self.inflight = self.input.try_recv();
                 self.custody = PacketCustody::BeforeHandoff;
+                if let (Some(packet), Some(highpass)) = (&self.inflight, &mut self.highpass) {
+                    let raw = packet.as_audio_block().data;
+                    if let Err(error) = highpass.process_interleaved_into(raw, &mut self.filtered_scratch[..raw.len()]) {
+                        return self.fail(format!("驻留采集高通滤波失败 ({error:?})"));
+                    }
+                }
             }
             let Some(packet) = &self.inflight else { break };
             let block = packet.as_audio_block();
             let sample_start = block.sample_start;
             let samples = block.data;
+            let filtered = self.highpass.as_ref().map(|_| &self.filtered_scratch[..samples.len()]);
             let qpc = packet.wasapi_qpc_diagnostic().map(|stamp| RawPacketQpc {
                 capture_nanos: stamp.capture_nanos,
                 callback_nanos: stamp.callback_nanos,
             });
-            let plan = match self.coordinator.prepare_block(block) {
+            let plan = match self.coordinator.prepare_block_with_filtered(block, filtered) {
                 Ok(plan) => plan,
                 Err(error) => return self.fail(format!("无法连续建立录音窗口 ({error:?})")),
             };
@@ -848,7 +903,7 @@ impl DevelopResidentInput {
             self.custody = PacketCustody::LiveHandoffCommitted;
             if let Err(error) = self
                 .ring
-                .push(self.ring.generation(), sample_start, samples, qpc)
+                .push_dual(self.ring.generation(), sample_start, samples, filtered.unwrap_or(samples), qpc)
             {
                 return self.fail(format!("无法连续保留输入包 ({error:?})"));
             }
@@ -1015,12 +1070,15 @@ mod tests {
 
     #[test]
     fn every_source_reserves_the_same_process_budget_before_opening() {
-        let estimate = PretriggerRing::required_allocation_bytes(2, 108, 160, 6).unwrap()
-            + configuration().preallocated_sample_bytes().unwrap()
-            + configuration().queue_capacity * std::mem::size_of::<RetainedSourcePacket>();
+        let config = InputConfig { sample_rate: 100, ..configuration() };
+        let estimate = PretriggerRing::required_dual_allocation_bytes(2, 1008, 160, 6).unwrap()
+            + config.preallocated_sample_bytes().unwrap()
+            + config.queue_capacity * size_of::<RetainedSourcePacket>()
+            + config.max_callback_frames * 2 * size_of::<f32>()
+            + 2 * size_of::<CaptureHighPassFilter>();
         let memory = ResidentMemory::new(estimate);
         let first = DevelopResidentInput::open_with(
-            &configuration(),
+            &config,
             1,
             limits(),
             &memory,
@@ -1029,7 +1087,7 @@ mod tests {
         .unwrap();
         assert_eq!(memory.reserved_bytes(), estimate);
         assert!(DevelopResidentInput::open_with(
-            &configuration(),
+            &config,
             2,
             limits(),
             &memory,
@@ -1397,7 +1455,7 @@ mod tests {
                 input_overflow: false,
             })
             .unwrap();
-        ring.push(7, 0, &raw, None).unwrap();
+        ring.push_dual(7, 0, &raw, &raw, None).unwrap();
         assert_eq!(
             source.request_develop_at_cursor(7, 10, 2, 2),
             Err(ResidentCursorError::CursorNotPublished)
@@ -1528,6 +1586,150 @@ mod tests {
         // The synthetic input is already started without a native device.
         source.identity.active.store(true, Ordering::SeqCst);
         (source, memory)
+    }
+
+    #[test]
+    fn endpoint_larger_than_the_dual_plane_budget_is_refused_before_open() {
+        let config = InputConfig { sample_rate: 192_000, channels: 16, max_callback_frames: 4096,
+            queue_capacity: 256, ..configuration() };
+        let memory = ResidentMemory::new(256 * 1024 * 1024);
+        let result = DevelopResidentInput::open_with_hpf(&config, 11, limits(), &memory, true,
+            |_| panic!("a raw-only budget must not open a dual-plane endpoint"));
+        assert!(result.err().unwrap().contains("驻留采集内存不足"));
+        assert_eq!(memory.reserved_bytes(), 0);
+    }
+
+    #[test]
+    fn rejects_invalid_production_hpf_geometry_before_open() {
+        let mut config = configuration();
+        config.sample_rate = 40;
+        let memory = ResidentMemory::new(1 << 20);
+        let result = DevelopResidentInput::open_with_hpf(&config, 11, limits(), &memory, true,
+            |_| panic!("invalid filter geometry must be rejected before opening"));
+        assert!(result.is_err());
+        assert_eq!(memory.reserved_bytes(), 0);
+    }
+
+    #[test]
+    fn filtered_history_and_partial_live_retry_match_one_continuous_pass() {
+        use crate::audio::CaptureFilterPolicy;
+        use crate::dsp::{ChannelHighPassBank, CAPTURE_HIGHPASS_CUTOFF_HZ};
+        const RATE: u32 = 8_000;
+        const SECONDS: usize = 3;
+        let mut config = configuration();
+        config.sample_rate = RATE;
+        config.max_callback_frames = 1000;
+        let memory = ResidentMemory::new(2 << 20);
+        let mut source = DevelopResidentInput::open_with_hpf(&config, 11, limits(), &memory, true, InputStream::synthetic).unwrap();
+        source.identity.active.store(true, Ordering::SeqCst);
+        let raw: Vec<f32> = (0..RATE as usize * SECONDS).flat_map(|frame| {
+            let t = frame as f64 / f64::from(RATE);
+            let signal = |hz: f64| (std::f64::consts::TAU * t * hz).sin() as f32;
+            let sample = 0.3 * signal(5.0) + 0.2 * signal(1000.0);
+            [sample, sample]
+        }).collect();
+        let mut filtered = vec![0.; raw.len()];
+        ChannelHighPassBank::new(2, CAPTURE_HIGHPASS_CUTOFF_HZ, f64::from(RATE)).unwrap()
+            .process_interleaved_masked_into(&raw, &mut filtered, Some(1)).unwrap();
+        let policy = CaptureFilterPolicy { highpass_20hz_enabled: true, vibration_channel: Some(1) };
+        let start = 1000;
+        for packet in raw[..2 * start].chunks(2000) {
+            source.input.synthetic_push(packet, None);
+            assert_eq!(source.pump(1), Ok(1));
+        }
+        let observer = source.cursor_observer();
+        let refused = observer.observe().unwrap();
+        let ticket = observer.observe().unwrap();
+        let raw_ticket = observer.observe().unwrap();
+        let reservation = memory.reserved_bytes();
+        let split = 16_000;
+        for packet in raw[2 * start..2 * split].chunks(2000) {
+            source.input.synthetic_push(packet, None);
+            assert_eq!(source.pump(1), Ok(1));
+        }
+        let end = raw.len() / 2 - 17;
+        let frames = (end - start) as u64;
+        let range = start as u64..split as u64;
+        let mut seeded = vec![];
+        let mut id = 0;
+        for (ticket, accept) in [(&refused, false), (&ticket, true)] {
+            let pin = source.history().pin(11, range.clone()).unwrap();
+            let ResidentTicketAdmission::History(history) = source.prepare_observed(ticket, frames, Some(pin)).ok().unwrap() else { panic!("expected seed") };
+            let ready = history.prepare_seed_with_policy(vec![0, 1].into_boxed_slice(), policy,
+                Arc::from(vec![0.; 2 * (split - start)])).ok().unwrap();
+            assert!(ready.samples().as_ref() == &filtered[2 * start..2 * split], "seed must match one continuous pass");
+            let outcome = ready.try_handoff(|_, _, samples| {
+                if !accept { return Err(()); }
+                seeded.extend_from_slice(samples);
+                Ok(())
+            }).map_err(|(_, ())| ());
+            match outcome {
+                Ok(accepted) => {
+                    assert!(accept);
+                    id = accepted.history.capture_id();
+                    assert_eq!(source.history().acknowledge_transfer(pin, crate::pretrigger_ring::TransferAcknowledgement::WriterQueueAccepted), Ok(true));
+                }
+                Err(()) => {
+                    assert!(!accept);
+                    let mut recovery = vec![0.; 2 * (split - start)];
+                    source.history().copy_projected_for_recovery_with_policy(pin, &[0, 1], policy, &mut recovery).unwrap();
+                    assert_eq!(recovery, filtered[2 * start..2 * split]);
+                }
+            }
+        }
+        // Admit a concurrent raw/calibration window on the same source and pin table.
+        let raw_pin = source.history().pin(11, range).unwrap();
+        let ResidentTicketAdmission::History(raw_history) = source
+            .prepare_observed(&raw_ticket, frames, Some(raw_pin)).ok().unwrap()
+        else {
+            panic!("expected raw seed");
+        };
+        let raw_ready = raw_history.prepare_seed_with_policy(
+            vec![0, 1].into_boxed_slice(), CaptureFilterPolicy::disabled(),
+            Arc::from(vec![0.; 2 * (split - start)]),
+        ).ok().unwrap();
+        let raw_window = raw_ready.try_handoff(|_, _, samples| {
+            assert!(samples.as_ref() == &raw[2 * start..2 * split]);
+            Ok::<_, ()>(())
+        }).ok().unwrap();
+        let raw_id = raw_window.history.capture_id();
+        assert_eq!(memory.reserved_bytes(), reservation);
+        for (index, packet) in raw[2 * split..].chunks(2000).enumerate() {
+            source.input.synthetic_push(packet, None);
+            let check = |blocks: &[RetainedBlock<'_>]| {
+                let block = blocks.iter().find(|b| b.capture_id == id).unwrap();
+                let raw_block = blocks.iter().find(|b| b.capture_id == raw_id).unwrap();
+                let range = 2 * (start + block.sample_start as usize)..2 * (start + block.sample_end as usize);
+                assert_eq!(block.data, &raw[range.clone()]);
+                assert_eq!(raw_block.data, block.data);
+                let samples = block.filtered.expect("continuous filtered plane");
+                for (frame, expected) in samples.chunks_exact(2).zip(filtered[range].chunks_exact(2)) {
+                    assert_eq!(frame[0], expected[0]);
+                }
+            };
+            if index == 0 {
+                assert_eq!(source.pump_to(1, |blocks| { check(blocks); Ok(false) }), Ok(0));
+            }
+            assert_eq!(source.pump_to(1, |blocks| {
+                check(blocks);
+                let live = blocks.iter().find(|block| block.capture_id == id).unwrap();
+                for (raw, filtered) in live.data.chunks_exact(2).zip(live.filtered.unwrap().chunks_exact(2)) {
+                    seeded.extend([filtered[0], raw[1]]);
+                }
+                Ok(true)
+            }), Ok(1));
+        }
+        assert_eq!(seeded, filtered[2 * start..2 * end]);
+        let amplitude = |hz: f64| {
+            let (sin, cos) = seeded.chunks_exact(2).enumerate().filter(|(i, _)| (RATE as usize..2 * RATE as usize).contains(&(i + start)))
+                .fold((0.0, 0.0), |(sin, cos), (i, frame)| {
+                    let angle = std::f64::consts::TAU * hz * (i + start) as f64 / f64::from(RATE);
+                    (sin + f64::from(frame[0]) * angle.sin(), cos + f64::from(frame[0]) * angle.cos())
+                });
+            2.0 * sin.hypot(cos) / f64::from(RATE)
+        };
+        assert!(20.0 * (amplitude(5.0) / 0.3).log10() <= -40.0);
+        assert!((20.0 * (amplitude(1000.0) / 0.2).log10()).abs() <= 0.1);
     }
 
     #[test]

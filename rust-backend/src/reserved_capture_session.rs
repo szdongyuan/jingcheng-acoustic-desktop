@@ -13,7 +13,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crate::audio::{frames_for_duration, CaptureId, CaptureSnapshot};
+use crate::audio::{frames_for_duration, CaptureFilterPolicy, CaptureId, CaptureSnapshot};
 use crate::audio_output::OutputRoute;
 use crate::capture_manifest::{CaptureManifest, ManifestError, ManifestPhase, MANIFEST_VERSION};
 use crate::capture_pcm_archive::{LivePcmHandoff, RawPcmHandoff, UnknownCaptureCustody};
@@ -43,6 +43,8 @@ use crate::stream_generation_registry::{
 #[derive(Debug)]
 pub struct ReservedCaptureSessionInput {
     pub input: InputConfig,
+    /// Frozen DSP policy, independent of the native input format.
+    pub filter_policy: CaptureFilterPolicy,
     pub database_path: PathBuf,
     pub request_id: String,
     pub manifest_json: Vec<u8>,
@@ -1096,6 +1098,7 @@ mod tests {
         )
         .unwrap();
         ReservedCaptureSessionInput {
+            filter_policy: crate::audio::CaptureFilterPolicy::disabled(),
             input: InputConfig {
                 dyblue: None,
                 host: HostKind::Wasapi,
@@ -1111,6 +1114,58 @@ mod tests {
             duration_seconds: 0.01,
             channels: vec![1, 0],
             writer_queue_capacity: 8,
+        }
+    }
+
+    #[test]
+    fn reservation_passes_frozen_filter_to_the_common_source_open() {
+        use crate::audio::CaptureFilterPolicy;
+        let policy = CaptureFilterPolicy { highpass_20hz_enabled: true, vibration_channel: Some(1) };
+        for (host, diagnostic) in [(HostKind::Wasapi, false), (HostKind::Asio, false), (HostKind::Wasapi, true)] {
+            let mut request = request();
+            request.input.host = host;
+            request.filter_policy = policy;
+            let options = diagnostic.then_some(PretriggerOptions { capacity_frames: 4800, max_packets: 8,
+                max_pins: 1, memory_limit_bytes: 100_000, max_remembered_requests: 1 });
+            let mut observed = None;
+            let result = ReservedCaptureSession::prepare_inner(request, options, |_, _, policy| {
+                observed = Some(policy);
+                Err("fixture did not open hardware".into())
+            });
+            assert!(result.is_err());
+            assert_eq!(observed, Some(policy));
+        }
+    }
+
+    #[test]
+    fn all_reserved_source_modes_validate_the_frozen_filter_before_open() {
+        // An invalid DSP rate distinguishes policy-aware construction from
+        // a native-open failure without requiring any physical endpoint.
+        let request = |host| {
+            let mut request = request();
+            request.input.host = host;
+            request.input.sample_rate = 40;
+            request.filter_policy = CaptureFilterPolicy { highpass_20hz_enabled: true, vibration_channel: Some(1) };
+            let mut manifest: CaptureManifest = serde_json::from_slice(&request.manifest_json).unwrap();
+            manifest.sample_rate = 40;
+            manifest.expected_frames = 1;
+            request.manifest_json = serde_json::to_vec(&manifest).unwrap();
+            request
+        };
+        let options = PretriggerOptions { capacity_frames: 64, max_packets: 8,
+            max_pins: 1, memory_limit_bytes: 100_000, max_remembered_requests: 1 };
+        let (_, receiver, control) = crate::capture_worker::live_monitor_channel(40, 2, 0, 0.0).unwrap();
+        let failures = [
+            ReservedCaptureSession::prepare(request(HostKind::Wasapi)).err().unwrap(),
+            ReservedCaptureSession::prepare_recording(request(HostKind::Wasapi)).err().unwrap(),
+            ReservedCaptureSession::prepare_recording_with_asio_monitor(
+                request(HostKind::Asio), OutputRoute::DefaultWasapi, receiver, control,
+            ).err().unwrap(),
+            ReservedCaptureSession::prepare_with_pretrigger(request(HostKind::Wasapi), options).err().unwrap(),
+        ];
+        for failure in failures {
+            assert!(matches!(failure.cause(), PreparationFailureCause::Source(reason)
+                if reason.contains("cannot configure capture high-pass filter")), "{failure}");
         }
     }
 
@@ -1215,13 +1270,14 @@ mod tests {
                 record_date:"2026-11-20".into(), barcode:None, analyse_config:None },
             config, json!({}), json!({})).unwrap();
         let request = ReservedCaptureSessionInput {
+            filter_policy: crate::audio::CaptureFilterPolicy::disabled(),
             input:InputConfig { dyblue:None, host, device_id:"synthetic".into(), sample_rate:1_000,
                 channels:2, max_callback_frames:8, queue_capacity:8 },
             database_path:database, request_id:"prestart-retirement".into(),
             manifest_json:serde_json::to_vec(&manifest).unwrap(), duration_seconds:0.004,
             channels:vec![1, 0], writer_queue_capacity:8,
         };
-        let failure = match ReservedCaptureSession::prepare_inner(request, None, |config, capacity| {
+        let failure = match ReservedCaptureSession::prepare_inner(request, None, |config, capacity, _| {
             let mut worker = CpalCaptureWorker::synthetic_unstarted_for_retirement(config, capacity)?;
             if fail_owner { worker.synthetic_retirement_source_failure(); }
             Ok(worker)
@@ -1240,6 +1296,7 @@ mod tests {
             LegacyMetadata { product_model:"test".into(), record_date:"2026-11-20".into(),
                 barcode:None, analyse_config:None }, json!({}), json!({}), json!({})).unwrap();
         ReservedCaptureSessionInput {
+            filter_policy: crate::audio::CaptureFilterPolicy::disabled(),
             input: InputConfig { dyblue: None, host, device_id:"synthetic".into(), sample_rate:1_000,
                 channels:2, max_callback_frames:8, queue_capacity:8 },
             database_path:database, request_id:"early-request".into(),
@@ -1250,7 +1307,7 @@ mod tests {
 
     fn prepare_synthetic_failure(request: ReservedCaptureSessionInput) -> PreparationFailure {
         match ReservedCaptureSession::prepare_inner(request, None,
-            CpalCaptureWorker::synthetic_unstarted_for_retirement) {
+            |config, capacity, _| CpalCaptureWorker::synthetic_unstarted_for_retirement(config, capacity)) {
             Err(error) => error,
             Ok(_) => panic!("fixture should fail before writer creation"),
         }
@@ -1266,7 +1323,7 @@ mod tests {
         drop(db);
         let mut session = ReservedCaptureSession::prepare_inner(
             early_request(&directory, database.clone(), HostKind::Wasapi), None,
-            CpalCaptureWorker::synthetic_unstarted_for_retirement,
+            |config, capacity, _| CpalCaptureWorker::synthetic_unstarted_for_retirement(config, capacity),
         ).unwrap();
         let original_generation = session.generation().clone();
         let receipt = CaptureRegistryV2::lookup_read_only(&database, &original_generation.request_id)
@@ -1330,7 +1387,7 @@ mod tests {
         drop(db);
         let mut session = ReservedCaptureSession::prepare_inner(
             early_request(&directory, database, HostKind::Wasapi), None,
-            CpalCaptureWorker::synthetic_unstarted_for_retirement,
+            |config, capacity, _| CpalCaptureWorker::synthetic_unstarted_for_retirement(config, capacity),
         ).unwrap();
         assert!(matches!(session.snapshot_unsettled_live_recovery().unwrap(), ReservedLiveRecoverySnapshot::Waiting));
         let stop = session.stop(Duration::from_secs(1));
@@ -1473,7 +1530,7 @@ mod tests {
         let database = directory.join("binding.db");
         drop(rusqlite::Connection::open(&database).unwrap());
         let request = early_request(&directory, database, HostKind::Wasapi);
-        let mut failure = match ReservedCaptureSession::prepare_inner(request, None, |config, capacity| {
+        let mut failure = match ReservedCaptureSession::prepare_inner(request, None, |config, capacity, _| {
             let mut worker = CpalCaptureWorker::synthetic_unstarted_for_retirement(config, capacity)?;
             worker.set_stream_generation(999)?;
             Ok(worker)
@@ -1495,7 +1552,7 @@ mod tests {
         let options = PretriggerOptions { capacity_frames:32, max_packets:0, max_pins:1,
             memory_limit_bytes:1024 * 1024, max_remembered_requests:1 };
         let mut failure = match ReservedCaptureSession::prepare_inner(request, Some(options),
-            CpalCaptureWorker::synthetic_unstarted_for_retirement) {
+            |config, capacity, _| CpalCaptureWorker::synthetic_unstarted_for_retirement(config, capacity)) {
             Err(error) => error, Ok(_) => panic!("pretrigger setup must fail"),
         };
         assert!(matches!(failure.cause(), PreparationFailureCause::Source(_)));
@@ -1718,7 +1775,7 @@ impl ReservedCaptureSession {
     /// generation and reservation, then creates/syncs the writer and journal.
     /// Call only on the future capture thread, off the trigger/callback path.
     pub fn prepare(request: ReservedCaptureSessionInput) -> Result<Self, PreparationFailure> {
-        Self::prepare_inner(request, None, CpalCaptureWorker::open)
+        Self::prepare_inner(request, None, CpalCaptureWorker::open_with_filter)
     }
 
     /// Production input may share its driver token with its own WASAPI sink.
@@ -1740,9 +1797,10 @@ impl ReservedCaptureSession {
             receiver,
             control,
         };
-        let session = Self::prepare_inner(request, None, |config, capacity| {
-            let (worker, error) =
-                CpalCaptureWorker::open_for_recording_with_asio_monitor(config, capacity, monitor)?;
+        let session = Self::prepare_inner(request, None, |config, capacity, filter_policy| {
+            let (worker, error) = CpalCaptureWorker::open_for_recording_with_asio_monitor(
+                config, capacity, filter_policy, monitor,
+            )?;
             monitor_error = error;
             Ok(worker)
         })?;
@@ -1761,13 +1819,13 @@ impl ReservedCaptureSession {
         request: ReservedCaptureSessionInput,
         options: PretriggerOptions,
     ) -> Result<Self, PreparationFailure> {
-        Self::prepare_inner(request, Some(options), CpalCaptureWorker::open)
+        Self::prepare_inner(request, Some(options), CpalCaptureWorker::open_with_filter)
     }
 
     fn prepare_inner(
         request: ReservedCaptureSessionInput,
         options: Option<PretriggerOptions>,
-        open: impl FnOnce(&InputConfig, usize) -> Result<CpalCaptureWorker, String>,
+        open: impl FnOnce(&InputConfig, usize, CaptureFilterPolicy) -> Result<CpalCaptureWorker, String>,
     ) -> Result<Self, PreparationFailure> {
         macro_rules! fail {
             ($cause:expr) => {
@@ -1790,7 +1848,7 @@ impl ReservedCaptureSession {
             ));
         }
         let worker =
-            match open(&request.input, request.writer_queue_capacity) {
+            match open(&request.input, request.writer_queue_capacity, request.filter_policy) {
                 Ok(worker) => worker,
                 Err(error) => fail!(PreparationFailureCause::Source(error)),
             };

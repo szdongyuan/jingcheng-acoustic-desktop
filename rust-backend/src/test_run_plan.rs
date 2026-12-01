@@ -15,7 +15,7 @@ use rusqlite::{Connection, Transaction};
 use serde::Serialize;
 use serde_json::{json, Map, Value};
 
-use jingchen_backend::audio::{frames_for_duration, SESSION_WARMUP_SECONDS};
+use jingchen_backend::audio::{frames_for_duration, CaptureFilterPolicy, SESSION_WARMUP_SECONDS};
 use jingchen_backend::audio_output::{legacy_output_fields_usable, FrozenOutput, OutputRoute};
 use jingchen_backend::capture_manifest::{CaptureManifest, LegacyMetadata};
 use jingchen_backend::config_read;
@@ -96,6 +96,7 @@ pub(crate) struct MonitorPlan {
 pub(crate) struct TestRunPlan {
     config_id: i64,
     pub(crate) normalized_config: Value,
+    filter_policy: CaptureFilterPolicy,
     pub(crate) calibration: Value,
     judgment_ai_required: Option<bool>,
     frozen_ai_tool: Option<jingchen_backend::capture_manifest::FrozenAiTool>,
@@ -186,6 +187,7 @@ pub(crate) const DEFAULT_CAPTURE_BUFFER_LIMITS: CaptureBufferLimits = CaptureBuf
 /// Constructing this value never opens a device or creates a file/DB row.
 pub(crate) struct CapturePreparation {
     input: InputConfig,
+    filter_policy: CaptureFilterPolicy,
     request_id: String,
     manifest: CaptureManifest,
     manifest_json: Vec<u8>,
@@ -196,6 +198,9 @@ pub(crate) struct CapturePreparation {
 impl CapturePreparation {
     pub(crate) fn input_config(&self) -> &InputConfig {
         &self.input
+    }
+    pub(crate) fn filter_policy(&self) -> CaptureFilterPolicy {
+        self.filter_policy
     }
     pub(crate) fn request_id(&self) -> &str {
         &self.request_id
@@ -496,6 +501,7 @@ fn prepare_capture_inputs_with_entropy(
     encoded.map_err(|error| invalid(format!("采集清单过大或无法序列化：{error}")))?;
     Ok(CapturePreparation {
         input,
+        filter_policy: plan.filter_policy,
         request_id: format!("request_{hex}"),
         manifest,
         manifest_json: bytes.0,
@@ -893,9 +899,11 @@ fn build_plan(
         indices[0],
         input_channels,
     );
+    let normalized_config = Value::Object(config.clone());
     Ok(TestRunPlan {
         config_id,
-        normalized_config: Value::Object(config.clone()),
+        filter_policy: CaptureFilterPolicy::from_config(&normalized_config),
+        normalized_config,
         calibration,
         judgment_ai_required: frozen_ai_requirement(snapshot.pointer("/raw/ai_binding")),
         frozen_ai_tool: None,
@@ -1030,6 +1038,23 @@ pub(crate) mod tests {
             max_callback_frames: 4096,
             queue_capacity: 16,
         }
+    }
+
+    #[test]
+    fn legacy_capture_preparation_keeps_the_original_filter_policy_after_a_db_edit() {
+        let conn = fixture();
+        let on = prepare(&conn, ID, "this-machine").unwrap();
+        conn.execute_batch("ALTER TABLE test_config_table ADD COLUMN capture_highpass_20hz_enabled INTEGER DEFAULT 0;").unwrap();
+        let off = prepare(&conn, ID, "this-machine").unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let path = std::fs::canonicalize(temp.path()).unwrap();
+        let prepare_inputs = |plan| prepare_capture_inputs(plan, &path, json!({}), "2026-11-20".into(), limits()).unwrap();
+        let on = prepare_inputs(&on);
+        let off = prepare_inputs(&off);
+        assert_eq!(on.filter_policy().vibration_channel, Some(3));
+        assert!(on.filter_policy().filters_channel(0));
+        assert!(!on.filter_policy().filters_channel(3));
+        assert!(!off.filter_policy().filters_channel(0));
     }
 
     #[test]

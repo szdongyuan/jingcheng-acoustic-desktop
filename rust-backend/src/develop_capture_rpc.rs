@@ -1066,7 +1066,7 @@ fn attach_live_monitor(
     source: &Arc<ResidentSource>,
 ) -> (
     MonitorRunGuard,
-    Option<jingchen_backend::capture_worker::LiveMonitorSender>,
+    Option<crate::develop_live_monitor::WindowMonitor>,
 ) {
     let guard = MonitorRunGuard::new(live_monitor, run_id);
     let monitor_source = Arc::clone(source);
@@ -1076,7 +1076,7 @@ fn attach_live_monitor(
         plan.config_id,
         plan,
         plan.spec.sample_rate,
-        usize::from(binding.channel_count),
+        binding.channel_count,
         move || {
             monitor_source
                 .try_share_wasapi_monitor()
@@ -1175,6 +1175,7 @@ fn capture_resident_window(
         ticket,
         run.plan.physical_columns.clone(),
         run.plan.spec.expected_frames,
+        run.plan.filter_policy,
         Arc::clone(&control.canceled),
         Arc::clone(&control.writer_failed),
         monitor_sender,
@@ -1218,6 +1219,7 @@ fn capture_plc(
         request.ticket,
         base_plan.physical_columns.clone(),
         base_plan.spec.expected_frames,
+        base_plan.filter_policy,
         Arc::clone(&control.canceled),
         Arc::clone(&control.writer_failed),
         monitor_sender,
@@ -3186,7 +3188,7 @@ pub(crate) mod tests {
                     gate.recv_timeout(timeout).unwrap();
                 }
                 let tx = monitor.start_for_window_with_id(order, &run_id, plan.config_id, &plan, 48_000, 1, || Ok(None)).unwrap();
-                sender.send((order, tx)).unwrap();
+                sender.send((order, tx.sender)).unwrap();
                 Ok(())
             })
         };

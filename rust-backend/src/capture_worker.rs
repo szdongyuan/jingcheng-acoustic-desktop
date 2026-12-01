@@ -2288,7 +2288,7 @@ impl CaptureEngine {
                     let observed_at = Duration::try_from_secs_f64(callback_time).ok()
                         .and_then(|offset| clock.checked_add(offset));
                     if let Some(observed_at) = observed_at {
-                        // The raw view ends with this accept call. The tap
+                        // The source view ends with this accept call. The tap
                         // copies one physical lane only after writer admission.
                         monitor.publish(slice.start, observed_at, slice.source_pcm);
                     }
@@ -3391,6 +3391,7 @@ fn checkpoint_writer(
 pub struct CpalCaptureWorker {
     input: crate::cpal_input::InputStream,
     engine: CaptureEngine,
+    input_filter: Option<CaptureInputFilter>,
     timeout: std::time::Duration,
     stop_timeout: std::time::Duration,
     source_stopped: bool,
@@ -3417,6 +3418,16 @@ pub struct CpalCaptureWorker {
     unknown_retirement: Option<UnknownWriterRetirement>,
     #[cfg(all(debug_assertions, feature = "capture-test-faults"))]
     test_uncommitted_failure_frame: Option<u64>,
+}
+
+#[cfg(windows)]
+struct CaptureInputFilter {
+    highpass: crate::dsp::ChannelHighPassBank,
+    vibration_channel: Option<usize>,
+    scratch: Box<[f32]>,
+    // Packet start is unique within this worker's single source generation.
+    // It remains the same when the raw chunk moves between the retry slots.
+    staged_start: Option<u64>,
 }
 
 /// Explicitly enabled, library-only pretrigger capacity. The requested memory
@@ -4294,23 +4305,33 @@ impl CpalCaptureWorker {
         config: &crate::cpal_input::InputConfig,
         writer_queue_capacity: usize,
     ) -> Result<Self, String> {
-        Self::open_with(config, writer_queue_capacity, crate::cpal_input::InputStream::open)
+        Self::open_with_filter(config, writer_queue_capacity, crate::audio::CaptureFilterPolicy::disabled())
+    }
+
+    pub(crate) fn open_with_filter(
+        config: &crate::cpal_input::InputConfig,
+        writer_queue_capacity: usize,
+        filter_policy: crate::audio::CaptureFilterPolicy,
+    ) -> Result<Self, String> {
+        Self::open_with_policy(config, writer_queue_capacity, filter_policy, crate::cpal_input::InputStream::open)
     }
 
     pub(crate) fn open_for_recording(
         config: &crate::cpal_input::InputConfig,
         writer_queue_capacity: usize,
+        filter_policy: crate::audio::CaptureFilterPolicy,
     ) -> Result<Self, String> {
-        Self::open_with(config, writer_queue_capacity, crate::cpal_input::InputStream::open_for_recording)
+        Self::open_with_policy(config, writer_queue_capacity, filter_policy, crate::cpal_input::InputStream::open_for_recording)
     }
 
     pub(crate) fn open_for_recording_with_asio_monitor(
         config: &crate::cpal_input::InputConfig,
         writer_queue_capacity: usize,
+        filter_policy: crate::audio::CaptureFilterPolicy,
         monitor: crate::cpal_input::AsioMonitorRequest,
     ) -> Result<(Self, Option<String>), String> {
         let mut monitor_error = None;
-        let worker = Self::open_with(config, writer_queue_capacity, |config| {
+        let worker = Self::open_with_policy(config, writer_queue_capacity, filter_policy, |config| {
             let (input, error) =
                 crate::cpal_input::InputStream::open_for_recording_with_asio_monitor(config, monitor)?;
             monitor_error = error;
@@ -4319,20 +4340,38 @@ impl CpalCaptureWorker {
         Ok((worker, monitor_error))
     }
 
-    fn open_with(
+    fn open_with_policy(
         config: &crate::cpal_input::InputConfig,
         writer_queue_capacity: usize,
+        filter_policy: crate::audio::CaptureFilterPolicy,
         open_input: impl FnOnce(&crate::cpal_input::InputConfig) -> Result<crate::cpal_input::InputStream, String>,
     ) -> Result<Self, String> {
-        let engine = CaptureEngine::new(
-            config.sample_rate,
-            usize::from(config.channels),
-            writer_queue_capacity,
-        )?;
+        let channels = usize::from(config.channels);
+        let engine = CaptureEngine::new(config.sample_rate, channels, writer_queue_capacity)?;
+        config.validate_buffers()?;
+        let input_filter = if filter_policy.highpass_20hz_enabled {
+            let highpass = crate::dsp::ChannelHighPassBank::new(
+                channels, crate::dsp::CAPTURE_HIGHPASS_CUTOFF_HZ, f64::from(config.sample_rate),
+            ).map_err(|error| format!("cannot configure capture high-pass filter: {error:?}"))?;
+            let samples = config.max_callback_frames * channels; // Checked by validate_buffers.
+            let mut scratch = Vec::new();
+            scratch.try_reserve_exact(samples).map_err(|error| error.to_string())?;
+            scratch.resize(samples, 0.0);
+            Some(CaptureInputFilter {
+                highpass,
+                vibration_channel: filter_policy.vibration_channel
+                    .filter(|&channel| channel < config.channels).map(usize::from),
+                scratch: scratch.into_boxed_slice(),
+                staged_start: None,
+            })
+        } else {
+            None
+        };
         let input = open_input(config)?;
         Ok(Self {
             input,
             engine,
+            input_filter,
             timeout: std::time::Duration::from_secs(2),
             stop_timeout: std::time::Duration::from_secs(2),
             source_stopped: false,
@@ -4361,7 +4400,8 @@ impl CpalCaptureWorker {
     pub(crate) fn synthetic_unstarted_for_retirement(
         config: &crate::cpal_input::InputConfig, writer_queue_capacity: usize,
     ) -> Result<Self, String> {
-        Self::open_with(config, writer_queue_capacity, crate::cpal_input::InputStream::synthetic_unstarted)
+        Self::open_with_policy(config, writer_queue_capacity, crate::audio::CaptureFilterPolicy::disabled(),
+            crate::cpal_input::InputStream::synthetic_unstarted)
     }
 
     #[cfg(test)]
@@ -5845,9 +5885,9 @@ impl CpalCaptureWorker {
     // boundary: never put it back into pending_input. Once ring continuity is
     // unknown, freeze it for recovery and reject all new historical starts.
     fn accept_input_chunk(engine: &mut CaptureEngine, pretrigger: &mut Option<PretriggerState>,
-        source_stopped: bool, chunk: &crate::cpal_input::InputChunk,
+        source_stopped: bool, chunk: &crate::cpal_input::InputChunk, block: AudioBlock<'_>,
         allow_failed_source: bool) -> Result<(), CaptureInputError> {
-        if let Err(error) = engine.accept_inner(chunk.as_audio_block(), allow_failed_source) {
+        if let Err(error) = engine.accept_inner(AudioBlock { ..block }, allow_failed_source) {
             if error.committed {
                 if let Some(history) = pretrigger { history.disabled = true; }
                 engine.fail_source(error.reason.clone());
@@ -5864,7 +5904,6 @@ impl CpalCaptureWorker {
         // without a pending guard no new historical start is possible.
         if source_stopped && !history.prepared.iter().any(|slot|
             slot.status == PreparedEnvelopeStatus::Bound && slot.reservation.is_some()) { return Ok(()); }
-        let block = chunk.as_audio_block();
         let qpc = chunk.wasapi_qpc_diagnostic().and_then(|diagnostic| {
             (diagnostic.validity == crate::cpal_input::WasapiQpcValidity::Valid).then_some(
                 crate::pretrigger_ring::RawPacketQpc { capture_nanos:diagnostic.capture_nanos,
@@ -5956,7 +5995,7 @@ impl CpalCaptureWorker {
     // be used to infer whether it is safe to replay.
     fn dispatch_inflight_with<F>(&mut self, allow_failed_source: bool, operation: F) -> bool
     where F: FnOnce(&mut CaptureEngine, &mut Option<PretriggerState>, bool,
-        &crate::cpal_input::InputChunk, bool) -> Result<(), CaptureInputError> {
+        &crate::cpal_input::InputChunk, AudioBlock<'_>, bool) -> Result<(), CaptureInputError> {
         if self.inflight_unknown || self.committed_input.is_some() || self.inflight_input.is_none() {
             self.inflight_unknown |= self.inflight_input.is_some();
             if let Some(history) = &mut self.pretrigger { history.disabled = true; }
@@ -5992,9 +6031,27 @@ impl CpalCaptureWorker {
         let outcome = {
             let engine = &mut self.engine;
             let history = &mut self.pretrigger;
+            let input_filter = &mut self.input_filter;
             let chunk = self.inflight_input.as_ref().expect("checked in-flight input");
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let result = operation(engine, history, source_stopped, chunk, allow_failed_source);
+                let mut block = chunk.as_audio_block();
+                // Both pump and stopped-source drain dispatch through this
+                // slot. Only the view changes; raw custody never does.
+                if let Some(filter) = input_filter {
+                    let scratch = &mut filter.scratch[..block.data.len()];
+                    if filter.staged_start != Some(block.sample_start) {
+                        if let Err(error) = filter.highpass.process_interleaved_masked_into(
+                            block.data, scratch, filter.vibration_channel,
+                        ) {
+                            let reason = format!("cannot filter capture input: {error:?}");
+                            engine.fail_source(reason.clone());
+                            return Err(CaptureInputError { reason, committed: false });
+                        }
+                        filter.staged_start = Some(block.sample_start);
+                    }
+                    block.data = scratch;
+                }
+                let result = operation(engine, history, source_stopped, chunk, block, allow_failed_source);
                 #[cfg(all(debug_assertions, feature = "capture-test-faults"))]
                 if result.is_ok() && test_unknown_probe.is_some_and(|(id, previous)| {
                     engine.coordinator.snapshot(id).is_ok_and(|current| current.retained_frames > previous)
@@ -7726,21 +7783,22 @@ mod tests {
 
     #[cfg(windows)]
     fn synthetic_pretrigger_worker(capacity_frames: usize) -> CpalCaptureWorker {
+        synthetic_pretrigger_worker_with_policy(capacity_frames, crate::audio::CaptureFilterPolicy::disabled())
+    }
+
+    #[cfg(windows)]
+    fn synthetic_pretrigger_worker_with_policy(capacity_frames: usize, policy: crate::audio::CaptureFilterPolicy) -> CpalCaptureWorker {
         use crate::cpal_input::{HostKind, InputConfig, InputStream};
         let config = InputConfig { host:HostKind::Wasapi, device_id:"synthetic".into(), sample_rate:1_000,
             channels:1, max_callback_frames:8, queue_capacity:8, dyblue:None };
-        let input = InputStream::synthetic(&config).unwrap();
-        let mut engine = CaptureEngine::new(1_000, 1, 8).unwrap();
-        engine.set_stream_generation(7).unwrap();
-        let history = PretriggerState::new(7, 1_000, 1, PretriggerOptions { capacity_frames,
+        let mut worker = CpalCaptureWorker::open_with_policy(&config, 8, policy, InputStream::synthetic).unwrap();
+        worker.set_stream_generation(7).unwrap();
+        worker.keep_stream_open = true; // Synthetic input has no native WASAPI prefix proof.
+        worker.enable_pretrigger(PretriggerOptions { capacity_frames,
             max_packets:8, max_pins:2, memory_limit_bytes:1_000_000, max_remembered_requests:8 }).unwrap();
-        CpalCaptureWorker { input, engine, timeout:Duration::from_secs(2), stop_timeout:Duration::from_millis(10),
-            source_stopped:false, priority_warning_sent:false, source_quiescent:None, pending_finalization:None,
-            host:HostKind::Wasapi, started:true, keep_stream_open:true, pending_input:None, pending_input_rejected:false,
-            inflight_input:None, inflight_unknown:false, committed_input:None,
-            raw_diversion:false, first_unprojected_sample:None, pretrigger:Some(history), raw_recovery_batch:None,
-            unknown_retirement:None,
-            #[cfg(all(debug_assertions, feature = "capture-test-faults"))] test_uncommitted_failure_frame:None }
+        worker.started = true;
+        worker.stop_timeout = Duration::from_millis(10);
+        worker
     }
 
     #[cfg(windows)]
@@ -9397,6 +9455,85 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn capture_highpass_is_shared_by_ring_wav_preview_and_monitor_after_retry_and_drain() {
+        use crate::audio::CaptureFilterPolicy;
+        use crate::cpal_input::{HostKind, InputConfig, InputStream};
+        use crate::dsp::{ChannelHighPassBank, CAPTURE_HIGHPASS_CUTOFF_HZ};
+        const RATE: u32 = 8000;
+        const WARMUP: usize = 400;
+        const LIVE: usize = 16_000;
+        const DRAIN: usize = 8_000;
+        let config = InputConfig { host: HostKind::Wasapi, device_id: "synthetic".into(), sample_rate: RATE,
+            channels: 2, max_callback_frames: 4096, queue_capacity: 8, dyblue: None };
+        let policy = CaptureFilterPolicy { highpass_20hz_enabled: true, vibration_channel: Some(1) };
+        let mut worker = CpalCaptureWorker::open_with_policy(&config, 128, policy, InputStream::synthetic_unstarted).unwrap();
+        worker.set_stream_generation(7).unwrap();
+        worker.keep_stream_open = true;
+        worker.enable_pretrigger(PretriggerOptions { capacity_frames: LIVE, max_packets: 32,
+            max_pins: 2, memory_limit_bytes: 1_000_000, max_remembered_requests: 4 }).unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let id = worker.engine.request_with_factory((LIVE + DRAIN - WARMUP) as f64 / f64::from(RATE),
+            CaptureStart::FreshSource(0.0), vec![0, 1], temp.path().into(), Arc::new(FileFactory), None).unwrap();
+        worker.start_with(|input| input.synthetic_start(&[], Ok(()))).unwrap();
+        let (preview, preview_rx) = live_preview_channel(RATE, &[0, 1]).unwrap();
+        worker.attach_live_preview(id, preview);
+        let (monitor, mut monitor_rx, _) = live_monitor_channel_with_options(RATE, 2, 0, 0.0, 3000, 0, 0).unwrap();
+        assert!(worker.attach_live_monitor(id, monitor));
+        let raw: Vec<_> = (0..LIVE + DRAIN).flat_map(|i| {
+            let t = std::f64::consts::TAU * i as f64 / f64::from(RATE);
+            let sample = (0.3 * (t * 5.0).sin() + 0.2 * (t * 1000.0).sin()) as f32;
+            [sample, if i == WARMUP { -0.0 } else { sample }]
+        }).collect();
+        let mut expected = vec![0.; raw.len()];
+        ChannelHighPassBank::new(2, CAPTURE_HIGHPASS_CUTOFF_HZ, f64::from(RATE)).unwrap()
+            .process_interleaved_masked_into(&raw, &mut expected, Some(1)).unwrap();
+        let bits = |samples: &[f32]| samples.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+        let mut events = Vec::new();
+        let mut preview_packets = 0;
+        for (i, packet) in raw[..2 * LIVE].chunks(8000).enumerate() {
+            worker.input.synthetic_push(packet, None);
+            if i == 1 {
+                worker.inflight_input = worker.input.try_recv();
+                assert!(!worker.dispatch_inflight_with(false, |_, _, _, _, block, _| {
+                    let start = 2 * block.sample_start as usize;
+                    assert!(bits(block.data) == bits(&expected[start..start + block.data.len()]));
+                    Err(CaptureInputError { reason: "uncommitted fixture rejection".into(), committed: false })
+                }));
+                assert!(worker.pending_input_rejected);
+                assert_eq!(bits(worker.pending_input.as_ref().unwrap().as_audio_block().data), bits(packet));
+            }
+            events.extend(worker.pump());
+            while let Some(packet) = preview_rx.try_recv() {
+                let start = 2 * (WARMUP + packet.start_frame() as usize);
+                preview_packets += 1;
+                assert!(bits(packet.samples()) == bits(&expected[start..start + packet.samples().len()]), "preview must match one filter pass");
+            }
+        }
+        assert!(preview_packets > 0);
+        let ring = &worker.pretrigger.as_ref().unwrap().ring;
+        let mut retained = vec![0.; LIVE * 2];
+        ring.copy_recovery_snapshot(&ring.recovery_snapshot(), &mut retained).unwrap();
+        assert_eq!(bits(&retained), bits(&expected[..2 * LIVE]));
+        worker.engine.live_monitor.take().unwrap().1.finish_gracefully();
+        let mut monitored = vec![0.; LIVE - WARMUP];
+        assert_eq!(monitor_rx.fill_at(&mut monitored, 1, worker.input.stream_clock_origin()), LIVE - WARMUP);
+        // Playout applies its own 64-frame EOF fade, after the capture tap.
+        let steady = monitored.len() - 64;
+        assert!(monitored[..steady].iter().copied().eq(expected[2 * WARMUP..].chunks_exact(2).take(steady).map(|f| f[0])));
+        assert_eq!(monitored.last(), Some(&0.0));
+        for packet in raw[2 * LIVE..].chunks(8000) { worker.input.synthetic_push(packet, None); }
+        assert_eq!(worker.engine.coordinator.next_sample(), LIVE as u64);
+        events.extend(worker.shutdown(Duration::from_secs(5)).events);
+        assert_eq!(worker.engine.coordinator.next_sample(), (LIVE + DRAIN) as u64);
+        let path = events.iter().find_map(|event| match event {
+            CaptureEvent::AudioDurable { report, .. } | CaptureEvent::Partial { report, .. } => Some(&report.path),
+            _ => None,
+        }).expect("completed WAV");
+        assert!(bits(&samples_in_wav(path)) == bits(&expected[2 * WARMUP..]), "WAV must include the filtered stopped-source drain");
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn engine_budget_rejection_keeps_uncommitted_input_out_of_ring() {
         let temp = tempfile::tempdir().unwrap();
         let mut worker = synthetic_pretrigger_worker(64);
@@ -9412,6 +9549,49 @@ mod tests {
         assert!(worker.pending_input.is_some());
         assert!(worker.committed_input.is_none());
         assert!(!worker.shutdown(Duration::ZERO).writers_settled);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn capture_highpass_queue_full_keeps_filtered_writer_and_bit_exact_raw_recovery() {
+        use crate::audio::CaptureFilterPolicy;
+        use crate::dsp::{ChannelHighPassBank, CAPTURE_HIGHPASS_CUTOFF_HZ};
+        let policy = CaptureFilterPolicy { highpass_20hz_enabled: true, vibration_channel: None };
+        let mut worker = synthetic_pretrigger_worker_with_policy(64, policy);
+        let temp = tempfile::tempdir().unwrap();
+        let directory = std::fs::canonicalize(temp.path()).unwrap();
+        let id = worker.engine.request_with_factory(0.1, CaptureStart::FreshSource(0.0), vec![0],
+            directory.clone(), Arc::new(FileFactory), None).unwrap();
+        for _ in 0..6 {
+            worker.input.synthetic_push(&[0.25; 8], None);
+            worker.pump();
+        }
+        let (blocked, _receiver) = mpsc::sync_channel(0);
+        let writer = std::mem::replace(&mut worker.engine.sessions.get_mut(&id).unwrap().writer, blocked);
+        let raw = [0.25, 0.5, -0.0, 0.75, -0.5, 0.125, 0.5, -0.25];
+        worker.input.synthetic_push(&raw, None);
+        worker.input.synthetic_push(&[-0.0, 0.75], None);
+        worker.pump();
+        assert!(worker.engine.failure().unwrap().contains("queue full"));
+        assert_eq!(worker.engine.coordinator.next_sample(), 56);
+        assert!(worker.pending_input.is_none());
+        assert_eq!(worker.pretrigger.as_ref().unwrap().ring.retained_range(), Some(0..48));
+        let mut expected = [0.; 8];
+        ChannelHighPassBank::new(1, CAPTURE_HIGHPASS_CUTOFF_HZ, 1000.0).unwrap()
+            .process_interleaved_into(&raw, &mut expected).unwrap();
+        let processed = &worker.engine.sessions[&id].live_recovery[0].payload.samples;
+        assert_eq!(processed.as_ref(), &expected[2..]);
+        let bits = |samples: &[f32]| samples.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+        assert_eq!(bits(worker.committed_input_recovery().unwrap().unwrap().samples), bits(&raw));
+        let (generation, manifest) = raw_test_request(&directory);
+        let batch = worker.freeze_reserved_raw_recovery(&generation, [9; 32], &manifest).unwrap().unwrap();
+        let committed = batch.block(0).unwrap();
+        assert_eq!(committed.engine_commit_state, InputCommitState::Committed);
+        assert_eq!(bits(committed.samples), bits(&raw));
+        let queued = batch.block(1).unwrap();
+        assert_eq!(queued.engine_commit_state, InputCommitState::NotCommitted);
+        assert_eq!(bits(queued.samples), bits(&[-0.0, 0.75]));
+        worker.engine.sessions.get_mut(&id).unwrap().writer = writer;
     }
 
     #[cfg(windows)]
@@ -9461,7 +9641,7 @@ mod tests {
             worker.input.synthetic_push_with_qpc(&[1.0, 2.0, 3.0, 4.0], Some(0.0), 1_000_000_000, 1_010_000_000);
             worker.input.synthetic_push_with_qpc(&[5.0, 6.0], Some(0.0), 1_004_000_000, 1_014_000_000);
             worker.inflight_input = worker.input.try_recv();
-            assert!(!worker.dispatch_inflight_with(false, |engine, history, stopped, chunk, allow| {
+            assert!(!worker.dispatch_inflight_with(false, |engine, history, stopped, chunk, block, allow| {
                 match stage {
                     0 => panic!("before engine commit"),
                     1 => {
@@ -9472,9 +9652,9 @@ mod tests {
                         session.live_recovery_samples = 1;
                         panic!("after one ledger update before cursor commit");
                     }
-                    2 => { engine.accept_inner(chunk.as_audio_block(), allow).unwrap(); panic!("after engine commit"); }
+                    2 => { engine.accept_inner(block, allow).unwrap(); panic!("after engine commit"); }
                     _ => {
-                        CpalCaptureWorker::accept_input_chunk(engine, history, stopped, chunk, allow).unwrap();
+                        CpalCaptureWorker::accept_input_chunk(engine, history, stopped, chunk, block, allow).unwrap();
                         panic!("after ring update");
                     }
                 }
@@ -9520,8 +9700,8 @@ mod tests {
         worker.source_quiescent = Some(true);
         worker.pending_finalization = Some(SourceFinish::Partial);
         worker.inflight_input = worker.input.try_recv();
-        assert!(!worker.dispatch_inflight_with(true, |engine, _, _, chunk, _| {
-            engine.accept_inner(chunk.as_audio_block(), true).unwrap();
+        assert!(!worker.dispatch_inflight_with(true, |engine, _, _, _, block, _| {
+            engine.accept_inner(block, true).unwrap();
             panic!("drain outcome unknown")
         }));
         worker.finalize_stopped_source(None);
@@ -10333,6 +10513,7 @@ mod tests {
         engine.set_stream_generation(7).unwrap();
         let id = engine.request(1.0, -1.0, vec![0], directory.path().into()).unwrap();
         let mut worker = CpalCaptureWorker {
+            input_filter: None,
             input, engine, timeout: Duration::from_secs(2), stop_timeout: Duration::from_millis(10),
             source_stopped: false, priority_warning_sent: false, source_quiescent: None,
             pending_finalization: None, host: HostKind::Wasapi, started: true, keep_stream_open: false,
@@ -10395,6 +10576,7 @@ mod tests {
         assert_eq!(input.fault(), Some(InputFault::QueueFull));
         let engine = CaptureEngine::new(20, 1, 4).unwrap();
         let mut worker = CpalCaptureWorker {
+            input_filter: None,
             input, engine, timeout: Duration::from_secs(2), stop_timeout: Duration::from_millis(10),
             source_stopped: false, priority_warning_sent: false, source_quiescent: None,
             pending_finalization: None, host: HostKind::Wasapi, started: true, keep_stream_open: false,
@@ -10441,6 +10623,7 @@ mod tests {
             thread::sleep(Duration::from_millis(1));
         }
         let mut worker = CpalCaptureWorker {
+            input_filter: None,
             input, engine, timeout: Duration::from_secs(2), stop_timeout: Duration::from_millis(10),
             source_stopped: false, priority_warning_sent: false, source_quiescent: None,
             pending_finalization: None, host: HostKind::Wasapi, started: true, keep_stream_open: false,
@@ -10466,6 +10649,7 @@ mod tests {
         for sample in 0..120 { input.synthetic_push(&[sample as f32], None); }
         let engine = CaptureEngine::new(20, 1, 4).unwrap();
         let mut worker = CpalCaptureWorker {
+            input_filter: None,
             input, engine, timeout: Duration::from_secs(2), stop_timeout: Duration::from_millis(10),
             source_stopped: true, priority_warning_sent: false, source_quiescent: Some(true),
             pending_finalization: Some(SourceFinish::Partial), host: HostKind::Wasapi, started: true, keep_stream_open: false,
@@ -10492,6 +10676,7 @@ mod tests {
         input.synthetic_push(&[1.0, 2.0], None);
         let engine = CaptureEngine::new(20, 1, 4).unwrap();
         let mut worker = CpalCaptureWorker {
+            input_filter: None,
             input, engine, timeout: Duration::from_secs(2), stop_timeout: Duration::from_millis(10),
             source_stopped: true, priority_warning_sent: false, source_quiescent: Some(true),
             pending_finalization: Some(SourceFinish::Partial), host: HostKind::Wasapi, started: true, keep_stream_open: false,
@@ -10658,6 +10843,7 @@ mod tests {
         let input = InputStream::synthetic_unstarted(&config).unwrap();
         let engine = CaptureEngine::new(1000, 2, writer_capacity).unwrap();
         let mut worker = CpalCaptureWorker {
+            input_filter: None,
             input, engine, timeout: Duration::from_secs(2), stop_timeout: Duration::from_millis(10),
             source_stopped: false, priority_warning_sent: false, source_quiescent: None,
             pending_finalization: None, host, started: false, keep_stream_open: false,

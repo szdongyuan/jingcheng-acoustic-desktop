@@ -2170,6 +2170,7 @@ fn build_request(
     Ok(PlannedCapture {
         input: ReservedCaptureSessionInput {
             input: request.input_config().clone(),
+            filter_policy: request.filter_policy(),
             database_path: db_path,
             // Bind one persistent reservation to a scanner event, even if
             // the client loses its reply or the sidecar restarts.

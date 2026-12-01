@@ -2,6 +2,7 @@
 
 use crate::current_meter_io::MeterPlan;
 use crate::develop_managed_inputs::{self, ManagedInputAsset};
+use jingchen_backend::audio::CaptureFilterPolicy;
 use jingchen_backend::audio_output::FrozenOutput;
 use jingchen_backend::develop_analysis_inputs::{FrozenDevelopAnalysis, RegisteredPcmFacts};
 use jingchen_backend::develop_goldens::DevelopGoldens;
@@ -28,6 +29,7 @@ pub(crate) fn capture_source_identity(
 #[derive(Clone)]
 pub(crate) struct CapturePlan {
     pub(crate) config_id: i64,
+    pub(crate) filter_policy: CaptureFilterPolicy,
     pub(crate) hardware: ManagedInputAsset,
     pub(crate) physical_columns: Vec<u16>,
     pub(crate) spec: WavSpec,
@@ -182,6 +184,7 @@ impl CapturePlan {
                 "录音目标超出了当前 develop 分析可读取的 RIFF 文件容量",
             ));
         }
+        let filter_policy = CaptureFilterPolicy::from_config(&config);
         let mut config_snapshot = json!({
             "schema": "analysis-input/v1",
             "config": config,
@@ -243,6 +246,7 @@ impl CapturePlan {
             physical_columns: columns,
             spec,
             config_snapshot,
+            filter_policy,
             calibration_snapshot,
             frozen_output,
             current_meter: Ok(None),
@@ -620,6 +624,18 @@ mod tests {
             calibration_sha256: String::new(),
         };
         (raw, hardware)
+    }
+
+    #[test]
+    fn capture_plan_freezes_filter_and_physical_vibration_from_config() {
+        let (mut raw, hardware) = inputs();
+        raw["config"]["vibration_view_channel_index"] = json!(2);
+        let on = CapturePlan::freeze(raw.clone(), 1, hardware.clone(), &Value::Null, None).unwrap();
+        raw["config"]["capture_highpass_20hz_enabled"] = json!(false);
+        let off = CapturePlan::freeze(raw, 1, hardware, &Value::Null, None).unwrap();
+        assert!(on.filter_policy.filters_channel(0));
+        assert!(!on.filter_policy.filters_channel(2));
+        assert_eq!(off.filter_policy, CaptureFilterPolicy { highpass_20hz_enabled: false, vibration_channel: Some(2) });
     }
 
     #[test]

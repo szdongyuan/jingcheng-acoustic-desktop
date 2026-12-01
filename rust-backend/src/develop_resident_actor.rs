@@ -1,12 +1,12 @@
 //! A source thread owns CPAL, history, and the windows on one endpoint. It
 //! hands bounded, ordered PCM to independent storage workers.
 
+use crate::develop_live_monitor::WindowMonitor;
 use crate::develop_stream_generation;
 use crossbeam_queue::ArrayQueue;
-use jingchen_backend::audio::{DevelopCursorWindow, RetainedBlock};
+use jingchen_backend::audio::{CaptureFilterPolicy, DevelopCursorWindow, RetainedBlock};
 use jingchen_backend::audio_generation::ActiveAudioGeneration;
 use jingchen_backend::audio_process_lease::WasapiMonitorPermit;
-use jingchen_backend::capture_worker::LiveMonitorSender;
 use jingchen_backend::cpal_input::InputConfig;
 use jingchen_backend::develop_capture_source::{ProjectedBlock, SourceOutcome};
 use jingchen_backend::develop_resident_input::{
@@ -29,7 +29,7 @@ use std::{
 
 type Result<T> = std::result::Result<T, (&'static str, String)>;
 pub(crate) const MAX_RECORDINGS: usize = 6;
-const RESIDENT_BYTES: usize = 256 * 1024 * 1024;
+const RESIDENT_BYTES: usize = 384 * 1024 * 1024;
 const QUEUE_BLOCKS: usize = 256;
 const QUEUE_BYTES: usize = 16 * 1024 * 1024;
 const RETAIN_IDLE: Duration = Duration::from_secs(20);
@@ -158,16 +158,18 @@ struct Admission {
     ticket: ResidentTriggerTicket,
     columns: Vec<u16>,
     frames: u64,
+    filter_policy: CaptureFilterPolicy,
     feed: Arc<Feed>,
-    monitor: Option<LiveMonitorSender>,
+    monitor: Option<WindowMonitor>,
     reply: SyncSender<Result<u64>>,
 }
 
 struct LiveWindow {
     bounds: DevelopCursorWindow,
     columns: Vec<u16>,
+    filter_policy: CaptureFilterPolicy,
     feed: Arc<Feed>,
-    monitor: Option<LiveMonitorSender>,
+    monitor: Option<WindowMonitor>,
     stop: Option<WindowStop>,
     history: Option<AcceptedResidentTicket>,
 }
@@ -535,10 +537,11 @@ impl ResidentSource {
         ticket: ResidentTriggerTicket,
         columns: Vec<u16>,
         frames: u64,
+        filter_policy: CaptureFilterPolicy,
         canceled: Arc<AtomicBool>,
         writer_failed: Arc<AtomicBool>,
     ) -> Result<ResidentWindow> {
-        self.attach_with_monitor(ticket, columns, frames, canceled, writer_failed, None)
+        self.attach_with_monitor(ticket, columns, frames, filter_policy, canceled, writer_failed, None)
     }
 
     pub(crate) fn attach_with_monitor(
@@ -546,9 +549,10 @@ impl ResidentSource {
         ticket: ResidentTriggerTicket,
         columns: Vec<u16>,
         frames: u64,
+        filter_policy: CaptureFilterPolicy,
         canceled: Arc<AtomicBool>,
         writer_failed: Arc<AtomicBool>,
-        monitor: Option<LiveMonitorSender>,
+        monitor: Option<WindowMonitor>,
     ) -> Result<ResidentWindow> {
         let feed = Arc::new(Feed {
             blocks: ArrayQueue::new(QUEUE_BLOCKS),
@@ -568,6 +572,7 @@ impl ResidentSource {
                 ticket,
                 columns,
                 frames,
+                filter_policy,
                 feed: Arc::clone(&feed),
                 monitor,
                 reply,
@@ -942,6 +947,7 @@ fn admit(
             .columns
             .iter()
             .any(|column| *column >= input.channels)
+        || command.monitor.as_ref().is_some_and(|monitor| monitor.source_channel >= input.channels)
     {
         let _ = command.reply.send(Err((
             "CAPTURE_WINDOW_REFUSED",
@@ -1006,7 +1012,7 @@ fn admit(
                     .and_then(|data| {
                         source
                             .history()
-                            .copy_projected_for_recovery(pin, &channels, data)
+                            .copy_projected_for_recovery_with_policy(pin, &channels, command.filter_policy, data)
                             .ok()
                     })
                     .is_some();
@@ -1062,6 +1068,7 @@ fn admit(
     windows.push(LiveWindow {
         bounds,
         columns: command.columns,
+        filter_policy: command.filter_policy,
         feed: command.feed,
         monitor: command.monitor,
         stop: None,
@@ -1085,7 +1092,7 @@ fn stage_seed(
         Err(error) => return Err((format!("历史录音窗口未接纳 ({error:?})"), samples)),
     };
     let ready = handoff
-        .prepare_seed(channels, samples)
+        .prepare_seed_with_policy(channels, command.filter_policy, samples)
         .map_err(|(_, _, samples, error)| (format!("历史录音复制失败 ({error:?})"), samples))?;
     ready
         .try_handoff(|info, _, samples| {
@@ -1111,7 +1118,7 @@ fn fanout(
     staged
         .try_reserve_exact(blocks.len())
         .map_err(|error| error.to_string())?;
-    for (block_idx, block) in blocks.iter().enumerate() {
+    for block in blocks {
         let Some((window_idx, window)) = windows
             .iter()
             .enumerate()
@@ -1148,14 +1155,31 @@ fn fanout(
         samples
             .try_reserve_exact(sample_count)
             .map_err(|error| error.to_string())?;
-        for frame in block.data.chunks_exact(input_channels).take(frame_count) {
-            samples.extend(window.columns.iter().map(|col| frame[usize::from(*col)]));
+        let filtered = if window.filter_policy.highpass_20hz_enabled {
+            block.filtered.ok_or("窗口缺少高通采样")?
+        } else {
+            block.data
+        };
+        let raw_len = frame_count * input_channels;
+        for (raw, filtered) in block.data[..raw_len].chunks_exact(input_channels)
+            .zip(filtered.chunks_exact(input_channels))
+        {
+            samples.extend(window.columns.iter().map(|&col| {
+                let frame = if window.filter_policy.filters_channel(col) { filtered } else { raw };
+                frame[usize::from(col)]
+            }));
         }
+        let monitor_samples = window.monitor.as_ref().map(|monitor| {
+            let source = if window.filter_policy.filters_channel(monitor.source_channel) {
+                filtered
+            } else {
+                block.data
+            };
+            &source[..raw_len]
+        });
         staged.push((
             window_idx,
-            block_idx,
-            block_start,
-            frame_count * input_channels,
+            monitor_samples,
             ProjectedBlock {
                 start_frame: block_start,
                 frames,
@@ -1164,13 +1188,12 @@ fn fanout(
         ));
     }
     let observed_at = Instant::now();
-    for (window_idx, block_idx, block_start, raw_len, block) in staged {
+    for (window_idx, monitor_samples, block) in staged {
         let window = &mut windows[window_idx];
+        let start_frame = block.start_frame;
         push_projected(&window.feed, block)?;
-        if let Some(monitor) = window.monitor.as_mut() {
-            if !monitor.is_stopped() {
-                monitor.publish(block_start, observed_at, &blocks[block_idx].data[..raw_len]);
-            }
+        if let Some((monitor, samples)) = window.monitor.as_mut().zip(monitor_samples) {
+            monitor.sender.publish(start_frame, observed_at, samples);
         }
     }
     Ok(true)
@@ -1212,7 +1235,7 @@ fn end_window(
         .saturating_sub(window.bounds.source_start);
     if outcome == SourceOutcome::Complete {
         if let Some(monitor) = window.monitor {
-            monitor.finish_gracefully();
+            monitor.sender.finish_gracefully();
         }
         window
             .feed
@@ -1326,7 +1349,7 @@ mod tests {
 
         let target = 24_000;
         let window = source
-            .attach(ticket, vec![0], target, canceled, Arc::default())
+            .attach(ticket, vec![0], target, CaptureFilterPolicy::disabled(), canceled, Arc::default())
             .unwrap();
         assert_eq!(window.source_start, start);
         let mut next = start;
@@ -1368,6 +1391,7 @@ mod tests {
                 source_end: source_start + 100,
             },
             columns,
+            filter_policy: CaptureFilterPolicy::disabled(),
             feed: Arc::new(Feed {
                 blocks: ArrayQueue::new(1),
                 bytes: AtomicUsize::new(0),
@@ -1386,6 +1410,39 @@ mod tests {
     }
 
     #[test]
+    fn shared_packet_allows_independent_window_policies_and_physical_monitor_channels() {
+        use jingchen_backend::capture_worker::live_monitor_channel_with_options;
+        let mut windows = [window(1, 0, vec![0, 1]), window(2, 0, vec![0, 1]), window(3, 0, vec![1])];
+        let policy = CaptureFilterPolicy { highpass_20hz_enabled: true, vibration_channel: Some(1) };
+        windows[0].filter_policy = policy;
+        windows[2].filter_policy = policy;
+        let mut receivers: Vec<_> = windows.iter_mut().zip([1, 0, 0]).map(|(window, ch)| {
+            let (sender, receiver, _) = live_monitor_channel_with_options(8000, 2, usize::from(ch), 0.0, 100, 10, 0).unwrap();
+            window.monitor = Some(WindowMonitor { sender, source_channel: ch });
+            receiver
+        }).collect();
+        let raw = [0.5, -0.25, 0.625, -0.375].repeat(40);
+        let filtered = [0.125, 0.0, 0.25, 0.125].repeat(40);
+        let blocks = [1, 2, 3].map(|capture_id| RetainedBlock { capture_id, sample_start: 0, sample_end: 80,
+            data: &raw, filtered: Some(&filtered) });
+        push_projected(&windows[2].feed, ProjectedBlock { start_frame: 0, frames: 1, samples: Arc::from([0.0]) }).unwrap();
+        assert_eq!(fanout(&blocks, &mut windows), Ok(false));
+        assert!(windows[..2].iter().all(|window| window.feed.blocks.is_empty()));
+        let previously_queued = ResidentWindow { source_start: 0, feed: Arc::clone(&windows[2].feed) };
+        assert_eq!(previously_queued.receive(None).unwrap().samples.as_ref(), &[0.0]);
+        assert_eq!(fanout(&blocks, &mut windows), Ok(true));
+        let expected_blocks = [[0.125, -0.25, 0.25, -0.375].repeat(40), raw, [-0.25, -0.375].repeat(40)];
+        for (window, expected) in windows.iter().zip(expected_blocks) {
+            assert_eq!(window.feed.blocks.pop().unwrap().samples.as_ref(), expected);
+        }
+        for (receiver, expected) in receivers.iter_mut().zip([[-0.25, -0.375], [0.5, 0.625], [0.125, 0.25]]) {
+            let mut actual = [0.; 2];
+            assert_eq!(receiver.fill(&mut actual, 1), 2);
+            assert_eq!(actual, expected);
+        }
+    }
+
+    #[test]
     fn source_completion_flushes_monitor_before_the_writer_settles_but_cancellation_stops_it() {
         use jingchen_backend::capture_worker::live_monitor_channel_with_options;
         for outcome in [
@@ -1398,7 +1455,7 @@ mod tests {
             tx.publish(0, Instant::now(), &[0.25; 128]);
             let mut window = window(1, 0, vec![0]);
             let writer = Arc::clone(&window.feed);
-            window.monitor = Some(tx);
+            window.monitor = Some(WindowMonitor { sender: tx, source_channel: 0 });
             let complete = outcome == SourceOutcome::Complete;
             end_window(window, outcome, 100, None);
             assert!(writer.ended.get().is_some());
@@ -1471,6 +1528,7 @@ mod tests {
             sample_start: 0,
             sample_end: 1,
             data: &[7.0, 8.0],
+            filtered: None,
         };
         assert_eq!(fanout(&[initial], &mut windows), Ok(true));
         windows[0].feed.writer_failed.store(true, Ordering::Release);
@@ -1490,12 +1548,14 @@ mod tests {
                 sample_start: 0,
                 sample_end: 4,
                 data: &frames,
+                filtered: None,
             },
             RetainedBlock {
                 capture_id: 1,
                 sample_start: 3,
                 sample_end: 7,
                 data: &frames,
+                filtered: None,
             },
         ];
         assert_eq!(fanout(&blocks, &mut windows), Ok(false));
