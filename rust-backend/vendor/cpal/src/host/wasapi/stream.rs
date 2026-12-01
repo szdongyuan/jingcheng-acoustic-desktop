@@ -1642,6 +1642,75 @@ mod render_tests {
         );
         assert!(result.is_err_and(|err| err.kind() == ErrorKind::StreamInvalidated));
     }
+
+    fn test_timestamp() -> OutputStreamTimestamp {
+        OutputStreamTimestamp {
+            callback: StreamInstant::new(1, 0),
+            playback: StreamInstant::new(1, 1_000_000),
+        }
+    }
+
+    fn assert_failed_render_does_not_advance_diagnostics(
+        query_timestamp: impl FnOnce() -> Result<OutputStreamTimestamp, Error>,
+        get_buffer_error: impl FnOnce() -> windows::core::Error,
+        expected_error: ErrorKind,
+    ) {
+        let diagnostics = OutputDiagnosticsHandle::new(4, 2, 48_000, 48_000, false);
+        let mut samples = [0_f32; 2];
+        let mut called = false;
+        unsafe {
+            write_output_buffer(
+                2,
+                4,
+                SampleFormat::F32,
+                &diagnostics,
+                || Ok(test_timestamp()),
+                || Ok(samples.as_mut_ptr().cast()),
+                &mut |_, _| {
+                    called = true;
+                    let snapshot = diagnostics.snapshot();
+                    assert_eq!(snapshot.callbacks, 1);
+                    assert_eq!(snapshot.render_glitches, 0);
+                    assert_eq!(snapshot.max_frames_requested, 2);
+                },
+            )
+        }
+        .unwrap();
+        assert!(called);
+
+        let before = diagnostics.snapshot();
+        let result = unsafe {
+            write_output_buffer(
+                4,
+                4,
+                SampleFormat::F32,
+                &diagnostics,
+                query_timestamp,
+                || Err(get_buffer_error()),
+                &mut |_, _| panic!("failed render must not invoke the callback"),
+            )
+        };
+        assert!(result.is_err_and(|err| err.kind() == expected_error));
+        assert_eq!(diagnostics.snapshot(), before);
+    }
+
+    #[test]
+    fn failed_timestamp_does_not_count_as_a_render_callback() {
+        assert_failed_render_does_not_advance_diagnostics(
+            || Err(ErrorKind::StreamInvalidated.into()),
+            || panic!("timestamp must succeed before GetBuffer"),
+            ErrorKind::StreamInvalidated,
+        );
+    }
+
+    #[test]
+    fn failed_acquisition_does_not_count_as_a_render_callback() {
+        assert_failed_render_does_not_advance_diagnostics(
+            || Ok(test_timestamp()),
+            || Audio::AUDCLNT_E_DEVICE_INVALIDATED.into(),
+            ErrorKind::DeviceNotAvailable,
+        );
+    }
 }
 
 // The loop for writing output data.
@@ -1659,9 +1728,12 @@ fn process_output(
         n => n,
     };
 
-    diagnostics.record_render_request(frames_available);
     unsafe {
-        let (timestamp, buffer) = timestamp_then_acquire(
+        write_output_buffer(
+            frames_available,
+            stream.bytes_per_frame,
+            stream.sample_format,
+            diagnostics,
             || {
                 output_timestamp(
                     stream,
@@ -1671,37 +1743,52 @@ fn process_output(
                 )
             },
             || render_client.GetBuffer(frames_available),
+            data_callback,
         )?;
-
-        debug_assert!(!buffer.is_null());
-
-        let byte_count = frames_available as usize * stream.bytes_per_frame as usize;
-        let buffer_slice = std::slice::from_raw_parts_mut(buffer, byte_count);
-        fill_equilibrium(buffer_slice, stream.sample_format);
-
-        let data = buffer as *mut ();
-        let len = byte_count / stream.sample_format.sample_size();
-        let mut data = Data::from_parts(data, len, stream.sample_format);
-        let info = OutputCallbackInfo { timestamp };
-        data_callback(&mut data, &info);
-
-        if stream.sample_format == SampleFormat::I24 {
-            // WASAPI stores i24 in the upper bits
-            #[expect(
-                clippy::cast_ptr_alignment,
-                reason = "WASAPI guarantees the buffer to be aligned to a frame boundary"
-            )]
-            let buffer_slice_i32 = slice::from_raw_parts_mut(buffer.cast::<i32>(), len);
-            for sample in buffer_slice_i32 {
-                *sample <<= 8;
-            }
-        }
-
         render_client.ReleaseBuffer(frames_available, 0)?;
-
-        *frames_written += frames_available as u64;
     }
+    *frames_written += frames_available as u64;
+    Ok(())
+}
 
+/// On success, the caller must release the acquired buffer.
+///
+/// # Safety
+/// A successful `get_buffer` must return an exclusive buffer of `frames_available * bytes_per_frame`
+/// writable bytes, aligned to the sample format and valid throughout this call.
+unsafe fn write_output_buffer(
+    frames_available: FrameCount,
+    bytes_per_frame: u16,
+    sample_format: SampleFormat,
+    diagnostics: &OutputDiagnosticsHandle,
+    query_timestamp: impl FnOnce() -> Result<OutputStreamTimestamp, Error>,
+    get_buffer: impl FnOnce() -> windows::core::Result<*mut u8>,
+    data_callback: &mut dyn FnMut(&mut Data, &OutputCallbackInfo),
+) -> Result<(), Error> {
+    let (timestamp, buffer) = timestamp_then_acquire(query_timestamp, get_buffer)?;
+    debug_assert!(!buffer.is_null());
+
+    let byte_count = frames_available as usize * bytes_per_frame as usize;
+    let buffer_slice = slice::from_raw_parts_mut(buffer, byte_count);
+    fill_equilibrium(buffer_slice, sample_format);
+
+    let len = byte_count / sample_format.sample_size();
+    let mut data = Data::from_parts(buffer.cast(), len, sample_format);
+    let info = OutputCallbackInfo { timestamp };
+    diagnostics.record_render_request(frames_available);
+    data_callback(&mut data, &info);
+
+    if sample_format == SampleFormat::I24 {
+        // WASAPI stores i24 in the upper bits
+        #[expect(
+            clippy::cast_ptr_alignment,
+            reason = "WASAPI guarantees the buffer to be aligned to a frame boundary"
+        )]
+        let buffer_slice_i32 = slice::from_raw_parts_mut(buffer.cast::<i32>(), len);
+        for sample in buffer_slice_i32 {
+            *sample <<= 8;
+        }
+    }
     Ok(())
 }
 
