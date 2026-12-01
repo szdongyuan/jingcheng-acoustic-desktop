@@ -14,7 +14,9 @@ use jingchen_backend::config_read::{
 use jingchen_backend::config_timing::window_fits;
 use jingchen_backend::fault_type_codec;
 use jingchen_backend::golden_assets::GoldenBinding;
-use jingchen_backend::legacy_channel::{derive_stft_win_hop, normalize_channel};
+use jingchen_backend::legacy_channel::{
+    derive_stft_win_hop, normalize_channel, DEFAULT_SPL_TIME_CONSTANT,
+};
 use jingchen_backend::legacy_config::{normalize_config, CAPTURE_HIGHPASS_20HZ_COLUMN};
 use jingchen_backend::record_analysis::golden_frame_options;
 use rusqlite::{
@@ -284,6 +286,21 @@ pub(crate) fn apply<P>(
                 .map_err(db_error)?;
             }
         }
+    }
+    let spl_time_constant = "spl_time_constant";
+    if !channel_table.columns.contains(spl_time_constant)
+        && prepared.channels.values().any(|channel| {
+            channel
+                .get(spl_time_constant)
+                .and_then(Value::as_f64)
+                .is_some_and(|seconds| seconds != DEFAULT_SPL_TIME_CONSTANT)
+        })
+    {
+        tx.execute_batch(&format!(
+            "ALTER TABLE main.{CHANNEL} ADD COLUMN {spl_time_constant} REAL DEFAULT {DEFAULT_SPL_TIME_CONSTANT}"
+        ))
+        .map_err(db_error)?;
+        channel_table.columns.insert(spl_time_constant.into());
     }
     let binding_table = Table::load(
         &tx,
@@ -1362,6 +1379,116 @@ mod tests {
         assert!(
             conn.total_changes() > before,
             "the config write ran before the failure"
+        );
+        assert_eq!(get_config(&conn, id).unwrap(), original);
+    }
+
+    fn v1_package(source: &Value) -> jingchen_backend::config_package_import::ImportedConfigPackage {
+        use jingchen_backend::config_package_export::write_config_only_package;
+        use std::io::Cursor;
+
+        let mut bytes = Cursor::new(Vec::new());
+        let ai = serde_json::from_value(binding()).unwrap();
+        let summary =
+            write_config_only_package(&mut bytes, source, &ai, "2026-11-20T00:00:00Z", &|| false)
+                .unwrap();
+        assert_eq!(summary.format_version, 1);
+        bytes.set_position(0);
+        read_config_package(bytes, &|| false).unwrap()
+    }
+
+    #[test]
+    fn v1_package_preserves_legacy_spl_time_constant_across_highpass_matrix() {
+        for migrated_highpass in [false, true] {
+            for highpass in [None, Some(false), Some(true)] {
+                let mut conn = fixture();
+                let mut legacy = archive();
+                if migrated_highpass {
+                    legacy[HPF] = json!(false);
+                }
+                let id = import_highpass(&mut conn, &legacy, ConfigAction::Create);
+                legacy["config_name"] = json!("Existing sibling");
+                legacy["channels"][0]["spl_time_constant"] = json!(0.035);
+                legacy["channels"][1]["spl_time_constant"] = Value::Null;
+                let sibling = import_highpass(&mut conn, &legacy, ConfigAction::Create);
+                assert!(get_config(&conn, sibling).unwrap()["channels"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|row| row.get("spl_time_constant").is_none()));
+
+                let mut source = archive();
+                source["channels"][1]["spl_time_constant"] = json!(0.125);
+                if let Some(enabled) = highpass {
+                    source[HPF] = json!(enabled);
+                }
+                let package = v1_package(&source);
+                assert_eq!(
+                    import_highpass(&mut conn, &package.config, ConfigAction::Overwrite),
+                    id
+                );
+                let raw = get_config(&conn, id).unwrap();
+                let restored = normalize_config(&raw, Some(0)).unwrap();
+                let channel = restored["channels"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|row| row["channel_index"] == 0)
+                    .unwrap();
+                assert_eq!(channel["spl_time_constant"], 0.125);
+                let expected_highpass = highpass.map(i64::from).or(migrated_highpass.then_some(1));
+                assert_eq!(
+                    raw["config"].get(HPF).and_then(Value::as_i64),
+                    expected_highpass
+                );
+                assert!(get_config(&conn, sibling).unwrap()["channels"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|row| row["spl_time_constant"] == 0.035));
+            }
+        }
+    }
+
+    #[test]
+    fn v1_package_rolls_back_spl_and_highpass_migrations_on_later_channel_failure() {
+        let mut conn = fixture();
+        let mut source = archive();
+        let id = import_highpass(&mut conn, &source, ConfigAction::Create);
+        let original = get_config(&conn, id).unwrap();
+        source[HPF] = json!(false);
+        source["record_duration"] = json!(0.5);
+        source["channels"][1]["spl_time_constant"] = json!(0.125);
+        let package = v1_package(&source);
+        conn.execute_batch(
+            "CREATE TRIGGER reject_second_channel BEFORE UPDATE ON channel_config_table
+            WHEN NEW.channel_index = 1
+                AND EXISTS(SELECT 1 FROM pragma_table_info('channel_config_table', 'main')
+                    WHERE name = 'spl_time_constant')
+                AND EXISTS(SELECT 1 FROM pragma_table_info('test_config_table', 'main')
+                    WHERE name = 'capture_highpass_20hz_enabled')
+            BEGIN SELECT RAISE(ABORT, 'fixture rollback after SPL write'); END;",
+        )
+        .unwrap();
+        let ai = serde_json::to_value(&package.ai_binding).unwrap();
+        let preview = inspect(&conn, &package.config, &ai).unwrap();
+        let before = conn.total_changes();
+        let error = apply(
+            &mut conn,
+            &package.config,
+            &ai,
+            &preview.revision,
+            ConfigAction::Overwrite,
+            AiAction::Reuse,
+            None,
+            no_golden,
+        )
+        .unwrap_err();
+        assert_eq!(error.0, "DATABASE_ERROR");
+        assert!(error.1.contains("fixture rollback after SPL write"));
+        assert!(
+            conn.total_changes() >= before + 3,
+            "config, AI binding and first channel were written"
         );
         assert_eq!(get_config(&conn, id).unwrap(), original);
     }

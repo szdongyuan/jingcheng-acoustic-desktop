@@ -17,6 +17,8 @@ use serde_json::Value;
 use crate::capture_manifest::{CaptureManifest, ManifestPhase};
 use crate::config_timing::window_fits_recorded_frames;
 use crate::dsp::{apply_mic_calibration, DspEngine, DspError, OctaveFilterBank, Spectrum, Stft};
+#[cfg(windows)]
+use crate::legacy_channel::VALID_STFT_WIN_LENGTHS;
 use crate::legacy_channel::{
     float_value, resolve_stft_win_hop, DEFAULT_SPL_TIME_CONSTANT, DEFAULT_STFT_WIN_LENGTH,
 };
@@ -495,7 +497,7 @@ pub struct QuantizedStftChannelPayload {
     pub tile: crate::dsp::QuantizedStftTile,
 }
 
-/// Reopen the committed WAV and encode complete channel grids for legacy status.
+/// Reopen and verify the committed WAV, then encode complete channel grids for legacy status.
 /// The budget includes the serialized map keyed by physical channel, not the RPC's outer fields.
 #[cfg(windows)]
 pub fn compute_committed_recording_hd_stft(
@@ -509,7 +511,8 @@ pub fn compute_committed_recording_hd_stft(
     // accepts borrowed callbacks, so check around the bounded registry read.
     let opened = open_reserved_source(database_path, request_id, &|| false);
     check_cancelled(&cancelled)?;
-    let (manifest, wav) = opened?;
+    let (manifest, mut wav) = opened?;
+    verify_judgment_wav(&manifest, &mut wav, &cancelled)?;
     let (mut wav, window) = open_acoustic_window(wav, &manifest, &cancelled)?;
     if !supports_configured_window(&window, manifest.sample_rate) {
         return Err(acoustic_capacity_error());
@@ -524,6 +527,11 @@ pub fn compute_committed_recording_hd_stft(
         check_cancelled(&cancelled)?;
         let settings = configured_channel(config, source_channel);
         let (size, hop) = stft_parameters(settings);
+        let size = size.min(frames);
+        // The display can use a shortened frame only if its geometry is valid on the wire.
+        if !VALID_STFT_WIN_LENGTHS.contains(&size) || hop > size {
+            continue;
+        }
         let gain = mic_sensitivity(&manifest.calibration_snapshot, source_channel).unwrap_or(1.0);
         wav.seek_frame(window.start)?;
         let grid = dsp.quantized_stft_from_frames(
@@ -2910,7 +2918,19 @@ mod tests {
 
     #[cfg(windows)]
     fn committed_hd_fixture() -> (tempfile::TempDir, std::path::PathBuf) {
-        use crate::audio::{CaptureBounds, TimingQuality};
+        committed_hd_fixture_with_window(8_000, 1.0, [5, 0], [256, 256])
+    }
+
+    #[cfg(windows)]
+    fn committed_hd_fixture_with_window(
+        rate: u32,
+        duration: f64,
+        [first, second]: [u16; 2],
+        [first_size, second_size]: [usize; 2],
+    ) -> (tempfile::TempDir, std::path::PathBuf) {
+        use crate::audio::{
+            frames_for_duration, CaptureBounds, TimingQuality, SESSION_WARMUP_SECONDS,
+        };
         use crate::capture_manifest::{
             ClockEvidence, ClockEvidenceSource, ManifestStore, MetadataCommit,
         };
@@ -2924,17 +2944,18 @@ mod tests {
              product_model TEXT NOT NULL, sample_rate INTEGER NOT NULL, record_date TEXT NOT NULL,
              labels TEXT, label_source TEXT, barcode TEXT, analyse_config TEXT, config_content TEXT)"
         ).unwrap();
-        let rate = 8_000;
-        let frames = 16_000;
+        let frames = u64::from(rate) * 2;
+        let warmup = frames_for_duration(rate, SESSION_WARMUP_SECONDS).unwrap();
         let mut manifest = CaptureManifest::new(
-            "hd-run".into(), "hd-audio".into(), root.join("HD.WAV"), rate, vec![5, 0], frames,
+            "hd-run".into(), "hd-audio".into(), root.join("HD.WAV"), rate, vec![first, second], frames,
             LegacyMetadata { product_model: "test".into(), record_date: "2026-11-20T00:00:00+08:00".into(), barcode: None, analyse_config: None },
-            json!({"record_duration":2.0,"analysis_window_offset_ms":500,"analysis_duration":1.0,
-                   "selected_channels":[5,0],"vibration_view_channel_index":0,"channels":[
-                     {"channel_index":5,"stft_win_length":256,"stft_hop":64,"spl_average_upper_enabled":true,"spl_average_upper_limit":200.0,
+            json!({"record_duration":2.0,"analysis_window_offset_ms":500,"analysis_duration":duration,
+                   "selected_channels":[first,second],"vibration_view_channel_index":second,"channels":[
+                     {"channel_index":first,"stft_win_length":first_size,"stft_hop":64,"spl_average_upper_enabled":true,"spl_average_upper_limit":200.0,
                       "stft_color_scale_enabled":true,"stft_color_scale_min_db":-60,"stft_color_scale_max_db":-20},
-                     {"channel_index":0,"stft_win_length":256,"stft_hop":64}]}),
-            json!({}), json!({"In6":{"deviation_value":2.0},"In1":{"deviation_value":99.0}}),
+                     {"channel_index":second,"stft_win_length":second_size,"stft_hop":64}]}),
+            json!({}), json!({(format!("In{}", first + 1)):{"deviation_value":2.0},
+                              (format!("In{}", second + 1)):{"deviation_value":99.0}}),
         ).unwrap();
         manifest.judgment_ai_required = Some(false);
         let mut registry = CaptureRegistryV2::open(&db).unwrap();
@@ -2963,10 +2984,10 @@ mod tests {
                     attach_sample: 0,
                     attach_monotonic_seconds: 1.0 + 0.5 / f64::from(rate),
                     timing_quality: TimingQuality::EstimatedCaptureClock,
-                    warmup_frames: 400,
+                    warmup_frames: warmup,
                     target_frames: frames,
-                    retained_start: 400,
-                    retained_end: 400 + frames,
+                    retained_start: warmup,
+                    retained_end: warmup + frames,
                 },
                 ClockEvidence {
                     version: 1,
@@ -3000,6 +3021,79 @@ mod tests {
         );
         drop(writer);
         (dir, db)
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn committed_hd_stft_rejects_in_place_pcm_changes_after_primary_analysis() {
+        use std::fs::OpenOptions;
+        use std::io::{SeekFrom, Write};
+
+        let (_dir, db) = committed_hd_fixture();
+        let CommittedAnalysis::Complete(primary) =
+            analyze_reserved_recording_for_execution_with_golden_options(
+                &db,
+                "hd-request",
+                db.parent().unwrap(),
+                AnalysisOptions {
+                    include_display_stft: false,
+                },
+                || false,
+            )
+            .unwrap()
+        else {
+            panic!("expected the verified primary result");
+        };
+        assert_eq!(primary.verified_status(), Some(JudgmentStatus::Ok));
+        drop(primary);
+
+        // Change one sample outside the display window without replacing or resizing the WAV.
+        let mut file = OpenOptions::new()
+            .write(true)
+            .open(db.with_file_name("HD.WAV"))
+            .unwrap();
+        file.seek(SeekFrom::End(-4)).unwrap();
+        file.write_all(&0.5_f32.to_le_bytes()).unwrap();
+        drop(file);
+
+        let error = compute_committed_recording_hd_stft(&db, "hd-request", 1_000_000, || false)
+            .map(|_| ())
+            .expect_err("the background worker must reject changes to committed PCM");
+        assert!(matches!(
+            error,
+            AnalysisError::Manifest(crate::capture_manifest::ManifestError::Invalid(detail))
+                if detail == "complete WAV payload does not match the manifest"
+        ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn committed_hd_stft_preserves_sibling_grid_when_short_window_cannot_form_a_valid_grid() {
+        let (_dir, db) = committed_hd_fixture_with_window(48_000, 0.05, [0, 1], [1024, 4096]);
+        let channels = compute_committed_recording_hd_stft(&db, "hd-request", 1_000_000, || false)
+            .unwrap();
+        assert_eq!(channels.keys().copied().collect::<Vec<_>>(), [0]);
+        let tile = &channels[&0].tile;
+        assert_eq!(
+            (tile.win_length, tile.rows, tile.total_cols),
+            (1024, 513, 22)
+        );
+        assert_eq!(tile.next_col_offset, None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn committed_hd_stft_shortens_to_a_supported_window_size() {
+        let (_dir, db) = committed_hd_fixture_with_window(8_000, 0.256, [0, 1], [1024, 4096]);
+        let channels = compute_committed_recording_hd_stft(&db, "hd-request", 1_000_000, || false)
+            .unwrap();
+        assert_eq!(channels.keys().copied().collect::<Vec<_>>(), [0, 1]);
+        let tile = &channels[&1].tile;
+        assert_eq!(
+            (tile.win_length, tile.rows, tile.total_cols),
+            (2048, 1025, 1)
+        );
+        assert_eq!(tile.next_col_offset, None);
     }
 
     #[cfg(windows)]
