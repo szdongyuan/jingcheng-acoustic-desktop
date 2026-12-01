@@ -4,6 +4,8 @@
 //! live audio stream or write judgment labels, files, or business records.
 
 use std::borrow::Cow;
+#[cfg(windows)]
+use std::collections::BTreeMap;
 use std::fmt;
 use std::io::{Read, Seek};
 use std::ops::Range;
@@ -487,22 +489,21 @@ fn analyze_reserved_with_golden(
 }
 
 #[derive(Debug, Serialize)]
-pub struct CommittedChannelHdStft {
-    pub source_channel: u16,
+pub struct QuantizedStftChannelPayload {
     pub unit: String,
     pub color_scale_db: Option<[f64; 2]>,
     pub tile: crate::dsp::QuantizedStftTile,
 }
 
 /// Reopen the committed WAV and encode complete channel grids for legacy status.
-/// The budget includes the serialized channel array, not the RPC's outer fields.
+/// The budget includes the serialized map keyed by physical channel, not the RPC's outer fields.
 #[cfg(windows)]
 pub fn compute_committed_recording_hd_stft(
     database_path: &Path,
     request_id: &str,
     max_total_reply_bytes: usize,
     cancelled: impl Fn() -> bool + Send + Sync,
-) -> Result<Vec<CommittedChannelHdStft>, AnalysisError> {
+) -> Result<BTreeMap<u16, QuantizedStftChannelPayload>, AnalysisError> {
     check_cancelled(&cancelled)?;
     // The SQLite progress handler requires a 'static callback. This API also
     // accepts borrowed callbacks, so check around the bounded registry read.
@@ -523,14 +524,13 @@ pub fn compute_committed_recording_hd_stft(
         check_cancelled(&cancelled)?;
         let settings = configured_channel(config, source_channel);
         let (size, hop) = stft_parameters(settings);
-        let sensitivity = if configured_role(config, source_channel) == ChannelRole::Sound {
-            mic_sensitivity(&manifest.calibration_snapshot, source_channel)
+        let gain = if configured_role(config, source_channel) == ChannelRole::Sound {
+            mic_sensitivity(&manifest.calibration_snapshot, source_channel).unwrap_or(1.0)
         } else {
-            None
+            1.0
         };
-        let gain = sensitivity.unwrap_or(1.0);
         wav.seek_frame(window.start)?;
-        let mut grid = dsp.quantized_stft_from_frames(
+        let grid = dsp.quantized_stft_from_frames(
             frames,
             rate,
             window.start as f64 / rate,
@@ -562,26 +562,20 @@ pub fn compute_committed_recording_hd_stft(
             },
             &cancelled,
         )?;
-        let unit = if sensitivity.is_some() {
-            let spl_reference_db = -20.0 * PRESSURE_REFERENCE.log10();
-            grid.data_min_db += spl_reference_db;
-            grid.data_max_db += spl_reference_db;
-            "dB SPL"
-        } else {
-            "dB"
-        };
-        channels.push((source_channel, unit, stft_color_scale(settings), grid));
+        channels.push((source_channel, stft_color_scale(settings), grid));
     }
     loop {
-        let mut encoded = Vec::with_capacity(channels.len());
-        for (source_channel, unit, color_scale_db, grid) in &channels {
+        let mut encoded = BTreeMap::new();
+        for (source_channel, color_scale_db, grid) in &channels {
             check_cancelled(&cancelled)?;
-            encoded.push(CommittedChannelHdStft {
-                source_channel: *source_channel,
-                unit: (*unit).into(),
-                color_scale_db: *color_scale_db,
-                tile: grid.encode_columns(0..grid.total_cols)?,
-            });
+            encoded.insert(
+                *source_channel,
+                QuantizedStftChannelPayload {
+                    unit: "dB".into(),
+                    color_scale_db: *color_scale_db,
+                    tile: grid.encode_columns(0..grid.total_cols)?,
+                },
+            );
         }
         let bytes = serde_json::to_vec(&encoded)
             .map_err(|_| DspError::StftEncodingFailed)?
@@ -590,10 +584,10 @@ pub fn compute_committed_recording_hd_stft(
         if bytes <= max_total_reply_bytes {
             return Ok(encoded);
         }
-        if channels.iter().all(|(_, _, _, grid)| grid.total_cols == 1) {
+        if channels.iter().all(|(_, _, grid)| grid.total_cols == 1) {
             return Err(DspError::StftReplyTooLarge.into());
         }
-        for (_, _, _, grid) in &mut channels {
+        for (_, _, grid) in &mut channels {
             check_cancelled(&cancelled)?;
             grid.pool_time_columns(grid.total_cols.div_ceil(2));
         }
@@ -2919,8 +2913,7 @@ mod tests {
     }
 
     #[cfg(windows)]
-    #[test]
-    fn committed_hd_stft_reopens_frozen_audio_and_pools_only_for_aggregate_budget() {
+    fn committed_hd_fixture() -> (tempfile::TempDir, std::path::PathBuf) {
         use crate::audio::{CaptureBounds, TimingQuality};
         use crate::capture_manifest::{
             ClockEvidence, ClockEvidenceSource, ManifestStore, MetadataCommit,
@@ -2943,7 +2936,7 @@ mod tests {
             json!({"record_duration":2.0,"analysis_window_offset_ms":500,"analysis_duration":1.0,
                    "selected_channels":[5,0],"vibration_view_channel_index":0,"channels":[
                      {"channel_index":5,"stft_win_length":256,"stft_hop":64,"spl_average_upper_enabled":true,"spl_average_upper_limit":200.0,
-                      "stft_color_scale_enabled":true,"stft_color_scale_min_db":10,"stft_color_scale_max_db":85},
+                      "stft_color_scale_enabled":true,"stft_color_scale_min_db":-60,"stft_color_scale_max_db":-20},
                      {"channel_index":0,"stft_win_length":256,"stft_hop":64}]}),
             json!({}), json!({"In6":{"deviation_value":2.0},"In1":{"deviation_value":99.0}}),
         ).unwrap();
@@ -2993,7 +2986,7 @@ mod tests {
                 state ^= state << 13;
                 state ^= state >> 17;
                 state ^= state << 5;
-                state as f32 / u32::MAX as f32 - 0.5
+                0.25 * (state as f32 / u32::MAX as f32 - 0.5)
             })
             .collect();
         let input: Vec<_> = signal.iter().flat_map(|&sample| [sample, sample]).collect();
@@ -3010,13 +3003,68 @@ mod tests {
             MetadataCommit::Inserted
         );
         drop(writer);
+        (dir, db)
+    }
 
+    #[cfg(windows)]
+    #[test]
+    fn committed_hd_stft_uses_display_db_reference_on_calibrated_recording() {
+        let (_dir, db) = committed_hd_fixture();
+        let CommittedAnalysis::Complete(analysis) =
+            analyze_reserved_recording_for_execution_with_golden(
+                &db,
+                "hd-request",
+                db.parent().unwrap(),
+                || false,
+            )
+            .unwrap()
+        else {
+            panic!("expected analysis of the verified record");
+        };
+        let sound = &analysis.result().channels[0];
+        assert!(sound.calibrated);
+        let display = sound.stft.as_ref().unwrap();
+        let scale = [-60.0, -20.0];
+        assert_eq!(display.color_scale_db, Some(scale));
+        let display_peak = display
+            .levels_db
+            .iter()
+            .flatten()
+            .flatten()
+            .copied()
+            .reduce(f64::max)
+            .unwrap();
+        assert!((scale[0]..=scale[1]).contains(&display_peak));
+        drop(analysis);
+
+        let full =
+            compute_committed_recording_hd_stft(&db, "hd-request", 1_000_000, || false).unwrap();
+        let sound = &full[&5];
+        assert!(
+            (sound.tile.data_max_db - display_peak).abs() < 1e-10,
+            "HD peak {} dB does not match display peak {display_peak} dB",
+            sound.tile.data_max_db
+        );
+        assert_eq!(sound.color_scale_db, Some(scale));
+        assert_eq!(sound.unit, "dB");
+        assert_eq!(full[&0].unit, "dB");
+        let expected_gain_db = 20.0 * 2.0_f64.log10();
+        assert!(
+            (sound.tile.data_max_db - full[&0].tile.data_max_db - expected_gain_db).abs() < 1e-10
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn committed_hd_stft_reopens_frozen_audio_and_pools_only_for_aggregate_budget() {
+        let (_dir, db) = committed_hd_fixture();
+        let rate = 8_000;
         let analyze = |options| {
             let CommittedAnalysis::Complete(result) =
                 analyze_reserved_recording_for_execution_with_golden_options(
                     &db,
                     "hd-request",
-                    &root,
+                    db.parent().unwrap(),
                     options,
                     || false,
                 )
@@ -3041,34 +3089,34 @@ mod tests {
 
         let full =
             compute_committed_recording_hd_stft(&db, "hd-request", 1_000_000, || false).unwrap();
-        assert_eq!(
-            full.iter()
-                .map(|channel| channel.source_channel)
-                .collect::<Vec<_>>(),
-            [5, 0]
-        );
-        assert_eq!(full[0].color_scale_db, Some([10.0, 85.0]));
-        assert_eq!(full[0].unit, "dB SPL");
-        assert_eq!(full[1].unit, "dB");
-        let expected_gain_db = 20.0 * (2.0 / PRESSURE_REFERENCE).log10();
-        assert!(
-            (full[0].tile.data_max_db - full[1].tile.data_max_db - expected_gain_db).abs() < 1e-10
-        );
-        for channel in &full {
+        let wire = serde_json::to_value(&full).unwrap();
+        let keys: Vec<_> = wire
+            .as_object()
+            .expect("HD STFT uses a channel-keyed map")
+            .keys()
+            .collect();
+        assert_eq!(keys, ["0", "5"]);
+        for channel in full.values() {
             assert_eq!(channel.tile.time_start_sec, 0.5 + 128.0 / f64::from(rate));
             assert_eq!((channel.tile.total_cols, channel.tile.rows), (122, 129));
             assert_eq!(channel.tile.next_col_offset, None);
         }
         let full_len = serde_json::to_vec(&full).unwrap().len();
+        let exactly =
+            compute_committed_recording_hd_stft(&db, "hd-request", full_len, || false).unwrap();
+        assert_eq!(serde_json::to_value(exactly).unwrap(), wire);
+        let short =
+            compute_committed_recording_hd_stft(&db, "hd-request", full_len - 1, || false).unwrap();
+        assert!(serde_json::to_vec(&short).unwrap().len() < full_len);
         let budget = full_len * 3 / 4; // Each lane fits by itself; the pair doesn't.
         assert!(full
-            .iter()
+            .values()
             .all(|channel| serde_json::to_vec(channel).unwrap().len() < budget));
         let bounded =
             compute_committed_recording_hd_stft(&db, "hd-request", budget, || false).unwrap();
         assert!(
             bounded
-                .iter()
+                .values()
                 .all(|channel| channel.tile.total_cols < 122
                     && channel.tile.next_col_offset.is_none())
         );

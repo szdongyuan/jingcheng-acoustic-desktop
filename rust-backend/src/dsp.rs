@@ -17,6 +17,8 @@ use std::sync::Arc;
 
 pub(crate) const REF_PRESSURE: f64 = 20e-6;
 const MAGNITUDE_FLOOR: f64 = 1e-30;
+pub const MAX_HD_STFT_WIN_LENGTH: usize = 4096;
+pub const MAX_HD_STFT_ROWS: usize = MAX_HD_STFT_WIN_LENGTH / 2 + 1;
 pub const MAX_HD_STFT_COLS: usize = 8192;
 pub const MAX_HD_STFT_CELLS: usize = 16_777_216;
 pub const MAX_HD_STFT_WIRE_BYTES: usize = 12 * 1024 * 1024;
@@ -66,9 +68,6 @@ impl QuantizedStftGrid {
         if col_offset >= self.total_cols {
             return Err(DspError::InvalidTileOffset);
         }
-        if self.rows == 0 || self.rows.checked_mul(self.total_cols) != Some(self.data.len()) {
-            return Err(DspError::InputLengthMismatch);
-        }
         let mut cols = self.total_cols - col_offset;
         loop {
             let reply = serialize_envelope(self.encode_columns(col_offset..col_offset + cols)?);
@@ -87,6 +86,18 @@ impl QuantizedStftGrid {
     }
 
     pub(crate) fn encode_columns(&self, cols: Range<usize>) -> Result<QuantizedStftTile, DspError> {
+        if !(1..=MAX_HD_STFT_WIN_LENGTH).contains(&self.win_length) {
+            return Err(DspError::InvalidFftSize);
+        }
+        if !(1..=MAX_HD_STFT_ROWS).contains(&self.rows)
+            || !(1..=MAX_HD_STFT_COLS).contains(&self.total_cols)
+            || !self
+                .rows
+                .checked_mul(self.total_cols)
+                .is_some_and(|cells| cells <= MAX_HD_STFT_CELLS && cells == self.data.len())
+        {
+            return Err(DspError::InputLengthMismatch);
+        }
         let mut encoder = ZlibEncoder::new(Vec::new(), Compression::fast());
         if cols == (0..self.total_cols) {
             encoder
@@ -167,7 +178,7 @@ impl fmt::Display for DspError {
             Self::EmptyInput => "audio input is empty",
             Self::InputLengthMismatch => "FFT input length does not match its declared window",
             Self::InvalidSampleRate => "sample rate must be finite and positive",
-            Self::InvalidFftSize => "FFT size must be positive",
+            Self::InvalidFftSize => "FFT size is outside the supported range",
             Self::InvalidOverlap => "overlap must be finite and in [0, 1)",
             Self::InvalidStftHop => "STFT hop must be positive",
             Self::InvalidTileOffset => "STFT tile offset is outside the grid",
@@ -773,12 +784,12 @@ impl DspEngine {
         if cancelled() {
             return Err(DspError::Cancelled.into());
         }
+        if win_length > MAX_HD_STFT_WIN_LENGTH {
+            return Err(DspError::InvalidFftSize.into());
+        }
         let raw_cols = stft_frame_count(sample_count, rate, win_length, hop)?;
         let rows = win_length / 2 + 1;
         let max_cols = MAX_HD_STFT_COLS.min(MAX_HD_STFT_CELLS / rows);
-        if max_cols == 0 {
-            return Err(DspError::InvalidFftSize.into());
-        }
         let group = raw_cols.div_ceil(max_cols);
         let total_cols = raw_cols.div_ceil(group);
         let time_start_sec =
@@ -1537,6 +1548,73 @@ fn hd_stft_validates_inputs_cancels_and_pools_only_past_internal_bounds() {
     assert_eq!(grid.time_step_sec, 2.0 / 8.0);
     assert_eq!(grid.data_min_db, grid.data_max_db);
     assert!(grid.data.iter().all(|&value| value != 0));
+}
+
+#[test]
+fn hd_stft_rejects_oversized_fft_before_reading_frames() {
+    let mut dsp = DspEngine::new();
+    let oversized = 8192;
+    let samples = vec![0.0; oversized];
+    assert_eq!(
+        dsp.compute_quantized_stft_grid_cancellable(
+            &samples,
+            48_000.0,
+            0.0,
+            oversized,
+            64,
+            &|| false
+        )
+        .unwrap_err(),
+        DspError::InvalidFftSize
+    );
+    let mut reads = 0;
+    assert_eq!(
+        dsp.quantized_stft_from_frames(
+            oversized,
+            48_000.0,
+            0.0,
+            oversized,
+            64,
+            |_, _| {
+                reads += 1;
+                Ok::<(), DspError>(())
+            },
+            &|| false
+        )
+        .unwrap_err(),
+        DspError::InvalidFftSize
+    );
+    assert_eq!(reads, 0);
+}
+
+#[test]
+fn hd_stft_encoders_reject_grids_outside_wire_dimension_limits() {
+    for (rows, total_cols, win_length) in [
+        (4097, 1, 4096),
+        (1, 8193, 4096),
+        (2049, 8192, 4096),
+        (1, 1, 8192),
+    ] {
+        let grid = QuantizedStftGrid {
+            rows,
+            total_cols,
+            time_start_sec: 0.0,
+            time_step_sec: 0.01,
+            freq_start_hz: 0.0,
+            freq_step_hz: 1.0,
+            data_min_db: -60.0,
+            data_max_db: -20.0,
+            win_length,
+            hop: 64,
+            data: vec![1; rows * total_cols],
+        };
+        assert!(
+            grid.encode_tile(0, MAX_HD_STFT_WIRE_BYTES, |tile| serde_json::json!(tile))
+                .is_err(),
+            "{rows}x{total_cols}"
+        );
+        assert!(grid.encode_columns(0..1).is_err(), "{rows}x{total_cols}");
+    }
 }
 
 #[test]

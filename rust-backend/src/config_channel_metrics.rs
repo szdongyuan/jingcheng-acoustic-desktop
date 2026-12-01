@@ -450,31 +450,26 @@ fn merged_stft_geometry(
 ) -> Result<Vec<(&'static str, Value)>> {
     let [win_key, hop_key, nfft_key, overlap_key] = STFT_GEOMETRY_FIELDS;
     let effective = |key: &str| patch.get(key).unwrap_or(&current[key]);
-    let (size, hop, nfft, overlap) = if patch.contains_key(win_key) || patch.contains_key(hop_key) {
+    let (size, hop) = if patch.contains_key(win_key) || patch.contains_key(hop_key) {
         let size = effective(win_key).as_u64().expect("validated STFT window") as usize;
         let hop = effective(hop_key).as_u64().expect("validated STFT hop") as usize;
         if !(MIN_STFT_HOP..=size).contains(&hop) {
             return Err(invalid("STFT 步长不能超过窗长且须至少为 64"));
         }
-        (
-            size,
-            hop,
-            json!(size),
-            json!(1.0 - hop as f64 / size as f64),
-        )
+        (size, hop)
     } else if patch.contains_key(nfft_key) || patch.contains_key(overlap_key) {
-        let nfft = effective(nfft_key);
-        let overlap = effective(overlap_key);
-        let (size, hop) = derive_stft_win_hop(nfft.as_u64(), number(overlap));
-        (size, hop, nfft.clone(), overlap.clone())
+        derive_stft_win_hop(effective(nfft_key).as_u64(), number(effective(overlap_key)))
     } else {
         return Ok(Vec::new());
     };
     let mut fields = vec![(win_key, json!(size)), (hop_key, json!(hop))];
     fields.extend(
-        [(nfft_key, nfft), (overlap_key, overlap)]
-            .into_iter()
-            .filter(|(name, _)| columns.contains(*name)),
+        [
+            (nfft_key, json!(size)),
+            (overlap_key, json!(1.0 - hop as f64 / size as f64)),
+        ]
+        .into_iter()
+        .filter(|(name, _)| columns.contains(*name)),
     );
     Ok(fields)
 }
@@ -1366,6 +1361,31 @@ mod tests {
         assert_eq!(modern.channel.settings["stft_nfft"], 4096);
         assert_eq!(modern.channel.settings["stft_overlap"], 0.984375);
         assert!(!edit(&mut db, &modern.channel, json!({"stft_hop":64})).changed);
+    }
+
+    #[test]
+    fn legacy_stft_edits_persist_the_canonical_window_and_overlap() {
+        for (patch, size, hop) in [
+            (json!({"stft_overlap":0.99}), 1024, 64),
+            (json!({"stft_overlap":0.333}), 1024, 683),
+            (json!({"stft_nfft":8192}), 4096, 2048),
+        ] {
+            let mut db = stft_db();
+            db.execute("UPDATE channel_config_table SET stft_nfft=1024", [])
+                .unwrap();
+            let before = read_channel(&db, 5);
+            let edit = prepare_patch(patch.clone()).unwrap();
+            update(&mut db, 1, 5, &before.revision, edit).unwrap();
+            let raw = &load_snapshot(&db, 1).unwrap().rows[&5];
+            assert_eq!(raw["stft_win_length"], size, "{patch}");
+            assert_eq!(raw["stft_hop"], hop, "{patch}");
+            assert_eq!(raw["stft_nfft"], size, "{patch}");
+            assert_eq!(
+                raw["stft_overlap"],
+                1.0 - f64::from(hop) / f64::from(size),
+                "{patch}"
+            );
+        }
     }
 
     #[test]
