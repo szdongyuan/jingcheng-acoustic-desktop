@@ -9,7 +9,8 @@ use jingchen_backend::config_read::{
     get_capture_config_in_transaction, get_import_dependencies_in_transaction,
 };
 use jingchen_backend::legacy_channel::{
-    float_value, normalize_channel, steady_segment_config_from_row,
+    derive_stft_win_hop, float_value, normalize_channel, resolve_stft_win_hop,
+    steady_segment_config_from_row, MIN_STFT_HOP, VALID_STFT_WIN_LENGTHS,
 };
 use jingchen_backend::legacy_config::normalize_config;
 use jingchen_backend::limit_judgment::{self, LimitError};
@@ -29,6 +30,9 @@ type Result<T> = std::result::Result<T, Error>;
 // Stay below Electron's response line limit even when a legacy database has
 // many physical inputs and can fit its smaller raw snapshot in SQLite.
 const MAX_STATUS_BYTES: usize = 12 * 1024 * 1024;
+
+const STFT_GEOMETRY_FIELDS: [&str; 4] =
+    ["stft_win_length", "stft_hop", "stft_nfft", "stft_overlap"];
 
 const FIELDS: &[&str] = &[
     "spl_weighting",
@@ -52,6 +56,8 @@ const FIELDS: &[&str] = &[
     "loudness_average_upper_limit",
     "stft_nfft",
     "stft_overlap",
+    "stft_win_length",
+    "stft_hop",
     "stft_color_scale_enabled",
     "stft_color_scale_min_db",
     "stft_color_scale_max_db",
@@ -95,6 +101,7 @@ struct ChannelMetrics {
     recording: bool,
     revision: String,
     settings: Map<String, Value>,
+    stft_params_materialized: bool,
     fft_golden_mode: &'static str,
     oct_golden_mode: &'static str,
     has_golden_sample: bool,
@@ -185,6 +192,22 @@ pub(crate) fn prepare_patch(settings: Value) -> Result<MetricsPatch> {
                 if !matches!(value.as_u64(), Some(256 | 512 | 1024 | 2048 | 4096 | 8192)) =>
             {
                 return Err(invalid("FFT 点数须为 256、512、1024、2048、4096 或 8192"));
+            }
+            "stft_win_length"
+                if !value.as_u64().is_some_and(|length| {
+                    VALID_STFT_WIN_LENGTHS
+                        .iter()
+                        .any(|&valid| valid as u64 == length)
+                }) =>
+            {
+                return Err(invalid("STFT 窗长须为 256、512、1024、2048 或 4096"));
+            }
+            "stft_hop"
+                if !value
+                    .as_u64()
+                    .is_some_and(|hop| (MIN_STFT_HOP as u64..=4096).contains(&hop)) =>
+            {
+                return Err(invalid("STFT 步长须为 64 至 4096 的整数"));
             }
             "stft_overlap"
                 if !number(value).is_some_and(|overlap| (0.0..1.0).contains(&overlap)) =>
@@ -284,10 +307,23 @@ pub(crate) fn update(
     validate_harmonic_orders(&before.settings, &patch.0)?;
     let steady = merged_steady_config(&before.settings, &patch.0)?;
     let row = snapshot.rows.get(&channel_index);
+    let mut columns = config_channel_write::columns(&tx)?;
+    let stft = merged_stft_geometry(&before.settings, &patch.0, &columns)?;
     let mut changed = Vec::new();
     for (name, value) in &patch.0 {
-        if name != CONFIG_KEY && !same_setting(&before.settings[name], value) {
+        if name != CONFIG_KEY
+            && !STFT_GEOMETRY_FIELDS.contains(&name.as_str())
+            && !same_setting(&before.settings[name], value)
+        {
             changed.push((name.as_str(), config_channel_write::sql_value(value)?));
+        }
+    }
+    for (name, value) in &stft {
+        let new_field = matches!(*name, "stft_win_length" | "stft_hop");
+        if !same_setting(&before.settings[*name], value)
+            || (new_field && row.and_then(|row| row.get(name)) != Some(value))
+        {
+            changed.push((*name, config_channel_write::sql_value(value)?));
         }
     }
     let write_steady = steady.as_ref().filter(|value| {
@@ -324,14 +360,19 @@ pub(crate) fn update(
                 .ok_or(("INVALID_SCHEMA", "通道配置 ID 无效".into()))
         })
         .transpose()?;
-    let mut columns = config_channel_write::columns(&tx)?;
-    let schema_added_steady_col = write_steady.is_some() && !columns.contains(CONFIG_COLUMN);
-    if schema_added_steady_col {
-        tx.execute_batch(
-            "ALTER TABLE main.channel_config_table ADD COLUMN steady_segment_config_json TEXT",
-        )
-        .map_err(db_error)?;
-        columns.insert(CONFIG_COLUMN.into());
+    let mut schema_added = Vec::new();
+    for (name, sql_type) in [
+        (CONFIG_COLUMN, "TEXT"),
+        ("stft_win_length", "INTEGER"),
+        ("stft_hop", "INTEGER"),
+    ] {
+        if changed.iter().any(|(field, _)| *field == name) && columns.insert(name.into()) {
+            tx.execute_batch(&format!(
+                "ALTER TABLE main.channel_config_table ADD COLUMN {name} {sql_type}"
+            ))
+            .map_err(db_error)?;
+            schema_added.push(name);
+        }
     }
     config_channel_write::write_fields(&tx, config_id, channel_index, row_id, &columns, &changed)?;
 
@@ -348,7 +389,7 @@ pub(crate) fn update(
             } else {
                 &[]
             };
-            !matches_unedited_fields(row, after.rows.get(index), edits, schema_added_steady_col)
+            !matches_unedited_fields(row, after.rows.get(index), edits, &schema_added)
         })
     {
         return Err(side_effect());
@@ -356,9 +397,13 @@ pub(crate) fn update(
     let channel = after.channel(channel_index)?;
     if changed
         .iter()
-        .filter(|(name, _)| *name != CONFIG_COLUMN)
+        .filter(|(name, _)| *name != CONFIG_COLUMN && !STFT_GEOMETRY_FIELDS.contains(name))
         .any(|(name, _)| !same_setting(&channel.settings[*name], &patch.0[*name]))
         || steady.is_some_and(|value| channel.settings[CONFIG_KEY] != value)
+        || (!stft.is_empty() && !channel.stft_params_materialized)
+        || stft
+            .iter()
+            .any(|(name, value)| !same_setting(&channel.settings[*name], value))
     {
         return Err(side_effect());
     }
@@ -379,22 +424,59 @@ fn matches_unedited_fields(
     before: &Value,
     after: Option<&Value>,
     changed: &[(&str, SqlValue)],
-    schema_added_steady_col: bool,
+    schema_added: &[&str],
 ) -> bool {
     let Some(after) = after.and_then(Value::as_object) else {
         return false;
     };
     let before = before.as_object().expect("stored channel row");
     let was_edited = |key: &str| changed.iter().any(|(field, _)| *field == key);
-    after.len() == before.len() + usize::from(schema_added_steady_col)
-        && (!schema_added_steady_col
-            || (!before.contains_key(CONFIG_COLUMN)
+    after.len() == before.len() + schema_added.len()
+        && schema_added.iter().all(|&name| {
+            !before.contains_key(name)
                 && after
-                    .get(CONFIG_COLUMN)
-                    .is_some_and(|value| was_edited(CONFIG_COLUMN) || value.is_null())))
+                    .get(name)
+                    .is_some_and(|value| was_edited(name) || value.is_null())
+        })
         && before
             .iter()
             .all(|(key, value)| was_edited(key.as_str()) || after.get(key) == Some(value))
+}
+
+fn merged_stft_geometry(
+    current: &Map<String, Value>,
+    patch: &Map<String, Value>,
+    columns: &BTreeSet<String>,
+) -> Result<Vec<(&'static str, Value)>> {
+    let [win_key, hop_key, nfft_key, overlap_key] = STFT_GEOMETRY_FIELDS;
+    let effective = |key: &str| patch.get(key).unwrap_or(&current[key]);
+    let (size, hop, nfft, overlap) = if patch.contains_key(win_key) || patch.contains_key(hop_key) {
+        let size = effective(win_key).as_u64().expect("validated STFT window") as usize;
+        let hop = effective(hop_key).as_u64().expect("validated STFT hop") as usize;
+        if !(MIN_STFT_HOP..=size).contains(&hop) {
+            return Err(invalid("STFT 步长不能超过窗长且须至少为 64"));
+        }
+        (
+            size,
+            hop,
+            json!(size),
+            json!(1.0 - hop as f64 / size as f64),
+        )
+    } else if patch.contains_key(nfft_key) || patch.contains_key(overlap_key) {
+        let nfft = effective(nfft_key);
+        let overlap = effective(overlap_key);
+        let (size, hop) = derive_stft_win_hop(nfft.as_u64(), number(overlap));
+        (size, hop, nfft.clone(), overlap.clone())
+    } else {
+        return Ok(Vec::new());
+    };
+    let mut fields = vec![(win_key, json!(size)), (hop_key, json!(hop))];
+    fields.extend(
+        [(nfft_key, nfft), (overlap_key, overlap)]
+            .into_iter()
+            .filter(|(name, _)| columns.contains(*name)),
+    );
+    Ok(fields)
 }
 
 fn merged_steady_config(
@@ -521,6 +603,9 @@ impl Snapshot {
             channel_index,
             recording: self.recording_channels.contains(&channel_index),
             revision: format!("{:x}", revision.finalize()),
+            stft_params_materialized: ["stft_win_length", "stft_hop"]
+                .iter()
+                .all(|&name| row.get(name) == settings.get(name)),
             settings,
             fft_golden_mode: golden_mode(&row["fft_golden_mode"]),
             oct_golden_mode: golden_mode(&row["oct_golden_mode"]),
@@ -601,13 +686,16 @@ fn metric_projection(row: Option<&Value>) -> Map<String, Value> {
         })
         .collect();
     let normalized = normalize_channel(&raw);
+    let (win_length, hop) = resolve_stft_win_hop(&raw);
     let mut settings: Map<String, Value> = FIELDS
         .iter()
         .filter(|&&key| key != CONFIG_KEY)
         .map(|&key| {
-            let value = match &normalized {
-                Ok(normalized) => normalized[key].clone(),
-                Err(_) => {
+            let value = match (key, &normalized) {
+                (_, Ok(normalized)) => normalized[key].clone(),
+                ("stft_win_length", Err(_)) => json!(win_length),
+                ("stft_hop", Err(_)) => json!(hop),
+                (_, Err(_)) => {
                     // A corrupt legacy value must remain repairable and must
                     // not hide the other settings or be overwritten by a default.
                     let single = raw
@@ -1236,22 +1324,106 @@ mod tests {
     }
 
     #[test]
-    fn missing_stft_columns_keep_legacy_defaults_and_reject_partial_write() {
+    fn explicit_save_materializes_stft_and_legacy_only_edits_override_the_pair() {
+        let mut db = stft_db();
+        db.execute("UPDATE channel_config_table SET stft_nfft=1024", [])
+            .unwrap();
+        let before = read_channel(&db, 5);
+        let edit = |db: &mut Connection, before: &ChannelMetrics, fields: Value| {
+            update(db, 1, 5, &before.revision, prepare_patch(fields).unwrap()).unwrap()
+        };
+        assert!(!before.stft_params_materialized);
+        assert_eq!(before.settings["stft_win_length"], 1024);
+        assert_eq!(before.settings["stft_hop"], 512);
+        let saved = edit(
+            &mut db,
+            &before,
+            json!({"stft_win_length":1024,"stft_hop":512}),
+        );
+        assert!(saved.changed);
+        assert!(saved.channel.stft_params_materialized);
+        let raw = load_snapshot(&db, 1).unwrap().rows.remove(&5).unwrap();
+        assert_eq!(raw["stft_win_length"], 1024);
+        assert_eq!(raw["stft_hop"], 512);
+        db.execute(
+            "UPDATE channel_config_table SET stft_hop=NULL WHERE channel_index=5",
+            [],
+        )
+        .unwrap();
+        let with_null_hop = read_channel(&db, 5);
+        assert!(!with_null_hop.stft_params_materialized);
+        assert_eq!(with_null_hop.settings["stft_hop"], 512);
+        let repaired = edit(&mut db, &with_null_hop, json!({"stft_hop":512}));
+        assert!(repaired.changed && repaired.channel.stft_params_materialized);
+        let legacy = edit(&mut db, &repaired.channel, json!({"stft_overlap":0.75}));
+        assert_eq!(legacy.channel.settings["stft_hop"], 256);
+        assert_eq!(legacy.channel.settings["stft_overlap"], 0.75);
+        let modern = edit(
+            &mut db,
+            &legacy.channel,
+            json!({"stft_win_length":4096,"stft_hop":64,"stft_nfft":8192,"stft_overlap":0.0}),
+        );
+        assert_eq!(modern.channel.settings["stft_nfft"], 4096);
+        assert_eq!(modern.channel.settings["stft_overlap"], 0.984375);
+        assert!(!edit(&mut db, &modern.channel, json!({"stft_hop":64})).changed);
+    }
+
+    #[test]
+    fn invalid_stft_patch_does_not_change_storage_or_schema() {
+        let mut db = stft_db();
+        for patch in [
+            json!({"stft_hop":32}),
+            json!({"stft_hop":128.5}),
+            json!({"stft_win_length":300}),
+        ] {
+            assert_eq!(prepare_patch(patch).unwrap_err().0, "INVALID_ARGUMENT");
+        }
+        let before = read_channel(&db, 5);
+        let patch = prepare_patch(json!({"stft_win_length":1024,"stft_hop":2048})).unwrap();
+        assert_eq!(
+            update(&mut db, 1, 5, &before.revision, patch)
+                .unwrap_err()
+                .0,
+            "INVALID_ARGUMENT"
+        );
+        assert_eq!(read_channel(&db, 5).revision, before.revision);
+        assert!(load_snapshot(&db, 1).unwrap().rows[&5]
+            .get("stft_hop")
+            .is_none());
+    }
+
+    #[test]
+    fn missing_stft_columns_keep_legacy_defaults_and_save_present_fields() {
         let mut db = legacy_db();
         let before = read_channel(&db, 5);
         assert_eq!(before.settings["stft_overlap"], 0.5);
         assert_eq!(before.settings["stft_score_enabled"], true);
         assert_eq!(before.settings["stft_score_summary_mode"], "percentile");
         let patch = prepare_patch(json!({"stft_nfft":2048,"stft_overlap":0.875})).unwrap();
-        assert_eq!(
-            update(&mut db, 1, 5, &before.revision, patch)
-                .unwrap_err()
-                .0,
-            "INVALID_SCHEMA"
-        );
-        let after = read_channel(&db, 5);
-        assert_eq!(after.revision, before.revision);
-        assert_eq!(after.settings["stft_nfft"], 512);
+        let after = update(&mut db, 1, 5, &before.revision, patch)
+            .unwrap()
+            .channel;
+        assert_ne!(after.revision, before.revision);
+        assert_eq!(after.settings["stft_nfft"], 2048);
+        assert_eq!(after.settings["stft_win_length"], 2048);
+        assert_eq!(after.settings["stft_hop"], 256);
+        assert_eq!(after.settings["stft_overlap"], 0.5);
+        assert!(after.stft_params_materialized);
+        assert!(load_snapshot(&db, 1).unwrap().rows[&5]
+            .get("stft_overlap")
+            .is_none());
+        let saved = update(
+            &mut db,
+            1,
+            5,
+            &after.revision,
+            prepare_patch(json!({"stft_hop":1024})).unwrap(),
+        )
+        .unwrap()
+        .channel;
+        assert_eq!(saved.settings["stft_nfft"], 2048);
+        assert_eq!(saved.settings["stft_hop"], 1024);
+        assert_eq!(saved.settings["stft_overlap"], 0.5);
     }
 
     #[test]
@@ -1347,7 +1519,7 @@ mod tests {
         assert_eq!(dormant.fft_golden_mode, "delta");
         assert!(dormant.has_golden_sample);
         let before = &status.channels[3];
-        let defaults = prepare_patch(json!({"spl_time_constant": 0.125})).unwrap();
+        let defaults = prepare_patch(json!({"spl_time_constant": 0.035})).unwrap();
         let unchanged = update(&mut db, 1, 3, &before.revision, defaults).unwrap();
         assert!(!unchanged.changed);
         assert_eq!(unchanged.channel.revision, before.revision);
@@ -1370,6 +1542,8 @@ mod tests {
         assert_eq!(saved.channel.settings["fft_x_axis_scale"], "log");
         assert_eq!(saved.channel.settings["spl_upper_limit"], json!(112.5));
         assert!(saved.channel.recording);
+        assert_eq!(saved.channel.settings["spl_time_constant"], 0.035);
+        assert_eq!(read_channel(&db, 5).settings["spl_time_constant"], 0.25);
         let unaffected: (i64, String) = db
             .query_row(
                 "SELECT stft_nfft,loudness_unit FROM channel_config_table WHERE channel_index=3",
