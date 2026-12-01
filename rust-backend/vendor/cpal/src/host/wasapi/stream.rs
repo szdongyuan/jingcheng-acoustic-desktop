@@ -21,6 +21,7 @@ use crate::{
         emit_error, equilibrium::fill_equilibrium, latch::Latch, ErrorCallbackArc,
     },
     capture_integrity::{self, CaptureIntegrityHandle},
+    output_diagnostics::OutputDiagnosticsHandle,
     traits::StreamTrait,
     Data, Error, ErrorKind, FrameCount, InputCallbackInfo, InputStreamTimestamp,
     OutputCallbackInfo, OutputStreamTimestamp, ResultExt, SampleFormat, SampleRate, StreamConfig,
@@ -201,6 +202,7 @@ impl Audio::IMMNotificationClient_Impl for DefaultDeviceNotificationImpl_Impl {
 
 pub struct Stream {
     capture_integrity: Option<CaptureIntegrityHandle>,
+    output_diagnostics: Option<OutputDiagnosticsHandle>,
     /// The high-priority audio processing thread calling callbacks.
     /// Option used for moving out in destructor.
     ///
@@ -293,6 +295,7 @@ pub enum Command {
 pub enum AudioClientFlow {
     Render {
         render_client: Audio::IAudioRenderClient,
+        diagnostics: OutputDiagnosticsHandle,
     },
     Capture {
         capture_client: Audio::IAudioCaptureClient,
@@ -398,6 +401,7 @@ impl Stream {
         latch.add_thread(thread.thread().clone());
         let stream = Stream {
             capture_integrity: Some(capture_integrity),
+            output_diagnostics: None,
             thread: Some(thread),
             commands: tx,
             pending_scheduled_event,
@@ -418,6 +422,10 @@ impl Stream {
     where
         D: FnMut(&mut Data, &OutputCallbackInfo) + Send + 'static,
     {
+        let AudioClientFlow::Render { diagnostics, .. } = &stream_inner.client_flow else {
+            unreachable!("output streams use a render client");
+        };
+        let output_diagnostics = Some(diagnostics.clone());
         let pending_scheduled_event = unsafe {
             Threading::CreateEventA(None, false, false, windows::core::PCSTR(ptr::null()))
         }
@@ -471,6 +479,7 @@ impl Stream {
         latch.add_thread(thread.thread().clone());
         let stream = Stream {
             capture_integrity: None,
+            output_diagnostics,
             thread: Some(thread),
             commands: tx,
             pending_scheduled_event,
@@ -526,6 +535,10 @@ impl StreamTrait for Stream {
         self.capture_integrity.clone()
     }
 
+    fn output_diagnostics_handle(&self) -> Option<OutputDiagnosticsHandle> {
+        self.output_diagnostics.clone()
+    }
+
     fn play(&self) -> Result<(), Error> {
         self.push_command(Command::PlayStream)
     }
@@ -566,12 +579,28 @@ impl Drop for StreamInner {
 
 // Process any pending commands that are queued within the `RunContext`.
 // Returns `true` if the loop should continue running, `false` if it should terminate.
-fn process_commands(run_context: &mut RunContext, integrity: Option<&CaptureIntegrityHandle>) -> Result<bool, Error> {
+fn process_commands(
+    run_context: &mut RunContext,
+    integrity: Option<&CaptureIntegrityHandle>,
+    mut frames_written: Option<&mut u64>,
+) -> Result<bool, Error> {
     // Process the pending commands.
     for command in run_context.commands.try_iter() {
         match command {
             Command::PlayStream => unsafe {
                 if !run_context.stream.playing {
+                    let stream = &run_context.stream;
+                    if let AudioClientFlow::Render { render_client, .. } = &stream.client_flow {
+                        prefill_render_silence(
+                            stream.max_frames_in_buffer,
+                            frames_written
+                                .as_deref_mut()
+                                .expect("render frames are tracked"),
+                            || stream.audio_client.GetCurrentPadding(),
+                            |frames| render_client.GetBuffer(frames),
+                            |frames, flags| render_client.ReleaseBuffer(frames, flags),
+                        )?;
+                    }
                     if let Err(error) = run_context.stream.audio_client.Start() {
                         if let Some(handle) = integrity { handle.latch_diagnostic(capture_integrity::STREAM_ERROR,
                             capture_integrity::stage::CONTROL, error.code().0, 1, 0); }
@@ -669,7 +698,7 @@ fn run_input(
     let mut packet_tracker = InputPacketTracker::default();
 
     loop {
-        match process_commands_and_await_signal(&mut run_ctxt, error_callback, Some(integrity)) {
+        match process_commands_and_await_signal(&mut run_ctxt, error_callback, Some(integrity), None) {
             ControlFlow::Break(()) => break,
             ControlFlow::Continue(false) => continue,
             ControlFlow::Continue(true) => {}
@@ -704,6 +733,10 @@ fn run_output(
         run_ctxt.stream.period_frames,
         run_ctxt.stream.config.sample_rate,
     ) {
+        let AudioClientFlow::Render { diagnostics, .. } = &run_ctxt.stream.client_flow else {
+            unreachable!("output streams use a render client");
+        };
+        diagnostics.mark_priority_fallback();
         emit_error(error_callback, err);
     }
 
@@ -730,18 +763,27 @@ fn run_output(
     let mut frames_written: u64 = 0;
 
     loop {
-        match process_commands_and_await_signal(&mut run_ctxt, error_callback, None) {
+        match process_commands_and_await_signal(
+            &mut run_ctxt,
+            error_callback,
+            None,
+            Some(&mut frames_written),
+        ) {
             ControlFlow::Break(()) => break,
             ControlFlow::Continue(false) => continue,
             ControlFlow::Continue(true) => {}
         }
-        let render_client = match run_ctxt.stream.client_flow {
-            AudioClientFlow::Render { ref render_client } => render_client.clone(),
-            _ => unreachable!(),
+        let AudioClientFlow::Render {
+            render_client,
+            diagnostics,
+        } = &run_ctxt.stream.client_flow
+        else {
+            unreachable!("output streams use a render client");
         };
         if let Err(err) = process_output(
             &run_ctxt.stream,
             render_client,
+            diagnostics,
             data_callback,
             clock_frequency,
             &mut frames_written,
@@ -780,9 +822,10 @@ fn process_commands_and_await_signal(
     run_context: &mut RunContext,
     error_callback: &ErrorCallbackArc,
     integrity: Option<&CaptureIntegrityHandle>,
+    frames_written: Option<&mut u64>,
 ) -> ControlFlow<(), bool> {
     // Process queued commands.
-    match process_commands(run_context, integrity) {
+    match process_commands(run_context, integrity, frames_written) {
         Ok(true) => (),
         Ok(false) => return ControlFlow::Break(()),
         Err(err) => {
@@ -1485,10 +1528,196 @@ fn process_input(
     }
 }
 
+fn prefill_render_silence(
+    max_frames_in_buffer: FrameCount,
+    frames_written: &mut u64,
+    get_padding: impl FnOnce() -> windows::core::Result<u32>,
+    get_buffer: impl FnOnce(FrameCount) -> windows::core::Result<*mut u8>,
+    release_buffer: impl FnOnce(FrameCount, u32) -> windows::core::Result<()>,
+) -> Result<(), Error> {
+    if get_padding()? == 0 && max_frames_in_buffer > 0 {
+        get_buffer(max_frames_in_buffer)?;
+        release_buffer(
+            max_frames_in_buffer,
+            Audio::AUDCLNT_BUFFERFLAGS_SILENT.0 as u32,
+        )?;
+        *frames_written += u64::from(max_frames_in_buffer);
+    }
+    Ok(())
+}
+
+fn timestamp_then_acquire(
+    query_timestamp: impl FnOnce() -> Result<OutputStreamTimestamp, Error>,
+    get_buffer: impl FnOnce() -> windows::core::Result<*mut u8>,
+) -> Result<(OutputStreamTimestamp, *mut u8), Error> {
+    // No fallible timestamp work may follow acquisition of the WASAPI render buffer.
+    let timestamp = query_timestamp()?;
+    Ok((timestamp, get_buffer()?))
+}
+
+#[cfg(test)]
+mod render_tests {
+    use super::*;
+    use std::cell::Cell;
+
+    #[test]
+    fn prefill_empty_endpoint_acquires_and_releases_full_buffer_as_silent() {
+        let mut frames_written = 123;
+        let step = Cell::new(0);
+        prefill_render_silence(
+            3840,
+            &mut frames_written,
+            || {
+                step.set(1);
+                Ok(0)
+            },
+            |frames| {
+                assert_eq!(step.replace(2), 1);
+                assert_eq!(frames, 3840);
+                Ok(ptr::null_mut())
+            },
+            |frames, flags| {
+                assert_eq!(step.replace(3), 2);
+                assert_eq!(frames, 3840);
+                assert_eq!(flags, Audio::AUDCLNT_BUFFERFLAGS_SILENT.0 as u32);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(step.get(), 3);
+        assert_eq!(frames_written, 3963);
+    }
+
+    #[test]
+    fn prefill_skips_nonempty_and_zero_capacity_buffers() {
+        let mut frames_written = 123;
+        for (capacity, padding) in [(3840, 480), (0, 0)] {
+            prefill_render_silence(
+                capacity,
+                &mut frames_written,
+                || Ok(padding),
+                |_| panic!("no buffer should be acquired"),
+                |_, _| panic!("no buffer should be released"),
+            )
+            .unwrap();
+        }
+        assert_eq!(frames_written, 123);
+    }
+
+    #[test]
+    fn failed_prefill_does_not_advance_written_frames() {
+        let mut frames_written = 123;
+        for failed_step in 0..3 {
+            let failure = || windows::core::Error::from(Audio::AUDCLNT_E_DEVICE_INVALIDATED);
+            let result = prefill_render_silence(
+                3840,
+                &mut frames_written,
+                || {
+                    if failed_step == 0 {
+                        Err(failure())
+                    } else {
+                        Ok(0)
+                    }
+                },
+                |_| match failed_step {
+                    0 => panic!("padding query failed"),
+                    1 => Err(failure()),
+                    _ => Ok(ptr::null_mut()),
+                },
+                |_, _| {
+                    assert_eq!(failed_step, 2);
+                    Err(failure())
+                },
+            );
+            assert!(result.is_err());
+            assert_eq!(frames_written, 123);
+        }
+    }
+
+    #[test]
+    fn timestamp_error_does_not_acquire_a_render_buffer() {
+        let result = timestamp_then_acquire(
+            || Err(ErrorKind::StreamInvalidated.into()),
+            || panic!("timestamp must succeed before GetBuffer"),
+        );
+        assert!(result.is_err_and(|err| err.kind() == ErrorKind::StreamInvalidated));
+    }
+
+    fn test_timestamp() -> OutputStreamTimestamp {
+        OutputStreamTimestamp {
+            callback: StreamInstant::new(1, 0),
+            playback: StreamInstant::new(1, 1_000_000),
+        }
+    }
+
+    fn assert_failed_render_does_not_advance_diagnostics(
+        query_timestamp: impl FnOnce() -> Result<OutputStreamTimestamp, Error>,
+        get_buffer_error: impl FnOnce() -> windows::core::Error,
+        expected_error: ErrorKind,
+    ) {
+        let diagnostics = OutputDiagnosticsHandle::new(4, 2, 48_000, 48_000, false);
+        let mut samples = [0_f32; 2];
+        let mut called = false;
+        unsafe {
+            write_output_buffer(
+                2,
+                4,
+                SampleFormat::F32,
+                &diagnostics,
+                || Ok(test_timestamp()),
+                || Ok(samples.as_mut_ptr().cast()),
+                &mut |_, _| {
+                    called = true;
+                    let snapshot = diagnostics.snapshot();
+                    assert_eq!(snapshot.callbacks, 1);
+                    assert_eq!(snapshot.render_glitches, 0);
+                    assert_eq!(snapshot.max_frames_requested, 2);
+                },
+            )
+        }
+        .unwrap();
+        assert!(called);
+
+        let before = diagnostics.snapshot();
+        let result = unsafe {
+            write_output_buffer(
+                4,
+                4,
+                SampleFormat::F32,
+                &diagnostics,
+                query_timestamp,
+                || Err(get_buffer_error()),
+                &mut |_, _| panic!("failed render must not invoke the callback"),
+            )
+        };
+        assert!(result.is_err_and(|err| err.kind() == expected_error));
+        assert_eq!(diagnostics.snapshot(), before);
+    }
+
+    #[test]
+    fn failed_timestamp_does_not_count_as_a_render_callback() {
+        assert_failed_render_does_not_advance_diagnostics(
+            || Err(ErrorKind::StreamInvalidated.into()),
+            || panic!("timestamp must succeed before GetBuffer"),
+            ErrorKind::StreamInvalidated,
+        );
+    }
+
+    #[test]
+    fn failed_acquisition_does_not_count_as_a_render_callback() {
+        assert_failed_render_does_not_advance_diagnostics(
+            || Ok(test_timestamp()),
+            || Audio::AUDCLNT_E_DEVICE_INVALIDATED.into(),
+            ErrorKind::DeviceNotAvailable,
+        );
+    }
+}
+
 // The loop for writing output data.
 fn process_output(
     stream: &StreamInner,
-    render_client: Audio::IAudioRenderClient,
+    render_client: &Audio::IAudioRenderClient,
+    diagnostics: &OutputDiagnosticsHandle,
     data_callback: &mut dyn FnMut(&mut Data, &OutputCallbackInfo),
     clock_frequency: u64,
     frames_written: &mut u64,
@@ -1500,39 +1729,66 @@ fn process_output(
     };
 
     unsafe {
-        let buffer = render_client.GetBuffer(frames_available)?;
-
-        debug_assert!(!buffer.is_null());
-
-        let byte_count = frames_available as usize * stream.bytes_per_frame as usize;
-        let buffer_slice = std::slice::from_raw_parts_mut(buffer, byte_count);
-        fill_equilibrium(buffer_slice, stream.sample_format);
-
-        let data = buffer as *mut ();
-        let len = byte_count / stream.sample_format.sample_size();
-        let mut data = Data::from_parts(data, len, stream.sample_format);
-        let sample_rate = stream.config.sample_rate;
-        let timestamp = output_timestamp(stream, sample_rate, clock_frequency, *frames_written)?;
-        let info = OutputCallbackInfo { timestamp };
-        data_callback(&mut data, &info);
-
-        if stream.sample_format == SampleFormat::I24 {
-            // WASAPI stores i24 in the upper bits
-            #[expect(
-                clippy::cast_ptr_alignment,
-                reason = "WASAPI guarantees the buffer to be aligned to a frame boundary"
-            )]
-            let buffer_slice_i32 = slice::from_raw_parts_mut(buffer.cast::<i32>(), len);
-            for sample in buffer_slice_i32 {
-                *sample <<= 8;
-            }
-        }
-
+        write_output_buffer(
+            frames_available,
+            stream.bytes_per_frame,
+            stream.sample_format,
+            diagnostics,
+            || {
+                output_timestamp(
+                    stream,
+                    stream.config.sample_rate,
+                    clock_frequency,
+                    *frames_written,
+                )
+            },
+            || render_client.GetBuffer(frames_available),
+            data_callback,
+        )?;
         render_client.ReleaseBuffer(frames_available, 0)?;
-
-        *frames_written += frames_available as u64;
     }
+    *frames_written += frames_available as u64;
+    Ok(())
+}
 
+/// On success, the caller must release the acquired buffer.
+///
+/// # Safety
+/// A successful `get_buffer` must return an exclusive buffer of `frames_available * bytes_per_frame`
+/// writable bytes, aligned to the sample format and valid throughout this call.
+unsafe fn write_output_buffer(
+    frames_available: FrameCount,
+    bytes_per_frame: u16,
+    sample_format: SampleFormat,
+    diagnostics: &OutputDiagnosticsHandle,
+    query_timestamp: impl FnOnce() -> Result<OutputStreamTimestamp, Error>,
+    get_buffer: impl FnOnce() -> windows::core::Result<*mut u8>,
+    data_callback: &mut dyn FnMut(&mut Data, &OutputCallbackInfo),
+) -> Result<(), Error> {
+    let (timestamp, buffer) = timestamp_then_acquire(query_timestamp, get_buffer)?;
+    debug_assert!(!buffer.is_null());
+
+    let byte_count = frames_available as usize * bytes_per_frame as usize;
+    let buffer_slice = slice::from_raw_parts_mut(buffer, byte_count);
+    fill_equilibrium(buffer_slice, sample_format);
+
+    let len = byte_count / sample_format.sample_size();
+    let mut data = Data::from_parts(buffer.cast(), len, sample_format);
+    let info = OutputCallbackInfo { timestamp };
+    diagnostics.record_render_request(frames_available);
+    data_callback(&mut data, &info);
+
+    if sample_format == SampleFormat::I24 {
+        // WASAPI stores i24 in the upper bits
+        #[expect(
+            clippy::cast_ptr_alignment,
+            reason = "WASAPI guarantees the buffer to be aligned to a frame boundary"
+        )]
+        let buffer_slice_i32 = slice::from_raw_parts_mut(buffer.cast::<i32>(), len);
+        for sample in buffer_slice_i32 {
+            *sample <<= 8;
+        }
+    }
     Ok(())
 }
 

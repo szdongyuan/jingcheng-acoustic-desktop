@@ -811,9 +811,38 @@ fn system_status(
     status
 }
 
+#[cfg(all(windows, feature = "production-audio"))]
+fn release_idle_monitor_on_admission(
+    method: &str,
+    result: &Result<Value, (&'static str, String)>,
+    release_idle: impl FnOnce(),
+) {
+    if method == "develop.playback_start" && result.is_ok() {
+        release_idle();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(all(windows, feature = "production-audio"))]
+    #[test]
+    fn develop_live_monitor_releases_grace_only_on_admitted_replay_start() {
+        let mut releases = 0;
+        let mut release = || releases += 1;
+        release_idle_monitor_on_admission(
+            "develop.playback_start",
+            &Err(("PLAYBACK_BUSY", String::new())),
+            &mut release,
+        );
+        for method in ["develop.playback_stop", "develop.playback_status"] {
+            release_idle_monitor_on_admission(method, &Ok(json!({})), &mut release);
+        }
+        assert_eq!(releases, 0);
+        release_idle_monitor_on_admission("develop.playback_start", &Ok(json!({})), || releases += 1);
+        assert_eq!(releases, 1);
+    }
 
     fn login_fixture() -> (tempfile::TempDir, Backend, rusqlite::Connection) {
         let temp = tempfile::tempdir().unwrap();
@@ -4581,6 +4610,10 @@ fn serve(
                 let run_db_path = develop_run_db.clone();
                 playback.call_develop(method, session, &params, &run_db_path, &resources, &output)
             })();
+            #[cfg(all(windows, feature = "production-audio"))]
+            release_idle_monitor_on_admission(method, &result, || {
+                develop_recording.release_idle_monitor_grace();
+            });
             let response = match result {
                 Ok(value) => json!({"id":id,"result":value}),
                 Err((code, message)) => error_response(id, code, message),

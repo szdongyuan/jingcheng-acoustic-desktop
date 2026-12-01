@@ -12,6 +12,7 @@ use std::{
 use crate::{
     error::ResultExt,
     host::{com::ComString, ErrorCallbackArc},
+    output_diagnostics::OutputDiagnosticsHandle,
     BufferSize, Data, DeviceDescription, DeviceDescriptionBuilder, DeviceDirection, DeviceId,
     DeviceType, Error, ErrorKind, FrameCount, InputCallbackInfo, InterfaceType, OutputCallbackInfo,
     SampleFormat, SampleRate, StreamConfig, SupportedBufferSize, SupportedStreamConfig,
@@ -53,6 +54,8 @@ const PKEY_AUDIOENDPOINT_JACKSUBTYPE: PROPERTYKEY = PROPERTYKEY {
 };
 
 const DEFAULT_FLAGS: u32 = Audio::AUDCLNT_STREAMFLAGS_EVENTCALLBACK;
+const WAVEFORMAT_EXTENSIBLE_EXTRA_BYTES: u16 =
+    (mem::size_of::<Audio::WAVEFORMATEXTENSIBLE>() - mem::size_of::<Audio::WAVEFORMATEX>()) as u16;
 
 /// Wrapper because of that stupid decision to remove `Send` and `Sync` from raw pointers.
 #[derive(Clone)]
@@ -956,33 +959,33 @@ impl Device {
             // is requested here; the value only affects ring-buffer latency.
             let buffer_duration = buffer_size_to_duration(&config.buffer_size, config.sample_rate);
 
-            // Computing the format and initializing the device.
-            let waveformatex = {
-                let format_attempt = config_to_waveformatextensible(config, sample_format)
-                    .ok_or_else(|| {
-                        Error::with_message(
-                            ErrorKind::UnsupportedConfig,
-                            "Stream configuration could not be converted to a compatible format",
+            let (audio_client, initialized_format) = initialize_output_client(
+                audio_client,
+                || {
+                    self.build_audioclient(activation_timeout)
+                        .context("Failed to build fallback audio client")
+                },
+                config,
+                sample_format,
+                |client| {
+                    client
+                        .GetMixFormat()
+                        .map(WaveFormatExPtr)
+                        .context("Failed to get mix format")
+                },
+                |client, flags, format| {
+                    client
+                        .Initialize(
+                            Audio::AUDCLNT_SHAREMODE_SHARED,
+                            flags,
+                            buffer_duration,
+                            0,
+                            format,
+                            None,
                         )
-                    })?;
-                let share_mode = Audio::AUDCLNT_SHAREMODE_SHARED;
-
-                // Finally, initializing the audio client
-                audio_client
-                    .Initialize(
-                        share_mode,
-                        DEFAULT_FLAGS
-                            | Audio::AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY
-                            | Audio::AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
-                        buffer_duration,
-                        0,
-                        &format_attempt.Format,
-                        None,
-                    )
-                    .context("Failed to initialize audio client")?;
-
-                format_attempt.Format
-            };
+                        .context("Failed to initialize audio client")
+                },
+            )?;
 
             // Creating the event that will be signalled whenever we need to submit some samples.
             let event =
@@ -1006,9 +1009,17 @@ impl Device {
                 .GetService::<IAudioRenderClient>()
                 .context("Failed to get render client")?;
 
-            // Once we built the `StreamInner`, we add a command that will be picked up by the
-            // `run()` method and added to the `RunContext`.
-            let client_flow = AudioClientFlow::Render { render_client };
+            let diagnostics = OutputDiagnosticsHandle::new(
+                max_frames_in_buffer,
+                period_frames,
+                initialized_format.mix_sample_rate,
+                config.sample_rate,
+                initialized_format.autoconvert_used,
+            );
+            let client_flow = AudioClientFlow::Render {
+                render_client,
+                diagnostics,
+            };
 
             let audio_clock = audio_client
                 .GetService::<Audio::IAudioClock>()
@@ -1029,7 +1040,7 @@ impl Device {
                 playing: false,
                 max_frames_in_buffer,
                 period_frames,
-                bytes_per_frame: waveformatex.nBlockAlign,
+                bytes_per_frame: initialized_format.bytes_per_frame,
                 config,
                 sample_format,
                 stream_latency,
@@ -1372,9 +1383,7 @@ fn config_to_waveformatextensible(
     let cb_size = if format_tag == Audio::WAVE_FORMAT_PCM {
         0
     } else {
-        let extensible_size = mem::size_of::<Audio::WAVEFORMATEXTENSIBLE>();
-        let ex_size = mem::size_of::<Audio::WAVEFORMATEX>();
-        (extensible_size - ex_size) as u16
+        WAVEFORMAT_EXTENSIBLE_EXTRA_BYTES
     };
 
     let waveformatex = Audio::WAVEFORMATEX {
@@ -1443,4 +1452,352 @@ fn buffer_size_to_duration(buffer_size: &BufferSize, sample_rate: SampleRate) ->
 
 fn buffer_duration_to_frames(buffer_duration: i64, sample_rate: SampleRate) -> FrameCount {
     ((buffer_duration * sample_rate as i64 * 100 + 500_000_000) / 1_000_000_000) as FrameCount
+}
+
+fn can_use_direct_mix_format(
+    config: StreamConfig,
+    sample_format: SampleFormat,
+    mix_channels: u16,
+    mix_rate: SampleRate,
+    mix_is_f32: bool,
+) -> bool {
+    sample_format == SampleFormat::F32
+        && mix_is_f32
+        && config.channels == mix_channels
+        && config.sample_rate == mix_rate
+}
+
+struct InitializedOutputFormat {
+    bytes_per_frame: u16,
+    mix_sample_rate: SampleRate,
+    autoconvert_used: bool,
+}
+
+struct OutputMixFormat {
+    channels: u16,
+    sample_rate: SampleRate,
+    channel_mask: u32,
+    is_f32: bool,
+    bytes_per_frame: u16,
+}
+
+fn parse_output_mix_format(format: &WaveFormatExPtr) -> Result<OutputMixFormat, Error> {
+    // SAFETY: A non-null GetMixFormat pointer is valid for its header and declared extension
+    // while its WaveFormatExPtr owner is live.
+    let mix = unsafe { format.0.as_ref() }.ok_or_else(|| {
+        Error::with_message(ErrorKind::BackendError, "WASAPI returned a null mix format")
+    })?;
+    let (channel_mask, is_ieee_float) = match mix.wFormatTag as u32 {
+        KernelStreaming::WAVE_FORMAT_EXTENSIBLE => {
+            if mix.cbSize < WAVEFORMAT_EXTENSIBLE_EXTRA_BYTES {
+                return Err(Error::with_message(
+                    ErrorKind::BackendError,
+                    "WASAPI returned a truncated extensible mix format",
+                ));
+            }
+            // SAFETY: The checked extension length covers the full extensible header.
+            let extended = unsafe { &*format.0.cast::<Audio::WAVEFORMATEXTENSIBLE>() };
+            let subtype = extended.SubFormat;
+            (
+                extended.dwChannelMask,
+                subtype == Multimedia::KSDATAFORMAT_SUBTYPE_IEEE_FLOAT,
+            )
+        }
+        tag => (
+            KernelStreaming::KSAUDIO_SPEAKER_DIRECTOUT,
+            tag == Multimedia::WAVE_FORMAT_IEEE_FLOAT,
+        ),
+    };
+    Ok(OutputMixFormat {
+        channels: mix.nChannels,
+        sample_rate: mix.nSamplesPerSec,
+        channel_mask,
+        is_f32: is_ieee_float && mix.wBitsPerSample == 32,
+        bytes_per_frame: mix.nBlockAlign,
+    })
+}
+
+/// Tries the endpoint's native mix format before initializing with conversion.
+fn initialize_output_client<C>(
+    mut client: C,
+    fresh_client: impl FnOnce() -> Result<C, Error>,
+    config: StreamConfig,
+    sample_format: SampleFormat,
+    mut get_mix_format: impl FnMut(&C) -> Result<WaveFormatExPtr, Error>,
+    mut initialize: impl FnMut(&C, u32, *const Audio::WAVEFORMATEX) -> Result<(), Error>,
+) -> Result<(C, InitializedOutputFormat), Error> {
+    let mix_format = get_mix_format(&client)?;
+    let mut mix = parse_output_mix_format(&mix_format)?;
+    if can_use_direct_mix_format(
+        config,
+        sample_format,
+        mix.channels,
+        mix.sample_rate,
+        mix.is_f32,
+    ) {
+        if initialize(&client, DEFAULT_FLAGS, mix_format.0).is_ok() {
+            return Ok((
+                client,
+                InitializedOutputFormat {
+                    bytes_per_frame: mix.bytes_per_frame,
+                    mix_sample_rate: mix.sample_rate,
+                    autoconvert_used: false,
+                },
+            ));
+        }
+        // WASAPI does not guarantee that a failed Initialize can be retried on this client.
+        drop(mix_format);
+        drop(client);
+        client = fresh_client()?;
+        // The default endpoint may have changed between activations.
+        mix = parse_output_mix_format(&get_mix_format(&client)?)?;
+    }
+
+    let mut format_attempt = config_to_waveformatextensible(config, sample_format).ok_or_else(|| {
+        Error::with_message(
+            ErrorKind::UnsupportedConfig,
+            "Stream configuration could not be converted to a compatible format",
+        )
+    })?;
+    if config.channels == mix.channels
+        && mix.channel_mask != KernelStreaming::KSAUDIO_SPEAKER_DIRECTOUT
+    {
+        // Only an extensible format carries a speaker mask, including for u8/i16 PCM.
+        format_attempt.Format.wFormatTag = KernelStreaming::WAVE_FORMAT_EXTENSIBLE as u16;
+        format_attempt.Format.cbSize = WAVEFORMAT_EXTENSIBLE_EXTRA_BYTES;
+        format_attempt.dwChannelMask = mix.channel_mask;
+    }
+    initialize(
+        &client,
+        DEFAULT_FLAGS
+            | Audio::AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY
+            | Audio::AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
+        ptr::from_ref(&format_attempt).cast(),
+    )?;
+    Ok((
+        client,
+        InitializedOutputFormat {
+            bytes_per_frame: format_attempt.Format.nBlockAlign,
+            mix_sample_rate: mix.sample_rate,
+            autoconvert_used: true,
+        },
+    ))
+}
+
+#[cfg(test)]
+mod output_tests {
+    use super::*;
+    use std::cell::Cell;
+
+    const CONFIG: StreamConfig = StreamConfig {
+        channels: 2,
+        sample_rate: 48_000,
+        buffer_size: BufferSize::Fixed(3840),
+    };
+    const STEREO: u32 = KernelStreaming::SPEAKER_FRONT_LEFT | KernelStreaming::SPEAKER_FRONT_RIGHT;
+    const AUTOCONVERT_FLAGS: u32 = DEFAULT_FLAGS
+        | Audio::AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY
+        | Audio::AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM;
+
+    fn stereo_mix() -> Audio::WAVEFORMATEXTENSIBLE {
+        let mut mix = config_to_waveformatextensible(CONFIG, SampleFormat::F32).unwrap();
+        mix.dwChannelMask = STEREO;
+        mix
+    }
+
+    fn allocated_mix<T: Copy>(format: T) -> WaveFormatExPtr {
+        unsafe {
+            let ptr = Com::CoTaskMemAlloc(mem::size_of::<T>()).cast::<T>();
+            assert!(!ptr.is_null());
+            ptr.write(format);
+            WaveFormatExPtr(ptr.cast())
+        }
+    }
+
+    #[test]
+    fn direct_mix_requires_matching_rate_channels_and_f32_on_both_sides() {
+        assert!(can_use_direct_mix_format(
+            CONFIG, SampleFormat::F32, 2, 48_000, true
+        ));
+        for (format, channels, rate, is_f32) in [
+            (SampleFormat::I32, 2, 48_000, true),
+            (SampleFormat::F32, 1, 48_000, true),
+            (SampleFormat::F32, 2, 44_100, true),
+            (SampleFormat::F32, 2, 48_000, false),
+        ] {
+            assert!(!can_use_direct_mix_format(
+                CONFIG, format, channels, rate, is_f32
+            ));
+        }
+    }
+
+    #[test]
+    fn direct_mix_uses_unchanged_format_without_conversion_flags() {
+        let mix = allocated_mix(stereo_mix());
+        let mix_ptr = mix.0.cast_const();
+        let mut mix = Some(mix);
+        let (client, format) = initialize_output_client(
+            1,
+            || panic!("not a retry"),
+            CONFIG,
+            SampleFormat::F32,
+            |client| {
+                assert_eq!(*client, 1);
+                Ok(mix
+                    .take()
+                    .expect("healthy direct init queries the mix format once"))
+            },
+            |client, flags, format| {
+                assert_eq!((*client, flags, format), (1, DEFAULT_FLAGS, mix_ptr));
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(client, 1);
+        assert_eq!(format.mix_sample_rate, 48_000);
+        assert_eq!(format.bytes_per_frame, 8);
+        assert!(!format.autoconvert_used);
+    }
+
+    #[test]
+    fn conversion_preserves_endpoint_mask_only_for_matching_channel_count() {
+        let mix = stereo_mix();
+        for (channels, sample_format, expected_mask) in [
+            (2, SampleFormat::F32, STEREO),
+            (2, SampleFormat::I16, STEREO),
+            (1, SampleFormat::F32, KernelStreaming::KSAUDIO_SPEAKER_DIRECTOUT),
+        ] {
+            let config = StreamConfig {
+                channels,
+                sample_rate: 51_200,
+                ..CONFIG
+            };
+            let (_, format) = unsafe {
+                initialize_output_client(
+                    1,
+                    || panic!("no direct attempt to retry"),
+                    config,
+                    sample_format,
+                    |_| Ok(allocated_mix(mix)),
+                    |client, flags, format| {
+                        assert_eq!((*client, flags), (1, AUTOCONVERT_FLAGS));
+                        let tag = (*format).wFormatTag as u32;
+                        assert_eq!(tag, KernelStreaming::WAVE_FORMAT_EXTENSIBLE);
+                        let cb_size = (*format).cbSize;
+                        assert_eq!(cb_size, WAVEFORMAT_EXTENSIBLE_EXTRA_BYTES);
+                        let mask = (*format.cast::<Audio::WAVEFORMATEXTENSIBLE>()).dwChannelMask;
+                        assert_eq!(mask, expected_mask);
+                        Ok(())
+                    },
+                )
+            }
+            .unwrap();
+            assert!(format.autoconvert_used);
+            assert_eq!(format.mix_sample_rate, 48_000);
+            assert_eq!(
+                format.bytes_per_frame,
+                channels * sample_format.sample_size() as u16
+            );
+        }
+    }
+
+    #[test]
+    fn failed_direct_client_is_dropped_and_retry_uses_fresh_mix_format() {
+        struct Client<'a> {
+            id: u8,
+            last_dropped: &'a Cell<u8>,
+        }
+        impl Drop for Client<'_> {
+            fn drop(&mut self) {
+                self.last_dropped.set(self.id);
+            }
+        }
+        let last_dropped = Cell::new(0);
+        let mut attempts = Vec::new();
+        let initial_mix = allocated_mix(stereo_mix());
+        let initial_mix_ptr = initial_mix.0.cast_const();
+        let mut initial_mix = Some(initial_mix);
+        let fresh_mask = KernelStreaming::SPEAKER_BACK_LEFT | KernelStreaming::SPEAKER_BACK_RIGHT;
+        let mut fresh_mix = stereo_mix();
+        fresh_mix.Format.nSamplesPerSec = 44_100;
+        fresh_mix.Format.nAvgBytesPerSec = 44_100 * 8;
+        fresh_mix.dwChannelMask = fresh_mask;
+        let mut queries = Vec::new();
+        let (client, format) = unsafe {
+            initialize_output_client(
+                Client {
+                    id: 1,
+                    last_dropped: &last_dropped,
+                },
+                || {
+                    assert_eq!(last_dropped.get(), 1);
+                    Ok(Client {
+                        id: 2,
+                        last_dropped: &last_dropped,
+                    })
+                },
+                CONFIG,
+                SampleFormat::F32,
+                |client| {
+                    queries.push(client.id);
+                    match client.id {
+                        1 => Ok(initial_mix.take().unwrap()),
+                        2 => Ok(allocated_mix(fresh_mix)),
+                        _ => unreachable!(),
+                    }
+                },
+                |client, flags, format| {
+                    attempts.push((client.id, flags));
+                    if client.id == 1 {
+                        assert_eq!(format, initial_mix_ptr);
+                        return Err(ErrorKind::UnsupportedConfig.into());
+                    }
+                    let mask = (*format.cast::<Audio::WAVEFORMATEXTENSIBLE>()).dwChannelMask;
+                    assert_eq!(mask, fresh_mask);
+                    Ok(())
+                },
+            )
+        }
+        .unwrap();
+        assert_eq!(queries, [1, 2]);
+        assert_eq!(attempts, [(1, DEFAULT_FLAGS), (2, AUTOCONVERT_FLAGS)]);
+        assert_eq!(client.id, 2);
+        assert_eq!(format.mix_sample_rate, 44_100);
+        assert!(format.autoconvert_used);
+    }
+
+    #[test]
+    fn fresh_mix_query_error_aborts_before_conversion() {
+        let result = initialize_output_client(
+            1,
+            || Ok(2),
+            CONFIG,
+            SampleFormat::F32,
+            |client| match client {
+                1 => Ok(allocated_mix(stereo_mix())),
+                2 => Err(ErrorKind::DeviceNotAvailable.into()),
+                _ => unreachable!(),
+            },
+            |client, flags, _| {
+                assert_eq!((*client, flags), (1, DEFAULT_FLAGS));
+                Err(ErrorKind::UnsupportedConfig.into())
+            },
+        );
+        assert!(result.is_err_and(|err| err.kind() == ErrorKind::DeviceNotAvailable));
+    }
+
+    #[test]
+    fn rejects_truncated_extensible_mix_format() {
+        let mut mix = stereo_mix().Format;
+        mix.cbSize = 0;
+        let result = initialize_output_client(
+            (),
+            || panic!("not a retry"),
+            CONFIG,
+            SampleFormat::F32,
+            |_| Ok(allocated_mix(mix)),
+            |_, _, _| panic!("invalid mix format must not reach Initialize"),
+        );
+        assert!(result.is_err_and(|err| err.to_string().contains("truncated")));
+    }
 }

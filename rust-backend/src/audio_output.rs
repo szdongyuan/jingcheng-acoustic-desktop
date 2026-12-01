@@ -3,6 +3,8 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+#[cfg(windows)]
+use windows_sys::Win32::System::Threading;
 
 pub(crate) const LEGACY_OUTPUT_FIELDS: [&str; 3] = [
     "output_device_name",
@@ -184,10 +186,42 @@ fn legacy_rate(value: &Value) -> Option<u32> {
         .map(|hz| hz as u32)
 }
 
+/// Best-effort reduction of the current compute thread's Windows CPU priority.
+/// Does not change its I/O priority. Does nothing on other platforms.
+pub fn lower_compute_thread_priority() {
+    #[cfg(windows)]
+    set_current_thread_priority(Threading::THREAD_PRIORITY_BELOW_NORMAL);
+}
+
+/// Best-effort increase of the current audio worker's Windows CPU priority.
+/// Does nothing on other platforms.
+pub fn elevate_audio_worker_thread() {
+    #[cfg(windows)]
+    set_current_thread_priority(Threading::THREAD_PRIORITY_ABOVE_NORMAL);
+}
+
+#[cfg(windows)]
+fn set_current_thread_priority(priority: Threading::THREAD_PRIORITY) {
+    // SAFETY: GetCurrentThread yields a valid pseudo-handle for this thread.
+    unsafe {
+        let _ = Threading::SetThreadPriority(Threading::GetCurrentThread(), priority);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn priority_helpers_are_safe_to_call_on_spawned_threads() {
+        for set_priority in [
+            lower_compute_thread_priority as fn(),
+            elevate_audio_worker_thread,
+        ] {
+            std::thread::spawn(set_priority).join().unwrap();
+        }
+    }
 
     #[test]
     fn route_host_identifies_default_bound_legacy_and_unavailable_output() {

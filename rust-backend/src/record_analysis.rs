@@ -990,14 +990,18 @@ fn analyze_acoustic_facts_inner(
                     let window_samples = &prefix[start_idx..end_idx];
                     let abort_ref = &abort;
                     handles.push(scope.spawn(move || {
+                        crate::audio_output::lower_compute_thread_priority();
                         let check = || {
                             abort_ref.load(std::sync::atomic::Ordering::Relaxed) || sync_check()
                         };
                         let (measured_res, loudness_res) = std::thread::scope(|inner| {
-                            let loudness_handle = inner.spawn(|| match loudness_plan {
-                                Ok(Some(plan)) => plan.measure(prefix, &check).map(Some),
-                                Ok(None) => Ok(None),
-                                Err(error) => Err(error),
+                            let loudness_handle = inner.spawn(|| {
+                                crate::audio_output::lower_compute_thread_priority();
+                                match loudness_plan {
+                                    Ok(Some(plan)) => plan.measure(prefix, &check).map(Some),
+                                    Ok(None) => Ok(None),
+                                    Err(error) => Err(error),
+                                }
                             });
                             let mut dsp = DspEngine::new();
                             let measured = analyze_channel_dsp(

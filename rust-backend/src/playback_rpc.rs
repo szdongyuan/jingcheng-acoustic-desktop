@@ -15,7 +15,9 @@ use std::time::{Duration, Instant};
 use jingchen_backend::anchored_wav::{is_canonical_volume_path, AnchoredDirectory};
 use jingchen_backend::audio_output::{OutputHost, OutputRoute};
 use jingchen_backend::audio_process_lease::AudioProcessLease;
-use jingchen_backend::playback_output::{PlaybackHandle, PlaybackPhase, PlaybackSnapshot};
+use jingchen_backend::playback_output::{
+    PlaybackHandle, PlaybackPhase, PlaybackSnapshot, WasapiPlaybackDiagnostics,
+};
 use jingchen_backend::playback_wav::WavStream;
 use rusqlite::Connection;
 use serde_json::{json, Value};
@@ -110,6 +112,7 @@ struct Status {
     message: Option<String>,
     events_enabled: bool,
     clip_timing: Option<ClipTiming>,
+    diagnostics: Option<WasapiPlaybackDiagnostics>,
 }
 
 struct ClipTiming {
@@ -206,18 +209,20 @@ impl Job {
         if dataset || state.clip_timing.is_some() {
             data["timing"] = state.clip_timing.as_ref().map_or(Value::Null, ClipTiming::json);
         }
+        if let Some(diagnostics) = &state.diagnostics {
+            data["diagnostics"] = json!(diagnostics);
+        }
         data
     }
 
-    fn observe_timing(&self, playback: &PlaybackSnapshot) {
+    fn observe_snapshot(&self, playback: &PlaybackSnapshot) {
+        let mut state = self.status.lock().unwrap_or_else(|error| error.into_inner());
         if !matches!(&self.source, Source::Record(_)) {
             if let Some(timing) = ClipTiming::from_playback(playback) {
-                self.status
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner())
-                    .clip_timing = Some(timing);
+                state.clip_timing = Some(timing);
             }
         }
+        state.diagnostics.clone_from(&playback.diagnostics);
     }
 
     fn publish(
@@ -545,6 +550,7 @@ impl PlaybackJobs {
                 message: None,
                 events_enabled,
                 clip_timing: None,
+                diagnostics: None,
             }),
         });
         let task = Arc::clone(&job);
@@ -896,7 +902,7 @@ fn observe_playback(
         }
         let joined = playback.0.try_join();
         let state = playback.0.status();
-        job.observe_timing(&state);
+        job.observe_snapshot(&state);
         if joined {
             return match state.phase {
                 PlaybackPhase::Submitted => Ok(Phase::Completed),
@@ -1027,7 +1033,7 @@ mod tests {
                 None,
                 &output,
                 move |job, output| {
-                    job.observe_timing(&PlaybackSnapshot {
+                    job.observe_snapshot(&PlaybackSnapshot {
                         phase: PlaybackPhase::Playing,
                         error: None,
                         source_sample_rate: 8000,
@@ -1035,6 +1041,7 @@ mod tests {
                         source_frames: 800,
                         device_frames: 4800,
                         copied_device_frames: 400,
+                        diagnostics: None,
                     });
                     job.publish(Phase::Playing, None, output).unwrap();
                     started.send(()).unwrap();
@@ -1126,6 +1133,7 @@ mod tests {
                 message: None,
                 events_enabled: false,
                 clip_timing: None,
+                diagnostics: None,
             }),
         };
         let playing = PlaybackSnapshot {
@@ -1136,18 +1144,19 @@ mod tests {
             source_frames: 10_000_000_000_000_000,
             device_frames: 9_187_500_000_000_000,
             copied_device_frames: 9_007_199_254_740_993,
+            diagnostics: None,
         };
-        job.observe_timing(&PlaybackSnapshot {
+        job.observe_snapshot(&PlaybackSnapshot {
             device_sample_rate: 0,
             ..playing.clone()
         });
         assert!(job.status().get("timing").is_none());
-        job.observe_timing(&playing);
+        job.observe_snapshot(&playing);
         assert_eq!(
             job.status()["timing"]["copied_device_frames"],
             "9007199254740993"
         );
-        job.observe_timing(&PlaybackSnapshot {
+        job.observe_snapshot(&PlaybackSnapshot {
             phase: PlaybackPhase::Submitted,
             copied_device_frames: playing.device_frames,
             ..playing.clone()
@@ -1172,6 +1181,80 @@ mod tests {
     }
 
     #[test]
+    fn develop_status_adds_only_diagnostics_and_keeps_latest_after_completion() {
+        let output = crate::shared_output(std::io::sink());
+        let job = Job {
+            id: "replay".into(),
+            source: Source::Develop {
+                epoch: 1,
+                run_id: "run".into(),
+                audio_id: "audio".into(),
+            },
+            stop: Arc::default(),
+            status: Mutex::new(Status {
+                phase: Phase::Starting,
+                message: None,
+                events_enabled: false,
+                clip_timing: None,
+                diagnostics: None,
+            }),
+        };
+        let ack = json!({"playback_id":"replay", "run_id":"run", "audio_id":"audio"});
+        let mut expected = ack.clone();
+        expected["phase"] = json!("starting");
+        assert_eq!(job.status(), expected);
+        let mut diagnostics = WasapiPlaybackDiagnostics {
+            granted_buffer_frames: 3840,
+            period_frames: 480,
+            mix_sample_rate: 48000,
+            client_sample_rate: 48000,
+            autoconvert_used: false,
+            callbacks: 1,
+            render_glitches: 0,
+            max_frames_requested: 480,
+            priority_fallback_warned: true,
+        };
+        let playing = PlaybackSnapshot {
+            phase: PlaybackPhase::Playing,
+            error: None,
+            source_sample_rate: 51200,
+            device_sample_rate: 48000,
+            source_frames: 1024,
+            device_frames: 960,
+            copied_device_frames: 480,
+            diagnostics: Some(diagnostics.clone()),
+        };
+        job.observe_snapshot(&playing);
+        job.publish(Phase::Playing, None, &output).unwrap();
+        expected["phase"] = json!("playing");
+        expected["timing"] = json!({
+            "source_sample_rate":51200, "device_sample_rate":48000,
+            "source_frames":"1024", "device_frames":"960", "copied_device_frames":"480",
+        });
+        expected["diagnostics"] = json!({
+            "granted_buffer_frames":3840, "period_frames":480,
+            "mix_sample_rate":48000, "client_sample_rate":48000, "autoconvert_used":false,
+            "callbacks":1, "render_glitches":0, "max_frames_requested":480,
+            "priority_fallback_warned":true,
+        });
+        assert_eq!(job.status(), expected);
+
+        diagnostics.callbacks = 2;
+        job.observe_snapshot(&PlaybackSnapshot {
+            phase: PlaybackPhase::Submitted,
+            copied_device_frames: 960,
+            diagnostics: Some(diagnostics),
+            ..playing
+        });
+        job.publish(Phase::Completed, None, &output).unwrap();
+        expected["phase"] = json!("completed");
+        expected["timing"]["copied_device_frames"] = json!("960");
+        expected["diagnostics"]["callbacks"] = json!(2);
+        assert_eq!(job.status(), expected);
+        assert_eq!(job.acknowledgment(), ack);
+    }
+
+    #[test]
     fn revoked_clip_releases_its_worker_lease_before_capture_can_start() {
         let resources = Arc::new(RuntimeResources::default());
         let output = crate::shared_output(std::io::stdout());
@@ -1185,6 +1268,7 @@ mod tests {
                 message: None,
                 events_enabled: false,
                 clip_timing: None,
+                diagnostics: None,
             }),
         }));
         let lease = controller.admit(&resources).unwrap();

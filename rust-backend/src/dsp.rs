@@ -872,6 +872,7 @@ impl OctaveFilterBank {
                 let source_ref = &source_extended;
                 let abort_ref = &abort;
                 handles.push(scope.spawn(move || {
+                    crate::audio_output::lower_compute_thread_priority();
                     let mut work = Vec::new();
                     work.try_reserve_exact(size)
                         .map_err(|_| DspError::AllocationFailed)?;

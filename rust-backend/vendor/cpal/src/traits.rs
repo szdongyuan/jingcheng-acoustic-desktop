@@ -443,6 +443,11 @@ pub trait StreamTrait {
         None
     }
 
+    /// Obtain lock-free render diagnostics, if supported by this output stream.
+    fn output_diagnostics_handle(&self) -> Option<crate::output_diagnostics::OutputDiagnosticsHandle> {
+        None
+    }
+
     /// Stop native capture and dispose its buffers before dropping this stream.
     /// The caller must exclusively own the device's input driver.
     #[doc(hidden)]

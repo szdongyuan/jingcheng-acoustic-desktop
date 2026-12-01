@@ -203,6 +203,7 @@ pub mod capture_integrity;
 pub mod device_description;
 mod error;
 mod host;
+pub mod output_diagnostics;
 pub mod platform;
 mod sample_format;
 mod timestamp;
