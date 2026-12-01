@@ -607,6 +607,15 @@ macro_rules! impl_platform_host {
                 }
             }
 
+            fn output_diagnostics_handle(&self) -> Option<crate::output_diagnostics::OutputDiagnosticsHandle> {
+                match self.0 {
+                    $(
+                        $(#[cfg($feat)])?
+                        StreamInner::$HostVariant(ref s) => crate::traits::StreamTrait::output_diagnostics_handle(s),
+                    )*
+                }
+            }
+
             fn play(&self) -> Result<(), crate::Error> {
                 match self.0 {
                     $(
