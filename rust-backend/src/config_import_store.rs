@@ -15,7 +15,7 @@ use jingchen_backend::config_timing::window_fits;
 use jingchen_backend::fault_type_codec;
 use jingchen_backend::golden_assets::GoldenBinding;
 use jingchen_backend::legacy_channel::normalize_channel;
-use jingchen_backend::legacy_config::normalize_config;
+use jingchen_backend::legacy_config::{normalize_config, CAPTURE_HIGHPASS_20HZ_COLUMN};
 use jingchen_backend::record_analysis::golden_frame_options;
 use rusqlite::{
     params, params_from_iter,
@@ -239,7 +239,7 @@ pub(crate) fn apply<P>(
     let timestamp: String = tx
         .query_row("SELECT datetime('now','+8 hours')", [], |row| row.get(0))
         .map_err(db_error)?;
-    let config_table = Table::load(
+    let mut config_table = Table::load(
         &tx,
         CONFIG,
         "config_id",
@@ -272,6 +272,22 @@ pub(crate) fn apply<P>(
         .transpose()?;
     let mut config_fields =
         config_fields(prepared.config.clone(), destination.matching_hardware_id)?;
+    let highpass = CAPTURE_HIGHPASS_20HZ_COLUMN;
+    match (
+        config_fields.contains_key(highpass),
+        config_table.columns.contains(highpass),
+    ) {
+        // Overwrite must reset an existing OFF value for an older package.
+        (false, true) => {
+            config_fields.insert(highpass.into(), Value::Bool(true));
+        }
+        (false, false) => {} // Default ON without changing the old schema.
+        (true, true) => {}   // The explicit value is already in config_fields.
+        (true, false) => {
+            crate::config_input::add_capture_highpass_column(&tx).map_err(db_error)?;
+            config_table.columns.insert(highpass.into());
+        }
+    }
     let defaults = default_config_fields()?;
     if action == ConfigAction::Create {
         config_fields.insert("created_time".into(), json!(timestamp));
@@ -605,7 +621,11 @@ fn prepare(config: &Value, ai_binding: &Value) -> Result<PreparedConfig> {
             return Err(invalid("分析窗偏移必须为不小于 0 的整数"));
         }
     }
-    for key in ["allow_incomplete_recording_analysis", "scan_triggers_test"] {
+    for key in [
+        "allow_incomplete_recording_analysis",
+        "scan_triggers_test",
+        CAPTURE_HIGHPASS_20HZ_COLUMN,
+    ] {
         if raw.get(key).is_some_and(|value| !value.is_boolean()) {
             return Err(invalid(format!("导入字段 {key} 必须为布尔值")));
         }
@@ -1168,6 +1188,146 @@ mod tests {
 
     fn no_golden(_: i64) -> Result<(BTreeMap<u16, GoldenBinding>, ())> {
         Ok((BTreeMap::new(), ()))
+    }
+
+    const HPF: &str = jingchen_backend::legacy_config::CAPTURE_HIGHPASS_20HZ_COLUMN;
+
+    fn import_highpass(conn: &mut Connection, config: &Value, action: ConfigAction) -> i64 {
+        let preview = inspect(conn, config, &Value::Null).unwrap();
+        apply(
+            conn,
+            config,
+            &Value::Null,
+            &preview.revision,
+            action,
+            AiAction::Clear,
+            None,
+            no_golden,
+        )
+        .unwrap()
+        .config_id
+        .parse()
+        .unwrap()
+    }
+
+    #[test]
+    fn legacy_package_only_defaults_on_when_the_destination_column_exists() {
+        let mut conn = fixture();
+        let legacy = archive();
+        let id = import_highpass(&mut conn, &legacy, ConfigAction::Create);
+        assert!(get_config(&conn, id).unwrap()["config"].get(HPF).is_none());
+        conn.execute_batch("ALTER TABLE test_config_table ADD COLUMN capture_highpass_20hz_enabled INTEGER DEFAULT 0").unwrap();
+        assert_eq!(get_config(&conn, id).unwrap()["config"][HPF], 0);
+        assert_eq!(
+            import_highpass(&mut conn, &legacy, ConfigAction::Overwrite),
+            id
+        );
+        assert_eq!(get_config(&conn, id).unwrap()["config"][HPF], 1);
+    }
+
+    #[test]
+    fn explicit_highpass_values_migrate_and_survive_reexport() {
+        use jingchen_backend::config_package_export::{write_config_only_package, AiBinding};
+        use std::io::Cursor;
+
+        for enabled in [true, false] {
+            let mut conn = fixture();
+            let mut package = archive();
+            package[HPF] = json!(enabled);
+            let id = import_highpass(&mut conn, &package, ConfigAction::Create);
+            let raw = get_config(&conn, id).unwrap();
+            assert_eq!(raw["config"][HPF], i64::from(enabled));
+            let saved = normalize_config(&raw, Some(0)).unwrap();
+            let ai: AiBinding = serde_json::from_value(binding()).unwrap();
+            let mut bytes = Cursor::new(Vec::new());
+            write_config_only_package(&mut bytes, &saved, &ai, "2026-11-17T00:00:00Z", &|| false)
+                .unwrap();
+            bytes.set_position(0);
+            assert_eq!(
+                read_config_package(bytes, &|| false).unwrap().config[HPF],
+                enabled
+            );
+
+            package[HPF] = json!(!enabled);
+            assert_eq!(
+                import_highpass(&mut conn, &package, ConfigAction::Overwrite),
+                id
+            );
+            assert_eq!(
+                get_config(&conn, id).unwrap()["config"][HPF],
+                i64::from(!enabled)
+            );
+        }
+    }
+
+    #[test]
+    fn malformed_highpass_is_rejected_before_normalization_or_any_write() {
+        let mut conn = fixture();
+        let legacy = archive();
+        let id = import_highpass(&mut conn, &legacy, ConfigAction::Create);
+        let original = get_config(&conn, id).unwrap();
+        let preview = inspect(&conn, &legacy, &Value::Null).unwrap();
+        let changes = conn.total_changes();
+        for bad in [json!("false"), json!(123), Value::Null] {
+            let mut package = legacy.clone();
+            package[HPF] = bad;
+            let err = inspect(&conn, &package, &Value::Null).err().unwrap();
+            assert_eq!(err.0, "INVALID_ARGUMENT");
+            assert!(err.1.contains(HPF));
+            let err = apply(
+                &mut conn,
+                &package,
+                &Value::Null,
+                &preview.revision,
+                ConfigAction::Overwrite,
+                AiAction::Clear,
+                None,
+                no_golden,
+            )
+            .err()
+            .unwrap();
+            assert_eq!(err.0, "INVALID_ARGUMENT");
+            assert_eq!(get_config(&conn, id).unwrap(), original);
+            assert_eq!(conn.total_changes(), changes);
+        }
+    }
+
+    #[test]
+    fn highpass_import_rolls_back_ddl_and_config_when_a_later_write_fails() {
+        let mut conn = fixture();
+        let mut package = archive();
+        let id = import_highpass(&mut conn, &package, ConfigAction::Create);
+        let original = get_config(&conn, id).unwrap();
+        package[HPF] = json!(false);
+        package["record_duration"] = json!(0.5);
+        conn.execute_batch(
+            "CREATE TRIGGER reject_channel BEFORE UPDATE ON channel_config_table
+            WHEN EXISTS(SELECT 1 FROM pragma_table_info('test_config_table', 'main')
+                WHERE name='capture_highpass_20hz_enabled')
+            BEGIN SELECT RAISE(ABORT, 'fixture rollback'); END;",
+        )
+        .unwrap();
+        let preview = inspect(&conn, &package, &Value::Null).unwrap();
+        let before = conn.total_changes();
+        let err = apply(
+            &mut conn,
+            &package,
+            &Value::Null,
+            &preview.revision,
+            ConfigAction::Overwrite,
+            AiAction::Clear,
+            None,
+            no_golden,
+        )
+        .err()
+        .unwrap();
+        assert_eq!(err.0, "DATABASE_ERROR");
+        assert!(err.1.contains("fixture rollback"));
+        assert!(
+            conn.total_changes() > before,
+            "the config write ran before the failure"
+        );
+        assert_eq!(get_config(&conn, id).unwrap(), original);
     }
 
     #[test]

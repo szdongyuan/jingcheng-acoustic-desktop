@@ -11,6 +11,19 @@ use crate::legacy_channel::{
 };
 use serde_json::{json, Map, Value};
 
+pub const CAPTURE_HIGHPASS_20HZ_COLUMN: &str = "capture_highpass_20hz_enabled";
+
+/// Read the capture toggle from a saved row or normalized configuration.
+pub fn capture_highpass_20hz_enabled(config: &Value) -> bool {
+    config
+        .get(CAPTURE_HIGHPASS_20HZ_COLUMN)
+        .is_none_or(capture_highpass_value)
+}
+
+fn capture_highpass_value(value: &Value) -> bool {
+    value.is_null() || python_truth(value)
+}
+
 fn int_with_bounds(
     row: &Map<String, Value>,
     key: &str,
@@ -233,6 +246,12 @@ fn normalize_config_impl(
             Value::Bool(python_truth(&field(row, key, json!(false))?)),
         );
     }
+    if let Some(value) = row.get(CAPTURE_HIGHPASS_20HZ_COLUMN) {
+        output.insert(
+            CAPTURE_HIGHPASS_20HZ_COLUMN.into(),
+            json!(capture_highpass_value(value)),
+        );
+    }
     // Older databases have neither column. Preserve their v1 projection;
     // develop rows carry canonical JSON and a separately stored visibility
     // flag, both of which must survive package import and export.
@@ -275,6 +294,35 @@ fn normalize_config_impl(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn highpass_defaults_on_but_normalization_only_emits_present_columns() {
+        let key = CAPTURE_HIGHPASS_20HZ_COLUMN;
+        let mut raw = json!({"config": {}, "channels":[]});
+        assert!(capture_highpass_20hz_enabled(&raw["config"]));
+        assert!(normalize_config(&raw, Some(0)).unwrap().get(key).is_none());
+        for (cell, enabled) in [
+            (Value::Null, true),
+            (json!(0), false),
+            (json!(false), false),
+            (json!(1), true),
+            (json!(true), true),
+            (json!(""), false),
+            (json!("false"), true),
+        ] {
+            raw["config"][key] = cell.clone();
+            assert_eq!(
+                capture_highpass_20hz_enabled(&raw["config"]),
+                enabled,
+                "{cell}"
+            );
+            assert_eq!(
+                normalize_config(&raw, Some(0)).unwrap()[key],
+                enabled,
+                "{cell}"
+            );
+        }
+    }
 
     #[test]
     fn develop_rows_without_layout_get_the_develop_default_but_legacy_rows_do_not() {

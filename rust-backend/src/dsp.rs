@@ -20,6 +20,9 @@ pub enum DspError {
     EmptyInput,
     InputLengthMismatch,
     InvalidSampleRate,
+    InvalidCutoff,
+    InvalidChannelCount,
+    InvalidChannelIndex,
     InvalidFftSize,
     InvalidOverlap,
     InvalidTimeConstant,
@@ -38,6 +41,9 @@ impl fmt::Display for DspError {
             Self::EmptyInput => "audio input is empty",
             Self::InputLengthMismatch => "FFT input length does not match its declared window",
             Self::InvalidSampleRate => "sample rate must be finite and positive",
+            Self::InvalidCutoff => "cutoff must be finite, positive and below Nyquist",
+            Self::InvalidChannelCount => "channel count must be positive",
+            Self::InvalidChannelIndex => "channel index is outside the filter bank",
             Self::InvalidFftSize => "FFT size must be positive",
             Self::InvalidOverlap => "overlap must be finite and in [0, 1)",
             Self::InvalidTimeConstant => "time constant must be finite and positive",
@@ -687,6 +693,124 @@ struct SosSection {
     zi: [f64; 2],
 }
 
+pub const CAPTURE_HIGHPASS_CUTOFF_HZ: f64 = 20.0;
+
+fn butterworth_highpass(cutoff_hz: f64, rate: f64) -> Result<[SosSection; 2], DspError> {
+    valid_rate(rate)?;
+    if !(cutoff_hz.is_finite() && cutoff_hz > 0.0 && cutoff_hz < rate * 0.5) {
+        return Err(DspError::InvalidCutoff);
+    }
+    // Pre-warp for the bilinear transform; cascade the lower-Q pole pair first.
+    let t = (PI * (cutoff_hz / rate)).tan();
+    let t2 = t * t;
+    Ok([PI / 8.0, 3.0 * PI / 8.0].map(|pole_angle| {
+        let damping = 2.0 * pole_angle.cos() * t;
+        let k = 1.0 / (1.0 + damping + t2);
+        SosSection {
+            b: [k, -2.0 * k, k],
+            a: [2.0 * (t2 - 1.0) * k, (1.0 - damping + t2) * k],
+            zi: [-k, k],
+        }
+    }))
+}
+
+/// Streaming fourth-order Butterworth high-pass filter for one capture channel.
+#[derive(Debug)]
+pub struct CaptureHighPassFilter {
+    sections: [SosSection; 2],
+    states: Option<[SosState; 2]>,
+}
+
+impl CaptureHighPassFilter {
+    pub fn new(cutoff_hz: f64, rate: f64) -> Result<Self, DspError> {
+        Ok(Self {
+            sections: butterworth_highpass(cutoff_hz, rate)?,
+            states: None,
+        })
+    }
+
+    /// Replace non-finite samples with silence without advancing the filter.
+    pub fn process_sample(&mut self, x: f32) -> f32 {
+        if !x.is_finite() {
+            return 0.0;
+        }
+        let x = f64::from(x);
+        let [first, second] = self.states.get_or_insert_with(|| {
+            // The first section's exact DC delays cancel b0*x. Its output
+            // is zero, so the second section must start at rest, not at x.
+            [
+                SosState::new(self.sections[0], x),
+                SosState::with_delays(self.sections[1], [0.0; 2]),
+            ]
+        });
+        second.push(first.push(x)) as f32
+    }
+}
+
+/// Independent filter state for each physical channel of interleaved input.
+#[derive(Debug)]
+pub struct ChannelHighPassBank {
+    channels: usize,
+    filters: Vec<CaptureHighPassFilter>,
+}
+
+impl ChannelHighPassBank {
+    pub fn new(channels: usize, cutoff_hz: f64, rate: f64) -> Result<Self, DspError> {
+        if channels == 0 {
+            return Err(DspError::InvalidChannelCount);
+        }
+        let sections = butterworth_highpass(cutoff_hz, rate)?;
+        let mut filters = Vec::new();
+        filters
+            .try_reserve_exact(channels)
+            .map_err(|_| DspError::AllocationFailed)?;
+        filters.resize_with(channels, || CaptureHighPassFilter {
+            sections,
+            states: None,
+        });
+        Ok(Self { channels, filters })
+    }
+
+    pub fn process_interleaved_into(
+        &mut self,
+        raw: &[f32],
+        filtered: &mut [f32],
+    ) -> Result<(), DspError> {
+        self.process_interleaved_masked_into(raw, filtered, None)
+    }
+
+    /// Copy a skipped channel verbatim without advancing its state. On invalid
+    /// geometry neither the output nor the filter bank is modified.
+    pub fn process_interleaved_masked_into(
+        &mut self,
+        raw: &[f32],
+        filtered: &mut [f32],
+        skip_channel: Option<usize>,
+    ) -> Result<(), DspError> {
+        if raw.len() != filtered.len() || raw.len() % self.channels != 0 {
+            return Err(DspError::InputLengthMismatch);
+        }
+        if skip_channel.is_some_and(|index| index >= self.channels) {
+            return Err(DspError::InvalidChannelIndex);
+        }
+        for (input, output) in raw
+            .chunks_exact(self.channels)
+            .zip(filtered.chunks_exact_mut(self.channels))
+        {
+            for (index, ((&sample, target), filter)) in
+                input.iter().zip(output).zip(&mut self.filters).enumerate()
+            {
+                *target = if skip_channel == Some(index) {
+                    sample
+                } else {
+                    filter.process_sample(sample)
+                };
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone)]
 struct OctaveBand {
     center: f64,
@@ -1099,6 +1223,7 @@ fn solve_two_by_two(mut a: [[f64; 2]; 2], mut b: [f64; 2]) -> Result<[f64; 2], D
     Ok([x, y])
 }
 
+#[derive(Debug)]
 struct SosState {
     b: [f64; 3],
     a: [f64; 2],
@@ -1108,11 +1233,15 @@ struct SosState {
 
 impl SosState {
     fn new(section: SosSection, initial: f64) -> Self {
+        Self::with_delays(section, section.zi.map(|zi| zi * initial))
+    }
+
+    fn with_delays(section: SosSection, [delay1, delay2]: [f64; 2]) -> Self {
         Self {
             b: section.b,
             a: section.a,
-            delay1: section.zi[0] * initial,
-            delay2: section.zi[1] * initial,
+            delay1,
+            delay2,
         }
     }
 
@@ -1174,6 +1303,176 @@ fn filter_sos_blocks<'a, I: Iterator<Item = &'a mut f64>>(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod capture_highpass_tests {
+    use super::*;
+
+    const RATES: [f64; 4] = [48_000.0, 51_200.0, 96_000.0, 192_000.0];
+    const CUTOFF: f64 = CAPTURE_HIGHPASS_CUTOFF_HZ;
+
+    #[test]
+    fn constant_dc_starts_and_stays_at_bit_exact_positive_zero() {
+        for rate in RATES {
+            for dc in [-f32::MAX, -0.37, -0.0, 0.73, f32::MAX] {
+                let mut filter = CaptureHighPassFilter::new(CUTOFF, rate).unwrap();
+                for _ in 0..4096 {
+                    assert_eq!(filter.process_sample(dc).to_bits(), 0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn butterworth_response_at_all_capture_rates() {
+        for rate in RATES {
+            for (hz, min_db, max_db) in [
+                (0.0, f64::NEG_INFINITY, -60.0),
+                (5.0, -50.0, -40.0),
+                (10.0, -26.0, -20.0),
+                (20.0, -3.5, -2.5),
+                (100.0, -0.1, 0.1),
+                (1000.0, -0.1, 0.1),
+            ] {
+                let mut filter = CaptureHighPassFilter::new(CUTOFF, rate).unwrap();
+                let frames = rate as usize;
+                let (mut input_power, mut output_power) = (0.0, 0.0);
+                for i in 0..2 * frames {
+                    let x = (2.0 * PI * hz * i as f64 / rate).cos() as f32;
+                    let y = filter.process_sample(x);
+                    if i >= frames {
+                        input_power += f64::from(x).powi(2);
+                        output_power += f64::from(y).powi(2);
+                    }
+                }
+                let db = 10.0 * (output_power / input_power).log10();
+                assert!(
+                    (min_db..=max_db).contains(&db),
+                    "{rate} Hz @ {hz} Hz: {db} dB"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn interleaved_chunks_match_single_pass_and_masked_channel_stays_raw() {
+        for rate in RATES {
+            let raw: Vec<_> = (0..9001)
+                .flat_map(|i| {
+                    let phase = 2.0 * PI * i as f64 / rate;
+                    [
+                        0.5 + ((5.0 * phase).sin() + (100.0 * phase).sin() + (1000.0 * phase).sin())
+                            as f32,
+                        -(10.0 * phase).cos() as f32,
+                    ]
+                })
+                .collect();
+            let mut single_pass = vec![0.0; raw.len()];
+            ChannelHighPassBank::new(2, CUTOFF, rate)
+                .unwrap()
+                .process_interleaved_into(&raw, &mut single_pass)
+                .unwrap();
+            let mut reference = [(); 2].map(|()| CaptureHighPassFilter::new(CUTOFF, rate).unwrap());
+            for (input, output) in raw.chunks_exact(2).zip(single_pass.chunks_exact(2)) {
+                for (channel, filter) in reference.iter_mut().enumerate() {
+                    assert_eq!(
+                        output[channel].to_bits(),
+                        filter.process_sample(input[channel]).to_bits()
+                    );
+                }
+            }
+            for skip in [None, Some(1)] {
+                let mut bank = ChannelHighPassBank::new(2, CUTOFF, rate).unwrap();
+                let mut split = vec![0.0; raw.len()];
+                let mut start = 0;
+                for frames in [1, 7, 256, 3, 2048, 6686] {
+                    let end = start + 2 * frames;
+                    bank.process_interleaved_masked_into(
+                        &raw[start..end],
+                        &mut split[start..end],
+                        skip,
+                    )
+                    .unwrap();
+                    start = end;
+                }
+                assert_eq!(start, raw.len());
+                for (i, y) in split.iter().enumerate() {
+                    let expected = if skip == Some(i % 2) {
+                        raw[i]
+                    } else {
+                        single_pass[i]
+                    };
+                    assert_eq!(y.to_bits(), expected.to_bits());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn non_finite_samples_do_not_initialize_or_advance_the_filter() {
+        let rate = RATES[0];
+        let bad = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY];
+        let mut actual = CaptureHighPassFilter::new(CUTOFF, rate).unwrap();
+        let mut expected = CaptureHighPassFilter::new(CUTOFF, rate).unwrap();
+        for x in bad {
+            assert_eq!(actual.process_sample(x).to_bits(), 0);
+        }
+        assert_eq!(actual.process_sample(0.5).to_bits(), 0);
+        expected.process_sample(0.5);
+        for x in [-0.8, 1.0, 0.3, 0.0] {
+            let y = actual.process_sample(x);
+            assert!(y.is_finite());
+            assert_eq!(y.to_bits(), expected.process_sample(x).to_bits());
+            for bad_x in bad {
+                assert_eq!(actual.process_sample(bad_x).to_bits(), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_filter_and_buffer_geometry() {
+        for rate in [
+            0.0,
+            -48_000.0,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            39.0,
+            40.0,
+        ] {
+            assert!(CaptureHighPassFilter::new(CUTOFF, rate).is_err(), "{rate}");
+        }
+        for cutoff in [
+            0.0,
+            -1.0,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            24_000.0,
+            24_001.0,
+        ] {
+            assert!(
+                CaptureHighPassFilter::new(cutoff, 48_000.0).is_err(),
+                "{cutoff}"
+            );
+        }
+        assert!(ChannelHighPassBank::new(0, CUTOFF, RATES[0]).is_err());
+        let mut bank = ChannelHighPassBank::new(2, CUTOFF, RATES[0]).unwrap();
+        assert!(bank
+            .process_interleaved_into(&[1.0; 3], &mut [0.0; 3])
+            .is_err());
+        assert!(bank
+            .process_interleaved_into(&[1.0; 4], &mut [0.0; 2])
+            .is_err());
+        assert!(bank
+            .process_interleaved_masked_into(&[1.0; 4], &mut [0.0; 4], Some(2))
+            .is_err());
+        let mut output = [1.0; 2];
+        bank.process_interleaved_into(&[0.25, 0.75], &mut output)
+            .unwrap();
+        assert_eq!(output.map(f32::to_bits), [0; 2]);
+    }
 }
 
 #[cfg(test)]

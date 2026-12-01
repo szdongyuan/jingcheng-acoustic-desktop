@@ -12,6 +12,7 @@ use jingchen_backend::{
     config_id_history::ConfigIdHistory,
     config_read, dashboard_layout,
     legacy_channel::{float_value, normalize_channel},
+    legacy_config::{capture_highpass_20hz_enabled, CAPTURE_HIGHPASS_20HZ_COLUMN},
     record_analysis::golden_frame_options,
 };
 use rusqlite::{
@@ -21,6 +22,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 
+use crate::config_input::{add_capture_highpass_column, default_true};
 use crate::develop_managed_inputs::{read_inventory, ManagedInputAsset};
 use crate::develop_native_binding::NativeBindingStore;
 
@@ -58,6 +60,7 @@ struct Selection {
     vibration_view_channel_index: Option<u16>,
     monitor_channel_index: Option<u16>,
     monitor_gain_db: f64,
+    pub capture_highpass_20hz_enabled: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -96,6 +99,8 @@ pub(crate) struct InputEdit {
     monitor_gain_db: f64,
     #[serde(default)]
     clear_incompatible_golden: bool,
+    #[serde(default = "default_true")]
+    pub capture_highpass_20hz_enabled: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -166,7 +171,7 @@ pub(crate) fn inspect(
     let config = snapshot.config();
     let rows = snapshot.rows();
     let mut warnings = Vec::new();
-    let current = read_current(config, rows, &mut warnings);
+    let current = read_current(&snapshot, &mut warnings);
     let mut devices = Vec::with_capacity(snapshot.assets.len());
     for asset in &snapshot.assets {
         let Some(rate) = sample_rate(asset) else {
@@ -299,12 +304,40 @@ fn write(
         (None, None) => None,
         _ => return Err(invalid("受管输入与硬件版本必须同时提供")),
     };
+    if !(-60.0..=35.0).contains(&edit.monitor_gain_db) {
+        return Err(invalid("监听增益须为 -60 至 35 dB"));
+    }
+    let config = snapshot.config();
+    let rows = snapshot.rows();
+    let current = read_current(&snapshot, &mut Vec::new());
+    let highpass_field =
+        (current.capture_highpass_20hz_enabled != edit.capture_highpass_20hz_enabled).then(|| {
+            (
+                CAPTURE_HIGHPASS_20HZ_COLUMN,
+                i64::from(edit.capture_highpass_20hz_enabled).into(),
+            )
+        });
+    // The saved channels can outlive a change to the catalog descriptor.
+    // Only validate them against the catalog when editing more than the toggle.
+    if let Some(field) = highpass_field.as_ref().filter(|_| {
+        !edit.clear_incompatible_golden
+            && edit.hardware_id == current.hardware_id
+            && edit.selected_channels == current.selected_channels
+            && edit.vibration_view_channel_index == current.vibration_view_channel_index
+            && edit.monitor_channel_index == current.monitor_channel_index
+            && edit.monitor_gain_db == current.monitor_gain_db
+    }) {
+        update_config(tx, config_id, config, std::slice::from_ref(field))?;
+        return Ok(InputUpdate {
+            config_id: config_id.to_string(),
+            changed: true,
+            warnings: Vec::new(),
+        });
+    }
     validate_selection(&edit, asset)?;
     let rate = asset
         .map(|asset| sample_rate(asset).ok_or_else(|| invalid("受管输入采样率无法由本机录音使用")))
         .transpose()?;
-    let config = snapshot.config();
-    let rows = snapshot.rows();
     let stored = stored_channels(rows)?;
     let missing: Vec<_> = edit
         .selected_channels
@@ -353,7 +386,8 @@ fn write(
             &mut warnings,
         )
     });
-    let fields = saved_fields(config, asset, rate, &edit, layout)?;
+    let mut fields = saved_fields(config, asset, rate, &edit, layout)?;
+    fields.extend(highpass_field);
     let changed = !fields.is_empty() || !missing.is_empty() || !incompatible.is_empty();
     if changed {
         update_config(tx, config_id, config, &fields)?;
@@ -377,11 +411,9 @@ fn write(
     })
 }
 
-fn read_current(
-    config: &Map<String, Value>,
-    rows: &[Value],
-    warnings: &mut Vec<String>,
-) -> Selection {
+fn read_current(snapshot: &Snapshot, warnings: &mut Vec<String>) -> Selection {
+    let config = snapshot.config();
+    let rows = snapshot.rows();
     let hardware_id = config
         .get("input_hardware_device_id")
         .and_then(Value::as_i64)
@@ -423,6 +455,7 @@ fn read_current(
         vibration_view_channel_index: row_index(config.get("vibration_view_channel_index")),
         monitor_channel_index: row_index(config.get("monitor_channel_index")),
         monitor_gain_db: number(config.get("monitor_gain_db")).unwrap_or(0.0),
+        capture_highpass_20hz_enabled: capture_highpass_20hz_enabled(&snapshot.raw["config"]),
     }
 }
 
@@ -440,9 +473,6 @@ fn decoded_selection(raw: Option<&Value>) -> Option<Vec<u16>> {
 }
 
 fn validate_selection(edit: &InputEdit, asset: Option<&ManagedInputAsset>) -> Result<()> {
-    if !(-60.0..=35.0).contains(&edit.monitor_gain_db) {
-        return Err(invalid("监听增益须为 -60 至 35 dB"));
-    }
     let selected = &edit.selected_channels;
     let Some(asset) = asset else {
         if !selected.is_empty()
@@ -612,12 +642,19 @@ fn saved_fields(
     Ok(fields)
 }
 
-fn update_config(
+pub(crate) fn update_config(
     tx: &Transaction<'_>,
     config_id: i64,
     config: &Map<String, Value>,
     fields: &[(&str, SqlValue)],
 ) -> Result<()> {
+    if !config.contains_key(CAPTURE_HIGHPASS_20HZ_COLUMN)
+        && fields
+            .iter()
+            .any(|(field, _)| *field == CAPTURE_HIGHPASS_20HZ_COLUMN)
+    {
+        add_capture_highpass_column(tx).map_err(db_error)?;
+    }
     let mut assignments = fields
         .iter()
         .map(|(field, _)| format!("\"{field}\"=?"))
@@ -816,6 +853,7 @@ mod tests {
                 hardware_id INTEGER PRIMARY KEY, hardware_revision INTEGER, alias TEXT, stable_backend_uid TEXT,
                 descriptor_device_name TEXT, descriptor_hostapi_name TEXT, descriptor_sample_rate_hz REAL,
                 descriptor_input_channels INTEGER, calibration_revision INTEGER, calibration_json TEXT);
+             CREATE TABLE test_config_ai_binding_table(config_id INTEGER PRIMARY KEY);
              CREATE TABLE input_hardware_table(hardware_id INTEGER PRIMARY KEY, device_name TEXT);
              INSERT INTO input_hardware_table VALUES (7,'old PortAudio row');
              INSERT INTO test_config_table VALUES(1,'fixture','creation','original',5.0,3.0,0,
@@ -825,16 +863,7 @@ mod tests {
              INSERT INTO channel_config_table VALUES
                 (91,1,0,2048,8192,'[]','test-only-golden.wav',48000.0,144000,1,'delta');",
         ).unwrap();
-        let channels: Vec<_> = (0..3)
-            .map(|index| CalibrationChannel {
-                channel_index: index,
-                trusted: false,
-                channel_calibration_revision: 0,
-                correction_db: None,
-                standard_spl: None,
-            })
-            .collect();
-        let calibration = encode_calibration_json(&channels);
+        let calibration = untrusted_calibration(3);
         conn.execute(
             "INSERT INTO managed_audio_input_table VALUES
                 (7,11,'one','old-backend-uid','managed A','Windows WASAPI',48000.0,3,0,?1),
@@ -843,6 +872,19 @@ mod tests {
         )
         .unwrap();
         (root, conn)
+    }
+
+    fn untrusted_calibration(count: u16) -> String {
+        let channels: Vec<_> = (0..count)
+            .map(|index| CalibrationChannel {
+                channel_index: index,
+                trusted: false,
+                channel_calibration_revision: 0,
+                correction_db: None,
+                standard_spl: None,
+            })
+            .collect();
+        encode_calibration_json(&channels)
     }
 
     fn edit(hardware: (&str, &str), channels: &[u16]) -> InputEdit {
@@ -854,7 +896,80 @@ mod tests {
             monitor_channel_index: Some(2),
             monitor_gain_db: -12.0,
             clear_incompatible_golden: false,
+            capture_highpass_20hz_enabled: true,
         }
+    }
+
+    #[test]
+    fn highpass_only_preserves_stale_input_and_goldens_without_a_timestamp_column() {
+        let (root, mut conn) = fixture();
+        let native = root.path().join("bindings.db");
+        conn.execute_batch("ALTER TABLE test_config_table DROP COLUMN updated_time")
+            .unwrap();
+        conn.execute("UPDATE managed_audio_input_table SET descriptor_input_channels=4,calibration_json=?1 WHERE hardware_id=7", [untrusted_calibration(4)]).unwrap();
+        let before = inspect(&conn, 1, &native).unwrap();
+        update(&mut conn, 1, &before.revision, edit(("7", "11"), &[0, 3])).unwrap();
+        let layout = dashboard_layout::default_develop_layout().to_string();
+        conn.execute(
+            "UPDATE test_config_table SET result_dashboard_layout=?1 WHERE config_id=1",
+            [layout],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE managed_audio_input_table SET hardware_revision=12,descriptor_input_channels=2,
+            descriptor_sample_rate_hz=96000,calibration_json=?1 WHERE hardware_id=7",
+            [untrusted_calibration(2)],
+        )
+        .unwrap();
+        let key = jingchen_backend::legacy_config::CAPTURE_HIGHPASS_20HZ_COLUMN;
+        let before = inspect(&conn, 1, &native).unwrap();
+        assert_eq!(serde_json::to_value(&before).unwrap()["current"][key], true);
+        assert_eq!(before.devices[0].incompatible_golden_channels, [0]);
+        let mut expected = config_read::get_config(&conn, 1).unwrap();
+        assert!(!expected["config"].as_object().unwrap().contains_key(key));
+        assert!(expected["config"].get("updated_time").is_none());
+
+        for enabled in [false, true] {
+            let status = inspect(&conn, 1, &native).unwrap();
+            let toggle = InputEdit {
+                capture_highpass_20hz_enabled: enabled,
+                ..edit(("7", "12"), &[0, 3])
+            };
+            assert!(
+                update(&mut conn, 1, &status.revision, toggle)
+                    .unwrap()
+                    .changed
+            );
+            let after = serde_json::to_value(inspect(&conn, 1, &native).unwrap()).unwrap();
+            assert_eq!(after["current"][key], enabled);
+            expected["config"][key] = json!(i64::from(enabled));
+            assert_eq!(config_read::get_config(&conn, 1).unwrap(), expected);
+        }
+        assert_eq!(config_read::get_config(&conn, 2).unwrap()["config"][key], 1);
+        let rev = inspect(&conn, 1, &native).unwrap().revision;
+        let invalid = InputEdit {
+            monitor_gain_db: 0.0,
+            ..edit(("7", "12"), &[0, 3])
+        };
+        assert_eq!(
+            update(&mut conn, 1, &rev, invalid).unwrap_err().0,
+            "INVALID_ARGUMENT"
+        );
+        let real = |clear_incompatible_golden| InputEdit {
+            monitor_channel_index: Some(1),
+            capture_highpass_20hz_enabled: false,
+            clear_incompatible_golden,
+            ..edit(("7", "12"), &[0])
+        };
+        assert_eq!(
+            update(&mut conn, 1, &rev, real(false)).unwrap_err().0,
+            "GOLDEN_REBIND_REQUIRED"
+        );
+        assert!(update(&mut conn, 1, &rev, real(true)).unwrap().changed);
+        let saved = config_read::get_config(&conn, 1).unwrap();
+        assert_eq!(saved["config"]["input_device_samplerate"], 96_000.0);
+        assert_eq!(saved["config"][key], 0);
+        assert!(saved["channels"][0]["golden_sample_path"].is_null());
     }
 
     #[test]
