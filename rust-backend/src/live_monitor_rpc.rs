@@ -9,14 +9,14 @@ use std::time::{Duration, Instant};
 
 use jingchen_backend::audio_output::{OutputHost, OutputRoute};
 use jingchen_backend::capture_worker::{
-    live_monitor_channel, LiveMonitorControl, LiveMonitorReceiver, LiveMonitorSender,
+    live_monitor_channel, live_monitor_channel_with_options, LiveMonitorControl, LiveMonitorReceiver,
+    LiveMonitorSender,
 };
 use jingchen_backend::cpal_input::{HostKind, InputConfig};
-use jingchen_backend::live_monitor_output::run_wasapi_monitor;
+use jingchen_backend::live_monitor_output::run_wasapi_monitor_eager;
 use jingchen_backend::reserved_capture_session::ReservedCaptureSession;
 use serde_json::{json, Value};
 
-use crate::runtime_resources::lower_current_thread_priority;
 use crate::test_run_plan::MonitorPlan;
 
 static MONITOR_WORKERS: AtomicUsize = AtomicUsize::new(0);
@@ -148,8 +148,9 @@ impl MonitorView {
             gain_db,
         } = plan;
         let permit = session.try_share_wasapi_monitor()?;
-        let (sender, receiver, control) =
-            live_monitor_channel(sample_rate, input_channels, source_channel, gain_db)?;
+        let (sender, receiver, control) = live_monitor_channel_with_options(
+            sample_rate, input_channels, source_channel, gain_db, 1500, 120, 20,
+        )?;
         if !self.install(control.clone()) {
             return Ok(None);
         }
@@ -159,9 +160,8 @@ impl MonitorView {
             .name("wasapi-live-monitor".into())
             .spawn(move || {
                 let _activity = activity;
-                lower_current_thread_priority();
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    run_wasapi_monitor(route, sample_rate, receiver, control, permit)
+                    run_wasapi_monitor_eager(route, sample_rate, receiver, control, permit)
                 }));
                 match result {
                     Ok(Ok(())) => {}

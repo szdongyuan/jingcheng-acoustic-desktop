@@ -572,6 +572,10 @@ impl ManualRecorder {
         self.live_monitor.snapshot()
     }
 
+    pub(crate) fn release_idle_monitor_grace(&self) {
+        self.live_monitor.release_idle_grace();
+    }
+
     pub(crate) fn runtime_phase(&self) -> &'static str {
         let mut phase = "idle";
         let mut commit_pending = false;
@@ -1042,6 +1046,7 @@ impl MonitorRunGuard {
 
 impl Drop for MonitorRunGuard {
     fn drop(&mut self) {
+        // Writer settlement only wakes the manager; the source owns PCM EOF.
         self.live_monitor.finish_run(&self.run_id);
     }
 }

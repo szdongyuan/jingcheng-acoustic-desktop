@@ -1211,10 +1211,15 @@ fn end_window(
         .min(window.end_frame())
         .saturating_sub(window.bounds.source_start);
     if outcome == SourceOutcome::Complete {
+        if let Some(monitor) = window.monitor {
+            monitor.finish_gracefully();
+        }
         window
             .feed
             .confirmed_frames
             .fetch_max(accepted_frames, Ordering::Release);
+    } else {
+        drop(window.monitor);
     }
     let history = window.history.map(|seed| ProjectedBlock {
         start_frame: seed.history.info().history_start,
@@ -1377,6 +1382,31 @@ mod tests {
             monitor: None,
             stop: None,
             history: None,
+        }
+    }
+
+    #[test]
+    fn source_completion_flushes_monitor_before_the_writer_settles_but_cancellation_stops_it() {
+        use jingchen_backend::capture_worker::live_monitor_channel_with_options;
+        for outcome in [
+            SourceOutcome::Complete,
+            SourceOutcome::Canceled,
+            SourceOutcome::Failed("source error".into()),
+        ] {
+            let (mut tx, mut rx, control) =
+                live_monitor_channel_with_options(48_000, 1, 0, 0.0, 1500, 120, 0).unwrap();
+            tx.publish(0, Instant::now(), &[0.25; 128]);
+            let mut window = window(1, 0, vec![0]);
+            let writer = Arc::clone(&window.feed);
+            window.monitor = Some(tx);
+            let complete = outcome == SourceOutcome::Complete;
+            end_window(window, outcome, 100, None);
+            assert!(writer.ended.get().is_some());
+            assert_eq!(control.is_sender_finished(), complete);
+            assert_eq!(control.is_stopped(), !complete);
+            let mut output = [0.0; 240];
+            assert_eq!(rx.fill(&mut output, 1), if complete { 128 } else { 0 });
+            assert_eq!(control.snapshot().underruns, 0);
         }
     }
 
