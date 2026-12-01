@@ -815,6 +815,8 @@ impl AnchoredDirectory {
             file,
             resolved_guid_path: observed_path,
             ancestors: self.ancestors.into(),
+            len: metadata.len(),
+            last_write_time: metadata.last_write_time(),
         })
     }
 
@@ -1292,6 +1294,9 @@ pub(crate) struct AnchoredReadWav {
     file: File,
     resolved_guid_path: PathBuf,
     ancestors: std::sync::Arc<[File]>,
+    // Observed on the validated handle, which denies write/delete sharing.
+    len: u64,
+    last_write_time: u64,
 }
 impl AnchoredReadWav {
     pub(crate) fn wav_stamp(&self) -> Result<(PathBuf, AnchoredWavStamp), AnchorError> {
@@ -1411,18 +1416,29 @@ impl Seek for AnchoredRecovery {
     }
 }
 
-/// In-memory identity of a verified journal. Reopening checks the native
-/// file and directory anchors without scanning journal contents.
+/// In-memory identity and metadata of a verified journal. Reopening checks
+/// them on the pinned handle without scanning journal contents.
 #[derive(Clone)]
 pub struct AnchoredJournalStamp {
     path: PathBuf,
     directory: DirectoryIdentity,
     file: AnchoredFileIdentity,
+    len: u64,
+    last_write_time: u64,
 }
 
 impl AnchoredJournalStamp {
     pub fn revalidate(&self) -> Result<(), AnchorError> {
-        AnchoredDirectory::open_existing_recovery(&self.path, &self.directory, &self.file).map(drop)
+        let journal =
+            AnchoredDirectory::open_existing_recovery(&self.path, &self.directory, &self.file)?;
+        if journal.file.len != self.len || journal.file.last_write_time != self.last_write_time {
+            return Err(error(
+                AnchorErrorKind::Unavailable,
+                "recovery file length or last-write time differs from the verified journal",
+                None,
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -1439,6 +1455,8 @@ impl AnchoredReadRecovery {
             path: self.resolved_guid_path().to_owned(),
             directory: self.directory_identity.clone(),
             file: self.file_identity.clone(),
+            len: self.file.len,
+            last_write_time: self.file.last_write_time,
         }
     }
 

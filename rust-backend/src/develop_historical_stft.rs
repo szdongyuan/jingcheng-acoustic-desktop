@@ -1087,6 +1087,54 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn captured_warm_cache_rejects_in_place_journal_changes() {
+        use std::{fs::FileTimes, time::Duration};
+
+        for check_only in [true, false] {
+            for truncate in [true, false] {
+                // Warm a separate cache for each case so both request types
+                // exercise journal revalidation, not the cold opener.
+                let f = fixture(true, false, 8000, 0.5, false);
+                let mut cache = HistoricalStftCache::default();
+                let mut params = request(3);
+                assert_eq!(fetch(&f, &params, &mut cache).unwrap()["status"], "ready");
+                let path = f.journal.as_ref().unwrap();
+                let before = fs::metadata(path).unwrap();
+                let mut journal = fs::OpenOptions::new()
+                    .write(true)
+                    .truncate(truncate)
+                    .open(path)
+                    .unwrap();
+                if !truncate {
+                    // Change a byte without resizing. Set an explicit write
+                    // time so the assertion is independent of clock granularity.
+                    journal.write_all(&[0xff]).unwrap();
+                    journal
+                        .set_times(
+                            FileTimes::new()
+                                .set_modified(before.modified().unwrap() - Duration::from_secs(60)),
+                        )
+                        .unwrap();
+                }
+                drop(journal);
+                let after = fs::metadata(path).unwrap();
+                if truncate {
+                    assert_eq!(after.len(), 0);
+                } else {
+                    assert_eq!(after.len(), before.len());
+                    assert_ne!(after.modified().unwrap(), before.modified().unwrap());
+                }
+                params["check_only"] = json!(check_only);
+                assert_eq!(
+                    fetch(&f, &params, &mut cache).unwrap_err().0,
+                    "RUN_STFT_UNAVAILABLE"
+                );
+                assert!(cache.entries.is_empty() && cache.stamps.is_empty());
+            }
+        }
+    }
+
+    #[test]
     fn check_only_never_affirms_unknown_or_evicted_identity() {
         let f = fixture(false, false, 8000, 0.5, false);
         let mut request = request(0);
