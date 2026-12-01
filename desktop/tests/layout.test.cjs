@@ -9634,6 +9634,10 @@ test('develop App preserves 3-panel layout, live preview, history cache and auto
         latest_successful_attempt_id: params.run_id === 'run-old' ? 'att-old' : `att-${params.run_id}`,
       };
     }
+    if (method === 'runs.historical_stft') {
+      return params.cancel ? { status: 'cancelled' } : { status: 'audio_missing', run_id: params.run_id,
+        attempt_id: params.expected.latest_successful_attempt_id, source_channel: params.source_channel };
+    }
     if (method === 'config.list') {
       return { configs: [{ config_id: 42, config_id_exact: '42', config_name: '三图配置', record_duration: 1, analysis_duration: 0.8, analysis_window_offset_ms: 0, allow_incomplete_recording_analysis: 0 }], total: 1, page: 1, page_size: 50 };
     }

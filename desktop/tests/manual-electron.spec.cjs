@@ -4076,8 +4076,9 @@ test('Electron 新建董源配置并按物理通道保存和判定', async () =>
     await metrics.getByLabel('FFT 点数').selectOption('2048');
     await metrics.getByLabel('FFT 计权').selectOption('C');
     await metrics.getByLabel('FFT 横轴').selectOption('log');
-    await metrics.locator('[name="stft_nfft"]').selectOption('8192');
-    await metrics.locator('[name="stft_overlap"]').fill('0.75');
+    await metrics.getByLabel('STFT 窗长（win_length）').selectOption('4096');
+    await metrics.locator('[name="stft_hop"]').fill('1024');
+    await expect(metrics.getByText(/重叠率 75\.0% · nfft = 4096/)).toBeVisible();
     await metrics.locator('[name="stft_color_scale_enabled"]').check();
     await metrics.locator('[name="stft_color_scale_min_db"]').fill('-96');
     await metrics.locator('[name="stft_color_scale_max_db"]').fill('-3');
@@ -4140,7 +4141,7 @@ test('Electron 新建董源配置并按物理通道保存和判定', async () =>
       loudness_unit: 'phon', loudness_upper_enabled: true, loudness_upper_limit: 180,
       loudness_average_upper_enabled: true, loudness_average_upper_limit: 170,
       fft_nfft: 2048, fft_weighting: 'C', fft_x_axis_scale: 'log', oct_weighting: 'Z',
-      stft_nfft: 8192, stft_overlap: 0.75,
+      stft_win_length: 4096, stft_hop: 1024, stft_nfft: 4096, stft_overlap: 0.75,
       stft_color_scale_enabled: true, stft_color_scale_min_db: -96.0, stft_color_scale_max_db: -3.0,
       stft_score_enabled: true, stft_score_summary_mode: 'mean',
       stft_score_loudness_reference_sone: 6.5, stft_score_modulation_reference: 0.15,

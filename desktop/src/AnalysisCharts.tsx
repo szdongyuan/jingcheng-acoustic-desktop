@@ -660,7 +660,7 @@ export function AnalysisLines({ label, x, series, xUnit, yUnit, yBounds, logFreq
 }
 
 export function SteadySegmentFailure({ reason }: { reason: string | null }) {
-  return <p className="steady-failure" role="alert">4 段平稳段分段失败：{reason} · 不回退全分析窗口统计</p>;
+  return <p className="steady-failure" role="alert">4 段平稳段分段失败：{reason}</p>;
 }
 
 const heatColors = [[20, 39, 67], [26, 91, 146], [34, 169, 174], [244, 220, 100]];

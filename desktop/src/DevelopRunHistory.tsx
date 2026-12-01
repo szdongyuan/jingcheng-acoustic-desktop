@@ -1,7 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type MutableRefObject } from 'react';
 import { dictionary } from './analysisData';
 import { parseSteadySegment, type ChannelSteadySegmentAnalysis } from './analysisResult';
-import { SteadySegmentFailureNotice, SteadySegmentSummary } from './AnalysisDashboard';
 import { errorMessage, invoke, isBackendBusyError, retryReadOnBackendBusy } from './backend';
 import type { DevelopCaptureSession, LiveMetrics, LiveRun } from './DevelopManualRecorder';
 import { DevelopCaptureRecovery } from './DevelopCaptureRecovery';
@@ -160,6 +159,15 @@ function HistoryMeasurements({ entry }: { entry: HistoryEntry }) {
   const failedChannels = new Set(steadySegmentFailures.map(failure => failure.channelLabel));
   if (primaryFailedChannel) failedChannels.add(primaryFailedChannel);
   const separate = steady?.status === 'ok' && steady.aggregation_mode === 'separate_segments';
+  const reasons = steadySegmentFailures.filter(failure => failure.channelLabel !== primaryFailedChannel)
+    .map(({ channelLabel, reason }) => `${channelLabel}：${reason ?? '未保存分段失败原因'}`);
+  if (primaryFailed) {
+    const reason = steady.failure_reason ?? steadySegmentFailures.find(failure => failure.channelLabel === primaryFailedChannel)?.reason
+      ?? '未保存分段失败原因';
+    reasons.unshift(primaryFailedChannel ? `${primaryFailedChannel}：${reason}` : reason);
+  }
+  const failed = reasons.length > 0;
+  const showSegments = steady?.status === 'ok' || failed;
   function acousticReading(row: HistorySummaryRow | undefined) {
     const display = measurement(row?.actual_display);
     const actual = measurement(row?.actual_value);
@@ -171,12 +179,6 @@ function HistoryMeasurements({ entry }: { entry: HistoryEntry }) {
   const splAverage = acousticReading(entry.summary.get('spl_average'));
   const loudnessAverage = acousticReading(entry.summary.get('loudness_average'));
   return <div className="develop-run-measurements">
-    {steady && <SteadySegmentSummary steady={steady} channelLabel={steadySegmentChannelLabel} />}
-    {steadySegmentFailures.filter(failure => failure.channelLabel !== primaryFailedChannel).map(({ channelLabel, reason }) =>
-      <div className="steady-summary" key={channelLabel}>
-        <span className="steady-scope" data-status="failed">{channelLabel} 4 段分段失败 · 直接判 NG</span>
-        <SteadySegmentFailureNotice reason={reason} />
-      </div>)}
     <dl className="develop-run-averages">
       <div><dt>平均声压级</dt><dd className={splAverage.failed ? 'steady-average-failed' : undefined}>{splAverage.failed ? '--' : splAverage.real ?? '--'}</dd></div>
       <div><dt>平均响度</dt><dd className={loudnessAverage.failed ? 'steady-average-failed' : undefined}>{loudnessAverage.failed ? '--' : loudnessAverage.real ?? '--'}</dd></div>
@@ -197,6 +199,19 @@ function HistoryMeasurements({ entry }: { entry: HistoryEntry }) {
         return <tr key={key}><th scope="row">{label}</th>
           <td>{display ?? '-'}</td>
           <td>{currentMeasurement(row)}</td><td className={tone}>{result}</td>
+        </tr>;
+      })}{showSegments && ([3, 4] as const).map(index => {
+        const segment = steady?.[`segment${index}`];
+        const readings = failed || !segment ? [] : [
+          segment.spl_leq_db !== null ? `${segment.spl_leq_db.toFixed(1)} dB` : null,
+          segment.loudness_average !== null ? `${segment.loudness_average.toFixed(2)} ${segment.loudness_unit}` : null,
+        ].filter(value => value !== null);
+        const passes = segment ? [segment.spl_pass, segment.spl_average_pass, segment.loudness_pass, segment.loudness_average_pass] : [];
+        const verdict = failed ? '分段失败' : !separate ? '正常' : passes.includes(false) ? '不通过' : passes.includes(true) ? '通过' : '未判定';
+        const tone = failed || verdict === '不通过' ? 'fail' : verdict === '未判定' ? undefined : 'pass';
+        return <tr key={`segment${index}`}><th scope="row">第{index}段</th>
+          <td title={failed ? reasons.join('\n') : undefined}>{readings.length ? readings.join(' / ') : '--'}</td>
+          <td>-</td><td className={tone}>{verdict}</td>
         </tr>;
       })}</tbody>
     </table>

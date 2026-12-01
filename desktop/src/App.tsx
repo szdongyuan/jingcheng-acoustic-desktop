@@ -12,8 +12,9 @@ import { usePlayback, type PlaybackController } from './playback';
 import { useDevelopPlayback, type DevelopPlayback } from './developPlayback';
 import { emptyWorkorder, useManualCapture, type ManualCapture, type Workorder } from './manualCapture';
 import { RecordingRecoveryDialog } from './RecordingRecoveryDialog';
-import { AnalysisDashboard, HistoricalAnalysisDashboard, LiveRecordingDashboard, useRecordingAnalysis } from './AnalysisDashboard';
+import { AnalysisDashboard, FloatingChartBoundary, HistoricalAnalysisDashboard, HistoricalStftSession, LiveRecordingDashboard, useRecordingAnalysis } from './AnalysisDashboard';
 import { HistoricalAnalysisCache, selectionKey, type StaleSelectionHandler } from './historicalAnalysisCache';
+import { HistoricalStftCache } from './historicalStftCache';
 import { DevelopRunHistory, LiveRunStatusPanel, readExactHistorySelection, type DevelopRunHistoryCache } from './DevelopRunHistory';
 import { DevelopArchive } from './DevelopArchive';
 import { DevelopPlcStandby, orderedPlcBindings, useDevelopPlcStandby, type StandbyView } from './DevelopPlcStandby';
@@ -167,6 +168,8 @@ function App() {
   const historyCache = useMemo(() => user && databasePath && databaseSchema === 'develop'
     ? new HistoricalAnalysisCache(undefined, 24) : undefined, [user, databasePath, databaseSchema]);
   useEffect(() => () => historyCache?.clear(), [historyCache]);
+  // A logout or database change drops the entire HD cache, including warm grids.
+  const stftCache = useMemo(() => historyCache ? new HistoricalStftCache() : undefined, [historyCache]);
   const dashboardCache = useMemo(() => new Map<string, DashboardPresentation>(), [user, databasePath, develop]);
   const runHistoryStateCache = useRef<DevelopRunHistoryCache | null>(null);
   const statisticsCache = useRef<{ total: number; ok: number; ng: number; abnormal?: number } | null>(null);
@@ -543,7 +546,7 @@ function App() {
         exportActive={exportActive || bindingActive || configDialogActive || loggingOut} userMenuOpen={userMenuOpen} onMenuChange={setUserMenuOpen}
         onPageChange={next => { if (next !== page) leaveCurrentPage(() => setPage(next)); }}
         onLogout={() => leaveCurrentPage(() => void logout())} onUserDialog={setUserDialog} />
-      <main className="page-content">
+      <HistoricalStftSession.Provider value={stftCache}><main className="page-content">
         {logoutError && <DisplayError>退出失败：{logoutError}</DisplayError>}
         {exportWarnings.map(warning => <ExportOutcomeWarning key={`${warning.kind}:${warning.target}`} warning={warning} onDismiss={() => clearExportWarning(warning)} />)}
         {!configDialogActive && configurationOutcomeWarnings}
@@ -614,7 +617,7 @@ function App() {
           canWrite={recordingIdle(operationalStatus) && !factoryLocked} leaveGuard={aiLeaveGuard} onDialogChange={onConfigDialogChange} onUncertain={warnAboutAiRegistry}
           datasetEvalSupported={datasetEvalSupported} canDatasetEval={canDatasetEval} exportSession={datasetExportSession}
           captureActive={developPlcCaptureActive || developCaptureSession.anyActive || !recordingIdle(operationalStatus) || factoryLocked} />}
-      </main>
+      </main></HistoricalStftSession.Provider>
       {develop
         ? <footer className="industrial-statusbar" aria-label="系统状态栏">
           <div className="industrial-statusbar-group">
@@ -1107,6 +1110,7 @@ function TestPageContent({ status, selectedConfigs: configs, setSelectedConfigs,
     historyCache?: HistoricalAnalysisCache;
     stationDashboard?: (configId: string | undefined) => StationDashboard;
   }) {
+  const resultsArea = useRef<HTMLDivElement>(null);
   const primaryConfig = configs[0];
   const developSchema = status?.database?.schema === 'develop';
   const developRecording = developSchema && status?.capabilities?.develop_manual_recording === true;
@@ -1498,7 +1502,8 @@ function TestPageContent({ status, selectedConfigs: configs, setSelectedConfigs,
       setStatisticsRevision(value => value + 1);
     }}
     available={controlsEnabled && status?.database?.ready === true} />}
-    <div className="legacy-dashboard">{!developSchema && <div className="notice compact-notice"><span>i</span><div>{manualAvailable
+    <FloatingChartBoundary.Provider value={resultsArea}>
+    <div className="legacy-dashboard" ref={resultsArea}>{!developSchema && <div className="notice compact-notice"><span>i</span><div>{manualAvailable
     ? factory?.available ? <strong>支持手动录音和 PLC 自动检测</strong>
       : <><strong>{analysisAvailable ? '支持手动录音和录音后分析' : '支持手动录音'}</strong>
         <p>{analysisAvailable ? 'PLC 控制尚未接入。' : '实时分析及 PLC 控制尚未接入。'}</p></>
@@ -1520,8 +1525,9 @@ function TestPageContent({ status, selectedConfigs: configs, setSelectedConfigs,
     </div> : liveJob && recordingConfigId ? <LiveRecordingDashboard key={`${liveJob}:${recordingConfigId}`} jobId={liveJob} configId={recordingConfigId} dashboard={frozenDashboard} />
       : <AnalysisDashboard analysis={analysis} judgment={storedJudgment} judgmentPending={judgmentSupported && storedJudgment === null}
         imported={imported.review} recordReviewAction={recordReviewAction} dashboard={requestedDashboard}
-        developDefault={developSchema} />}
-  </div></div>
+        developDefault={developSchema} resetKey={primaryConfig?.config_id} />}
+    </div></FloatingChartBoundary.Provider>
+  </div>
     {importDialogOpen && <ImportedAudioDialog editor={imported} configs={importConfigs} available={canImport} />}
   </>;
 }

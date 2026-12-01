@@ -1,6 +1,7 @@
-import { useEffect, useMemo, useState, type ComponentProps, type ReactNode } from 'react';
-import { AnalysisHeatmap, AnalysisLines, SteadySegmentFailure, type AnalysisSample } from './AnalysisCharts';
-import { dictionary, type TimeFrequency, type Waveform } from './analysisData';
+import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type ComponentProps, type PointerEvent, type ReactNode, type RefObject } from 'react';
+import { AnalysisHeatmap, AnalysisLines, SteadySegmentFailure } from './AnalysisCharts';
+import { decodeLegacyAnalysisStft, dictionary, type TimeFrequency, type Waveform } from './analysisData';
+import { clampFloatingRect, resizeFloatingRect, type FloatingRect, type ResizeEdge } from './chartResize';
 import {
   parseAnalysisResult, parsePartialAnalysisResult, parseRecordingAi, recordingAiLabels, steadyMeasurements,
   type AnalysisState, type ChannelAnalysis, type ChannelSteadySegmentAnalysis, type Levels, type LimitJudgment,
@@ -14,8 +15,9 @@ import { describeJudgment, type StoredJudgment } from './recordingJudgment';
 import type { useImportedAudio } from './useImportedAudio';
 import { currentAxisLabel, parseCurrentTrace, type CurrentTrace } from './currentTrace';
 import { dashboardPanelTitles, defaultDevelopDashboardLayout, isDefaultDashboardLayout, isDefaultDevelopDashboardLayout, resolveDashboardChannel, type DashboardLayout, type DashboardPanel, type DashboardPresentation } from './dashboardLayout';
-import { readSavedSummaryRows, type ChartMetricPill, type DevelopHistoricalDashboard, type HistoricalDashboardSelection } from './developHistoricalDashboard';
-import { useHistoricalAnalysis, type HistoricalAnalysisCache, type StaleSelectionHandler } from './historicalAnalysisCache';
+import type { ChartMetricPill, DevelopHistoricalDashboard, HistoricalDashboardSelection } from './developHistoricalDashboard';
+import { HistoricalAnalysisCache, selectionKey, useHistoricalAnalysis, type StaleSelectionHandler } from './historicalAnalysisCache';
+import type { HistoricalStftCache, HistoricalStftState } from './historicalStftCache';
 import { stftScoreMetrics, vibrationFrequencyMetrics, vibrationPulseMetrics } from './vibrationMetrics';
 import './AnalysisDashboard.css';
 
@@ -24,14 +26,28 @@ type PanelPosition = { panel?: DashboardPanel; laneLabel?: string; emptyLabel?: 
 function MetricPills({ pills }: { pills: ReadonlyArray<string | ChartMetricPill> }) {
   return <span className="chart-metric-pills">
     {pills.map(pill => {
-      const text = typeof pill === 'string' ? pill : pill.text;
-      return <span key={text} className="chart-metric-pill">{text}</span>;
+      const { text, tone, title } = typeof pill === 'string' ? { text: pill } : pill;
+      return <span key={text} className={`chart-metric-pill${tone ? ` ${tone}` : ''}`} title={title}>{text}</span>;
     })}
   </span>;
 }
 
-function metricPillsAction(pills?: ReadonlyArray<string | ChartMetricPill>) {
-  return pills && pills.length > 0 ? <MetricPills pills={pills} /> : undefined;
+const stftLoadingPill: ChartMetricPill = { text: '异步计算中…', tone: 'hd' };
+function metricPillsAction(pills: ReadonlyArray<string | ChartMetricPill> = [], loading = false) {
+  return pills.length > 0 || loading ? <MetricPills pills={loading ? [...pills, stftLoadingPill] : pills} /> : undefined;
+}
+
+function StftLoading() {
+  return <div className="stft-loading-box" role="status">
+    <span className="stft-spinner" aria-hidden="true" />正在异步计算 1:1 高清时频图…
+  </div>;
+}
+
+function StftError({ message, retry }: { message: string; retry?: () => void }) {
+  return <div className="stft-status-banner error" role="alert">
+    <span>高清时频图计算失败：{message}</span>
+    {retry && <button type="button" className="secondary compact" onClick={retry}>重试</button>}
+  </div>;
 }
 
 function livePanelMetricPills(type: DashboardPanel['type'], lane: ChannelAnalysis | undefined): string[] {
@@ -53,20 +69,104 @@ function livePanelMetricPills(type: DashboardPanel['type'], lane: ChannelAnalysi
   return [];
 }
 
+export const FloatingChartBoundary = createContext<RefObject<HTMLElement | null> | null>(null);
+const ChartResetKey = createContext('');
+const resizeEdges: ResizeEdge[] = ['n', 's', 'e', 'w', 'nw', 'ne', 'sw', 'se'];
+
+function visibleChartBounds(boundary: HTMLElement) {
+  const rect = boundary.getBoundingClientRect();
+  const left = Math.min(rect.right, Math.max(0, rect.left));
+  const top = Math.min(rect.bottom, Math.max(0, rect.top));
+  return { left, top,
+    right: Math.max(left, Math.min(rect.right, document.documentElement.clientWidth || window.innerWidth)),
+    bottom: Math.max(top, Math.min(rect.bottom, document.documentElement.clientHeight || window.innerHeight)),
+  };
+}
+
 function AnalysisCard({ title, children, action, panel, laneLabel, emptyLabel = '暂无数据' }: PanelPosition & {
   title: string; children?: ReactNode; action?: ReactNode;
 }) {
+  const sharedBoundary = useContext(FloatingChartBoundary);
+  const resetKey = useContext(ChartResetKey);
+  const cardRef = useRef<HTMLElement>(null);
+  const drag = useRef<{ handle: HTMLSpanElement; id: number; x: number; y: number; edge: ResizeEdge; rect: FloatingRect } | null>(null);
+  const [floating, setFloating] = useState<FloatingRect | null>(null);
+  const boundary = useCallback(() => {
+    const card = cardRef.current!;
+    return sharedBoundary?.current ?? card.closest<HTMLElement>('.historical-dashboard-stage') ?? card.parentElement!;
+  }, [sharedBoundary]);
+  const finishDrag = useCallback(() => {
+    const active = drag.current;
+    drag.current = null;
+    if (active?.handle.hasPointerCapture(active.id)) active.handle.releasePointerCapture(active.id);
+  }, []);
+  const restore = useCallback(() => { finishDrag(); setFloating(null); }, [finishDrag]);
+  useLayoutEffect(() => { setFloating(null); return finishDrag; }, [resetKey, finishDrag]);
+  const isFloating = floating !== null;
+  useLayoutEffect(() => {
+    if (!isFloating) return;
+    const area = boundary();
+    const reclamp = () => {
+      const bounds = visibleChartBounds(area);
+      setFloating(previous => {
+        if (!previous) return null;
+        const next = clampFloatingRect(previous, bounds);
+        return next.left === previous.left && next.top === previous.top && next.width === previous.width && next.height === previous.height
+          ? previous : next;
+      });
+    };
+    const escape = (event: KeyboardEvent) => { if (event.key === 'Escape') restore(); };
+    const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(reclamp);
+    observer?.observe(area);
+    window.addEventListener('resize', reclamp);
+    window.addEventListener('scroll', reclamp, true);
+    window.addEventListener('keydown', escape, true);
+    return () => {
+      observer?.disconnect();
+      window.removeEventListener('resize', reclamp);
+      window.removeEventListener('scroll', reclamp, true);
+      window.removeEventListener('keydown', escape, true);
+    };
+  }, [boundary, isFloating, restore]);
+
+  function startResize(event: PointerEvent<HTMLSpanElement>, edge: ResizeEdge) {
+    if (event.button !== 0 || drag.current) return;
+    event.preventDefault();
+    const handle = event.currentTarget;
+    handle.setPointerCapture(event.pointerId);
+    const rect = clampFloatingRect(cardRef.current!.getBoundingClientRect(), visibleChartBounds(boundary()));
+    drag.current = { handle, id: event.pointerId, x: event.clientX, y: event.clientY, edge, rect };
+    setFloating(rect);
+  }
+  function moveResize(event: PointerEvent<HTMLSpanElement>) {
+    const active = drag.current;
+    if (active?.id !== event.pointerId) return;
+    setFloating(resizeFloatingRect(active.rect, active.edge, event.clientX - active.x, event.clientY - active.y, visibleChartBounds(boundary())));
+  }
+  function endResize(event: PointerEvent<HTMLSpanElement>) {
+    if (drag.current?.id === event.pointerId) finishDrag();
+  }
+
   const position = panel && { gridRow: `${panel.row + 1} / span ${panel.row_span}`, gridColumn: `${panel.column + 1} / span ${panel.column_span}` };
-  return <section className="panel legacy-card" style={position} data-dashboard-panel={panel?.id} data-dashboard-type={panel?.type}>
-    <div className="panel-heading analysis-card-heading">
-      <div className="analysis-card-title-group">
-        <h2 title={title}>{title}</h2>
-        {laneLabel && <span className="dashboard-lane">{laneLabel}</span>}
+  return <>
+    {floating && <div className="chart-card-placeholder" style={position} aria-hidden="true" />}
+    <section ref={cardRef} className="panel legacy-card analysis-card" data-floating={floating ? 'true' : undefined}
+      style={floating ? { ...floating, paddingInline: Math.min(12, floating.width / 2), paddingBlock: Math.min(10, floating.height / 2) } : position}
+      data-dashboard-panel={panel?.id} data-dashboard-type={panel?.type}>
+      <div className="panel-heading analysis-card-heading">
+        <div className="analysis-card-title-group">
+          <h2 title={title}>{title}</h2>
+          {laneLabel && <span className="dashboard-lane">{laneLabel}</span>}
+        </div>
+        {action}
+        {floating && <button type="button" className="secondary compact chart-restore" onClick={restore}>还原</button>}
       </div>
-      {action}
-    </div>
-    {children ?? <div className="legacy-chart-empty">{emptyLabel}</div>}
-  </section>;
+      {children ?? <div className="legacy-chart-empty">{emptyLabel}</div>}
+      {resizeEdges.map(edge => <span key={edge} className={`chart-resize-handle chart-resize-${edge}`} data-edge={edge} aria-hidden="true"
+        onPointerDown={event => startResize(event, edge)} onPointerMove={moveResize} onPointerUp={endResize}
+        onPointerCancel={endResize} onLostPointerCapture={endResize} />)}
+    </section>
+  </>;
 }
 
 function DashboardGrid({ layout, renderPanel, className = '' }: { layout: DashboardLayout; renderPanel: (panel: DashboardPanel) => ReactNode; className?: string }) {
@@ -76,11 +176,45 @@ function DashboardGrid({ layout, renderPanel, className = '' }: { layout: Dashbo
   </div>;
 }
 
-export function HistoricalAnalysisDashboard({ selection, available, cache, fallbackLayout, onStaleSelection }: {
-  selection: HistoricalDashboardSelection; available: boolean; cache?: HistoricalAnalysisCache; fallbackLayout?: DashboardLayout | null;
-  onStaleSelection?: StaleSelectionHandler;
+export const HistoricalStftSession = createContext<HistoricalStftCache | undefined>(undefined);
+
+function useHistoricalStft(cache: HistoricalStftCache | undefined, selection: HistoricalDashboardSelection, snapshot: DevelopHistoricalDashboard | null) {
+  const { runId, configId, causalRevision, manualRevision, successfulAttemptId } = selection;
+  const key = selectionKey(selection);
+  const sources = useMemo(() => [...new Set(snapshot?.panels.flatMap(({ panel, channel }) =>
+    isTimeFrequencyPanel(panel) && channel !== null ? [channel] : []))], [snapshot]);
+  type ViewState = { state: HistoricalStftState; retry?: () => void };
+  const [reads, setReads] = useState<{ cache: HistoricalStftCache; key: string; states: Map<number, ViewState> }>();
+  useLayoutEffect(() => {
+    if (!cache || !successfulAttemptId || !sources.length) { setReads(undefined); return; }
+    const expected = { runId, configId, causalRevision, manualRevision, successfulAttemptId };
+    const channels = sources.map(source => {
+      try { return { source, read: cache.read(expected, source) }; }
+      catch (error) { return { source, invalid: errorMessage(error) }; }
+    });
+    const publish = () => setReads({ cache, key, states: new Map<number, ViewState>(channels.map(({ source, read, invalid }) =>
+      [source, read ? { state: read.getSnapshot(), retry: read.retry } : { state: { status: 'error', message: invalid } }])) });
+    const unsubscribe = channels.flatMap(({ read }) => read ? [read.subscribe(publish)] : []);
+    publish();
+    return () => {
+      unsubscribe.forEach(stop => stop());
+      if (unsubscribe.length) void cache.cancelSelection();
+    };
+  }, [cache, key, runId, configId, causalRevision, manualRevision, successfulAttemptId, sources]);
+  return reads && reads.cache === cache && reads.key === key ? reads.states : undefined;
+}
+
+export function HistoricalAnalysisDashboard({ selection, available, cache, stftCache, fallbackLayout, onStaleSelection }: {
+  selection: HistoricalDashboardSelection; available: boolean; cache?: HistoricalAnalysisCache; stftCache?: HistoricalStftCache;
+  fallbackLayout?: DashboardLayout | null; onStaleSelection?: StaleSelectionHandler;
 }) {
-  const { snapshot, error, retry } = useHistoricalAnalysis(selection, available, cache, onStaleSelection);
+  const session = useContext(HistoricalStftSession);
+  const asyncStft = stftCache ?? session;
+  const dashboardCache = useMemo(() => cache ?? new HistoricalAnalysisCache(), [cache]);
+  const { snapshot, error, retry } = useHistoricalAnalysis(selection, available, dashboardCache, onStaleSelection);
+  // The historical dashboard deliberately retains old plots during selection changes. Only fetch STFT for an exact, saved snapshot.
+  const activeSnapshot = available && !error ? dashboardCache.peek(selection) : null;
+  const stftReads = useHistoricalStft(asyncStft, selection, activeSnapshot);
   const [retained, setRetained] = useState<DevelopHistoricalDashboard | null>(null);
   const stationSnapshot = snapshot?.configId === selection.configId ? snapshot : null;
   useEffect(() => {
@@ -92,25 +226,43 @@ export function HistoricalAnalysisDashboard({ selection, available, cache, fallb
     : stationSnapshot?.runId === selection.runId ? (stationSnapshot.resultMessage || stationSnapshot.chartsMessage || '') : '';
   const emptyLayout = fallbackLayout ?? defaultDevelopDashboardLayout;
 
-  return <div className="historical-dashboard-stage" data-loading={loading ? 'true' : 'false'}>
+  return <ChartResetKey.Provider value={JSON.stringify([selection.configId, selection.runId, selection.successfulAttemptId])}>
+    <div className="historical-dashboard-stage" data-loading={loading ? 'true' : 'false'}>
     {(error || noticeText) && <div className={`dashboard-floating-notice${error ? ' error' : ''}`} role={error ? 'alert' : 'status'}>
       {error ? <><span>{error}</span><button type="button" className="secondary compact" disabled={!available}
         onClick={retry}>重新读取</button></> : <span>{noticeText}</span>}
     </div>}
-    {!error && stationSnapshot?.runId === selection.runId && <SavedAnalysisSummary snapshot={stationSnapshot} />}
     {displaySnapshot?.layout ? <DashboardGrid layout={displaySnapshot.layout} className={isDefaultDevelopDashboardLayout(displaySnapshot.layout) ? 'develop-default-dashboard-grid' : ''} renderPanel={dashboardPanel => {
       const saved = displaySnapshot.panels.find(item => item.panel.id === dashboardPanel.id);
       const plot = saved?.plot;
-      return <AnalysisCard key={dashboardPanel.id} panel={dashboardPanel} title={saved?.title ?? dashboardPanelTitles[dashboardPanel.type]}
-        action={metricPillsAction(saved?.metricPills)}
-        laneLabel={saved?.channelLabel ?? undefined} emptyLabel="历史记录未保存此图的数据">
-        {plot?.kind === 'lines' ? <AnalysisLines {...plot.props} />
-          : plot?.kind === 'heatmap' ? <AnalysisHeatmap {...plot.props} /> : undefined}
-      </AnalysisCard>;
+      const hdPanel = isTimeFrequencyPanel(dashboardPanel) && !!asyncStft && !!selection.successfulAttemptId;
+      const read = hdPanel && activeSnapshot === displaySnapshot && saved?.channel != null ? stftReads?.get(saved.channel) : undefined;
+      const state = read?.state;
+      const waiting = hdPanel && saved?.channel != null && activeSnapshot === displaySnapshot && (!state || state.status === 'loading');
+      const title = saved?.title ?? dashboardPanelTitles[dashboardPanel.type];
+      let content: ReactNode;
+      if (waiting) content = <StftLoading />;
+      else if (read?.state.status === 'error') content = <StftError message={read.state.message} retry={read.retry} />;
+      else if (state?.status === 'ready') {
+        const data = state.data;
+        content = <AnalysisHeatmap label={title} times={data.times} frequencies={data.frequencies} levels={data.levels} quantized={data.quantized}
+          levelUnit={data.unit} colorScaleDb={data.colorScaleDb} current={saved?.current} timeRangeSec={saved?.timeRangeSec}
+          viewportKey={`${selection.runId}/${selection.successfulAttemptId}/${dashboardPanel.id}/${saved?.channel}`} />;
+      } else if (plot?.kind === 'heatmap') content = <>
+        {state?.status === 'fallback' && <div className="stft-status-banner info" role="status">
+          原音频文件已被删除或移动，已自动回退显示旧存档时频图（{plot.props.times.length} × {plot.props.frequencies.length}）
+        </div>}
+        <AnalysisHeatmap {...plot.props} />
+      </>;
+      else if (plot?.kind === 'lines' && !hdPanel) content = <AnalysisLines {...plot.props} />;
+      return <AnalysisCard key={dashboardPanel.id} panel={dashboardPanel} title={title}
+        action={metricPillsAction(saved?.metricPills, waiting)}
+        laneLabel={saved?.channelLabel ?? undefined} emptyLabel="历史记录未保存此图的数据">{content}</AnalysisCard>;
     }} /> : <DashboardGrid layout={emptyLayout} className={isDefaultDevelopDashboardLayout(emptyLayout) ? 'develop-default-dashboard-grid' : ''} renderPanel={dashboardPanel =>
       <AnalysisCard key={dashboardPanel.id} panel={dashboardPanel} title={dashboardPanelTitles[dashboardPanel.type]}
         emptyLabel={available && !error ? '正在读取…' : '暂无数据'} />} />}
-  </div>;
+    </div>
+  </ChartResetKey.Provider>;
 }
 
 function isTimeFrequencyPanel(panel: DashboardPanel) {
@@ -238,7 +390,7 @@ function RecordingTimeFrequency({ stft, current, label, selection, viewportKey, 
   const caption = showCaption && current && <span role="status" aria-label="电流采样状态">
     {currentLabels[current.phase]}{current.detail ? ` · ${current.detail}` : ''}
     {measured && measured.unit === null && ' · 单位未指定'}{measured && ' · 时间为估算值'}</span>;
-  if (stft) return <AnalysisHeatmap label={label} times={stft.times} frequencies={stft.frequencies} levels={stft.levels}
+  if (stft) return <AnalysisHeatmap label={label} times={stft.times} frequencies={stft.frequencies} levels={stft.levels} quantized={stft.quantized}
     levelUnit={stft.unit} colorScaleDb={stft.colorScaleDb} current={measured} caption={caption} selection={selection} viewportKey={viewportKey} timeRangeSec={timeRangeSec} />;
   if (measured) return <AnalysisLines label="电流趋势" figureLabel="电流趋势" x={measured.points.map(point => point.time)}
     series={[{ label: '电流', values: measured.points.map(point => point.value) }]}
@@ -342,7 +494,8 @@ export function LiveRecordingDashboard({ jobId, configId, dashboard, develop = f
   }
   const duration = snapshot?.durationSec;
   const timeRangeSec = develop && duration !== undefined && duration > 0 ? [0, duration] as const : undefined;
-  if (configured) return <div className="historical-dashboard-stage"><DashboardGrid className={useDevelopDefault ? 'develop-default-dashboard-grid' : ''} layout={configured} renderPanel={panel => {
+  const resetKey = `${jobId}:${configId}:${selected}`;
+  if (configured) return <ChartResetKey.Provider value={resetKey}><div className="historical-dashboard-stage"><DashboardGrid className={useDevelopDefault ? 'develop-default-dashboard-grid' : ''} layout={configured} renderPanel={panel => {
     if (panel.type === 'result_summary') return <AnalysisCard key={panel.id} panel={panel} title="检测结果">{summary}</AnalysisCard>;
     const title = dashboardPanelTitles[panel.type];
     const lane = panelSources.get(panel.id);
@@ -367,9 +520,9 @@ export function LiveRecordingDashboard({ jobId, configId, dashboard, develop = f
       {!configured.panels.some(panel => panel.type === 'result_summary') && summary}
       {channel?.waveform && <WaveformPlot label="实时录音波形" waveform={channel.waveform} viewportKey={selected} />}
     </details>}
-  </div>;
+  </div></ChartResetKey.Provider>;
 
-  return <div className="legacy-dashboard-grid">
+  return <ChartResetKey.Provider value={resetKey}><div className="legacy-dashboard-grid">
     <AnalysisCard title="检测结果">{summary}</AnalysisCard>
     <AnalysisCard title="时频图（频率Hz，幅值dB）">
       {(channel?.stft || current) && <RecordingTimeFrequency label="实时时频图" stft={channel?.stft} current={current} viewportKey={selected} />}
@@ -380,7 +533,7 @@ export function LiveRecordingDashboard({ jobId, configId, dashboard, develop = f
     <AnalysisCard title="录音波形">
       {channel?.waveform && <WaveformPlot label="实时录音波形" waveform={channel.waveform} viewportKey={selected} />}
     </AnalysisCard>
-  </div>;
+  </div></ChartResetKey.Provider>;
 }
 
 const seconds = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 3 });
@@ -394,6 +547,9 @@ async function readPartialAnalysisStatus(jobId: string, requestId: string) {
   return reply.value;
 }
 
+type RecordingStft = { status: 'loading' } | { status: 'error'; message: string }
+  | { status: 'ready'; channels: ReadonlyMap<number, TimeFrequency | Error> };
+
 export function useRecordingAnalysis({ enabled, jobId, audioId, configId, partial }: {
   enabled: boolean; jobId: string | null; audioId: string | null; configId: string | undefined;
   partial?: { requestId: string; durableFrames: string } | null;
@@ -404,7 +560,8 @@ export function useRecordingAnalysis({ enabled, jobId, audioId, configId, partia
     ? partialRequestId && durableFrames ? `partial:${jobId}:${partialRequestId}:${configId}:${durableFrames}`
       : audioId ? `${jobId}:${audioId}:${configId}` : null
     : null;
-  const [snapshot, setSnapshot] = useState<{ key: string; state: AnalysisState; current: CurrentTrace | null; ai: RecordingAi | null } | null>(null);
+  const [snapshot, setSnapshot] = useState<{ key: string; state: AnalysisState; current: CurrentTrace | null;
+    ai: RecordingAi | null; stft?: RecordingStft } | null>(null);
   const [refresh, setRefresh] = useState(0);
 
   useEffect(() => {
@@ -412,8 +569,9 @@ export function useRecordingAnalysis({ enabled, jobId, audioId, configId, partia
     const expected = { key, jobId, audioId, configId, requestId: partialRequestId };
     let active = true;
     let timer: number | undefined;
-    const publish = (state: AnalysisState, current: CurrentTrace | null = null, ai: RecordingAi | null = null) => {
-      if (active) setSnapshot({ key: expected.key, state, current, ai });
+    let decodedStft: RecordingStft | undefined;
+    const publish = (state: AnalysisState, current: CurrentTrace | null = null, ai: RecordingAi | null = null, stft?: RecordingStft) => {
+      if (active) setSnapshot({ key: expected.key, state, current, ai, stft });
     };
     const pollAgain = () => { if (active) timer = window.setTimeout(readStatus, 400); };
     async function readStatus() {
@@ -442,16 +600,42 @@ export function useRecordingAnalysis({ enabled, jobId, audioId, configId, partia
           const result = expected.requestId && durableFrames
             ? parsePartialAnalysisResult(data, durableFrames)
             : data?.audio_data_id === expected.audioId ? parseAnalysisResult(data) : null;
-          publish(result ? { phase: 'complete', result,
-            judgmentSaveError: !expected.requestId && typeof raw.judgment_save_error === 'string' ? raw.judgment_save_error : undefined,
-          } : { phase: 'unavailable', detail: '分析结果无法显示。' }, current, ai);
-          if (ai?.phase === 'running' || ai?.phase === 'queued') pollAgain();
+          if (!result) {
+            publish({ phase: 'unavailable', detail: '分析结果无法显示。' }, current, ai);
+          } else {
+            const state = { phase: 'complete', result,
+              judgmentSaveError: !expected.requestId && typeof raw.judgment_save_error === 'string' ? raw.judgment_save_error : undefined,
+            } as const;
+            if (!expected.requestId && raw.stft_state === 'ready' && !decodedStft) {
+              publish(state, current, ai, { status: 'loading' });
+              const channels = new Map<number, TimeFrequency | Error>();
+              for (const { source } of result.channels) {
+                try {
+                  const stft = await decodeLegacyAnalysisStft(raw, source);
+                  if (stft) channels.set(source, stft);
+                } catch (error) {
+                  channels.set(source, new Error(errorMessage(error)));
+                }
+                if (!active) return;
+              }
+              decodedStft = { status: 'ready', channels };
+            }
+            const stft = expected.requestId ? undefined : raw.stft_state === 'loading' ? { status: 'loading' } as const
+              : raw.stft_state === 'ready' ? decodedStft : raw.stft_state === 'error' ? { status: 'error', message: '未能生成本次录音的时频图。' } as const : undefined;
+            publish(state, current, ai, stft);
+          }
+          if ((!expected.requestId && raw.stft_state === 'loading') || ai?.phase === 'running' || ai?.phase === 'queued') pollAgain();
         } else {
           publish({ phase: 'unavailable', detail: '暂时无法识别后端的分析状态。' });
         }
       } catch (error) {
         if (expected.requestId && dictionary(error)?.code === 'BACKEND_BUSY') pollAgain();
-        else publish({ phase: 'unavailable', detail: errorMessage(error) });
+        else if (active) {
+          const detail = errorMessage(error);
+          setSnapshot(previous => previous?.key === expected.key && previous.state.phase === 'complete' && previous.stft?.status === 'loading'
+            ? { ...previous, stft: { status: 'error', message: detail } }
+            : { key: expected.key, state: { phase: 'unavailable', detail }, current: null, ai: null });
+        }
       }
     }
     publish({ phase: 'queued' });
@@ -465,7 +649,7 @@ export function useRecordingAnalysis({ enabled, jobId, audioId, configId, partia
       : audioId ? { source: { job_id: jobId, audio_data_id: audioId } } : null
     : null;
   return { key, partial: Boolean(key && partialRequestId), status: matched?.state ?? null,
-    current: matched?.current ?? null, ai: matched?.ai ?? null, spectrumExport, retry: () => setRefresh(value => value + 1) };
+    current: matched?.current ?? null, ai: matched?.ai ?? null, stft: matched?.stft, spectrumExport, retry: () => setRefresh(value => value + 1) };
 }
 
 const limitLabels: Record<LimitJudgment['status'], string> = {
@@ -484,46 +668,7 @@ for (const index of [3, 4]) {
   }
 }
 
-function SavedAnalysisSummary({ snapshot }: { snapshot: DevelopHistoricalDashboard }) {
-  const rows = readSavedSummaryRows(snapshot.summary?.rows);
-  const steady = snapshot.steadySegment;
-  const primaryFailedChannel = steady?.status === 'failed' ? snapshot.steadySegmentChannelLabel : null;
-  const otherFailures = snapshot.steadySegmentFailures.filter(failure => failure.channelLabel !== primaryFailedChannel);
-  if (!steady && rows.length === 0 && otherFailures.length === 0) return null;
-  return <section className="historical-saved-summary" aria-label="历史结果摘要" tabIndex={0}>
-    <h2>历史结果摘要</h2>
-    {steady && <SteadySegmentSummary steady={steady} channelLabel={snapshot.steadySegmentChannelLabel} />}
-    {otherFailures.map(({ channelLabel, reason }) => <div className="steady-summary steady-secondary-failure" key={channelLabel}>
-      <strong>{channelLabel} 4 段分段失败</strong>
-      <SteadySegmentFailureNotice reason={reason} />
-    </div>)}
-    {rows.length > 0 && <table aria-label="限值判定明细">
-      <thead><tr><th scope="col">项目</th><th scope="col">实测值</th><th scope="col">结果</th></tr></thead>
-      <tbody>{rows.map((row, index) => {
-        const status = row.status?.toUpperCase();
-        const pass = status === 'OK' || status === 'PASS';
-        const fail = status === 'NG' || status === 'FAIL';
-        const tone = fail ? 'ng' : pass && !row.unconstrained ? 'ok' : undefined;
-        const result = fail ? '不通过' : pass ? (row.unconstrained ? '未判定' : '通过')
-          : status === 'UNAVAILABLE' ? '判定不可用' : row.status ?? '--';
-        return <tr key={`${row.key}:${index}`}>
-          <th scope="row">{row.channelLabel && `${row.channelLabel} · `}{metricLabels.get(row.key) ?? row.label ?? row.key}</th>
-          <td>{row.measurement}</td>
-          <td><span data-verdict={tone}>{result}</span>{row.detail && <div className="historical-check-detail">{row.detail}</div>}</td>
-        </tr>;
-      })}</tbody>
-    </table>}
-  </section>;
-}
-
-export function SteadySegmentFailureNotice({ reason }: { reason: string | null }) {
-  return <>
-    <SteadySegmentFailure reason={reason ?? '未保存分段失败原因'} />
-    <p className="steady-plc-note">PLC 说明：若执行 PLC 结果上报且判定为 NG，已映射的声压级或响度寄存器在该项无其他有效通道实测值、且缺失仅由分段失败造成时，使用 -1.0 占位；该项分段失败本身不会触发缺项报错。</p>
-  </>;
-}
-
-export function SteadySegmentSummary({ steady, channelLabel }: { steady: ChannelSteadySegmentAnalysis; channelLabel?: string | null }) {
+function SteadySegmentSummary({ steady }: { steady: ChannelSteadySegmentAnalysis }) {
   const { status, aggregation_mode: mode, duration_sec: duration } = steady;
   const separate = mode === 'separate_segments';
   const segments = steadyMeasurements(steady);
@@ -534,8 +679,8 @@ export function SteadySegmentSummary({ steady, channelLabel }: { steady: Channel
   const format = (value: number | null, unit: string) => value === null ? '--' : `${value.toFixed(2)} ${unit}`;
   const range = (start: number, end: number) => `${start.toFixed(2)}–${end.toFixed(2)} s`;
   return <div className="steady-summary">
-    <span className="steady-scope" data-status={status}>{channelLabel && `主通道 ${channelLabel} · `}{badge}</span>
-    {failed && <SteadySegmentFailureNotice reason={steady.failure_reason} />}
+    <span className="steady-scope" data-status={status}>{badge}</span>
+    {failed && <SteadySegmentFailure reason={steady.failure_reason ?? '未保存分段失败原因'} />}
     {status === 'ok' && (separate ? <>
       <div className="steady-segments">{segments.map(({ index, segment }) => {
         const { spl_pass, spl_average_pass, loudness_pass, loudness_average_pass, loudness_unit: unit } = segment;
@@ -646,12 +791,14 @@ function ImportedTimeFrequency({ review, wavChannel, windowStft, current, showPl
   </>;
 }
 
-export function AnalysisDashboard({ analysis, judgment, judgmentPending, imported, recordReviewAction, dashboard, developDefault = false }: {
-  analysis: ReturnType<typeof useRecordingAnalysis>; judgment: StoredJudgment | null; judgmentPending: boolean;
+export function AnalysisDashboard({ analysis, judgment, judgmentPending, imported, recordReviewAction, dashboard, developDefault = false, resetKey }: {
+  analysis: Omit<ReturnType<typeof useRecordingAnalysis>, 'stft'> & { stft?: RecordingStft };
+  judgment: StoredJudgment | null; judgmentPending: boolean;
   imported?: ReturnType<typeof useImportedAudio>['review'];
   recordReviewAction?: ReactNode;
   dashboard?: DashboardPresentation | null;
   developDefault?: boolean;
+  resetKey?: string;
 }) {
   const { key, status, retry } = imported ?? analysis;
   const recordingReview = Boolean(imported?.recordingKind);
@@ -728,7 +875,19 @@ export function AnalysisDashboard({ analysis, judgment, judgmentPending, importe
   })?.id;
   const rangeControl = imported && canShowRange ? <ImportedTimeFrequency key={`${key}:${channel?.source ?? 'range'}`}
     review={imported} wavChannel={channel?.source} windowStft={channel?.stft} current={current} showPlot={!configured || !!brushPanel} /> : null;
-  const timeFrequency = rangeControl ?? ((channel?.stft || current) ? <RecordingTimeFrequency stft={channel?.stft} current={current} viewportKey={selectedViewport} /> : null);
+  const recordingStft = imported ? undefined : analysis.stft;
+  const stftLoading = recordingStft?.status === 'loading';
+  function timeFrequency(lane: ChannelAnalysis | undefined, meter: CurrentTrace | null, viewportKey: string) {
+    if (stftLoading) return <StftLoading />;
+    if (recordingStft?.status === 'error') return <StftError message={recordingStft.message} />;
+    const hd = lane && recordingStft?.status === 'ready' ? recordingStft.channels.get(lane.source) : undefined;
+    if (hd instanceof Error) return <StftError message={hd.message} />;
+    const stft = hd ?? lane?.stft;
+    return stft || meter
+      ? <RecordingTimeFrequency stft={stft} current={meter} viewportKey={viewportKey} label={imported ? '分析区间时频图' : undefined} />
+      : null;
+  }
+  const chartResetKey = JSON.stringify([resetKey, selectedViewport]);
   const summary = <>
       {imported?.recoveredRequestId && <p className="analysis-state" style={{ overflowWrap: 'anywhere' }}>预留请求 ID {imported.recoveredRequestId}</p>}
       {reviewAi && <p className="analysis-state" role="status" data-testid="record-review-ai-status">
@@ -790,7 +949,7 @@ export function AnalysisDashboard({ analysis, judgment, judgmentPending, importe
       {!(result && channel) && aiDescription && <p className="analysis-state" role="status" data-testid="recording-ai-status">{aiDescription}</p>}
     </>;
 
-  if (configured) return <>
+  if (configured) return <ChartResetKey.Provider value={chartResetKey}>
     {developDefault && configured.version === 2 && (status || imported || current || aiDescription || recordReviewAction) && <details className="develop-analysis-details" open={!result}>
       <summary>当前分析详情</summary>{recordReviewAction}{summary}{!brushPanel && rangeControl}
     </details>}
@@ -817,22 +976,22 @@ export function AnalysisDashboard({ analysis, judgment, judgmentPending, importe
     let content: ReactNode = null;
     if (isTimeFrequencyPanel(panel)) {
       const meter = currentPanel === panel.id ? current : null;
-      const chart = brushPanel === panel.id ? rangeControl : displayed?.stft || meter
-        ? <RecordingTimeFrequency stft={displayed?.stft} current={meter} viewportKey={viewportKey} label={imported ? '分析区间时频图' : undefined} /> : null;
+      const chart = brushPanel === panel.id ? rangeControl : timeFrequency(displayed, meter, viewportKey);
       if (chart || displayed?.stftScore) content = <>{chart}{displayed?.stftScore && <StftScorePlot score={displayed.stftScore} viewportKey={viewportKey} />}</>;
     } else if (panel.type === 'spl') content = splPlot(displayed, viewportKey);
     else if (panel.type === 'loudness') content = loudnessPlot(displayed, viewportKey);
     else if (panel.type === 'vibration_frequency_stability') content = vibrationFrequencyPlot(displayed?.vibration, viewportKey);
     else if (panel.type === 'vibration_pulse') content = vibrationPulsePlot(displayed?.vibration, viewportKey);
-    return <AnalysisCard key={panel.id} title={title} action={metricPillsAction(livePanelMetricPills(panel.type, displayed))} {...position}>{content}</AnalysisCard>;
+    return <AnalysisCard key={panel.id} title={title} action={metricPillsAction(livePanelMetricPills(panel.type, displayed), isTimeFrequencyPanel(panel) && stftLoading)} {...position}>{content}</AnalysisCard>;
   }} />
-  </>;
+  </ChartResetKey.Provider>;
 
-  return <div className="legacy-dashboard-grid">
+  const stftBody = rangeControl ?? timeFrequency(channel, current, selectedViewport);
+  return <ChartResetKey.Provider value={chartResetKey}><div className="legacy-dashboard-grid">
     <AnalysisCard title="检测结果" action={recordReviewAction}>{summary}</AnalysisCard>
-    <AnalysisCard title={timeFrequencyTitle} action={metricPillsAction(stftScoreMetrics(channel?.stftScore?.summary))}>
-      {(timeFrequency || channel?.stftScore) && <>
-        {timeFrequency}
+    <AnalysisCard title={timeFrequencyTitle} action={metricPillsAction(stftScoreMetrics(channel?.stftScore?.summary), stftLoading)}>
+      {(stftBody || channel?.stftScore) && <>
+        {stftBody}
         {channel?.stftScore && <StftScorePlot score={channel.stftScore} viewportKey={selectedViewport} />}
       </>}
     </AnalysisCard>
@@ -846,5 +1005,5 @@ export function AnalysisDashboard({ analysis, judgment, judgmentPending, importe
       {isVibration ? vibrationPulsePlot(channel.vibration, selectedViewport)
         : channel?.waveform && <WaveformPlot label={waveformTitle} waveform={channel.waveform} viewportKey={selectedViewport} />}
     </AnalysisCard>
-  </div>;
+  </div></ChartResetKey.Provider>;
 }

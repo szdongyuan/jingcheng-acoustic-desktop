@@ -87,6 +87,11 @@ function appBackend(capabilities, handle) {
     if (method === 'test.restore_config_selection') return { choices: [config], missing: [] };
     if (method === 'config.list') return { configs: [config], total: 1, page: 1, page_size: 50 };
     if (method === 'config.get') return { config, channels: [], ai_binding: null };
+    // These saved dashboard fixtures have archived plots, but no pinned WAV.
+    if (method === 'runs.historical_stft' && capabilities.develop_historical_dashboard) {
+      return params.cancel ? { status: 'cancelled' } : { status: 'audio_missing', run_id: params.run_id,
+        attempt_id: params.expected.latest_successful_attempt_id, source_channel: params.source_channel };
+    }
     return handle(method, params);
   };
 }
