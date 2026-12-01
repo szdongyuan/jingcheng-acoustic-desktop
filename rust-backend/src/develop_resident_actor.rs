@@ -1381,6 +1381,20 @@ mod tests {
         fleet.join();
     }
 
+    fn single_slot_feed() -> Arc<Feed> {
+        Arc::new(Feed {
+            blocks: ArrayQueue::new(1),
+            bytes: AtomicUsize::new(0),
+            durable_frames: AtomicU64::new(0),
+            confirmed_frames: AtomicU64::new(0),
+            ended: OnceLock::new(),
+            reader: thread::current(),
+            canceled: Arc::default(),
+            writer_failed: Arc::default(),
+            abandoned: AtomicBool::new(false),
+        })
+    }
+
     fn window(capture_id: u64, source_start: u64, columns: Vec<u16>) -> LiveWindow {
         LiveWindow {
             bounds: DevelopCursorWindow {
@@ -1392,21 +1406,271 @@ mod tests {
             },
             columns,
             filter_policy: CaptureFilterPolicy::disabled(),
-            feed: Arc::new(Feed {
-                blocks: ArrayQueue::new(1),
-                bytes: AtomicUsize::new(0),
-                durable_frames: AtomicU64::new(0),
-                confirmed_frames: AtomicU64::new(0),
-                ended: OnceLock::new(),
-                reader: thread::current(),
-                canceled: Arc::default(),
-                writer_failed: Arc::default(),
-                abandoned: AtomicBool::new(false),
-            }),
+            feed: single_slot_feed(),
             monitor: None,
             stop: None,
             history: None,
         }
+    }
+
+    // Fake only the device boundary: the real source still opens, decodes,
+    // filters, publishes its cursor, and writes both resident history planes.
+    fn serve_resident_fixture(
+        listener: std::net::TcpListener,
+        packets: Receiver<Vec<u8>>,
+        rate: u32,
+    ) -> std::io::Result<()> {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::TcpStream;
+
+        fn command(socket: &mut BufReader<TcpStream>) -> std::io::Result<String> {
+            let mut line = String::new();
+            socket.read_line(&mut line)?;
+            Ok(line.trim_end().into())
+        }
+        fn attribute(socket: &mut BufReader<TcpStream>, value: &str) -> std::io::Result<()> {
+            write!(socket.get_mut(), "{}\n{value}\n", value.len())
+        }
+        let accept = || -> std::io::Result<_> {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                match listener.accept() {
+                    Ok((socket, _)) => {
+                        socket.set_nonblocking(false)?;
+                        socket.set_nodelay(true)?;
+                        socket.set_read_timeout(Some(Duration::from_secs(5)))?;
+                        socket.set_write_timeout(Some(Duration::from_secs(5)))?;
+                        return Ok(BufReader::new(socket));
+                    }
+                    Err(error)
+                        if error.kind() == std::io::ErrorKind::WouldBlock
+                            && Instant::now() < deadline => thread::sleep(TICK),
+                    Err(error) => return Err(error),
+                }
+            }
+        };
+        listener.set_nonblocking(true)?;
+        let mut probe = accept()?;
+        for (name, value) in [
+            ("MachineId", "actor-hpf"),
+            ("Model", "VE3668N"),
+            ("DeviceStatus", "Available"),
+            ("INPUT voltage0 InputRange", "1.0"),
+            ("INPUT voltage1 InputRange", "1.0"),
+        ] {
+            assert_eq!(command(&mut probe)?, format!("READ iio:device0 {name}"));
+            attribute(&mut probe, value)?;
+        }
+        assert_eq!(
+            command(&mut probe)?,
+            "READ iio:device0 INPUT voltage2 InputRange"
+        );
+        writeln!(probe.get_mut(), "-2")?;
+
+        let mut control = accept()?;
+        // Five device writes, then three writes and four readbacks per lane.
+        for _ in 0..(5 + 2 * 7) {
+            let line = command(&mut control)?;
+            let mut words = line.split_ascii_whitespace();
+            let verb = words.next().unwrap();
+            let argument = words.last().unwrap();
+            if verb == "WRITE" {
+                let count = argument.parse::<usize>().unwrap();
+                control.read_exact(&mut [0; 32][..count])?;
+                writeln!(control.get_mut(), "{count}")?;
+            } else {
+                assert_eq!(verb, "READ");
+                let value = match argument {
+                    "InputRange" | "AccelSensitivity" | "ScaleMultiplier" => "1.0",
+                    "ScaleDivisor" => "1024",
+                    _ => panic!("unexpected fixture control request: {line}"),
+                };
+                attribute(&mut control, value)?;
+            }
+        }
+        let mut data = accept()?;
+        assert_eq!(command(&mut data)?, "OPEN2 iio:device0 1 00000203 CYCLIC");
+        writeln!(data.get_mut(), "0")?;
+        assert_eq!(command(&mut control)?, "READ iio:device0 SamplingFrequency");
+        attribute(&mut control, &rate.to_string())?;
+        loop {
+            let line = command(&mut data)?;
+            if line == "CLOSE iio:device0" {
+                return writeln!(data.get_mut(), "0");
+            }
+            let requested: usize = line
+                .strip_prefix("READBUF2 iio:device0 ")
+                .unwrap()
+                .parse()
+                .unwrap();
+            match packets.recv_timeout(Duration::from_millis(10)) {
+                Ok(packet) => {
+                    assert!(packet.len() <= requested);
+                    write!(data.get_mut(), "{}\n00000203\n", packet.len())?;
+                    data.get_mut().write_all(&packet)?;
+                }
+                Err(RecvTimeoutError::Timeout) => writeln!(data.get_mut(), "0")?,
+                Err(RecvTimeoutError::Disconnected) => return Ok(()),
+            }
+        }
+    }
+
+    #[test]
+    fn actor_admission_joins_filtered_seeds_to_live_pcm_and_recovers_a_refused_seed() {
+        use jingchen_backend::cpal_input::{DyblueOpenConfig, HostKind};
+        use jingchen_backend::develop_resident_input::ResidentTicketStatus;
+        use jingchen_backend::dsp::{ChannelHighPassBank, CAPTURE_HIGHPASS_CUTOFF_HZ};
+        use jingchen_backend::dyblue_protocol::DyblueEndpoint;
+        use jingchen_backend::pretrigger_ring::RingError;
+        use std::net::TcpListener;
+
+        const RATE: u32 = 8000;
+        const BLOCK: usize = 32;
+        const END: usize = 3 * BLOCK - 7;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = DyblueEndpoint {
+            ip: "127.0.0.1".into(),
+            port: listener.local_addr().unwrap().port(),
+        };
+        let (send_packet, packets) = mpsc::channel();
+        let device = thread::spawn(move || serve_resident_fixture(listener, packets, RATE));
+        let input = InputConfig {
+            host: HostKind::Dyblue,
+            device_id: "dyblue:actor-hpf".into(),
+            sample_rate: RATE,
+            channels: 2,
+            max_callback_frames: BLOCK,
+            queue_capacity: 8,
+            dyblue: Some(DyblueOpenConfig {
+                channels: 2,
+                sample_rate: RATE,
+                channel_ranges_v: vec![1.0; 2],
+                endpoints: vec![endpoint],
+            }),
+        };
+        let memory = ResidentMemory::new(2 * 1024 * 1024);
+        let mut source = DevelopResidentInput::open(
+            &input,
+            1,
+            HistoryLimits {
+                retained_packets: 16,
+                concurrent_windows: MAX_RECORDINGS,
+            },
+            &memory,
+        ).unwrap();
+        source.start().unwrap();
+        let observer = source.cursor_observer();
+        let policy = CaptureFilterPolicy {
+            highpass_20hz_enabled: true,
+            vibration_channel: Some(1),
+        };
+        // The first block evolves the filter before the trigger. Starting a
+        // new filter at the seed boundary would disagree with this reference.
+        let words: Vec<_> = (0..3 * BLOCK as i32)
+            .map(|n| [320 + (37 * n % 400), -400 + 5 * n])
+            .collect();
+        let raw: Vec<_> = words.iter().flatten().map(|&word| word as f32 / 1024.0).collect();
+        let mut filtered = vec![0.0; raw.len()];
+        ChannelHighPassBank::new(2, CAPTURE_HIGHPASS_CUTOFF_HZ, f64::from(RATE)).unwrap()
+            .process_interleaved_masked_into(&raw, &mut filtered, Some(1)).unwrap();
+        let send = |block: usize| {
+            let end = (block + 1) * BLOCK;
+            let payload = words[block * BLOCK..end].iter()
+                .flat_map(|&[acoustic, vibration]| {
+                    [acoustic, vibration, 0].into_iter().flat_map(i32::to_le_bytes)
+                })
+                .collect();
+            send_packet.send(payload).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(1);
+            while !observer.observe().is_ok_and(|ticket| ticket.observation().source_cursor == end as u64) {
+                assert!(Instant::now() < deadline, "fixture packet did not reach the resident source");
+                thread::sleep(TICK);
+            }
+        };
+        send(0);
+        assert_eq!(source.pump(1), Ok(1));
+        let start = BLOCK as u64;
+        let make_admission = |filter_policy| {
+            let (reply, received) = mpsc::sync_channel(1);
+            let feed = single_slot_feed();
+            let command = Admission {
+                ticket: observer.observe().unwrap(),
+                columns: vec![0, 1],
+                frames: END as u64 - start,
+                filter_policy,
+                feed: Arc::clone(&feed),
+                monitor: None,
+                reply,
+            };
+            (command, received, ResidentWindow { source_start: start, feed })
+        };
+        let accepted = [
+            make_admission(policy),
+            make_admission(CaptureFilterPolicy::disabled()),
+        ];
+        let (refusal, refused_reply, refused_window) = make_admission(policy);
+        let refused_ticket = refusal.ticket.clone();
+        send(1);
+        assert_eq!(source.pump(1), Ok(1));
+
+        let mut windows = Vec::new();
+        let mut readers = Vec::new();
+        for (command, reply, reader) in accepted {
+            assert!(matches!(
+                admit(&input, &mut source, &mut windows, command).unwrap(),
+                AdmissionResult::Attached
+            ));
+            assert_eq!(reply.try_recv().unwrap(), Ok(start));
+            let seed = reader.receive(Some(Duration::ZERO)).unwrap();
+            assert_eq!((seed.start_frame, seed.frames), (start, BLOCK as u64));
+            readers.push((reader, seed));
+        }
+        assert_eq!(windows.len(), 2);
+        send(2);
+        assert_eq!(source.pump_to(1, |blocks| fanout(blocks, &mut windows)), Ok(1));
+        for ((window, (reader, seed)), reference) in windows.iter().zip(readers).zip([&filtered, &raw]) {
+            let live = reader.receive(Some(Duration::ZERO)).unwrap();
+            assert_eq!((live.start_frame, live.frames), (2 * start, END as u64 - 2 * start));
+            let joined: Vec<_> = seed.samples.iter().chain(live.samples.iter()).copied().collect();
+            assert_eq!(joined, reference[2 * BLOCK..2 * END]);
+            assert!(window_complete(&mut source, window).unwrap());
+            let pin = window.history.as_ref().unwrap().history.pin();
+            assert_eq!(source.history().pin_range(pin), Ok(start..2 * start));
+            assert_eq!(
+                source.history().acknowledge_transfer(pin, TransferAcknowledgement::WriterQueueAccepted),
+                Ok(true)
+            );
+            assert_eq!(source.history().pin_range(pin), Err(RingError::InvalidPin));
+        }
+
+        // A full writer queue refuses inside stage_seed's handoff, after the
+        // pin's copy is prepared. The actor must recover through that same pin.
+        push_projected(&refusal.feed, ProjectedBlock {
+            start_frame: 0,
+            frames: 1,
+            samples: Arc::from([0.0, 0.0]),
+        }).unwrap();
+        let Err((code, detail)) = admit(&input, &mut source, &mut windows, refusal) else {
+            panic!("the prepared seed must hit the full queue");
+        };
+        assert_eq!(code, "CAPTURE_SOURCE_FAULT");
+        assert!(detail.contains("已预留的录音队列未接纳采样"), "{detail}");
+        assert_eq!(refused_ticket.status(), ResidentTicketStatus::Available);
+        assert_eq!(windows.len(), 2);
+        assert_eq!(
+            refused_reply.try_recv().unwrap(),
+            Ok(start),
+            "prepared seed must remain recoverable"
+        );
+        let ended = refused_window.result().expect("actor must publish a recovery outcome");
+        assert_eq!(ended.outcome, SourceOutcome::Failed(detail));
+        assert_eq!(ended.accepted_frames, END as u64 - start);
+        let history = ended.history.expect("prepared pin should provide the full recovery seed");
+        assert_eq!((history.start_frame, history.frames), (start, END as u64 - start));
+        assert_eq!(history.samples.as_ref(), &filtered[2 * BLOCK..2 * END]);
+
+        assert!(source.stop(Duration::from_secs(2)).clean());
+        device.join().unwrap().unwrap();
     }
 
     #[test]
