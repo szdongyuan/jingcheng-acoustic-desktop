@@ -76,8 +76,10 @@ export function readInputStatus(value: unknown, configId: string, develop: boole
     || (current.vibration_view_channel_index !== null && !indexValue(current.vibration_view_channel_index))
     || (current.monitor_channel_index !== null && !indexValue(current.monitor_channel_index))
     || typeof current.monitor_gain_db !== 'number' || !Number.isFinite(current.monitor_gain_db)
-    || (current.capture_highpass_20hz_enabled !== undefined && typeof current.capture_highpass_20hz_enabled !== 'boolean')
     || !Array.isArray(data.devices) || !textList(data.warnings)) return null;
+  const capture_highpass_20hz_enabled = Object.hasOwn(current, 'capture_highpass_20hz_enabled')
+    ? current.capture_highpass_20hz_enabled : true;
+  if (typeof capture_highpass_20hz_enabled !== 'boolean') return null;
   const devices: InputDevice[] = [];
   for (const value of data.devices) {
     const device = readDevice(value, develop);
@@ -88,7 +90,7 @@ export function readInputStatus(value: unknown, configId: string, develop: boole
   return {
     revision: data.revision, devices, warnings: data.warnings,
     current: { hardware_id, selected_channels, vibration_view_channel_index, monitor_channel_index, monitor_gain_db,
-      capture_highpass_20hz_enabled: current.capture_highpass_20hz_enabled ?? true },
+      capture_highpass_20hz_enabled },
   };
 }
 
@@ -135,6 +137,7 @@ export function prepareConfigInputEdit(snapshot: InputStatus, draft: InputDraft,
     && draft.selected_channels.every((channel, index) => channel === current.selected_channels[index]);
 
   const { device, channels, hasChannel, incompatible, orphaned } = inputSelection(snapshot, draft, develop);
+  if (develop && draft.hardware_id !== null && !device?.hardware_revision) return null;
   if (!highpassOnly) {
     const validChannels = !!device && channels.length >= 1 && channels.length <= 2
       && new Set(channels).size === channels.length && channels.every(hasChannel);

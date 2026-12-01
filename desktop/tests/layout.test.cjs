@@ -3406,15 +3406,20 @@ function assertCaptureHighpassControl(scope, vibrationOptions) {
   return checkbox;
 }
 
-test('capture high-pass status defaults to ON only when omitted or undefined and round-trips booleans', async () => {
+test('capture high-pass status defaults to ON when omitted and round-trips booleans', async () => {
   const { readInputStatus } = await server.ssrLoadModule('/src/ConfigInputDialog.tsx');
   const { capture_highpass_20hz_enabled, ...legacyCurrent } = originalInput;
   const read = current => readInputStatus(inputConfigStatus({ current }), '7', false);
   assert.equal(read(legacyCurrent)?.current.capture_highpass_20hz_enabled, true);
-  assert.equal(read({ ...legacyCurrent, capture_highpass_20hz_enabled: undefined })?.current.capture_highpass_20hz_enabled, true);
   for (const enabled of [false, true]) {
     assert.equal(read({ ...legacyCurrent, capture_highpass_20hz_enabled: enabled })?.current.capture_highpass_20hz_enabled, enabled);
   }
+});
+
+test('capture high-pass status rejects an explicitly undefined key', async () => {
+  const { readInputStatus } = await server.ssrLoadModule('/src/ConfigInputDialog.tsx');
+  const current = { ...originalInput, capture_highpass_20hz_enabled: undefined };
+  assert.equal(readInputStatus(inputConfigStatus({ current }), '7', false), null);
 });
 
 test('capture high-pass status rejects malformed explicit values', async () => {
@@ -3645,6 +3650,25 @@ function developConfigEditorFixture(save) {
     status: { database: { schema: 'develop' }, recording: { phase: 'idle' }, capabilities: { config_input_edit: true, config_plc_edit: true } } });
   return { id, initial, config, input, plc, calls, backend, leaveGuard, page };
 }
+
+test('develop capture high-pass cannot save when the saved device is missing from the catalog', async () => {
+  const { input, calls, backend, page } = developConfigEditorFixture(() => assert.fail('must not save with no hardware revision'));
+  input.devices = input.devices.filter(device => device.hardware_id !== input.current.hardware_id);
+  await withMountedPage(page(), backend, async document => {
+    const scope = document.querySelector('.develop-config-audio-fields');
+    const device = inputControl(scope, '受管输入硬件');
+    const highpass = inputControl(scope, captureHighpassLabel);
+    const save = goldenButton(document, '保存配置');
+    assert.equal(device.value, input.current.hardware_id);
+    assert.equal(device.selectedOptions[0].disabled, true);
+    assert.equal(highpass.checked, true);
+    await React.act(async () => highpass.click());
+    assert.equal(highpass.checked, false);
+    assert.equal(save.disabled, true);
+    await React.act(async () => save.click());
+    assert.equal(calls.some(([method]) => method === 'config.update_develop_global'), false);
+  });
+});
 
 test('develop capture high-pass saves OFF and ON despite an existing incompatible golden and survives a device switch', async () => {
   const fixture = developConfigEditorFixture(async ({ input }) => {
