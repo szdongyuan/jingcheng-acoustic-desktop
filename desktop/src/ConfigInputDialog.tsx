@@ -8,6 +8,7 @@ type InputFields = {
   vibration_view_channel_index: number | null;
   monitor_channel_index: number | null;
   monitor_gain_db: number;
+  capture_highpass_20hz_enabled: boolean;
 };
 
 type InputChannel = { index: number; calibration_valid: boolean };
@@ -75,6 +76,7 @@ export function readInputStatus(value: unknown, configId: string, develop: boole
     || (current.vibration_view_channel_index !== null && !indexValue(current.vibration_view_channel_index))
     || (current.monitor_channel_index !== null && !indexValue(current.monitor_channel_index))
     || typeof current.monitor_gain_db !== 'number' || !Number.isFinite(current.monitor_gain_db)
+    || (current.capture_highpass_20hz_enabled !== undefined && typeof current.capture_highpass_20hz_enabled !== 'boolean')
     || !Array.isArray(data.devices) || !textList(data.warnings)) return null;
   const devices: InputDevice[] = [];
   for (const value of data.devices) {
@@ -85,7 +87,8 @@ export function readInputStatus(value: unknown, configId: string, develop: boole
   const { hardware_id, selected_channels, vibration_view_channel_index, monitor_channel_index, monitor_gain_db } = current;
   return {
     revision: data.revision, devices, warnings: data.warnings,
-    current: { hardware_id, selected_channels, vibration_view_channel_index, monitor_channel_index, monitor_gain_db },
+    current: { hardware_id, selected_channels, vibration_view_channel_index, monitor_channel_index, monitor_gain_db,
+      capture_highpass_20hz_enabled: current.capture_highpass_20hz_enabled ?? true },
   };
 }
 
@@ -117,21 +120,37 @@ function inputSelection(snapshot: InputStatus, draft: InputDraft, develop: boole
 }
 
 export function prepareConfigInputEdit(snapshot: InputStatus, draft: InputDraft, develop: boolean) {
-  const { device, channels, hasChannel, incompatible, orphaned } = inputSelection(snapshot, draft, develop);
   const gain = draft.monitor_gain_db.trim() ? Number(draft.monitor_gain_db) : NaN;
-  const validChannels = !!device && channels.length >= 1 && channels.length <= 2
-    && new Set(channels).size === channels.length && channels.every(hasChannel);
-  if (!Number.isFinite(gain) || gain < -60 || gain > 35 || orphaned
-    || (draft.hardware_id !== null && (!validChannels
+  if (!Number.isFinite(gain) || gain < -60 || gain > 35) return null;
+
+  const { current } = snapshot;
+  // A filter-only edit preserves the saved input, even if it no longer matches the catalog.
+  const highpassOnly = !draft.clear_incompatible_golden
+    && draft.capture_highpass_20hz_enabled !== current.capture_highpass_20hz_enabled
+    && draft.hardware_id === current.hardware_id
+    && draft.vibration_view_channel_index === current.vibration_view_channel_index
+    && draft.monitor_channel_index === current.monitor_channel_index
+    && gain === current.monitor_gain_db
+    && draft.selected_channels.length === current.selected_channels.length
+    && draft.selected_channels.every((channel, index) => channel === current.selected_channels[index]);
+
+  const { device, channels, hasChannel, incompatible, orphaned } = inputSelection(snapshot, draft, develop);
+  if (!highpassOnly) {
+    const validChannels = !!device && channels.length >= 1 && channels.length <= 2
+      && new Set(channels).size === channels.length && channels.every(hasChannel);
+    if (orphaned || (draft.hardware_id !== null && (!validChannels
       || (draft.vibration_view_channel_index !== null && !channels.includes(draft.vibration_view_channel_index))
       || (draft.monitor_channel_index !== null && !hasChannel(draft.monitor_channel_index))))
-    || (incompatible > 0 && !draft.clear_incompatible_golden)) return null;
+      || (incompatible > 0 && !draft.clear_incompatible_golden)) return null;
+  }
+  const keepSelection = highpassOnly || !!device;
   return { revision: snapshot.revision, input: {
     hardware_id: draft.hardware_id,
-    selected_channels: device ? channels : [],
-    vibration_view_channel_index: device ? draft.vibration_view_channel_index : null,
-    monitor_channel_index: device ? draft.monitor_channel_index : null,
+    selected_channels: keepSelection ? channels : [],
+    vibration_view_channel_index: keepSelection ? draft.vibration_view_channel_index : null,
+    monitor_channel_index: keepSelection ? draft.monitor_channel_index : null,
     monitor_gain_db: gain,
+    capture_highpass_20hz_enabled: draft.capture_highpass_20hz_enabled,
     clear_incompatible_golden: incompatible > 0 && draft.clear_incompatible_golden,
     ...(develop ? { expected_hardware_revision: device?.hardware_revision ?? null } : {}),
   } };
@@ -252,6 +271,8 @@ export function ConfigInputFields({ snapshot, draft, develop, editing, onDraft, 
     </>}
     <label>监听增益（dB）<input type="number" required={!inline} min={-60} max={35} step="any" value={draft.monitor_gain_db} disabled={!editing}
       onChange={event => onDraft({ ...draft, monitor_gain_db: event.target.value })} /></label>
+    <label className="checkbox-label"><input type="checkbox" checked={draft.capture_highpass_20hz_enabled} disabled={!editing}
+      onChange={event => onDraft({ ...draft, capture_highpass_20hz_enabled: event.target.checked })} />启动音频通道20Hz高通滤波</label>
     {incompatible > 0 && <>
       <p className="hardware-warning">有 {incompatible} 个黄金样本绑定与所选输入不兼容。清除绑定后，依赖黄金样本的判定项将保持待判定，直到重新绑定匹配的样本。</p>
       <label className="checkbox-label"><input type="checkbox" checked={draft.clear_incompatible_golden} disabled={!editing}
