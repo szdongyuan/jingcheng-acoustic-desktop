@@ -459,6 +459,7 @@ impl AnalysisJobs {
         let worker = thread::Builder::new()
             .name("develop-analysis".into())
             .spawn(move || {
+                jingchen_backend::audio_output::lower_compute_thread_priority();
                 let preempted = || {
                     matches!(mode, AnalysisMode::Manual)
                         && worker_resources.capture_generation() != capture_generation

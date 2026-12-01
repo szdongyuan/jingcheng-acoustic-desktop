@@ -333,6 +333,7 @@ impl ResidentFleet {
             let thread = thread::Builder::new()
                 .name("develop-resident-input".into())
                 .spawn(move || {
+                    jingchen_backend::audio_output::elevate_audio_worker_thread();
                     source_thread(
                         data,
                         input,

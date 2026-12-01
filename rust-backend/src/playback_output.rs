@@ -12,7 +12,7 @@
 //! every sample. CPAL does not provide the necessary completion evidence here.
 
 use std::fs::File;
-use std::io::{Read, Seek};
+use std::io::{BufReader, Read, Seek};
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -21,6 +21,7 @@ use std::time::{Duration, Instant};
 
 #[cfg(feature = "asio")]
 use cpal::capture_integrity::{CaptureIntegrityHandle, RESET};
+use cpal::output_diagnostics::{OutputDiagnosticsHandle, OutputDiagnosticsSnapshot};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::SampleFormat;
 #[cfg(feature = "asio")]
@@ -28,7 +29,7 @@ use crossbeam_queue::ArrayQueue;
 use serde::Serialize;
 
 use crate::audio_output::{OutputEndpoint, OutputHost, OutputRoute};
-use crate::audio_process_lease::AudioProcessLease;
+use crate::audio_process_lease::{AudioLeaseError, AudioProcessLease};
 use crate::audio_resample::MonoResampler;
 use crate::cpal_input::{asio_owner, HostKind};
 #[cfg(feature = "asio")]
@@ -40,10 +41,18 @@ use crate::playback_buffer::{
 use crate::playback_wav::WavStream;
 use crate::record_analysis::imported::ImportedSource;
 
-const BLOCK_FRAMES: usize = 256;
-const POOL_SLOTS: usize = 32;
-const PREFILL_FRAMES: usize = 4096;
-const MAX_CALLBACK_FRAMES: usize = 4096;
+const BLOCK_FRAMES: usize = 512;
+const POOL_SLOTS: usize = 64;
+const PREFILL_FRAMES: usize = 8192;
+const MAX_CALLBACK_FRAMES: usize = 8192;
+#[cfg(feature = "asio")]
+const ASIO_MAX_CALLBACK_FRAMES: u32 = 4096;
+const WAV_READER_BUFFER_BYTES: usize = 64 * 1024;
+pub(crate) const WASAPI_REPLAY_BUFFER_MS: u32 = 80;
+#[allow(dead_code)] // Used by the live monitor in Task 3.
+pub(crate) const WASAPI_MONITOR_BUFFER_MS: u32 = 60;
+const WASAPI_LEASE_RETRY_INTERVAL: Duration = Duration::from_millis(10);
+const WASAPI_LEASE_RETRY_BUDGET: Duration = Duration::from_millis(350);
 const MAX_CHANNELS: usize = 32;
 const DEVICE_PROGRESS_TIMEOUT: Duration = Duration::from_secs(3);
 const DRAIN_INTERVAL: Duration = Duration::from_millis(150);
@@ -241,33 +250,91 @@ fn unique_output<T>(mut matches: impl Iterator<Item = Result<T, String>>) -> Res
     Ok(selected)
 }
 
-/// Resolve the configured endpoint and its shared-mode mix layout. CPAL's
-/// WASAPI output uses AUTOCONVERTPCM to accept the client's nominal rate.
+pub(crate) fn wasapi_fixed_buffer_frames(rate: u32, target_ms: u32) -> u32 {
+    (u64::from(rate) * u64::from(target_ms))
+        .div_ceil(1000)
+        .clamp(1024, 4096) as u32
+}
+
 pub(crate) fn prepare_wasapi_output(
     route: &OutputRoute,
     client_rate: u32,
 ) -> Result<(cpal::Device, cpal::StreamConfig), String> {
+    let (device, config, _) =
+        prepare_wasapi_output_for_rate(route, Some(client_rate), WASAPI_REPLAY_BUFFER_MS)?;
+    Ok((device, config))
+}
+
+/// Use the endpoint's shared-mode mix rate unless the caller requires a specific rate.
+pub(crate) fn prepare_wasapi_output_for_rate(
+    route: &OutputRoute,
+    desired_rate: Option<u32>,
+    buffer_ms: u32,
+) -> Result<(cpal::Device, cpal::StreamConfig, u32), String> {
     let (host, selector) = output_selector(route)?;
     if host != OutputHost::Wasapi {
         return Err("当前播放需要 WASAPI 输出设备".into());
     }
-    if output_rate_range(host, client_rate, client_rate).is_none() {
-        return Err("WASAPI 输出采样率超出支持范围".into());
-    }
+    let validate_rate = |rate| {
+        output_rate_range(host, rate, rate)
+            .map(|_| rate)
+            .ok_or("WASAPI 输出采样率超出支持范围")
+    };
+    let desired_rate = desired_rate.map(validate_rate).transpose()?;
     let device = open_output_device(host, selector)?;
-    let channels = device
+    let mix = device
         .default_output_config()
-        .map_err(|error| format!("cannot inspect output device: {error}"))?
-        .channels();
+        .map_err(|error| format!("cannot inspect output device: {error}"))?;
+    let channels = mix.channels();
     if !(1..=MAX_CHANNELS).contains(&usize::from(channels)) {
         return Err(format!("WASAPI 输出设备的通道数超出支持范围：{channels}"));
     }
+    let rate = match desired_rate {
+        Some(rate) => rate,
+        None => validate_rate(mix.sample_rate())?,
+    };
     let config = cpal::StreamConfig {
         channels,
-        sample_rate: client_rate,
-        buffer_size: cpal::BufferSize::Default,
+        sample_rate: rate,
+        buffer_size: cpal::BufferSize::Fixed(wasapi_fixed_buffer_frames(rate, buffer_ms)),
     };
-    Ok((device, config))
+    Ok((device, config, rate))
+}
+
+fn acquire_wasapi_output_lease<T>(
+    mut acquire: impl FnMut() -> Result<T, AudioLeaseError>,
+    is_stopping: impl Fn() -> bool,
+    budget: Duration,
+) -> Result<Option<T>, AudioLeaseError> {
+    if is_stopping() {
+        return Ok(None);
+    }
+    let started = Instant::now();
+    loop {
+        match acquire() {
+            Ok(lease) => return Ok((!is_stopping()).then_some(lease)),
+            Err(AudioLeaseError::Busy) => {}
+            Err(error) => return Err(error),
+        }
+        if is_stopping() {
+            return Ok(None);
+        }
+        let remaining = budget.saturating_sub(started.elapsed());
+        thread::sleep(WASAPI_LEASE_RETRY_INTERVAL.min(remaining));
+        if is_stopping() {
+            return Ok(None);
+        }
+        if started.elapsed() >= budget {
+            return Err(AudioLeaseError::Busy);
+        }
+    }
+}
+
+fn is_nonfatal_wasapi_priority_notice(error: &cpal::Error) -> bool {
+    error.kind() == cpal::ErrorKind::RealtimeDenied
+        || error.message().is_some_and(|message| {
+            message.contains("Failed to promote audio thread to real-time priority: ")
+        })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -287,6 +354,35 @@ impl PlaybackPhase {
     }
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct WasapiPlaybackDiagnostics {
+    pub granted_buffer_frames: u32,
+    pub period_frames: u32,
+    pub mix_sample_rate: u32,
+    pub client_sample_rate: u32,
+    pub autoconvert_used: bool,
+    pub callbacks: u64,
+    pub render_glitches: u64,
+    pub max_frames_requested: u32,
+    pub priority_fallback_warned: bool,
+}
+
+impl From<OutputDiagnosticsSnapshot> for WasapiPlaybackDiagnostics {
+    fn from(snapshot: OutputDiagnosticsSnapshot) -> Self {
+        Self {
+            granted_buffer_frames: snapshot.granted_buffer_frames,
+            period_frames: snapshot.period_frames,
+            mix_sample_rate: snapshot.mix_sample_rate,
+            client_sample_rate: snapshot.client_sample_rate,
+            autoconvert_used: snapshot.autoconvert_used,
+            callbacks: snapshot.callbacks,
+            render_glitches: snapshot.render_glitches,
+            max_frames_requested: snapshot.max_frames_requested,
+            priority_fallback_warned: snapshot.priority_fallback_warned,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct PlaybackSnapshot {
     pub phase: PlaybackPhase,
@@ -298,6 +394,8 @@ pub struct PlaybackSnapshot {
     pub device_frames: u64,
     /// Frames copied into device-rate callbacks, before native consumption.
     pub copied_device_frames: u64,
+    /// Render telemetry retained after an opened WASAPI stream closes.
+    pub diagnostics: Option<WasapiPlaybackDiagnostics>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -316,6 +414,8 @@ struct Shared {
     callbacks: AtomicU64,
     callbacks_after_end: AtomicU64,
     predicted_tail_nanos: AtomicU64,
+    // Retain telemetry after the native stream and its callback have exited.
+    wasapi_diagnostics: OnceLock<OutputDiagnosticsHandle>,
     #[cfg(feature = "asio")]
     asio_integrity: OnceLock<CaptureIntegrityHandle>,
     state: Mutex<(PlaybackPhase, Option<String>)>,
@@ -331,6 +431,7 @@ impl Shared {
             callbacks: AtomicU64::new(0),
             callbacks_after_end: AtomicU64::new(0),
             predicted_tail_nanos: AtomicU64::new(u64::MAX),
+            wasapi_diagnostics: OnceLock::new(),
             #[cfg(feature = "asio")]
             asio_integrity: OnceLock::new(),
             state: Mutex::new((PlaybackPhase::Starting, None)),
@@ -368,6 +469,10 @@ impl Shared {
             device_sample_rate: timing.device_sample_rate,
             device_frames: timing.device_frames,
             copied_device_frames: self.copied_device_frames.load(Ordering::Acquire),
+            diagnostics: self
+                .wasapi_diagnostics
+                .get()
+                .map(|handle| handle.snapshot().into()),
         }
     }
 }
@@ -429,7 +534,8 @@ impl PlaybackHandle {
             stop_requested,
             None,
             move || {
-                let wav = WavStream::open(file)
+                let reader = BufReader::with_capacity(WAV_READER_BUFFER_BYTES, file);
+                let wav = WavStream::open(reader)
                     .map_err(|error| format!("cannot inspect playback WAV: {error}"))?;
                 Ok(PlaybackSource::whole(wav))
             },
@@ -454,7 +560,7 @@ impl PlaybackHandle {
             .map_err(|error| format!("无法打开所选 WAV 片段（{error}）"))?;
         let original_info = held.info();
         Self::start_source(route, stop_requested, Some(source_revoked), move || {
-            let wav = WavStream::open(file)
+            let wav = WavStream::open(BufReader::with_capacity(WAV_READER_BUFFER_BYTES, file))
                 .map_err(|error| format!("无法读取所选 WAV 片段（{error}）"))?;
             if wav.info() != original_info {
                 return Err("所选 WAV 的格式已变化".into());
@@ -475,7 +581,7 @@ impl PlaybackHandle {
         stop_requested: Arc<AtomicBool>,
     ) -> Result<Self, String> {
         Self::start_source(route, stop_requested, None, move || {
-            let wav = WavStream::open(reader)
+            let wav = WavStream::open(BufReader::with_capacity(WAV_READER_BUFFER_BYTES, reader))
                 .map_err(|error| format!("无法读取本次运行的录音（{error}）"))?;
             PlaybackSource::mixed_clip(wav, columns, range, gain_db)
         })
@@ -492,6 +598,7 @@ impl PlaybackHandle {
         let worker = thread::Builder::new()
             .name("wav-playback".into())
             .spawn(move || {
+                crate::audio_output::elevate_audio_worker_thread();
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     if owner.is_stopping() {
                         return Ok(Outcome::Stopped);
@@ -1076,30 +1183,29 @@ fn open_asio_playback(
         let cpal::platform::DeviceInner::Asio(device) = device.into_inner() else {
             return Err("未找到所选 ASIO 输出端点".into());
         };
-        let max_frames = MAX_CALLBACK_FRAMES as u32;
         let stream = match format {
             SampleFormat::F32 => device.build_exclusive_output_stream_raw(
                 config,
                 format,
-                max_frames,
+                ASIO_MAX_CALLBACK_FRAMES,
                 convert_asio_callback(handoff, |value| value),
             ),
             SampleFormat::I16 => device.build_exclusive_output_stream_raw(
                 config,
                 format,
-                max_frames,
+                ASIO_MAX_CALLBACK_FRAMES,
                 convert_asio_callback(handoff, |value| (value * 32_768.0) as i16),
             ),
             SampleFormat::I24 => device.build_exclusive_output_stream_raw(
                 config,
                 format,
-                max_frames,
+                ASIO_MAX_CALLBACK_FRAMES,
                 convert_asio_callback(handoff, quantize_i24),
             ),
             SampleFormat::I32 => device.build_exclusive_output_stream_raw(
                 config,
                 format,
-                max_frames,
+                ASIO_MAX_CALLBACK_FRAMES,
                 convert_asio_callback(handoff, |value| (value * 2_147_483_648.0) as i32),
             ),
             _ => unreachable!("output format was checked"),
@@ -1219,7 +1325,7 @@ fn convert_asio_callback<T: cpal::SizedSample + 'static>(
 ) -> impl FnMut(&mut cpal::Data, &cpal::OutputCallbackInfo) + Send + 'static {
     // ASIO review is mono. Allocate the conversion buffer on the owner
     // before SDK start. No callback can enlarge it.
-    let mut scratch = vec![0.0_f32; MAX_CALLBACK_FRAMES];
+    let mut scratch = vec![0.0_f32; ASIO_MAX_CALLBACK_FRAMES as usize];
     let mut current = None;
     move |buffer, info| {
         if current.is_none() {
@@ -1269,16 +1375,26 @@ fn run_playback<R: Read + Seek>(
     let (host, _) = output_selector(&route)?;
     output_host_id(host)?;
     let driver = match host {
-        OutputHost::Wasapi => AudioProcessLease::try_acquire_wasapi_output(),
-        OutputHost::Asio => AudioProcessLease::try_acquire(),
+        OutputHost::Wasapi => acquire_wasapi_output_lease(
+            AudioProcessLease::try_acquire_wasapi_output,
+            || shared.is_stopping(),
+            WASAPI_LEASE_RETRY_BUDGET,
+        ),
+        OutputHost::Asio => AudioProcessLease::try_acquire().map(Some),
     };
-    let driver = Arc::new(driver.map_err(|error| error.to_string())?);
+    let Some(driver) = driver.map_err(|error| error.to_string())? else {
+        return Ok(Outcome::Stopped);
+    };
+    let driver = Arc::new(driver);
     let (device, device_rate, channels) = match host {
         OutputHost::Wasapi => {
-            let (device, config) = prepare_wasapi_output(&route, info.sample_rate)?;
+            // Keep the legacy whole-file rate; mono clips resample on this worker.
+            let desired_rate = wav.mono.is_none().then_some(info.sample_rate);
+            let (device, config, rate) =
+                prepare_wasapi_output_for_rate(&route, desired_rate, WASAPI_REPLAY_BUFFER_MS)?;
             (
                 PreparedOutput::Wasapi(device, config),
-                info.sample_rate,
+                rate,
                 usize::from(config.channels),
             )
         }
@@ -1376,14 +1492,26 @@ fn run_playback<R: Read + Seek>(
                         .build_output_stream(
                             config,
                             move |samples, info| callback.fill(samples, info),
-                            move |_error| reporter.device_error(),
+                            move |error| {
+                                if !is_nonfatal_wasapi_priority_notice(&error) {
+                                    reporter.device_error();
+                                }
+                            },
                             None,
                         )
                         .map_err(|error| format!("cannot create WASAPI output stream: {error}"))
                 },
             );
             match opened {
-                Ok(stream) => OutputStream::Wasapi(stream),
+                Ok(stream) => {
+                    if let Some(diagnostics) = stream.output_diagnostics_handle() {
+                        shared
+                            .wasapi_diagnostics
+                            .set(diagnostics)
+                            .map_err(|_| "WASAPI output diagnostics already published")?;
+                    }
+                    OutputStream::Wasapi(stream)
+                }
                 Err(_) if shared.is_stopping() && AudioProcessLease::check_quarantine().is_ok() => {
                     return Ok(Outcome::Stopped);
                 }
@@ -1531,6 +1659,149 @@ mod tests {
     use super::*;
 
     #[test]
+    fn expanded_pool_supports_all_output_layouts() {
+        assert_eq!((BLOCK_FRAMES, POOL_SLOTS), (512, 64));
+        assert_eq!((PREFILL_FRAMES, MAX_CALLBACK_FRAMES), (8192, 8192));
+        for channels in [1, 2, 6, MAX_CHANNELS] {
+            for expected_frames in [3, 48_000] {
+                assert!(playback_buffer::new(PlaybackSpec {
+                    channels,
+                    expected_frames,
+                    block_frames: BLOCK_FRAMES,
+                    slots: POOL_SLOTS,
+                    prefill_frames: PREFILL_FRAMES,
+                    max_callback_frames: MAX_CALLBACK_FRAMES,
+                })
+                .is_ok());
+            }
+        }
+    }
+
+    #[cfg(feature = "asio")]
+    #[test]
+    fn expanded_pool_does_not_expand_asio_admission() {
+        assert_eq!(ASIO_MAX_CALLBACK_FRAMES, 4096);
+    }
+
+    #[test]
+    fn wasapi_buffer_has_mode_specific_headroom_and_safe_bounds() {
+        assert_eq!(
+            wasapi_fixed_buffer_frames(48_000, WASAPI_REPLAY_BUFFER_MS),
+            3840
+        );
+        assert_eq!(
+            wasapi_fixed_buffer_frames(48_000, WASAPI_MONITOR_BUFFER_MS),
+            2880
+        );
+        assert_eq!(
+            wasapi_fixed_buffer_frames(48_001, WASAPI_REPLAY_BUFFER_MS),
+            3841
+        );
+        for ms in [WASAPI_REPLAY_BUFFER_MS, WASAPI_MONITOR_BUFFER_MS] {
+            for rate in 8_000..=384_000 {
+                assert!((1024..=4096).contains(&wasapi_fixed_buffer_frames(rate, ms)));
+            }
+            assert_eq!(wasapi_fixed_buffer_frames(8_000, ms), 1024);
+            assert_eq!(wasapi_fixed_buffer_frames(384_000, ms), 4096);
+        }
+        assert_eq!(wasapi_fixed_buffer_frames(u32::MAX, u32::MAX), 4096);
+    }
+
+    #[test]
+    fn wasapi_lease_retries_busy_until_released() {
+        let mut attempts = 0;
+        let result = acquire_wasapi_output_lease(
+            || {
+                attempts += 1;
+                if attempts < 3 {
+                    Err(AudioLeaseError::Busy)
+                } else {
+                    Ok(42)
+                }
+            },
+            || false,
+            Duration::from_millis(350),
+        );
+        assert_eq!(result, Ok(Some(42)));
+        assert_eq!(attempts, 3);
+    }
+
+    #[test]
+    fn wasapi_lease_stops_without_another_attempt() {
+        assert_eq!(
+            acquire_wasapi_output_lease::<()>(
+                || panic!("cancelled playback attempted to acquire a lease"),
+                || true,
+                Duration::from_millis(350),
+            ),
+            Ok(None)
+        );
+        // Stop racing an acquisition must neither retry nor retain a lease.
+        for acquisition in [Err(AudioLeaseError::Busy), Ok(())] {
+            let attempts = std::cell::Cell::new(0);
+            let result = acquire_wasapi_output_lease(
+                || {
+                    attempts.set(attempts.get() + 1);
+                    acquisition.clone()
+                },
+                || attempts.get() != 0,
+                Duration::from_millis(350),
+            );
+            assert_eq!(result, Ok(None));
+            assert_eq!(attempts.get(), 1);
+        }
+    }
+
+    #[test]
+    fn wasapi_lease_does_not_retry_nonbusy_errors() {
+        for error in [
+            AudioLeaseError::ShuttingDown,
+            AudioLeaseError::Quarantined("driver did not close".into()),
+            AudioLeaseError::Unavailable("event failed".into()),
+        ] {
+            let mut attempts = 0;
+            let result = acquire_wasapi_output_lease::<()>(
+                || {
+                    attempts += 1;
+                    Err(error.clone())
+                },
+                || false,
+                Duration::from_millis(350),
+            );
+            assert_eq!(result, Err(error));
+            assert_eq!(attempts, 1);
+        }
+    }
+
+    #[test]
+    fn wasapi_lease_times_out_if_still_busy() {
+        let budget = Duration::from_millis(25);
+        let start = Instant::now();
+        let result =
+            acquire_wasapi_output_lease::<()>(|| Err(AudioLeaseError::Busy), || false, budget);
+        assert_eq!(result, Err(AudioLeaseError::Busy));
+        assert!(start.elapsed() >= budget);
+    }
+
+    #[test]
+    fn wasapi_priority_warnings_are_not_fatal_device_errors() {
+        use cpal::ErrorKind::{BackendError, RealtimeDenied, StreamInvalidated};
+
+        assert!(is_nonfatal_wasapi_priority_notice(&cpal::Error::new(RealtimeDenied)));
+        assert!(is_nonfatal_wasapi_priority_notice(&cpal::Error::with_message(
+            BackendError,
+            "WASAPI: Failed to promote audio thread to real-time priority: Access denied.",
+        )));
+        assert!(!is_nonfatal_wasapi_priority_notice(&cpal::Error::new(
+            StreamInvalidated
+        )));
+        assert!(!is_nonfatal_wasapi_priority_notice(&cpal::Error::with_message(
+            BackendError,
+            "The output device stopped responding",
+        )));
+    }
+
+    #[test]
     fn configured_output_selection_never_chooses_a_duplicate_or_default() {
         assert!(matches!(
             output_selector(&OutputRoute::DefaultWasapi),
@@ -1661,6 +1932,10 @@ mod tests {
     use std::io::{Cursor, SeekFrom, Write};
 
     fn float_wav(channels: u16, samples: &[f32]) -> Vec<u8> {
+        float_wav_at_rate(channels, 48_000, samples)
+    }
+
+    fn float_wav_at_rate(channels: u16, rate: u32, samples: &[f32]) -> Vec<u8> {
         let data_len = (samples.len() * 4) as u32;
         let mut bytes = Vec::new();
         bytes.extend_from_slice(b"RIFF");
@@ -1669,8 +1944,8 @@ mod tests {
         bytes.extend_from_slice(&16_u32.to_le_bytes());
         bytes.extend_from_slice(&3_u16.to_le_bytes());
         bytes.extend_from_slice(&channels.to_le_bytes());
-        bytes.extend_from_slice(&48_000_u32.to_le_bytes());
-        bytes.extend_from_slice(&(48_000_u32 * u32::from(channels) * 4).to_le_bytes());
+        bytes.extend_from_slice(&rate.to_le_bytes());
+        bytes.extend_from_slice(&(rate * u32::from(channels) * 4).to_le_bytes());
         bytes.extend_from_slice(&(channels * 4).to_le_bytes());
         bytes.extend_from_slice(&32_u16.to_le_bytes());
         bytes.extend_from_slice(b"data");
@@ -1723,6 +1998,50 @@ mod tests {
             );
             thread::sleep(Duration::from_millis(1));
         }
+    }
+
+    #[test]
+    fn run_reader_is_buffered_and_stop_during_read_prevents_device_setup() {
+        struct StopOnRead {
+            inner: Cursor<Vec<u8>>,
+            stop: Arc<AtomicBool>,
+            largest_read: Arc<std::sync::atomic::AtomicUsize>,
+        }
+
+        impl Read for StopOnRead {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                self.largest_read.fetch_max(buf.len(), Ordering::Relaxed);
+                self.stop.store(true, Ordering::Release);
+                self.inner.read(buf)
+            }
+        }
+
+        impl Seek for StopOnRead {
+            fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+                self.inner.seek(pos)
+            }
+        }
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let largest_read = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let reader = StopOnRead {
+            inner: Cursor::new(float_wav(2, &[0.25, -0.5, 0.75, -1.0])),
+            stop: Arc::clone(&stop),
+            largest_read: Arc::clone(&largest_read),
+        };
+        let mut handle = PlaybackHandle::start_run_with_stop(
+            reader,
+            vec![1],
+            0..2,
+            0.0,
+            OutputRoute::Unavailable("stopped reader reached device setup".into()),
+            stop,
+        )
+        .unwrap();
+        await_join(&mut handle);
+        assert_eq!(handle.status().phase, PlaybackPhase::Stopped);
+        assert_eq!(handle.status().copied_device_frames, 0);
+        assert_eq!(largest_read.load(Ordering::Relaxed), 64 * 1024);
     }
 
     #[test]
@@ -1898,120 +2217,134 @@ mod tests {
 
     #[test]
     fn resampled_clip_queues_and_reports_exact_device_frames() {
-        let mut samples = vec![f32::NAN; 482 * 2];
-        for frame in 1..481 {
+        const SOURCE_FRAMES: usize = 1600;
+        let mut samples = vec![f32::NAN; (SOURCE_FRAMES + 2) * 2];
+        for frame in 1..=SOURCE_FRAMES {
             samples[frame * 2 + 1] = 0.2;
         }
-        let wav = WavStream::open(Cursor::new(float_wav(2, &samples))).unwrap();
-        let mut clip = PlaybackSource::clip(wav, 1, 1..481, 0.0).unwrap();
-        clip.set_output_rate(44_100, &|| false).unwrap();
-        assert_eq!((clip.source_frames(), clip.frames()), (480, 441));
+        for (source_rate, device_rate, device_frames, tail_nanos) in [
+            (51_200, 48_000, 1500_usize, 281_250_000),
+            (48_000, 44_100, 1470_usize, 283_333_334),
+        ] {
+            let wav = WavStream::open(BufReader::with_capacity(
+                WAV_READER_BUFFER_BYTES,
+                Cursor::new(float_wav_at_rate(2, source_rate, &samples)),
+            ))
+            .unwrap();
+            let end = (SOURCE_FRAMES + 1) as u64;
+            let mut clip = PlaybackSource::clip(wav, 1, 1..end, 0.0).unwrap();
+            clip.set_output_rate(device_rate, &|| false).unwrap();
+            assert_eq!(clip.source_frames(), SOURCE_FRAMES as u64);
+            assert_eq!(clip.frames(), device_frames as u64);
 
-        let spec = PlaybackSpec {
-            channels: 1,
-            expected_frames: clip.frames(),
-            block_frames: BLOCK_FRAMES,
-            slots: POOL_SLOTS,
-            prefill_frames: PREFILL_FRAMES,
-            max_callback_frames: MAX_CALLBACK_FRAMES,
-        };
-        let (mut producer, consumer, mut control) = playback_buffer::new(spec).unwrap();
-        let _reporter = control.fault_handle().unwrap();
-        let shared = Arc::new(Shared::new(Arc::default(), None));
-        assert!(shared
-            .timing
-            .set(PlaybackTiming {
-                source_sample_rate: 48_000,
-                source_frames: 480,
-                device_sample_rate: 44_100,
-                device_frames: 441,
-            })
-            .is_ok());
-        let mut source = [0.0; BLOCK_FRAMES];
-        let mut output = [0.0; BLOCK_FRAMES];
-        for through in [256, 441] {
-            assert!(decode_and_push(
-                &mut clip,
-                &mut producer,
-                &control,
-                &shared,
-                &mut source,
-                &mut output,
-                1,
-            )
-            .unwrap());
-            assert_eq!(clip.frames_read(), through);
+            let spec = PlaybackSpec {
+                channels: 1,
+                expected_frames: clip.frames(),
+                block_frames: BLOCK_FRAMES,
+                slots: POOL_SLOTS,
+                prefill_frames: PREFILL_FRAMES,
+                max_callback_frames: MAX_CALLBACK_FRAMES,
+            };
+            let (mut producer, consumer, mut control) = playback_buffer::new(spec).unwrap();
+            let _reporter = control.fault_handle().unwrap();
+            let shared = Arc::new(Shared::new(Arc::default(), None));
+            assert!(shared
+                .timing
+                .set(PlaybackTiming {
+                    source_sample_rate: source_rate,
+                    source_frames: SOURCE_FRAMES as u64,
+                    device_sample_rate: device_rate,
+                    device_frames: device_frames as u64,
+                })
+                .is_ok());
+            let mut source = [0.0; BLOCK_FRAMES];
+            let mut output = [0.0; BLOCK_FRAMES];
+            for through in [512, 1024, device_frames] {
+                assert!(decode_and_push(
+                    &mut clip,
+                    &mut producer,
+                    &control,
+                    &shared,
+                    &mut source,
+                    &mut output,
+                    1,
+                )
+                .unwrap());
+                assert_eq!(clip.frames_read(), through as u64);
+            }
+            assert_eq!(clip.wav.frames_read(), end);
+            producer.finish().unwrap();
+            drop(producer);
+            activate_output(&mut control, &shared, || Ok(())).unwrap();
+            assert_eq!(shared.snapshot().phase, PlaybackPhase::Starting);
+
+            let mut callback = OutputCallback {
+                consumer,
+                shared: Arc::clone(&shared),
+                device_rate,
+            };
+            let info = cpal::OutputCallbackInfo::new(cpal::OutputStreamTimestamp {
+                callback: cpal::StreamInstant::new(10, 0),
+                playback: cpal::StreamInstant::new(10, 100_000_000),
+            });
+            let mut device = [9.0; 1536];
+            callback.fill(&mut device, &info);
+            assert!(device[..device_frames]
+                .iter()
+                .all(|sample| sample.is_finite()));
+            assert!(device[20..device_frames - 20]
+                .iter()
+                .all(|sample| (*sample - 0.2).abs() < 0.001));
+            assert!(device[device_frames..].iter().all(|&sample| sample == 0.0));
+            assert_eq!(
+                shared.predicted_tail_nanos.load(Ordering::Acquire),
+                tail_nanos
+            );
+            let mut playing = false;
+            note_playing(&shared, &mut playing);
+            let status = shared.snapshot();
+            assert_eq!(status.phase, PlaybackPhase::Playing);
+            assert_eq!(status.source_frames, SOURCE_FRAMES as u64);
+            assert_eq!(status.device_frames, device_frames as u64);
+            assert_eq!(status.copied_device_frames, device_frames as u64);
+            assert_eq!(
+                (status.source_sample_rate, status.device_sample_rate),
+                (source_rate, device_rate)
+            );
         }
-        assert_eq!(clip.wav.frames_read(), 481);
-        producer.finish().unwrap();
-        drop(producer);
-        activate_output(&mut control, &shared, || Ok(())).unwrap();
-        assert_eq!(shared.snapshot().phase, PlaybackPhase::Starting);
-
-        let mut callback = OutputCallback {
-            consumer,
-            shared: Arc::clone(&shared),
-            device_rate: 44_100,
-        };
-        let info = cpal::OutputCallbackInfo::new(cpal::OutputStreamTimestamp {
-            callback: cpal::StreamInstant::new(10, 0),
-            playback: cpal::StreamInstant::new(10, 100_000_000),
-        });
-        let mut device = [9.0; 512];
-        callback.fill(&mut device, &info);
-        assert!(device[..441].iter().all(|sample| sample.is_finite()));
-        assert!(device[20..420]
-            .iter()
-            .all(|sample| (*sample - 0.2).abs() < 0.001));
-        assert_eq!(device[441..], [0.0; 71]);
-        assert_eq!(
-            shared.predicted_tail_nanos.load(Ordering::Acquire),
-            260_000_000
-        );
-        let mut playing = false;
-        note_playing(&shared, &mut playing);
-        let status = shared.snapshot();
-        assert_eq!(status.phase, PlaybackPhase::Playing);
-        assert_eq!(
-            (
-                status.source_frames,
-                status.device_frames,
-                status.copied_device_frames
-            ),
-            (480, 441, 441)
-        );
-        assert_eq!(
-            (status.source_sample_rate, status.device_sample_rate),
-            (48_000, 44_100)
-        );
     }
 
     #[test]
     fn wide_clip_fills_queue_blocks_across_bounded_decoder_reads() {
         let channels = 256;
         let last_column = channels - 1;
-        let mut samples = vec![0.0; 260 * channels];
+        let frames = BLOCK_FRAMES + 4;
+        let mut samples = vec![0.0; frames * channels];
         for (frame, row) in samples.chunks_exact_mut(channels).enumerate() {
-            row[last_column] = frame as f32 / 512.0;
+            row[last_column] = frame as f32 / 1024.0;
         }
         let wav = WavStream::open(Cursor::new(float_wav(channels as u16, &samples))).unwrap();
-        let mut clip = PlaybackSource::clip(wav, last_column as u16, 3..260, 0.0).unwrap();
+        let mut clip = PlaybackSource::clip(wav, last_column as u16, 3..frames as u64, 0.0).unwrap();
         let mut source = [0.0; BLOCK_FRAMES];
         assert_eq!(
             clip.read_block(&mut source, &|| false).unwrap(),
             BLOCK_FRAMES
         );
-        assert_eq!(source[0], 3.0 / 512.0);
-        assert_eq!(source[BLOCK_FRAMES - 1], 258.0 / 512.0);
+        assert_eq!(source[0], 3.0 / 1024.0);
+        assert_eq!(source[BLOCK_FRAMES - 1], (BLOCK_FRAMES + 2) as f64 / 1024.0);
         assert_eq!(clip.read_block(&mut source, &|| false).unwrap(), 1);
-        assert_eq!(source[0], 259.0 / 512.0);
+        assert_eq!(source[0], (BLOCK_FRAMES + 3) as f64 / 1024.0);
         assert_eq!(clip.read_block(&mut source, &|| false).unwrap(), 0);
     }
 
     #[test]
     fn bounded_decode_feeds_buffer_and_stop_is_visible_without_device() {
         let mut wav = PlaybackSource::whole(
-            WavStream::open(Cursor::new(float_wav(2, &[0.25, -0.5, 0.75, -1.0]))).unwrap(),
+            WavStream::open(BufReader::with_capacity(
+                WAV_READER_BUFFER_BYTES,
+                Cursor::new(float_wav(2, &[0.25, -0.5, 0.75, -1.0])),
+            ))
+            .unwrap(),
         );
         let spec = PlaybackSpec {
             channels: 2,
