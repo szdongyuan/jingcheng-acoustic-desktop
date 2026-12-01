@@ -375,7 +375,7 @@ mod tests {
                     "allow_incomplete_recording_analysis":allow_partial,
                     "selected_channels":selected, "vibration_view_channel_index":0,
                     "channels":[{
-                        "channel_index":5, "fft_nfft":64, "stft_nfft":128, "spl_weighting":"Z",
+                        "channel_index":5, "fft_nfft":64, "stft_nfft":256, "spl_weighting":"Z",
                         "spl_average_upper_enabled":true, "spl_average_upper_limit":200.0,
                         "fft_golden_mode":"delta", "golden_sample_path":golden,
                         "golden_sample_source_channel":0, "golden_sample_start_sample":0,
