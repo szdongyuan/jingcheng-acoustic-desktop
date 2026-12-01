@@ -6,7 +6,6 @@ use std::{collections::VecDeque, ops::Range};
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::dsp::stft_hop;
 use crate::loudness::LOUDNESS_TRACE_RATE;
 
 use super::{
@@ -110,8 +109,8 @@ impl Plan {
         policy: SummaryPolicy,
     ) -> Option<Self> {
         let settings = Settings::parse(context.settings, policy)?;
-        let (size, overlap) = stft_parameters(context.settings)?;
-        let grid = FrameGrid::new(window, context.sample_rate, size, overlap)?;
+        let (size, hop) = stft_parameters(context.settings);
+        let grid = FrameGrid::new(window, context.sample_rate, size, hop)?;
         if grid.count > MAX_SCORE_CENTERS {
             return None;
         }
@@ -153,9 +152,8 @@ struct FrameGrid {
 }
 
 impl FrameGrid {
-    fn new(window: Range<u64>, sample_rate: u32, size: usize, overlap: f64) -> Option<Self> {
-        if sample_rate == 0 || !(1..=MAX_FFT_SIZE).contains(&size) || !(0.0..1.0).contains(&overlap)
-        {
+    fn new(window: Range<u64>, sample_rate: u32, size: usize, hop: usize) -> Option<Self> {
+        if sample_rate == 0 || !(1..=MAX_FFT_SIZE).contains(&size) || !(1..=size).contains(&hop) {
             return None;
         }
         let frames = usize::try_from(window.end.checked_sub(window.start)?).ok()?;
@@ -163,7 +161,6 @@ impl FrameGrid {
             return None;
         }
         let rate = f64::from(sample_rate);
-        let hop = stft_hop(size, overlap);
         Some(Self {
             origin: window.start as f64 / rate,
             rate,
@@ -205,9 +202,8 @@ impl ArchiveMinimum {
         else {
             return Ok(None); // This metric was explicitly disabled.
         };
-        let (size, overlap) =
-            stft_parameters(context.settings).ok_or("历史 STFT 点数或重叠设置无效")?;
-        let grid = FrameGrid::new(window, context.sample_rate, size, overlap)
+        let (size, hop) = stft_parameters(context.settings);
+        let grid = FrameGrid::new(window, context.sample_rate, size, hop)
             .ok_or("历史分析范围内没有完整的 STFT 窗口")?;
         if grid.count > MAX_SCORE_CENTERS {
             return Err("历史 STFT 评分超过 200 万个窗口中心的计算容量");
@@ -676,16 +672,16 @@ mod tests {
 
     #[test]
     fn frame_centers_match_full_scipy_windows_and_keep_odd_half_frames() {
-        let grid = FrameGrid::new(10..27, 2_000, 5, 0.4).unwrap();
+        let grid = FrameGrid::new(10..27, 2_000, 5, 3).unwrap();
         let actual = grid.centers();
         let expected = [12.5, 15.5, 18.5, 21.5, 24.5];
         assert_eq!(actual.len(), expected.len());
         for (actual, expected) in actual.zip(expected) {
             near(actual, expected / 2_000.0);
         }
-        assert!(FrameGrid::new(10..14, 2_000, 5, 0.4).is_none());
-        assert!(FrameGrid::new(10..27, 2_000, 5, 1.0).is_none());
-        assert!(FrameGrid::new(10..27, 0, 5, 0.4).is_none());
+        assert!(FrameGrid::new(10..14, 2_000, 5, 3).is_none());
+        assert!(FrameGrid::new(10..27, 2_000, 5, 0).is_none());
+        assert!(FrameGrid::new(10..27, 0, 5, 3).is_none());
     }
 
     #[test]
@@ -694,7 +690,7 @@ mod tests {
         // tone and this supplied 150 Hz trace. The fixture retains the legacy
         // absolute origin (137/2000 s) and tests both active reference knobs.
         let origin = 137.0 / 2_000.0;
-        let grid = FrameGrid::new(137..1317, 2_000, 400, 0.625).unwrap();
+        let grid = FrameGrid::new(137..1317, 2_000, 400, 150).unwrap();
         let trace: Vec<_> = (0..89)
             .map(|index| {
                 (
@@ -756,7 +752,7 @@ mod tests {
             let references =
                 Settings::parse(Some(&config), SummaryPolicy::HistoricalMinimum).unwrap();
             let mut streamed = ArchiveMinimum::from_grid(
-                FrameGrid::new(137..1317, 2_000, 400, 0.625).unwrap(),
+                FrameGrid::new(137..1317, 2_000, 400, 150).unwrap(),
                 references,
             );
             for &(time, sone) in &trace {
@@ -770,10 +766,10 @@ mod tests {
 
     #[test]
     fn archived_overlap_stream_agrees_with_batch_at_edges_and_sparse_centers() {
-        for (rate, frames, size, overlap) in [
-            (44_100_u32, 6183..8428, 17, 0.875),
-            (2_000, 137..5237, 825, 0.0),
-            (48_000, 382..52427, 98, 0.5),
+        for (rate, frames, size, hop) in [
+            (44_100_u32, 6183..8428, 17, 3),
+            (2_000, 137..5237, 825, 825),
+            (48_000, 382..52427, 98, 49),
         ] {
             let frame_to_tick =
                 |frame: u64| (frame * u64::from(LOUDNESS_TRACE_RATE)).div_ceil(u64::from(rate));
@@ -786,7 +782,7 @@ mod tests {
                 })
                 .collect();
             let batch = compute(
-                FrameGrid::new(frames.clone(), rate, size, overlap)
+                FrameGrid::new(frames.clone(), rate, size, hop)
                     .unwrap()
                     .centers(),
                 &trace,
@@ -797,7 +793,7 @@ mod tests {
             .unwrap()
             .unwrap();
             let mut streamed = ArchiveMinimum::from_grid(
-                FrameGrid::new(frames, rate, size, overlap).unwrap(),
+                FrameGrid::new(frames, rate, size, hop).unwrap(),
                 Settings::parse(None, SummaryPolicy::HistoricalMinimum).unwrap(),
             );
             for (time, sone) in trace {
@@ -842,10 +838,11 @@ mod tests {
     #[test]
     fn archived_dense_grid_yields_between_observations_after_pcm_budget_is_crossed() {
         let frames = 0..(FORMER_PCM_LIMIT as u64 + 250_000);
-        let settings = json!({"stft_nfft":11,"stft_overlap":0.82});
-        let mut streamed = ArchiveMinimum::new(&archive_context(48_000, Some(&settings)), frames)
-            .unwrap()
-            .unwrap();
+        // Drive the scorer directly with a denser grid than channel config allows.
+        let mut streamed = ArchiveMinimum::from_grid(
+            FrameGrid::new(frames, 48_000, 11, 2).unwrap(),
+            Settings::parse(None, SummaryPolicy::HistoricalMinimum).unwrap(),
+        );
         let tick = 43 * LOUDNESS_TRACE_RATE;
         for index in 0..tick {
             streamed
@@ -868,8 +865,8 @@ mod tests {
 
     #[test]
     fn archived_grid_distinguishes_disabled_capacity_and_invalid_sone_sequence() {
-        let dense = json!({"stft_nfft":11,"stft_overlap":0.95});
-        let too_many = 0..MAX_SCORE_CENTERS as u64 + 1024;
+        let dense = json!({"stft_win_length":256,"stft_hop":64});
+        let too_many = 0..MAX_SCORE_CENTERS as u64 * 64 + 256;
         assert!(
             ArchiveMinimum::new(&archive_context(48_000, Some(&dense)), too_many)
                 .err()
@@ -898,7 +895,7 @@ mod tests {
     fn configured_long_window_summaries_use_native_centers_independently_of_plot_reduction() {
         let frames = 173..(173 + 48_000 * 45);
         assert!(frames.end - frames.start > FORMER_PCM_LIMIT as u64);
-        let grid = FrameGrid::new(frames.clone(), 48_000, 1024, 0.875).unwrap();
+        let grid = FrameGrid::new(frames.clone(), 48_000, 1024, 128).unwrap();
         let trace: Vec<_> = (1..(45 * LOUDNESS_TRACE_RATE + 1))
             .map(|tick| {
                 let sone = if tick < 43 * LOUDNESS_TRACE_RATE {
@@ -954,10 +951,10 @@ mod tests {
             assert_eq!(reduced.summary_score, expected);
             assert!(reduced.scores.len() < result.scores.len());
         }
-        let dense = json!({"stft_nfft":8,"stft_overlap":0.875});
+        let dense = json!({"stft_win_length":256,"stft_hop":64});
         assert!(Plan::new(
             &archive_context(48_000, Some(&dense)),
-            frames,
+            frames.start..frames.start + MAX_SCORE_CENTERS as u64 * 64 + 256,
             SummaryPolicy::Configured
         )
         .is_none());
@@ -1060,7 +1057,7 @@ mod tests {
 
     #[test]
     fn score_projection_never_changes_the_full_percentile_and_long_work_yields() {
-        let grid = FrameGrid::new(120..192_000, 48_000, 256, 0.995).unwrap();
+        let grid = FrameGrid::new(120..192_000, 48_000, 256, 2).unwrap();
         let trace: Vec<_> = (0..600)
             .map(|index| {
                 (
@@ -1069,7 +1066,7 @@ mod tests {
                 )
             })
             .collect();
-        let full_grid = FrameGrid::new(120..24_000, 48_000, 256, 0.98).unwrap();
+        let full_grid = FrameGrid::new(120..24_000, 48_000, 256, 6).unwrap();
         let full = compute(
             full_grid.centers(),
             &trace,

@@ -1002,8 +1002,8 @@ fn row(
     })
 }
 
-fn parse_run_current_trace(raw: Option<&str>, measured_window: [f64; 2], stft_lanes: usize) -> Option<Value> {
-    if stft_lanes == 0 {
+fn parse_run_current_trace(raw: Option<&str>, measured_window: [f64; 2], measured_lanes: usize) -> Option<Value> {
+    if measured_lanes == 0 {
         return None;
     }
     let raw = raw?;
@@ -1041,8 +1041,8 @@ fn parse_run_current_trace(raw: Option<&str>, measured_window: [f64; 2], stft_la
     let average = (scaled_sum / samples.len() as f64) * scale;
 
     // Reserve both endpoints and up to two extrema per chronological bucket.
-    // At most 256 STFT lanes can be emitted, so each lane has room for both.
-    let budget = (2048 / stft_lanes).min(256);
+    // At most 256 measured lanes can be emitted, so each lane has room for both.
+    let budget = (2048 / measured_lanes).min(256);
     let selected = if samples.len() <= budget {
         samples
     } else {
@@ -1075,9 +1075,8 @@ fn parse_run_current_trace(raw: Option<&str>, measured_window: [f64; 2], stft_la
 }
 
 fn attach_run_current_trace(charts: &mut Map<String, Value>, raw: Option<&str>, measured_window: [f64; 2]) {
-    let stft_lanes = charts.values().filter(|chart| chart.get("stft").is_some()).count();
-    if let Some(trace) = parse_run_current_trace(raw, measured_window, stft_lanes) {
-        for chart in charts.values_mut().filter(|chart| chart.get("stft").is_some()) {
+    if let Some(trace) = parse_run_current_trace(raw, measured_window, charts.len()) {
+        for chart in charts.values_mut() {
             chart["current_trace"] = trace.clone();
         }
     }
@@ -1089,6 +1088,7 @@ fn chart_payload(lane: &Lane<'_>, measured_window: [f64; 2]) -> Map<String, Valu
     if let Some(spl) = &channel.spl_trace {
         result.insert("spl".into(), json!({
             "times_sec": spl.times_sec, "values_db": spl.levels_db, "x_axis_range_sec": measured_window,
+            "leq_db": channel.spl_leq_db, "peak_db": channel.spl_max_db,
             "lower_limit_db": chart_bound(lane.settings, "spl_lower"),
             "upper_limit_db": chart_bound(lane.settings, "spl_upper"),
         }));
@@ -1098,13 +1098,30 @@ fn chart_payload(lane: &Lane<'_>, measured_window: [f64; 2]) -> Map<String, Valu
             "loudness".into(),
             json!({
                 "times_sec": loudness.times_sec, "values": loudness.values, "unit": loudness.unit,
+                "average": loudness.average, "peak": loudness.max,
                 "x_axis_range_sec": measured_window,
                 "lower_limit": chart_bound(lane.settings, "loudness_lower"),
                 "upper_limit": chart_bound(lane.settings, "loudness_upper"),
             }),
         );
     }
-    if let Some(steady) = &channel.steady_segment {
+    let steady = channel.steady_segment.as_ref();
+    for key in ["spl", "loudness"] {
+        if let Some(chart) = result.get_mut(key) {
+            chart["steady_status"] = json!(steady.map_or(SteadySegmentStatus::Disabled, |s| s.status));
+            chart["aggregation_mode"] = json!(steady.map(|s| s.aggregation_mode));
+            chart["failure_reason"] = json!(steady.and_then(|s| s.failure_reason.as_deref()));
+            for (index, segment) in [(3, steady.and_then(|s| s.segment3.as_ref())),
+                                     (4, steady.and_then(|s| s.segment4.as_ref()))] {
+                if key == "spl" {
+                    chart[format!("segment{index}_leq_db")] = json!(segment.and_then(|s| s.spl_leq_db));
+                } else {
+                    chart[format!("segment{index}_average")] = json!(segment.and_then(|s| s.loudness_average));
+                }
+            }
+        }
+    }
+    if let Some(steady) = steady {
         let separate =
             steady.enabled && steady.aggregation_mode == AggregationMode::SeparateSegments;
         for key in ["spl", "loudness"] {
@@ -1368,7 +1385,7 @@ mod tests {
     }
 
     #[test]
-    fn current_is_attached_only_to_stft_lanes_and_combined_artifact_can_be_published() {
+    fn current_is_attached_without_display_stft_and_combined_artifact_can_be_published() {
         let envelope = envelope();
         let mut analysis = measure(&envelope);
         let mut projected = project(&analysis, CONFIG_ID, &envelope, DURATION).unwrap().unwrap();
@@ -1383,10 +1400,9 @@ mod tests {
         let raw = json!({"schema":"run-current-trace/v1","unit":"mA","samples":samples}).to_string();
         let stft_only = json!({"stft": sound["stft"]});
         *charts = (0..256).map(|lane| (lane.to_string(), stft_only.clone())).collect();
-        charts.insert("3".into(), sound);
-        charts.insert("non-stft".into(), non_stft.clone());
+        charts.insert("3".into(), non_stft);
         attach_run_current_trace(charts, Some(&raw), [0.02, 0.23]);
-        assert_eq!(charts["non-stft"], non_stft);
+        assert!(charts["3"].get("stft").is_none());
         let mut total = 0;
         for lane in 0..256 {
             let trace = &charts[&lane.to_string()]["current_trace"];
@@ -1400,7 +1416,16 @@ mod tests {
         let baseline = project(&analysis, CONFIG_ID, &envelope, DURATION).unwrap().unwrap();
         let no_stft = project_result(&analysis, CONFIG_ID, &envelope, DURATION, None, None, Some(&raw))
             .unwrap().unwrap();
-        assert_eq!(no_stft.result, baseline.result);
+        for channel in ["1", "3"] {
+            let chart = &no_stft.result["chart_payload"][channel];
+            assert!(chart.get("stft").is_none());
+            assert_eq!(chart["current_trace"]["unit"], "mA");
+        }
+        let mut without_trace = no_stft.result.clone();
+        for chart in without_trace["chart_payload"].as_object_mut().unwrap().values_mut() {
+            chart.as_object_mut().unwrap().remove("current_trace");
+        }
+        assert_eq!(without_trace, baseline.result);
         assert_eq!(no_stft.judgment, baseline.judgment);
         assert_eq!(projected.judgment, "PASS");
         let directory = tempfile::tempdir().unwrap();
@@ -1444,6 +1469,13 @@ mod tests {
         assert_eq!(result["review"]["workorder"]["sn"], "capture-17");
 
         let acoustic = &result["chart_payload"]["3"];
+        let loudness = sound.loudness.as_ref().unwrap();
+        assert_eq!(acoustic["spl"]["leq_db"], json!(sound.spl_leq_db));
+        assert_eq!(acoustic["spl"]["peak_db"], json!(sound.spl_max_db));
+        assert_eq!(acoustic["loudness"]["average"], json!(loudness.average_sone));
+        assert_eq!(acoustic["loudness"]["peak"], json!(loudness.max_sone));
+        assert_eq!(acoustic["spl"]["steady_status"], "disabled");
+        assert_eq!(acoustic["loudness"]["steady_status"], "disabled");
         assert_eq!(acoustic["fft"]["x_axis_scale"], "log");
         assert!(acoustic["fft"]["frequencies_hz"]
             .as_array()
@@ -1686,6 +1718,22 @@ mod tests {
                 let (analysis, projected) = project_steady_pair([failed == 0, failed == 1], true, mode);
                 let summary = &projected.result["summary_payload"];
                 let checks = &projected.result["judgment_payload"]["checks"];
+                for channel in &analysis.channels {
+                    let chart = &projected.result["chart_payload"][channel.source_channel.to_string()];
+                    let steady = channel.steady_segment.as_ref().unwrap();
+                    let spl = &chart["spl"];
+                    let loudness = &chart["loudness"];
+                    for metric in [spl, loudness] {
+                        assert_eq!(metric["steady_status"], json!(steady.status));
+                        assert_eq!(metric["aggregation_mode"], json!(mode));
+                        assert_eq!(metric["failure_reason"], json!(steady.failure_reason));
+                    }
+                    assert_eq!(spl["leq_db"], json!(channel.spl_leq_db));
+                    assert_eq!(spl["segment3_leq_db"], json!(steady.segment3.as_ref().and_then(|s| s.spl_leq_db)));
+                    assert_eq!(spl["segment4_leq_db"], json!(steady.segment4.as_ref().and_then(|s| s.spl_leq_db)));
+                    assert_eq!(loudness["segment3_average"], json!(steady.segment3.as_ref().and_then(|s| s.loudness_average)));
+                    assert_eq!(loudness["segment4_average"], json!(steady.segment4.as_ref().and_then(|s| s.loudness_average)));
+                }
                 assert_eq!(projected.judgment, "FAIL");
                 assert_eq!(summary["steady_segment_failures"], json!([{
                     "channel_label": format!("CH{}", failed + 1),

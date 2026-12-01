@@ -13,10 +13,10 @@ use super::overview::{self, OverviewLane};
 use super::pressure::{Energy, SplBlocks};
 use super::{
     acoustic_weighting, check_cancelled, fft_size, fft_weighting, finish_channel, loudness_input,
-    project_pressure_trace, spl_time_constant, stft_color_scale, stft_hop, stft_parameters,
-    weighted_leq, AnalysisError, ChannelAnalysis, ChannelContext, ChannelRole, DspEngine,
-    JudgmentCheck, MeasuredChannel, SegmentSelection, VibrationPayload, WavStream, WaveformPoint,
-    SPL_POINTS, STFT_TIME_BINS, WAVEFORM_POINTS,
+    project_pressure_trace, spl_time_constant, stft_color_scale, stft_parameters, weighted_leq,
+    AnalysisError, ChannelAnalysis, ChannelContext, ChannelRole, DspEngine, JudgmentCheck,
+    MeasuredChannel, SegmentSelection, VibrationPayload, WavStream, WaveformPoint, SPL_POINTS,
+    STFT_TIME_BINS, WAVEFORM_POINTS,
 };
 
 // One octave calculation retains the lane plus a reflected FFT-independent
@@ -180,6 +180,7 @@ pub(super) fn analyze(
     context: ChannelContext<'_>,
     loudness_budget: &mut loudness_input::ScanBudget,
     load_reference: impl FnOnce(&serde_json::Value) -> Result<Vec<f64>, AnalysisError>,
+    include_display_stft: bool,
     cancelled: &impl Fn() -> bool,
 ) -> Result<(ChannelAnalysis, Vec<JudgmentCheck>), AnalysisError> {
     let bank = OctaveFilterBank::new(f64::from(context.sample_rate)).ok();
@@ -200,6 +201,7 @@ pub(super) fn analyze(
         &selection,
         dsp,
         bank.as_ref(),
+        include_display_stft,
         cancelled,
     )?;
     measurements.selection = selection;
@@ -313,6 +315,7 @@ fn measure(
     selection: &SegmentSelection,
     dsp: &mut DspEngine,
     octave_bank: Option<&OctaveFilterBank>,
+    include_display_stft: bool,
     cancelled: &impl Fn() -> bool,
 ) -> Result<MeasuredChannel, AnalysisError> {
     let mut measured = MeasuredChannel::default();
@@ -508,7 +511,9 @@ fn measure(
         )?;
     }
     drop(full_window);
-    measured.stft = stft(wav, column, window, context, gain, warnings, cancelled)?;
+    if include_display_stft {
+        measured.stft = stft(wav, column, window, context, gain, warnings, cancelled)?;
+    }
     check_cancelled(cancelled)?;
     Ok(measured)
 }
@@ -546,14 +551,11 @@ fn stft(
     warnings: &mut Vec<String>,
     cancelled: &impl Fn() -> bool,
 ) -> Result<Option<super::TimeFrequencySeries>, AnalysisError> {
-    let Some((size, overlap)) = stft_parameters(context.settings) else {
-        warnings.push("时频图参数无效".into());
-        return Ok(None);
-    };
+    let (size, hop) = stft_parameters(context.settings);
     let lane = OverviewLane {
         wav_channel: column,
         size,
-        hop: stft_hop(size, overlap),
+        hop,
         gain,
         color_scale_db: stft_color_scale(context.settings),
     };

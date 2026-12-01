@@ -14,7 +14,7 @@ use jingchen_backend::config_read::{
 use jingchen_backend::config_timing::window_fits;
 use jingchen_backend::fault_type_codec;
 use jingchen_backend::golden_assets::GoldenBinding;
-use jingchen_backend::legacy_channel::normalize_channel;
+use jingchen_backend::legacy_channel::{derive_stft_win_hop, normalize_channel};
 use jingchen_backend::legacy_config::{normalize_config, CAPTURE_HIGHPASS_20HZ_COLUMN};
 use jingchen_backend::record_analysis::golden_frame_options;
 use rusqlite::{
@@ -250,12 +250,41 @@ pub(crate) fn apply<P>(
             "selected_channels",
         ],
     )?;
-    let channel_table = Table::load(
+    let mut channel_table = Table::load(
         &tx,
         CHANNEL,
         "channel_config_id",
         &["config_id", "channel_index"],
     )?;
+    let stft_columns = ["stft_win_length", "stft_hop"];
+    // Preserve a legacy schema when every imported pair can be reconstructed
+    // from the compatibility fields that actually survive the write.
+    if stft_columns
+        .iter()
+        .any(|name| !channel_table.columns.contains(*name))
+        && prepared.channels.values().any(|channel| {
+            let stored = |name| {
+                channel
+                    .get(name)
+                    .filter(|_| channel_table.columns.contains(name))
+            };
+            let (size, hop) = derive_stft_win_hop(
+                stored("stft_nfft").and_then(Value::as_u64),
+                stored("stft_overlap").and_then(Value::as_f64),
+            );
+            channel["stft_win_length"].as_u64() != Some(size as u64)
+                || channel["stft_hop"].as_u64() != Some(hop as u64)
+        })
+    {
+        for name in stft_columns {
+            if channel_table.columns.insert(name.into()) {
+                tx.execute_batch(&format!(
+                    "ALTER TABLE main.{CHANNEL} ADD COLUMN {name} INTEGER"
+                ))
+                .map_err(db_error)?;
+            }
+        }
+    }
     let binding_table = Table::load(
         &tx,
         AI_BINDING,
@@ -329,6 +358,13 @@ pub(crate) fn apply<P>(
                 prepared.warnings.push(format!(
                     "通道 {index} 未包含黄金样本，已清除关联和叠加曲线。"
                 ));
+            }
+        }
+        // Omit only derived fields that the legacy columns can reconstruct.
+        // The table writer must still reject missing nondefault legacy fields.
+        for name in stft_columns {
+            if !channel_table.columns.contains(name) {
+                channel.remove(name);
             }
         }
         channel_table.write(
@@ -1641,6 +1677,144 @@ mod tests {
         assert_eq!(saved["config"]["output_device_name"], "Playback Output");
         assert_eq!(saved["config"]["output_device_samplerate"], 44100.0);
         assert!(saved["config"].get("output_endpoint").is_none());
+    }
+
+    fn import_stft_package(conn: &mut Connection, settings: Value) -> Result<ImportResult> {
+        use jingchen_backend::config_package_export::write_config_only_package;
+        use std::io::Cursor;
+
+        let mut source = archive();
+        source["channels"][1]
+            .as_object_mut()
+            .unwrap()
+            .extend(object(settings).unwrap());
+        let mut output = Cursor::new(Vec::new());
+        let ai = serde_json::from_value(binding()).unwrap();
+        write_config_only_package(&mut output, &source, &ai, "2026-11-20T00:00:00Z", &|| false)
+            .unwrap();
+        output.set_position(0);
+        let package = read_config_package(output, &|| false).unwrap();
+        let ai = serde_json::to_value(&package.ai_binding).unwrap();
+        let preview = inspect(conn, &package.config, &ai)?;
+        apply(
+            conn,
+            &package.config,
+            &ai,
+            &preview.revision,
+            ConfigAction::Create,
+            AiAction::Reuse,
+            None,
+            no_golden,
+        )
+    }
+
+    fn stft_legacy_fixture() -> Connection {
+        let conn = fixture();
+        conn.execute_batch(
+            "ALTER TABLE channel_config_table ADD COLUMN stft_nfft INTEGER;
+             ALTER TABLE channel_config_table ADD COLUMN stft_overlap REAL;",
+        )
+        .unwrap();
+        conn
+    }
+
+    #[test]
+    fn legacy_stft_package_imports_losslessly_without_adding_columns() {
+        let mut conn = stft_legacy_fixture();
+        import_stft_package(&mut conn, json!({"stft_nfft":2048,"stft_overlap":0.75})).unwrap();
+        let raw = get_config(&conn, 1).unwrap();
+        let normalized = normalize_config(&raw, Some(0)).unwrap();
+        let channel = normalized["channels"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|channel| channel["channel_index"] == 0)
+            .unwrap();
+        assert_eq!(channel["stft_win_length"], 2048);
+        assert_eq!(channel["stft_hop"], 512);
+        assert_eq!(channel["stft_nfft"], 2048);
+        assert_eq!(channel["stft_overlap"], 0.75);
+        for row in raw["channels"].as_array().unwrap() {
+            assert!(row.get("stft_win_length").is_none());
+            assert!(row.get("stft_hop").is_none());
+        }
+    }
+
+    #[test]
+    fn stft_package_adds_columns_for_custom_hops_in_legacy_schemas() {
+        for has_win_length in [false, true] {
+            let mut conn = stft_legacy_fixture();
+            if has_win_length {
+                conn.execute_batch(
+                    "ALTER TABLE channel_config_table ADD COLUMN stft_win_length INTEGER",
+                )
+                .unwrap();
+            }
+            import_stft_package(&mut conn, json!({"stft_win_length":1024,"stft_hop":300})).unwrap();
+            let raw = get_config(&conn, 1).unwrap();
+            let channel = raw["channels"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|channel| channel["channel_index"] == 0)
+                .unwrap();
+            assert_eq!(channel["stft_win_length"], 1024);
+            assert_eq!(channel["stft_hop"], 300);
+        }
+    }
+
+    #[test]
+    fn import_rejects_missing_columns_for_nondefault_legacy_stft_settings() {
+        for (column, schema) in [
+            (
+                "stft_overlap",
+                "ALTER TABLE channel_config_table ADD COLUMN stft_nfft INTEGER",
+            ),
+            (
+                "stft_nfft",
+                "ALTER TABLE channel_config_table ADD COLUMN stft_overlap REAL",
+            ),
+        ] {
+            let mut conn = fixture();
+            conn.execute_batch(schema).unwrap();
+            let result =
+                import_stft_package(&mut conn, json!({"stft_nfft":2048,"stft_overlap":0.75}));
+            let error = result.expect_err("must not discard a nondefault legacy STFT setting");
+            assert_eq!(error.0, "INVALID_SCHEMA");
+            assert!(error.1.contains(column));
+            assert_stft_import_rolled_back(&conn);
+        }
+    }
+
+    #[test]
+    fn failed_stft_package_import_rolls_back_lazy_columns_and_rows() {
+        let mut conn = stft_legacy_fixture();
+        conn.execute_batch(
+            "CREATE TRIGGER fail_second_channel BEFORE INSERT ON channel_config_table
+            WHEN NEW.channel_index = 1 BEGIN SELECT RAISE(ABORT, 'fixture rejected channel'); END;",
+        )
+        .unwrap();
+        let error = import_stft_package(&mut conn, json!({"stft_win_length":1024,"stft_hop":300}))
+            .unwrap_err();
+        assert_eq!(error.0, "DATABASE_ERROR");
+        assert!(error.1.contains("fixture rejected channel"));
+        assert_stft_import_rolled_back(&conn);
+    }
+
+    fn assert_stft_import_rolled_back(conn: &Connection) {
+        let stft_columns: i64 = conn.query_row(
+            "SELECT count(*) FROM pragma_table_info('channel_config_table') WHERE name IN ('stft_win_length', 'stft_hop')",
+            [], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(stft_columns, 0);
+        for table in [CONFIG, CHANNEL, AI_BINDING] {
+            let count: i64 = conn
+                .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            assert_eq!(count, 0, "{table}");
+        }
     }
 
     #[test]

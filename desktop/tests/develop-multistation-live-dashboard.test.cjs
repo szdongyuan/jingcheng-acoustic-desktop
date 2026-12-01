@@ -515,7 +515,8 @@ test('timeRangeSec draws outlying current points but leaves STFT bin bounds unst
     background = fills().find(fill => fill.color === '#f0f6f7');
     const point = fills().find(fill => fill.color === '#ffaf45');
     assert.ok(point, '5 ms point must draw on canvas');
-    assert.ok(Math.abs(point.x + 1.5 - (background.x + background.w * .005 / .05)) < 1e-7);
+    assert.equal(point.w, 2);
+    assert.ok(Math.abs(point.x + point.w / 2 - (background.x + background.w * .005 / .05)) < 1e-7);
     assert.equal(heat()[0].x, Math.floor(background.x + background.w * .021 / .05));
     assert.equal(heat()[1].x + heat()[1].w, Math.ceil(background.x + background.w * .041 / .05));
     await render(h(AnalysisHeatmap, props));

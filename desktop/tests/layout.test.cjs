@@ -8669,14 +8669,14 @@ test('STFT editor validates enabled fixed bounds and patches only edited values'
     const dialog = document.querySelector('.channel-metrics-modal');
     const save = goldenButton(dialog, '保存');
     const type = (label, value) => setMetricsField(dialog, window, label, value);
-    assert.equal(metricsField(dialog, 'STFT 点数').value, '1024');
+    assert.equal(metricsField(dialog, 'STFT 窗长（win_length）').value, '1024');
     assert.equal(metricsField(dialog, 'STFT 评分分位数（%）').disabled, true);
     assert.equal(metricsField(dialog, 'STFT 响度变化参考值（sone）').value, '');
-    await type('STFT 点数', '8192');
-    await type('STFT 重叠率', '1');
+    await type('STFT 窗长（win_length）', '4096');
+    await type('STFT 步长（hop）', '4097');
     assert.equal(save.disabled, true);
-    assert.match(dialog.textContent, /STFT 重叠率须大于等于 0 且小于 1/);
-    await type('STFT 重叠率', '0.875');
+    assert.match(dialog.textContent, /STFT 步长须为 64–4096 之间的整数/);
+    await type('STFT 步长（hop）', '1024');
     await type('STFT 色阶上限（dB）', '-140');
     assert.equal(save.disabled, false);
     await React.act(async () => dialog.querySelector('[name="stft_color_scale_enabled"]').click());
@@ -8689,7 +8689,7 @@ test('STFT editor validates enabled fixed bounds and patches only edited values'
     assert.equal(save.disabled, false);
     await React.act(async () => save.click());
     assert.deepEqual(writes, [{ config_id: '7', channel_index: 0, revision: 'metric-channel-0', settings: {
-      stft_nfft: 8192, stft_overlap: 0.875, stft_color_scale_enabled: true, stft_color_scale_max_db: -2,
+      stft_win_length: 4096, stft_hop: 1024, stft_color_scale_enabled: true, stft_color_scale_max_db: -2,
       stft_score_summary_mode: 'percentile', stft_score_percentile: 25, stft_score_modulation_reference: 0.2,
     } }]);
   });
@@ -9864,6 +9864,10 @@ test('develop App preserves 3-panel layout, live preview, history cache and auto
         manual_judgment_revision: null,
         latest_successful_attempt_id: params.run_id === 'run-old' ? 'att-old' : `att-${params.run_id}`,
       };
+    }
+    if (method === 'runs.historical_stft') {
+      return params.cancel ? { status: 'cancelled' } : { status: 'audio_missing', run_id: params.run_id,
+        attempt_id: params.expected.latest_successful_attempt_id, source_channel: params.source_channel };
     }
     if (method === 'config.list') {
       return { configs: [{ config_id: 42, config_id_exact: '42', config_name: '三图配置', record_duration: 1, analysis_duration: 0.8, analysis_window_offset_ms: 0, allow_incomplete_recording_analysis: 0 }], total: 1, page: 1, page_size: 50 };

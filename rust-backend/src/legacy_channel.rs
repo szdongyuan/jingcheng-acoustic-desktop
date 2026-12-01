@@ -10,6 +10,51 @@ use serde_json::{json, Map, Number, Value};
 
 use crate::steady_segment::{self, CONFIG_COLUMN, CONFIG_KEY};
 
+pub const VALID_STFT_WIN_LENGTHS: [usize; 5] = [256, 512, 1024, 2048, 4096];
+pub const DEFAULT_STFT_WIN_LENGTH: usize = 1024;
+pub const MIN_STFT_HOP: usize = 64;
+pub const DEFAULT_SPL_TIME_CONSTANT: f64 = 0.035;
+
+pub fn derive_stft_win_hop(nfft: Option<u64>, overlap: Option<f64>) -> (usize, usize) {
+    let size = legacy_stft_size(nfft);
+    (size, hop_from_overlap(size, overlap))
+}
+
+fn legacy_stft_size(nfft: Option<u64>) -> usize {
+    if nfft == Some(8192) {
+        return 4096;
+    }
+    nfft.and_then(|size| usize::try_from(size).ok())
+        .filter(|size| VALID_STFT_WIN_LENGTHS.contains(size))
+        .unwrap_or(DEFAULT_STFT_WIN_LENGTH)
+}
+
+fn hop_from_overlap(size: usize, overlap: Option<f64>) -> usize {
+    let overlap = overlap
+        .filter(|value| (0.0..1.0).contains(value))
+        .unwrap_or(0.5);
+    ((size as f64 * (1.0 - overlap)).round() as usize).clamp(MIN_STFT_HOP, size)
+}
+
+/// Resolve the canonical STFT geometry without changing compatibility fields.
+pub fn resolve_stft_win_hop(row: &Map<String, Value>) -> (usize, usize) {
+    let integer = |key| {
+        row.get(key)?
+            .as_u64()
+            .and_then(|value| usize::try_from(value).ok())
+    };
+    let overlap = row
+        .get("stft_overlap")
+        .and_then(|value| float_value(value).ok().flatten());
+    let size = integer("stft_win_length")
+        .filter(|size| VALID_STFT_WIN_LENGTHS.contains(size))
+        .unwrap_or_else(|| legacy_stft_size(row.get("stft_nfft").and_then(Value::as_u64)));
+    let hop = integer("stft_hop")
+        .filter(|hop| (MIN_STFT_HOP..=size).contains(hop))
+        .unwrap_or_else(|| hop_from_overlap(size, overlap));
+    (size, hop)
+}
+
 fn unwrap_sqlite(value: &Value) -> Result<Value, &'static str> {
     if let Some(object) = value.as_object() {
         if object.len() == 1 {
@@ -522,10 +567,10 @@ pub fn normalize_channel(row: &Map<String, Value>) -> Result<Value, &'static str
     let mut output = Map::new();
     for (key, default) in [
         ("channel_index", Value::Null),
-        ("stft_nfft", json!(1024)),
+        ("stft_nfft", json!(DEFAULT_STFT_WIN_LENGTH)),
         ("stft_overlap", json!(0.5)),
         ("spl_weighting", json!("A")),
-        ("spl_time_constant", json!(0.125)),
+        ("spl_time_constant", json!(DEFAULT_SPL_TIME_CONSTANT)),
         ("spl_upper_limit", json!(85.0)),
         ("spl_lower_limit", json!(40.0)),
         ("oct_weighting", json!("A")),
@@ -541,6 +586,9 @@ pub fn normalize_channel(row: &Map<String, Value>) -> Result<Value, &'static str
         }
         output.insert(key.into(), value);
     }
+    let (win_length, hop) = resolve_stft_win_hop(row);
+    output.insert("stft_win_length".into(), json!(win_length));
+    output.insert("stft_hop".into(), json!(hop));
     let fft_nfft = peewee_integer(field(row, "fft_nfft", json!(4096))?)?;
     output.insert(
         "fft_nfft".into(),
@@ -750,6 +798,42 @@ mod tests {
     }
 
     #[test]
+    fn resolves_stft_and_preserves_explicit_spl_settings() {
+        for (row, win_length, hop, spl) in [
+            (json!({}), 1024, 512, json!(0.035)),
+            (
+                json!({"stft_nfft":2048,"stft_overlap":0.75,"spl_time_constant":null}),
+                2048,
+                512,
+                Value::Null,
+            ),
+            (
+                json!({"stft_nfft":8192,"stft_overlap":0.999,"spl_time_constant":0.125}),
+                4096,
+                64,
+                json!(0.125),
+            ),
+            (
+                json!({"stft_win_length":512,"stft_hop":511,"stft_nfft":8192}),
+                512,
+                511,
+                json!(0.035),
+            ),
+            (
+                json!({"stft_win_length":512.0,"stft_hop":128.5,"stft_nfft":513,"stft_overlap":1.0}),
+                1024,
+                512,
+                json!(0.035),
+            ),
+        ] {
+            let normalized = normalize_channel(row.as_object().unwrap()).unwrap();
+            assert_eq!(normalized["stft_win_length"], win_length, "{row}");
+            assert_eq!(normalized["stft_hop"], hop, "{row}");
+            assert_eq!(normalized["spl_time_constant"], spl, "{row}");
+        }
+    }
+
+    #[test]
     fn channel_fields_match_real_legacy_peewee_loader() {
         let cases: Value = serde_json::from_str(include_str!(
             "../tests/fixtures/legacy_channel_reference.json"
@@ -757,7 +841,12 @@ mod tests {
         .unwrap();
         for case in cases.as_array().unwrap() {
             let actual = normalize_channel(case["row"].as_object().unwrap()).unwrap();
-            assert_eq!(actual, case["expected"], "legacy case {}", case["name"]);
+            // Peewee is still the oracle for all pre-existing fields. These
+            // two derived fields are additions to the Rust snapshot format.
+            let mut expected = case["expected"].clone();
+            expected["stft_win_length"] = json!(if case["name"] == "custom" { 2048 } else { 1024 });
+            expected["stft_hop"] = json!(512);
+            assert_eq!(actual, expected, "legacy case {}", case["name"]);
         }
     }
 

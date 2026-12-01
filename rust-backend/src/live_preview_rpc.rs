@@ -8,6 +8,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use jingchen_backend::capture_worker::LivePreviewReceiver;
+use jingchen_backend::legacy_channel::DEFAULT_SPL_TIME_CONSTANT;
 use jingchen_backend::live_spl::LiveSpl;
 use jingchen_backend::record_analysis::stft_color_scale;
 use serde::Serialize;
@@ -169,7 +170,7 @@ fn spl_settings(
         _ => return Err(SplUnavailable::InvalidSettings),
     };
     let time_constant = match field("spl_time_constant") {
-        None => 0.125,
+        None => DEFAULT_SPL_TIME_CONSTANT,
         Some(value) => value
             .as_f64()
             .filter(|&tau| tau.is_finite() && tau > 0.0)
@@ -717,7 +718,7 @@ mod tests {
             panic!("missing default SPL settings");
         };
         assert_eq!(defaults.weighting, "A");
-        assert_eq!(defaults.time_constant, 0.125);
+        assert_eq!(defaults.time_constant, 0.035);
     }
 
     #[test]

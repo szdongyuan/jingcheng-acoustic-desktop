@@ -26,30 +26,60 @@
 }
 .historical-dashboard-stage > .configured-dashboard-grid { transition: opacity 100ms ease; }
 .historical-dashboard-stage[data-loading="true"] > .configured-dashboard-grid { opacity: 0.72; transition: opacity 120ms ease 180ms; }
-.historical-saved-summary {
-  flex: none;
-  max-height: min(28vh, 230px);
-  overflow: auto;
-  margin-bottom: 6px;
-  padding: 6px 10px;
-  border: 1px solid var(--ind-border, #d4dce6);
-  border-radius: 4px;
-  background: #fff;
-  color: #152033;
-  font-size: 12px;
+.analysis-card { position: relative; }
+.analysis-card .analysis-card-heading { flex-shrink: 0; }
+.analysis-card-heading:has(> .chart-metric-pills) { justify-content: flex-start; }
+.analysis-card-heading:has(> .chart-metric-pills) .analysis-card-title-group { flex: 0 1 auto; }
+.analysis-card[data-floating="true"] {
+  position: fixed;
+  z-index: 25;
+  margin: 0;
+  min-height: 0;
+  min-width: 0;
+  overflow: hidden;
+  border: 0;
+  box-shadow: inset 0 0 0 2px var(--ind-accent);
 }
-.historical-saved-summary h2 { margin: 0 0 4px; font-size: 13px; }
-.historical-saved-summary table { width: 100%; border-collapse: collapse; margin: 0; font-size: inherit; }
-.historical-saved-summary th, .historical-saved-summary td {
-  padding: 3px 6px;
-  border-bottom: 1px solid #e2e8f0;
-  text-align: left;
-  vertical-align: top;
-  overflow-wrap: anywhere;
+.chart-restore { flex: none; margin-inline-start: auto; }
+.chart-card-placeholder {
+  min-width: 0;
+  min-height: 0;
+  border-radius: var(--ind-radius);
+  background: var(--ind-accent-soft);
+  box-shadow: inset 0 0 0 1px var(--ind-border);
 }
-.historical-saved-summary [data-verdict="ok"] { color: #15803d; }
-.historical-saved-summary [data-verdict="ng"] { color: #b91c1c; font-weight: 600; }
-.historical-check-detail { margin-top: 2px; color: #475569; }
+.chart-resize-handle { position: absolute; z-index: 2; touch-action: none; user-select: none; }
+.chart-resize-handle:hover { background: #1d5fd638; }
+.chart-resize-n, .chart-resize-s { left: 10px; right: 10px; height: 5px; cursor: ns-resize; }
+.chart-resize-w, .chart-resize-e { top: 10px; bottom: 10px; width: 5px; cursor: ew-resize; }
+.chart-resize-n, .chart-resize-nw, .chart-resize-ne { top: 0; }
+.chart-resize-s, .chart-resize-sw, .chart-resize-se { bottom: 0; }
+.chart-resize-w, .chart-resize-nw, .chart-resize-sw { left: 0; }
+.chart-resize-e, .chart-resize-ne, .chart-resize-se { right: 0; }
+.chart-resize-nw, .chart-resize-ne, .chart-resize-sw, .chart-resize-se { width: 10px; height: 10px; }
+.chart-resize-nw, .chart-resize-se { cursor: nwse-resize; }
+.chart-resize-ne, .chart-resize-sw { cursor: nesw-resize; }
+.chart-resize-se::after {
+  content: ''; position: absolute; bottom: 2px; right: 2px; width: 5px; height: 5px;
+  border-right: 1px solid #94a3b8; border-bottom: 1px solid #94a3b8;
+}
+.chart-metric-pill.ok { background: var(--ind-ok-soft, #eaf7ef); color: var(--ind-ok, #15803d); border-color: #86efac; }
+.chart-metric-pill.ng, .stft-status-banner.error { background: var(--ind-ng-soft, #fef2f2); color: #991b1b; border-color: #fecaca; }
+.chart-metric-pill.hd, .stft-status-banner.info { background: var(--ind-accent-soft); color: #174da7; border-color: #bfdbfe; }
+.stft-status-banner {
+  flex: none; display: flex; align-items: center; justify-content: space-between; gap: 6px;
+  padding: 4px 7px; margin-bottom: 4px; border: 1px solid; border-radius: 4px; font-size: 11px; overflow-wrap: anywhere;
+}
+.stft-loading-box {
+  flex: 1; display: flex; align-items: center; justify-content: center; gap: 8px; padding: 8px; text-align: center;
+  background: var(--ind-surface-subtle); color: var(--ind-muted); border: 1px dashed var(--ind-border); border-radius: 4px; font-size: 12px;
+}
+.stft-spinner {
+  flex: none; width: 18px; height: 18px; border: 2px solid var(--ind-border); border-top-color: var(--ind-accent);
+  border-radius: 50%; animation: stft-spin 800ms linear infinite;
+}
+@keyframes stft-spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { .stft-spinner { animation: none; } }
 @keyframes dashboard-notice-reveal {
   from { opacity: 0; }
   to { opacity: 1; }

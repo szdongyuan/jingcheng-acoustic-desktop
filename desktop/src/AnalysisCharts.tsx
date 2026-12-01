@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type PointerEvent, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import type { ImportedFrameRange } from './importedAudioData';
-import type { ColorScaleDb } from './analysisData';
+import type { ColorScaleDb, QuantizedGrid } from './analysisData';
 import type { SteadyChartBand, SteadyHighlight } from './analysisResult';
 import { currentAxisLabel, type CurrentPoint, type CurrentTrace } from './currentTrace';
 import { chartCsv, readSpectrumCsv, visibleFrequencyHz, writeChartImage, writeChartOutput, type NativeSpectrumCsv } from './chartOutput';
@@ -18,7 +18,7 @@ type Drawing = (ctx: CanvasRenderingContext2D, view: CanvasView) => void;
 type ChartSelection = { start: (at: number) => void; move: (at: number) => void; finish: (at: number) => void; cancel: () => void };
 type Gesture = { kind: 'pan' | 'box' | 'selection'; id: number; start: ChartPoint; plot: PlotArea; visible: ChartViewport };
 type HoverSample = { x: number; y: number; text: string; region: string };
-type HoverReadout = (at: number, visible: ChartViewport) => HoverSample | null;
+type HoverReadout = (at: number, visible: ChartViewport, yAt: number) => HoverSample | null;
 
 const labelColor = '#475569';
 const gridColor = '#e2e8f0';
@@ -83,7 +83,8 @@ function AnalysisCanvas({ label, draw, full, colorScale = false, extraRight = 0,
   const selection = useRef(drag);
   const gesture = useRef<Gesture | null>(null);
   const [hover, setHover] = useState<{ point: ChartPoint; plot: PlotArea } | null>(null);
-  const hovered = hover && hoverReadout?.(chartValue(visible.x, chartPointFraction(hover.plot, hover.point).x), visible);
+  const hoverFraction = hover && chartPointFraction(hover.plot, hover.point);
+  const hovered = hoverFraction && hoverReadout?.(chartValue(visible.x, hoverFraction.x), visible, chartValue(visible.y, hoverFraction.y));
   const hoverX = hover && hovered ? hover.plot.left + chartFraction(visible.x, hovered.x) * hover.plot.width : 0;
   const hoverY = hover && hovered ? hover.plot.bottom - chartFraction(visible.y, hovered.y) * hover.plot.height : 0;
   const [rubberBand, setRubberBand] = useState<{ start: ChartPoint; end: ChartPoint } | null>(null);
@@ -376,6 +377,10 @@ function extent(series: Iterable<readonly AnalysisSample[]>): Span {
     }
   }
   if (!Number.isFinite(min) || !Number.isFinite(max)) return { min: 0, max: 1 };
+  return paddedExtent(min, max);
+}
+
+function paddedExtent(min: number, max: number): Span {
   if (min === max) {
     const padding = Math.max(0.01, Math.abs(min) * 0.01);
     return { min: min - padding, max: max + padding };
@@ -655,7 +660,7 @@ export function AnalysisLines({ label, x, series, xUnit, yUnit, yBounds, logFreq
 }
 
 export function SteadySegmentFailure({ reason }: { reason: string | null }) {
-  return <p className="steady-failure" role="alert">4 段平稳段分段失败：{reason} · 不回退全分析窗口统计</p>;
+  return <p className="steady-failure" role="alert">4 段平稳段分段失败：{reason}</p>;
 }
 
 const heatColors = [[20, 39, 67], [26, 91, 146], [34, 169, 174], [244, 220, 100]];
@@ -694,7 +699,12 @@ function isUniformAxis(edges: readonly number[]): boolean {
   return true;
 }
 
-function bins(values: readonly number[], span: Span) {
+function bins(values: readonly number[], span: Span, centered = false) {
+  if (centered && values.length > 1) {
+    const step = (values[values.length - 1] - values[0]) / (values.length - 1);
+    const start = values[0] - step / 2;
+    return Array.from({ length: values.length + 1 }, (_, i) => start + step * i);
+  }
   const edges = [span.min];
   for (let i = 1; i < values.length; i++) edges.push(values[i - 1] / 2 + values[i] / 2);
   edges.push(span.max);
@@ -731,14 +741,14 @@ function drawCurrentOverlay(ctx: CanvasRenderingContext2D, plot: PlotArea, time:
     if (connected) ctx.lineTo(x, y);
     else ctx.moveTo(x, y);
     if (!connected && scaled[index + 1] == null) {
-      ctx.fillStyle = '#263143'; ctx.fillRect(x - 2.5, y - 2.5, 5, 5);
-      ctx.fillStyle = currentTraceColor; ctx.fillRect(x - 1.5, y - 1.5, 3, 3);
+      ctx.fillStyle = '#263143'; ctx.fillRect(x - 1.5, y - 1.5, 3, 3);
+      ctx.fillStyle = currentTraceColor; ctx.fillRect(x - 1, y - 1, 2, 2);
     }
     connected = true;
   }
   ctx.lineJoin = 'round';
-  ctx.strokeStyle = '#263143'; ctx.lineWidth = 3.8; ctx.stroke();
-  ctx.strokeStyle = currentTraceColor; ctx.lineWidth = 1.8; ctx.stroke();
+  ctx.strokeStyle = '#263143'; ctx.lineWidth = 1.9; ctx.stroke();
+  ctx.strokeStyle = currentTraceColor; ctx.lineWidth = 0.9; ctx.stroke();
   ctx.restore();
 
   ctx.save();
@@ -769,8 +779,25 @@ function HeatmapRange({ range, visible, analyzed = false }: {
   return <div className={analyzed ? 'analysis-heatmap-analyzed' : 'analysis-heatmap-selected'} style={{ left: `${left}%`, width: `${right - left}%` }} />;
 }
 
-export function AnalysisHeatmap({ times, frequencies, levels, levelUnit, colorScaleDb, label = '时频图', selection, current, caption, viewportKey, timeRangeSec }: {
-  times: readonly number[]; frequencies: readonly number[]; levels: readonly (readonly AnalysisSample[])[];
+const emptyLevels: readonly (readonly AnalysisSample[])[] = [];
+const rgbaWords = new Uint32Array(heatRampRgba.buffer);
+
+function quantizedDb(grid: QuantizedGrid, level: number): number {
+  return grid.minDb + (grid.maxDb - grid.minDb) * ((level - 1) / 254);
+}
+
+function heatIndex(level: number, span: Span) {
+  return Math.round(255 * Math.max(0, Math.min(1, (level - span.min) / (span.max - span.min))));
+}
+
+function uniformBinAt(edges: readonly number[], value: number): number {
+  const count = edges.length - 1;
+  if (value < edges[0] || value > edges[count]) return -1;
+  return Math.min(count - 1, Math.floor(count * chartFraction({ min: edges[0], max: edges[count] }, value)));
+}
+
+export function AnalysisHeatmap({ times, frequencies, levels = emptyLevels, quantized, levelUnit, colorScaleDb, label = '时频图', selection, current, caption, viewportKey, timeRangeSec }: {
+  times: readonly number[]; frequencies: readonly number[]; levels?: readonly (readonly AnalysisSample[])[]; quantized?: QuantizedGrid;
   levelUnit: string; colorScaleDb?: ColorScaleDb; label?: string; selection?: HeatmapSelection; current?: CurrentOverlay; caption?: ReactNode;
   viewportKey?: string | number; timeRangeSec?: readonly [number, number];
 }) {
@@ -830,42 +857,60 @@ export function AnalysisHeatmap({ times, frequencies, levels, levelUnit, colorSc
   } : undefined;
 
   // The selection overlays the canvas, allowing pointer movement to update it without repainting all bins.
-  const xBins = useMemo(() => bins(timeScale === 1 ? times : times.map(value => value * timeScale), stftDomain), [times, timeScale, stftDomain]);
-  const yBins = useMemo(() => bins(frequencies, full.y), [frequencies, full.y]);
-  const levelSpan = useMemo(() => colorScaleDb ? { min: colorScaleDb[0], max: colorScaleDb[1] } : extent(levels), [colorScaleDb, levels]);
+  const centeredBins = quantized !== undefined;
+  const xBins = useMemo(() => bins(timeScale === 1 ? times : times.map(value => value * timeScale), stftDomain, centeredBins),
+    [times, timeScale, stftDomain, centeredBins]);
+  const yBins = useMemo(() => bins(frequencies, full.y, centeredBins), [frequencies, full.y, centeredBins]);
+  const levelSpan = useMemo(() => colorScaleDb ? { min: colorScaleDb[0], max: colorScaleDb[1] }
+    : quantized ? paddedExtent(quantized.minDb, quantized.maxDb) : extent(levels), [colorScaleDb, levels, quantized]);
+  const paletteIndices = useMemo(() => quantized
+    && Uint8Array.from({ length: 256 }, (_, i) => i === 0 ? 0 : heatIndex(quantizedDb(quantized, i), levelSpan)), [quantized, levelSpan]);
+  const rows = quantized?.rows ?? levels.length;
+  const cols = quantized?.cols ?? levels[0]?.length ?? 0;
   const raster = useMemo(() => {
-    const rows = levels.length;
-    const cols = rows > 0 ? levels[0]?.length ?? 0 : 0;
-    if (rows === 0 || cols === 0 || yBins.length !== rows + 1 || xBins.length !== cols + 1) return null;
-    if (!levels.every(row => row.length === cols) || !isUniformAxis(xBins) || !isUniformAxis(yBins)) return null;
-    if (typeof document === 'undefined' || (typeof navigator !== 'undefined' && /jsdom/i.test(navigator.userAgent))) return null;
+    if (!quantized && (rows === 0 || cols === 0 || yBins.length !== rows + 1 || xBins.length !== cols + 1
+      || !levels.every(row => row.length === cols) || !isUniformAxis(xBins) || !isUniformAxis(yBins)
+      || (typeof navigator !== 'undefined' && /jsdom/i.test(navigator.userAgent)))) return null;
+    if (typeof document === 'undefined') return null;
     const offscreen = document.createElement('canvas');
     offscreen.width = cols;
     offscreen.height = rows;
     const offCtx = typeof offscreen.getContext === 'function' ? offscreen.getContext('2d') : null;
     if (!offCtx || typeof offCtx.createImageData !== 'function') return null;
     const image = offCtx.createImageData(cols, rows);
-    const pixels = image.data;
-    const span = levelSpan.max - levelSpan.min;
-    for (let y = 0; y < rows; y += 1) {
-      const row = levels[y];
-      const imgRowOffset = (rows - 1 - y) * cols * 4;
-      for (let x = 0; x < cols; x += 1) {
-        const level = row[x];
-        if (level === null) continue;
-        const ratio = (level - levelSpan.min) / span;
-        const colorIndex = Math.round(255 * Math.max(0, Math.min(1, ratio)));
-        const src = colorIndex * 4;
-        const dst = imgRowOffset + x * 4;
-        pixels[dst] = heatRampRgba[src];
-        pixels[dst + 1] = heatRampRgba[src + 1];
-        pixels[dst + 2] = heatRampRgba[src + 2];
-        pixels[dst + 3] = heatRampRgba[src + 3];
+    const pixels = new Uint32Array(image.data.buffer, image.data.byteOffset, cols * rows);
+    if (quantized && paletteIndices) {
+      const rgba = Uint32Array.from(paletteIndices, (index, byte) => byte === 0 ? 0 : rgbaWords[index]);
+      // Wire rows ascend by frequency; canvas rows run top to bottom.
+      for (let y = 0; y < rows; y++) {
+        const src = y * cols;
+        const dst = (rows - 1 - y) * cols;
+        for (let x = 0; x < cols; x++) pixels[dst + x] = rgba[quantized.data[src + x]];
+      }
+    } else {
+      for (let y = 0; y < rows; y++) {
+        const dst = (rows - 1 - y) * cols;
+        for (let x = 0; x < cols; x++) {
+          const level = levels[y][x];
+          if (level !== null) pixels[dst + x] = rgbaWords[heatIndex(level, levelSpan)];
+        }
       }
     }
     offCtx.putImageData(image, 0, 0);
     return { canvas: offscreen, xMin: xBins[0], xMax: xBins[cols], yMin: yBins[0], yMax: yBins[rows] };
-  }, [levels, levelSpan.min, levelSpan.max, xBins, yBins]);
+  }, [cols, rows, quantized, paletteIndices, levels, levelSpan, xBins, yBins]);
+  const hoverReadout: HoverReadout | undefined = quantized ? (at, _, hz) => {
+    const col = uniformBinAt(xBins, at);
+    const row = uniformBinAt(yBins, hz);
+    if (col < 0 || row < 0) return null;
+    const level = quantized.data[row * quantized.cols + col];
+    if (!level) return null;
+    const time = times[col];
+    const frequency = frequencies[row];
+    return { x: time * timeScale, y: frequency,
+      text: `${Number(time.toPrecision(6))} s · ${Number(frequency.toPrecision(6))} Hz · ${Number(quantizedDb(quantized, level).toFixed(1))} ${levelUnit}`,
+      region: '时频幅值' };
+  } : undefined;
   const draw: Drawing = useCallback((ctx, { plot, visible }) => {
     ctx.fillStyle = '#f0f6f7';
     ctx.fillRect(plot.left, plot.top, plot.width, plot.height);
@@ -888,17 +933,25 @@ export function AnalysisHeatmap({ times, frequencies, levels, levelUnit, colorSc
       const yPixels = yBins.map(value => plot.bottom - chartFraction(visible.y, value) * plot.height);
       ctx.save();
       clipPlot(ctx, plot);
-      for (const [y, row] of levels.entries()) {
+      for (let y = 0; y < rows; y++) {
         const top = Math.max(plot.top, Math.floor(yPixels[y + 1]));
         const bottom = Math.min(plot.bottom, Math.ceil(yPixels[y]));
         if (bottom <= top) continue;
-        for (const [x, level] of row.entries()) {
-          if (level === null) continue;
+        const row = levels[y];
+        for (let x = 0, count = quantized ? cols : row.length; x < count; x++) {
+          let colorIndex: number;
+          if (quantized && paletteIndices) {
+            const byte = quantized.data[y * cols + x];
+            if (!byte) continue;
+            colorIndex = paletteIndices[byte];
+          } else {
+            const level = row[x];
+            if (level === null) continue;
+            colorIndex = heatIndex(level, levelSpan);
+          }
           const left = Math.max(plot.left, Math.floor(xPixels[x]));
           const right = Math.min(plot.right, Math.ceil(xPixels[x + 1]));
           if (right <= left) continue;
-          const ratio = (level - levelSpan.min) / (levelSpan.max - levelSpan.min);
-          const colorIndex = Math.round(255 * Math.max(0, Math.min(1, ratio)));
           ctx.fillStyle = heatRamp[colorIndex];
           ctx.fillRect(left, top, right - left, bottom - top);
         }
@@ -931,11 +984,11 @@ export function AnalysisHeatmap({ times, frequencies, levels, levelUnit, colorSc
       ctx.fillText(fixedEndpoint ? String(level) : formatTickLabel(level, step), colorX + 19, y, 28);
     });
     ctx.stroke();
-  }, [raster, levels, colorScaleDb, xBins, yBins, levelSpan, timeScale, extraRight, overlay]);
+  }, [raster, rows, cols, quantized, paletteIndices, levels, colorScaleDb, xBins, yBins, levelSpan, timeScale, extraRight, overlay]);
   const chartLabel = `${label}，横轴时间 (s)，纵轴频率 (Hz)，颜色表示${levelUnit}${overlay ? `，右轴${currentAxisLabel(overlay.unit)}` : ''}`;
   const identity = JSON.stringify([viewportKey, label, levelUnit, frameCount, timeScale]);
   return <figure className="analysis-figure" aria-label={overlay ? '电流趋势' : undefined}>
-    <AnalysisCanvas resetKey={identity} label={chartLabel} draw={draw} full={full} colorScale extraRight={extraRight}
+    <AnalysisCanvas resetKey={identity} label={chartLabel} draw={draw} full={full} colorScale extraRight={extraRight} hoverReadout={hoverReadout}
       minimumX={frameCount === null ? 0 : 1} drag={drag} overlay={selection && selected ? visible =>
         <div className="analysis-heatmap-overlay" style={{ ...plotInset, right: colorScaleInset + extraRight }} aria-hidden="true">
           {(selection.analyzed.startFrame !== selected.startFrame || selection.analyzed.endFrame !== selected.endFrame) &&

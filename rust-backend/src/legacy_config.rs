@@ -351,11 +351,14 @@ mod tests {
         .unwrap();
         for case in cases.as_array().unwrap() {
             let actual = normalize_config(&case["snapshot"], Some(0)).unwrap();
-            assert_eq!(
-                actual, case["expected_config"],
-                "legacy case {}",
-                case["name"]
-            );
+            let mut expected = case["expected_config"].clone();
+            // Peewee remains the oracle for all pre-existing fields.
+            let win_length = if case["name"] == "custom" { 2048 } else { 1024 };
+            for channel in expected["channels"].as_array_mut().unwrap() {
+                channel["stft_win_length"] = json!(win_length);
+                channel["stft_hop"] = json!(512);
+            }
+            assert_eq!(actual, expected, "legacy case {}", case["name"]);
         }
     }
 

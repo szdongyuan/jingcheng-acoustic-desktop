@@ -4,6 +4,8 @@
 //! live audio stream or write judgment labels, files, or business records.
 
 use std::borrow::Cow;
+#[cfg(windows)]
+use std::collections::BTreeMap;
 use std::fmt;
 use std::io::{Read, Seek};
 use std::ops::Range;
@@ -14,10 +16,10 @@ use serde_json::Value;
 
 use crate::capture_manifest::{CaptureManifest, ManifestPhase};
 use crate::config_timing::window_fits_recorded_frames;
-use crate::dsp::{
-    apply_mic_calibration, stft_hop, DspEngine, DspError, OctaveFilterBank, Spectrum, Stft,
+use crate::dsp::{apply_mic_calibration, DspEngine, DspError, OctaveFilterBank, Spectrum, Stft};
+use crate::legacy_channel::{
+    float_value, resolve_stft_win_hop, DEFAULT_SPL_TIME_CONSTANT, DEFAULT_STFT_WIN_LENGTH,
 };
-use crate::legacy_channel::float_value;
 use crate::limit_judgment::{self, GoldenMode, Metric};
 use crate::loudness_units::LoudnessUnit;
 use crate::offline_dsp::{Lane as OfflineLane, Source as OfflineSource};
@@ -60,12 +62,26 @@ const SPL_CHUNK_SECONDS: f64 = 0.05;
 const PRESSURE_REFERENCE: f64 = 20e-6;
 const MAX_CONFIGURED_WINDOW_SECONDS: u64 = 3_600;
 
+#[derive(Debug, Clone, Copy)]
+pub struct AnalysisOptions {
+    pub include_display_stft: bool,
+}
+
+impl Default for AnalysisOptions {
+    fn default() -> Self {
+        Self {
+            include_display_stft: true,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub enum AnalysisError {
     Cancelled,
     Unavailable(&'static str),
     SteadySegmentConfig(String),
     Wav(WavStreamError),
+    Dsp(DspError),
     #[cfg(windows)]
     Manifest(crate::capture_manifest::ManifestError),
 }
@@ -77,6 +93,7 @@ impl fmt::Display for AnalysisError {
             Self::Unavailable(reason) => f.write_str(reason),
             Self::SteadySegmentConfig(reason) => write!(f, "冻结的平稳段配置无效：{reason}"),
             Self::Wav(error) => write!(f, "无法读取分析所需的 WAV：{error}"),
+            Self::Dsp(error) => write!(f, "无法计算高清时频图：{error}"),
             #[cfg(windows)]
             Self::Manifest(error) => write!(f, "无法核对分析所需的录音：{error}"),
         }
@@ -88,6 +105,15 @@ impl std::error::Error for AnalysisError {}
 impl From<WavStreamError> for AnalysisError {
     fn from(error: WavStreamError) -> Self {
         Self::Wav(error)
+    }
+}
+
+impl From<DspError> for AnalysisError {
+    fn from(error: DspError) -> Self {
+        match error {
+            DspError::Cancelled => Self::Cancelled,
+            error => Self::Dsp(error),
+        }
     }
 }
 
@@ -320,6 +346,7 @@ pub fn analyze_reserved_recording(
         &manifest,
         &mut GoldenSamples::new(None),
         &offline,
+        AnalysisOptions::default(),
         is_cancelled,
     )
 }
@@ -453,10 +480,113 @@ fn analyze_reserved_with_golden(
         request_id,
         managed_golden_root,
         CapacityPolicy::Reject,
+        AnalysisOptions::default(),
         is_cancelled,
     )? {
         CommittedAnalysis::Complete(analysis) => Ok(analysis),
         CommittedAnalysis::AcousticCapacity(_) => Err(acoustic_capacity_error()),
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct QuantizedStftChannelPayload {
+    pub unit: String,
+    pub color_scale_db: Option<[f64; 2]>,
+    pub tile: crate::dsp::QuantizedStftTile,
+}
+
+/// Reopen the committed WAV and encode complete channel grids for legacy status.
+/// The budget includes the serialized map keyed by physical channel, not the RPC's outer fields.
+#[cfg(windows)]
+pub fn compute_committed_recording_hd_stft(
+    database_path: &Path,
+    request_id: &str,
+    max_total_reply_bytes: usize,
+    cancelled: impl Fn() -> bool + Send + Sync,
+) -> Result<BTreeMap<u16, QuantizedStftChannelPayload>, AnalysisError> {
+    check_cancelled(&cancelled)?;
+    // The SQLite progress handler requires a 'static callback. This API also
+    // accepts borrowed callbacks, so check around the bounded registry read.
+    let opened = open_reserved_source(database_path, request_id, &|| false);
+    check_cancelled(&cancelled)?;
+    let (manifest, wav) = opened?;
+    let (mut wav, window) = open_acoustic_window(wav, &manifest, &cancelled)?;
+    if !supports_configured_window(&window, manifest.sample_rate) {
+        return Err(acoustic_capacity_error());
+    }
+    let frames =
+        usize::try_from(window.end - window.start).map_err(|_| acoustic_capacity_error())?;
+    let rate = f64::from(manifest.sample_rate);
+    let config = &manifest.config_snapshot;
+    let mut dsp = DspEngine::new();
+    let mut channels = Vec::with_capacity(manifest.source_channels.len());
+    for (column, &source_channel) in manifest.source_channels.iter().enumerate() {
+        check_cancelled(&cancelled)?;
+        let settings = configured_channel(config, source_channel);
+        let (size, hop) = stft_parameters(settings);
+        let gain = mic_sensitivity(&manifest.calibration_snapshot, source_channel).unwrap_or(1.0);
+        wav.seek_frame(window.start)?;
+        let grid = dsp.quantized_stft_from_frames(
+            frames,
+            rate,
+            window.start as f64 / rate,
+            size,
+            hop,
+            |offset, frame| -> Result<(), AnalysisError> {
+                let start = window.start + offset as u64;
+                let read_through = wav.frames_read();
+                let mut filled = read_through.saturating_sub(start) as usize;
+                if filled != 0 {
+                    frame.copy_within(size - filled.., 0);
+                } else if read_through != start {
+                    wav.seek_frame(start)?;
+                }
+                while filled < size {
+                    let count = wav.read_channel(column as u16, &mut frame[filled..])?;
+                    if count == 0 {
+                        return Err(AnalysisError::Unavailable("WAV 在配置的分析窗口内提前结束"));
+                    }
+                    for value in &mut frame[filled..filled + count] {
+                        *value *= gain;
+                        if !value.is_finite() {
+                            return Err(DspError::NumericalInstability.into());
+                        }
+                    }
+                    filled += count;
+                }
+                Ok(())
+            },
+            &cancelled,
+        )?;
+        channels.push((source_channel, stft_color_scale(settings), grid));
+    }
+    loop {
+        let mut encoded = BTreeMap::new();
+        for (source_channel, color_scale_db, grid) in &channels {
+            check_cancelled(&cancelled)?;
+            encoded.insert(
+                *source_channel,
+                QuantizedStftChannelPayload {
+                    unit: "dB".into(),
+                    color_scale_db: *color_scale_db,
+                    tile: grid.encode_columns(0..grid.total_cols)?,
+                },
+            );
+        }
+        let bytes = serde_json::to_vec(&encoded)
+            .map_err(|_| DspError::StftEncodingFailed)?
+            .len();
+        check_cancelled(&cancelled)?;
+        if bytes <= max_total_reply_bytes {
+            return Ok(encoded);
+        }
+        if channels.iter().all(|(_, _, grid)| grid.total_cols == 1) {
+            return Err(DspError::StftReplyTooLarge.into());
+        }
+        for (_, _, grid) in &mut channels {
+            check_cancelled(&cancelled)?;
+            grid.pool_time_columns(grid.total_cols.div_ceil(2));
+        }
     }
 }
 
@@ -469,11 +599,29 @@ pub fn analyze_reserved_recording_for_execution_with_golden(
     managed_golden_root: &Path,
     is_cancelled: impl Fn() -> bool + Clone + Send + 'static,
 ) -> Result<CommittedAnalysis, AnalysisError> {
+    analyze_reserved_recording_for_execution_with_golden_options(
+        database_path,
+        request_id,
+        managed_golden_root,
+        AnalysisOptions::default(),
+        is_cancelled,
+    )
+}
+
+#[cfg(windows)]
+pub fn analyze_reserved_recording_for_execution_with_golden_options(
+    database_path: &Path,
+    request_id: &str,
+    managed_golden_root: &Path,
+    options: AnalysisOptions,
+    is_cancelled: impl Fn() -> bool + Clone + Send + 'static,
+) -> Result<CommittedAnalysis, AnalysisError> {
     analyze_committed_source(
         database_path,
         request_id,
         Some(managed_golden_root),
         CapacityPolicy::KeepForAi,
+        options,
         is_cancelled,
     )
 }
@@ -490,6 +638,7 @@ fn analyze_committed_source(
     request_id: &str,
     managed_golden_root: Option<&Path>,
     capacity_policy: CapacityPolicy,
+    options: AnalysisOptions,
     is_cancelled: impl Fn() -> bool + Clone + Send + 'static,
 ) -> Result<CommittedAnalysis, AnalysisError> {
     let (manifest, wav) = open_reserved_source(database_path, request_id, &is_cancelled)?;
@@ -498,6 +647,7 @@ fn analyze_committed_source(
         wav,
         managed_golden_root,
         capacity_policy,
+        options,
         is_cancelled,
     )
 }
@@ -508,6 +658,7 @@ fn analyze_open_committed_source(
     mut wav: crate::anchored_wav::AnchoredReadWav,
     managed_golden_root: Option<&Path>,
     capacity_policy: CapacityPolicy,
+    options: AnalysisOptions,
     is_cancelled: impl Fn() -> bool + Clone + Send + 'static,
 ) -> Result<CommittedAnalysis, AnalysisError> {
     let offline = OfflineSource::for_pinned(&wav, manifest.durable_frames);
@@ -516,7 +667,8 @@ fn analyze_open_committed_source(
     let has_limits = manifest.judgment_ai_required == Some(false)
         && judgment::has_supported_limit_candidate(&manifest.config_snapshot);
     if !needs_ai && !has_limits {
-        let result = analyze_with_golden(wav, &manifest, &mut golden, &offline, is_cancelled)?;
+        let result =
+            analyze_with_golden(wav, &manifest, &mut golden, &offline, options, is_cancelled)?;
         debug_assert!(!matches!(
             result.judgment.status,
             JudgmentStatus::Ok | JudgmentStatus::Ng
@@ -545,6 +697,7 @@ fn analyze_open_committed_source(
         &mut golden,
         manifest.judgment_ai_required,
         &offline,
+        options,
         &is_cancelled,
     )?;
     let (verified, golden_wavs) = if needs_ai
@@ -622,6 +775,7 @@ pub fn analyze_verified_partial_recording(
         &mut GoldenSamples::new(Some(managed_golden_root)),
         Some(false),
         &offline,
+        AnalysisOptions::default(),
         is_cancelled,
     )
 }
@@ -675,6 +829,7 @@ pub fn analyze_recording(
         manifest,
         &mut GoldenSamples::new(None),
         &OfflineSource::default(),
+        AnalysisOptions::default(),
         is_cancelled,
     )
 }
@@ -684,6 +839,7 @@ fn analyze_with_golden(
     manifest: &CaptureManifest,
     golden: &mut GoldenSamples<'_>,
     offline: &OfflineSource,
+    options: AnalysisOptions,
     is_cancelled: impl Fn() -> bool,
 ) -> Result<RecordAnalysis, AnalysisError> {
     check_cancelled(&is_cancelled)?;
@@ -696,6 +852,7 @@ fn analyze_with_golden(
         golden,
         manifest.judgment_ai_required,
         offline,
+        options,
         is_cancelled,
     )
 }
@@ -706,6 +863,7 @@ fn analyze_acoustic_window(
     golden: &mut GoldenSamples<'_>,
     ai_required: Option<bool>,
     offline: &OfflineSource,
+    options: AnalysisOptions,
     is_cancelled: impl Fn() -> bool,
 ) -> Result<RecordAnalysis, AnalysisError> {
     let (wav, window) = open_acoustic_window(source, manifest, &is_cancelled)?;
@@ -719,6 +877,7 @@ fn analyze_acoustic_window(
         golden,
         ai_required,
         offline,
+        options,
         is_cancelled,
     )
 }
@@ -777,6 +936,7 @@ fn analyze_decoded_acoustic_window(
     golden: &mut GoldenSamples<'_>,
     ai_required: Option<bool>,
     offline: &OfflineSource,
+    options: AnalysisOptions,
     is_cancelled: impl Fn() -> bool,
 ) -> Result<RecordAnalysis, AnalysisError> {
     analyze_acoustic_facts(
@@ -792,17 +952,19 @@ fn analyze_decoded_acoustic_window(
         golden,
         ai_required,
         offline,
+        options,
         is_cancelled,
     )
 }
 
 /// Facts frozen independently of the storage system's recording identity.
-pub(crate) struct AcousticFacts<'a> {
-    pub(crate) audio_id: &'a str,
-    pub(crate) sample_rate: u32,
-    pub(crate) source_channels: &'a [u16],
-    pub(crate) config: &'a Value,
-    pub(crate) calibration: &'a Value,
+pub struct AcousticFacts<'a> {
+    pub audio_id: &'a str,
+    pub sample_rate: u32,
+    /// Physical channel IDs in WAV-column order.
+    pub source_channels: &'a [u16],
+    pub config: &'a Value,
+    pub calibration: &'a Value,
 }
 
 pub(crate) fn analyze_develop_pcm(
@@ -812,9 +974,25 @@ pub(crate) fn analyze_develop_pcm(
     ai_required: bool,
     is_cancelled: impl Fn() -> bool + Sync,
 ) -> Result<RecordAnalysis, AnalysisError> {
-    if !supports_configured_window(&window, facts.sample_rate) {
-        return Err(acoustic_capacity_error());
-    }
+    analyze_develop_pcm_options(
+        wav,
+        facts,
+        window,
+        ai_required,
+        AnalysisOptions::default(),
+        is_cancelled,
+    )
+}
+
+pub fn analyze_develop_pcm_options(
+    wav: WavStream<impl Read + Seek>,
+    facts: AcousticFacts<'_>,
+    window: Range<u64>,
+    ai_required: bool,
+    options: AnalysisOptions,
+    is_cancelled: impl Fn() -> bool + Sync,
+) -> Result<RecordAnalysis, AnalysisError> {
+    validate_develop_window(wav.info(), &facts, &window)?;
     analyze_acoustic_facts_inner(
         wav,
         facts,
@@ -822,6 +1000,7 @@ pub(crate) fn analyze_develop_pcm(
         &mut GoldenSamples::new(None),
         Some(ai_required),
         &OfflineSource::default(),
+        options,
         &is_cancelled,
         Some(&is_cancelled),
     )
@@ -839,17 +1018,33 @@ pub(crate) fn analyze_develop_pcm_with_goldens(
     goldens: &mut crate::develop_goldens::DevelopGoldens,
     is_cancelled: impl Fn() -> bool + Sync,
 ) -> Result<RecordAnalysis, AnalysisError> {
-    if !supports_configured_window(&window, facts.sample_rate) {
-        return Err(acoustic_capacity_error());
-    }
+    analyze_develop_pcm_with_goldens_options(
+        wav,
+        facts,
+        window,
+        ai_required,
+        goldens,
+        AnalysisOptions::default(),
+        is_cancelled,
+    )
+}
+
+#[cfg(windows)]
+pub fn analyze_develop_pcm_with_goldens_options(
+    wav: WavStream<impl Read + Seek>,
+    facts: AcousticFacts<'_>,
+    window: Range<u64>,
+    ai_required: bool,
+    goldens: &mut crate::develop_goldens::DevelopGoldens,
+    options: AnalysisOptions,
+    is_cancelled: impl Fn() -> bool + Sync,
+) -> Result<RecordAnalysis, AnalysisError> {
+    validate_develop_window(wav.info(), &facts, &window)?;
     goldens.validate_context(
         facts.config,
         facts.source_channels,
         facts.sample_rate,
-        window
-            .end
-            .checked_sub(window.start)
-            .ok_or(AnalysisError::Unavailable("分析窗口无效"))?,
+        window.end - window.start,
     )?;
     analyze_acoustic_facts_inner(
         wav,
@@ -858,9 +1053,31 @@ pub(crate) fn analyze_develop_pcm_with_goldens(
         &mut GoldenSamples::new_develop(goldens),
         Some(ai_required),
         &OfflineSource::default(),
+        options,
         &is_cancelled,
         Some(&is_cancelled),
     )
+}
+
+fn validate_develop_window(
+    info: WavInfo,
+    facts: &AcousticFacts<'_>,
+    window: &Range<u64>,
+) -> Result<(), AnalysisError> {
+    if usize::from(info.channels) != facts.source_channels.len()
+        || info.sample_rate != facts.sample_rate
+    {
+        return Err(AnalysisError::Unavailable(
+            "WAV 的采样率或通道与冻结配置不一致",
+        ));
+    }
+    if window.is_empty()
+        || window.end > info.frames
+        || !supports_configured_window(window, facts.sample_rate)
+    {
+        return Err(acoustic_capacity_error());
+    }
+    Ok(())
 }
 
 #[cfg(windows)]
@@ -891,6 +1108,7 @@ fn analyze_acoustic_facts(
     golden: &mut GoldenSamples<'_>,
     ai_required: Option<bool>,
     offline: &OfflineSource,
+    options: AnalysisOptions,
     is_cancelled: impl Fn() -> bool,
 ) -> Result<RecordAnalysis, AnalysisError> {
     analyze_acoustic_facts_inner(
@@ -900,6 +1118,7 @@ fn analyze_acoustic_facts(
         golden,
         ai_required,
         offline,
+        options,
         &is_cancelled,
         None,
     )
@@ -913,6 +1132,7 @@ fn analyze_acoustic_facts_inner(
     golden: &mut GoldenSamples<'_>,
     ai_required: Option<bool>,
     offline: &OfflineSource,
+    options: AnalysisOptions,
     is_cancelled: &impl Fn() -> bool,
     sync_cancelled: Option<&(dyn Fn() -> bool + Sync)>,
 ) -> Result<RecordAnalysis, AnalysisError> {
@@ -1012,6 +1232,7 @@ fn analyze_acoustic_facts_inner(
                                 selection,
                                 None,
                                 octave_ref,
+                                options.include_display_stft,
                                 &check,
                                 Some(&check),
                             );
@@ -1098,6 +1319,7 @@ fn analyze_acoustic_facts_inner(
                     loudness,
                     load_reference,
                     shared_octave_bank.as_ref(),
+                    options.include_display_stft,
                     &is_cancelled,
                     sync_cancelled,
                 )?
@@ -1109,6 +1331,7 @@ fn analyze_acoustic_facts_inner(
                     context,
                     &mut loudness_budget,
                     load_reference,
+                    options.include_display_stft,
                     &is_cancelled,
                 )?
             };
@@ -1250,12 +1473,11 @@ fn fft_size(config: Option<&Value>, key: &str, default: usize) -> Option<usize> 
     }
 }
 
-fn stft_parameters(config: Option<&Value>) -> Option<(usize, f64)> {
-    let overlap = match config.and_then(|channel| channel.get("stft_overlap")) {
-        None | Some(Value::Null) => Some(0.5),
-        value => value_number(value).filter(|value| (0.0..1.0).contains(value)),
-    };
-    fft_size(config, "stft_nfft", 1024).zip(overlap)
+fn stft_parameters(config: Option<&Value>) -> (usize, usize) {
+    config
+        .and_then(Value::as_object)
+        .map(resolve_stft_win_hop)
+        .unwrap_or((DEFAULT_STFT_WIN_LENGTH, DEFAULT_STFT_WIN_LENGTH / 2))
 }
 
 pub fn stft_color_scale(settings: Option<&Value>) -> Option<[f64; 2]> {
@@ -1483,6 +1705,7 @@ fn analyze_channel(
     offline: Option<(&OfflineSource, WavInfo, u16)>,
     loudness: Result<Option<loudness_input::Measurement>, AnalysisError>,
     load_reference: impl FnOnce(&Value) -> Result<Vec<f64>, AnalysisError>,
+    include_display_stft: bool,
     is_cancelled: &impl Fn() -> bool,
 ) -> Result<(ChannelAnalysis, Vec<JudgmentCheck>), AnalysisError> {
     let octave_bank = OctaveFilterBank::new(f64::from(context.sample_rate));
@@ -1496,6 +1719,7 @@ fn analyze_channel(
         loudness,
         load_reference,
         octave_bank.as_ref(),
+        include_display_stft,
         is_cancelled,
         None,
     )
@@ -1512,6 +1736,7 @@ fn analyze_channel_with_bank(
     loudness: Result<Option<loudness_input::Measurement>, AnalysisError>,
     load_reference: impl FnOnce(&Value) -> Result<Vec<f64>, AnalysisError>,
     octave_bank: Result<&OctaveFilterBank, &DspError>,
+    include_display_stft: bool,
     is_cancelled: &impl Fn() -> bool,
     sync_cancelled: Option<&(dyn Fn() -> bool + Sync)>,
 ) -> Result<(ChannelAnalysis, Vec<JudgmentCheck>), AnalysisError> {
@@ -1523,6 +1748,7 @@ fn analyze_channel_with_bank(
         selection,
         offline,
         octave_bank,
+        include_display_stft,
         is_cancelled,
         sync_cancelled,
     )?;
@@ -1546,6 +1772,7 @@ fn analyze_channel_dsp(
     selection: SegmentSelection,
     offline: Option<(&OfflineSource, WavInfo, u16)>,
     octave_bank: Result<&OctaveFilterBank, &DspError>,
+    include_display_stft: bool,
     is_cancelled: &impl Fn() -> bool,
     sync_cancelled: Option<&(dyn Fn() -> bool + Sync)>,
 ) -> Result<MeasuredChannel, AnalysisError> {
@@ -1603,9 +1830,12 @@ fn analyze_channel_dsp(
         }
     };
     check_cancelled(is_cancelled)?;
-    let stft = match stft_parameters(config) {
-        Some((size, overlap)) if stft_fits(samples.len(), size, overlap) => {
-            match dsp.stft_cancellable(samples, rate, size, overlap, is_cancelled) {
+    let stft = if include_display_stft {
+        let (size, hop) = stft_parameters(config);
+        // The legacy display still shows one shortened frame on brief clips.
+        let size = size.min(samples.len());
+        if stft_fits(samples.len(), size, hop) {
+            match dsp.stft_with_hop_cancellable(samples, rate, size, hop, is_cancelled) {
                 Ok(stft) => Some(time_frequency_series(
                     stft,
                     start_sec,
@@ -1618,11 +1848,12 @@ fn analyze_channel_dsp(
                     None
                 }
             }
-        }
-        _ => {
+        } else {
             warnings.push("时频图参数无效或超过处理容量".into());
             None
         }
+    } else {
+        None
     };
     check_cancelled(is_cancelled)?;
     let oct_weighting = acoustic_weighting(field("oct_weighting"));
@@ -2209,7 +2440,7 @@ fn sound_pressure(
 
 fn spl_time_constant(config: Option<&Value>) -> Option<f64> {
     match config.and_then(|config| config.get("spl_time_constant")) {
-        None => Some(0.125),
+        None => Some(DEFAULT_SPL_TIME_CONSTANT),
         value => value_number(value).filter(|&value| value > 0.0),
     }
 }
@@ -2387,9 +2618,7 @@ fn peak_bins(
         })
 }
 
-fn stft_fits(samples: usize, nfft: usize, overlap: f64) -> bool {
-    let size = samples.min(nfft);
-    let hop = stft_hop(size, overlap);
+fn stft_fits(samples: usize, size: usize, hop: usize) -> bool {
     let transforms = 1 + (samples - size) / hop;
     transforms
         .checked_mul(size / 2 + 1)
@@ -2581,6 +2810,335 @@ mod tests {
     }
 
     #[test]
+    fn analysis_resolves_stft_hop_and_spl_defaults_from_frozen_settings() {
+        let modern = json!({"stft_win_length":4096,"stft_hop":64,"stft_nfft":512});
+        let legacy = json!({"stft_nfft":2048,"stft_overlap":0.85});
+        assert_eq!(stft_parameters(Some(&modern)), (4096, 64));
+        assert_eq!(stft_parameters(Some(&legacy)), (2048, 307));
+        assert_eq!(spl_time_constant(None), Some(0.035));
+        assert_eq!(
+            spl_time_constant(Some(&json!({"spl_time_constant": null}))),
+            None
+        );
+        assert_eq!(
+            spl_time_constant(Some(&json!({"spl_time_constant": 0.125}))),
+            Some(0.125)
+        );
+    }
+
+    #[test]
+    fn buffered_develop_analysis_can_omit_display_stft_without_changing_scoring() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut manifest = loudness_fixture(dir.path(), 48_000, 1000.0, 65.0);
+        manifest.config_snapshot["channels"][0]["stft_win_length"] = json!(256);
+        manifest.config_snapshot["channels"][0]["stft_hop"] = json!(96);
+        let run = |options| {
+            let (wav, window) =
+                open_acoustic_window(File::open(&manifest.wav_path).unwrap(), &manifest, &|| {
+                    false
+                })
+                .unwrap();
+            analyze_develop_pcm_options(
+                wav,
+                AcousticFacts {
+                    audio_id: &manifest.audio_data_id,
+                    sample_rate: manifest.sample_rate,
+                    source_channels: &manifest.source_channels,
+                    config: &manifest.config_snapshot,
+                    calibration: &manifest.calibration_snapshot,
+                },
+                window,
+                false,
+                options,
+                || false,
+            )
+            .unwrap()
+        };
+        let mut full = run(AnalysisOptions::default());
+        assert!(full.channels[0].stft.take().is_some());
+        assert!(full.channels[0].stft_score.is_some());
+        let without = run(AnalysisOptions {
+            include_display_stft: false,
+        });
+        assert!(without.channels[0].stft.is_none());
+        assert_eq!(
+            serde_json::to_value(full).unwrap(),
+            serde_json::to_value(without).unwrap()
+        );
+    }
+
+    #[test]
+    fn long_window_can_omit_display_stft_without_changing_metrics() {
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = loudness_fixture(dir.path(), 48_000, 1000.0, 65.0);
+        let run = |include_display_stft| {
+            let (mut wav, window) =
+                open_acoustic_window(File::open(&manifest.wav_path).unwrap(), &manifest, &|| {
+                    false
+                })
+                .unwrap();
+            long_window::analyze(
+                &mut wav,
+                &mut DspEngine::new(),
+                (0, window, None),
+                ChannelContext {
+                    index: 5,
+                    sample_rate: manifest.sample_rate,
+                    role: ChannelRole::Sound,
+                    settings: configured_channel(&manifest.config_snapshot, 5),
+                    sensitivity: Some(1.0),
+                    warn_missing_calibration: true,
+                    plot_reduction: 1,
+                },
+                &mut loudness_input::ScanBudget::new(),
+                |_| unreachable!("no configured golden"),
+                include_display_stft,
+                &|| false,
+            )
+            .unwrap()
+        };
+        let (mut full, checks) = run(true);
+        assert!(full.stft.take().is_some());
+        assert!(full.stft_score.is_some());
+        let deferred = run(false);
+        assert!(deferred.0.stft.is_none());
+        assert_eq!(
+            serde_json::to_value((full, checks)).unwrap(),
+            serde_json::to_value(deferred).unwrap()
+        );
+    }
+
+    #[cfg(windows)]
+    fn committed_hd_fixture() -> (tempfile::TempDir, std::path::PathBuf) {
+        use crate::audio::{CaptureBounds, TimingQuality};
+        use crate::capture_manifest::{
+            ClockEvidence, ClockEvidenceSource, ManifestStore, MetadataCommit,
+        };
+        use crate::capture_registry_v2::{CaptureRegistryV2, ReserveV2Outcome};
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let db = root.join("legacy.db");
+        rusqlite::Connection::open(&db).unwrap().execute_batch(
+            "CREATE TABLE audio_data_table(audio_data_id TEXT PRIMARY KEY, file_path TEXT UNIQUE NOT NULL,
+             product_model TEXT NOT NULL, sample_rate INTEGER NOT NULL, record_date TEXT NOT NULL,
+             labels TEXT, label_source TEXT, barcode TEXT, analyse_config TEXT, config_content TEXT)"
+        ).unwrap();
+        let rate = 8_000;
+        let frames = 16_000;
+        let mut manifest = CaptureManifest::new(
+            "hd-run".into(), "hd-audio".into(), root.join("HD.WAV"), rate, vec![5, 0], frames,
+            LegacyMetadata { product_model: "test".into(), record_date: "2026-11-20T00:00:00+08:00".into(), barcode: None, analyse_config: None },
+            json!({"record_duration":2.0,"analysis_window_offset_ms":500,"analysis_duration":1.0,
+                   "selected_channels":[5,0],"vibration_view_channel_index":0,"channels":[
+                     {"channel_index":5,"stft_win_length":256,"stft_hop":64,"spl_average_upper_enabled":true,"spl_average_upper_limit":200.0,
+                      "stft_color_scale_enabled":true,"stft_color_scale_min_db":-60,"stft_color_scale_max_db":-20},
+                     {"channel_index":0,"stft_win_length":256,"stft_hop":64}]}),
+            json!({}), json!({"In6":{"deviation_value":2.0},"In1":{"deviation_value":99.0}}),
+        ).unwrap();
+        manifest.judgment_ai_required = Some(false);
+        let mut registry = CaptureRegistryV2::open(&db).unwrap();
+        let ReserveV2Outcome::New(permit) = registry
+            .reserve("hd-request", &serde_json::to_vec(&manifest).unwrap())
+            .unwrap()
+        else {
+            panic!("expected a new reservation");
+        };
+        let (receipt, file, origin) = permit.create_empty_paired().unwrap().into_bound_parts();
+        let mut writer = WavStore::from_anchored(
+            file,
+            WavSpec {
+                sample_rate: rate,
+                channels: 2,
+                expected_frames: frames,
+            },
+        )
+        .unwrap();
+        let mut store =
+            ManifestStore::create_bound(&receipt, origin, writer.anchored_file()).unwrap();
+        store
+            .record_timing_with_evidence(
+                CaptureBounds {
+                    requested_monotonic_seconds: 1.0,
+                    attach_sample: 0,
+                    attach_monotonic_seconds: 1.0 + 0.5 / f64::from(rate),
+                    timing_quality: TimingQuality::EstimatedCaptureClock,
+                    warmup_frames: 400,
+                    target_frames: frames,
+                    retained_start: 400,
+                    retained_end: 400 + frames,
+                },
+                ClockEvidence {
+                    version: 1,
+                    source: ClockEvidenceSource::CalibratedWasapiQpc,
+                    calibration_revision: 1,
+                    max_error_seconds: 0.1 / f64::from(rate),
+                },
+            )
+            .unwrap();
+        let mut state = 0x87f6a2e9u32;
+        let signal: Vec<_> = (0..frames)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                0.25 * (state as f32 / u32::MAX as f32 - 0.5)
+            })
+            .collect();
+        let input: Vec<_> = signal.iter().flat_map(|&sample| [sample, sample]).collect();
+        writer.append(&input).unwrap();
+        let report = writer.finish(FinishMode::Complete);
+        store
+            .mark_audio_durable_with_digest(&report, writer.durable_payload_digest().unwrap())
+            .unwrap();
+        store.approve_timing().unwrap();
+        assert_eq!(
+            store
+                .commit_bound_metadata(writer.anchored_file(), &mut registry)
+                .unwrap(),
+            MetadataCommit::Inserted
+        );
+        drop(writer);
+        (dir, db)
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn committed_hd_stft_uses_display_db_reference_on_calibrated_recording() {
+        let (_dir, db) = committed_hd_fixture();
+        let CommittedAnalysis::Complete(analysis) =
+            analyze_reserved_recording_for_execution_with_golden(
+                &db,
+                "hd-request",
+                db.parent().unwrap(),
+                || false,
+            )
+            .unwrap()
+        else {
+            panic!("expected analysis of the verified record");
+        };
+        let channels = &analysis.result().channels;
+        assert_eq!(channels[0].role, ChannelRole::Sound);
+        assert_eq!(channels[1].role, ChannelRole::Vibration);
+        let scale = [-60.0, -20.0];
+        assert_eq!(
+            channels[0].stft.as_ref().unwrap().color_scale_db,
+            Some(scale)
+        );
+        let display_peaks: Vec<_> = channels
+            .iter()
+            .map(|channel| {
+                assert!(channel.calibrated);
+                let peak = channel
+                    .stft
+                    .as_ref()
+                    .unwrap()
+                    .levels_db
+                    .iter()
+                    .flatten()
+                    .flatten()
+                    .copied()
+                    .reduce(f64::max)
+                    .unwrap();
+                (channel.source_channel, peak)
+            })
+            .collect();
+        assert!((scale[0]..=scale[1]).contains(&display_peaks[0].1));
+        drop(analysis);
+
+        let full =
+            compute_committed_recording_hd_stft(&db, "hd-request", 1_000_000, || false).unwrap();
+        for (source_channel, display_peak) in display_peaks {
+            let channel = &full[&source_channel];
+            assert!(
+                (channel.tile.data_max_db - display_peak).abs() < 1e-10,
+                "channel {source_channel}: HD peak {} dB does not match display peak {display_peak} dB",
+                channel.tile.data_max_db
+            );
+            assert_eq!(channel.unit, "dB");
+        }
+        assert_eq!(full[&5].color_scale_db, Some(scale));
+        let expected_gain_db = 20.0 * (99.0_f64 / 2.0).log10();
+        assert!(
+            (full[&0].tile.data_max_db - full[&5].tile.data_max_db - expected_gain_db).abs() < 1e-10
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn committed_hd_stft_reopens_frozen_audio_and_pools_only_for_aggregate_budget() {
+        let (_dir, db) = committed_hd_fixture();
+        let rate = 8_000;
+        let analyze = |options| {
+            let CommittedAnalysis::Complete(result) =
+                analyze_reserved_recording_for_execution_with_golden_options(
+                    &db,
+                    "hd-request",
+                    db.parent().unwrap(),
+                    options,
+                    || false,
+                )
+                .unwrap()
+            else {
+                panic!("expected analysis of the verified record");
+            };
+            assert_eq!(result.verified_status(), Some(JudgmentStatus::Ok));
+            result.into_result()
+        };
+        let mut analysis = analyze(AnalysisOptions::default());
+        for channel in &mut analysis.channels {
+            assert!(channel.stft.take().is_some());
+        }
+        let deferred = analyze(AnalysisOptions {
+            include_display_stft: false,
+        });
+        assert_eq!(
+            serde_json::to_value(analysis).unwrap(),
+            serde_json::to_value(deferred).unwrap()
+        );
+
+        let full =
+            compute_committed_recording_hd_stft(&db, "hd-request", 1_000_000, || false).unwrap();
+        let wire = serde_json::to_value(&full).unwrap();
+        let keys: Vec<_> = wire
+            .as_object()
+            .expect("HD STFT uses a channel-keyed map")
+            .keys()
+            .collect();
+        assert_eq!(keys, ["0", "5"]);
+        for channel in full.values() {
+            assert_eq!(channel.tile.time_start_sec, 0.5 + 128.0 / f64::from(rate));
+            assert_eq!((channel.tile.total_cols, channel.tile.rows), (122, 129));
+            assert_eq!(channel.tile.next_col_offset, None);
+        }
+        let full_len = serde_json::to_vec(&full).unwrap().len();
+        let exactly =
+            compute_committed_recording_hd_stft(&db, "hd-request", full_len, || false).unwrap();
+        assert_eq!(serde_json::to_value(exactly).unwrap(), wire);
+        let short =
+            compute_committed_recording_hd_stft(&db, "hd-request", full_len - 1, || false).unwrap();
+        assert!(serde_json::to_vec(&short).unwrap().len() < full_len);
+        let budget = full_len * 3 / 4; // Each lane fits by itself; the pair doesn't.
+        assert!(full
+            .values()
+            .all(|channel| serde_json::to_vec(channel).unwrap().len() < budget));
+        let bounded =
+            compute_committed_recording_hd_stft(&db, "hd-request", budget, || false).unwrap();
+        assert!(
+            bounded
+                .values()
+                .all(|channel| channel.tile.total_cols < 122
+                    && channel.tile.next_col_offset.is_none())
+        );
+        assert!(serde_json::to_vec(&bounded).unwrap().len() <= budget);
+        assert!(compute_committed_recording_hd_stft(&db, "hd-request", 16, || false).is_err());
+        assert!(matches!(
+            compute_committed_recording_hd_stft(&db, "hd-request", budget, || true),
+            Err(AnalysisError::Cancelled)
+        ));
+    }
+
+    #[test]
     fn steady_segment_failed_tone_retains_curves_without_headline_scalars() {
         let temp = tempfile::tempdir().unwrap();
         let mut manifest = loudness_fixture(temp.path(), 44_100, 1_000.0, 65.0);
@@ -2624,6 +3182,7 @@ mod tests {
                 wav,
                 None,
                 CapacityPolicy::Reject,
+                AnalysisOptions::default(),
                 || false,
             )
             .unwrap() else {
@@ -2716,6 +3275,7 @@ mod tests {
             &mut GoldenSamples::new(None),
             Some(false),
             &OfflineSource::default(),
+            AnalysisOptions::default(),
             || false,
         )
         .unwrap()
@@ -2792,6 +3352,7 @@ mod tests {
                     context,
                     &mut loudness_input::ScanBudget::new(),
                     |_| unreachable!("no configured golden"),
+                    true,
                     &|| false,
                 )
                 .unwrap();
@@ -3088,6 +3649,7 @@ mod tests {
             &manifest,
             &mut references,
             &OfflineSource::default(),
+            AnalysisOptions::default(),
             || false,
         )
         .unwrap();
@@ -3137,6 +3699,7 @@ mod tests {
                 &manifest,
                 &mut GoldenSamples::new(Some(&root)),
                 &OfflineSource::default(),
+                AnalysisOptions::default(),
                 || false,
             )
             .unwrap();
@@ -3393,7 +3956,7 @@ mod tests {
 
     #[test]
     fn chart_projection_keeps_peaks_and_limits_stft_work() {
-        assert!(!stft_fits(1_000_000, 1024, 0.9999));
+        assert!(!stft_fits(1_000_000, 1024, 64));
         let (positions, values) =
             peak_buckets(&[0.0, 1.0, 2.0, 3.0], &[-10.0, 1.0, 2.0, -100.0], 2, 0.0);
         assert_eq!(positions, [1.0, 2.0]);
