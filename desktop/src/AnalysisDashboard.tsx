@@ -14,20 +14,23 @@ import { describeJudgment, type StoredJudgment } from './recordingJudgment';
 import type { useImportedAudio } from './useImportedAudio';
 import { currentAxisLabel, parseCurrentTrace, type CurrentTrace } from './currentTrace';
 import { dashboardPanelTitles, defaultDevelopDashboardLayout, isDefaultDashboardLayout, isDefaultDevelopDashboardLayout, resolveDashboardChannel, type DashboardLayout, type DashboardPanel, type DashboardPresentation } from './dashboardLayout';
-import { readSavedSummaryRows, type DevelopHistoricalDashboard, type HistoricalDashboardSelection } from './developHistoricalDashboard';
+import { readSavedSummaryRows, type ChartMetricPill, type DevelopHistoricalDashboard, type HistoricalDashboardSelection } from './developHistoricalDashboard';
 import { useHistoricalAnalysis, type HistoricalAnalysisCache, type StaleSelectionHandler } from './historicalAnalysisCache';
 import { stftScoreMetrics, vibrationFrequencyMetrics, vibrationPulseMetrics } from './vibrationMetrics';
 import './AnalysisDashboard.css';
 
 type PanelPosition = { panel?: DashboardPanel; laneLabel?: string; emptyLabel?: string };
 
-function MetricPills({ pills }: { pills: readonly string[] }) {
+function MetricPills({ pills }: { pills: ReadonlyArray<string | ChartMetricPill> }) {
   return <span className="chart-metric-pills">
-    {pills.map(pill => <span key={pill} className="chart-metric-pill">{pill}</span>)}
+    {pills.map(pill => {
+      const text = typeof pill === 'string' ? pill : pill.text;
+      return <span key={text} className="chart-metric-pill">{text}</span>;
+    })}
   </span>;
 }
 
-function metricPillsAction(pills?: readonly string[]) {
+function metricPillsAction(pills?: ReadonlyArray<string | ChartMetricPill>) {
   return pills && pills.length > 0 ? <MetricPills pills={pills} /> : undefined;
 }
 

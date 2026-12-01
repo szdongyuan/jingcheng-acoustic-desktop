@@ -1,4 +1,4 @@
-import { dictionary } from './analysisData';
+import { dictionary, finite } from './analysisData';
 
 const splLimitFields = ['spl_lower_limit', 'spl_upper_limit', 'spl_average_lower_limit', 'spl_average_upper_limit'] as const;
 const splNumericFields = ['spl_time_constant', ...splLimitFields] as const;
@@ -13,7 +13,6 @@ const loudnessFlagFields = [
 ] as const;
 const loudnessFields = [...loudnessNumericFields, ...loudnessFlagFields] as const;
 const stftNumbers = {
-  stft_overlap: { accepts: (value: number) => value >= 0 && value < 1, error: 'STFT 重叠率须大于等于 0 且小于 1。' },
   stft_color_scale_min_db: { accepts: Number.isFinite, error: 'STFT 色阶下限须为有限数值。' },
   stft_color_scale_max_db: { accepts: Number.isFinite, error: 'STFT 色阶上限须为有限数值。' },
   stft_score_percentile: { accepts: (value: number) => value > 0 && value <= 100, error: 'STFT 评分分位数须大于 0 且不超过 100。' },
@@ -34,19 +33,20 @@ const numericFields = [...splNumericFields, ...loudnessNumericFields, ...stftNum
 const flagFields = [...splFlagFields, ...loudnessFlagFields, ...stftFlagFields] as const;
 export const weightingValues = ['A', 'C', 'Z'] as const;
 export const fftSizes = ['256', '512', '1024', '2048', '4096', '8192'] as const;
+export const stftWinLengths = ['256', '512', '1024', '2048', '4096'] as const;
 export const loudnessUnits = ['sone', 'phon'] as const;
 const acousticChoices = {
   spl_weighting: weightingValues, fft_weighting: weightingValues, oct_weighting: weightingValues,
   fft_nfft: fftSizes, fft_x_axis_scale: ['linear', 'log'],
 } as const;
-const stftChoices = { stft_nfft: fftSizes, stft_score_summary_mode: ['min', 'mean', 'percentile'] } as const;
+const stftChoices = { stft_score_summary_mode: ['min', 'mean', 'percentile'] } as const;
 const choiceFields = { ...acousticChoices, loudness_unit: loudnessUnits, ...stftChoices } as const;
 const curveFields = ['fft_band_limits', 'oct_band_limits'] as const;
 
 type NumericField = typeof numericFields[number];
 export type FlagField = typeof flagFields[number];
 type ChoiceField = keyof typeof choiceFields;
-export type TextField = NumericField | ChoiceField;
+export type TextField = NumericField | ChoiceField | 'stft_win_length' | 'stft_hop';
 type CurveField = typeof curveFields[number];
 type GoldenMode = 'off' | 'absolute' | 'delta';
 export type CurveKind = 'lower' | 'upper';
@@ -131,6 +131,7 @@ export type MetricChannel = {
   recording: boolean;
   revision: string;
   settings: MetricSettings;
+  stft_params_materialized: boolean;
   fft_golden_mode: GoldenMode;
   oct_golden_mode: GoldenMode;
   has_golden_sample: boolean;
@@ -165,7 +166,8 @@ export function readMetricChannel(value: unknown): MetricChannel | null {
   if (!data || typeof data.channel_index !== 'number' || !Number.isInteger(data.channel_index)
     || data.channel_index < 0 || data.channel_index > 65_535 || typeof data.recording !== 'boolean'
     || typeof data.revision !== 'string' || !data.revision || !goldenMode(data.fft_golden_mode)
-    || !goldenMode(data.oct_golden_mode) || typeof data.has_golden_sample !== 'boolean') return null;
+    || !goldenMode(data.oct_golden_mode) || typeof data.has_golden_sample !== 'boolean'
+    || (Object.hasOwn(data, 'stft_params_materialized') && typeof data.stft_params_materialized !== 'boolean')) return null;
   const settings = dictionary(data.settings);
   if (!settings || ![...splNumericFields, ...splFlagFields, ...Object.keys(acousticChoices), ...curveFields]
     .every(key => Object.hasOwn(settings, key))) return null;
@@ -182,7 +184,8 @@ export function readMetricChannel(value: unknown): MetricChannel | null {
     parsed = { ...settings, steady_segment_config: steady };
   }
   const { channel_index, recording, revision, fft_golden_mode, oct_golden_mode, has_golden_sample } = data;
-  return { channel_index, recording, revision, settings: parsed, fft_golden_mode, oct_golden_mode, has_golden_sample };
+  return { channel_index, recording, revision, settings: parsed, fft_golden_mode, oct_golden_mode, has_golden_sample,
+    stft_params_materialized: data.stft_params_materialized !== false };
 }
 
 function readWithDefaults<T extends object>(value: unknown, defaults: T): T | null {
@@ -224,7 +227,7 @@ function numericText(value: unknown): string {
 }
 
 function choiceText(field: ChoiceField, value: unknown): string {
-  const text = field === 'fft_nfft' || field === 'stft_nfft' ? numericText(value) : value;
+  const text = field === 'fft_nfft' ? numericText(value) : value;
   return typeof text === 'string' && (choiceFields[field] as readonly string[]).includes(text) ? text : '';
 }
 
@@ -251,7 +254,26 @@ function draftCurves(raw: unknown, nextId: () => number): Curve[] | null {
   return curves;
 }
 
+function validWinLength(text: string): boolean {
+  return (stftWinLengths as readonly string[]).includes(text);
+}
+
+function validHop(hop: unknown, winLength: number): hop is number {
+  return finite(hop) && Number.isInteger(hop) && hop >= 64 && hop <= winLength;
+}
+
+function savedStftPair(settings: MetricSettings) {
+  const win = numericText(settings.stft_win_length);
+  const legacy = numericText(settings.stft_nfft);
+  const winLength = validWinLength(win) ? Number(win) : validWinLength(legacy) ? Number(legacy) : legacy === '8192' ? 4096 : 1024;
+  const overlap = settings.stft_overlap;
+  const hop = validHop(settings.stft_hop, winLength) ? settings.stft_hop
+    : Math.max(64, Math.round(winLength * (1 - (finite(overlap) && overlap >= 0 && overlap < 1 ? overlap : 0.5))));
+  return { winLength, hop };
+}
+
 export function metricsDraft(settings: MetricChannel['settings'], nextId: () => number): MetricsDraft {
+  const { winLength, hop } = savedStftPair(settings);
   return {
     text: {
       spl_time_constant: numericText(settings.spl_time_constant),
@@ -263,8 +285,7 @@ export function metricsDraft(settings: MetricChannel['settings'], nextId: () => 
       spl_weighting: choiceText('spl_weighting', settings.spl_weighting),
       fft_nfft: choiceText('fft_nfft', settings.fft_nfft), fft_weighting: choiceText('fft_weighting', settings.fft_weighting),
       fft_x_axis_scale: choiceText('fft_x_axis_scale', settings.fft_x_axis_scale), oct_weighting: choiceText('oct_weighting', settings.oct_weighting),
-      stft_nfft: choiceText('stft_nfft', settings.stft_nfft),
-      stft_overlap: numericText(settings.stft_overlap),
+      stft_win_length: String(winLength), stft_hop: String(hop),
       stft_color_scale_min_db: numericText(settings.stft_color_scale_min_db),
       stft_color_scale_max_db: numericText(settings.stft_color_scale_max_db),
       stft_score_summary_mode: choiceText('stft_score_summary_mode', settings.stft_score_summary_mode),
@@ -398,10 +419,10 @@ function savedCurves(curves: Curve[]): SavedCurve[] | null {
 
 type PatchResult = {
   dirty: boolean; patch: SettingsPatch; error: string;
-  limitErrors?: LimitErrors; steadyErrors?: SteadyErrors; expectedSteady?: SteadyConfig;
+  limitErrors?: LimitErrors; steadyErrors?: SteadyErrors; expectedSteady?: SteadyConfig; hopError?: string;
 };
 
-export function metricsPatch(settings: MetricChannel['settings'], draft: MetricsDraft): PatchResult {
+export function metricsPatch(settings: MetricChannel['settings'], draft: MetricsDraft, stftParamsMaterialized = true): PatchResult {
   const patch: SettingsPatch = {};
   const unit = choiceText('loudness_unit', draft.text.loudness_unit);
   const numericLimitErrors: LimitErrors = {};
@@ -428,10 +449,10 @@ export function metricsPatch(settings: MetricChannel['settings'], draft: Metrics
     if (value === choiceText(name, settings[name])) continue;
     if (!(choiceFields[name] as readonly string[]).includes(value)) {
       error ||= name === 'loudness_unit' ? '请选择响度单位。' : name.startsWith('stft_')
-        ? '请选择有效的 STFT 点数和评分汇总方式。' : '请选择有效的计权、FFT 点数和横轴。';
+        ? '请选择有效的 STFT 评分汇总方式。' : '请选择有效的计权、FFT 点数和横轴。';
       continue;
     }
-    patch[name] = name === 'fft_nfft' || name === 'stft_nfft' ? Number(value) : value;
+    patch[name] = name === 'fft_nfft' ? Number(value) : value;
   }
   for (const name of flagFields) {
     if (draft.flags[name] !== (settings[name] === true)) patch[name] = draft.flags[name];
@@ -487,8 +508,21 @@ export function metricsPatch(settings: MetricChannel['settings'], draft: Metrics
     const original = draftCurves(settings[field], () => 0);
     if (!original || JSON.stringify(savedCurves(original)) !== JSON.stringify(saved)) patch[field] = saved;
   }
-  if (error) return { dirty: true, patch: {}, error, limitErrors, steadyErrors };
-  return { dirty: Object.keys(patch).length > 0, patch, error: '', expectedSteady };
+  const { stft_win_length, stft_hop } = draft.text;
+  const winLength = Number(stft_win_length);
+  const hop = parseNumber(stft_hop);
+  const before = savedStftPair(settings);
+  const stftDirty = winLength !== before.winLength || hop !== before.hop;
+  const dirty = stftDirty || Object.keys(patch).length > 0;
+  let hopError: string | undefined;
+  if (!validWinLength(stft_win_length)) error ||= '请选择有效的 STFT 窗长。';
+  else if (!validHop(hop, winLength)) hopError = `STFT 步长须为 64–${winLength} 之间的整数。`;
+  else if (stftDirty || !stftParamsMaterialized) {
+    patch.stft_win_length = winLength;
+    patch.stft_hop = hop;
+  }
+  if (error || hopError) return { dirty: true, patch: {}, error, hopError, limitErrors, steadyErrors };
+  return { dirty, patch, error: '', expectedSteady };
 }
 
 export function confirmsMetricsPatch(settings: MetricChannel['settings'], { patch, expectedSteady }: PatchResult): boolean {
