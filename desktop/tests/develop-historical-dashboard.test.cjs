@@ -198,6 +198,7 @@ test('supports capacity 24, promotes manual judgment in place, and prefetches qu
   assert.equal(cache24.promoteManualJudgment(promotedNext, 'PASS', null), true);
   assert.equal(cache24.peek(batch[0]), null);
   const warmed = cache24.peek(promotedNext);
+  assert.equal(warmed?.manualRevision, promotedNext.manualRevision, 'the snapshot identity must match the promoted cache key');
   assert.equal(warmed?.currentJudgment, 'PASS');
   assert.equal(warmed?.faultType, null);
   assert.equal(await cache24.read(promotedNext), warmed);

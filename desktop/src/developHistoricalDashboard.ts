@@ -36,9 +36,7 @@ export type HistoricalDashboardPanel = {
   current?: HeatmapProps['current'];
   timeRangeSec?: HeatmapProps['timeRangeSec'];
 };
-export type DevelopHistoricalDashboard = {
-  runId: string;
-  configId: string;
+export type DevelopHistoricalDashboard = HistoricalDashboardSelection & {
   configName: string | null;
   workorder: { sn: string | null; model: string | null };
   layout: DashboardLayout | null;
@@ -410,7 +408,8 @@ export function parseDevelopHistoricalDashboard(
     return { panel, title, channel, channelLabel, plot, ...stftOptions, ...(metricPills.length && { metricPills }) };
   });
   return {
-    runId: expected.runId, configId: expected.configId,
+    runId: expected.runId, configId: expected.configId, causalRevision: expected.causalRevision,
+    manualRevision: expected.manualRevision, successfulAttemptId: expected.successfulAttemptId,
     configName: text(frozen.config_name) ?? text(frozen.name),
     workorder: { sn: text(workorder.sn) ?? text(workorder.sn_code), model: text(workorder.model) ?? text(workorder.product_model) },
     layout, panels, summary, steadySegment, steadySegmentChannelLabel,

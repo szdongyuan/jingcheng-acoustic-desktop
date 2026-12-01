@@ -94,6 +94,15 @@ async function until(check) {
 }
 const savedDashboard = (cache, stftCache, selected = selection) => h(HistoricalAnalysisDashboard, { selection: selected, available: true, cache, stftCache });
 const click = node => act(async () => { node.click(); });
+const pointer = (window, target, type, clientX, clientY) => act(async () => target.dispatchEvent(new window.PointerEvent(type,
+  { bubbles: true, cancelable: true, pointerId: 3, clientX, clientY })));
+
+async function dragCard(window, card, edge) {
+  const handle = card.querySelector(`[data-edge="${edge}"]`);
+  await pointer(window, handle, 'pointerdown', 431, 161);
+  await pointer(window, handle, 'pointermove', 20, -60);
+  await pointer(window, handle, 'pointerup', 20, -60);
+}
 
 test('floating keeps the same canvas and sibling in the grid; restores on button, Escape and selection change', async () => mount(async ({ window, document, render, captured, shrinkTo }) => {
   const cache = historyCache(fixture);
@@ -101,14 +110,9 @@ test('floating keeps the same canvas and sibling in the grid; restores on button
   const card = document.querySelector(panel('spl'));
   const canvas = card.querySelector('canvas');
   const sibling = document.querySelector(panel('loudness'));
-  const handle = card.querySelector('[data-edge="nw"]');
   assert.deepEqual([...card.querySelectorAll('.chart-resize-handle')].map(handle => handle.dataset.edge).sort(), ['e', 'n', 'ne', 'nw', 's', 'se', 'sw', 'w']);
-  const pointer = (type, clientX, clientY) => act(async () => handle.dispatchEvent(new window.PointerEvent(type,
-    { bubbles: true, cancelable: true, pointerId: 3, clientX, clientY })));
   const drag = async () => {
-    await pointer('pointerdown', 431, 161);
-    await pointer('pointermove', 20, -60);
-    await pointer('pointerup', 20, -60);
+    await dragCard(window, card, 'nw');
     assert.equal(card.dataset.floating, 'true');
     const placeholder = document.querySelector('.chart-card-placeholder');
     assert.deepEqual([placeholder.style.gridRow, placeholder.style.gridColumn], ['2 / span 1', '1 / span 1']);
@@ -135,6 +139,24 @@ test('floating keeps the same canvas and sibling in the grid; restores on button
   await drag();
   await render(savedDashboard(cache, undefined, { ...selection, runId: 'another-run' }));
   restored();
+}));
+
+test('dragging an earlier card restores the later owner, but does not affect a separate dashboard', async () => mount(async ({ window, document, render }) => {
+  const cache = historyCache(fixture);
+  await render(h('div', null, savedDashboard(cache), savedDashboard(cache)));
+  const [first, second] = document.querySelectorAll('.historical-dashboard-stage');
+  const earlier = first.querySelector(panel('spl'));
+  const later = first.querySelector(panel('loudness'));
+  const other = second.querySelector(panel('loudness'));
+  const oldCanvas = later.querySelector('canvas');
+  await dragCard(window, later, 'n');
+  await dragCard(window, other, 'n');
+  assert.equal(later.dataset.floating, 'true');
+  await dragCard(window, earlier, 'e');
+  assert.deepEqual([...first.querySelectorAll('[data-floating="true"]')].map(card => card.dataset.dashboardPanel), ['spl']);
+  assert.equal(first.querySelectorAll('.chart-card-placeholder').length, 1);
+  assert.equal(other.dataset.floating, 'true');
+  assert.strictEqual(later.querySelector('canvas'), oldCanvas);
 }));
 
 const currentTrace = { unit: 'A', times_sec: [1.5, 2], values_a: [1, 2] };
@@ -210,6 +232,36 @@ test('historical loading is separate from the score, both lanes paint HD, retry 
   assert.doesNotMatch(vibration().textContent, /电流趋势|160 × 96/);
 }));
 
+test('an exact uncached history reply fetches HD without borrowing a retained revision’s charts', async () => mount(async ({ document, render, raster }) => {
+  const saved = { ...fixture, charts_state: 'not_saved', review: { ...fixture.review, chart_payload: null } };
+  const next = { ...selection, causalRevision: '99', manualRevision: '100', successfulAttemptId: 'new-attempt' };
+  const historyReply = deferred(), nextTile = deferred();
+  const cache = new HistoricalAnalysisCache(expected => expected.causalRevision === next.causalRevision ? historyReply.promise : Promise.resolve(saved));
+  const calls = [];
+  const stftCache = new HistoricalStftCache(async (_method, params) => {
+    if (params.cancel) return { status: 'cancelled' };
+    calls.push(params.expected);
+    if (params.expected.causal_revision === next.causalRevision) await nextTile.promise;
+    return stftReply(params, 'ready');
+  });
+  const card = () => document.querySelector(panel('stft'));
+  const painted = () => raster.some(([canvas, cols, rows]) => canvas === card().querySelector('canvas') && cols === 3 && rows === 2);
+  await render(savedDashboard(cache, stftCache));
+  assert.equal(cache.peek(selection), null);
+  assert.deepEqual(calls, [{ causal_revision: selection.causalRevision, manual_judgment_revision: selection.manualRevision,
+    latest_successful_attempt_id: selection.successfulAttemptId }]);
+  await until(painted);
+  await render(savedDashboard(cache, stftCache, next));
+  assert.equal(calls.length, 1, 'retained charts must not start HD for another revision of the same run');
+  await act(async () => historyReply.resolve({ ...saved, causal_revision: next.causalRevision,
+    manual_judgment_revision: next.manualRevision, latest_successful_attempt_id: next.successfulAttemptId }));
+  assert.deepEqual(calls.at(-1), { causal_revision: next.causalRevision, manual_judgment_revision: next.manualRevision,
+    latest_successful_attempt_id: next.successfulAttemptId });
+  assert.ok(card().querySelector('.stft-loading-box'));
+  await act(async () => nextTile.resolve());
+  await until(painted);
+}));
+
 test('an out-of-range archived lane reports a chart error without interrupting the valid lane', async () => mount(async ({ document, render }) => {
   const saved = twoLaneDashboard();
   saved.frozen_config.selected_channels = [4, 65536];
@@ -227,36 +279,98 @@ test('an out-of-range archived lane reports a chart error without interrupting t
   assert.deepEqual(calls, [4]);
 }));
 
+const legacy = { job_id: 'job', audio_data_id: 'audio', config_id: '7', phase: 'complete', current: { phase: 'finished', unit: 'A',
+  detail: null, time_quality: 'estimated', points: [{ time_sec: 1.5, value: 1 }, { time_sec: 2, value: 2 }] }, result: { audio_data_id: 'audio', sample_rate: 1000, start_frame: 0, end_frame: 3000,
+  judgment: { status: 'ok', checks: [] }, channels: [{ source_channel: 4, role: 'sound', calibrated: true,
+    spl_trace: { times_sec: [0, 1, 2], levels_db: [25, 30, 35] }, stft_score: { times_sec: [0.5, 1, 1.5], scores: [80, 81, 82], summary_score: 81, summary_mode: 'mean' } }] } };
+const legacyReady = { ...legacy, stft_state: 'ready', stft: { 4: { unit: 'dB', color_scale_db: null, tile } } };
+const legacyStftCard = document => [...document.querySelectorAll('.legacy-card')].find(card => card.querySelector('h2').textContent.startsWith('时频图'));
+const legacyHeatmap = card => card.querySelector('canvas[aria-label^="时频图"]');
+function Legacy() {
+  const analysis = useRecordingAnalysis({ enabled: true, jobId: legacy.job_id, audioId: legacy.audio_data_id, configId: legacy.config_id });
+  return h(AnalysisDashboard, { analysis, judgment: { label: 'OK', source: 'auto' }, judgmentPending: false });
+}
+
+test('floating an expanded legacy score card keeps the measured, unclamped slot across consecutive drags', async () => mount(async ({ window, document, render }) => {
+  window.backend = { invoke: async () => legacyReady };
+  await render(h(Legacy));
+  const card = legacyStftCard(document);
+  await until(() => legacyHeatmap(card));
+  const details = card.querySelector('.stft-score details');
+  await click(details.querySelector('summary'));
+  assert.equal(details.open, true);
+  const initial = rect(430, 100, 265, 620);
+  card.getBoundingClientRect = () => card.dataset.floating ? rect(430, 100, 330, 230) : initial;
+  const slot = () => document.querySelector('.chart-card-placeholder');
+  const sibling = document.querySelector('canvas[aria-label^="声压级"]');
+  for (const edge of ['n', 'e']) {
+    await dragCard(window, card, edge);
+    assert.deepEqual([slot().style.minWidth, slot().style.minHeight], ['265px', '620px']);
+    assert.strictEqual(document.querySelector('canvas[aria-label^="声压级"]'), sibling);
+  }
+  await click([...card.querySelectorAll('button')].find(button => button.textContent === '还原'));
+  assert.equal(slot(), null);
+  assert.equal(details.open, true);
+}));
+
 test('legacy complete polls without AI and paints quantized STFT while keeping judgment and sibling charts', async () => mount(async ({ window, document, render, raster }) => {
   const second = deferred();
   let calls = 0;
-  const base = { job_id: 'job', audio_data_id: 'audio', config_id: '7', phase: 'complete', current: { phase: 'finished', unit: 'A',
-    detail: null, time_quality: 'estimated', points: [{ time_sec: 1.5, value: 1 }, { time_sec: 2, value: 2 }] }, result: { audio_data_id: 'audio', sample_rate: 1000, start_frame: 0, end_frame: 3000,
-    judgment: { status: 'ok', checks: [] }, channels: [{ source_channel: 4, role: 'sound', calibrated: true,
-      spl_trace: { times_sec: [0, 1, 2], levels_db: [25, 30, 35] } }] } };
   window.backend = { invoke: async (method, params) => {
     assert.equal(method, 'test.analysis_status');
     assert.deepEqual(params, { job_id: 'job' });
-    if (++calls === 1) return { ...base, stft_state: 'loading' };
+    if (++calls === 1) return { ...legacy, stft_state: 'loading' };
     await second.promise;
-    return { ...base, stft_state: 'ready', stft: { 4: { unit: 'dB', color_scale_db: null, tile } } };
+    return legacyReady;
   } };
-  function Legacy() {
-    const analysis = useRecordingAnalysis({ enabled: true, jobId: 'job', audioId: 'audio', configId: '7' });
-    return h(AnalysisDashboard, { analysis, judgment: { label: 'OK', source: 'auto' }, judgmentPending: false });
-  }
   await render(h(Legacy));
-  const stftCard = [...document.querySelectorAll('.legacy-card')].find(card => card.querySelector('h2').textContent.startsWith('时频图'));
+  const stftCard = legacyStftCard(document);
   assert.equal(stftCard.querySelector('.panel-heading .chart-metric-pill.hd')?.textContent, '异步计算中…');
   assert.match(stftCard.querySelector('.stft-loading-box').textContent, /正在异步计算 1:1 高清时频图…/);
-  assert.equal(stftCard.querySelector('canvas'), null);
+  assert.equal(legacyHeatmap(stftCard), null);
   assert.equal(document.querySelector('.analysis-summary .label-badge').textContent, '自动合格（OK）');
   const sibling = document.querySelector('canvas[aria-label^="声压级"]');
   assert.ok(sibling);
   await until(() => calls === 2);
   await act(async () => second.resolve());
-  await until(() => raster.some(([canvas, w, rows]) => canvas === stftCard.querySelector('canvas') && w === 3 && rows === 2));
+  await until(() => raster.some(([canvas, w, rows]) => canvas === legacyHeatmap(stftCard) && w === 3 && rows === 2));
   assert.equal(stftCard.querySelector('.stft-loading-box, .chart-metric-pill.hd'), null);
-  assert.match(stftCard.querySelector('canvas').getAttribute('aria-label'), /右轴电流/);
+  assert.match(legacyHeatmap(stftCard).getAttribute('aria-label'), /右轴电流/);
   assert.strictEqual(document.querySelector('canvas[aria-label^="声压级"]'), sibling);
+}));
+
+test('retrying a failed legacy STFT poll leaves completed judgment and sibling charts mounted', async () => mount(async ({ window, document, render, raster }) => {
+  const retryReply = deferred();
+  let calls = 0;
+  window.backend = { invoke: async (method, params) => {
+    assert.equal(method, 'test.analysis_status');
+    assert.deepEqual(params, { job_id: legacy.job_id });
+    if (++calls === 1) return { ...legacy, stft_state: 'loading' };
+    if (calls === 2) throw new Error('时频图状态读取暂时失效');
+    await retryReply.promise;
+    return legacyReady;
+  } };
+  await render(h(Legacy));
+  const card = legacyStftCard(document);
+  const sibling = document.querySelector('canvas[aria-label^="声压级"]');
+  const judgment = document.querySelector('.analysis-summary .label-badge');
+  assert.ok(sibling && judgment);
+  const kept = () => {
+    assert.strictEqual(document.querySelector('canvas[aria-label^="声压级"]'), sibling);
+    assert.strictEqual(document.querySelector('.analysis-summary .label-badge'), judgment);
+    assert.equal(judgment.textContent, '自动合格（OK）');
+  };
+  await until(() => card.querySelector('[role="alert"]'));
+  assert.match(card.querySelector('[role="alert"]').textContent, /时频图状态读取暂时失效/);
+  kept();
+  const retry = [...card.querySelectorAll('button')].find(button => button.textContent === '重试');
+  assert.ok(retry, 'the error banner offers a chart-local retry');
+  await click(retry);
+  assert.equal(calls, 3);
+  assert.ok(card.querySelector('.stft-loading-box'));
+  kept();
+  await act(async () => retryReply.resolve());
+  await until(() => raster.some(([canvas, cols, rows]) => canvas === legacyHeatmap(card) && cols === 3 && rows === 2));
+  assert.equal(card.querySelector('.stft-loading-box, [role="alert"]'), null);
+  kept();
 }));
