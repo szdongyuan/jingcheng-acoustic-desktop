@@ -252,7 +252,7 @@ fn validate_observed_workorder(station: &StationRunPlan) -> Result<()> {
         }
     }
     if let Some(speed) = order.rotation_speed {
-        expected.insert("rotation_speed".into(), json!(speed));
+        expected.insert("rotation_speed".into(), json!(f64::from(speed)));
     }
     if station.plc.torque_configured() {
         if order.torque.is_none() || order.torque_source.is_none() || order.torque_status.is_none() {

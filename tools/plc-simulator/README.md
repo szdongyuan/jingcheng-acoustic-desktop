@@ -21,7 +21,6 @@
 
 - `0.0` (`BOOL`): `StartSignal`（测试触发位）
 - `2.0` (`REAL`): `CurrentValue`（电流 REAL/A）
-- `6.0` (`INT16`): `RotationSpeed`（转速 rpm）
 - `8.0` (`BOOL`): `ResTestingSignal`（检测中反馈）
 - `8.1` (`BOOL`): `ResFinishSignal`（完成反馈）
 - `10.0` (`INT16`): `ResErrorCode`（异常代码）
@@ -40,6 +39,7 @@
 - `58.0` (`REAL`): `ResAiScoreLimitDown`（返回 AI 评分下限）
 - `62.0` (`STRING[16]`): `SnCode`（输入 SN 码，正文最长 15 ASCII 字符）
 - `80.0` (`STRING[36]`): `ProductModel`（输入产品型号）
+- `180.0` (`REAL`, f32 BE): `RotationSpeed`（转速 rpm）。旧版 `6.0` 地址需改为 `180.0`，以避开 `8.0` 和 `8.1` 握手位。
 
 ## S7 DB 1001 偏移量定义（工艺 PLC）
 

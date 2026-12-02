@@ -42,7 +42,6 @@ PROCESS_PARAM_FIELDS: tuple[tuple[str, str, int, float], ...] = (
 
 BIT_START = 0          # 0.0
 OFF_CURRENT = 2        # 2.0 REAL
-OFF_ROTATION_SPEED = 6 # 6.0 INT16
 BIT_TESTING = 64       # 8.0 (byte 8 bit 0)
 BIT_FINISH = 65        # 8.1 (byte 8 bit 1)
 OFF_RES_ERROR_CODE = 10 # 10.0 INT16
@@ -69,6 +68,7 @@ OFF_RES_SN = 124       # 124.0 optional writeback STRING[16]
 CAP_RES_SN = 16
 OFF_RES_PRODUCT_MODEL = 142 # 142.0 optional writeback STRING[36]
 CAP_RES_PRODUCT_MODEL = 36
+OFF_ROTATION_SPEED = 180 # 180.0 REAL
 
 LIMIT_OFFSETS: tuple[int, ...] = (
     OFF_RES_SPL_LIMIT_UP,
@@ -111,7 +111,7 @@ def _init_station_db(buf: bytearray) -> None:
         buf[offset] = max_cap
         buf[offset + 1] = 0
     struct.pack_into(">f", buf, OFF_CURRENT, 1.50)
-    struct.pack_into(">h", buf, OFF_ROTATION_SPEED, 1500)
+    struct.pack_into(">f", buf, OFF_ROTATION_SPEED, 1500.0)
     struct.pack_into(">f", buf, OFF_TORQUE, 12.5)
     for limit_off in LIMIT_OFFSETS:
         struct.pack_into(">f", buf, limit_off, -1.0)
@@ -240,7 +240,7 @@ class PlcSimulatorManager:
             "models": ["JC-M100", "JC-M200", "JC-M300", "JC-M400"],
             "torque_min": 8.5,
             "torque_max": 24.5,
-            "rotation_speed": 1500,
+            "rotation_speed": 1500.0,
         }
         self._loop_dispatched = 0
         self._loop_completed = 0
@@ -329,7 +329,7 @@ class PlcSimulatorManager:
                 "res_finish": _get_bit(buf, BIT_FINISH),
                 "res_result": _get_bit(buf, BIT_RESULT),
                 "current": round(struct.unpack_from(">f", buf, OFF_CURRENT)[0], 3),
-                "rotation_speed": struct.unpack_from(">h", buf, OFF_ROTATION_SPEED)[0],
+                "rotation_speed": struct.unpack_from(">f", buf, OFF_ROTATION_SPEED)[0],
                 "sn": _get_s7_string(buf, OFF_SN, CAP_SN),
                 "model": _get_s7_string(buf, OFF_MODEL, CAP_MODEL),
                 "torque": round(struct.unpack_from(">f", buf, OFF_TORQUE)[0], 3),
@@ -531,17 +531,20 @@ class PlcSimulatorManager:
         torque: int | float | None = None,
         current: int | float | None = None,
     ) -> None:
+        # Encode all REALs first so an overflow cannot leave a partial workorder.
+        reals = [
+            (offset, struct.pack(">f", float(value)))
+            for offset, value in (
+                (OFF_ROTATION_SPEED, rotation_speed), (OFF_TORQUE, torque), (OFF_CURRENT, current),
+            )
+            if value is not None
+        ]
         if sn is not None:
             _set_s7_string(buf, OFF_SN, CAP_SN, str(sn).strip(), MAX_SN_LEN)
         if model is not None:
             _set_s7_string(buf, OFF_MODEL, CAP_MODEL, str(model).strip())
-        if rotation_speed is not None:
-            clamped = max(-32768, min(32767, int(round(float(rotation_speed)))))
-            struct.pack_into(">h", buf, OFF_ROTATION_SPEED, clamped)
-        if torque is not None:
-            struct.pack_into(">f", buf, OFF_TORQUE, float(torque))
-        if current is not None:
-            struct.pack_into(">f", buf, OFF_CURRENT, float(current))
+        for offset, encoded in reals:
+            buf[offset : offset + len(encoded)] = encoded
 
     def update_workorder(
         self,
@@ -644,7 +647,7 @@ class PlcSimulatorManager:
         models: list[str] | None = None,
         torque_min: float = 8.5,
         torque_max: float = 24.5,
-        rotation_speed: int = 1500,
+        rotation_speed: float = 1500.0,
     ) -> dict[str, Any]:
         with self._lock:
             requested = stations if stations else list(self._loop_config["stations"])
@@ -655,15 +658,16 @@ class PlcSimulatorManager:
             if not active_stations:
                 raise RuntimeError("请先启动至少一个工位仿真服务器（工位 A 或工位 B）后再开启随机触发")
 
-            self._clear_loop_timers_locked()
-
             clean_models = [str(m).strip() for m in (models or []) if str(m).strip()]
             if not clean_models:
                 clean_models = list(self._loop_config["models"]) or ["JC-M100"]
             t_lo = min(float(torque_min), float(torque_max))
             t_hi = max(float(torque_min), float(torque_max))
+            speed = float(rotation_speed)
+            # A candidate loop must fit the PLC REAL fields before it replaces the current loop.
+            struct.pack(">fff", speed, t_lo, t_hi)
 
-            self._loop_config = {
+            config = {
                 "stations": active_stations,
                 "mode": "interval" if mode == "interval" else "finish_edge",
                 "total_cycles": max(0, int(total_cycles)),
@@ -673,8 +677,10 @@ class PlcSimulatorManager:
                 "models": clean_models,
                 "torque_min": t_lo,
                 "torque_max": t_hi,
-                "rotation_speed": max(0, min(32767, int(rotation_speed))),
+                "rotation_speed": speed,
             }
+            self._clear_loop_timers_locked()
+            self._loop_config = config
             self._loop_id += 1
             self._loop_active = True
             self._loop_dispatched = 0

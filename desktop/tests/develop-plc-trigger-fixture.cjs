@@ -30,8 +30,8 @@ const RESET_WRITES = [
   { kind: 'bit', address: 0, value: false },
 ];
 const WORKORDERS = [
-  { station: 'Fixture PLC A', sn: 'PLC-A', model: 'MOTOR-A', speed: 1234 },
-  { station: 'Fixture PLC B', sn: 'PLC-B', model: 'MOTOR-B', speed: -2345 },
+  { station: 'Fixture PLC A', sn: 'PLC-A', model: 'MOTOR-A', speed: 1234.5 },
+  { station: 'Fixture PLC B', sn: 'PLC-B', model: 'MOTOR-B', speed: -2345.25 },
 ];
 
 function realInput(argument, kind) {
@@ -107,7 +107,7 @@ with closing(sqlite3.connect(path.as_uri() + "?mode=rw", uri=True)) as db, db:
             ("Fixture PLC " + letter, f"{host}:{port}")).lastrowid
         db.execute("""INSERT INTO plc_field_offset_table(
             plc_id, start_signal_offset, rotation_speed_offset, sn_code_offset, product_model_offset)
-            VALUES (?, '0.0', '2.0', '4.0', '32.0')""", (plc_id,))
+            VALUES (?, '0.0', '2.0', '6.0', '32.0')""", (plc_id,))
         if mode != "read-only":
             db.execute("""UPDATE plc_field_offset_table SET res_testing_signal_offset='0.1',
                 res_finish_signal_offset='0.2', res_result_offset='0.3', res_error_code_offset='72.0',
@@ -564,7 +564,8 @@ async function runElectron(executable, root, scratch, settings, configs, station
       await expect(workorderCards).toHaveCount(configs.length);
       for (const [index, expected] of WORKORDERS.entries()) {
         const station = confirmed.stations.find(row => row.config_id === configs[index]);
-        expect(station.workorder).toEqual({ sn: expected.sn, model: expected.model, rotation_speed: expected.speed });
+        expect(station.workorder).toEqual({ sn: expected.sn, model: expected.model, rotation_speed: expected.speed,
+          torque: null, torque_source: null, torque_status: null });
         const card = workorderCards.nth(index).locator('.develop-plc-workorder');
         await expect(card.getByText(expected.sn, { exact: true })).toBeVisible();
         await expect(card.getByText(expected.model, { exact: true })).toBeVisible();
@@ -680,8 +681,8 @@ async function main() {
       const station = await fakeStation(alternating ? MEMORY_BYTES : undefined);
       stations.push(station);
       station.setBit(0, false);
-      station.memory.writeInt16BE(order.speed, 2);
-      station.setText(4, 15, order.sn);
+      station.memory.writeFloatBE(order.speed, 2);
+      station.setText(6, 15, order.sn);
       station.setText(32, 36, order.model);
       if (mode !== 'read-only') {
         station.memory.writeInt16BE(0, 72);

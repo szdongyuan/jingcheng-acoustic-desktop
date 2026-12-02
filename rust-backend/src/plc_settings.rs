@@ -1092,6 +1092,8 @@ mod tests {
         };
         let mut cases = vec![
             ("rotation_speed_offset", "119.0"),
+            ("rotation_speed_offset", "118.0"),
+            ("rotation_speed_offset", "117.0"),
             ("res_testing_signal_offset", "123.7"),
             ("sn_code_offset", "106.0"),
             ("product_model_offset", "84.0"),
@@ -1234,20 +1236,76 @@ mod tests {
             saved["profile"]["offsets"]["res_testing_signal_offset"],
             "0.1"
         );
-        let mut overlap = view(&saved);
-        overlap
-            .offsets
-            .insert("res_testing_signal_offset".into(), Some("0.0".into()));
-        assert_eq!(
-            save(&mut conn, Some((plc_id, token(&saved))), overlap)
-                .unwrap_err()
-                .0,
-            "INVALID_ARGUMENT"
-        );
-        assert_eq!(
-            status(&conn, plc_id).unwrap()["revision"],
-            saved["revision"]
-        );
+        for (address, field) in [
+            ("0.0", "start_signal_offset"),
+            ("24.0", "rotation_speed_offset"),
+            ("25.0", "rotation_speed_offset"),
+        ] {
+            let mut overlap = view(&saved);
+            overlap
+                .offsets
+                .insert("res_testing_signal_offset".into(), Some(address.into()));
+            let error = save(&mut conn, Some((plc_id, token(&saved))), overlap).unwrap_err();
+            assert_eq!(error.0, "INVALID_ARGUMENT");
+            assert!(
+                error.1.contains(field) && error.1.contains("重叠"),
+                "{error:?}"
+            );
+            assert_eq!(status(&conn, plc_id).unwrap(), saved);
+        }
+    }
+
+    #[test]
+    fn develop_save_reserves_all_four_speed_bytes_against_read_only_fields() {
+        let (directory, conn) = fixture();
+        conn.execute_batch(
+            "ALTER TABLE test_config_table ADD COLUMN config_name TEXT;
+             CREATE TABLE channel_config_table(channel_config_id INTEGER PRIMARY KEY,config_id INTEGER,channel_index INTEGER);
+             CREATE TABLE test_config_ai_binding_table(config_id INTEGER);
+             CREATE TABLE users_table(user_name TEXT,access_level TEXT,password TEXT);
+             CREATE TABLE managed_audio_input_table(hardware_id INTEGER PRIMARY KEY);
+             ALTER TABLE plc_field_offset_table ADD COLUMN rotation_speed_offset TEXT;",
+        )
+        .unwrap();
+        let path = directory.path().join("plc-settings.db");
+        let mut profile = draft();
+        for (field, address) in [("rotation_speed_offset", "2.0"), ("sn_code_offset", "6.0")] {
+            profile.offsets.insert(field.into(), Some(address.into()));
+        }
+        let saved = call_develop(
+            "plc.save_profile",
+            &path,
+            &json!({"plc_id":null,"revision":null,"profile":profile}),
+            None,
+        )
+        .unwrap();
+        let plc_id = id(&saved["plc_id"]).unwrap();
+        let before = status(&conn, plc_id).unwrap();
+        assert_eq!(before["profile"]["offsets"]["sn_code_offset"], "6.0");
+        for (field, address) in [
+            ("sn_code_offset", "4.0"),
+            ("sn_code_offset", "5.0"),
+            ("current_value_offset", "5.0"),
+            ("product_model_offset", "4.0"),
+        ] {
+            let mut overlap = view(&before);
+            overlap.offsets.insert(field.into(), Some(address.into()));
+            let error = call_develop(
+                "plc.save_profile",
+                &path,
+                &json!({"plc_id":saved["plc_id"],"revision":saved["revision"],"profile":overlap}),
+                None,
+            )
+            .unwrap_err();
+            assert_eq!(error.0, "INVALID_ARGUMENT");
+            assert!(
+                error.1.contains("rotation_speed_offset")
+                    && error.1.contains(field)
+                    && error.1.contains("重叠"),
+                "{address}: {error:?}"
+            );
+            assert_eq!(status(&conn, plc_id).unwrap(), before);
+        }
     }
 
     #[test]

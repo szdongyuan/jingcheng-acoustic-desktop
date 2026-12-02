@@ -266,7 +266,7 @@ impl FrozenPlcOutput {
         if let Some(byte) = speed {
             mappings.push(Mapping {
                 field: Field::Speed,
-                address: Address::Int16 { byte },
+                address: Address::Real32 { byte },
             });
         }
 
@@ -923,7 +923,7 @@ mod tests {
                 (plc_id,start_signal_offset,current_value_offset,rotation_speed_offset,sn_code_offset,product_model_offset,
                  res_testing_signal_offset,res_finish_signal_offset,res_error_code_offset,res_sn_code_offset,
                  res_result_offset,res_score_offset,res_spl_offset,res_loudness_offset,res_vibrate_data_offset,res_ai_score_offset)
-             VALUES (11,'0.0','124.0','2.0','4.0','32.0','0.1','0.2','72.0','84.0','0.3','104.0','108.0','112.0','116.0','120.0');",
+             VALUES (11,'0.0','124.0','2.0','6.0','32.0','0.1','0.2','72.0','84.0','0.3','104.0','108.0','112.0','116.0','120.0');",
         ).unwrap();
         db
     }
@@ -984,7 +984,7 @@ mod tests {
             "已配置 PLC 返回 SN，必须同时配置输入 SN 地址"
         );
         db.execute(
-            "UPDATE plc_field_offset_table SET sn_code_offset='4', res_sn_code_offset='84'",
+            "UPDATE plc_field_offset_table SET sn_code_offset='6', res_sn_code_offset='84'",
             [],
         )
         .unwrap();
@@ -1020,7 +1020,7 @@ mod tests {
                 .map(|header| (header.field, header.byte, header.capacity))
                 .collect::<Vec<_>>(),
             [
-                (Field::InputSn, 4, 15),
+                (Field::InputSn, 6, 15),
                 (Field::InputModel, 32, 36),
                 (Field::OutputSn, 84, 15)
             ]
@@ -1210,9 +1210,10 @@ mod tests {
             .iter()
             .map(|byte| format!("{byte:02x}"))
             .collect();
+        // The v1 fixture includes REAL speed at byte 2 and input SN at byte 6.
         assert_eq!(
             hex,
-            "2ca91223b841175a206bedfe4feaca9965c256f6f94aa571f6cdd098e9648725"
+            "f833934730c14d3df7b79c4ed603432c6a3121916785d6e8bfe339f443a5522f"
         );
         assert_eq!(
             original.layout_fingerprint(),
@@ -1397,6 +1398,22 @@ mod tests {
     }
 
     #[test]
+    fn rejects_outputs_in_the_last_two_speed_bytes() {
+        let db = fixture();
+        for address in ["4.1", "5.1"] {
+            db.execute(
+                "UPDATE plc_field_offset_table SET res_testing_signal_offset=?1",
+                [address],
+            ).unwrap();
+            let error = load(&db, contract()).unwrap_err();
+            assert!(
+                error.contains("Speed") && error.contains("Testing") && error.contains("重叠"),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
     fn refuses_missing_fields_bad_capacities_and_any_overlapping_ranges() {
         for sql in [
             "UPDATE plc_field_offset_table SET res_testing_signal_offset=NULL",
@@ -1462,7 +1479,7 @@ mod tests {
             }
             let plan = load(&db, contract()).unwrap();
             let mut io = Memory { headers: BTreeMap::from([
-                (4, vec![16, 0]), (byte, vec![254, 3]), (84, vec![15, 0]),
+                (6, vec![16, 0]), (byte, vec![254, 3]), (84, vec![15, 0]),
             ]) };
             let error = plan.check_string_headers(&mut io).unwrap_err();
             assert!(error.contains("InputModel") && error.contains("254") && error.contains(conflict), "{error}");
@@ -1479,15 +1496,15 @@ mod tests {
         declared.error_encoding = ErrorEncoding::S7String { capacity: 6 };
         let plan = load(&db, declared).unwrap();
         let valid = BTreeMap::from([
-            (4, vec![15, 0]), (208, vec![254, 3]), (72, vec![6, 0]),
+            (6, vec![15, 0]), (208, vec![254, 3]), (72, vec![6, 0]),
             (84, vec![15, 0]), (160, vec![36, 0]),
         ]);
         let mut io = Memory { headers: valid.clone() };
         plan.check_string_headers(&mut io).unwrap();
-        io.headers.insert(4, vec![17, 0]);
+        io.headers.insert(6, vec![17, 0]);
         plan.check_string_headers(&mut io).unwrap();
         for (address, field, capacity, actual) in [
-            (4, "InputSn", 16, vec![0, 0]),
+            (6, "InputSn", 16, vec![0, 0]),
             (208, "InputModel", 36, vec![255, 1]),
             (208, "InputModel", 36, vec![36, 37]),
             (208, "InputModel", 36, vec![36]),

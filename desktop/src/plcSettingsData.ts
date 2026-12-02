@@ -10,7 +10,7 @@ export const plcNumberFields = [
 
 const handshake = [
   ['start_signal_offset', '启动位地址', 'bit'], ['res_finish_signal_offset', '完成位地址', 'bit'],
-  ['res_testing_signal_offset', '测试中位地址', 'bit'], ['rotation_speed_offset', '转速地址', 'int'],
+  ['res_testing_signal_offset', '测试中位地址', 'bit'], ['rotation_speed_offset', '转速地址', 'real'],
   ['sn_code_offset', 'SN 地址', 'text'], ['product_model_offset', '型号地址', 'text'],
 ] as const;
 const result = [
@@ -133,7 +133,8 @@ export function preparePlcDraft(draft: PlcDraft): { profile: Profile; error?: un
     const value = input.trim();
     if (value) {
       const parts = /^(\d+)(?:\.(\d+))?$/.exec(value);
-      if (!parts || Number(parts[1]) > 0x1f_ffff || (kind === 'bit' ? parts[2] === undefined || Number(parts[2]) > 7
+      const maxByte = kind === 'real' ? 0x1f_ffff - 3 : 0x1f_ffff;
+      if (!parts || Number(parts[1]) > maxByte || (kind === 'bit' ? parts[2] === undefined || Number(parts[2]) > 7
         : parts[2] !== undefined && !/^0+$/.test(parts[2]))) {
         return { error: `${label}无效。${kind === 'bit' ? '请输入字节和 0 至 7 的位号，例如 0.0。' : '请输入字节地址，例如 20 或 20.0。'}` };
       }

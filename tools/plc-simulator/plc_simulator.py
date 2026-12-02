@@ -30,7 +30,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from s7_sim_core import PROCESS_PARAM_FIELDS, PlcSimulatorManager
+from s7_sim_core import OFF_ROTATION_SPEED, PROCESS_PARAM_FIELDS, PlcSimulatorManager
 
 APP_STYLESHEET = """
 QMainWindow, QWidget#rootScrollContent {
@@ -290,9 +290,10 @@ class StationCardWidget(QFrame):
         form.setVerticalSpacing(4)
         self.sn_edit = QLineEdit(default_sn)
         self.model_edit = QLineEdit(default_model)
-        self.speed_spin = QSpinBox()
+        self.speed_spin = QDoubleSpinBox()
         self.speed_spin.setRange(-32768, 32767)
-        self.speed_spin.setValue(1500)
+        self.speed_spin.setDecimals(2)
+        self.speed_spin.setValue(1500.0)
         self.current_spin = QDoubleSpinBox()
         self.current_spin.setRange(-9999.0, 9999.0)
         self.current_spin.setDecimals(2)
@@ -308,7 +309,7 @@ class StationCardWidget(QFrame):
         form.addWidget(self.sn_edit, 1, 0)
         form.addWidget(self.model_edit, 1, 1)
         form.addWidget(self.current_spin, 1, 2)
-        form.addWidget(self._field_lbl("转速 INT (6.0)"), 2, 0)
+        form.addWidget(self._field_lbl(f"转速 REAL ({OFF_ROTATION_SPEED}.0)"), 2, 0)
         form.addWidget(self._field_lbl("扭矩 (预留 B120)"), 2, 1)
         form.addWidget(self.speed_spin, 3, 0)
         form.addWidget(self.torque_spin, 3, 1)
@@ -644,9 +645,10 @@ class PlcSimulatorWindow(QMainWindow):
         self.torque_max_spin.setDecimals(2)
         self.torque_max_spin.setValue(24.5)
 
-        self.loop_speed_spin = QSpinBox()
+        self.loop_speed_spin = QDoubleSpinBox()
         self.loop_speed_spin.setRange(0, 32767)
-        self.loop_speed_spin.setValue(1500)
+        self.loop_speed_spin.setDecimals(2)
+        self.loop_speed_spin.setValue(1500.0)
 
         self.models_edit = QLineEdit("JC-M100, JC-M200, JC-M300, JC-M400")
 

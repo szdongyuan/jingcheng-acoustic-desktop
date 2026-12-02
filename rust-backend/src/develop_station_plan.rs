@@ -285,7 +285,7 @@ impl StationPlan {
             }
         }
         if let Some(speed) = order.rotation_speed {
-            workorder.insert("rotation_speed".into(), Value::from(speed));
+            workorder.insert("rotation_speed".into(), Value::from(f64::from(speed)));
         }
         if self.plc.torque_configured() {
             if let Some(torque) = order.torque {
@@ -963,7 +963,7 @@ mod tests {
         io.bytes[40] = 36;
         io.bytes[41] = 2;
         io.bytes[42..44].copy_from_slice(b"M1");
-        io.bytes[90..92].copy_from_slice(&(-12_i16).to_be_bytes());
+        io.bytes[90..94].copy_from_slice(&(-12.25_f32).to_be_bytes());
         let order = reader.read_workorder(&mut io, event.id).unwrap();
         conn.execute(
             "UPDATE test_config_table SET config_name='changed' WHERE config_id=1",
@@ -983,7 +983,7 @@ mod tests {
         );
         assert_eq!(
             run.capture.config_snapshot["workorder"],
-            json!({"sn":"SN-1","model":"M1","rotation_speed":-12})
+            json!({"sn":"SN-1","model":"M1","rotation_speed":-12.25})
         );
         assert_eq!(run.workorder.trigger, event);
         assert_eq!(run.observed_at, observation.observed_at);

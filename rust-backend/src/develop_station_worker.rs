@@ -709,7 +709,7 @@ mod tests {
         let mut io = WorkorderScriptedInput::new(vec![0, 0, 1]);
         io.set_s7_string(62, 16, "SIM-SN-0001");
         io.set_s7_string(80, 36, "JC-M400");
-        io.db[6..8].copy_from_slice(&1500_i16.to_be_bytes());
+        io.db[6..10].copy_from_slice(&1500.5_f32.to_be_bytes());
 
         let mut read_orders = Vec::new();
         let outcome = poll_connection(
@@ -736,7 +736,7 @@ mod tests {
         assert_eq!(read_orders.len(), 1);
         assert_eq!(read_orders[0].sn.as_deref(), Some("SIM-SN-0001"));
         assert_eq!(read_orders[0].model.as_deref(), Some("JC-M400"));
-        assert_eq!(read_orders[0].rotation_speed, Some(1500));
+        assert_eq!(read_orders[0].rotation_speed, Some(1500.5));
         assert_eq!(view.lock().unwrap().gap, None);
     }
 

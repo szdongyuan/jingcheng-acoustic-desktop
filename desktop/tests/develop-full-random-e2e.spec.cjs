@@ -34,7 +34,7 @@ const PLC_OFFSETS = {
   res_finish_signal_offset: '0.2',
   res_result_offset: '0.3',
   rotation_speed_offset: '2.0',
-  sn_code_offset: '4.0',
+  sn_code_offset: '6.0',
   product_model_offset: '32.0',
   res_error_code_offset: '72.0',
   res_sn_code_offset: '84.0',
@@ -264,7 +264,7 @@ function initPlcStrings(station) {
   station.setBit(2, false);
   station.setBit(3, false);
   station.memory.writeInt16BE(0, 72);
-  station.setText(4, 24, '');
+  station.setText(6, 24, '');
   station.setText(32, 36, '');
   station.setText(84, 24, '');
   station.setText(180, 36, '');
@@ -272,8 +272,8 @@ function initPlcStrings(station) {
 }
 
 function writeCycleWorkorder(station, { sn, model, speed, torque }) {
-  station.memory.writeInt16BE(speed, 2);
-  station.setText(4, 24, sn);
+  station.memory.writeFloatBE(speed, 2);
+  station.setText(6, 24, sn);
   station.setText(32, 36, model);
   station.writeFloat(TORQUE_BYTE, torque);
 }
@@ -674,7 +674,8 @@ test('develop 全流程真实董源声卡双工位随机交替与扭矩/工艺PL
         // Wait if target station Start bit hasn't cleared yet from a prior same-station trigger.
         await expect.poll(() => station.bit(0), { timeout: 10_000, intervals: [10] }).toBe(false);
         const triggeredAtMs = Date.now();
-        writeCycleWorkorder(station, { sn, model, speed: idx === 0 ? 1200 + i : -1500 - i, torque });
+        const speed = idx === 0 ? 1200.5 + i : -1500.25 - i;
+        writeCycleWorkorder(station, { sn, model, speed, torque });
         station.setBit(0, true);
 
         let savedRun;
@@ -701,7 +702,7 @@ test('develop 全流程真实董源声卡双工位随机交替与扭矩/工艺PL
           throw new Error(`${err.message}\nLast diag: ${JSON.stringify(lastDiag)}`);
         }
 
-        captureTimeline.push({ phasePrefix, i, idx, sn, triggeredAtMs, savedAtMs: Date.now(), runId: savedRun.run_id });
+        captureTimeline.push({ phasePrefix, i, idx, sn, speed, triggeredAtMs, savedAtMs: Date.now(), runId: savedRun.run_id });
         knownRunIds.add(savedRun.run_id);
         expect(savedRun.target_frames).toBe(EXPECTED_FRAMES);
         expect(savedRun.durable_frames).toBe(EXPECTED_FRAMES);
@@ -835,16 +836,18 @@ test('develop 全流程真实董源声卡双工位随机交替与扭矩/工艺PL
     await disconnectBtn.click();
     await expect.poll(async () => (await rpc('develop.factory_status')).phase, { timeout: 25_000 }).toBe('idle');
 
-    // Verify run_v2.db workorder torque values + sources AND runs.archive API payload for all automated runs.
+    // Verify frozen workorder speed and torque, and archived torque for all automated runs.
     const dbRows = queryRunDb(path.join(application, 'data', 'run_v2.db'));
     expect(dbRows).toHaveLength(20);
     const archiveResp = await rpc('runs.archive', { limit: 50, cursor: null, filters: {} });
     const archiveById = new Map((archiveResp.entries ?? []).map(entry => [entry.run_id, entry]));
+    const speedByRunId = new Map(captureTimeline.map(({ runId, speed }) => [runId, speed]));
     for (const row of dbRows) {
       const snap = JSON.parse(row.config_snapshot_json);
       const wo = snap.workorder;
       expect(typeof wo.sn).toBe('string');
       expect(typeof wo.model).toBe('string');
+      expect(wo.rotation_speed).toBe(speedByRunId.get(row.run_id));
       expect(typeof wo.torque).toBe('number');
       expect(wo.torque_status).toBe('ok');
       const archived = archiveById.get(row.run_id);

@@ -431,7 +431,7 @@ fn station_status(
         "protocol_reference":site.map(|entry|entry.protocol_reference()),
         "run_id":run.and_then(|run|run.id.as_ref()),"run_phase":run.map(|run|run.phase),
         "workorder":order.map(|order| json!({"sn":order.sn, "model":order.model,
-            "rotation_speed":order.rotation_speed,
+            "rotation_speed":order.rotation_speed.map(f64::from),
             "torque":order.torque.map(f64::from),
             "torque_source":order.torque_source,
             "torque_status":order.torque_status})),
@@ -758,6 +758,43 @@ mod tests {
         assert_eq!(station_status(1, view.clone(), Some(&run), None, true)["detail"], "run detail");
         view.detail = Some("station detail".into());
         assert_eq!(station_status(1, view, Some(&run), None, true)["detail"], "station detail");
+    }
+
+    #[test]
+    fn station_status_serializes_integral_speed_as_a_float() {
+        use jingchen_backend::{
+            plc_trigger::{DetectedTrigger, TriggerId},
+            qpc_alignment::TriggerQpc,
+        };
+
+        let workorder = Arc::new(OnceLock::from(ObservedWorkorder {
+            trigger: DetectedTrigger {
+                id: TriggerId {
+                    generation: 1,
+                    sequence: 1,
+                },
+                observed: TriggerQpc::new(10, 1000).unwrap(),
+                audio_generation: None,
+            },
+            config_id: 1,
+            plc_id: 2,
+            sn: None,
+            model: None,
+            rotation_speed: Some(1500.0),
+            torque: None,
+            torque_source: None,
+            torque_status: None,
+        }));
+        let run = StationRun::from_started(json!({"run_id":"run-1"}), None, workorder);
+        let view = StationObservation {
+            phase: Phase::Pending,
+            pending: None,
+            gap: None,
+            overflow: None,
+            detail: None,
+        };
+        let status = station_status(1, view, Some(&run), None, false);
+        assert_eq!(status["workorder"]["rotation_speed"].to_string(), "1500.0");
     }
 
     #[test]
