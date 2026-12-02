@@ -2166,6 +2166,7 @@ fn read_plan(
     scanner: Option<&ScannerRequest>,
 ) -> Result<(CapturePlan, NativeBinding, Option<Vec<f64>>)> {
     let files = crate::develop_channel_workbench::lock(data)?;
+    files.ensure_v2_migrated(config_path)?;
     let mut config = database::open_configuration(config_path, true)
         .map_err(|detail| ("DATABASE_ERROR", detail))?;
     let tx = config.transaction().map_err(internal)?;
@@ -2203,15 +2204,17 @@ fn read_plan(
 
 pub(crate) fn input_config(data: &Path, binding: &NativeBinding, channel_ranges_v: Option<Vec<f64>>) -> Result<InputConfig> {
     use jingchen_backend::{cpal_input::{DyblueOpenConfig, HostKind}, dyblue_protocol::load_endpoints};
-    let dyblue = if binding.host == HostKind::Dyblue {
+    let unity = || vec![1.0; usize::from(binding.channel_count)];
+    let (dyblue, channel_scales_v) = if binding.host == HostKind::Dyblue {
         let channel_ranges_v = channel_ranges_v.filter(|ranges| ranges.len() == usize::from(binding.channel_count))
             .ok_or(("DYBLUE_RANGE_MISMATCH", "缺少已核对的网口设备硬件量程".into()))?;
         let endpoints = load_endpoints(data).map_err(|e| ("STORAGE_ERROR", format!("无法读取网口设备配置：{e}")))?.endpoints;
-        Some(DyblueOpenConfig { channels: binding.channel_count, sample_rate: binding.sample_rate_hz, channel_ranges_v, endpoints })
-    } else { None };
+        (Some(DyblueOpenConfig { channels: binding.channel_count, sample_rate: binding.sample_rate_hz, channel_ranges_v, endpoints }), unity())
+    } else { (None, channel_ranges_v.unwrap_or_else(unity)) };
     let limits = test_run_plan::DEFAULT_CAPTURE_BUFFER_LIMITS;
     let config = InputConfig {
         dyblue,
+        channel_scales_v,
         host: binding.host,
         device_id: binding.device_id.clone(),
         sample_rate: binding.sample_rate_hz,
@@ -2588,7 +2591,7 @@ pub(crate) mod tests {
              INSERT INTO plc_table VALUES(11,'PLC A','127.0.0.1:1102',0,1,7,50,3000);
              INSERT INTO plc_field_offset_table VALUES(11,'0.2','8.0','40.0',NULL);",
         ).unwrap();
-        let calibration = r#"{"version":1,"channels":[{"channel_index":0,"trusted":true,"channel_calibration_revision":1,"correction_db":94.0,"standard_spl":94.0},{"channel_index":1,"trusted":false,"channel_calibration_revision":0,"correction_db":null},{"channel_index":2,"trusted":true,"channel_calibration_revision":1,"correction_db":94.0,"standard_spl":114.0}]}"#;
+        let calibration = r#"{"version":2,"channels":[{"channel_index":0,"trusted":true,"channel_calibration_revision":1,"correction_db":94.0,"standard_spl":94.0},{"channel_index":1,"trusted":false,"channel_calibration_revision":0,"correction_db":null},{"channel_index":2,"trusted":true,"channel_calibration_revision":1,"correction_db":94.0,"standard_spl":114.0}]}"#;
         conn.execute(
             "INSERT INTO managed_audio_input_table VALUES(31,'Fixture',1,NULL,'Input','Windows WASAPI',48000,3,1,?1,'2026','2026')",
             [calibration],
@@ -2852,6 +2855,7 @@ pub(crate) mod tests {
         let source = Arc::new(fleet.source(directory.path(), &InputConfig {
             host: binding.host, device_id: binding.device_id.clone(),
             sample_rate: binding.sample_rate_hz, channels: binding.channel_count,
+            channel_scales_v: vec![1.0; usize::from(binding.channel_count)],
             max_callback_frames: 4096, queue_capacity: 16,
             dyblue: Some(DyblueOpenConfig {
                 channels: binding.channel_count, sample_rate: binding.sample_rate_hz,

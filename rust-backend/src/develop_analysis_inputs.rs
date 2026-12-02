@@ -81,6 +81,8 @@ struct ManagedCalibration {
     hardware_id: u64,
     #[serde(rename = "calibration_revision")]
     _calibration_revision: u64,
+    #[serde(default)]
+    calibration_version: Option<u8>,
     channels: Vec<(u16, bool, u64, Option<f64>)>,
     #[serde(default)]
     channel_standard_spls: Option<Vec<(u16, f64)>>,
@@ -439,12 +441,34 @@ fn frame_range(start: f64, end: f64, rate: u32, frames: u64) -> Result<Range<u64
     Ok(start_frame..end_frame)
 }
 
-/// Develop measures the calibration signal in dBFS and saves the difference
-/// from the reference dB SPL. Pressure-based DSP needs the linear Pa/V gain.
+/// Linear gain of a legacy (full-scale referenced) managed calibration.
 pub fn managed_correction_pa_per_v(correction_db: f64) -> Option<f64> {
-    (-400.0..=400.0)
+    correction_gain(correction_db, 400.0)
+}
+
+/// Linear Pa/V gain of a physical-voltage calibration, including migrated values.
+pub fn voltage_correction_pa_per_v(correction_db: f64) -> Option<f64> {
+    correction_gain(correction_db, 520.0)
+}
+
+fn correction_gain(correction_db: f64, limit: f64) -> Option<f64> {
+    (-limit..=limit)
         .contains(&correction_db)
         .then(|| crate::dsp::REF_PRESSURE * 10.0_f64.powf(correction_db / 20.0))
+}
+
+#[cfg(test)]
+#[test]
+fn develop_analysis_inputs_decodes_versioned_calibration_bounds() {
+    for (version, db, available) in [(1, 520.0, false), (2, 520.0, true), (2, -520.0, true)] {
+        let snapshot = serde_json::json!({"hardware_id":1,"calibration_revision":1,
+            "channels":[[0,true,1,db]],"calibration_version":version});
+        let channels = frozen_channel_calibrations(&snapshot).unwrap();
+        assert_eq!(channels[&0].v2pa_factor.is_some(), available);
+    }
+    let snapshot = serde_json::json!({"hardware_id":1,"calibration_revision":1,
+        "channels":[[0,true,1,0.0]],"calibration_version":3});
+    assert!(matches!(frozen_channel_calibrations(&snapshot), Err(AnalysisError::Unavailable(_))));
 }
 
 const INVALID_CALIBRATION: &str = "冻结麦克风校准无效或与录音硬件不一致";
@@ -476,6 +500,11 @@ impl CalibrationEnvelope {
         let Self::Managed(calibration) = self else {
             return Ok(Vec::new());
         };
+        let gain = match calibration.calibration_version {
+            None | Some(1) => managed_correction_pa_per_v,
+            Some(2) => voltage_correction_pa_per_v,
+            _ => return Err(invalid()),
+        };
         if hardware_id.is_some_and(|id| id != calibration.hardware_id) {
             return Err(invalid());
         }
@@ -500,7 +529,7 @@ impl CalibrationEnvelope {
                         correction_db,
                         v2pa_factor: correction_db
                             .filter(|_| trusted)
-                            .and_then(managed_correction_pa_per_v),
+                            .and_then(gain),
                         standard_spl: standard_spls.get(&channel).copied(),
                     },
                 ))

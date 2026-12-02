@@ -131,6 +131,9 @@ impl CapturePlan {
         ai: Option<CaptureAi>,
         frozen_output: Option<FrozenOutput>,
     ) -> Result<Self> {
+        if hardware.calibration.version != crate::develop_managed_inputs::CALIBRATION_VERSION {
+            return Err(("MANAGED_INPUT_MIGRATION_REQUIRED", "受管输入校准版本尚未升级，请重新加载设备配置".into()));
+        }
         let row = &raw["config"];
         let columns: Vec<u16> = row["selected_channels"]
             .as_str()
@@ -228,6 +231,7 @@ impl CapturePlan {
         let mut calibration_snapshot = json!({
             "hardware_id": hardware.hardware_id,
             "calibration_revision": hardware.calibration_revision,
+            "calibration_version": hardware.calibration.version,
             "channels": channels,
         });
         let channel_standard_spls: Vec<_> = hardware
@@ -605,7 +609,7 @@ mod tests {
             "ai_binding": null,
         });
         let calibration = parse_calibration_json(
-            r#"{"version":1,"channels":[{"channel_index":0,"trusted":true,"channel_calibration_revision":2,"correction_db":0.0},{"channel_index":1,"trusted":false,"channel_calibration_revision":0,"correction_db":null},{"channel_index":2,"trusted":true,"channel_calibration_revision":3,"correction_db":1.5}]}"#,
+            r#"{"version":2,"channels":[{"channel_index":0,"trusted":true,"channel_calibration_revision":2,"correction_db":0.0},{"channel_index":1,"trusted":false,"channel_calibration_revision":0,"correction_db":null},{"channel_index":2,"trusted":true,"channel_calibration_revision":3,"correction_db":1.5}]}"#,
             3,
         ).unwrap();
         let hardware = ManagedInputAsset {
@@ -624,6 +628,20 @@ mod tests {
             calibration_sha256: String::new(),
         };
         (raw, hardware)
+    }
+
+    #[test]
+    fn capture_requires_v2_and_freezes_the_calibration_version() {
+        let (raw, mut hardware) = inputs();
+        hardware.calibration.version = 1;
+        let error = CapturePlan::freeze(raw.clone(), 1, hardware.clone(), &Value::Null, None).err().unwrap();
+        assert_eq!(error.0, "MANAGED_INPUT_MIGRATION_REQUIRED");
+        hardware.calibration.version = 2;
+        let plan = CapturePlan::freeze(raw, 1, hardware, &Value::Null, None).unwrap();
+        assert_eq!(plan.calibration_snapshot["calibration_version"], 2);
+        jingchen_backend::wav_calibration_metadata::build_capture_metadata(
+            &plan.physical_columns, &plan.calibration_snapshot,
+        ).unwrap();
     }
 
     #[test]
@@ -690,7 +708,7 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_keeps_legacy_bytes_and_projects_trusted_reference_levels_separately() {
+    fn snapshot_includes_version_and_projects_trusted_reference_levels_separately() {
         let (raw, mut hardware) = inputs();
         let legacy = CapturePlan::freeze(raw.clone(), 1, hardware.clone(), &Value::Null, None)
             .unwrap()
@@ -698,7 +716,7 @@ mod tests {
         assert_eq!(
             legacy.to_string(),
             concat!(
-                r#"{"hardware_id":3,"calibration_revision":5,"channels":"#,
+                r#"{"hardware_id":3,"calibration_revision":5,"calibration_version":2,"channels":"#,
                 r#"[[0,true,2,0.0],[1,false,0,null],[2,true,3,1.5]]}"#,
             ),
         );

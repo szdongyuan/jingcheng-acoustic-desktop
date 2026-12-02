@@ -13,7 +13,10 @@ use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::develop_managed_inputs::{read_inventory, CalibrationChannel, ManagedInputAsset};
+use crate::develop_managed_inputs::{
+    encode_calibration_json, read_inventory, CalibrationChannel, ManagedInputAsset,
+    CALIBRATION_VERSION,
+};
 use crate::develop_native_binding::{
     hardware_signature, NativeBindingStore, PreserveBindingOutcome,
 };
@@ -22,6 +25,8 @@ const FILE_NAME: &str = "develop_channel_workbench.json";
 const RANGE_FILE: &str = "develop_dyblue_channel_ranges.json";
 static DYBLUE_SIDECAR_LOCK: Mutex<()> = Mutex::new(());
 const MAX_BYTES: usize = 256 * 1024;
+// Up to six 508-channel assets, including a pending intent on every channel.
+const MAX_RANGE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_IDS: usize = 256;
 const MAX_ROWS: usize = 512;
 
@@ -145,6 +150,10 @@ struct ChannelRange {
     trusted: bool,
     correction_db: Option<f64>,
     channel_calibration_revision: u64,
+    #[serde(default = "legacy_version")]
+    calibration_version: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    legacy_import_correction_db: Option<f64>,
     pending_update: Option<PendingUpdate>,
 }
 
@@ -161,10 +170,26 @@ struct PendingUpdate {
     expected_source_range_v: f64,
     expected_source_revision: u64,
     expected_target_revision: u64,
+    #[serde(default = "legacy_version")]
+    source_calibration_version: u8,
+    #[serde(default = "legacy_version")]
+    target_calibration_version: u8,
     expected_trusted: bool,
     expected_correction_db: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     binding_sync: Option<BindingSync>,
+}
+
+fn legacy_version() -> u8 {
+    1
+}
+
+pub(crate) fn valid_range(dyblue: bool, range: f64) -> bool {
+    if dyblue {
+        canonical_range(range).is_some()
+    } else {
+        (1e-6..=1e6).contains(&range)
+    }
 }
 
 pub(crate) struct RangeState {
@@ -182,22 +207,81 @@ pub(crate) fn lock(data: &Path) -> Result<Sidecars<'_>, RpcError> {
 }
 
 pub(crate) fn replay_on_startup(path: &Path, data: &Path) -> Result<(), RpcError> {
-    let files = lock(data)?;
-    // A native-only installation has no range journal to replay.
-    if !data
-        .join(RANGE_FILE)
-        .try_exists()
-        .map_err(|error| ("STORAGE_ERROR", error.to_string()))?
-    {
-        return Ok(());
-    }
-    let conn =
-        crate::database::open_device_settings(path, true).map_err(|e| ("DATABASE_ERROR", e))?;
-    files.reconcile(&read_inventory(&conn)?)?;
-    Ok(())
+    lock(data)?.ensure_v2_migrated(path)
 }
 
 impl Sidecars<'_> {
+    pub(crate) fn ensure_v2_migrated(&self, path: &Path) -> Result<(), RpcError> {
+        let db_error = |error: rusqlite::Error| ("DATABASE_ERROR", error.to_string());
+        let conn = crate::database::open_device_settings(path, true)
+            .map_err(|error| ("DATABASE_ERROR", error))?;
+        // Some legacy configuration databases do not have managed hardware.
+        let present: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM main.sqlite_schema WHERE name='managed_audio_input_table' COLLATE NOCASE)",
+            [], |row| row.get(0),
+        ).map_err(db_error)?;
+        if !present {
+            return Ok(());
+        }
+        let occupied: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM main.managed_audio_input_table)",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(db_error)?;
+        // With neither managed rows nor a journal there is nothing to replay.
+        if !occupied
+            && !self
+                .data
+                .join(RANGE_FILE)
+                .try_exists()
+                .map_err(|error| ("STORAGE_ERROR", error.to_string()))?
+        {
+            return Ok(());
+        }
+        let assets = read_inventory(&conn)?;
+        self.reconcile(&assets)?;
+        if assets
+            .iter()
+            .all(|a| a.calibration.version == CALIBRATION_VERSION)
+        {
+            return Ok(());
+        }
+        drop(conn);
+        crate::develop_managed_input_write::write(path, |tx| {
+            let assets = read_inventory(tx)?;
+            let mut state = self.reconcile(&assets)?;
+            let mut updates = Vec::new();
+            for asset in assets.iter().filter(|a| a.calibration.version == 1) {
+                let ranges = state.resolve_channel_ranges(asset)?;
+                let entry = state.materialize(asset, &ranges);
+                let mut channels = asset.calibration.channels.clone();
+                for ((active, target), v_peak) in
+                    entry.channels.iter_mut().zip(&mut channels).zip(ranges)
+                {
+                    target.correction_db =
+                        target.correction_db.map(|db| db - 20.0 * v_peak.log10());
+                    active.stage(target, v_peak, CALIBRATION_VERSION, None);
+                }
+                updates.push((asset.hardware_id, encode_calibration_json(&channels)));
+            }
+            self.persist(&state.ranges, "range_migrate_stage")?;
+            self.checkpoint("range_migrate_commit")?;
+            for (id, calibration) in updates {
+                tx.execute("UPDATE main.managed_audio_input_table SET calibration_json=?1 WHERE hardware_id=?2",
+                    rusqlite::params![calibration, id]).map_err(db_error)?;
+            }
+            // Validate canonical stored numbers and schema before committing.
+            read_inventory(tx)?;
+            Ok(())
+        })?;
+        let conn = crate::database::open_device_settings(path, true)
+            .map_err(|error| ("DATABASE_ERROR", error))?;
+        self.reconcile(&read_inventory(&conn)?)?;
+        Ok(())
+    }
+
     pub(crate) fn load_workbench(&self) -> Result<Value, RpcError> {
         load(self.data)
     }
@@ -224,9 +308,9 @@ impl Sidecars<'_> {
     > {
         let asset = crate::develop_managed_inputs::read_by_hardware_id(config, hardware_id)?;
         let ranges = match asset {
-            Some(asset) if asset.is_dyblue() => Some(
+            Some(asset) => Some(
                 self.reconcile(&read_inventory(config)?)?
-                    .resolve_dyblue_channel_ranges(&asset)?,
+                    .resolve_channel_ranges(&asset)?,
             ),
             _ => None,
         };
@@ -242,21 +326,31 @@ impl Sidecars<'_> {
     ) -> Result<Value, RpcError> {
         validate(payload)?;
         let assets = read_inventory(config)?;
+        for asset in assets.iter().filter(|asset| !asset.is_dyblue()) {
+            for channel in &asset.calibration.channels {
+                workbench_range(payload, asset.hardware_id, channel.channel_index, false)?;
+            }
+        }
         let mut state = self.load()?;
         // Do not repair the old workbook on behalf of a save. Replacing the
         // caller's complete candidate is the commit; a deterministic reject
         // must not first edit the old workbook behind the caller's back.
         state.reconcile(self, &assets, false)?;
-        for (id, entry) in &state.ranges.assets {
-            for channel in &entry.channels {
-                if workbench_conflict(payload, *id, channel) {
-                    return Err(workbench_conflict_error(*id, channel.channel_index));
+        for asset in &assets {
+            if let Some(entry) = state.ranges.assets.get(&asset.hardware_id) {
+                for channel in &entry.channels {
+                    if workbench_conflict(payload, asset.hardware_id, channel, asset.is_dyblue()) {
+                        return Err(workbench_conflict_error(
+                            asset.hardware_id,
+                            channel.channel_index,
+                        ));
+                    }
                 }
             }
         }
         let saved = save(self.data, payload)?;
         state.workbench = saved.clone();
-        if state.clear_matching() {
+        if state.clear_matching(&assets) {
             // The workbench rename committed. A failed cleanup is replayable
             // and must never be reported as a rejected workbench save.
             if let Err((_, detail)) = self.persist(&state.ranges, "range_clear") {
@@ -276,8 +370,8 @@ impl Sidecars<'_> {
     fn load_ranges(&self) -> Result<RangeDoc, RpcError> {
         match fs::read(self.data.join(RANGE_FILE)) {
             Ok(bytes) => {
-                if bytes.len() > MAX_BYTES {
-                    return Err(range_mismatch("网口量程配置文件过大"));
+                if bytes.len() > MAX_RANGE_BYTES {
+                    return Err(range_mismatch("输入量程配置文件过大"));
                 }
                 let doc: RangeDoc =
                     serde_json::from_slice(&bytes).map_err(|e| range_mismatch(e.to_string()))?;
@@ -322,53 +416,71 @@ impl RangeState {
         asset: &ManagedInputAsset,
     ) -> Result<(), RpcError> {
         if asset.is_dyblue() {
-            self.ranges.assets.insert(
-                asset.hardware_id,
-                AssetRanges {
-                    channels: asset
-                        .calibration
-                        .channels
-                        .iter()
-                        .map(|cal| ChannelRange {
-                            channel_index: cal.channel_index,
-                            full_scale_v_peak: DYBLUE_DEFAULT_RANGE_V,
-                            trusted: false,
-                            correction_db: None,
-                            channel_calibration_revision: 0,
-                            pending_update: None,
-                        })
-                        .collect(),
-                },
+            self.materialize(
+                asset,
+                &vec![DYBLUE_DEFAULT_RANGE_V; asset.calibration.channels.len()],
             );
             files.persist(&self.ranges, "range_init")?;
         }
         Ok(())
     }
 
+    fn materialize(&mut self, asset: &ManagedInputAsset, ranges: &[f64]) -> &mut AssetRanges {
+        self.ranges
+            .assets
+            .entry(asset.hardware_id)
+            .or_insert_with(|| AssetRanges {
+                channels: asset
+                    .calibration
+                    .channels
+                    .iter()
+                    .zip(ranges)
+                    .map(|(cal, &range)| ChannelRange {
+                        channel_index: cal.channel_index,
+                        full_scale_v_peak: range,
+                        trusted: cal.trusted,
+                        correction_db: cal.correction_db,
+                        channel_calibration_revision: cal.channel_calibration_revision,
+                        calibration_version: asset.calibration.version,
+                        legacy_import_correction_db: None,
+                        pending_update: None,
+                    })
+                    .collect(),
+            })
+    }
+
     pub(crate) fn stage(
         &mut self,
         files: &Sidecars<'_>,
-        hardware_id: u64,
+        asset: &ManagedInputAsset,
         target: &CalibrationChannel,
         range_v: Option<f64>,
         binding_sync: Option<BindingSync>,
-    ) -> Result<(), RpcError> {
+    ) -> Result<bool, RpcError> {
+        if !asset.is_dyblue()
+            && range_v.is_none()
+            && !self.ranges.assets.contains_key(&asset.hardware_id)
+        {
+            return Ok(false);
+        }
+        if !self.ranges.assets.contains_key(&asset.hardware_id) {
+            let ranges = self.resolve_channel_ranges(asset)?;
+            self.materialize(asset, &ranges);
+        }
         let channel = &mut self
             .ranges
             .assets
-            .get_mut(&hardware_id)
-            .ok_or_else(|| missing_range(hardware_id))?
+            .get_mut(&asset.hardware_id)
+            .unwrap()
             .channels[usize::from(target.channel_index)];
-        channel.pending_update = Some(PendingUpdate {
-            full_scale_v_peak: range_v.unwrap_or(channel.full_scale_v_peak),
-            expected_source_range_v: channel.full_scale_v_peak,
-            expected_source_revision: channel.channel_calibration_revision,
-            expected_target_revision: target.channel_calibration_revision,
-            expected_trusted: target.trusted,
-            expected_correction_db: target.correction_db,
+        channel.stage(
+            target,
+            range_v.unwrap_or(channel.full_scale_v_peak),
+            asset.calibration.version,
             binding_sync,
-        });
-        files.persist(&self.ranges, "range_stage")
+        );
+        files.persist(&self.ranges, "range_stage")?;
+        Ok(true)
     }
 
     pub(crate) fn discard_stage(
@@ -391,6 +503,7 @@ impl RangeState {
         files: &Sidecars<'_>,
         hardware_id: u64,
         index: u16,
+        dyblue: bool,
     ) -> Result<(), RpcError> {
         let channel = &mut self
             .ranges
@@ -403,7 +516,7 @@ impl RangeState {
             .clone()
             .ok_or_else(|| missing_range(hardware_id))?;
         channel.promote(&pending);
-        if !workbench_conflict(&self.workbench, hardware_id, channel) {
+        if !workbench_conflict(&self.workbench, hardware_id, channel, dyblue) {
             channel.pending_update = None;
         }
         files.persist(&self.ranges, "range_promote")
@@ -426,42 +539,55 @@ impl RangeState {
         }).collect()))
     }
 
-    #[cfg(any(feature = "production-audio", test))]
-    pub(crate) fn resolve_dyblue_channel_ranges(
+    pub(crate) fn resolve_channel_ranges(
         &self,
         asset: &ManagedInputAsset,
     ) -> Result<Vec<f64>, RpcError> {
-        // Tolerate serialization noise, not a different supported hardware range.
-        const RANGE_TOLERANCE_V: f64 = 1e-9;
-        self.channels(asset.hardware_id)?
+        let id = asset.hardware_id;
+        let dyblue = asset.is_dyblue();
+        let authoritative = self.ranges.assets.get(&id);
+        if dyblue && authoritative.is_none() {
+            return Err(missing_range(id));
+        }
+        asset
+            .calibration
+            .channels
             .iter()
-            .map(|channel| {
-                let conflict =
-                    || workbench_conflict_error(asset.hardware_id, channel.channel_index);
-                let mut common = None;
-                for row in channel_rows(&self.workbench, asset.hardware_id, channel.channel_index) {
-                    let range = row["full_scale_v_peak"]
-                        .as_f64()
-                        .filter(|value| value.is_finite() && *value > 0.0)
-                        .ok_or_else(conflict)?;
-                    if common.is_some_and(|previous| previous != range) {
-                        return Err(conflict());
+            .map(|cal| {
+                let index = cal.channel_index;
+                let row = workbench_range(&self.workbench, id, index, dyblue).map_err(|error| {
+                    if dyblue && asset.calibration.version == 1 {
+                        range_mismatch(error.1)
+                    } else {
+                        error
                     }
-                    common = Some(range);
-                }
-                if let Some(range) = common {
-                    if (range - channel.full_scale_v_peak).abs() > RANGE_TOLERANCE_V {
-                        return Err(range_mismatch(format!(
-                            "设备 {} 的物理通道 {}：通道工作台为 ±{range} V，硬件量程为 ±{} V",
-                            asset.hardware_id,
-                            u32::from(channel.channel_index) + 1,
-                            channel.full_scale_v_peak,
-                        )));
+                })?;
+                if let Some(entry) = authoritative {
+                    let range = entry.channels[usize::from(index)].full_scale_v_peak;
+                    if row.is_some_and(|row| {
+                        if dyblue {
+                            (row - range).abs() > 1e-9
+                        } else {
+                            row != range
+                        }
+                    }) {
+                        return Err(if dyblue {
+                            missing_range(id)
+                        } else {
+                            workbench_conflict_error(id, index)
+                        });
                     }
+                    Ok(range)
+                } else {
+                    Ok(row.unwrap_or(1.0))
                 }
-                Ok(channel.full_scale_v_peak)
             })
             .collect()
+    }
+
+    pub(crate) fn legacy_import_correction(&self, hardware_id: u64, channel: u16) -> Option<f64> {
+        self.ranges.assets.get(&hardware_id)?.channels[usize::from(channel)]
+            .legacy_import_correction_db
     }
 
     fn channels(&self, id: u64) -> Result<&[ChannelRange], RpcError> {
@@ -472,12 +598,20 @@ impl RangeState {
             .ok_or_else(|| missing_range(id))
     }
 
-    fn clear_matching(&mut self) -> bool {
+    fn clear_matching(&mut self, assets: &[ManagedInputAsset]) -> bool {
         let mut dirty = false;
-        for (id, entry) in &mut self.ranges.assets {
+        for asset in assets {
+            let Some(entry) = self.ranges.assets.get_mut(&asset.hardware_id) else {
+                continue;
+            };
             for channel in &mut entry.channels {
                 if channel.pending_update.is_some()
-                    && !workbench_conflict(&self.workbench, *id, channel)
+                    && !workbench_conflict(
+                        &self.workbench,
+                        asset.hardware_id,
+                        channel,
+                        asset.is_dyblue(),
+                    )
                 {
                     channel.pending_update = None;
                     dirty = true;
@@ -499,35 +633,48 @@ impl RangeState {
             .assets
             .retain(|id, _| assets.iter().any(|a| a.hardware_id == *id));
         let mut dirty = self.ranges.assets.len() != count;
+        let mut migrated = false;
         let binding_path = files.data.join("develop_cpal_bindings.db");
         let bindings = NativeBindingStore::new(&binding_path);
         let mut repairs = Vec::new();
-        for asset in assets.iter().filter(|a| a.is_dyblue()) {
+        for asset in assets {
             let id = asset.hardware_id;
-            let entry = self
-                .ranges
-                .assets
-                .get_mut(&id)
-                .ok_or_else(|| missing_range(id))?;
+            let version = asset.calibration.version;
+            let dyblue = asset.is_dyblue();
+            let Some(entry) = self.ranges.assets.get_mut(&id) else {
+                if dyblue {
+                    return Err(missing_range(id));
+                }
+                continue;
+            };
             if entry.channels.len() != asset.calibration.channels.len() {
                 return Err(missing_range(id));
             }
             for (active, sqlite) in entry.channels.iter_mut().zip(&asset.calibration.channels) {
                 if active.channel_index != sqlite.channel_index
-                    || canonical_range(active.full_scale_v_peak).is_none()
+                    || !valid_range(dyblue, active.full_scale_v_peak)
+                    || !matches!(active.calibration_version, 1 | CALIBRATION_VERSION)
+                    || active.legacy_import_correction_db.is_some_and(|db| {
+                        !active.trusted
+                            || !(-400.0..=400.0).contains(&db)
+                            || (active.calibration_version == 1
+                                && !active.pending_update.as_ref().is_some_and(|p| {
+                                    p.is_migration() && active.correction_db == Some(db)
+                                }))
+                    })
                 {
                     return Err(missing_range(id));
                 }
                 let Some(mut pending) = active.pending_update.clone() else {
-                    if !active.matches(sqlite) {
+                    if !active.matches(sqlite, version) {
                         return Err(missing_range(id));
                     }
                     continue;
                 };
-                if !pending.valid(active) {
+                if !pending.valid(active, dyblue) {
                     return Err(missing_range(id));
                 }
-                if pending.matches(sqlite) {
+                if pending.matches(sqlite, version) {
                     if let Some(sync) = &pending.binding_sync {
                         let proven = asset.hardware_revision == sync.target_hardware_revision
                             && hardware_signature(asset)? == sync.hardware_signature
@@ -542,17 +689,22 @@ impl RangeState {
                         }
                     }
                     if active.full_scale_v_peak != pending.full_scale_v_peak
-                        || !active.matches(sqlite)
+                        || !active.matches(sqlite, version)
                     {
                         active.promote(&pending);
+                        migrated |= pending.is_migration();
                         dirty = true;
                     }
                     if repair {
                         repairs.push((id, active.channel_index, pending));
                     }
-                } else if active.matches(sqlite)
+                } else if active.matches(sqlite, version)
+                    && version == pending.source_calibration_version
                     && sqlite.channel_calibration_revision == pending.expected_source_revision
                 {
+                    if pending.is_migration() {
+                        active.legacy_import_correction_db = None;
+                    }
                     active.pending_update = None;
                     dirty = true;
                 } else {
@@ -561,7 +713,14 @@ impl RangeState {
             }
         }
         if dirty {
-            files.persist(&self.ranges, "range_promote")?;
+            files.persist(
+                &self.ranges,
+                if migrated {
+                    "range_migrate_promote"
+                } else {
+                    "range_promote"
+                },
+            )?;
         }
         if repairs.is_empty() {
             return Ok(());
@@ -575,8 +734,10 @@ impl RangeState {
                 .iter_mut()
             {
                 if matching_row(row, &id, *index)
-                    && row["full_scale_v_peak"].as_f64() == Some(pending.expected_source_range_v)
-                    && pending.expected_source_range_v != pending.full_scale_v_peak
+                    && ((row["full_scale_v_peak"].as_f64()
+                        == Some(pending.expected_source_range_v)
+                        && pending.expected_source_range_v != pending.full_scale_v_peak)
+                        || (row["full_scale_v_peak"].is_null() && pending.is_range_only()))
                 {
                     row["full_scale_v_peak"] = json!(pending.full_scale_v_peak);
                     workbench_changed = true;
@@ -598,13 +759,41 @@ impl RangeState {
 }
 
 impl ChannelRange {
-    fn matches(&self, cal: &CalibrationChannel) -> bool {
-        self.channel_calibration_revision == cal.channel_calibration_revision
+    fn stage(
+        &mut self,
+        target: &CalibrationChannel,
+        range: f64,
+        version: u8,
+        binding_sync: Option<BindingSync>,
+    ) {
+        if self.calibration_version != version {
+            self.legacy_import_correction_db = self.correction_db;
+        }
+        self.pending_update = Some(PendingUpdate {
+            full_scale_v_peak: range,
+            expected_source_range_v: self.full_scale_v_peak,
+            expected_source_revision: self.channel_calibration_revision,
+            expected_target_revision: target.channel_calibration_revision,
+            source_calibration_version: self.calibration_version,
+            target_calibration_version: version,
+            expected_trusted: target.trusted,
+            expected_correction_db: target.correction_db,
+            binding_sync,
+        });
+    }
+
+    fn matches(&self, cal: &CalibrationChannel, version: u8) -> bool {
+        self.calibration_version == version
+            && self.channel_calibration_revision == cal.channel_calibration_revision
             && self.trusted == cal.trusted
             && self.correction_db == cal.correction_db
     }
 
     fn promote(&mut self, pending: &PendingUpdate) {
+        if self.channel_calibration_revision != pending.expected_target_revision {
+            self.legacy_import_correction_db = None;
+        }
+        self.calibration_version = pending.target_calibration_version;
         self.full_scale_v_peak = pending.full_scale_v_peak;
         self.channel_calibration_revision = pending.expected_target_revision;
         self.trusted = pending.expected_trusted;
@@ -613,22 +802,65 @@ impl ChannelRange {
 }
 
 impl PendingUpdate {
-    fn matches(&self, cal: &CalibrationChannel) -> bool {
-        self.expected_target_revision == cal.channel_calibration_revision
+    fn is_migration(&self) -> bool {
+        self.source_calibration_version == 1
+            && self.target_calibration_version == CALIBRATION_VERSION
+    }
+
+    fn is_range_only(&self) -> bool {
+        self.source_calibration_version == CALIBRATION_VERSION
+            && self.target_calibration_version == CALIBRATION_VERSION
+            && self.expected_source_revision == self.expected_target_revision
+    }
+
+    fn matches(&self, cal: &CalibrationChannel, version: u8) -> bool {
+        self.target_calibration_version == version
+            && self.expected_target_revision == cal.channel_calibration_revision
             && self.expected_trusted == cal.trusted
             && self.expected_correction_db == cal.correction_db
     }
 
-    fn valid(&self, active: &ChannelRange) -> bool {
-        self.expected_source_revision.checked_add(1) == Some(self.expected_target_revision)
-            && canonical_range(self.full_scale_v_peak).is_some()
-            && canonical_range(self.expected_source_range_v).is_some()
-            && if active.channel_calibration_revision == self.expected_source_revision {
-                active.full_scale_v_peak == self.expected_source_range_v
-            } else {
-                active.channel_calibration_revision == self.expected_target_revision
-                    && active.full_scale_v_peak == self.full_scale_v_peak
+    fn valid(&self, active: &ChannelRange, dyblue: bool) -> bool {
+        let same_revision = self.expected_source_revision == self.expected_target_revision;
+        let step = match (
+            self.source_calibration_version,
+            self.target_calibration_version,
+        ) {
+            (1, 1) => {
+                self.expected_source_revision.checked_add(1) == Some(self.expected_target_revision)
             }
+            (2, 2) => {
+                same_revision
+                    || self.expected_source_revision.checked_add(1)
+                        == Some(self.expected_target_revision)
+            }
+            (1, 2) => {
+                same_revision
+                    && self.full_scale_v_peak == self.expected_source_range_v
+                    && active.legacy_import_correction_db.is_some() == self.expected_trusted
+                    && active.trusted == self.expected_trusted
+            }
+            _ => false,
+        };
+        let snapshot = (
+            active.calibration_version,
+            active.channel_calibration_revision,
+            active.full_scale_v_peak,
+        );
+        step && valid_range(dyblue, self.full_scale_v_peak)
+            && valid_range(dyblue, self.expected_source_range_v)
+            && (snapshot
+                == (
+                    self.source_calibration_version,
+                    self.expected_source_revision,
+                    self.expected_source_range_v,
+                )
+                || snapshot
+                    == (
+                        self.target_calibration_version,
+                        self.expected_target_revision,
+                        self.full_scale_v_peak,
+                    ))
     }
 }
 
@@ -650,16 +882,47 @@ fn matching_row(row: &Value, id: &str, index: u16) -> bool {
     matches_id && row["physical_channel"].as_f64() == Some(f64::from(index) + 1.0)
 }
 
-fn workbench_conflict(doc: &Value, id: u64, channel: &ChannelRange) -> bool {
-    channel_rows(doc, id, channel.channel_index)
-        .any(|row| row["full_scale_v_peak"].as_f64() != Some(channel.full_scale_v_peak))
+fn workbench_range(
+    doc: &Value,
+    id: u64,
+    index: u16,
+    dyblue: bool,
+) -> Result<Option<f64>, RpcError> {
+    let mut common = None;
+    for row in channel_rows(doc, id, index) {
+        if !dyblue && row["full_scale_v_peak"].is_null() {
+            continue;
+        }
+        let range = row["full_scale_v_peak"]
+            .as_f64()
+            .filter(|&range| {
+                if dyblue {
+                    range > 0.0
+                } else {
+                    valid_range(false, range)
+                }
+            })
+            .ok_or_else(|| workbench_conflict_error(id, index))?;
+        if common.is_some_and(|previous| previous != range) {
+            return Err(workbench_conflict_error(id, index));
+        }
+        common = Some(range);
+    }
+    Ok(common)
+}
+
+fn workbench_conflict(doc: &Value, id: u64, channel: &ChannelRange, dyblue: bool) -> bool {
+    channel_rows(doc, id, channel.channel_index).any(|row| {
+        let range = &row["full_scale_v_peak"];
+        (dyblue || !range.is_null()) && range.as_f64() != Some(channel.full_scale_v_peak)
+    })
 }
 
 fn workbench_conflict_error(id: u64, index: u16) -> RpcError {
     (
         "WORKBENCH_RANGE_CONFLICT",
         format!(
-            "网口设备 {id} 的物理通道 {} 与通道工作台量程不一致",
+            "输入设备 {id} 的物理通道 {} 与通道工作台量程不一致",
             u32::from(index) + 1
         ),
     )
@@ -698,7 +961,16 @@ fn validate(doc: &Value) -> Result<(), RpcError> {
         .get("rows")
         .and_then(Value::as_array)
         .ok_or(("INVALID_ARGUMENT", "rows 必须为数组".into()))?;
-    if rows.len() > MAX_ROWS || !rows.iter().all(Value::is_object) {
+    if rows.len() > MAX_ROWS
+        || !rows.iter().all(|row| {
+            row.is_object()
+                && (row["calibration_source"].is_null()
+                    || matches!(
+                        row["calibration_source"].as_str(),
+                        Some("default" | "manual" | "acoustic_capture")
+                    ))
+        })
+    {
         return Err(("INVALID_ARGUMENT", "通道列表数据无效".into()));
     }
     Ok(())
@@ -751,6 +1023,85 @@ mod tests {
         assert_eq!(save(dir.path(), &replacement).unwrap(), replacement);
         assert_eq!(load(dir.path()).unwrap(), replacement);
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn develop_channel_workbench_migration_replays_before_and_after_sqlite_commit() {
+        for (phase, committed) in [
+            ("range_migrate_stage", false),
+            ("range_migrate_commit", false),
+            ("range_migrate_promote", true),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("config.db");
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch("CREATE TABLE managed_audio_input_table(hardware_id, alias, hardware_revision,
+                stable_backend_uid, descriptor_device_name, descriptor_hostapi_name, descriptor_sample_rate_hz,
+                descriptor_input_channels, calibration_revision, calibration_json);").unwrap();
+            let legacy = r#"{"version":1,"channels":[{"channel_index":0,"trusted":true,"channel_calibration_revision":3,"correction_db":400.0,"standard_spl":94.0}]}"#;
+            conn.execute("INSERT INTO managed_audio_input_table VALUES (1,'Input',4,NULL,'USB','Windows WASAPI',48000,1,3,?1)", [legacy]).unwrap();
+            conn.execute("INSERT INTO managed_audio_input_table VALUES (2,'Network',7,NULL,'Card','dyblue',48000,1,3,?1)",
+                [legacy.replace("400.0", "140.0")]).unwrap();
+            replace_json(
+                dir.path(),
+                RANGE_FILE,
+                &json!({"version":1,"assets":{"2":{"channels":[{
+                    "channel_index":0,"full_scale_v_peak":10.0,"trusted":true,"correction_db":140.0,
+                    "channel_calibration_revision":3,"pending_update":null
+                }]}}}),
+            )
+            .unwrap();
+            let workbench = json!({"version":1,"known_hardware_ids":[],"rows":[
+                {"hardware_id":"1","physical_channel":1,"full_scale_v_peak":1e-6,"calibration_source":"default"},
+                {"hardware_id":"2","physical_channel":1,"full_scale_v_peak":10.0,"calibration_source":"manual","sensitivity_mv_pa":50.0}
+            ]});
+            save(dir.path(), &workbench).unwrap();
+            inject_fault(
+                dir.path(),
+                phase,
+                Box::new(|| Err(io::Error::other("interrupted"))),
+            );
+            assert_eq!(
+                replay_on_startup(&path, dir.path()).unwrap_err().0,
+                "STORAGE_ERROR"
+            );
+            assert_eq!(
+                read_inventory(&conn).unwrap()[0].calibration.version,
+                if committed { 2 } else { 1 }
+            );
+            if phase != "range_migrate_stage" {
+                let staged: Value =
+                    serde_json::from_slice(&fs::read(dir.path().join(RANGE_FILE)).unwrap())
+                        .unwrap();
+                let channel = &staged["assets"]["1"]["channels"][0];
+                assert_eq!(channel["legacy_import_correction_db"], 400.0);
+                assert_eq!(channel["pending_update"]["target_calibration_version"], 2);
+            }
+            replay_on_startup(&path, dir.path()).unwrap();
+            replay_on_startup(&path, dir.path()).unwrap();
+            let assets = read_inventory(&conn).unwrap();
+            let asset = &assets[0];
+            assert_eq!(
+                (
+                    asset.hardware_revision,
+                    asset.calibration_revision,
+                    asset.calibration.version
+                ),
+                (4, 3, 2)
+            );
+            assert_eq!(assets[1].calibration.version, 2);
+            assert_eq!(assets[1].calibration.channels[0].correction_db, Some(120.0));
+            assert_eq!(load(dir.path()).unwrap(), workbench);
+            let entry = &asset.calibration.channels[0];
+            assert!(entry.trusted);
+            assert_eq!(entry.standard_spl, Some(94.0));
+            assert_eq!(entry.correction_db, Some(520.0));
+            let range: Value =
+                serde_json::from_slice(&fs::read(dir.path().join(RANGE_FILE)).unwrap()).unwrap();
+            let channel = &range["assets"]["1"]["channels"][0];
+            assert_eq!(channel["legacy_import_correction_db"], 400.0);
+            assert!(channel["pending_update"].is_null());
+        }
     }
 
     #[test]

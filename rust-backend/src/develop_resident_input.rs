@@ -1056,6 +1056,7 @@ mod tests {
             device_id: "test-source".into(),
             sample_rate: 10,
             channels: 2,
+            channel_scales_v: vec![1.0; 2],
             max_callback_frames: 8,
             queue_capacity: 8,
         }
@@ -1590,7 +1591,7 @@ mod tests {
 
     #[test]
     fn endpoint_larger_than_the_dual_plane_budget_is_refused_before_open() {
-        let config = InputConfig { sample_rate: 192_000, channels: 16, max_callback_frames: 4096,
+        let config = InputConfig { sample_rate: 192_000, channels: 16, channel_scales_v: vec![1.0; 16], max_callback_frames: 4096,
             queue_capacity: 256, ..configuration() };
         let memory = ResidentMemory::new(256 * 1024 * 1024);
         let result = DevelopResidentInput::open_with_hpf(&config, 11, limits(), &memory, true,
@@ -2016,6 +2017,7 @@ mod tests {
             device_id: device.id.clone(),
             sample_rate: 48000,
             channels: 6,
+            channel_scales_v: vec![1.0; 6],
             max_callback_frames: 4096,
             queue_capacity: 32,
         };

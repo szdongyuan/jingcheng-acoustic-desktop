@@ -1105,6 +1105,7 @@ mod tests {
                 device_id: "id".into(),
                 sample_rate: 48_000,
                 channels: 2,
+                channel_scales_v: vec![1.0; 2],
                 max_callback_frames: 4096,
                 queue_capacity: 32,
             },
@@ -1272,7 +1273,7 @@ mod tests {
         let request = ReservedCaptureSessionInput {
             filter_policy: crate::audio::CaptureFilterPolicy::disabled(),
             input:InputConfig { dyblue:None, host, device_id:"synthetic".into(), sample_rate:1_000,
-                channels:2, max_callback_frames:8, queue_capacity:8 },
+                channels:2, channel_scales_v: vec![1.0; 2], max_callback_frames:8, queue_capacity:8 },
             database_path:database, request_id:"prestart-retirement".into(),
             manifest_json:serde_json::to_vec(&manifest).unwrap(), duration_seconds:0.004,
             channels:vec![1, 0], writer_queue_capacity:8,
@@ -1298,7 +1299,7 @@ mod tests {
         ReservedCaptureSessionInput {
             filter_policy: crate::audio::CaptureFilterPolicy::disabled(),
             input: InputConfig { dyblue: None, host, device_id:"synthetic".into(), sample_rate:1_000,
-                channels:2, max_callback_frames:8, queue_capacity:8 },
+                channels:2, channel_scales_v: vec![1.0; 2], max_callback_frames:8, queue_capacity:8 },
             database_path:database, request_id:"early-request".into(),
             manifest_json:serde_json::to_vec(&manifest).unwrap(), duration_seconds:0.004,
             channels:vec![1, 0], writer_queue_capacity:8,

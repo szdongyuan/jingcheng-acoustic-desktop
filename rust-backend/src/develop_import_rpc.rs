@@ -230,16 +230,18 @@ impl ImportSession {
         };
         let config_frozen = {
             check_cancel(&cancel)?;
+            let data_dir = run_db.parent().ok_or_else(|| invalid("缺少运行库目录"))?;
+            let files = crate::develop_channel_workbench::lock(data_dir)?;
+            files.ensure_v2_migrated(&job.config_db)?;
             let conn = open_configuration(&job.config_db)?;
             let tx = conn.unchecked_transaction().map_err(db_error)?;
             let raw = read_configuration(&tx, job.config_id, job.config_generation.as_deref())?;
             if fingerprint(&raw)? != job.config_sha256 {
                 return Err(stale_config());
             }
-            let data_dir = run_db.parent().ok_or_else(|| invalid("缺少运行库目录"))?;
-            let frozen = develop_import_audio::freeze(
+            let frozen = develop_import_audio::freeze_with_sidecars(
                 &tx,
-                data_dir,
+                files,
                 job.config_id,
                 job.config_generation.as_deref(),
                 source.info(),

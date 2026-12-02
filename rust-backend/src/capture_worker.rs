@@ -7790,7 +7790,7 @@ mod tests {
     fn synthetic_pretrigger_worker_with_policy(capacity_frames: usize, policy: crate::audio::CaptureFilterPolicy) -> CpalCaptureWorker {
         use crate::cpal_input::{HostKind, InputConfig, InputStream};
         let config = InputConfig { host:HostKind::Wasapi, device_id:"synthetic".into(), sample_rate:1_000,
-            channels:1, max_callback_frames:8, queue_capacity:8, dyblue:None };
+            channels:1, channel_scales_v: vec![1.0; 1], max_callback_frames:8, queue_capacity:8, dyblue:None };
         let mut worker = CpalCaptureWorker::open_with_policy(&config, 8, policy, InputStream::synthetic).unwrap();
         worker.set_stream_generation(7).unwrap();
         worker.keep_stream_open = true; // Synthetic input has no native WASAPI prefix proof.
@@ -9464,7 +9464,7 @@ mod tests {
         const LIVE: usize = 16_000;
         const DRAIN: usize = 8_000;
         let config = InputConfig { host: HostKind::Wasapi, device_id: "synthetic".into(), sample_rate: RATE,
-            channels: 2, max_callback_frames: 4096, queue_capacity: 8, dyblue: None };
+            channels: 2, channel_scales_v: vec![1.0; 2], max_callback_frames: 4096, queue_capacity: 8, dyblue: None };
         let policy = CaptureFilterPolicy { highpass_20hz_enabled: true, vibration_channel: Some(1) };
         let mut worker = CpalCaptureWorker::open_with_policy(&config, 128, policy, InputStream::synthetic_unstarted).unwrap();
         worker.set_stream_generation(7).unwrap();
@@ -10504,7 +10504,7 @@ mod tests {
         use std::io::Write;
         let directory = tempfile::tempdir().unwrap();
         let config = InputConfig { host: HostKind::Wasapi, device_id:"synthetic".into(), sample_rate:20,
-            channels:1, max_callback_frames:5, queue_capacity:4, dyblue:None };
+            channels:1, channel_scales_v: vec![1.0; 1], max_callback_frames:5, queue_capacity:4, dyblue:None };
         let input = InputStream::synthetic(&config).unwrap();
         input.synthetic_push(&[0.0, 1.0, 2.0, 3.0, 4.0], Some(0.25));
         input.synthetic_push(&[5.0, 6.0, 7.0, 8.0], Some(0.20));
@@ -10568,7 +10568,7 @@ mod tests {
     fn software_queue_full_exposes_first_unaccepted_boundary_after_quiescence() {
         use crate::cpal_input::{HostKind, InputConfig, InputFault, InputStream};
         let config = InputConfig { host: HostKind::Wasapi, device_id:"synthetic".into(), sample_rate:20,
-            channels:1, max_callback_frames:1, queue_capacity:2, dyblue:None };
+            channels:1, channel_scales_v: vec![1.0; 1], max_callback_frames:1, queue_capacity:2, dyblue:None };
         let input = InputStream::synthetic(&config).unwrap();
         input.synthetic_push(&[1.0], None);
         input.synthetic_push(&[2.0], None);
@@ -10610,7 +10610,7 @@ mod tests {
         use crate::cpal_input::{HostKind, InputConfig, InputStream};
         let temp = tempfile::tempdir().unwrap();
         let config = InputConfig { host: HostKind::Wasapi, device_id:"synthetic".into(), sample_rate:20,
-            channels:1, max_callback_frames:5, queue_capacity:4, dyblue:None };
+            channels:1, channel_scales_v: vec![1.0; 1], max_callback_frames:5, queue_capacity:4, dyblue:None };
         let input = InputStream::synthetic(&config).unwrap();
         input.synthetic_push(&[0.0, 1.0, 2.0, 3.0, 4.0], Some(0.25));
         let mut engine = CaptureEngine::with_factory(20, 1, 4, Arc::new(SeedFailureFactory(SeedFailure::Factory))).unwrap();
@@ -10644,7 +10644,7 @@ mod tests {
     fn zero_timeout_does_not_drain_large_source_queue_and_retry_is_bounded() {
         use crate::cpal_input::{HostKind, InputConfig, InputStream};
         let config = InputConfig { host: HostKind::Wasapi, device_id:"synthetic".into(), sample_rate:20,
-            channels:1, max_callback_frames:1, queue_capacity:128, dyblue:None };
+            channels:1, channel_scales_v: vec![1.0; 1], max_callback_frames:1, queue_capacity:128, dyblue:None };
         let input = InputStream::synthetic(&config).unwrap();
         for sample in 0..120 { input.synthetic_push(&[sample as f32], None); }
         let engine = CaptureEngine::new(20, 1, 4).unwrap();
@@ -10671,7 +10671,7 @@ mod tests {
     fn raw_peek_does_not_divert_or_prevent_normal_drain() {
         use crate::cpal_input::{HostKind, InputConfig, InputStream};
         let config = InputConfig { host: HostKind::Wasapi, device_id:"synthetic".into(), sample_rate:20,
-            channels:1, max_callback_frames:2, queue_capacity:4, dyblue:None };
+            channels:1, channel_scales_v: vec![1.0; 1], max_callback_frames:2, queue_capacity:4, dyblue:None };
         let input = InputStream::synthetic(&config).unwrap();
         input.synthetic_push(&[1.0, 2.0], None);
         let engine = CaptureEngine::new(20, 1, 4).unwrap();
@@ -10838,6 +10838,7 @@ mod tests {
 
         let config = InputConfig {
             host, device_id: "synthetic".into(), sample_rate: 1000, channels: 2,
+            channel_scales_v: vec![1.0; 2],
             max_callback_frames: block_frames, queue_capacity: 8, dyblue: None,
         };
         let input = InputStream::synthetic_unstarted(&config).unwrap();

@@ -1090,6 +1090,73 @@ fn fault_once(path: &Path, stage: &'static str) {
 }
 
 #[test]
+fn develop_channel_workbench_range_only_rpc_replays_without_recalibration() {
+    for host in ["Windows WASAPI", "ASIO", "dyblue"] {
+        let fixture = Fixture::new(true);
+        let mut rpc = fixture.rpc();
+        let conn = Connection::open(&fixture.db_path).unwrap();
+        let legacy = r#"{"version":1,"channels":[{"channel_index":0,"trusted":true,"channel_calibration_revision":3,"correction_db":87.9588,"standard_spl":94.0}]}"#;
+        conn.execute("INSERT INTO managed_audio_input_table VALUES (1,'Input',4,NULL,'Input',?1,48000,1,3,?2,'now','now')", (host, legacy)).unwrap();
+        let old = workbench(&json!({"hardware_id":"1"}), &[0.5]);
+        if host == "dyblue" {
+            rpc.error("devices.managed_inputs", json!({}), "DYBLUE_RANGE_MISMATCH");
+            std::fs::write(fixture.data_dir.join(RANGE_FILE), json!({"version":1,"assets":{"1":{"channels":[{
+                "channel_index":0,"full_scale_v_peak":0.5,"trusted":true,"correction_db":87.9588,
+                "channel_calibration_revision":3,"pending_update":null
+            }]}}}).to_string()).unwrap();
+        }
+        if host != "dyblue" {
+            let bad = workbench(&json!({"hardware_id":"1"}), &[1e-7]);
+            rpc.error("devices.channel_workbench_save", bad, "WORKBENCH_RANGE_CONFLICT");
+            assert!(!fixture.data_dir.join("develop_channel_workbench.json").exists());
+            assert!(!fixture.data_dir.join(RANGE_FILE).exists());
+        }
+        rpc.ok("devices.channel_workbench_save", old.clone());
+        let get = |rpc: &mut RpcHarness| rpc.ok("devices.managed_inputs", json!({}))["inputs"][0].clone();
+        let asset = get(&mut rpc);
+        assert_eq!(asset["calibration"]["version"], 2);
+        let migrated = asset["calibration"]["channels"][0]["correction_db"].as_f64().unwrap();
+        assert!((migrated - (87.9588 - 20.0 * 0.5_f64.log10())).abs() < 1e-9);
+        let mut edit = json!({"hardware_id":"1","expected_hardware_revision":"4",
+            "expected_calibration_revision":"3","channel_index":0,"range_only":true,"full_scale_v_peak":2.5});
+        let original = range_doc(&fixture);
+        edit["full_scale_v_peak"] = json!(1e-7);
+        rpc.error("devices.save_managed_calibration", edit.clone(), "INVALID_ARGUMENT");
+        assert_eq!(range_doc(&fixture), original);
+        edit["full_scale_v_peak"] = json!(2.5);
+        fault_once(&fixture.data_dir, "workbench_repair");
+        rpc.error("devices.save_managed_calibration", edit.clone(), "STORAGE_ERROR");
+        assert_eq!(rpc.ok("devices.channel_workbench_get", json!({})), old);
+        let channel = |doc: Value| doc["assets"]["1"]["channels"][0].clone();
+        assert!(channel(range_doc(&fixture))["pending_update"].is_object());
+        let repaired = get(&mut rpc);
+        for field in ["calibration", "hardware_revision", "calibration_revision", "calibration_sha256"] {
+            assert_eq!(repaired[field], asset[field], "{host}: {field}");
+        }
+        assert_eq!(rpc.ok("devices.channel_workbench_get", json!({}))["rows"][0]["full_scale_v_peak"], 2.5);
+        let active = channel(range_doc(&fixture));
+        assert_eq!(active["full_scale_v_peak"], 2.5);
+        assert_eq!(active["legacy_import_correction_db"], 87.9588);
+        assert!(active["pending_update"].is_null());
+        let files = develop_channel_workbench::lock(&fixture.data_dir).unwrap();
+        let assets = crate::develop_managed_inputs::read_inventory(&conn).unwrap();
+        let ranges = files.reconcile(&assets).unwrap().resolve_channel_ranges(&assets[0]).unwrap();
+        assert_eq!(ranges, [2.5]);
+        #[cfg(feature = "production-audio")]
+        if host != "dyblue" {
+            use jingchen_backend::cpal_input::HostKind;
+            let binding = crate::develop_native_binding::NativeBinding {
+                hardware_id: 1, hardware_revision: 4, hardware_signature: String::new(), binding_revision: 1,
+                host: if host == "ASIO" { HostKind::Asio } else { HostKind::Wasapi },
+                device_id: "input".into(), device_name: "input".into(), sample_rate_hz: 48_000,
+                channel_count: 1, sample_formats: vec!["F32".into()],
+            };
+            assert_eq!(crate::develop_capture_rpc::input_config(&fixture.data_dir, &binding, Some(ranges)).unwrap().channel_scales_v, [2.5]);
+        }
+    }
+}
+
+#[test]
 fn dyblue_rpc_enriched_rollback_and_no_row_range_survives() {
     let fixture = Fixture::new(true);
     let card = LoopbackCard::new("loopback", Duration::ZERO);
@@ -1551,7 +1618,6 @@ fn manual_capture(rpc: &mut RpcHarness) -> Value {
 fn assert_calibrated_loopback_spl(
     rpc: &mut RpcHarness,
     run: &Value,
-    range_v: f64,
     correction_db: f64,
 ) {
     let params = json!({"run_id":run["run_id"],"audio_id":run["audio_id"]});
@@ -1581,9 +1647,8 @@ fn assert_calibrated_loopback_spl(
         .find(|row| row["item_key"] == "spl_average" && row["channel_index"] == 0)
         .and_then(|row| row["actual_value"].as_f64())
         .expect("missing channel 1 average SPL");
-    // Unit scale multiplier, a Z-weighted sine, and correction in dB SPL per
-    // normalized full-scale sample. A normalization range of 10 V is ~12 dB low.
-    let rms = LOOPBACK_ADC_PEAK / LOOPBACK_SCALE_DIVISOR / range_v / std::f64::consts::SQRT_2;
+    // Unit scale multiplier and a Z-weighted sine in physical volts.
+    let rms = LOOPBACK_ADC_PEAK / LOOPBACK_SCALE_DIVISOR / std::f64::consts::SQRT_2;
     let expected = correction_db + 20.0 * rms.log10();
     assert!(
         (average - expected).abs() <= 0.5,
@@ -1618,7 +1683,7 @@ fn dyblue_rpc_capture_conflict_zero_rows_dsp_and_ambiguous_open() {
         rpc.ok("devices.channel_workbench_get", json!({})),
         workbench(&asset, &[2.5])
     );
-    assert_calibrated_loopback_spl(&mut rpc, &first, 2.5, 130.0);
+    assert_calibrated_loopback_spl(&mut rpc, &first, 130.0);
     let bad = workbench(&asset, &[2.5, 5.0]);
     rpc.error(
         "devices.channel_workbench_save",
@@ -1664,7 +1729,7 @@ fn dyblue_rpc_capture_conflict_zero_rows_dsp_and_ambiguous_open() {
     rpc.ok("devices.channel_workbench_save", workbench(&asset, &[]));
     let second = manual_capture(&mut rpc);
     assert_eq!(second["phase"], "saved", "{second}");
-    assert_calibrated_loopback_spl(&mut rpc, &second, 2.5, 130.0);
+    assert_calibrated_loopback_spl(&mut rpc, &second, 130.0);
     assert_eq!(
         card.configured_ranges.lock().unwrap().last().unwrap(),
         jingchen_backend::dyblue_protocol::canonical_range(2.5).unwrap()
@@ -2021,6 +2086,7 @@ fn dyblue_two_live_residents_share_wasapi_monitor_admission_and_exclude_asio() {
                 device_id: format!("dyblue:{id}"),
                 sample_rate: 8000,
                 channels: 1,
+                channel_scales_v: vec![1.0],
                 max_callback_frames: 1024,
                 queue_capacity: 16,
                 dyblue: Some(DyblueOpenConfig {

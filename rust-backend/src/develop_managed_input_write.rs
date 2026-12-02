@@ -45,6 +45,8 @@ pub(crate) struct SaveCalibration {
     pub(crate) correction_db: Option<f64>,
     pub(crate) standard_spl: Option<f64>,
     pub(crate) dyblue_full_scale_v_peak: Option<f64>,
+    pub(crate) full_scale_v_peak: Option<f64>,
+    pub(crate) range_only: bool,
 }
 
 pub(crate) fn register_enriched(
@@ -238,7 +240,7 @@ pub(crate) fn remove_and_prune(
 ) -> Result<bool> {
     let files = develop_channel_workbench::lock(data)?;
     let asset = remove(path, hardware_id, expected_hardware_revision)?;
-    Ok(asset.is_dyblue() && files.prune(asset.hardware_id).is_err())
+    Ok(files.prune(asset.hardware_id).is_err())
 }
 
 fn remove(
@@ -353,11 +355,32 @@ pub(crate) fn save_manual_calibration(
     data: &Path,
     request: &SaveCalibration,
 ) -> Result<Value> {
+    let files = develop_channel_workbench::lock(data)?;
+    let conn = database::open_device_settings(path, true).map_err(db_error)?;
+    let previous = read_by_hardware_id(&conn, request.hardware_id)?.ok_or_else(stale)?;
+    validate_calibration_target(&previous, request)?;
+    drop(conn);
+    files.ensure_v2_migrated(path)?;
+    if request.range_only {
+        // SQLite has no range-only mutation. The durable intent itself is
+        // the commit; reconciliation can complete workbench repair on replay.
+        return write(path, |tx| {
+            let asset = load(tx, request.hardware_id)?;
+            let (channel, range) = validate_calibration_target(&asset, request)?;
+            let assets = read_inventory(tx)?;
+            let mut state = files.reconcile(&assets)?;
+            state.resolve_channel_ranges(&asset)?;
+            let in_use = managed_input_in_use(tx, asset.hardware_id)?;
+            state.stage(&files, &asset, channel, range, None)?;
+            let repaired = files.reconcile(&assets)?;
+            enrich_managed_asset(&repaired, &asset, in_use)
+        });
+    }
     let binding_path = data.join("develop_cpal_bindings.db");
     let store = NativeBindingStore::new(&binding_path);
     save_calibration_with_binding(
         path,
-        data,
+        &files,
         request,
         &store,
         |_| Ok(()),
@@ -374,9 +397,11 @@ pub(crate) fn save_measured_calibration(
 ) -> Result<Value> {
     let binding_path = data.join("develop_cpal_bindings.db");
     let store = NativeBindingStore::new(&binding_path);
+    let files = develop_channel_workbench::lock(data)?;
+    files.ensure_v2_migrated(path)?;
     save_calibration_with_binding(
         path,
-        data,
+        &files,
         request,
         &store,
         |tx| store.hold_current(tx, request.hardware_id, expected),
@@ -390,17 +415,16 @@ pub(crate) fn save_measured_calibration(
 
 fn save_calibration_with_binding<Hold>(
     path: &Path,
-    data: &Path,
+    files: &develop_channel_workbench::Sidecars<'_>,
     request: &SaveCalibration,
     store: &NativeBindingStore<'_>,
     hold: impl FnOnce(&Transaction<'_>) -> Result<Hold>,
     sync: impl FnOnce(Hold, &ManagedInputAsset) -> Result<PreserveBindingOutcome>,
 ) -> Result<Value> {
-    let files = develop_channel_workbench::lock(data)?;
     let mut ranges = None;
     let mut expected_binding = None;
     let mut staged = false;
-    let result = save_calibration_inner(path, request, |tx, previous, target| {
+    let result = save_calibration_inner(path, request, |tx, previous, target, range| {
         let in_use = managed_input_in_use(tx, previous.hardware_id)?;
         let mut state = files.reconcile(&read_inventory(tx)?)?;
         let prior = match store.current(tx, request.hardware_id) {
@@ -413,16 +437,7 @@ fn save_calibration_with_binding<Hold>(
             target_hardware_revision: previous.hardware_revision + 1,
             hardware_signature: binding.hardware_signature,
         });
-        if previous.is_dyblue() {
-            state.stage(
-                &files,
-                previous.hardware_id,
-                target,
-                request.dyblue_full_scale_v_peak,
-                expected_binding.clone(),
-            )?;
-            staged = true;
-        }
+        staged = state.stage(files, previous, target, range, expected_binding.clone())?;
         ranges = Some(state);
         Ok((in_use, hold(tx)?))
     });
@@ -433,7 +448,7 @@ fn save_calibration_with_binding<Hold>(
             // durable intent. Before COMMIT the old pair is still authoritative.
             if staged && error.0 != "MANAGED_INPUT_COMMIT_UNCERTAIN" {
                 if let Err((_, detail)) = ranges.as_mut().unwrap().discard_stage(
-                    &files,
+                    files,
                     request.hardware_id as u64,
                     request.channel_index,
                 ) {
@@ -464,7 +479,12 @@ fn save_calibration_with_binding<Hold>(
     let mut ranges = ranges.expect("staging initialized the range state before COMMIT");
     if staged {
         ranges
-            .promote(&files, asset.hardware_id, request.channel_index)
+            .promote(
+                files,
+                asset.hardware_id,
+                request.channel_index,
+                asset.is_dyblue(),
+            )
             .map_err(|(_, detail)| uncertain(detail))?;
     }
     enrich_managed_asset(&ranges, &asset, in_use).map_err(|(_, detail)| uncertain(detail))
@@ -472,7 +492,36 @@ fn save_calibration_with_binding<Hold>(
 
 #[cfg(test)]
 fn save_calibration(path: &Path, request: &SaveCalibration) -> Result<ManagedInputAsset> {
-    save_calibration_inner(path, request, |_, _, _| Ok(())).map(|(asset, ())| asset)
+    save_calibration_inner(path, request, |_, _, _, _| Ok(())).map(|(asset, ())| asset)
+}
+
+fn validate_calibration_target<'a>(
+    asset: &'a ManagedInputAsset,
+    request: &SaveCalibration,
+) -> Result<(&'a CalibrationChannel, Option<f64>)> {
+    if asset.hardware_revision != request.expected_hardware_revision
+        || asset.calibration_revision != request.expected_calibration_revision
+    {
+        return Err(stale());
+    }
+    let range = request
+        .full_scale_v_peak
+        .or(request.dyblue_full_scale_v_peak);
+    if request
+        .dyblue_full_scale_v_peak
+        .is_some_and(|legacy| !asset.is_dyblue() || Some(legacy) != range)
+        || range
+            .is_some_and(|range| !develop_channel_workbench::valid_range(asset.is_dyblue(), range))
+        || (request.range_only && range.is_none())
+    {
+        return Err(invalid("请选择有效的输入设备硬件量程"));
+    }
+    let channel = asset
+        .calibration
+        .channels
+        .get(usize::from(request.channel_index))
+        .ok_or_else(|| invalid("校准物理通道超出输入设备范围"))?;
+    Ok((channel, range))
 }
 
 fn save_calibration_inner<Guard>(
@@ -482,6 +531,7 @@ fn save_calibration_inner<Guard>(
         &Transaction<'_>,
         &ManagedInputAsset,
         &CalibrationChannel,
+        Option<f64>,
     ) -> Result<Guard>,
 ) -> Result<(ManagedInputAsset, Guard)> {
     match (request.trusted, request.correction_db) {
@@ -503,22 +553,9 @@ fn save_calibration_inner<Guard>(
     let calibration_revision = checked_revision(request.expected_calibration_revision, true)?;
     write(path, |tx| {
         let previous = load(tx, request.hardware_id)?;
-        if previous.hardware_revision != request.expected_hardware_revision
-            || previous.calibration_revision != request.expected_calibration_revision
-        {
-            return Err(stale());
-        }
-        if let Some(range) = request.dyblue_full_scale_v_peak {
-            if !previous.is_dyblue()
-                || jingchen_backend::dyblue_protocol::canonical_range(range).is_none()
-            {
-                return Err(invalid("请选择有效的网口设备硬件量程"));
-            }
-        }
+        let (_, range) = validate_calibration_target(&previous, request)?;
         let mut channels = previous.calibration.channels.clone();
-        let channel = channels
-            .get_mut(usize::from(request.channel_index))
-            .ok_or_else(|| invalid("校准物理通道超出输入设备范围"))?;
+        let channel = &mut channels[usize::from(request.channel_index)];
         channel.channel_calibration_revision =
             next_revision(channel.channel_calibration_revision)? as u64;
         channel.trusted = request.trusted;
@@ -526,7 +563,7 @@ fn save_calibration_inner<Guard>(
         channel.standard_spl = request.standard_spl;
         let next_hardware = next_revision(previous.hardware_revision)?;
         let next_calibration = next_revision(previous.calibration_revision)?;
-        let binding_lock = lock_binding(tx, &previous, channel)?;
+        let binding_lock = lock_binding(tx, &previous, channel, range)?;
         let calibration_json = encode_calibration_json(&channels);
         let changed = tx
             .execute(
@@ -551,7 +588,10 @@ fn save_calibration_inner<Guard>(
     })
 }
 
-fn write<T>(path: &Path, change: impl FnOnce(&Transaction<'_>) -> Result<T>) -> Result<T> {
+pub(crate) fn write<T>(
+    path: &Path,
+    change: impl FnOnce(&Transaction<'_>) -> Result<T>,
+) -> Result<T> {
     let mut connection = database::open_device_settings(path, false).map_err(db_error)?;
     let tx = connection
         .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -815,6 +855,8 @@ mod tests {
             trusted: true,
             correction_db: Some(0.00001),
             standard_spl: None,
+            full_scale_v_peak: None,
+            range_only: false,
             dyblue_full_scale_v_peak: None,
         };
         let changed = save_calibration(&path, &calibration).unwrap();
@@ -886,12 +928,16 @@ mod tests {
             trusted: true,
             correction_db: Some(94.0),
             standard_spl: Some(114.0),
+            full_scale_v_peak: None,
+            range_only: false,
             dyblue_full_scale_v_peak: None,
         };
         for invalid in [0.0, -94.0, f64::INFINITY, f64::NAN] {
             calibration.standard_spl = Some(invalid);
             assert_eq!(
-                save_manual_calibration(&path, temp.path(), &calibration).unwrap_err().0,
+                save_manual_calibration(&path, temp.path(), &calibration)
+                    .unwrap_err()
+                    .0,
                 "INVALID_ARGUMENT",
             );
         }
@@ -899,7 +945,9 @@ mod tests {
         calibration.trusted = false;
         calibration.correction_db = None;
         assert_eq!(
-            save_manual_calibration(&path, temp.path(), &calibration).unwrap_err().0,
+            save_manual_calibration(&path, temp.path(), &calibration)
+                .unwrap_err()
+                .0,
             "INVALID_ARGUMENT",
         );
         for trusted in [false, true] {
@@ -908,7 +956,9 @@ mod tests {
             calibration.standard_spl = Some(114.0);
             let changed = save_manual_calibration(&path, temp.path(), &calibration).unwrap();
             assert_eq!(changed["calibration"]["channels"][1]["standard_spl"], 114.0);
-            let persisted = crate::develop_managed_inputs::get(&path, 1).unwrap().unwrap();
+            let persisted = crate::develop_managed_inputs::get(&path, 1)
+                .unwrap()
+                .unwrap();
             assert_eq!(persisted.calibration.channels[1].standard_spl, Some(114.0));
             assert_eq!(persisted.calibration.channels[0].standard_spl, None);
             calibration.expected_hardware_revision += 1;
@@ -918,7 +968,9 @@ mod tests {
             calibration.correction_db = trusted.then_some(1.0);
             calibration.standard_spl = None;
             save_manual_calibration(&path, temp.path(), &calibration).unwrap();
-            let persisted = crate::develop_managed_inputs::get(&path, 1).unwrap().unwrap();
+            let persisted = crate::develop_managed_inputs::get(&path, 1)
+                .unwrap()
+                .unwrap();
             assert_eq!(persisted.calibration.channels[1].standard_spl, None);
             assert_eq!(persisted.calibration.channels[1].trusted, trusted);
             calibration.expected_hardware_revision += 1;
@@ -985,6 +1037,8 @@ mod tests {
                 trusted: true,
                 correction_db: Some(0.5),
                 standard_spl: None,
+                full_scale_v_peak: None,
+                range_only: false,
                 dyblue_full_scale_v_peak: None,
             },
         )

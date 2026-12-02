@@ -290,6 +290,26 @@ impl Window {
         data: &[f32],
         positive_full_scale: f32,
     ) -> Result<(), MeasureError> {
+        self.push_samples(sample_start, data, -1.0, f64::from(positive_full_scale))
+    }
+
+    /// Accumulate physical volts against a symmetric voltage clip threshold.
+    pub fn push_volts(
+        &mut self,
+        sample_start: u64,
+        data: &[f32],
+        clip_threshold_v: f64,
+    ) -> Result<(), MeasureError> {
+        self.push_samples(sample_start, data, -clip_threshold_v, clip_threshold_v)
+    }
+
+    fn push_samples(
+        &mut self,
+        sample_start: u64,
+        data: &[f32],
+        min: f64,
+        max: f64,
+    ) -> Result<(), MeasureError> {
         if sample_start != self.received_frames {
             return Err(MeasureError::Capture("校准录音帧不连续或输入溢出".into()));
         }
@@ -314,14 +334,14 @@ impl Window {
             .skip((window_start - start) as usize)
             .take(window_end.saturating_sub(window_start) as usize);
         for &sample in central {
-            if sample <= -1.0 || sample >= positive_full_scale {
+            let sample = f64::from(sample);
+            if sample <= min || sample >= max {
                 return Err(MeasureError::Signal(
                     "校准信号达到满刻度，请降低输入增益后重试".into(),
                 ));
             }
             // Accumulate variance directly. A sum of squares minus the square
             // of a large DC offset would lose precision for quiet AC signals.
-            let sample = f64::from(sample);
             self.samples += 1;
             let delta = sample - self.mean;
             self.mean += delta / self.samples as f64;
@@ -364,6 +384,17 @@ mod tests {
     use crate::cpal_input::HostKind;
     use std::sync::mpsc;
 
+    #[test]
+    fn mic_calibration_window_measures_volts_above_one_and_clips_at_range() {
+        let mut window = Window::mono_with_duration(8, 2).unwrap();
+        let mut samples: Vec<f32> = (0..24).map(|i| if i % 2 == 0 { 2.5 } else { -2.5 }).collect();
+        assert!(window.push_volts(0, &samples, 10.0).is_ok());
+        assert_eq!(window.finish(Reference::Db94).unwrap().rms, 2.5);
+        let mut window = Window::mono_with_duration(8, 2).unwrap();
+        samples[9] = -10.0;
+        assert!(matches!(window.push_volts(0, &samples, 10.0), Err(MeasureError::Signal(_))));
+    }
+
     fn config(sample_rate: u32) -> InputConfig {
         InputConfig {
             dyblue: None,
@@ -371,6 +402,7 @@ mod tests {
             device_id: "synthetic".into(),
             sample_rate,
             channels: 2,
+            channel_scales_v: vec![1.0; 2],
             max_callback_frames: 64,
             queue_capacity: 8,
         }

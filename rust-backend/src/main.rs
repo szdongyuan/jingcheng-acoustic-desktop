@@ -3794,21 +3794,29 @@ fn serve(
                     let expected_calibration_revision = if revision.as_str() == Some("0") { 0 } else { positive_config_id(revision)? as u64 };
                     let channel_index = params["channel_index"].as_u64().and_then(|index| u16::try_from(index).ok())
                         .ok_or(("INVALID_ARGUMENT", "请选择设备的物理通道".into()))?;
-                    let trusted = match params.get("trusted") {
-                        None => true,
-                        Some(value) => value.as_bool().ok_or(("INVALID_ARGUMENT", "trusted 必须为布尔值".into()))?,
+                    let range_only = params.get("range_only").map(|value| value.as_bool()
+                        .ok_or(("INVALID_ARGUMENT", "range_only 必须为布尔值".into()))).transpose()?.unwrap_or(false);
+                    let (trusted, correction_db) = if range_only { (false, None) } else {
+                        let trusted = match params.get("trusted") {
+                            None => true,
+                            Some(value) => value.as_bool().ok_or(("INVALID_ARGUMENT", "trusted 必须为布尔值".into()))?,
+                        };
+                        let correction_db = match params.get("correction_db") {
+                            Some(Value::Null) if !trusted => None,
+                            Some(value) if trusted => Some(value.as_f64().ok_or(("INVALID_ARGUMENT", "请输入声学校准修正值".into()))?),
+                            _ => return Err(("INVALID_ARGUMENT", "未校准状态须明确提供 correction_db: null".into())),
+                        };
+                        (trusted, correction_db)
                     };
-                    let correction_db = match params.get("correction_db") {
-                        Some(Value::Null) if !trusted => None,
-                        Some(value) if trusted => Some(value.as_f64().ok_or(("INVALID_ARGUMENT", "请输入声学校准修正值".into()))?),
-                        _ => return Err(("INVALID_ARGUMENT", "未校准状态须明确提供 correction_db: null".into())),
+                    let range = |field| -> Result<Option<f64>, (&'static str, String)> {
+                        params.get(field).map(|value| value.as_f64()
+                            .ok_or(("INVALID_ARGUMENT", "请输入输入设备硬件量程".into()))).transpose()
                     };
-                    let dyblue_full_scale_v_peak = params.get("dyblue_full_scale_v_peak")
-                        .map(|value| value.as_f64().ok_or(("INVALID_ARGUMENT", "请输入网口设备硬件量程".into())))
-                        .transpose()?;
                     let request = develop_managed_input_write::SaveCalibration {
                         hardware_id, expected_hardware_revision, expected_calibration_revision, channel_index,
-                        trusted, correction_db, standard_spl: None, dyblue_full_scale_v_peak,
+                        trusted, correction_db, standard_spl: None, range_only,
+                        full_scale_v_peak: range("full_scale_v_peak")?,
+                        dyblue_full_scale_v_peak: range("dyblue_full_scale_v_peak")?,
                     };
                     develop_managed_input_write::save_manual_calibration(&backend.db_path, &develop_data_dir, &request)?
                 };

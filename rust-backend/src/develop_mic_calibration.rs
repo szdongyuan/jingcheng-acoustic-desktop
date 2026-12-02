@@ -53,12 +53,7 @@ impl DisplayTracker {
         }
     }
 
-    fn record(&mut self, offset: u64, samples: &[f32], full_scale: f32) {
-        let scale = if full_scale.is_finite() && full_scale > 0.0 {
-            full_scale
-        } else {
-            1.0
-        };
+    fn record(&mut self, offset: u64, samples: &[f32], v_peak: f64) {
         let mut count = 0_u64;
         let mut mean = 0.0_f64;
         let mut m2 = 0.0_f64;
@@ -66,7 +61,7 @@ impl DisplayTracker {
             if !raw.is_finite() {
                 continue;
             }
-            let normalized = (raw / scale).clamp(-1.0, 1.0);
+            let normalized = (f64::from(raw) / v_peak).clamp(-1.0, 1.0) as f32;
             let frame = offset.saturating_add(idx as u64);
             let bin = (((u128::from(frame) * ENVELOPE_BINS as u128)
                 / u128::from(self.target_frames)) as usize)
@@ -213,6 +208,7 @@ pub(super) struct SaveTarget {
     path: PathBuf,
     data: PathBuf,
     input: InputConfig,
+    v_peak: f64,
     _database: File,
     hardware_id: i64,
     calibration_revision: u64,
@@ -239,6 +235,8 @@ impl SaveTarget {
             correction_db: Some(correction_db),
             standard_spl: Some(f64::from(self.reference_db)),
             dyblue_full_scale_v_peak: None,
+            full_scale_v_peak: None,
+            range_only: false,
         };
         develop_managed_input_write::save_measured_calibration(&self.path, &self.data, &request, &self.binding)
     }
@@ -251,20 +249,21 @@ pub(super) struct Correction {
 
 impl Correction {
     fn from_rms(
-        rms: f64,
+        rms_v: f64,
         reference_db: u16,
         level_correction_db: f64,
     ) -> Result<Self, MeasureError> {
-        let measured_dbfs = 20.0 * rms.log10();
-        let correction_db = f64::from(reference_db) + level_correction_db - measured_dbfs;
-        if !measured_dbfs.is_finite() || !(-400.0..=400.0).contains(&correction_db) {
+        let measured_dbv = 20.0 * rms_v.log10();
+        let correction_db = f64::from(reference_db) + level_correction_db - measured_dbv;
+        if !measured_dbv.is_finite() || !(-400.0..=400.0).contains(&correction_db) {
             return Err(MeasureError::Signal(
                 "校准修正值超出范围，请检查校准声源和输入增益".into(),
             ));
         }
         Ok(Self {
             correction_db,
-            measured_dbfs,
+            // Keep the RPC field name for existing callers; the reference is now 1 Vrms.
+            measured_dbfs: measured_dbv,
         })
     }
 }
@@ -303,6 +302,7 @@ fn prepare(path: &Path, data: &Path, request: &Request) -> Result<SaveTarget, Rp
     };
     let files = crate::develop_channel_workbench::lock(data)?;
     let (path, database) = pin_database(path)?;
+    files.ensure_v2_migrated(&path)?;
     let mut configuration =
         database::open_device_settings(&path, true).map_err(|detail| ("DATABASE_ERROR", detail))?;
     let transaction = configuration
@@ -343,10 +343,12 @@ fn prepare(path: &Path, data: &Path, request: &Request) -> Result<SaveTarget, Rp
             "NATIVE_BINDING_STALE",
             "请先刷新并确认输入设备绑定后再开始校准".into(),
         ))?;
+    let v_peak = ranges.as_ref().expect("managed asset ranges")[usize::from(request.channel_index)];
     Ok(SaveTarget {
         path,
         data: data.to_owned(),
         input: input_config(data, &binding, ranges)?,
+        v_peak,
         _database: database,
         hardware_id: request.hardware_id,
         calibration_revision: revisions.calibration,
@@ -402,7 +404,7 @@ fn measure_resident(
             &job.cancel,
         )
         .map_err(source_error)?;
-    let (generation, full_scale) = source
+    let (generation, clip_ratio) = source
         .wait_ready_with_full_scale(&job.cancel)
         .map_err(source_error)?;
     let ticket = source
@@ -427,7 +429,7 @@ fn measure_resident(
         )
         .map_err(source_error)?;
     let collected = if resident.source_start == first_frame {
-        collect(job, &resident, &mut measure, &mut tracker, full_scale, window_timeout)
+        collect(job, &resident, &mut measure, &mut tracker, target.v_peak, clip_ratio, window_timeout)
     } else {
         Err(MeasureError::Capture("校准采样起点与驻留源不一致".into()))
     };
@@ -462,7 +464,8 @@ fn collect(
     resident: &ResidentWindow,
     measure: &mut Window,
     tracker: &mut DisplayTracker,
-    full_scale: f32,
+    v_peak: f64,
+    clip_ratio: f32,
     window_timeout: Duration,
 ) -> Result<(), MeasureError> {
     let started = Instant::now();
@@ -480,9 +483,9 @@ fn collect(
         }
         match resident.receive(Some(READ_POLL)) {
             Ok(block) => {
-                push(measure, resident.source_start, full_scale, &block)?;
+                push(measure, resident.source_start, v_peak * f64::from(clip_ratio), &block)?;
                 if let Some(offset) = block.start_frame.checked_sub(resident.source_start) {
-                    tracker.record(offset, &block.samples, full_scale);
+                    tracker.record(offset, &block.samples, v_peak);
                 }
                 last_packet = Instant::now();
                 let progress = measure.progress(Phase::Capturing);
@@ -506,7 +509,7 @@ fn collect(
 fn push(
     measure: &mut Window,
     first_frame: u64,
-    full_scale: f32,
+    clip_threshold_v: f64,
     block: &ProjectedBlock,
 ) -> Result<(), MeasureError> {
     let offset = block
@@ -519,7 +522,7 @@ fn push(
             "校准采样的帧数或通道数据不匹配".into(),
         ));
     }
-    measure.push_pcm(offset, &block.samples, full_scale)
+    measure.push_volts(offset, &block.samples, clip_threshold_v)
 }
 
 fn finish(
@@ -587,6 +590,25 @@ mod tests {
             )?;
         }
         Ok(window)
+    }
+
+    #[test]
+    fn calibrator_correction_is_range_independent_while_envelope_is_normalized() {
+        let vrms = 10_f64.powf(-26.0 / 20.0) as f32;
+        let samples: Vec<_> = (0..24).map(|i| if i % 2 == 0 { vrms } else { -vrms }).collect();
+        for v_peak in [0.1, 0.5, 1.0, 10.0] {
+            let mut window = Window::mono_with_duration(8, 2).unwrap();
+            push(&mut window, 101, v_peak, &block(101, &samples)).unwrap();
+            let measurement = finish(window, Some(terminal(24)), 24, Reference::Db94).unwrap();
+            let result = Correction::from_rms(measurement.rms, 94, 0.0).unwrap();
+            assert!((result.correction_db - 120.0).abs() < 1e-6);
+            let mut display = DisplayTracker::new(24);
+            display.record(0, &samples, v_peak);
+            let snapshot = display.snapshot();
+            let normalized = (f64::from(vrms) / v_peak) as f32;
+            assert_eq!(snapshot.envelope[0], Some([normalized; 2]));
+            assert!((snapshot.live_rms.unwrap() - f64::from(vrms)).abs() < 1e-9);
+        }
     }
 
     #[test]

@@ -160,6 +160,7 @@ impl TestRunPlan {
             device_id: self.device.device_id.clone(),
             sample_rate: self.device.sample_rate,
             channels: self.device.input_channels,
+            channel_scales_v: vec![1.0; usize::from(self.device.input_channels)],
             max_callback_frames: limits.max_callback_frames,
             queue_capacity: limits.queue_capacity,
         };
