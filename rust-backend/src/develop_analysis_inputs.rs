@@ -8,7 +8,7 @@ use std::ops::Range;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
-use crate::playback_wav::{Container, WavStream, MAX_CHANNELS};
+use crate::playback_wav::{Container, Encoding, WavStream, MAX_CHANNELS};
 use crate::record_analysis::{self, AcousticFacts, AnalysisError, RecordAnalysis};
 
 const MAX_SNAPSHOT_BYTES: usize = 1024 * 1024;
@@ -81,6 +81,8 @@ struct ManagedCalibration {
     hardware_id: u64,
     #[serde(rename = "calibration_revision")]
     _calibration_revision: u64,
+    #[serde(default)]
+    calibration_version: Option<u8>,
     channels: Vec<(u16, bool, u64, Option<f64>)>,
     #[serde(default)]
     channel_standard_spls: Option<Vec<(u16, f64)>>,
@@ -343,7 +345,11 @@ impl FrozenDevelopAnalysis {
                 "已登记录音与分析所需的 WAV 几何不一致",
             ));
         }
-        wav.restore_develop_pcm16_scale()?;
+        match (info.encoding, info.bits_per_sample) {
+            (Encoding::Pcm, 16) => wav.restore_develop_pcm16_scale()?,
+            (Encoding::Float, 32) => {},
+            _ => return Err(AnalysisError::Unavailable("已登记录音需要 PCM16 或 IEEE Float32 WAV")),
+        }
         Ok(wav)
     }
 }
@@ -439,12 +445,34 @@ fn frame_range(start: f64, end: f64, rate: u32, frames: u64) -> Result<Range<u64
     Ok(start_frame..end_frame)
 }
 
-/// Develop measures the calibration signal in dBFS and saves the difference
-/// from the reference dB SPL. Pressure-based DSP needs the linear Pa/V gain.
+/// Linear gain of a legacy (full-scale referenced) managed calibration.
 pub fn managed_correction_pa_per_v(correction_db: f64) -> Option<f64> {
-    (-400.0..=400.0)
+    correction_gain(correction_db, 400.0)
+}
+
+/// Linear Pa/V gain of a physical-voltage calibration, including migrated values.
+pub fn voltage_correction_pa_per_v(correction_db: f64) -> Option<f64> {
+    correction_gain(correction_db, 520.0)
+}
+
+fn correction_gain(correction_db: f64, limit: f64) -> Option<f64> {
+    (-limit..=limit)
         .contains(&correction_db)
         .then(|| crate::dsp::REF_PRESSURE * 10.0_f64.powf(correction_db / 20.0))
+}
+
+#[cfg(test)]
+#[test]
+fn develop_analysis_inputs_decodes_versioned_calibration_bounds() {
+    for (version, db, available) in [(1, 520.0, false), (2, 520.0, true), (2, -520.0, true)] {
+        let snapshot = serde_json::json!({"hardware_id":1,"calibration_revision":1,
+            "channels":[[0,true,1,db]],"calibration_version":version});
+        let channels = frozen_channel_calibrations(&snapshot).unwrap();
+        assert_eq!(channels[&0].v2pa_factor.is_some(), available);
+    }
+    let snapshot = serde_json::json!({"hardware_id":1,"calibration_revision":1,
+        "channels":[[0,true,1,0.0]],"calibration_version":3});
+    assert!(matches!(frozen_channel_calibrations(&snapshot), Err(AnalysisError::Unavailable(_))));
 }
 
 const INVALID_CALIBRATION: &str = "冻结麦克风校准无效或与录音硬件不一致";
@@ -476,6 +504,11 @@ impl CalibrationEnvelope {
         let Self::Managed(calibration) = self else {
             return Ok(Vec::new());
         };
+        let gain = match calibration.calibration_version {
+            None | Some(1) => managed_correction_pa_per_v,
+            Some(2) => voltage_correction_pa_per_v,
+            _ => return Err(invalid()),
+        };
         if hardware_id.is_some_and(|id| id != calibration.hardware_id) {
             return Err(invalid());
         }
@@ -500,7 +533,7 @@ impl CalibrationEnvelope {
                         correction_db,
                         v2pa_factor: correction_db
                             .filter(|_| trusted)
-                            .and_then(managed_correction_pa_per_v),
+                            .and_then(gain),
                         standard_spl: standard_spls.get(&channel).copied(),
                     },
                 ))
@@ -636,6 +669,33 @@ mod tests {
         assert!(channels[1].spl_leq_db.is_none());
         assert!(channels[2].spl_leq_db.is_none());
         assert_eq!(measured.judgment.status, JudgmentStatus::Ok);
+    }
+
+    #[test]
+    fn captured_float_preserves_submillivolt_spl() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("VOLTAGE.WAV");
+        let spec = crate::wav_store::WavSpec { sample_rate: 48_000, channels: 3, expected_frames: 4800 };
+        let mut store = crate::wav_store::WavStore::create_new(&path, spec).unwrap();
+        let samples: Vec<_> = (0..spec.expected_frames).flat_map(|frame| {
+            let phase = std::f64::consts::TAU * (frame % 48) as f64 / 48.0;
+            [(0.0001 * std::f64::consts::SQRT_2 * phase.sin()) as f32, 0.0, 0.0]
+        }).collect();
+        store.append(&samples).unwrap();
+        assert_eq!(store.finish(crate::wav_store::FinishMode::Complete).outcome, crate::wav_store::WavOutcome::Complete);
+        drop(store);
+        let mut config = envelope();
+        config["config"]["input_device_samplerate"] = json!(48_000);
+        config["analysis"]["window_start_seconds"] = json!(0.0);
+        config["analysis"]["window_end_seconds"] = json!(0.1);
+        let calibration = json!({"hardware_id":7,"calibration_revision":3,"calibration_version":2,
+            "channels":[[4,true,1,120.0],[2,true,1,94.0]]});
+        let frozen = FrozenDevelopAnalysis::decode(
+            RegisteredPcmFacts {sample_rate: spec.sample_rate, frame_count: spec.expected_frames, ..facts()},
+            &config.to_string(), &calibration.to_string(),
+        ).unwrap();
+        let measured = frozen.analyze_verified_pcm(std::fs::File::open(path).unwrap(), || false).unwrap();
+        assert!((measured.channels[0].spl_leq_db.unwrap() - 40.0).abs() < 0.005);
     }
 
     const WINDOW_CASES: [(f64, f64, u32, u64, Range<u64>); 3] = [

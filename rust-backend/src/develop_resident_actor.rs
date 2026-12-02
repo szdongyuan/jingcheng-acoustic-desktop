@@ -273,6 +273,7 @@ impl ResidentFleet {
                     let entry = &sources[pos];
                     config.sample_rate == entry.config.sample_rate
                         && config.channels == entry.config.channels
+                        && config.channel_scales_v == entry.config.channel_scales_v
                         && match (&config.dyblue, &entry.config.dyblue) {
                             (Some(new), Some(old)) => new.channel_ranges_v == old.channel_ranges_v
                                 && new.endpoints == old.endpoints,
@@ -294,7 +295,7 @@ impl ResidentFleet {
                             if config.dyblue.is_some() {
                                 "同一网口设备的驻留采样格式、量程或地址已改变".into()
                             } else {
-                                "同一输入设备的驻留采样格式已改变".into()
+                                "同一输入设备的驻留采样格式或量程已改变".into()
                             },
                         ));
                     }
@@ -1332,6 +1333,7 @@ mod tests {
                     device_id: device.id,
                     sample_rate: 48_000,
                     channels,
+                    channel_scales_v: vec![1.0; usize::from(channels)],
                     max_callback_frames: 4096,
                     queue_capacity: 32,
                 },
@@ -1539,6 +1541,7 @@ mod tests {
             device_id: "dyblue:actor-hpf".into(),
             sample_rate: RATE,
             channels: 2,
+            channel_scales_v: vec![1.0; 2],
             max_callback_frames: BLOCK,
             queue_capacity: 8,
             dyblue: Some(DyblueOpenConfig {
@@ -1851,6 +1854,7 @@ mod tests {
             device_id: "device-1".into(),
             sample_rate: 44_100,
             channels: 2,
+            channel_scales_v: vec![1.0; 2],
             max_callback_frames: 4096,
             queue_capacity: 32,
         };
@@ -1858,8 +1862,10 @@ mod tests {
             dyblue: None,
             sample_rate: 48_000,
             channels: 4,
+            channel_scales_v: vec![1.0; 4],
             ..old_config.clone()
         };
+        let scaled_config = InputConfig { channel_scales_v: vec![2.5, 1.0], ..old_config.clone() };
         let (tx, _rx) = mpsc::sync_channel(1);
         let old_state = Arc::new(SourceState::default());
         let old_handle = SourceHandle {
@@ -1899,6 +1905,8 @@ mod tests {
                 .0,
             "CAPTURE_SOURCE_FORMAT"
         );
+        assert_eq!(fleet.source(Path::new("unused"), &scaled_config, &["F32".into()], "scaled", &canceled).err().unwrap().0,
+            "CAPTURE_SOURCE_FORMAT");
         assert!(!exited.load(Ordering::Acquire));
 
         // Dropping the user makes the source idle; requesting new format retires & joins it,
@@ -1963,6 +1971,7 @@ mod tests {
             device_id: device_id.into(),
             sample_rate: 48_000,
             channels: 2,
+            channel_scales_v: vec![1.0; 2],
             max_callback_frames: 4096,
             queue_capacity: 32,
         };

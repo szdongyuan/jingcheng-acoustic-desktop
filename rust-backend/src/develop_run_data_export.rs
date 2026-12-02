@@ -14,10 +14,12 @@ use std::time::SystemTime;
 use jingchen_backend::anchored_wav::AnchoredDirectory;
 use jingchen_backend::playback_wav::{Encoding, WavRawLayout, WavStream};
 use jingchen_backend::wall_clock::timestamp_parts;
+use jingchen_backend::wav_store::{WavContainer, WavSpec};
 use rusqlite::types::Value as SqlValue;
 use rusqlite::{limits::Limit, params_from_iter, Connection, OpenFlags, OptionalExtension, Transaction};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use windows_sys::Win32::Storage::FileSystem::{
     FileDispositionInfo, FileIdInfo, FileRenameInfo, FileStandardInfo,
     GetFileInformationByHandleEx, SetFileInformationByHandle, DELETE, FILE_ATTRIBUTE_REPARSE_POINT,
@@ -135,6 +137,7 @@ struct PrimaryRow {
 struct AudioRow {
     run_id: String,
     audio_id: String,
+    source_kind: Option<String>,
     final_path: Option<String>,
     container_format: Option<String>,
     sample_rate_hz: Option<i64>,
@@ -209,6 +212,7 @@ struct PackagedRecord {
 enum MemberSource {
     Bytes(Vec<u8>),
     File(PathBuf),
+    Audio { path: PathBuf, sha256: [u8; 32] },
 }
 
 struct ZipMember {
@@ -459,11 +463,16 @@ pub(crate) fn export_authorized<T>(
             zip.finish().map_err(failure)?;
         }
         staged_file.file.sync_all().map_err(failure)?;
+        let audio_hashes = members.iter().filter_map(|member| match &member.source {
+            MemberSource::Audio { sha256, .. } => Some((member.name.as_str(), *sha256)),
+            _ => None,
+        }).collect();
         verify_written_zip(
             &mut staged_file.file,
             &expected_names,
             &root_manifest,
             &record_manifests,
+            &audio_hashes,
             &cancelled,
         )?;
     }
@@ -557,7 +566,7 @@ fn read_export_snapshot(
         let audio_sql = format!(
             "SELECT audio_id, run_id, final_path, container_format, sample_rate_hz,
                     channel_count, frame_count, duration_ms, byte_size,
-                    closed_verified_at, created_at
+                    closed_verified_at, created_at, source_kind
              FROM main.audio WHERE run_id IN ({placeholders})"
         );
         let mut audio_stmt = tx.prepare(&audio_sql).map_err(failure)?;
@@ -575,6 +584,7 @@ fn read_export_snapshot(
                     byte_size: row.get(8)?,
                     closed_verified_at: row.get(9)?,
                     created_at: row.get(10)?,
+                    source_kind: row.get(11)?,
                 })
             })
             .map_err(failure)?;
@@ -932,8 +942,9 @@ fn prepare_audio_channels(
         .ok()
         .filter(|v| *v > 0)
         .ok_or_else(|| skip("audio frame_count is invalid".into()))?;
+    let source_bytes = audio.byte_size.and_then(|size| u64::try_from(size).ok())
+        .filter(|size| *size > 0).ok_or_else(|| skip("audio byte size is invalid".into()))?;
     if audio.duration_ms.is_none_or(|v| v <= 0)
-        || audio.byte_size.is_none_or(|v| v <= 0)
         || audio
             .closed_verified_at
             .as_deref()
@@ -965,6 +976,9 @@ fn prepare_audio_channels(
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
         .open(source_path)
         .map_err(|error| skip(format!("audio file open failed: {error}")))?;
+    if file.metadata().map_err(|error| skip(error.to_string()))?.len() != source_bytes {
+        return Err(skip("source WAV length does not match the registration".into()));
+    }
     let (_stream, layout) =
         WavStream::open_raw_layout(&mut file).map_err(|error| skip(error.to_string()))?;
     let expected_encoding = if container_format == "WAV_PCM" {
@@ -980,7 +994,17 @@ fn prepare_audio_channels(
         return Err(skip("source WAV sampling facts do not match".into()));
     }
 
-    let header = build_mono_wav_header(&layout).map_err(skip)?;
+    let captured = audio.source_kind.as_deref() == Some("CAPTURED_AUDIO");
+    let header = if captured {
+        let mono = WavSpec { sample_rate: db_sample_rate, channels: 1, expected_frames: db_frames };
+        match (layout.info.encoding, layout.info.bits_per_sample) {
+            (Encoding::Pcm, 16) if mono.pcm16_container().map_err(skip)? == WavContainer::Riff => mono.pcm16_finished_header(),
+            (Encoding::Float, 32) => mono.float32_finished_header(),
+            _ => return Err(skip("captured WAV must be PCM16 or IEEE Float32 RIFF".into())),
+        }
+    } else {
+        build_mono_wav_header(&layout)
+    }.map_err(skip)?;
     let width = usize::from(layout.info.bytes_per_sample);
     let channels_usize = usize::from(layout.info.channels);
     let frame_width = channels_usize * width;
@@ -1003,8 +1027,26 @@ fn prepare_audio_channels(
         });
     }
 
-    file.seek(SeekFrom::Start(layout.data_start))
-        .map_err(|e| skip(e.to_string()))?;
+    // Hash the held source independently, then rehash the exact bytes traversed
+    // during the split (including every byte outside the data chunk).
+    let hash_span = |file: &mut File, mut bytes: u64, digest: &mut Sha256| {
+        let mut buffer = [0u8; 64 * 1024];
+        while bytes > 0 {
+            if cancelled() { return Err(CancelledOrError::Cancelled); }
+            let n = bytes.min(buffer.len() as u64) as usize;
+            file.read_exact(&mut buffer[..n]).map_err(|error| skip(error.to_string()))?;
+            digest.update(&buffer[..n]);
+            bytes -= n as u64;
+        }
+        Ok(())
+    };
+    let mut original = Sha256::new();
+    file.rewind().map_err(|error| skip(error.to_string()))?;
+    hash_span(&mut file, source_bytes, &mut original)?;
+    let mut traversed = Sha256::new();
+    file.rewind().map_err(|error| skip(error.to_string()))?;
+    hash_span(&mut file, layout.data_start, &mut traversed)?;
+    let mut channel_hashes = vec![Sha256::new_with_prefix(&header); channels_usize];
     let mut remaining = layout.info.frames;
     let mut interleaved = vec![0u8; AUDIO_FRAME_CHUNK * frame_width];
     let mut mono_bufs: Vec<Vec<u8>> = (0..channels_usize)
@@ -1019,6 +1061,7 @@ fn prepare_audio_channels(
         let payload = &mut interleaved[..count * frame_width];
         file.read_exact(payload)
             .map_err(|_| skip("source WAV sample payload is truncated".into()))?;
+        traversed.update(&*payload);
         for (ch, writer) in writers.iter_mut().enumerate() {
             let mono = &mut mono_bufs[ch][..count * width];
             for frame in 0..count {
@@ -1029,16 +1072,24 @@ fn prepare_audio_channels(
             writer
                 .write_all(mono)
                 .map_err(|e| skip(format!("write mono channel failed: {e}")))?;
+            channel_hashes[ch].update(mono);
         }
         remaining -= count as u64;
     }
 
+    let data_end = file.stream_position().map_err(|error| skip(error.to_string()))?;
+    let tail = source_bytes.checked_sub(data_end).ok_or_else(|| skip("source WAV length changed".into()))?;
+    hash_span(&mut file, tail, &mut traversed)?;
+    if original.finalize() != traversed.finalize() || file.read(&mut [0]).map_err(|error| skip(error.to_string()))? != 0 {
+        return Err(skip("source WAV changed while splitting the audio".into()));
+    }
     let data_size = layout.info.frames * u64::from(layout.info.bytes_per_sample);
     if data_size % 2 != 0 {
-        for writer in &mut writers {
+        for (writer, digest) in writers.iter_mut().zip(&mut channel_hashes) {
             writer
                 .write_all(&[0u8])
                 .map_err(|e| skip(format!("write WAV padding failed: {e}")))?;
+            digest.update([0u8]);
         }
     }
     for writer in &mut writers {
@@ -1050,10 +1101,10 @@ fn prepare_audio_channels(
 
     let members = packaged_channels
         .iter()
-        .zip(staged_paths)
-        .map(|(ch, path)| ZipMember {
+        .zip(staged_paths.into_iter().zip(channel_hashes))
+        .map(|(ch, (path, digest))| ZipMember {
             name: ch.path.clone(),
-            source: MemberSource::File(path),
+            source: MemberSource::Audio { path, sha256: digest.finalize().into() },
         })
         .collect();
 
@@ -1558,7 +1609,8 @@ fn write_zip_member(
         .compression_method(CompressionMethod::Deflated)
         .large_file(match &member.source {
             MemberSource::Bytes(b) => b.len() as u64 >= u64::from(u32::MAX),
-            MemberSource::File(p) => fs::metadata(p).map(|m| m.len()).unwrap_or(0) >= u64::from(u32::MAX),
+            MemberSource::File(path) | MemberSource::Audio { path, .. } =>
+                fs::metadata(path).map_err(failure)?.len() >= u64::from(u32::MAX),
         });
     zip.start_file(&member.name, options).map_err(failure)?;
     match &member.source {
@@ -1568,7 +1620,7 @@ fn write_zip_member(
                 zip.write_all(chunk).map_err(failure)?;
             }
         }
-        MemberSource::File(path) => {
+        MemberSource::File(path) | MemberSource::Audio { path, .. } => {
             let mut src = File::open(path).map_err(failure)?;
             let mut buf = vec![0u8; STREAM_CHUNK];
             loop {
@@ -1589,6 +1641,7 @@ fn verify_written_zip(
     expected_names: &BTreeSet<String>,
     root_manifest: &[u8],
     record_manifests: &HashMap<String, Vec<u8>>,
+    audio_hashes: &HashMap<&str, [u8; 32]>,
     cancelled: &impl Fn() -> bool,
 ) -> Result<()> {
     file.seek(SeekFrom::Start(0)).map_err(failure)?;
@@ -1615,11 +1668,19 @@ fn verify_written_zip(
                 return Err(("RUN_DATA_EXPORT_FAILED", "回读的记录清单内容不一致".into()));
             }
         } else {
+            let expected = audio_hashes.get(name.as_str());
+            let mut digest = expected.map(|_| Sha256::new());
             loop {
                 check_cancel(cancelled)?;
                 let n = entry.read(&mut buf).map_err(failure)?;
                 if n == 0 {
                     break;
+                }
+                if let Some(digest) = &mut digest { digest.update(&buf[..n]); }
+            }
+            if let Some((expected, digest)) = expected.zip(digest) {
+                if <[u8; 32]>::from(digest.finalize()) != *expected {
+                    return Err(failure(format!("ZIP 音频摘要不一致：{name}")));
                 }
             }
         }
@@ -2180,6 +2241,24 @@ mod tests {
             r#"{"ai_result":{"ai_label":"异响标签"}}"#,
         ).unwrap();
         db_path
+    }
+
+    #[test]
+    fn archive_preserves_captured_float_payload_with_a_canonical_mono_header() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = setup_mixed_export_fixture(dir.path());
+        let output = dir.path().join("float.zip");
+        export_authorized(&db, &[RUN2.into()], RunDataExportOptions {
+            include_excel:false, include_audio:true, include_database:false, include_current_csv:false,
+        }, &output, || false, || Ok(())).unwrap();
+        let mut zip = ZipArchive::new(File::open(output).unwrap()).unwrap();
+        let path = zip.file_names().find(|name| name.ends_with("/CH3.wav")).unwrap().to_owned();
+        let mut wav = Vec::new();
+        zip.by_name(&path).unwrap().read_to_end(&mut wav).unwrap();
+        assert_eq!(&wav[38..42], b"fact");
+        assert_eq!(&wav[46..50], &64u32.to_le_bytes());
+        let expected: Vec<_> = (0..64).flat_map(|i| (i as f32 * 0.01).to_le_bytes()).collect();
+        assert_eq!(&wav[58..], expected);
     }
 
     #[test]

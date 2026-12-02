@@ -104,6 +104,9 @@ impl StationPlanSet {
     ) -> Result<Self> {
         let data = binding_path.parent().ok_or_else(|| invalid("缺少采集硬件配置目录"))?;
         let files = crate::develop_channel_workbench::lock(data)?;
+        if let Some(path) = config.path().filter(|path| !path.is_empty()) {
+            files.ensure_v2_migrated(Path::new(path))?;
+        }
         let mut by_hardware = BTreeMap::new();
         let mut plans = Self::load_with(config, selection, |tx, hardware_id| {
             let (binding, ranges) = files.binding_and_ranges(tx, hardware_id)?;
@@ -116,7 +119,7 @@ impl StationPlanSet {
             if let Some(ranges) = &station.channel_ranges_v {
                 if let Some(prior) = source_ranges.insert(station.binding.device_id.clone(), ranges.clone()) {
                     if prior != *ranges {
-                        return Err(("WORKBENCH_RANGE_CONFLICT", "同一网口设备的工位量程不一致".into()));
+                        return Err(("WORKBENCH_RANGE_CONFLICT", "同一输入设备的工位量程不一致".into()));
                     }
                 }
             }
@@ -500,7 +503,7 @@ mod tests {
                  VALUES(11,'0.2','8.0','40.0','90.0'),
                  (12,'1.0',NULL,NULL,NULL);",
         ).unwrap();
-        let calibration = r#"{"version":1,"channels":[{"channel_index":0,"trusted":true,"channel_calibration_revision":1,"correction_db":0.0},{"channel_index":1,"trusted":true,"channel_calibration_revision":1,"correction_db":0.0}]}"#;
+        let calibration = r#"{"version":2,"channels":[{"channel_index":0,"trusted":true,"channel_calibration_revision":1,"correction_db":0.0},{"channel_index":1,"trusted":true,"channel_calibration_revision":1,"correction_db":0.0}]}"#;
         conn.execute(
             "INSERT INTO managed_audio_input_table VALUES(31,'输入',2,NULL,'合成输入','Windows WASAPI',48000,2,3,?1,'2026','2026')",
             params![calibration],

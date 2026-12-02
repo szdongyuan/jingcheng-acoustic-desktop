@@ -1056,7 +1056,7 @@ pub(crate) mod tests {
             )
             .unwrap();
         }
-        let cal = r#"{"version":1,"channels":[{"channel_index":0,"trusted":true,"channel_calibration_revision":1,"correction_db":0.0},{"channel_index":1,"trusted":true,"channel_calibration_revision":1,"correction_db":0.0}]}"#;
+        let cal = r#"{"version":2,"channels":[{"channel_index":0,"trusted":true,"channel_calibration_revision":1,"correction_db":0.0},{"channel_index":1,"trusted":true,"channel_calibration_revision":1,"correction_db":0.0}]}"#;
         conn.execute(
             "INSERT INTO managed_audio_input_table VALUES (31, '输入', 2, NULL, '合成输入', 'Windows WASAPI', 48000, 2, 3, ?1, '2026', '2026')",
             params![cal],

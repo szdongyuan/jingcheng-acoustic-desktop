@@ -232,6 +232,7 @@ mod tests {
             device_id: "fixture-input".into(),
             sample_rate: 48_000,
             channels: 6,
+            channel_scales_v: vec![1.0; 6],
             max_callback_frames: 960,
             queue_capacity: 8,
         };

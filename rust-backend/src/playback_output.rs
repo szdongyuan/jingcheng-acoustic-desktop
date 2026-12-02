@@ -806,6 +806,50 @@ impl<R: Read + Seek> PlaybackSource<R> {
             None => read_source(samples),
         }
     }
+
+    fn render_block(
+        &mut self,
+        source: &mut [f64],
+        output: &mut [f32],
+        output_channels: usize,
+        cancelled: &impl Fn() -> bool,
+    ) -> Result<usize, String> {
+        let frames = self.read_block(source, cancelled)?;
+        let input_channels = self.input_channels();
+        render_block(
+            &source[..frames * input_channels],
+            input_channels,
+            &mut output[..frames * output_channels],
+            output_channels,
+            frames,
+            self.mono.as_ref().map(|mono| mono.gain),
+        )?;
+        Ok(frames)
+    }
+}
+
+/// Render a saved clip as mono at its native rate without opening an output device.
+/// Intended for headless callers that need to hold the rendered clip in memory.
+pub fn render_clip_to_vec(
+    reader: impl Read + Seek,
+    columns: Vec<u16>,
+    range: Range<u64>,
+    gain_db: f64,
+) -> Result<Vec<f32>, String> {
+    let wav = WavStream::open(reader).map_err(|error| error.to_string())?;
+    let mut clip = PlaybackSource::mixed_clip(wav, columns, range, gain_db)?;
+    let mut source = [0.0; BLOCK_FRAMES];
+    let mut output = [0.0; BLOCK_FRAMES];
+    let mut rendered = Vec::new();
+    while clip.frames_read() < clip.frames() {
+        let frames = clip.render_block(&mut source, &mut output, 1, &|| false)?;
+        if frames == 0 {
+            return Err("playback WAV ended before its declared frame count".into());
+        }
+        rendered.try_reserve(frames).map_err(|error| error.to_string())?;
+        rendered.extend_from_slice(&output[..frames]);
+    }
+    Ok(rendered)
 }
 
 fn read_source_frames<R: Read + Seek>(
@@ -858,12 +902,13 @@ fn read_source_frames<R: Read + Seek>(
 
 /// A block has exactly one source frame per output frame; this maps channels
 /// and clips finite values for output without changing source playback speed.
-fn map_samples(
+fn render_block(
     source: &[f64],
     source_channels: usize,
     output: &mut [f32],
     output_channels: usize,
     frames: usize,
+    mono_gain: Option<f64>,
 ) -> Result<(), String> {
     if source_channels == 0
         || output_channels == 0
@@ -879,19 +924,23 @@ fn map_samples(
     {
         return Err("audio channel mapping is invalid".into());
     }
+    let render = |sample: f64| {
+        let gained = sample * mono_gain.unwrap_or(1.0);
+        if !sample.is_finite() || !gained.is_finite() {
+            return Err("audio contains a non-finite sample".to_owned());
+        }
+        Ok(gained.clamp(-1.0, 1.0) as f32)
+    };
     for (input, target) in source
         .chunks_exact(source_channels)
         .zip(output.chunks_exact_mut(output_channels))
     {
-        if input.iter().any(|value| !value.is_finite()) {
-            return Err("audio contains a non-finite sample".into());
-        }
         if source_channels == 1 {
-            target.fill(input[0].clamp(-1.0, 1.0) as f32);
+            target.fill(render(input[0])?);
         } else {
             target.fill(0.0);
-            for (dest, sample) in target.iter_mut().zip(input) {
-                *dest = sample.clamp(-1.0, 1.0) as f32;
+            for (dest, &sample) in target.iter_mut().zip(input) {
+                *dest = render(sample)?;
             }
         }
     }
@@ -920,7 +969,7 @@ fn decode_and_push<R: Read + Seek>(
         return Ok(false);
     }
     let start = wav.frames_read();
-    let frames = match wav.read_block(source, &|| shared.is_stopping()) {
+    let frames = match wav.render_block(source, output, output_channels, &|| shared.is_stopping()) {
         Ok(frames) => frames,
         Err(_) if shared.is_stopping() => return Ok(false),
         Err(error) => {
@@ -931,25 +980,7 @@ fn decode_and_push<R: Read + Seek>(
     if frames == 0 {
         return Err("playback WAV ended before its declared frame count".into());
     }
-    let input_channels = wav.input_channels();
-    let in_count = frames * input_channels;
     let out_count = frames * output_channels;
-    if let Some(mono) = &wav.mono {
-        for (input, target) in source[..in_count]
-            .iter()
-            .zip(output[..out_count].chunks_exact_mut(output_channels))
-        {
-            target.fill((input * mono.gain).clamp(-1.0, 1.0) as f32);
-        }
-    } else {
-        map_samples(
-            &source[..in_count],
-            input_channels,
-            &mut output[..out_count],
-            output_channels,
-            frames,
-        )?;
-    }
     let mut last_callback = Instant::now();
     let mut last_count = shared.callbacks.load(Ordering::Acquire);
     loop {
@@ -1959,13 +1990,13 @@ mod tests {
     #[test]
     fn channel_mapping_preserves_columns_and_bounds_output() {
         let mut out = [9.0; 8];
-        map_samples(&[0.25, -0.5, 2.0, -2.0], 2, &mut out, 4, 2).unwrap();
+        render_block(&[0.25, -0.5, 2.0, -2.0], 2, &mut out, 4, 2, None).unwrap();
         assert_eq!(out, [0.25, -0.5, 0.0, 0.0, 1.0, -1.0, 0.0, 0.0]);
         let mut mono = [0.0; 6];
-        map_samples(&[0.2, -0.3], 1, &mut mono, 3, 2).unwrap();
+        render_block(&[0.2, -0.3], 1, &mut mono, 3, 2, None).unwrap();
         assert_eq!(mono, [0.2, 0.2, 0.2, -0.3, -0.3, -0.3]);
-        assert!(map_samples(&[0.0, 0.0], 2, &mut [0.0], 1, 1).is_err());
-        assert!(map_samples(&[f64::NAN], 1, &mut [0.0], 1, 1).is_err());
+        assert!(render_block(&[0.0, 0.0], 2, &mut [0.0], 1, 1, None).is_err());
+        assert!(render_block(&[f64::NAN], 1, &mut [0.0], 1, 1, None).is_err());
     }
 
     #[test]
@@ -2312,6 +2343,19 @@ mod tests {
                 (source_rate, device_rate)
             );
         }
+    }
+
+    #[test]
+    fn renderer_applies_mono_gain_and_rejects_nonfinite_input_or_gained_samples() {
+        let mut output = [0.0; 6];
+        render_block(&[0.125, 3.0, -3.0], 1, &mut output, 2, 3, Some(2.0)).unwrap();
+        assert_eq!(output, [0.25, 0.25, 1.0, 1.0, -1.0, -1.0]);
+        for gain in [Some(2.0), None] {
+            for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+                assert!(render_block(&[bad], 1, &mut output[..2], 2, 1, gain).is_err());
+            }
+        }
+        assert!(render_block(&[f64::MAX], 1, &mut output[..2], 2, 1, Some(2.0)).is_err());
     }
 
     #[test]

@@ -366,6 +366,7 @@ mod tests {
             device_id: "synthetic".into(),
             sample_rate: 48_000,
             channels: 2,
+            channel_scales_v: vec![1.0; 2],
             max_callback_frames: 4,
             queue_capacity: 4,
         };

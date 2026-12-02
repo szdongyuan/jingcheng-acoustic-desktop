@@ -190,6 +190,8 @@ mod develop_torque;
 mod runtime_resources;
 #[cfg(all(windows, test))]
 mod rpc_dispatch_tests;
+#[cfg(all(test, windows, feature = "production-audio"))]
+mod dyblue_voltage_e2e_tests;
 #[cfg(windows)]
 mod test_run_plan;
 mod users;
@@ -2792,6 +2794,8 @@ struct WindowsRpcContext {
     device_write_gate: Arc<Mutex<DeviceWriteGate>>,
     read_epoch: Arc<ReadSessionEpoch>,
     limit_layout: Arc<LimitLayoutCoordination>,
+    #[cfg(feature = "production-audio")]
+    live_monitor: Option<Arc<develop_live_monitor::DevelopLiveMonitor>>,
 }
 
 #[cfg(windows)]
@@ -2805,6 +2809,8 @@ impl WindowsRpcContext {
             read_epoch: Arc::clone(&gate.read_epoch),
             device_write_gate: Arc::new(Mutex::new(gate)),
             limit_layout: Arc::default(),
+            #[cfg(feature = "production-audio")]
+            live_monitor: None,
         })
     }
 }
@@ -2866,7 +2872,9 @@ fn serve(
     #[cfg(windows)]
     let mut develop_initialized = false;
     #[cfg(windows)]
-    let WindowsRpcContext { input, wake_handle, input_closed, develop_data_dir, device_write_gate, read_epoch, limit_layout } = windows;
+    let WindowsRpcContext { input, wake_handle, input_closed, develop_data_dir, device_write_gate, read_epoch, limit_layout,
+        #[cfg(feature = "production-audio")] live_monitor,
+    } = windows;
     #[cfg(windows)]
     let develop_run_db = develop_data_dir.join("run_v2.db");
     #[cfg(windows)]
@@ -2901,7 +2909,10 @@ fn serve(
     #[cfg(windows)]
     let develop_plc_configuration_changed = Arc::new(AtomicBool::new(false));
     #[cfg(all(windows, feature = "production-audio"))]
-    let mut develop_recording = develop_capture_rpc::ManualRecorder::new(resources.resident_sources(), develop_data_dir.clone());
+    let mut develop_recording = match live_monitor {
+        Some(monitor) => develop_capture_rpc::ManualRecorder::with_monitor(resources.resident_sources(), develop_data_dir.clone(), monitor),
+        None => develop_capture_rpc::ManualRecorder::new(resources.resident_sources(), develop_data_dir.clone()),
+    };
     #[cfg(all(windows, feature = "production-audio"))]
     let mut develop_analysis = develop_analysis_rpc::AnalysisJobs::default();
     #[cfg(all(windows, feature = "production-audio"))]
@@ -3794,23 +3805,42 @@ fn serve(
                     let expected_calibration_revision = if revision.as_str() == Some("0") { 0 } else { positive_config_id(revision)? as u64 };
                     let channel_index = params["channel_index"].as_u64().and_then(|index| u16::try_from(index).ok())
                         .ok_or(("INVALID_ARGUMENT", "请选择设备的物理通道".into()))?;
-                    let trusted = match params.get("trusted") {
-                        None => true,
-                        Some(value) => value.as_bool().ok_or(("INVALID_ARGUMENT", "trusted 必须为布尔值".into()))?,
+                    let range_only = params.get("range_only").map(|value| value.as_bool()
+                        .ok_or(("INVALID_ARGUMENT", "range_only 必须为布尔值".into()))).transpose()?.unwrap_or(false);
+                    let snapshot_copy = params.get("snapshot_copy").map(|value| value.as_bool()
+                        .ok_or(("INVALID_ARGUMENT", "snapshot_copy 必须为布尔值".into()))).transpose()?.unwrap_or(false);
+                    let (trusted, correction_db) = if range_only { (false, None) } else {
+                        let trusted = match params.get("trusted") {
+                            None => true,
+                            Some(value) => value.as_bool().ok_or(("INVALID_ARGUMENT", "trusted 必须为布尔值".into()))?,
+                        };
+                        let correction_db = match params.get("correction_db") {
+                            Some(Value::Null) if !trusted => None,
+                            Some(value) if trusted => Some(value.as_f64().ok_or(("INVALID_ARGUMENT", "请输入声学校准修正值".into()))?),
+                            _ => return Err(("INVALID_ARGUMENT", "未校准状态须明确提供 correction_db: null".into())),
+                        };
+                        (trusted, correction_db)
                     };
-                    let correction_db = match params.get("correction_db") {
-                        Some(Value::Null) if !trusted => None,
-                        Some(value) if trusted => Some(value.as_f64().ok_or(("INVALID_ARGUMENT", "请输入声学校准修正值".into()))?),
-                        _ => return Err(("INVALID_ARGUMENT", "未校准状态须明确提供 correction_db: null".into())),
+                    let range = |field| -> Result<Option<f64>, (&'static str, String)> {
+                        params.get(field).map(|value| value.as_f64()
+                            .ok_or(("INVALID_ARGUMENT", "请输入输入设备硬件量程".into()))).transpose()
                     };
-                    let dyblue_full_scale_v_peak = params.get("dyblue_full_scale_v_peak")
-                        .map(|value| value.as_f64().ok_or(("INVALID_ARGUMENT", "请输入网口设备硬件量程".into())))
-                        .transpose()?;
+                    let standard_spl = match params.get("standard_spl") {
+                        None | Some(Value::Null) => None,
+                        Some(value) => Some(value.as_f64().ok_or(("INVALID_ARGUMENT", "请输入标准声压级".into()))?),
+                    };
                     let request = develop_managed_input_write::SaveCalibration {
                         hardware_id, expected_hardware_revision, expected_calibration_revision, channel_index,
-                        trusted, correction_db, standard_spl: None, dyblue_full_scale_v_peak,
+                        trusted, correction_db, standard_spl, range_only,
+                        full_scale_v_peak: range("full_scale_v_peak")?,
+                        dyblue_full_scale_v_peak: range("dyblue_full_scale_v_peak")?,
                     };
-                    develop_managed_input_write::save_manual_calibration(&backend.db_path, &develop_data_dir, &request)?
+                    let save = if snapshot_copy {
+                        develop_managed_input_write::copy_calibration_snapshot
+                    } else {
+                        develop_managed_input_write::save_manual_calibration
+                    };
+                    save(&backend.db_path, &develop_data_dir, &request)?
                 };
                 Ok(json!({"managed_input":asset}))
             })();

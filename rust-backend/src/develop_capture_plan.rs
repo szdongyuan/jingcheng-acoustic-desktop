@@ -6,7 +6,8 @@ use jingchen_backend::audio::CaptureFilterPolicy;
 use jingchen_backend::audio_output::FrozenOutput;
 use jingchen_backend::develop_analysis_inputs::{FrozenDevelopAnalysis, RegisteredPcmFacts};
 use jingchen_backend::develop_goldens::DevelopGoldens;
-use jingchen_backend::wav_store::{WavContainer, WavSpec};
+use jingchen_backend::wav_calibration_metadata::build_capture_metadata;
+use jingchen_backend::wav_store::{checked_riff_size, WavContainer, WavSpec};
 use jingchen_backend::{config_read, legacy_config};
 use rusqlite::{params, OptionalExtension, Transaction};
 use serde_json::{json, Map, Value};
@@ -40,6 +41,13 @@ pub(crate) struct CapturePlan {
 }
 
 impl CapturePlan {
+    pub(crate) fn calibration_trailer(&self) -> Result<Vec<u8>> {
+        build_capture_metadata(&self.physical_columns, &self.calibration_snapshot)
+            .map_err(|error| ("CAPTURE_STORE_WAV", error))?
+            .encode_info_list_chunk()
+            .map_err(|error| ("CAPTURE_STORE_WAV", error.to_string()))
+    }
+
     pub(crate) fn requests_goldens(&self) -> Result<bool> {
         jingchen_backend::develop_goldens::has_requested_goldens(
             &self.config_snapshot["config"],
@@ -131,6 +139,9 @@ impl CapturePlan {
         ai: Option<CaptureAi>,
         frozen_output: Option<FrozenOutput>,
     ) -> Result<Self> {
+        if hardware.calibration.version != crate::develop_managed_inputs::CALIBRATION_VERSION {
+            return Err(("MANAGED_INPUT_MIGRATION_REQUIRED", "受管输入校准版本尚未升级，请重新加载设备配置".into()));
+        }
         let row = &raw["config"];
         let columns: Vec<u16> = row["selected_channels"]
             .as_str()
@@ -179,10 +190,9 @@ impl CapturePlan {
             channels: columns.len() as u16,
             expected_frames: frames as u64,
         };
-        if spec.pcm16_container().map_err(invalid)? != WavContainer::Riff {
-            return Err(invalid(
-                "录音目标超出了当前 develop 分析可读取的 RIFF 文件容量",
-            ));
+        let capacity = || invalid("录音目标超出了当前 develop 分析可读取的 RIFF 文件容量");
+        if spec.container().map_err(invalid)? != WavContainer::Riff {
+            return Err(capacity());
         }
         let filter_policy = CaptureFilterPolicy::from_config(&config);
         let mut config_snapshot = json!({
@@ -228,6 +238,7 @@ impl CapturePlan {
         let mut calibration_snapshot = json!({
             "hardware_id": hardware.hardware_id,
             "calibration_revision": hardware.calibration_revision,
+            "calibration_version": hardware.calibration.version,
             "channels": channels,
         });
         let channel_standard_spls: Vec<_> = hardware
@@ -240,7 +251,7 @@ impl CapturePlan {
         if !channel_standard_spls.is_empty() {
             calibration_snapshot["channel_standard_spls"] = json!(channel_standard_spls);
         }
-        Ok(Self {
+        let plan = Self {
             config_id,
             hardware,
             physical_columns: columns,
@@ -250,7 +261,11 @@ impl CapturePlan {
             calibration_snapshot,
             frozen_output,
             current_meter: Ok(None),
-        })
+        };
+        let payload_bytes = spec.expected_frames * u64::from(spec.channels) * 4;
+        checked_riff_size(spec.header_len().map_err(invalid)?, payload_bytes, plan.calibration_trailer()?.len() as u64)
+            .map_err(|_| capacity())?;
+        Ok(plan)
     }
 }
 
@@ -605,7 +620,7 @@ mod tests {
             "ai_binding": null,
         });
         let calibration = parse_calibration_json(
-            r#"{"version":1,"channels":[{"channel_index":0,"trusted":true,"channel_calibration_revision":2,"correction_db":0.0},{"channel_index":1,"trusted":false,"channel_calibration_revision":0,"correction_db":null},{"channel_index":2,"trusted":true,"channel_calibration_revision":3,"correction_db":1.5}]}"#,
+            r#"{"version":2,"channels":[{"channel_index":0,"trusted":true,"channel_calibration_revision":2,"correction_db":0.0},{"channel_index":1,"trusted":false,"channel_calibration_revision":0,"correction_db":null},{"channel_index":2,"trusted":true,"channel_calibration_revision":3,"correction_db":1.5}]}"#,
             3,
         ).unwrap();
         let hardware = ManagedInputAsset {
@@ -624,6 +639,31 @@ mod tests {
             calibration_sha256: String::new(),
         };
         (raw, hardware)
+    }
+
+    #[test]
+    fn capture_capacity_counts_float_samples_and_calibration_trailer() {
+        let (mut config, hardware) = inputs();
+        let riff_frames = (u64::from(u32::MAX) - 50) / (4 * 2);
+        for frames in [riff_frames, riff_frames + 2] {
+            config["config"]["record_duration"] = json!(frames as f64 / hardware.descriptor.sample_rate_hz);
+            let error = CapturePlan::freeze(config.clone(), 1, hardware.clone(), &json!({}), None).err().unwrap();
+            assert_eq!(error.1, "录音目标超出了当前 develop 分析可读取的 RIFF 文件容量");
+        }
+    }
+
+    #[test]
+    fn capture_requires_v2_and_freezes_the_calibration_version() {
+        let (raw, mut hardware) = inputs();
+        hardware.calibration.version = 1;
+        let error = CapturePlan::freeze(raw.clone(), 1, hardware.clone(), &Value::Null, None).err().unwrap();
+        assert_eq!(error.0, "MANAGED_INPUT_MIGRATION_REQUIRED");
+        hardware.calibration.version = 2;
+        let plan = CapturePlan::freeze(raw, 1, hardware, &Value::Null, None).unwrap();
+        assert_eq!(plan.calibration_snapshot["calibration_version"], 2);
+        jingchen_backend::wav_calibration_metadata::build_capture_metadata(
+            &plan.physical_columns, &plan.calibration_snapshot,
+        ).unwrap();
     }
 
     #[test]
@@ -690,7 +730,7 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_keeps_legacy_bytes_and_projects_trusted_reference_levels_separately() {
+    fn snapshot_includes_version_and_projects_trusted_reference_levels_separately() {
         let (raw, mut hardware) = inputs();
         let legacy = CapturePlan::freeze(raw.clone(), 1, hardware.clone(), &Value::Null, None)
             .unwrap()
@@ -698,7 +738,7 @@ mod tests {
         assert_eq!(
             legacy.to_string(),
             concat!(
-                r#"{"hardware_id":3,"calibration_revision":5,"channels":"#,
+                r#"{"hardware_id":3,"calibration_revision":5,"calibration_version":2,"channels":"#,
                 r#"[[0,true,2,0.0],[1,false,0,null],[2,true,3,1.5]]}"#,
             ),
         );

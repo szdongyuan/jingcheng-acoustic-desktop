@@ -238,7 +238,7 @@ impl Fixture {
                     "capture_artifacts":identity}).to_string(), calibration.to_string()]).unwrap();
             db.execute("INSERT INTO audio(audio_id,save_job_id,run_id,source_kind,source_identity,content_revision,final_path,
                 container_format,sample_rate_hz,channel_count,frame_count,duration_ms,byte_size,closed_verified_at,created_at)
-                VALUES (?1,?2,?3,'CAPTURED_AUDIO',?4,1,?5,'WAV_PCM',?6,1,?7,8000,?8,'2026-01-01','2026-01-01')",
+                VALUES (?1,?2,?3,'CAPTURED_AUDIO',?4,1,?5,'WAV_IEEE_FLOAT',?6,1,?7,8000,?8,'2026-01-01','2026-01-01')",
                 params![ids.audio_id, ids.save_job_id, ids.run_id, identity.source_identity, identity.logical_wav_path.to_str().unwrap(),
                     RATE, wav.expected_frames, fs::metadata(&identity.logical_wav_path).unwrap().len()]).unwrap();
         }

@@ -1466,7 +1466,8 @@ test('develop hardware splits Acquisition Hardware table from dedicated PLC Hard
       ['名称', '设备', '通道', '链路量程', '灵敏度', '采集卡量程', '校准', '协议', '采样率', '状态', '操作']);
     assert.doesNotMatch(document.body.textContent, /回环|输出通道|PLC设置|CPAL/i);
     assert.equal(document.querySelector('input[aria-label="参考输入 CH1名称"]').value, '参考输入 CH1');
-    assert.equal(document.querySelector('input[aria-label="参考输入 CH1灵敏度"]').value, '1000');
+    assert.equal(document.querySelector('input[aria-label="参考输入 CH1灵敏度"]').value, '50');
+    assert.equal(document.querySelector('input[aria-label="参考输入 CH2灵敏度"]').value, '1000');
     assert.equal(document.querySelector('input[aria-label="参考输入 CH1量程"]').value, '1');
     assert.equal(document.querySelector('button[aria-label="参考输入 CH1校准"]').disabled, true);
     assert.equal(document.querySelector('tr.audio-blank-row') !== null, true);
@@ -1528,6 +1529,14 @@ test('acquisition hardware table supports one-click rebind, inline range/sensiti
     }
     if (method === 'devices.save_managed_calibration') {
       calCalls.push(params);
+      if (params.range_only) {
+        const channels = asset.channel_ranges ?? asset.calibration.channels.map(ch => ({ ...ch, full_scale_v_peak: 1 }));
+        asset = { ...asset, channel_ranges: channels.map(ch => ch.channel_index === params.channel_index
+          ? { ...ch, full_scale_v_peak: params.full_scale_v_peak } : ch) };
+        workbenchDoc = { ...workbenchDoc, rows: workbenchDoc.rows.map(row => row.hardware_id === params.hardware_id
+          && row.physical_channel === params.channel_index + 1 ? { ...row, full_scale_v_peak: params.full_scale_v_peak } : row) };
+        return { managed_input: asset };
+      }
       asset = {
         ...asset,
         hardware_revision: String(Number(asset.hardware_revision) + 1),
@@ -1576,7 +1585,7 @@ test('acquisition hardware table supports one-click rebind, inline range/sensiti
     assert.match(document.body.textContent, /已映射/);
     assert.doesNotMatch(document.body.textContent, /待确认|绑定已过期/);
 
-    // Edit card range inline to 2 V -> computes correction_db and keeps binding valid (no second bind call, no stale!)
+    // Edit card range inline to 2 V without changing calibration or invalidating the binding.
     const ch2Row = document.querySelector('tr[aria-label="董源 6CH 声卡 CH2通道行"]');
     const rangeInput = ch2Row.querySelector('input[aria-label="董源 6CH 声卡 CH2量程"]');
     await changeImportedField(window, rangeInput, '2');
@@ -1584,11 +1593,12 @@ test('acquisition hardware table supports one-click rebind, inline range/sensiti
       rangeInput.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
     });
     assert.equal(calCalls.length, 1);
-    assert.equal(calCalls[0].channel_index, 1);
-    assert.ok(Math.abs(calCalls[0].correction_db - 100.0) < 0.05);
-    assert.equal(bindCalls.length, 1, 'calibration must preserve existing binding on the backend without invalidating it');
+    assert.deepEqual(calCalls[0], { hardware_id: '1', expected_hardware_revision: '26', expected_calibration_revision: '25',
+      channel_index: 1, range_only: true, full_scale_v_peak: 2 });
+    assert.equal(asset.calibration.channels[1].trusted, false);
+    assert.equal(bindCalls.length, 1, 'range-only saves must preserve the existing binding');
     assert.doesNotMatch(document.body.textContent, /待确认|绑定已过期/);
-    assert.match(ch2Row.querySelector('td[data-column="chain-range"]').textContent, /96\.99 dB SPL/);
+    assert.match(ch2Row.querySelector('td[data-column="chain-range"]').textContent, /123\.01 dB SPL/);
 
     // Edit sensitivity inline to 500 mV/Pa -> updates correction_db and preserves binding
     const sensInput = ch2Row.querySelector('input[aria-label="董源 6CH 声卡 CH2灵敏度"]');
@@ -1597,6 +1607,8 @@ test('acquisition hardware table supports one-click rebind, inline range/sensiti
       sensInput.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
     });
     assert.equal(calCalls.length, 2);
+    assert.deepEqual(calCalls[1], { hardware_id: '1', expected_hardware_revision: '26', expected_calibration_revision: '25',
+      channel_index: 1, range_only: false, full_scale_v_peak: 2, trusted: true, correction_db: 100 });
     assert.doesNotMatch(document.body.textContent, /待确认|绑定已过期/);
 
     // Open calibration modal -> waveform, live SPL area, settings sub-view with card range & sensitivity
@@ -1618,6 +1630,7 @@ test('acquisition hardware table supports one-click rebind, inline range/sensiti
     assert.ok(dialog.querySelector('input[aria-label="级别修正"]'));
     assert.ok(dialog.querySelector('input[aria-label="有效录制时长"]'));
     await React.act(async () => goldenButton(dialog, '应用参数').click());
+    assert.equal(calCalls.length, 2, 'applying unchanged settings must not rewrite saved calibration');
     assert.equal(document.querySelector('[role="dialog"][aria-labelledby="audio-calibration-title"]').querySelector('button[aria-label="关闭对话框"]') !== null, true);
     await React.act(async () => dialog.querySelector('button[aria-label="关闭对话框"]').click());
     assert.equal(document.querySelector('[role="dialog"][aria-labelledby="audio-calibration-title"]'), null);
@@ -1639,15 +1652,16 @@ test('acquisition hardware table supports one-click rebind, inline range/sensiti
     assert.equal(document.querySelector('[role="dialog"][aria-label="通道备注"]'), null);
     assert.equal(workbenchDoc.rows[0].sensor_notes, '工位A主麦');
 
-    // Right-click blank row opens 新增输入 -> appends new channel row with defaults (1 V / 1000 mV/Pa)
+    // Right-click blank row opens 新增输入 -> appends new channel row with defaults (1 V / 50 mV/Pa)
     const blankRow = document.querySelector('tr.audio-blank-row');
     await React.act(async () => blankRow.dispatchEvent(new window.MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 40, clientY: 40 })));
     const blankMenu = document.querySelector('[role="menu"][aria-label="采集硬件行操作"]');
     await React.act(async () => goldenButton(blankMenu, '新增输入').click());
     const addedSens = document.querySelector('input[aria-label="输入 3灵敏度"]');
     const addedRange = document.querySelector('input[aria-label="输入 3量程"]');
-    assert.equal(addedSens.value, '1000');
+    assert.equal(addedSens.value, '50');
     assert.equal(addedRange.value, '1');
+    assert.equal(workbenchDoc.rows.at(-1).calibration_source, 'default');
 
     // Right-click table header opens column visibility menu and toggles optional 启用 column
     const firstHeader = document.querySelector('table[aria-label="采集输入硬件"] th');

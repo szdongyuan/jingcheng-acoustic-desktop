@@ -19,8 +19,10 @@ use crate::{
 
 pub(crate) const MAX_MANAGED_INPUTS: usize = 6;
 pub(crate) const MAX_CHANNELS: u16 = 508;
-const MAX_CALIBRATION_BYTES: usize = 64 * 1024;
-const CALIBRATION_VERSION: u8 = 1;
+const MAX_V1_CALIBRATION_BYTES: usize = 64 * 1024;
+// Migrated corrections can need more decimal digits than their v1 values.
+const MAX_CALIBRATION_BYTES: usize = 128 * 1024;
+pub(crate) const CALIBRATION_VERSION: u8 = 2;
 
 // A malformed or oversized stored field becomes a wrong SQL type, never
 // an empty value or a null that might hide a bad backend UID.
@@ -39,7 +41,7 @@ const PROJECTION: &str = "
     descriptor_input_channels,
     calibration_revision,
     CASE WHEN typeof(calibration_json)='text'
-         AND length(CAST(calibration_json AS BLOB))<=65536 THEN calibration_json END";
+         AND length(CAST(calibration_json AS BLOB))<=131072 THEN calibration_json END";
 
 type RpcError = (&'static str, String);
 type Result<T> = std::result::Result<T, RpcError>;
@@ -154,6 +156,7 @@ fn calibration_required(channel: u16) -> RpcError {
 
 pub(crate) fn list_enriched(path: &Path, data: &Path) -> Result<Value> {
     let files = develop_channel_workbench::lock(data)?;
+    files.ensure_v2_migrated(path)?;
     let conn = database::open_device_settings(path, true).map_err(db_error)?;
     let tx = conn.unchecked_transaction().map_err(db_error)?;
     let assets = read_inventory(&tx)?;
@@ -188,9 +191,11 @@ pub(crate) fn enrich_managed_asset(
 ) -> Result<Value> {
     let mut dto = json!(asset);
     dto["in_use"] = json!(in_use);
+    let channel_ranges = ranges.enriched_ranges(asset)?;
     if asset.is_dyblue() {
-        dto["dyblue_channel_ranges"] = ranges.enriched_ranges(asset)?;
+        dto["dyblue_channel_ranges"] = channel_ranges.clone();
     }
+    dto["channel_ranges"] = channel_ranges;
     Ok(dto)
 }
 
@@ -384,7 +389,9 @@ pub(crate) fn parse_calibration_json(raw: &str, input_channels: u16) -> Result<C
     }
     let legacy: LegacyCalibration = serde_json::from_str(raw)
         .map_err(|error| invalid_asset(format!("无法解析校准 JSON：{error}")))?;
-    if legacy.version != CALIBRATION_VERSION || legacy.channels.len() != usize::from(input_channels)
+    if !matches!(legacy.version, 1 | CALIBRATION_VERSION)
+        || (legacy.version == 1 && raw.len() > MAX_V1_CALIBRATION_BYTES)
+        || legacy.channels.len() != usize::from(input_channels)
     {
         return Err(invalid_asset("校准版本或通道数量与设备描述不符"));
     }
@@ -398,12 +405,15 @@ pub(crate) fn parse_calibration_json(raw: &str, input_channels: u16) -> Result<C
         let correction_db = match (entry.trusted, entry.correction_db.as_deref()) {
             (false, None) => None,
             (true, Some(value)) => {
-                let number = value.get();
-                let correction = number
+                let limit = if legacy.version == 1 { 400.0 } else { 520.0 };
+                let correction = value
+                    .get()
                     .parse::<f64>()
                     .ok()
-                    .filter(|value| value.is_finite() && (-400.0..=400.0).contains(value))
-                    .ok_or_else(|| invalid_asset("可信通道须有有限的 -400 至 400 dB 修正值"))?;
+                    .filter(|value| (-limit..=limit).contains(value))
+                    .ok_or_else(|| {
+                        invalid_asset(format!("可信通道须有有限的 -{limit} 至 {limit} dB 修正值"))
+                    })?;
                 Some(correction)
             }
             _ => return Err(invalid_asset("校准可信状态与通道修正值不一致")),
@@ -428,11 +438,11 @@ pub(crate) fn parse_calibration_json(raw: &str, input_channels: u16) -> Result<C
             standard_spl,
         });
     }
-    if encode_calibration_json(&channels) != raw {
+    if encode_calibration_version(legacy.version, &channels) != raw {
         return Err(invalid_asset("校准 JSON 未使用 develop 的规范表示"));
     }
     Ok(CalibrationAsset {
-        version: CALIBRATION_VERSION,
+        version: legacy.version,
         channels,
     })
 }
@@ -440,7 +450,11 @@ pub(crate) fn parse_calibration_json(raw: &str, input_channels: u16) -> Result<C
 /// Python's frozen calibration format uses an integer revision in storage,
 /// rather than the exact decimal-string revision the UI receives.
 pub(crate) fn encode_calibration_json(channels: &[CalibrationChannel]) -> String {
-    let mut canonical = String::from(r#"{"version":1,"channels":["#);
+    encode_calibration_version(CALIBRATION_VERSION, channels)
+}
+
+fn encode_calibration_version(version: u8, channels: &[CalibrationChannel]) -> String {
+    let mut canonical = format!(r#"{{"version":{version},"channels":["#);
     for (index, channel) in channels.iter().enumerate() {
         if index != 0 {
             canonical.push(',');
@@ -504,6 +518,45 @@ mod tests {
     const HARDWARE_ID: i64 = 9_007_199_254_740_993;
     const HARDWARE_REVISION: i64 = 9_007_199_254_740_995;
     const CALIBRATION_REVISION: i64 = 9_007_199_254_740_997;
+    #[test]
+    fn v2_accepts_migrated_correction_extremes_without_widening_v1() {
+        for db in [-520.0, 520.0] {
+            let v1 = CALIBRATION.replace("-1.25", &format!("{db:.1}"));
+            let v2 = v1.replacen("\"version\":1", "\"version\":2", 1);
+            assert!(parse_calibration_json(&v1, 2).is_err());
+            let parsed = parse_calibration_json(&v2, 2).unwrap();
+            assert_eq!(parsed.version, 2);
+            assert_eq!(parsed.channels[0].correction_db, Some(db));
+            assert_eq!(encode_calibration_json(&parsed.channels), v2);
+        }
+    }
+
+    #[test]
+    fn v2_keeps_large_legacy_assets_when_migration_expands_decimal_values() {
+        let mut channels: Vec<_> = (0..MAX_CHANNELS)
+            .map(|channel_index| CalibrationChannel {
+                channel_index,
+                trusted: true,
+                channel_calibration_revision: 9_999_999_999_999,
+                correction_db: Some(-1.25),
+                standard_spl: Some(94.0),
+            })
+            .collect();
+        let legacy = encode_calibration_version(1, &channels);
+        assert!(parse_calibration_json(&legacy, MAX_CHANNELS).is_ok());
+        for channel in &mut channels {
+            channel.correction_db = channel.correction_db.map(|db| db - 20.0 * 0.5_f64.log10());
+        }
+        let migrated = encode_calibration_json(&channels);
+        assert!(migrated.len() > MAX_V1_CALIBRATION_BYTES);
+        assert!(parse_calibration_json(&migrated, MAX_CHANNELS).is_ok());
+        assert!(parse_calibration_json(
+            &migrated.replacen("\"version\":2", "\"version\":1", 1),
+            MAX_CHANNELS
+        )
+        .is_err());
+    }
+
     const CALIBRATION: &str = concat!(
         r#"{"version":1,"channels":[{"channel_index":0,"trusted":true,"#,
         r#""channel_calibration_revision":2,"correction_db":-1.25},"#,
@@ -570,9 +623,11 @@ mod tests {
             json!({"channel_index":0,"trusted":true,
             "channel_calibration_revision":"2","correction_db":-1.25})
         );
+        assert_eq!(first["calibration"]["version"], 2);
+        let migrated = CALIBRATION.replacen("\"version\":1", "\"version\":2", 1);
         assert_eq!(
             first["calibration_sha256"],
-            format!("{:x}", Sha256::digest(CALIBRATION.as_bytes()))
+            format!("{:x}", Sha256::digest(migrated.as_bytes()))
         );
         assert!(!dto.to_string().contains("同号的旧表记录"));
         assert!(!dto.to_string().contains("cpal_device_id"));
@@ -735,14 +790,20 @@ mod tests {
     #[test]
     fn reference_spl_is_additive_in_canonical_calibration_json() {
         let historical = parse_calibration_json(CALIBRATION, 2).unwrap();
-        assert_eq!(encode_calibration_json(&historical.channels), CALIBRATION);
+        assert_eq!(
+            encode_calibration_version(historical.version, &historical.channels),
+            CALIBRATION
+        );
 
         let measured = CALIBRATION.replace(
             r#""correction_db":-1.25}"#,
             r#""correction_db":-1.25,"standard_spl":114.0}"#,
         );
         let saved = parse_calibration_json(&measured, 2).unwrap();
-        assert_eq!(encode_calibration_json(&saved.channels), measured);
+        assert_eq!(
+            encode_calibration_version(saved.version, &saved.channels),
+            measured
+        );
         assert_eq!(json!(saved)["channels"][0]["standard_spl"], 114.0);
         assert!(json!(saved)["channels"][1].get("standard_spl").is_none());
         for invalid in ["0.0", "-94.0", "1e+999", "true", r#""94.0""#] {

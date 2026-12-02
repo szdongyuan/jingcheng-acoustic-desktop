@@ -152,6 +152,8 @@ pub struct InputConfig {
     pub device_id: String,
     pub sample_rate: u32,
     pub channels: u16,
+    /// Per-channel conversion from native normalized samples to volts.
+    pub channel_scales_v: Vec<f64>,
     /// Maximum frames per input callback. Larger blocks fault, never truncate.
     pub max_callback_frames: usize,
     /// Count of preallocated blocks available to the nonblocking callback.
@@ -246,6 +248,7 @@ pub(crate) struct Shared {
     free: ArrayQueue<Chunk>,
     ready: ArrayQueue<Chunk>,
     channels: usize,
+    channel_scales_v: Vec<f64>,
     max_frames: usize,
     positive_full_scale: f32,
     capture_clock_supported: bool,
@@ -284,6 +287,11 @@ fn input_buffer_sample_count(config: &InputConfig) -> Result<usize, String> {
         || config.queue_capacity > 8192
     {
         return Err("invalid sample rate, channel count or buffer limits".into());
+    }
+    if config.channel_scales_v.len() != usize::from(config.channels)
+        || config.channel_scales_v.iter().any(|&v| !v.is_finite() || v <= 0.0)
+    {
+        return Err("invalid input channel voltage scales".into());
     }
     let sample_count = usize::from(config.channels)
         .checked_mul(config.max_callback_frames)
@@ -324,6 +332,11 @@ impl Shared {
             free,
             ready: ArrayQueue::new(config.queue_capacity),
             channels: usize::from(config.channels),
+            channel_scales_v: if config.host == HostKind::Dyblue {
+                vec![1.0; usize::from(config.channels)]
+            } else {
+                config.channel_scales_v.clone()
+            },
             max_frames: config.max_callback_frames,
             positive_full_scale: 1.0,
             // CPAL's ASIO capture timestamp is synthesized from the driver's
@@ -438,7 +451,7 @@ impl Shared {
     #[cfg(test)]
     fn push<T: SizedSample>(&self, data: &[T], capture_delay: Option<f64>)
     where
-        f32: FromSample<T>,
+        f64: FromSample<T>,
     {
         self.push_with_qpc(data, capture_delay, None);
     }
@@ -451,7 +464,7 @@ impl Shared {
         wasapi_qpc_diagnostic: Option<WasapiQpcDiagnostic>,
     )
     where
-        f32: FromSample<T>,
+        f64: FromSample<T>,
     {
         self.push_with_hooks(data, capture_delay, wasapi_qpc_diagnostic, || {}, || {}, || {});
     }
@@ -466,7 +479,7 @@ impl Shared {
         on_enter: F,
         before_enqueue: G,
         on_conflict: H,
-    ) where f32: FromSample<T> {
+    ) where f64: FromSample<T> {
         let Some(mut guard) = self.enter_callback(on_conflict) else { return; };
         on_enter();
         self.accept_callback(data, capture_delay, wasapi_qpc_diagnostic, before_enqueue);
@@ -479,7 +492,7 @@ impl Shared {
         capture_delay: Option<f64>,
         wasapi_qpc_diagnostic: Option<WasapiQpcDiagnostic>,
         before_enqueue: F,
-    ) -> Option<u64> where f32: FromSample<T> {
+    ) -> Option<u64> where f64: FromSample<T> {
         if !self.started_capture.load(Ordering::Acquire)
             || self.stop_requested()
             || (self.dyblue_clean_prefix.is_none() && !self.note_callback())
@@ -509,8 +522,16 @@ impl Shared {
             }
             return None;
         };
-        for (output, input) in chunk.samples[..data.len()].iter_mut().zip(data.iter()) {
-            *output = f32::from_sample(*input);
+        for ((output, input), &scale) in chunk.samples[..data.len()]
+            .iter_mut().zip(data).zip(self.channel_scales_v.iter().cycle())
+        {
+            let volts = (f64::from_sample(*input) * scale) as f32;
+            if !volts.is_finite() {
+                self.fail(InputFault::InvalidCallback);
+                let _ = self.free.push(chunk);
+                return None;
+            }
+            *output = volts;
         }
         chunk.length = data.len();
         chunk.sample_start = start;
@@ -1524,7 +1545,7 @@ fn build<T: SizedSample>(
     receiver: Option<LiveMonitorReceiver>,
 ) -> Result<cpal::Stream, String>
 where
-    f32: FromSample<T>,
+    f64: FromSample<T>,
 {
     let data_shared = shared.clone();
     let data_lease = Arc::clone(driver);
@@ -1623,9 +1644,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn native_callbacks_scale_each_channel_and_fault_atomically() {
+        for host in [HostKind::Wasapi, HostKind::Asio] {
+            let mut config = InputConfig { host, device_id: "synthetic".into(), sample_rate: 48_000,
+                channels: 2, max_callback_frames: 4, queue_capacity: 2, dyblue: None, channel_scales_v: vec![2.5, 10.0] };
+            let input = InputStream::synthetic(&config).unwrap();
+            input.synthetic_push(&[0.5, -0.5, -1.0, 0.25], None);
+            assert_eq!(input.try_recv().unwrap().as_audio_block().data, &[1.25, -5.0, -2.5, 2.5]);
+            input.synthetic_push(&[0.5, f32::NAN], None);
+            assert_eq!(input.fault(), Some(InputFault::InvalidCallback));
+            assert!(input.try_recv().is_none());
+            assert_eq!(input.accepted_through(), 2);
+            config.channel_scales_v[1] = f64::MAX;
+            let input = InputStream::synthetic(&config).unwrap();
+            input.synthetic_push(&[0.5, 0.5], None);
+            assert_eq!(input.fault(), Some(InputFault::InvalidCallback));
+            assert_eq!(input.accepted_through(), 0);
+            for invalid in [vec![1.0], vec![1.0, 0.0], vec![f64::INFINITY, 1.0]] {
+                config.channel_scales_v = invalid;
+                assert!(config.validate_buffers().is_err());
+            }
+        }
+    }
+
+    #[test]
     fn dyblue_callback_prefix_only_moves_for_blocks_the_queue_accepted() {
         let config = InputConfig { host: HostKind::Dyblue, device_id: "dyblue:synthetic".into(),
-            sample_rate: 51_200, channels: 1, max_callback_frames: 4, queue_capacity: 2, dyblue: None };
+            sample_rate: 51_200, channels: 1, channel_scales_v: vec![1.0; 1], max_callback_frames: 4, queue_capacity: 2, dyblue: None };
         let input = InputStream::synthetic(&config).unwrap();
         assert_eq!(input.clean_through_frames(), Some(0));
         assert!(input.shared.accept_dyblue_callback(&[0.0, 0.5]));
@@ -1646,6 +1691,7 @@ mod tests {
             device_id: "synthetic".into(),
             sample_rate: 48_000,
             channels: 2,
+            channel_scales_v: vec![1.0; 2],
             max_callback_frames: 4,
             queue_capacity: 2,
             dyblue: None,
@@ -1675,6 +1721,7 @@ mod tests {
             device_id: "synthetic".into(),
             sample_rate: 48_000,
             channels: 1,
+            channel_scales_v: vec![1.0; 1],
             max_callback_frames: 4,
             queue_capacity: 2,
             dyblue: None,
@@ -1695,6 +1742,7 @@ mod tests {
                 device_id: "test".into(),
                 sample_rate: 48_000,
                 channels: 2,
+                channel_scales_v: vec![1.0; 2],
                 max_callback_frames: 4,
                 queue_capacity: 2,
                 dyblue: None,
@@ -1867,6 +1915,7 @@ mod tests {
             device_id: "asio-test".into(),
             sample_rate: 48_000,
             channels: 2,
+            channel_scales_v: vec![1.0; 2],
             max_callback_frames: 4,
             queue_capacity: 2,
         };
@@ -1882,7 +1931,7 @@ mod tests {
     #[test]
     fn cached_stop_does_not_claim_quiescence_while_application_callback_is_active() {
         let config = InputConfig { host:HostKind::Wasapi, device_id:"synthetic".into(), sample_rate:48_000,
-            channels:2, max_callback_frames:4, queue_capacity:2, dyblue:None };
+            channels:2, channel_scales_v: vec![1.0; 2], max_callback_frames:4, queue_capacity:2, dyblue:None };
         let mut stream = InputStream::synthetic(&config).unwrap();
         let shared = Arc::clone(&stream.shared);
         let mut guard = shared.enter_callback(|| {}).unwrap();
@@ -1900,7 +1949,7 @@ mod tests {
     #[test]
     fn prestart_native_close_contradiction_stays_unconfirmed_after_callback_exits() {
         let config = InputConfig { host:HostKind::Wasapi, device_id:"synthetic".into(), sample_rate:48_000,
-            channels:2, max_callback_frames:4, queue_capacity:2, dyblue:None };
+            channels:2, channel_scales_v: vec![1.0; 2], max_callback_frames:4, queue_capacity:2, dyblue:None };
         let mut stream = InputStream::synthetic_unstarted(&config).unwrap();
         let shared = Arc::clone(&stream.shared);
         let mut guard = shared.enter_callback(|| {}).unwrap();
@@ -1919,7 +1968,7 @@ mod tests {
     #[test]
     fn callback_and_pool_limits_are_checked_without_allocating_the_pool() {
         let mut config = InputConfig { host:HostKind::Wasapi, device_id:"test".into(), sample_rate:48_000,
-            channels:1, max_callback_frames:MAX_PREALLOCATED_CALLBACK_BYTES / 4, queue_capacity:2, dyblue:None };
+            channels:1, channel_scales_v: vec![1.0; 1], max_callback_frames:MAX_PREALLOCATED_CALLBACK_BYTES / 4, queue_capacity:2, dyblue:None };
         assert_eq!(input_buffer_sample_count(&config).unwrap() * 4, MAX_PREALLOCATED_CALLBACK_BYTES);
         config.max_callback_frames += 1;
         assert!(input_buffer_sample_count(&config).unwrap_err().contains("4 MiB"));
@@ -1929,6 +1978,7 @@ mod tests {
         config.queue_capacity = 129;
         assert!(input_buffer_sample_count(&config).unwrap_err().contains("512 MiB"));
         config.channels = 2;
+        config.channel_scales_v = vec![1.0; 2];
         config.max_callback_frames = usize::MAX;
         assert!(input_buffer_sample_count(&config).is_err());
     }
@@ -1936,7 +1986,7 @@ mod tests {
     #[test]
     fn oversized_actual_callback_faults_without_truncating_prior_queue() {
         let config = InputConfig { host:HostKind::Wasapi, device_id:"test".into(), sample_rate:48_000,
-            channels:1, max_callback_frames:MAX_PREALLOCATED_CALLBACK_BYTES / 4, queue_capacity:2, dyblue:None };
+            channels:1, channel_scales_v: vec![1.0; 1], max_callback_frames:MAX_PREALLOCATED_CALLBACK_BYTES / 4, queue_capacity:2, dyblue:None };
         let shared = Arc::new(Shared::new(&config).unwrap());
         shared.started_capture.store(true, Ordering::Release);
         shared.push(&[1.0_f32, 2.0], Some(0.01));
@@ -1984,7 +2034,7 @@ mod tests {
     #[test]
     fn asio_synthesized_timestamp_never_claims_a_trusted_capture_clock() {
         let mut config = InputConfig { host:HostKind::Asio, device_id:"test".into(), sample_rate:48_000,
-            channels:2, max_callback_frames:4, queue_capacity:2, dyblue:None };
+            channels:2, channel_scales_v: vec![1.0; 2], max_callback_frames:4, queue_capacity:2, dyblue:None };
         let shared = Arc::new(Shared::new(&config).unwrap());
         shared.started_capture.store(true, Ordering::Release);
         shared.push(&[1.0_f32; 4], Some(0.01));
@@ -2023,7 +2073,7 @@ mod tests {
         }
 
         let config = InputConfig { host:HostKind::Asio, device_id:"test".into(), sample_rate:48_000,
-            channels:2, max_callback_frames:4, queue_capacity:2, dyblue:None };
+            channels:2, channel_scales_v: vec![1.0; 2], max_callback_frames:4, queue_capacity:2, dyblue:None };
         let asio = Arc::new(Shared::new(&config).unwrap());
         asio.started_capture.store(true, Ordering::Release);
         asio.push_with_qpc(&[2.0_f32; 4], Some(0.01), diagnose_wasapi_qpc(true, 123_400, 124_000));

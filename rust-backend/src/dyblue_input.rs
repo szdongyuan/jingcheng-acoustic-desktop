@@ -109,6 +109,12 @@ impl DyblueStream {
                 step = format!("写入 {input_type}");
                 control.write_attribute(&input_type, "IEPE", setup_deadline)?;
 
+                // Set unity IEPE sensitivity before programming the range;
+                // both values affect the scale factors reported by firmware.
+                let accel_sensitivity = format!("{channel} AccelSensitivity");
+                step = format!("写入 {accel_sensitivity}");
+                control.write_attribute(&accel_sensitivity, "1.0", setup_deadline)?;
+
                 let input_range = format!("{channel} InputRange");
                 step = format!("写入 {input_range}");
                 control.write_attribute(
@@ -116,12 +122,6 @@ impl DyblueStream {
                     canonical_range(range_v).unwrap(),
                     setup_deadline,
                 )?;
-
-                // In IEPE mode the firmware folds sensitivity into ScaleDivisor.
-                // Unity sensitivity keeps the decoded samples in volts.
-                let accel_sensitivity = format!("{channel} AccelSensitivity");
-                step = format!("写入 {accel_sensitivity}");
-                control.write_attribute(&accel_sensitivity, "1.0", setup_deadline)?;
 
                 step = format!("校验 {input_range}");
                 let actual_range = read_positive_attribute(
@@ -329,8 +329,8 @@ impl CaptureSockets {
             }
             self.data.read_exact(&mut payload[..length], budget)?;
             let sample_count = length / frame_bytes * channels;
-            // Keep unclamped finite samples. The existing input pipeline
-            // detects clipping against its normalized 1.0 full scale.
+            // Preserve unclamped volts for consumers, including calibration
+            // which checks the selected channel against its physical range.
             decode_24bit_frames(
                 &payload[..length],
                 &self.scales,
@@ -444,6 +444,7 @@ mod tests {
             host: HostKind::Dyblue,
             device_id: "dyblue:TEST-42".into(),
             channels: 1,
+            channel_scales_v: vec![1.0; 1],
             sample_rate: 51_200,
             dyblue: Some(DyblueOpenConfig {
                 channels: 1,
@@ -522,48 +523,27 @@ mod tests {
         serve_device_settings(&mut control, ack_delay);
         for (attribute, value) in [
             ("INPUT voltage0 InputType", "IEPE"),
+            ("INPUT voltage0 AccelSensitivity", "1.0"),
             ("INPUT voltage0 InputRange", requested_range),
         ] {
             read_setup_write(&mut control, attribute, value);
             writeln!(control.get_mut(), "{}", value.len()).unwrap();
         }
-        let mut accel_sensitivity = 0.05;
-        let mut command = read_command(&mut control);
-        if command == "WRITE iio:device0 INPUT voltage0 AccelSensitivity 3" {
-            assert_write_payload(&mut control, "1.0");
-            accel_sensitivity = 1.0;
-            writeln!(control.get_mut(), "3").unwrap();
-            for (attribute, value) in [
-                ("InputRange", format!(" \t{requested_range} ")),
-                ("AccelSensitivity", format!(" \t{accel_sensitivity:.10} ")),
-            ] {
-                assert_eq!(
-                    read_command(&mut control),
-                    format!("READ iio:device0 INPUT voltage0 {attribute}")
-                );
-                let readback = readback_override.filter(|readback| readback.attribute == attribute);
-                reply_attribute(
-                    control.get_mut(),
-                    readback.map_or(value.as_str(), |readback| readback.reported),
-                );
-                if readback.is_some_and(|readback| readback.reject) {
-                    assert_eq!(read_command(&mut control), "");
-                    return control;
-                }
+        for (attribute, value) in [
+            ("InputRange", requested_range),
+            ("AccelSensitivity", "1.0000000000"),
+            ("ScaleMultiplier", "1.42045455"),
+            ("ScaleDivisor", "1000000"),
+        ] {
+            assert_eq!(read_command(&mut control), format!("READ iio:device0 INPUT voltage0 {attribute}"));
+            let readback = readback_override.filter(|readback| readback.attribute == attribute);
+            let padded = format!(" \t{value} ");
+            reply_attribute(control.get_mut(), readback.map_or(padded.as_str(), |r| r.reported));
+            if readback.is_some_and(|r| r.reject) {
+                assert_eq!(read_command(&mut control), "");
+                return control;
             }
-            command = read_command(&mut control);
         }
-        assert_eq!(command, "READ iio:device0 INPUT voltage0 ScaleMultiplier");
-        // Test whitespace handling on the corrected path. Leave the legacy reply
-        // unpadded so a missing write fails on clipping rather than parsing.
-        let padding = if accel_sensitivity == 1.0 { " \t" } else { "" };
-        reply_attribute(control.get_mut(), &format!("{padding}1.42045455{padding}"));
-        assert_eq!(
-            read_command(&mut control),
-            "READ iio:device0 INPUT voltage0 ScaleDivisor"
-        );
-        let divisor = 1_000_000.0 * accel_sensitivity;
-        reply_attribute(control.get_mut(), &format!("{padding}{divisor}{padding}"));
         control
     }
 
@@ -749,7 +729,7 @@ mod tests {
         drop(sockets);
         server.join().unwrap();
         assert!(!clipped, "36 mV clipped on the ±0.1 V range: {output:?}");
-        assert!((f64::from(output[0]) * 0.1 - 0.0361235797).abs() < 2e-9);
+        assert!((f64::from(output[0]) - 0.0361235797).abs() < 2e-9);
         assert_eq!(divisor, 1_000_000.0);
     }
 
@@ -1166,7 +1146,7 @@ mod tests {
         for index in 0..2 {
             let chunk = input.try_recv().unwrap();
             assert_eq!(chunk.as_audio_block().sample_start, index);
-            assert!((chunk.as_audio_block().data[0] - 0.0361235797 / 2.5).abs() < 2e-9);
+            assert!((chunk.as_audio_block().data[0] - 0.0361235797).abs() < 2e-9);
         }
         assert!(input.try_recv().is_none());
         let report = input.stop(Duration::from_secs(1));

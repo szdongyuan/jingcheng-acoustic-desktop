@@ -170,7 +170,9 @@ with closing(sqlite3.connect(Path(settings).as_uri() + "?mode=ro", uri=True)) as
     native = json.loads(facts.pop("hardware_snapshot_json"))["capture_artifacts"]
     assert native["run_id"] == run_id and native["audio_id"] == audio_id
     assert facts["state"] == "SUCCEEDED" and facts["ingress_kind"] == "CAPTURED"
-    assert facts["source_kind"] == "CAPTURED_AUDIO" and facts["container_format"] == "WAV_PCM"
+    assert facts["source_kind"] == "CAPTURED_AUDIO"
+    assert (facts["container_format"], native["sample_format"]) in (
+        ("WAV_PCM", "PCM_S16LE"), ("WAV_IEEE_FLOAT", "IEEE_FLOAT32LE"), ("WAV_IEEE_FLOAT", "FLOAT32"))
     assert config["analysis"].get("toolchain") is None
     binding = config["config"].get("ai_binding")
     assert binding is None or binding.get("enabled") in (False, 0)
@@ -213,7 +215,7 @@ function createOfflinePcm24(file) {
 
 function verifyNativeZip(target, recordings, options) {
   const code = String.raw`
-import hashlib, io, json, re, sys, unicodedata, wave, zipfile
+import hashlib, json, re, struct, sys, unicodedata, zipfile
 from pathlib import Path
 
 _INVALID_SN_CHARS = frozenset('<>:"/\\|?*')
@@ -247,6 +249,23 @@ def validate_declared_members(*, root_manifest, record_manifests, members):
             declared.add(rec["current"]["path"])
     assert declared == members, (declared ^ members)
 
+def verify_wav(raw, container, rate, frames, channels):
+    tag, width, header = (1, 2, 44) if container == "WAV_PCM" else (3, 4, 58)
+    assert raw[:4] == b"RIFF" and raw[8:16] == b"WAVEfmt "
+    assert struct.unpack_from("<I", raw, 4)[0] + 8 == len(raw)
+    align = channels * width
+    assert struct.unpack_from("<HHIIHH", raw, 20) == (tag, channels, rate, rate * align, align, width * 8)
+    if tag == 3:
+        assert raw[38:42] == b"fact" and struct.unpack_from("<II", raw, 42) == (4, frames)
+    assert raw[header - 8:header - 4] == b"data"
+    size, = struct.unpack_from("<I", raw, header - 4)
+    end = header + size
+    assert size == frames * align and end <= len(raw)
+    if end < len(raw):
+        assert raw[end:end + 4] == b"LIST" and raw[end + 8:end + 12] == b"INFO"
+        assert end + 8 + struct.unpack_from("<I", raw, end + 4)[0] == len(raw)
+    return raw[header:end], width
+
 target, recordings_json = sys.argv[1:]
 recordings = json.loads(recordings_json)
 members, expected_records, verified = ["export_manifest.json"], [], []
@@ -254,10 +273,8 @@ for sequence, item in enumerate(recordings, 1):
     receipt, facts = item["receipt"], item["facts"]
     rate, frames, channels = receipt["sample_rate_hz"], receipt["frames"], receipt["channels"]
     raw = Path(item["source"]).read_bytes()
-    assert len(raw) == 44 + frames * len(channels) * 2 == facts["byte_size"]
-    with wave.open(io.BytesIO(raw), "rb") as wav:
-        assert (wav.getnchannels(), wav.getsampwidth(), wav.getframerate(), wav.getnframes()) == (len(channels), 2, rate, frames)
-        original = wav.readframes(frames)
+    assert len(raw) == facts["byte_size"]
+    original, _ = verify_wav(raw, facts["container_format"], rate, frames, len(channels))
     assert hashlib.sha256(original).hexdigest() == receipt["pcm16_sha256"]
     directory = record_directory(sequence, facts["sn"])
     record_path = directory + "/manifest.json"
@@ -290,14 +307,11 @@ with zipfile.ZipFile(target, "r") as archive:
            for index,(channel,path) in enumerate(zip(channels,paths,strict=True),1)]}
         for column, name in enumerate(paths):
             member = archive.read(name)
-            assert len(member) == 44 + 2 * frames
-            with wave.open(io.BytesIO(member), "rb") as wav:
-                assert (wav.getnchannels(),wav.getsampwidth(),wav.getframerate(),wav.getnframes()) == (1,2,rate,frames)
-                actual = wav.readframes(frames)
-            width = 2 * len(channels)
-            expected = bytearray(2 * frames)
-            expected[0::2] = original[2*column::width]
-            expected[1::2] = original[2*column+1::width]
+            actual, width = verify_wav(member, facts["container_format"], rate, frames, 1)
+            frame_width = width * len(channels)
+            expected = bytearray(width * frames)
+            for byte in range(width):
+                expected[byte::width] = original[width * column + byte::frame_width]
             assert actual == bytes(expected)
             assert hashlib.sha256(actual).digest() == hashlib.sha256(expected).digest()
 `;

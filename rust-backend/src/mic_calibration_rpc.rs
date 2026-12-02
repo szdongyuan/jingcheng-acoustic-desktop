@@ -569,6 +569,7 @@ fn prepare(path: &Path, request: &Request) -> Result<(LegacyTarget, InputConfig)
         device_id: target.device_id.clone(),
         sample_rate: target.sample_rate,
         channels: target.channels,
+        channel_scales_v: vec![1.0; usize::from(target.channels)],
         max_callback_frames: DEFAULT_CAPTURE_BUFFER_LIMITS.max_callback_frames,
         queue_capacity: DEFAULT_CAPTURE_BUFFER_LIMITS.queue_capacity,
     };

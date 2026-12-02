@@ -56,6 +56,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             device_id: device.id,
             sample_rate: 48_000,
             channels: 6,
+            channel_scales_v: vec![1.0; 6],
             max_callback_frames: 8192,
             queue_capacity: 128,
         })

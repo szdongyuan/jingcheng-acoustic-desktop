@@ -29,6 +29,8 @@ use serde_json::{json, Value};
 
 use crate::{develop_run_history::schema_version, develop_run_judgment::develop_uuid};
 
+const RUN_SCHEMA_V3: &str = include_str!("develop_run_schema_v3.sql");
+const APPLICATION_ID: i64 = 1_245_924_688;
 const BUSY_WINDOW: Duration = Duration::from_millis(150);
 const MAX_SNAPSHOT_BYTES: usize = 1024 * 1024;
 const MAX_TEXT_BYTES: usize = 4096;
@@ -404,8 +406,8 @@ impl<'a> EncodedAcceptance<'a> {
     }
 }
 
-/// Bootstrap only a missing run database, without following links or
-/// replacing an existing regular file.
+/// Bootstrap a missing run database or upgrade a recognized v2 database in place.
+/// Never follow links or replace an existing regular file.
 pub(crate) fn ensure_initialized(db_path: &Path) -> Result<()> {
     use std::io::ErrorKind;
 
@@ -415,7 +417,7 @@ pub(crate) fn ensure_initialized(db_path: &Path) -> Result<()> {
     let parent = db_path.parent().ok_or_else(|| invalid("运行数据库需要绝对路径"))?;
     check_database_ancestors(parent)?;
     if database_file_exists(db_path)? {
-        return Ok(());
+        return upgrade_v2_if_present(db_path);
     }
     fs::create_dir_all(parent).map_err(db_error)?;
 
@@ -430,7 +432,7 @@ pub(crate) fn ensure_initialized(db_path: &Path) -> Result<()> {
             | OpenFlags::SQLITE_OPEN_NO_MUTEX
             | OpenFlags::SQLITE_OPEN_NOFOLLOW,
     ).map_err(db_error)?;
-    conn.execute_batch(include_str!("develop_run_schema_v3.sql")).map_err(db_error)?;
+    conn.execute_batch(RUN_SCHEMA_V3).map_err(db_error)?;
     if schema_version(&conn).map_err(schema_error)? != 3 {
         return Err(("CAPTURE_STORE_SCHEMA", "新运行数据库必须为版本 3".into()));
     }
@@ -441,9 +443,52 @@ pub(crate) fn ensure_initialized(db_path: &Path) -> Result<()> {
     let staging = staging.into_temp_path();
     match publish_new_database(&staging, db_path) {
         Ok(()) => Ok(()),
-        Err(error) if error.kind() == ErrorKind::AlreadyExists && database_file_exists(db_path)? => Ok(()),
+        Err(error) if error.kind() == ErrorKind::AlreadyExists && database_file_exists(db_path)? => {
+            upgrade_v2_if_present(db_path)
+        }
         Err(error) => Err(db_error(error)),
     }
+}
+
+fn upgrade_v2_if_present(db_path: &Path) -> Result<()> {
+    let store = CaptureStore::new(db_path);
+    let reader = store.open(OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    match reader.pragma_query_value(None, "application_id", |row| row.get::<_, i64>(0)) {
+        Ok(APPLICATION_ID) => {},
+        Ok(_) => return Ok(()),
+        // Bootstrap has always left unrelated regular files untouched.
+        Err(rusqlite::Error::SqliteFailure(error, _)) if error.code == rusqlite::ErrorCode::NotADatabase => return Ok(()),
+        Err(error) => return Err(db_error(error)),
+    }
+    if reader.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0)).map_err(db_error)? != 2 {
+        return Ok(());
+    }
+    drop(reader);
+    let mut conn = store.open_write()?;
+    conn.pragma_update(None, "foreign_keys", false).map_err(db_error)?;
+    let migrated = (|| {
+        let tx = immediate(&mut conn)?;
+        if schema_version(&tx).map_err(schema_error)? == 2 {
+            // Use the same table definition and indexes as fresh v3 databases.
+            let (_, audio) = RUN_SCHEMA_V3.split_once("CREATE TABLE audio (").expect("v3 audio schema");
+            let (table, rest) = audio.split_once("\n);").expect("v3 audio table end");
+            let (indexes, _) = rest.split_once("\nCREATE TABLE analysis_attempt").expect("v3 audio indexes");
+            tx.execute_batch(&format!(
+                "CREATE TABLE audio_v3 ({table}\n);
+                 INSERT INTO audio_v3 SELECT * FROM audio;
+                 DROP TABLE audio;
+                 ALTER TABLE audio_v3 RENAME TO audio;
+                 {indexes}"
+            )).map_err(db_error)?;
+            if tx.prepare("PRAGMA foreign_key_check").map_err(db_error)?.exists([]).map_err(db_error)? {
+                return Err(db_error("运行库外键检查失败，已取消版本升级"));
+            }
+            tx.pragma_update(None, "user_version", 3).map_err(db_error)?;
+        }
+        commit(tx)
+    })();
+    let restored = conn.pragma_update(None, "foreign_keys", true).map_err(db_error);
+    migrated.and(restored)
 }
 
 fn check_database_ancestors(parent: &Path) -> Result<()> {
@@ -521,7 +566,14 @@ impl<'path> CaptureStore<'path> {
     /// trigger. The mutation rechecks the schema in its own transaction.
     pub(crate) fn check_encoding(&self, encoding: WavEncoding) -> Result<()> {
         let conn = self.open(OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        require_encoding(schema_version(&conn).map_err(schema_error)?, encoding)
+        let version = schema_version(&conn).map_err(schema_error)?;
+        if version == 2 && encoding == WavEncoding::IeeeFloat {
+            drop(conn);
+            ensure_initialized(self.db_path)?;
+            let conn = self.open(OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+            return require_encoding(schema_version(&conn).map_err(schema_error)?, encoding);
+        }
+        require_encoding(version, encoding)
     }
 
     pub(crate) fn accept(&self, run: &AcceptedCapture) -> Result<MutationReceipt> {
@@ -893,8 +945,11 @@ fn validate_artifact_identity(run: &AcceptedCapture) -> Result<()> {
             .as_u64()
             .is_some_and(|generation| generation > 0)
         || identity["container"].as_str() != Some("RIFF")
-        || (run.wav_encoding == WavEncoding::Pcm
-            && identity["sample_format"].as_str() != Some("PCM_S16LE"))
+        || !matches!(
+            (run.wav_encoding, identity["sample_format"].as_str()),
+            (WavEncoding::Pcm, Some("PCM_S16LE"))
+                | (WavEncoding::IeeeFloat, Some("IEEE_FLOAT32LE" | "FLOAT32"))
+        )
         || !["logical_wav_path", "wav_guid_path", "journal_guid_path"]
             .iter()
             .all(|key| {
@@ -956,7 +1011,7 @@ fn utc(conn: &Connection, original: SystemTime) -> Result<String> {
     Ok(format!("{date}.{micros:06}Z"))
 }
 
-fn encoding_text(encoding: WavEncoding) -> &'static str {
+pub(super) fn encoding_text(encoding: WavEncoding) -> &'static str {
     match encoding {
         WavEncoding::Pcm => "WAV_PCM",
         WavEncoding::IeeeFloat => "WAV_IEEE_FLOAT",
@@ -1452,14 +1507,10 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn existing_pcm_schema_preserves_pcm_and_rejects_float_before_admission() {
+    fn v2_mutation_rechecks_encoding_even_without_preflight() {
         let (directory, path, conn) = fixture(2);
         let store = CaptureStore::new(&path);
         let mut run = accepted(directory.path(), RUN_A, WavEncoding::IeeeFloat);
-        assert_eq!(
-            store.check_encoding(run.wav_encoding).unwrap_err().0,
-            "CAPTURE_STORE_ENCODING"
-        );
         assert_eq!(store.accept(&run).unwrap_err().0, "CAPTURE_STORE_ENCODING");
         assert_eq!(count(&conn, "run"), 0);
         run = accepted(directory.path(), RUN_A, WavEncoding::Pcm);
@@ -1472,6 +1523,64 @@ pub(crate) mod tests {
             .query_row("SELECT container_format FROM audio", [], |row| row.get(0))
             .unwrap();
         assert_eq!(format, "WAV_PCM");
+    }
+
+    #[test]
+    fn float_preflight_upgrades_v2_preserving_legacy_audio_and_dependent_attempt() {
+        let (dir, path, conn) = fixture(2);
+        let store = CaptureStore::new(&path);
+        let legacy = accepted(dir.path(), RUN_A, WavEncoding::Pcm);
+        store.accept(&legacy).unwrap();
+        let (mut reader, seal) = sealed_wav(dir.path(), &legacy, AUDIO_A, SAVE_A);
+        store.publish_audio(&legacy, 0, &VerifiedCaptureAudio::verify_held(&mut reader, seal, &[]).unwrap()).unwrap();
+        conn.execute("INSERT INTO analysis_attempt (attempt_id,run_id,audio_id,attempt_kind,state,queued_at,updated_at)
+                      VALUES ('legacy',?1,?2,'INITIAL','QUEUED','then','then')", params![RUN_A,AUDIO_A]).unwrap();
+        let legacy_audio = || conn.query_row(
+            "SELECT container_format,final_path,byte_size FROM audio WHERE audio_id=?1", [AUDIO_A],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, i64>(2)?)),
+        ).unwrap();
+        let before = legacy_audio();
+
+        store.check_encoding(WavEncoding::IeeeFloat).unwrap();
+        ensure_initialized(&path).unwrap(); // idempotent after preflight
+        assert_eq!(schema_version(&conn).unwrap(), 3);
+        assert_eq!(legacy_audio(), before);
+        assert_eq!(conn.query_row("SELECT audio_id FROM analysis_attempt WHERE attempt_id='legacy'", [], |r| r.get::<_, String>(0)).unwrap(), AUDIO_A);
+        assert_eq!(conn.query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| r.get::<_, u32>(0)).unwrap(), 0);
+        assert_eq!(conn.query_row("SELECT count(*) FROM pragma_index_list('audio') WHERE name LIKE 'audiotable_%' AND [unique]=1", [], |r| r.get::<_, u32>(0)).unwrap(), 4);
+
+        let mut new = accepted(dir.path(), RUN_B, WavEncoding::IeeeFloat);
+        let identity = &mut new.hardware_snapshot["capture_artifacts"];
+        identity["sample_format"] = json!("IEEE_FLOAT32LE");
+        let float_path = dir.path().join("voltage.wav");
+        identity["logical_wav_path"] = json!(float_path);
+        identity["wav_guid_path"] = json!(float_path);
+        store.accept(&new).unwrap();
+        let (mut reader, mut seal) = sealed_wav(dir.path(), &new, AUDIO_B, SAVE_B);
+        seal.final_path = float_path;
+        store.publish_audio(&new, 0, &VerifiedCaptureAudio::verify_held(&mut reader, seal, &[]).unwrap()).unwrap();
+        assert_eq!(conn.query_row("SELECT container_format FROM audio WHERE audio_id=?1", [AUDIO_B], |r| r.get::<_, String>(0)).unwrap(), "WAV_IEEE_FLOAT");
+    }
+
+    #[test]
+    fn v2_upgrade_rolls_back_if_foreign_key_check_fails() {
+        let (_dir, path, conn) = fixture(2);
+        conn.execute_batch("PRAGMA foreign_keys=OFF;
+            INSERT INTO audio VALUES('a','s','absent','CAPTURED_AUDIO','x',1,'x','WAV_PCM',48000,1,1,1,46,'then','then');
+            PRAGMA foreign_keys=ON;").unwrap();
+        assert!(ensure_initialized(&path).is_err());
+        assert_eq!(schema_version(&conn).unwrap(), 2);
+        assert_eq!(count(&conn, "audio"), 1);
+        assert_eq!(conn.query_row("SELECT count(*) FROM sqlite_schema WHERE name='audio_v3'", [], |r| r.get::<_, u32>(0)).unwrap(), 0);
+    }
+
+    #[test]
+    fn capture_acceptance_requires_format_to_match_encoding() {
+        let (dir, path, conn) = fixture(3);
+        let mut run = accepted(dir.path(), RUN_A, WavEncoding::IeeeFloat);
+        run.hardware_snapshot["capture_artifacts"]["sample_format"] = json!("PCM_S16LE");
+        assert_eq!(CaptureStore::new(&path).accept(&run).unwrap_err().0, "CAPTURE_STORE_ARGUMENT");
+        assert_eq!(count(&conn, "run"), 0);
     }
 
     #[test]

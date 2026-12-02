@@ -1,39 +1,28 @@
 export const DEFAULT_CARD_V_PEAK = 1;
-export const DEFAULT_SENSITIVITY_MV_PA = 1000;
+export const DEFAULT_SENSITIVITY_MV_PA = 50;
 const REF_PRESSURE_PA = 20e-6;
 const LOG10_REF_PRESSURE = Math.log10(REF_PRESSURE_PA);
 
+function isPositiveFinite(value: number | null | undefined): value is number {
+  return value != null && Number.isFinite(value) && value > 0;
+}
+
+/** dB SPL for a 1.0 Vrms signal; the hardware range is validated, not used as a reference. */
 export function correctionDbFromPhysical(
   fullScaleVPeak: number | null | undefined,
   sensitivityMvPa: number | null | undefined,
 ): number | null {
-  if (
-    fullScaleVPeak == null ||
-    sensitivityMvPa == null ||
-    !Number.isFinite(fullScaleVPeak) ||
-    !Number.isFinite(sensitivityMvPa) ||
-    fullScaleVPeak <= 0 ||
-    sensitivityMvPa <= 0
-  ) {
-    return null;
-  }
-  return 20 * (Math.log10(fullScaleVPeak) - Math.log10(sensitivityMvPa) + 3 - LOG10_REF_PRESSURE);
+  if ((fullScaleVPeak !== undefined && !isPositiveFinite(fullScaleVPeak)) || !isPositiveFinite(sensitivityMvPa)) return null;
+  return 20 * (3 - Math.log10(sensitivityMvPa) - LOG10_REF_PRESSURE);
 }
 
 export function sensitivityMvPaFromCorrectionDb(
   correctionDb: number | null | undefined,
-  fullScaleVPeak: number | null | undefined,
+  fullScaleVPeak?: number | null,
 ): number | null {
-  if (
-    correctionDb == null ||
-    fullScaleVPeak == null ||
-    !Number.isFinite(correctionDb) ||
-    !Number.isFinite(fullScaleVPeak) ||
-    fullScaleVPeak <= 0
-  ) {
-    return null;
-  }
-  const value = Math.pow(10, Math.log10(fullScaleVPeak) + 3 - LOG10_REF_PRESSURE - correctionDb / 20);
+  if (correctionDb == null || !Number.isFinite(correctionDb)
+    || (fullScaleVPeak !== undefined && !isPositiveFinite(fullScaleVPeak))) return null;
+  const value = Math.pow(10, 3 - LOG10_REF_PRESSURE - correctionDb / 20);
   return Number.isFinite(value) && value > 0 ? value : null;
 }
 
@@ -62,34 +51,24 @@ export function chainFullScaleSpl(
   );
 }
 
-/** Live level (dB SPL) from digital AC RMS normalized re 1 FS. */
+/** Live level (dB SPL) from physical AC RMS voltage. */
+export function liveSplFromRmsVolts(
+  acRmsVolts: number | null | undefined,
+  sensitivityMvPa: number | null | undefined,
+): number | null {
+  if (acRmsVolts == null || !Number.isFinite(acRmsVolts) || acRmsVolts < 0 || !isPositiveFinite(sensitivityMvPa)) return null;
+  if (acRmsVolts === 0) return -Infinity;
+  return 20 * (Math.log10(acRmsVolts) - Math.log10(sensitivityMvPa) + 3 - LOG10_REF_PRESSURE);
+}
+
+/** Legacy signature; AC RMS is now in volts and the range is only validated. */
 export function liveSplFromRmsFs(
-  acRmsFs: number | null | undefined,
+  acRmsVolts: number | null | undefined,
   fullScaleVPeak: number | null | undefined,
   sensitivityMvPa: number | null | undefined,
 ): number | null {
-  if (
-    acRmsFs == null ||
-    !Number.isFinite(acRmsFs) ||
-    acRmsFs < 0 ||
-    fullScaleVPeak == null ||
-    sensitivityMvPa == null ||
-    !Number.isFinite(fullScaleVPeak) ||
-    !Number.isFinite(sensitivityMvPa) ||
-    fullScaleVPeak <= 0 ||
-    sensitivityMvPa <= 0
-  ) {
-    return null;
-  }
-  if (acRmsFs === 0) return -Infinity;
-  return (
-    20 *
-    (Math.log10(acRmsFs) +
-      Math.log10(fullScaleVPeak) -
-      Math.log10(sensitivityMvPa) +
-      3 -
-      LOG10_REF_PRESSURE)
-  );
+  if (fullScaleVPeak !== undefined && !isPositiveFinite(fullScaleVPeak)) return null;
+  return liveSplFromRmsVolts(acRmsVolts, sensitivityMvPa);
 }
 
 export function numberText(value: number | null | undefined, digits = 3): string {

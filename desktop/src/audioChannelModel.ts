@@ -10,7 +10,12 @@ import {
 export type InputHost = 'Wasapi' | 'Asio' | 'Dyblue';
 export type InputFormat = { channels: number; min_sample_rate: number; max_sample_rate: number; sample_format: string };
 export type InputDevice = { host: InputHost; id: string; name: string; formats: InputFormat[] };
-export type ManagedChannel = { channel_index: number; trusted: boolean; correction_db: number | null };
+export type ManagedChannel = { channel_index: number; trusted: boolean; correction_db: number | null; standard_spl?: number | null };
+export type ManagedChannelRange = ManagedChannel & {
+  full_scale_v_peak: number;
+  channel_calibration_revision: number;
+  workbench_conflict?: boolean;
+};
 export type ManagedInputAsset = {
   hardware_id: string;
   hardware_revision: string;
@@ -19,11 +24,8 @@ export type ManagedInputAsset = {
   descriptor: { device_name: string; hostapi_name: string; sample_rate_hz: number; input_channels: number };
   calibration: { channels: ManagedChannel[] };
   in_use?: boolean;
-  dyblue_channel_ranges?: (ManagedChannel & {
-    full_scale_v_peak: number;
-    channel_calibration_revision: number;
-    workbench_conflict?: boolean;
-  })[];
+  channel_ranges?: ManagedChannelRange[];
+  dyblue_channel_ranges?: ManagedChannelRange[];
 };
 export type ManagedInput = ManagedInputAsset;
 export type NativeBinding = {
@@ -45,7 +47,7 @@ export type BindingState = {
 };
 export type BindingStatus = { pending: true } | { pending: false; result: BindingState } | { pending: false; error: string };
 
-export type CalibrationSource = 'manual' | 'acoustic_capture' | null;
+export type CalibrationSource = 'default' | 'manual' | 'acoustic_capture' | null;
 
 export type ChannelRow = {
   id: string;
@@ -104,9 +106,9 @@ export function dyblueRangeLabel(volts: number): string {
 }
 
 export function authoritativeRangeVForAssetChannel(asset: ManagedInput, channelIndex: number, fallback?: number): number {
-  return savedHost(asset.descriptor.hostapi_name) === 'Dyblue'
-    ? asset.dyblue_channel_ranges?.find(ch => ch.channel_index === channelIndex)?.full_scale_v_peak ?? DYBLUE_DEFAULT_RANGE_V
-    : fallback ?? DEFAULT_CARD_V_PEAK;
+  const ranges = asset.channel_ranges ?? asset.dyblue_channel_ranges;
+  return ranges?.find(ch => ch.channel_index === channelIndex)?.full_scale_v_peak
+    ?? (savedHost(asset.descriptor.hostapi_name) === 'Dyblue' ? DYBLUE_DEFAULT_RANGE_V : fallback ?? DEFAULT_CARD_V_PEAK);
 }
 
 export function supportedFormatsOf(device: InputDevice | undefined): InputFormat[] {
@@ -192,8 +194,8 @@ export function parseWorkbenchDocument(raw: unknown): WorkbenchDocument {
     const sensitivity = typeof row.sensitivity_mv_pa === 'number' && Number.isFinite(row.sensitivity_mv_pa) && row.sensitivity_mv_pa > 0
       ? row.sensitivity_mv_pa
       : row.sensitivity_mv_pa === null ? null : DEFAULT_SENSITIVITY_MV_PA;
-    const source: CalibrationSource = row.calibration_source === 'acoustic_capture' || row.calibration_source === 'manual'
-      ? row.calibration_source : null;
+    const source: CalibrationSource = row.calibration_source === 'default' || row.calibration_source === 'manual'
+      || row.calibration_source === 'acoustic_capture' ? row.calibration_source : null;
     rows.push({
       id: row.id,
       name: typeof row.name === 'string' && row.name.trim() ? row.name : '输入',
@@ -217,12 +219,53 @@ export function parseWorkbenchDocument(raw: unknown): WorkbenchDocument {
   return { version: 1, known_hardware_ids: [...new Set(known)], rows };
 }
 
+export function hasTrustedCalibration(channel: ManagedChannel | undefined): channel is ManagedChannel & { correction_db: number } {
+  return channel?.trusted === true && channel.correction_db != null;
+}
+
+type ChannelSensitivity = Pick<ChannelRow, 'calibration_source' | 'sensitivity_mv_pa'>;
+
+function agreesWithCorrection(sensitivity: number | null | undefined, correctionDb: number): boolean {
+  const localDb = correctionDbFromPhysical(undefined, sensitivity);
+  return localDb !== null && Math.abs(localDb - correctionDb) <= 0.02;
+}
+
+export function channelSensitivityForRow(
+  row: ChannelSensitivity | undefined,
+  channel: ManagedChannel | undefined,
+): ChannelSensitivity {
+  if (hasTrustedCalibration(channel)) {
+    const source = channel.standard_spl != null ? 'acoustic_capture' : 'manual';
+    if (row && agreesWithCorrection(row.sensitivity_mv_pa, channel.correction_db)) {
+      return {
+        calibration_source: source === 'manual' && row.calibration_source === 'default' ? 'default' : source,
+        sensitivity_mv_pa: row.sensitivity_mv_pa,
+      };
+    }
+    return { calibration_source: source, sensitivity_mv_pa: sensitivityMvPaFromCorrectionDb(channel.correction_db) };
+  }
+  if (row?.calibration_source === 'manual' || row?.calibration_source === 'acoustic_capture') {
+    return { calibration_source: row.calibration_source, sensitivity_mv_pa: row.sensitivity_mv_pa };
+  }
+  return { calibration_source: row?.calibration_source ?? 'default', sensitivity_mv_pa: DEFAULT_SENSITIVITY_MV_PA };
+}
+
+export function calibrationForMapping(
+  row: ChannelRow, rows: ChannelRow[], hardwareId: string, physicalChannel: number, channel: ManagedChannel | undefined,
+): ChannelSensitivity & Pick<ChannelRow, 'last_calibrated_at_ms'> {
+  const previous = !hasTrustedCalibration(channel) || (row.hardware_id === hardwareId && row.physical_channel === physicalChannel)
+    ? row
+    : rows.find(candidate => candidate.hardware_id === hardwareId && candidate.physical_channel === physicalChannel
+      && agreesWithCorrection(candidate.sensitivity_mv_pa, channel.correction_db));
+  return { ...channelSensitivityForRow(previous, channel), last_calibrated_at_ms: previous?.last_calibrated_at_ms ?? null };
+}
+
 export function reconcileWorkbench(
   doc: WorkbenchDocument,
   inventory: ManagedInput[],
   bindings: Record<string, BindingStatus>,
 ): { doc: WorkbenchDocument; changed: boolean; hasConflict: boolean } {
-  const hasConflict = inventory.some(asset => asset.dyblue_channel_ranges?.some(ch => ch.workbench_conflict));
+  const hasConflict = inventory.some(asset => (asset.channel_ranges ?? asset.dyblue_channel_ranges)?.some(ch => ch.workbench_conflict));
   const byHardwareId = new Map(inventory.map(item => [item.hardware_id, item]));
   let changed = false;
   const knownSet = new Set(doc.known_hardware_ids);
@@ -244,30 +287,16 @@ export function reconcileWorkbench(
     const nextProtocol = savedHost(asset.descriptor.hostapi_name) ?? row.protocol;
     const nextChannel = Math.max(1, Math.min(asset.descriptor.input_channels, row.physical_channel));
     const channelData = asset.calibration?.channels?.find(ch => ch.channel_index === nextChannel - 1);
-    if (asset.dyblue_channel_ranges?.some(ch => ch.workbench_conflict
+    if ((asset.channel_ranges ?? asset.dyblue_channel_ranges)?.some(ch => ch.workbench_conflict
       && (ch.channel_index === row.physical_channel - 1 || ch.channel_index === nextChannel - 1))) return row;
     const vPeak = authoritativeRangeVForAssetChannel(asset, nextChannel - 1, row.full_scale_v_peak ?? undefined);
-    let nextSensitivity = row.sensitivity_mv_pa ?? DEFAULT_SENSITIVITY_MV_PA;
-    let nextSource = row.calibration_source;
-    if (channelData?.trusted && channelData.correction_db != null) {
-      const localDb = correctionDbFromPhysical(vPeak, nextSensitivity);
-      if (localDb == null || Math.abs(localDb - channelData.correction_db) > 1e-3) {
-        const computed = sensitivityMvPaFromCorrectionDb(channelData.correction_db, vPeak);
-        if (computed != null) {
-          nextSensitivity = computed;
-          nextSource = nextSource ?? 'manual';
-          changed = true;
-        }
-      } else if (!nextSource) {
-        nextSource = 'manual';
-        changed = true;
-      }
-    }
+    const sensitivity = channelSensitivityForRow(row, channelData);
     const nextDeviceId = binding?.device_id ?? row.device_id;
     const nextDeviceName = binding?.device_name ?? asset.descriptor.device_name;
     if (
       vPeak !== row.full_scale_v_peak
-      || nextSensitivity !== row.sensitivity_mv_pa
+      || sensitivity.sensitivity_mv_pa !== row.sensitivity_mv_pa
+      || sensitivity.calibration_source !== row.calibration_source
       || nextProtocol !== row.protocol
       || nextChannel !== row.physical_channel
       || asset.descriptor.sample_rate_hz !== row.sample_rate
@@ -284,8 +313,7 @@ export function reconcileWorkbench(
       physical_channel: nextChannel,
       sample_rate: asset.descriptor.sample_rate_hz,
       full_scale_v_peak: vPeak,
-      sensitivity_mv_pa: nextSensitivity,
-      calibration_source: nextSource,
+      ...sensitivity,
     };
   });
 
@@ -307,9 +335,7 @@ export function reconcileWorkbench(
     const singleChannel = channels.length === 1;
     for (const ch of channels) {
       const vPeak = authoritativeRangeVForAssetChannel(asset, ch.channel_index);
-      const computed = ch.trusted && ch.correction_db != null
-        ? sensitivityMvPaFromCorrectionDb(ch.correction_db, vPeak)
-        : null;
+      const sensitivity = channelSensitivityForRow(undefined, ch);
       nextRows.push({
         id: globalThis.crypto?.randomUUID?.() ?? `row-${asset.hardware_id}-${ch.channel_index}-${Date.now()}`,
         name: singleChannel ? asset.alias : `${asset.alias} CH${ch.channel_index + 1}`,
@@ -321,8 +347,7 @@ export function reconcileWorkbench(
         physical_channel: ch.channel_index + 1,
         sample_rate: asset.descriptor.sample_rate_hz,
         full_scale_v_peak: vPeak,
-        sensitivity_mv_pa: computed ?? DEFAULT_SENSITIVITY_MV_PA,
-        calibration_source: computed != null ? 'manual' : null,
+        ...sensitivity,
         last_calibrated_at_ms: null,
         sensor_notes: '',
       });
@@ -353,25 +378,32 @@ export function newChannelRow(existing: ChannelRow[]): ChannelRow {
     sample_rate: null,
     full_scale_v_peak: DEFAULT_CARD_V_PEAK,
     sensitivity_mv_pa: DEFAULT_SENSITIVITY_MV_PA,
-    calibration_source: 'manual',
+    calibration_source: 'default',
     last_calibrated_at_ms: null,
     sensor_notes: '',
   };
 }
 
-export function rowCalibrationStatus(
-  row: ChannelRow,
-  inventory: ManagedInput[],
-): '未标定' | '需复核' | '录音校准' | '手动参数' {
+const calibrationBadgeTones = {
+  '未标定': 'warn', '需复核': 'warn', '录音校准': 'acoustic', '手动参数': 'manual', '默认参数': 'default',
+} as const;
+
+type CalibrationStatus = keyof typeof calibrationBadgeTones;
+
+export function calibrationBadgeClass(status: CalibrationStatus): string {
+  return `source-badge source-${calibrationBadgeTones[status]}`;
+}
+
+export function rowCalibrationStatus(row: ChannelRow, inventory: ManagedInput[]): CalibrationStatus {
   if (row.full_scale_v_peak == null || row.full_scale_v_peak <= 0 || row.sensitivity_mv_pa == null || row.sensitivity_mv_pa <= 0) {
     return '未标定';
   }
-  if (!row.hardware_id) {
-    return row.calibration_source === 'acoustic_capture' ? '录音校准' : '手动参数';
+  if (row.hardware_id) {
+    const asset = inventory.find(item => item.hardware_id === row.hardware_id);
+    const channel = asset?.calibration?.channels?.find(ch => ch.channel_index === row.physical_channel - 1);
+    if (!hasTrustedCalibration(channel)) return '需复核';
   }
-  const asset = inventory.find(item => item.hardware_id === row.hardware_id);
-  const channel = asset?.calibration?.channels?.find(ch => ch.channel_index === row.physical_channel - 1);
-  if (!channel || !channel.trusted || channel.correction_db == null) return '需复核';
+  if (row.calibration_source === 'default') return '默认参数';
   return row.calibration_source === 'acoustic_capture' ? '录音校准' : '手动参数';
 }
 

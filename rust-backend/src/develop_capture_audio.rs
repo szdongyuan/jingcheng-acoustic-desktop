@@ -1,4 +1,4 @@
-//! Independently journaled, zero-warmup PCM16 artifact for one develop run.
+//! Independently journaled, zero-warmup WAV artifact for one develop run.
 //!
 //! This module owns storage, not the CPAL callback or the run database. The
 //! caller must retain source blocks until ownership is transferred here,
@@ -31,6 +31,7 @@ use crate::anchored_wav::{
     DirectoryIdentity,
 };
 use crate::wav_calibration_metadata::build_capture_metadata;
+use crate::wav_validation::WavEncoding;
 use crate::wav_store::{
     checked_riff_size, DurablePayloadDigest, FinishMode, WavOutcome, WavReport, WavSpec, WavStore,
 };
@@ -90,6 +91,20 @@ pub struct DevelopArtifactIdentity {
     /// Digest of the exact bounded JSON context that was journaled at prepare.
     /// The caller must independently compare that context to run_v2.
     pub context_sha256: [u8; 32],
+}
+
+impl DevelopArtifactIdentity {
+    pub fn encoding(&self) -> Result<WavEncoding, String> {
+        match self.sample_format.as_str() {
+            "PCM_S16LE" => Ok(WavEncoding::Pcm),
+            "IEEE_FLOAT32LE" | "FLOAT32" => Ok(WavEncoding::IeeeFloat),
+            _ => Err("persisted audio sample format is invalid".into()),
+        }
+    }
+
+    pub fn payload_bytes(&self, frames: u64) -> Result<u64, String> {
+        prefix_bytes(self.channels, frames, self.encoding()?)
+    }
 }
 
 fn is_zero(value: &u64) -> bool {
@@ -403,16 +418,10 @@ impl DevelopAudioWriter {
             })
             .ok_or_else(|| fail("WAV leaf must use the uppercase 8.3 format".into()))?;
         let journal_leaf = format!("{stem}.JCR");
-        let header_bytes = spec.wav.pcm16_header_len().map_err(fail)?;
+        let header_bytes = spec.wav.header_len().map_err(fail)?;
         let trailer_bytes = spec.calibration_trailer.len() as u64;
-        let pcm_bytes = prefix_bytes(spec.wav.channels, spec.wav.expected_frames).map_err(fail)?;
+        let pcm_bytes = prefix_bytes(spec.wav.channels, spec.wav.expected_frames, WavEncoding::IeeeFloat).map_err(fail)?;
         checked_riff_size(header_bytes, pcm_bytes, trailer_bytes).map_err(fail)?;
-        let container = spec
-            .wav
-            .pcm16_container()
-            .map_err(fail)?
-            .as_str()
-            .to_owned();
         let context_sha256: [u8; 32] =
             Sha256::digest(encode_bounded(&spec.context, MAX_CONTEXT_BYTES).map_err(fail)?).into();
         let directory_anchor =
@@ -430,7 +439,7 @@ impl DevelopAudioWriter {
         let logical_wav_path = wav.path().to_owned();
         let wav_guid_path = wav.resolved_guid_path().to_owned();
         let wav_file_identity = wav.file_identity().clone();
-        let wav = WavStore::from_anchored_pcm16_with_trailer(wav, spec.wav, spec.calibration_trailer)
+        let wav = WavStore::from_anchored_with_trailer(wav, spec.wav, spec.calibration_trailer)
             .map_err(|error| DevelopCreateFailure {
                 reason: error.message,
                 wav_path: error.path,
@@ -500,8 +509,8 @@ impl DevelopAudioWriter {
             expected_frames: spec.wav.expected_frames,
             header_bytes,
             trailer_bytes,
-            container,
-            sample_format: "PCM_S16LE".into(),
+            container: "RIFF".into(),
+            sample_format: "IEEE_FLOAT32LE".into(),
             context_sha256,
         };
         let mut journal_position = JournalPosition::default();
@@ -963,6 +972,10 @@ fn check_recovery_identity(identity: &DevelopArtifactIdentity) -> Result<(), Str
         channels: identity.channels,
         expected_frames: identity.expected_frames,
     };
+    let header_bytes = match identity.encoding()? {
+        WavEncoding::Pcm => wav.pcm16_header_len()?,
+        WavEncoding::IeeeFloat => wav.header_len()?,
+    };
     if !valid_identifier(&identity.run_id)
         || !valid_identifier(&identity.audio_id)
         || !valid_identifier(&identity.save_job_id)
@@ -970,7 +983,6 @@ fn check_recovery_identity(identity: &DevelopArtifactIdentity) -> Result<(), Str
         || identity.source_identity.len() > 4096
         || identity.source_identity.contains('\0')
         || identity.source_generation == 0
-        || identity.sample_format != "PCM_S16LE"
         || identity.source_channels.len() != usize::from(identity.channels)
         || identity.source_channels.is_empty()
         || identity.source_channels.len() > 508
@@ -979,15 +991,14 @@ fn check_recovery_identity(identity: &DevelopArtifactIdentity) -> Result<(), Str
             .iter()
             .enumerate()
             .any(|(i, channel)| identity.source_channels[..i].contains(channel))
-        || wav.pcm16_header_len()? != identity.header_bytes
-        || wav.pcm16_container()?.as_str() != identity.container
+        || header_bytes != identity.header_bytes
+        || identity.container != "RIFF"
         || identity.wav_guid_path.parent() != identity.journal_guid_path.parent()
     {
         return Err("persisted audio identity is invalid".into());
     }
     // The actual WAV can be a shorter checkpoint with no trailer yet.
-    let pcm_bytes = prefix_bytes(identity.channels, identity.expected_frames)?;
-    checked_riff_size(identity.header_bytes, pcm_bytes, identity.trailer_bytes)?;
+    checked_riff_size(identity.header_bytes, identity.payload_bytes(identity.expected_frames)?, identity.trailer_bytes)?;
     Ok(())
 }
 
@@ -1269,7 +1280,7 @@ impl DevelopRecovery {
         &self.snapshot
     }
 
-    /// Verify the entire RIFF PCM16 file and its original synced seal using
+    /// Verify the entire RIFF WAV file and its original synced seal using
     /// this same pinned read-only handle. This is file evidence only: the
     /// caller must separately establish the exact registered audio row and
     /// recheck that database authority before publishing an analysis result.
@@ -1284,26 +1295,38 @@ impl DevelopRecovery {
             .checkpoint
             .filter(|digest| digest.frames == identity.expected_frames)
             .ok_or("complete WAV checkpoint is missing")?;
-        if !self.snapshot.sealed
-            || self.snapshot.tail != RecoveryJournalTail::Clean
-            || identity.container != "RIFF"
-            || identity.sample_format != "PCM_S16LE"
-        {
-            return Err("a clean complete RIFF PCM16 seal is required".into());
+        if !self.snapshot.sealed || self.snapshot.tail != RecoveryJournalTail::Clean {
+            return Err("a clean complete RIFF WAV seal is required".into());
         }
-        let expected_bytes = prefix_bytes(identity.channels, identity.expected_frames)?;
+        let encoding = identity.encoding()?;
+        let expected_bytes = identity.payload_bytes(identity.expected_frames)?;
         let trailer = self.rebuild_calibration_trailer()?;
         let mut reader = CancellableReader {
             inner: &mut self.wav,
             cancelled,
         };
         verify_capture_wav_trailer(&mut reader, identity.header_bytes, expected_bytes, &trailer)?;
+        if encoding == WavEncoding::IeeeFloat {
+            let header = finished_riff_header(WavSpec {
+                sample_rate: identity.sample_rate,
+                channels: identity.channels,
+                expected_frames: identity.expected_frames,
+            }, encoding, identity.trailer_bytes)?;
+            let position = reader.stream_position().map_err(|error| error.to_string())?;
+            reader.rewind().map_err(|error| error.to_string())?;
+            let mut actual = vec![0; header.len()];
+            reader.read_exact(&mut actual).map_err(|error| error.to_string())?;
+            reader.seek(SeekFrom::Start(position)).map_err(|error| error.to_string())?;
+            if actual != header {
+                return Err("complete Float32 WAV header does not match its seal".into());
+            }
+        }
         let (info, sha256) =
             crate::wav_validation::validate_wav_and_hash(&mut reader, identity.sample_rate)
                 .map_err(|error| error.to_string())?;
         if info.container != crate::wav_validation::WavContainer::Riff
-            || info.encoding != crate::wav_validation::WavEncoding::Pcm
-            || info.bits_per_sample != 16
+            || info.encoding != encoding
+            || info.bits_per_sample != sample_bytes(encoding) as u16 * 8
             || info.channels != identity.channels
             || info.frames != identity.expected_frames
             || info.data_bytes != expected_bytes
@@ -1350,7 +1373,7 @@ impl DevelopRecovery {
         Ok(prefix)
     }
 
-    /// Write a separate verified PCM16 copy into the original, explicitly
+    /// Write a separate verified WAV copy into the original, explicitly
     /// selected run-audio directory's recovered subdirectory. The callback
     /// rechecks external (e.g. SQLite) authority immediately before publication.
     pub fn export_confirmed_prefix(
@@ -1366,14 +1389,15 @@ impl DevelopRecovery {
             channels: source_identity.channels,
             expected_frames: prefix.digest.frames,
         };
-        let mut header = spec.pcm16_finished_header()?;
-        let pcm_bytes = prefix_bytes(spec.channels, prefix.digest.frames)?;
+        let encoding = source_identity.encoding()?;
+        let transcript_schema = match encoding {
+            WavEncoding::Pcm => "develop-recovered-pcm16/v1",
+            WavEncoding::IeeeFloat => "develop-recovered-float32/v1",
+        };
+        let pcm_bytes = source_identity.payload_bytes(prefix.digest.frames)?;
         let trailer = self.rebuild_calibration_trailer()?;
+        let header = finished_riff_header(spec, encoding, trailer.len() as u64)?;
         let header_bytes = header.len() as u64;
-        if !trailer.is_empty() {
-            let riff_size = checked_riff_size(header_bytes, pcm_bytes, trailer.len() as u64)?;
-            header[4..8].copy_from_slice(&riff_size.to_le_bytes());
-        }
         check_copy_cancellation(cancelled)?;
         let source = AnchoredDirectory::open(run_audio_dir).map_err(|error| error.to_string())?;
         if source.identity() != &source_identity.directory_identity
@@ -1449,7 +1473,7 @@ impl DevelopRecovery {
             append_copy_record(
                 &mut transcript,
                 serde_json::json!({
-                    "schema": "develop-recovered-pcm16/v1", "phase": "prepared",
+                    "schema": transcript_schema, "phase": "prepared",
                     "run_id": source_identity.run_id, "audio_id": source_identity.audio_id,
                     "source_wav": source_identity.wav_guid_path, "source_journal": source_identity.journal_guid_path,
                     "source_generation": source_identity.source_generation.to_string(),
@@ -1480,15 +1504,15 @@ impl DevelopRecovery {
             let (wav, hash) =
                 crate::wav_validation::validate_wav_and_hash(&mut reader, spec.sample_rate)
                     .map_err(|error| error.to_string())?;
-            if wav.encoding != crate::wav_validation::WavEncoding::Pcm
-                || wav.bits_per_sample != 16
+            if wav.encoding != encoding
+                || wav.bits_per_sample != sample_bytes(encoding) as u16 * 8
                 || wav.channels != spec.channels
                 || wav.frames != spec.expected_frames
                 || wav.data_bytes != pcm_bytes
                 || hash != report.prefix.digest.sha256
             {
                 return Err(
-                    "read-back of recovered PCM16 differs from the original checkpoint".into(),
+                    "read-back of recovered WAV differs from the original checkpoint".into(),
                 );
             }
             before_publish()?;
@@ -1578,7 +1602,7 @@ impl DevelopRecovery {
         destination: &mut impl Write,
         cancelled: &impl Fn() -> bool,
     ) -> Result<(), String> {
-        let mut left = prefix_bytes(self.snapshot.identity.channels, prefix.digest.frames)?;
+        let mut left = self.snapshot.identity.payload_bytes(prefix.digest.frames)?;
         let mut reader = CancellableReader {
             inner: &mut self.wav,
             cancelled,
@@ -1655,11 +1679,28 @@ pub struct DevelopRecoveredCopy {
     pub prefix: DevelopConfirmedPrefix,
 }
 
-fn prefix_bytes(channels: u16, frames: u64) -> Result<u64, String> {
+fn sample_bytes(encoding: WavEncoding) -> u64 {
+    match encoding {
+        WavEncoding::Pcm => 2,
+        WavEncoding::IeeeFloat => 4,
+    }
+}
+
+fn prefix_bytes(channels: u16, frames: u64, encoding: WavEncoding) -> Result<u64, String> {
     frames
-        .checked_mul(u64::from(channels))
-        .and_then(|value| value.checked_mul(2))
-        .ok_or_else(|| "PCM16 payload size overflow".into())
+        .checked_mul(u64::from(channels) * sample_bytes(encoding))
+        .ok_or_else(|| "WAV payload size overflow".into())
+}
+
+fn finished_riff_header(spec: WavSpec, encoding: WavEncoding, trailer_bytes: u64) -> Result<Vec<u8>, String> {
+    let mut header = match encoding {
+        WavEncoding::Pcm => spec.pcm16_finished_header()?,
+        WavEncoding::IeeeFloat => spec.float32_finished_header()?,
+    };
+    let payload_bytes = prefix_bytes(spec.channels, spec.expected_frames, encoding)?;
+    let riff_size = checked_riff_size(header.len() as u64, payload_bytes, trailer_bytes)?;
+    header[4..8].copy_from_slice(&riff_size.to_le_bytes());
+    Ok(header)
 }
 
 fn check_copy_cancellation(cancelled: &impl Fn() -> bool) -> Result<(), String> {
@@ -1770,7 +1811,7 @@ mod tests {
             playback_wav::WavStream, wav_calibration_metadata::read_from_reader,
             wav_validation::validate_wav_and_hash,
         };
-        let end = 44 + frames as usize * 4;
+        let end = 58 + frames as usize * 8;
         assert_eq!(&bytes[end..], expected_trailer);
         assert_eq!(
             u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize + 8,
@@ -1801,8 +1842,31 @@ mod tests {
             WavStream::open(Cursor::new(bytes)).unwrap().info().frames,
             frames
         );
-        assert_eq!(digest, <[u8; 32]>::from(Sha256::digest(&bytes[44..end])));
+        assert_eq!(digest, <[u8; 32]>::from(Sha256::digest(&bytes[58..end])));
         digest
+    }
+
+    #[test]
+    fn interrupted_float_capture_recovers_only_the_bit_exact_checkpoint() {
+        let (_temp, directory) = directory();
+        let mut writer = bound_writer(&directory, "FLOAT001.WAV", "run-float", 99);
+        let samples = [0.0001_f32, -0.0, 3.5, -2.5];
+        writer.append_projected(chunk(99, &samples), &|| false).unwrap();
+        writer.checkpoint().unwrap();
+        writer.append_projected(chunk(101, &[0.5, -0.5]), &|| false).unwrap();
+        let identity = writer.identity().clone();
+        assert_eq!((identity.sample_format.as_str(), identity.header_bytes), ("IEEE_FLOAT32LE", 58));
+        drop(writer);
+        // A torn RIFF header is irrelevant to the authenticated checkpoint.
+        OpenOptions::new().write(true).open(&identity.logical_wav_path).unwrap().write_all(b"torn").unwrap();
+        let mut recovery = DevelopRecovery::open(&identity, &|| false).unwrap();
+        let report = recovery.export_confirmed_prefix(&directory, &|| false, || Ok(())).unwrap();
+        let bytes = fs::read(report.path).unwrap();
+        let payload: Vec<_> = samples.into_iter().flat_map(f32::to_le_bytes).collect();
+        assert_eq!(&bytes[38..42], b"fact");
+        assert_eq!(&bytes[46..50], &2u32.to_le_bytes());
+        assert_eq!(&bytes[58..], payload);
+        assert_eq!(report.prefix.digest.sha256, <[u8; 32]>::from(Sha256::digest(payload)));
     }
 
     #[test]
@@ -1819,7 +1883,7 @@ mod tests {
         drop(writer);
 
         let original = fs::read(&identity.logical_wav_path).unwrap();
-        assert_eq!(original.len(), 52);
+        assert_eq!(original.len(), 74);
         let identity = serde_json::from_slice(&serde_json::to_vec(&identity).unwrap()).unwrap();
         let mut recovery = DevelopRecovery::open(&identity, &|| false).unwrap();
         assert!(!recovery.snapshot().sealed);
@@ -1829,7 +1893,7 @@ mod tests {
         assert_ne!(report.path, identity.logical_wav_path);
         assert_eq!(fs::read(&identity.logical_wav_path).unwrap(), original);
         let copied = fs::read(&report.path).unwrap();
-        assert_eq!(&copied[44..52], &original[44..]);
+        assert_eq!(&copied[58..74], &original[58..]);
         assert_eq!(report.prefix.digest.frames, 2);
         assert_eq!(
             assert_calibrated_wav(&copied, 2, &expected_trailer),
@@ -1939,10 +2003,8 @@ mod tests {
             (99, 101)
         );
         let bytes = fs::read(&report.path).unwrap();
-        assert_eq!(
-            &bytes[44..],
-            &[0x00, 0x80, 0xff, 0x7f, 0x00, 0x40, 0x00, 0xc0]
-        );
+        let expected: Vec<_> = [-1.0_f32, 1.0, 0.5, -0.5].into_iter().flat_map(f32::to_le_bytes).collect();
+        assert_eq!(&bytes[58..], expected);
         let transcript = fs::read_to_string(&report.transcript_path).unwrap();
         let records: Vec<Value> = transcript
             .lines()
@@ -1989,7 +2051,7 @@ mod tests {
     }
 
     #[test]
-    fn complete_pcm16_keeps_zero_warmup_and_uses_one_held_read() {
+    fn complete_float_capture_keeps_zero_warmup_and_uses_one_held_read() {
         let (_temp, path) = directory();
         let mut writer = bound_writer(&path, "RUN00001.WAV", "run-one", 0);
         let first = chunk(0, &[-1.0, 1.0, 0.5, -0.5]);
@@ -2013,18 +2075,16 @@ mod tests {
                 let mut reader = reader;
                 let (info, digest) =
                     crate::wav_validation::validate_wav_and_hash(&mut reader, 48_000).unwrap();
-                assert_eq!(info.encoding, crate::wav_validation::WavEncoding::Pcm);
-                assert_eq!(
-                    (info.frames, info.channels, info.bits_per_sample),
-                    (6, 2, 16)
-                );
+                assert_eq!(info.encoding, WavEncoding::IeeeFloat);
+                assert_eq!((info.frames, info.channels, info.bits_per_sample), (6, 2, 32));
                 assert_eq!(digest, captured.digest.sha256);
                 reader
                     .seek(SeekFrom::Start(captured.identity.header_bytes))
                     .unwrap();
-                let mut first_frame = [0u8; 4];
+                let mut first_frame = [0u8; 8];
                 reader.read_exact(&mut first_frame).unwrap();
-                assert_eq!(first_frame, [0x00, 0x80, 0xff, 0x7f]);
+                assert_eq!(&first_frame[..4], &(-1.0_f32).to_le_bytes());
+                assert_eq!(&first_frame[4..], &1.0_f32.to_le_bytes());
             })
             .unwrap();
         // Audio publication does not advance the develop run revision.
@@ -2169,12 +2229,12 @@ mod tests {
             .unwrap();
         first.seal_complete().unwrap();
         second.seal_complete().unwrap();
-        let mut first_overlap = [0u8; 16];
-        let mut second_overlap = [0u8; 16];
+        let mut first_overlap = [0u8; 4 * 2 * 4];
+        let mut second_overlap = [0u8; 4 * 2 * 4];
         first
             .with_held_completed_wav(&|| false, |reader, seal| {
                 reader
-                    .seek(SeekFrom::Start(seal.identity.header_bytes + 8))
+                    .seek(SeekFrom::Start(seal.identity.header_bytes + 2 * 2 * 4))
                     .unwrap();
                 reader.read_exact(&mut first_overlap).unwrap();
             })
@@ -2228,11 +2288,29 @@ mod tests {
             .with_verified_complete_wav(&|| false, |reader, digest| {
                 assert_eq!(digest, seal.digest);
                 reader.seek(SeekFrom::Start(identity.header_bytes)).unwrap();
-                let mut samples = [0u8; 4];
+                let mut samples = [0u8; 8];
                 reader.read_exact(&mut samples).unwrap();
-                assert_eq!(samples, [0x00, 0x40, 0x00, 0xc0]);
+                assert_eq!(&samples[..4], &0.5_f32.to_le_bytes());
+                assert_eq!(&samples[4..], &(-0.5_f32).to_le_bytes());
             })
             .unwrap();
+    }
+
+    #[test]
+    fn seal_rejects_a_missing_float_fact_chunk_without_discarding_the_prefix() {
+        let (_temp, path) = directory();
+        let mut writer = bound_writer(&path, "FACTTEST.WAV", "run-fact", 0);
+        writer.append_projected(chunk(0, &[3.5, -0.0001].repeat(6)), &|| false).unwrap();
+        let seal = writer.seal_complete().unwrap();
+        let identity = writer.identity().clone();
+        drop(writer);
+        let mut file = OpenOptions::new().write(true).open(&identity.logical_wav_path).unwrap();
+        file.seek(SeekFrom::Start(38)).unwrap();
+        file.write_all(b"JUNK").unwrap();
+        drop(file);
+        let mut recovery = DevelopRecovery::open(&identity, &|| false).unwrap();
+        assert_eq!(recovery.verify_confirmed_prefix(&|| false).unwrap().digest, seal.digest);
+        assert!(recovery.verify_complete_wav(&|| false).unwrap_err().contains("header"));
     }
 
     #[test]

@@ -29,7 +29,6 @@ use jingchen_backend::develop_capture_audio::{
 use jingchen_backend::develop_capture_source::{ProjectedBlock, SourceOutcome};
 use jingchen_backend::develop_resident_input::{ResidentTicketObservation, ResidentTriggerTicket, ResidentUnprocessedTail};
 use jingchen_backend::plc_trigger::DetectedTrigger;
-use jingchen_backend::wav_calibration_metadata::build_capture_metadata;
 use jingchen_backend::wav_store::DurablePayloadDigest;
 use jingchen_backend::wav_validation::WavEncoding;
 use serde_json::{json, Value};
@@ -543,11 +542,15 @@ impl Control {
 
 impl ManualRecorder {
     pub(crate) fn new(fleet: Arc<ResidentFleet>, data: PathBuf) -> Self {
+        Self::with_monitor(fleet, data, Arc::new(DevelopLiveMonitor::default()))
+    }
+
+    pub(crate) fn with_monitor(fleet: Arc<ResidentFleet>, data: PathBuf, live_monitor: Arc<DevelopLiveMonitor>) -> Self {
         Self {
             data,
             jobs: Vec::new(),
             fleet,
-            live_monitor: Arc::new(DevelopLiveMonitor::default()),
+            live_monitor,
             saved_notify: Arc::new(AtomicBool::new(false)),
             wake_handle: crate::WakeHandle::default(),
             recovery_worker: None,
@@ -1101,7 +1104,7 @@ fn capture(
 ) -> Result<()> {
     let run_path = data.join("run_v2.db");
     let store = CaptureStore::new(&run_path);
-    store.check_encoding(WavEncoding::Pcm)?;
+    store.check_encoding(WavEncoding::IeeeFloat)?;
     let (plan, binding, channel_ranges) = read_plan(&config_path, &data, config_id, &workorder, scanner.as_ref())?;
     let input = input_config(&data, &binding, channel_ranges)?;
     if control.canceled.load(Ordering::Acquire) {
@@ -1888,7 +1891,7 @@ impl DevelopRunWriter {
             let observation = origin.observation(plan, source_generation)?;
             let run_path = data_dir.join("run_v2.db");
             let store = CaptureStore::new(&run_path);
-            store.check_encoding(WavEncoding::Pcm)?;
+            store.check_encoding(WavEncoding::IeeeFloat)?;
             let directory = data_dir.join("run_audio");
             std::fs::create_dir_all(&directory)
                 .map_err(|error| ("CAPTURE_PATH", error.to_string()))?;
@@ -1931,10 +1934,7 @@ impl DevelopRunWriter {
             let config_snapshot = context["config"].clone();
             let golden_references = context.get(GOLDEN_REFERENCES).cloned();
             let channel_order = plan.physical_columns.clone();
-            let metadata = build_capture_metadata(&channel_order, &plan.calibration_snapshot)
-                .map_err(|error| ("CAPTURE_STORE_WAV", error))?;
-            let calibration_trailer = metadata.encode_info_list_chunk()
-                .map_err(|error| ("CAPTURE_STORE_WAV", error.to_string()))?;
+            let calibration_trailer = plan.calibration_trailer()?;
             let audio_spec = DevelopAudioSpec {
                 run_id: run_id.clone(),
                 audio_id: new_uuid()?,
@@ -1979,7 +1979,7 @@ impl DevelopRunWriter {
                 hardware_snapshot,
                 calibration_snapshot: plan.calibration_snapshot.clone(),
                 accepted_at,
-                wav_encoding: WavEncoding::Pcm,
+                wav_encoding: WavEncoding::IeeeFloat,
             };
             let receipt = retry_store(|| store.accept(&accepted))?;
             if receipt.state != "ACTIVE" || receipt.causal_revision != 0 {
@@ -2074,7 +2074,7 @@ impl DevelopRunWriter {
             sample_rate_hz: identity.sample_rate,
             channel_count: identity.channels,
             frame_count: identity.expected_frames,
-            encoding: WavEncoding::Pcm,
+            encoding: WavEncoding::IeeeFloat,
             payload_sha256: sealed.digest.sha256,
             artifact_identity: self.accepted.hardware_snapshot["capture_artifacts"].clone(),
             verified_at: SystemTime::now().max(self.accepted.accepted_at),
@@ -2166,6 +2166,7 @@ fn read_plan(
     scanner: Option<&ScannerRequest>,
 ) -> Result<(CapturePlan, NativeBinding, Option<Vec<f64>>)> {
     let files = crate::develop_channel_workbench::lock(data)?;
+    files.ensure_v2_migrated(config_path)?;
     let mut config = database::open_configuration(config_path, true)
         .map_err(|detail| ("DATABASE_ERROR", detail))?;
     let tx = config.transaction().map_err(internal)?;
@@ -2203,15 +2204,17 @@ fn read_plan(
 
 pub(crate) fn input_config(data: &Path, binding: &NativeBinding, channel_ranges_v: Option<Vec<f64>>) -> Result<InputConfig> {
     use jingchen_backend::{cpal_input::{DyblueOpenConfig, HostKind}, dyblue_protocol::load_endpoints};
-    let dyblue = if binding.host == HostKind::Dyblue {
+    let unity = || vec![1.0; usize::from(binding.channel_count)];
+    let (dyblue, channel_scales_v) = if binding.host == HostKind::Dyblue {
         let channel_ranges_v = channel_ranges_v.filter(|ranges| ranges.len() == usize::from(binding.channel_count))
             .ok_or(("DYBLUE_RANGE_MISMATCH", "缺少已核对的网口设备硬件量程".into()))?;
         let endpoints = load_endpoints(data).map_err(|e| ("STORAGE_ERROR", format!("无法读取网口设备配置：{e}")))?.endpoints;
-        Some(DyblueOpenConfig { channels: binding.channel_count, sample_rate: binding.sample_rate_hz, channel_ranges_v, endpoints })
-    } else { None };
+        (Some(DyblueOpenConfig { channels: binding.channel_count, sample_rate: binding.sample_rate_hz, channel_ranges_v, endpoints }), unity())
+    } else { (None, channel_ranges_v.unwrap_or_else(unity)) };
     let limits = test_run_plan::DEFAULT_CAPTURE_BUFFER_LIMITS;
     let config = InputConfig {
         dyblue,
+        channel_scales_v,
         host: binding.host,
         device_id: binding.device_id.clone(),
         sample_rate: binding.sample_rate_hz,
@@ -2588,7 +2591,7 @@ pub(crate) mod tests {
              INSERT INTO plc_table VALUES(11,'PLC A','127.0.0.1:1102',0,1,7,50,3000);
              INSERT INTO plc_field_offset_table VALUES(11,'0.2','8.0','40.0',NULL);",
         ).unwrap();
-        let calibration = r#"{"version":1,"channels":[{"channel_index":0,"trusted":true,"channel_calibration_revision":1,"correction_db":94.0,"standard_spl":94.0},{"channel_index":1,"trusted":false,"channel_calibration_revision":0,"correction_db":null},{"channel_index":2,"trusted":true,"channel_calibration_revision":1,"correction_db":94.0,"standard_spl":114.0}]}"#;
+        let calibration = r#"{"version":2,"channels":[{"channel_index":0,"trusted":true,"channel_calibration_revision":1,"correction_db":94.0,"standard_spl":94.0},{"channel_index":1,"trusted":false,"channel_calibration_revision":0,"correction_db":null},{"channel_index":2,"trusted":true,"channel_calibration_revision":1,"correction_db":94.0,"standard_spl":114.0}]}"#;
         conn.execute(
             "INSERT INTO managed_audio_input_table VALUES(31,'Fixture',1,NULL,'Input','Windows WASAPI',48000,3,1,?1,'2026','2026')",
             [calibration],
@@ -2852,6 +2855,7 @@ pub(crate) mod tests {
         let source = Arc::new(fleet.source(directory.path(), &InputConfig {
             host: binding.host, device_id: binding.device_id.clone(),
             sample_rate: binding.sample_rate_hz, channels: binding.channel_count,
+            channel_scales_v: vec![1.0; usize::from(binding.channel_count)],
             max_callback_frames: 4096, queue_capacity: 16,
             dyblue: Some(DyblueOpenConfig {
                 channels: binding.channel_count, sample_rate: binding.sample_rate_hz,
@@ -3024,7 +3028,7 @@ pub(crate) mod tests {
         };
         use std::io::Cursor;
 
-        let (directory, db_path, _) = crate::develop_capture_store::tests::fixture(3);
+        let (directory, db_path, conn) = crate::develop_capture_store::tests::fixture(2);
         let StationRunPlan { capture, binding, .. } = plc_run_plan();
         let run_id = new_uuid().unwrap();
         let mut writer = DevelopRunWriter::prepare(
@@ -3037,7 +3041,10 @@ pub(crate) mod tests {
             None,
         )
         .unwrap();
+        assert_eq!(crate::develop_run_history::schema_version(&conn).unwrap(), 3);
         let identity = writer.identity().clone();
+        assert_eq!(identity.sample_format, "IEEE_FLOAT32LE");
+        assert_eq!(identity.header_bytes, 58);
         writer.bind_window(0).unwrap();
         let samples = [0.5, -0.5].repeat(identity.expected_frames as usize).into();
         writer
@@ -3076,8 +3083,9 @@ pub(crate) mod tests {
         }
         let (info, digest) = validate_wav_and_hash(&mut reader, 48_000).unwrap();
         assert_eq!((info.channels, info.frames), (2, identity.expected_frames));
-        let pcm = [0x00, 0x40, 0x00, 0xc0].repeat(info.frames as usize);
-        assert_eq!(digest, <[u8; 32]>::from(Sha256::digest(pcm)));
+        assert_eq!((info.encoding, info.bits_per_sample), (WavEncoding::IeeeFloat, 32));
+        let frame: Vec<_> = [0.5f32, -0.5].into_iter().flat_map(f32::to_le_bytes).collect();
+        assert_eq!(digest, <[u8; 32]>::from(Sha256::digest(frame.repeat(info.frames as usize))));
         let mut wav = WavStream::open(reader).unwrap();
         assert_eq!((wav.info().channels, wav.info().frames), (2, info.frames));
         let mut decoded = [0.0; 2];
@@ -3086,6 +3094,7 @@ pub(crate) mod tests {
         let registered = AnalysisStore::new(&db_path)
             .registered_audio(&run_id, &identity.audio_id)
             .unwrap();
+        assert_eq!(registered.container_format(), "WAV_IEEE_FLOAT");
         assert_eq!(registered.byte_size, bytes.len() as u64);
         assert!(open_analysis_capture(&db_path, &registered, || false).is_ok());
     }

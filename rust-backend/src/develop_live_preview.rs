@@ -106,12 +106,18 @@ impl Setup {
         let loudness_frames = loudness_window_frames(plan.spec.sample_rate);
         let mut lanes = Vec::new();
         lanes.try_reserve_exact(plan.physical_columns.len()).map_err(|_| "memory")?;
+        use jingchen_backend::develop_analysis_inputs::{managed_correction_pa_per_v, voltage_correction_pa_per_v};
+        let gain_from_db = if plan.hardware.calibration.version == 2 {
+            voltage_correction_pa_per_v
+        } else {
+            managed_correction_pa_per_v
+        };
         for &source in &plan.physical_columns {
             let row = rows.and_then(|rows| rows.iter().find(|row| row["channel_index"].as_u64() == Some(u64::from(source))));
             let gain = plan.hardware.calibration.channels.get(usize::from(source))
                 .filter(|channel| channel.channel_index == source && channel.trusted)
                 .and_then(|channel| channel.correction_db)
-                .and_then(jingchen_backend::develop_analysis_inputs::managed_correction_pa_per_v);
+                .and_then(gain_from_db);
             let weighting = row.and_then(|row| match row["spl_weighting"].as_str() {
                 Some("A") => Some("A"), Some("C") => Some("C"), Some("Z") => Some("Z"), _ => None,
             });
@@ -1581,6 +1587,24 @@ mod tests {
         assert_eq!(b["snapshot"]["start_frame"], "9000");
         assert!((a["snapshot"]["channels"][0]["spl"]["level_db"].as_f64().unwrap() - 94.0).abs() < 1e-8);
         assert!((b["snapshot"]["channels"][0]["spl"]["level_db"].as_f64().unwrap() - (94.0 - 20.0 * 2.0_f64.log10())).abs() < 1e-8);
+    }
+
+    #[test]
+    fn v2_preview_uses_extended_calibration_and_preserves_voltage_peaks() {
+        let mut plan = loudness_plan();
+        plan.hardware.calibration.channels[1].correction_db = Some(520.0);
+        plan.hardware.calibration.version = 1;
+        assert!(Setup::from_plan(&plan, 73, 1000).unwrap().lanes[0].spl.as_ref().unwrap().is_err());
+        plan.hardware.calibration.version = 2;
+        let setup = Setup::from_plan(&plan, 73, 1000).unwrap();
+        let gain = setup.lanes[0].spl.as_ref().unwrap().as_ref().ok().unwrap().gain_pa_per_unit;
+        assert_eq!(gain, jingchen_backend::develop_analysis_inputs::voltage_correction_pa_per_v(520.0).unwrap());
+        let mut rolling = Rolling::new(&setup).unwrap();
+        let packet = Packet { start:1000, frames:2, samples:Arc::from([3.0, 0.0, -2.5, 0.0]), at: Instant::now() };
+        assert!(rolling.push(&packet, true, None));
+        let snapshot = rolling.snapshot(1, 0).unwrap();
+        assert_eq!(snapshot.channels[0].waveform[0].max, 3.0);
+        assert_eq!(snapshot.channels[0].waveform[1].min, -2.5);
     }
 
     #[test]

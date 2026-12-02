@@ -12,7 +12,7 @@ use std::time::{Duration, SystemTime};
 
 use jingchen_backend::anchored_wav::AnchoredDirectory;
 use jingchen_backend::config_id_history::ConfigIdHistory;
-use jingchen_backend::develop_analysis_inputs::managed_correction_pa_per_v;
+use jingchen_backend::develop_analysis_inputs::{managed_correction_pa_per_v, voltage_correction_pa_per_v};
 use jingchen_backend::playback_wav::{Container, Encoding, WavInfo, WavStream};
 use jingchen_backend::record_analysis::imported::{
     resolve_import_window, ChannelAssignment, ImportRequest, ImportedSource,
@@ -37,7 +37,8 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_SHARE_WRITE, FILE_STANDARD_INFO,
 };
 
-use crate::develop_managed_inputs::read_by_hardware_id;
+use crate::develop_channel_workbench::Sidecars;
+use crate::develop_managed_inputs::{read_by_hardware_id, read_inventory};
 use crate::develop_run_history::{open_read_only, schema_version};
 use crate::develop_run_judgment::develop_uuid;
 
@@ -82,6 +83,7 @@ pub(crate) struct FrozenImport {
     warnings: Vec<String>,
 }
 
+#[cfg(test)]
 pub(crate) fn freeze(
     tx: &Transaction<'_>,
     data_dir: &Path,
@@ -92,6 +94,21 @@ pub(crate) fn freeze(
     wav_calibration: &WavCalibrationScan,
     canceled: &impl Fn() -> bool,
 ) -> Result<FrozenImport> {
+    freeze_with_sidecars(tx, crate::develop_channel_workbench::lock(data_dir)?, config_id,
+        expected_generation, info, request, wav_calibration, canceled)
+}
+
+pub(crate) fn freeze_with_sidecars(
+    tx: &Transaction<'_>,
+    sidecars: Sidecars<'_>,
+    config_id: i64,
+    expected_generation: Option<&str>,
+    info: WavInfo,
+    request: &ImportRequest,
+    wav_calibration: &WavCalibrationScan,
+    canceled: &impl Fn() -> bool,
+) -> Result<FrozenImport> {
+    let data_dir = sidecars.data;
     media_format(info)?;
     let generation = ConfigIdHistory::read(tx)
         .map_err(storage)?
@@ -130,12 +147,14 @@ pub(crate) fn freeze(
     let mut warnings = notices.into_iter().map(|warning| warning.message).collect();
     let calibration = freeze_calibration(
         tx,
+        &sidecars,
         config["input_hardware_device_id"].as_i64(),
         &mapping_pairs,
         wav_calibration,
         request.use_calibration,
         &mut warnings,
     )?;
+    drop(sidecars);
     let ai_binding = &raw["ai_binding"];
     let ai_enabled = if mapping_pairs.is_empty() || ai_binding.is_null() {
         false
@@ -270,6 +289,7 @@ fn import_mapping(
 
 fn freeze_calibration(
     tx: &Transaction<'_>,
+    files: &Sidecars<'_>,
     hardware_id: Option<i64>,
     mapping_pairs: &[(u16, u16)],
     wav_calibration: &WavCalibrationScan,
@@ -279,6 +299,7 @@ fn freeze_calibration(
     // The resolver calls this only for missing overrides. Cache the lookup,
     // including a missing row, across all channels that need DB fallback.
     let mut asset = None;
+    let mut ranges = None;
     let resolved = resolve_imported_wav_calibration(wav_calibration, mapping_pairs, enabled, |index| {
         if asset.is_none() {
             asset = Some(
@@ -289,13 +310,21 @@ fn freeze_calibration(
                     .flatten(),
             );
         }
-        let gain = asset
-            .as_ref()
-            .and_then(Option::as_ref)
-            .and_then(|asset| asset.calibration.channels.get(usize::from(index)))
-            .filter(|entry| entry.channel_index == index && entry.trusted)
-            .and_then(|entry| entry.correction_db)
-            .and_then(managed_correction_pa_per_v);
+        let Some(asset) = asset.as_ref().and_then(Option::as_ref) else { return Ok(None); };
+        let Some(db) = asset.calibration.channels.get(usize::from(index))
+            .filter(|entry| entry.trusted).and_then(|entry| entry.correction_db)
+        else { return Ok(None); };
+        let gain = if asset.calibration.version == 1 {
+            managed_correction_pa_per_v(db)
+        } else {
+            if ranges.is_none() {
+                ranges = Some(files.reconcile(&read_inventory(tx)?)?);
+            }
+            match ranges.as_ref().unwrap().legacy_import_correction(asset.hardware_id, index) {
+                Some(legacy_db) => managed_correction_pa_per_v(legacy_db),
+                None => voltage_correction_pa_per_v(db),
+            }
+        };
         Ok::<_, Error>(gain.map(|gain| json!({"deviation_value":gain})))
     })?;
     warnings.extend(resolved.uncalibrated_config_channels.iter().map(|&index| {
@@ -1091,6 +1120,45 @@ mod tests {
             .pragma_update(None, "user_version", version)
             .unwrap();
         (config, db)
+    }
+
+    #[test]
+    fn untagged_fallback_is_bit_identical_after_migration_and_range_edit() {
+        use crate::{develop_channel_workbench, develop_managed_input_write::{self, SaveCalibration}};
+        let dir = tempfile::tempdir().unwrap();
+        let (conn, _) = databases(dir.path(), 2);
+        let path = dir.path().join("settings.db");
+        conn.execute_batch("CREATE TABLE managed_audio_input_table(hardware_id, alias, hardware_revision,
+            stable_backend_uid, descriptor_device_name, descriptor_hostapi_name, descriptor_sample_rate_hz,
+            descriptor_input_channels, calibration_revision, calibration_json, updated_time);").unwrap();
+        let legacy = r#"{"version":1,"channels":[{"channel_index":0,"trusted":true,"channel_calibration_revision":3,"correction_db":87.9588,"standard_spl":94.0}]}"#;
+        conn.execute("INSERT INTO managed_audio_input_table VALUES(1,'USB',4,NULL,'USB','ASIO',48000,1,3,?1,NULL)", [legacy]).unwrap();
+        let freeze = || {
+            let files = develop_channel_workbench::lock(dir.path()).unwrap();
+            let tx = conn.unchecked_transaction().unwrap();
+            freeze_calibration(&tx, &files, Some(1), &[(0, 0)], &Ok(None), true, &mut Vec::new())
+                .unwrap()["In1"]["deviation_value"].as_f64().unwrap().to_bits()
+        };
+        let before = freeze();
+        {
+            let files = develop_channel_workbench::lock(dir.path()).unwrap();
+            files.save_workbench(&conn, &json!({"version":1,"known_hardware_ids":[],"rows":[{
+                "hardware_id":"1","physical_channel":1,"full_scale_v_peak":0.5
+            }]})).unwrap();
+            files.ensure_v2_migrated(&path).unwrap();
+        }
+        assert_eq!(freeze(), before);
+        let mut edit = SaveCalibration { hardware_id: 1, expected_hardware_revision: 4,
+            expected_calibration_revision: 3, channel_index: 0, trusted: false, correction_db: None,
+            standard_spl: None, dyblue_full_scale_v_peak: None, full_scale_v_peak: Some(2.5), range_only: true };
+        develop_managed_input_write::save_manual_calibration(&path, dir.path(), &edit).unwrap();
+        assert_eq!(freeze(), before);
+        edit.range_only = false;
+        edit.trusted = true;
+        edit.correction_db = Some(120.0);
+        edit.full_scale_v_peak = None;
+        develop_managed_input_write::save_manual_calibration(&path, dir.path(), &edit).unwrap();
+        assert_eq!(freeze(), voltage_correction_pa_per_v(120.0).unwrap().to_bits());
     }
 
     fn make_wav(path: &Path, float: bool) -> Vec<u8> {

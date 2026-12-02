@@ -654,6 +654,22 @@ mod tests {
     }
 
     #[test]
+    fn monitor_maps_volts_to_digital_full_scale_after_gain() {
+        let (mut sender, receiver, _) = crate::capture_worker::live_monitor_channel_with_options(
+            1000, 1, 0, 20.0 * 2.0_f64.log10(), 1500, 120, 0,
+        ).unwrap();
+        let mut slot = MonitorCallbackSlot::new(MonitorSessionHandle::default(), (1, receiver), 1000, 2);
+        // Leave a tail so the test block is not attenuated by the EOF ramp.
+        let mut samples = [0.0; 128];
+        samples[..6].copy_from_slice(&[0.125, 3.0, -3.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY]);
+        sender.publish(0, Instant::now(), &samples);
+        sender.finish_gracefully();
+        let mut output = [9.0; 12];
+        slot.fill(&mut output);
+        assert_eq!(output, [0.25, 0.25, 1.0, 1.0, -1.0, -1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+    }
+
+    #[test]
     fn audible_station_keeps_playing_until_ten_ms_crossfade() {
         let (mut a, rx_a, _) = station();
         let (mut b, rx_b, _) = station();

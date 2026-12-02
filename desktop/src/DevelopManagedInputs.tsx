@@ -3,11 +3,9 @@ import { errorMessage, invokeManagedHardware, isAmbiguousWriteError } from './ba
 import { DyblueEndpointsModal } from './DyblueEndpointsModal';
 import {
   DEFAULT_CARD_V_PEAK,
-  DEFAULT_SENSITIVITY_MV_PA,
   cleanNumericText,
   correctionDbFromPhysical,
   sanitizeDeviceText,
-  sensitivityMvPaFromCorrectionDb,
 } from './audioReadings';
 import { AudioCalibrationModal } from './AudioCalibrationModal';
 import {
@@ -25,8 +23,12 @@ import {
   DYBLUE_RANGE_OPTIONS_V,
   WORKBENCH_STORAGE_KEY,
   authoritativeRangeVForAssetChannel,
+  calibrationBadgeClass,
+  calibrationForMapping,
+  channelSensitivityForRow,
   dyblueRangeLabel,
   exactNumber,
+  hasTrustedCalibration,
   maxChannelsFor,
   newChannelRow,
   parseWorkbenchDocument,
@@ -72,7 +74,8 @@ function validateWorkbench(raw: unknown): WorkbenchDocument {
       && (row.hardware_id === null || exactNumber(row.hardware_id)) && nullableText(row.device_id) && nullableText(row.device_name)
       && typeof row.physical_channel === 'number' && Number.isInteger(row.physical_channel) && row.physical_channel >= 1
       && nullablePositive(row.sample_rate) && nullablePositive(row.full_scale_v_peak) && nullablePositive(row.sensitivity_mv_pa)
-      && (row.calibration_source === null || row.calibration_source === 'manual' || row.calibration_source === 'acoustic_capture')
+      && (row.calibration_source === null || row.calibration_source === 'default'
+        || row.calibration_source === 'manual' || row.calibration_source === 'acoustic_capture')
       && (row.last_calibrated_at_ms === null || Number.isFinite(row.last_calibrated_at_ms)) && typeof row.sensor_notes === 'string')
     || new Set(raw.rows.map(row => row.id)).size !== raw.rows.length) {
     throw Object.assign(new Error('后端返回了无效的通道工作台'), { code: 'INVALID_REPLY' });
@@ -104,11 +107,24 @@ function displayWorkbenchCache(): WorkbenchDocument | null {
   } catch { return null; }
 }
 
-function validAsset(asset: ManagedInput | undefined): asset is ManagedInput {
-  return !!asset && exactNumber(asset.hardware_id) && exactNumber(asset.hardware_revision)
+function validAsset(asset: unknown): asset is ManagedInput {
+  if (!isObject(asset) || !isObject(asset.descriptor) || !isObject(asset.calibration)) return false;
+  const channelCount = asset.descriptor.input_channels;
+  return exactNumber(asset.hardware_id) && exactNumber(asset.hardware_revision)
     && (asset.calibration_revision === '0' || exactNumber(asset.calibration_revision))
-    && typeof asset.alias === 'string' && typeof asset.descriptor?.device_name === 'string'
-    && typeof asset.descriptor.hostapi_name === 'string';
+    && typeof asset.alias === 'string' && typeof asset.descriptor.device_name === 'string'
+    && typeof asset.descriptor.hostapi_name === 'string'
+    && typeof channelCount === 'number' && Number.isInteger(channelCount) && channelCount > 0
+    && Array.isArray(asset.calibration.channels) && asset.calibration.channels.every(ch => isObject(ch)
+      && typeof ch.channel_index === 'number' && Number.isInteger(ch.channel_index) && ch.channel_index >= 0 && ch.channel_index < channelCount
+      && typeof ch.trusted === 'boolean' && (ch.correction_db === null || Number.isFinite(ch.correction_db))
+      && (ch.standard_spl == null || (typeof ch.standard_spl === 'number' && Number.isFinite(ch.standard_spl) && ch.standard_spl > 0)))
+    && [asset.channel_ranges, asset.dyblue_channel_ranges].every(ranges => ranges === undefined
+      || (Array.isArray(ranges) && ranges.every(ch => isObject(ch)
+        && typeof ch.channel_index === 'number' && Number.isInteger(ch.channel_index) && ch.channel_index >= 0 && ch.channel_index < channelCount
+        && typeof ch.full_scale_v_peak === 'number' && Number.isFinite(ch.full_scale_v_peak) && ch.full_scale_v_peak > 0
+        && (ch.workbench_conflict === undefined || typeof ch.workbench_conflict === 'boolean'))
+        && new Set(ranges.map(ch => ch.channel_index)).size === ranges.length));
 }
 
 async function loadInventory(): Promise<ManagedInput[]> {
@@ -435,15 +451,19 @@ export function DevelopManagedInputs({
   }, [canWrite, workbenchSupported, saveWorkbench]);
 
   const writeCalibration = useCallback(async (
-    asset: ManagedInput, channelIndex: number, vPeak: number, trusted: boolean, correctionDb: number | null,
+    asset: ManagedInput, channelIndex: number, vPeak: number,
+    calibration: { trusted: boolean; correction_db: number | null } & (
+      { snapshot_copy: true; standard_spl: number | null } | { snapshot_copy?: never; standard_spl?: never }
+    ) | null,
   ): Promise<ManagedInput> => {
     const { managed_input: updated } = await invokeManagedHardware<{ managed_input: ManagedInput }>('devices.save_managed_calibration', {
       hardware_id: asset.hardware_id,
       expected_hardware_revision: asset.hardware_revision,
       expected_calibration_revision: asset.calibration_revision,
       channel_index: channelIndex,
-      trusted,
-      correction_db: trusted ? correctionDb : null,
+      range_only: calibration === null,
+      ...calibration,
+      full_scale_v_peak: vPeak,
       ...(savedHost(asset.descriptor.hostapi_name) === 'Dyblue' && { dyblue_full_scale_v_peak: vPeak }),
     });
     if (!validAsset(updated) || updated.hardware_id !== asset.hardware_id) throw new Error('校准更新回执与当前设备不一致');
@@ -456,9 +476,9 @@ export function DevelopManagedInputs({
   ) => {
     const correctionDb = correctionDbFromPhysical(vPeak, sensitivityMvPa);
     if (correctionDb == null || correctionDb < -400 || correctionDb > 400) {
-      throw Object.assign(new Error('灵敏度与采集卡量程对应的修正值超出有效范围'), { code: 'INVALID_ARGUMENT' });
+      throw Object.assign(new Error('灵敏度对应的修正值超出有效范围'), { code: 'INVALID_ARGUMENT' });
     }
-    const updated = await writeCalibration(asset, channelIndex, vPeak, true, correctionDb);
+    const updated = await writeCalibration(asset, channelIndex, vPeak, { trusted: true, correction_db: correctionDb });
     const status = await checkBinding(updated);
     const binding = 'result' in status && status.result.state === 'bound' ? status.result.binding : null;
     return { asset: updated, binding };
@@ -630,20 +650,11 @@ export function DevelopManagedInputs({
       }
 
       const channelInfo = asset.calibration?.channels?.find(ch => ch.channel_index === nextPhysicalChannel - 1);
-      const vPeak = authoritativeRangeVForAssetChannel(asset, nextPhysicalChannel - 1, row.full_scale_v_peak ?? undefined);
-      let sensitivityMvPa = row.sensitivity_mv_pa ?? DEFAULT_SENSITIVITY_MV_PA;
-      let calibrationSource = row.calibration_source ?? 'manual';
-
-      if (channelInfo?.trusted && channelInfo.correction_db != null) {
-        const derived = sensitivityMvPaFromCorrectionDb(channelInfo.correction_db, vPeak);
-        if (derived != null) {
-          sensitivityMvPa = derived;
-          calibrationSource = 'manual';
-        }
-      } else {
-        // Persist default 1000 mV/Pa (+ card range) to backend so this channel is calibrated right away
-        asset = (await saveChannelCalibration(asset, nextPhysicalChannel - 1, vPeak, sensitivityMvPa)).asset;
-        calibrationSource = 'manual';
+      const vPeak = createdNew && host !== 'Dyblue' && row.full_scale_v_peak !== null
+        ? row.full_scale_v_peak : authoritativeRangeVForAssetChannel(asset, nextPhysicalChannel - 1, row.full_scale_v_peak ?? undefined);
+      const sensitivity = calibrationForMapping(row, workbench.rows, asset.hardware_id, nextPhysicalChannel, channelInfo);
+      if (!hasTrustedCalibration(channelInfo) && sensitivity.sensitivity_mv_pa !== null) {
+        asset = (await saveChannelCalibration(asset, nextPhysicalChannel - 1, vPeak, sensitivity.sensitivity_mv_pa)).asset;
       }
 
       const finalAsset = asset;
@@ -660,8 +671,7 @@ export function DevelopManagedInputs({
           physical_channel: nextPhysicalChannel,
           sample_rate: finalAsset.descriptor.sample_rate_hz,
           full_scale_v_peak: vPeak,
-          sensitivity_mv_pa: sensitivityMvPa,
-          calibration_source: calibrationSource,
+          ...sensitivity,
         } : item),
       }));
     } catch (error) {
@@ -707,7 +717,9 @@ export function DevelopManagedInputs({
     }));
   }, [canWrite, editsBlocked, workbench, inventory, updateWorkbench, renameAsset]);
 
-  const commitPhysicalValues = useCallback(async (rowId: string, nextVPeak: number, nextSensitivityMvPa: number): Promise<CommitPhysicalValuesResult> => {
+  const commitPhysicalValues = useCallback(async (
+    rowId: string, nextVPeak: number, editedSensitivityMvPa?: number, origin: 'table' | 'settings' = 'table',
+  ): Promise<CommitPhysicalValuesResult> => {
     const prevDoc = verifiedWorkbenchRef.current;
     const row = prevDoc?.rows.find(item => item.id === rowId);
     const fail = (message: string, uncertain = false): CommitPhysicalValuesResult => {
@@ -717,25 +729,30 @@ export function DevelopManagedInputs({
     if (!canWrite || editsBlocked || !prevDoc || !inventory || !row) return fail('当前无法保存通道参数');
     const asset = inventory.find(item => item.hardware_id === row.hardware_id);
     const channelIndex = row.physical_channel - 1;
-    const dyblue = row.protocol === 'Dyblue';
-    if (dyblue && !DYBLUE_RANGE_OPTIONS_V.some(range => range === nextVPeak)) return fail('请选择有效的网口设备量程');
-    const prevChannel = asset?.dyblue_channel_ranges?.find(ch => ch.channel_index === channelIndex)
-      ?? asset?.calibration.channels.find(ch => ch.channel_index === channelIndex);
-    const previousRange = asset ? authoritativeRangeVForAssetChannel(asset, channelIndex, row.full_scale_v_peak ?? undefined) : DEFAULT_CARD_V_PEAK;
+    if (row.protocol === 'Dyblue' && !DYBLUE_RANGE_OPTIONS_V.some(range => range === nextVPeak)) return fail('请选择有效的网口设备量程');
+    const prevChannel = asset?.calibration.channels.find(ch => ch.channel_index === channelIndex);
+    const previousRange = asset ? authoritativeRangeVForAssetChannel(asset, channelIndex, row.full_scale_v_peak ?? undefined)
+      : row.full_scale_v_peak ?? (row.protocol === 'Dyblue' ? DYBLUE_DEFAULT_RANGE_V : DEFAULT_CARD_V_PEAK);
     const matches = (item: ChannelRow) => item.id === row.id || (!!asset && item.hardware_id === asset.hardware_id
       && item.physical_channel === row.physical_channel);
-    const editedAt = Date.now();
+    const calibration = editedSensitivityMvPa !== undefined ? {
+      sensitivity_mv_pa: editedSensitivityMvPa,
+      calibration_source: 'manual' as const,
+      last_calibrated_at_ms: Date.now(),
+    } : origin === 'settings' && asset && !hasTrustedCalibration(prevChannel)
+      ? channelSensitivityForRow(row, prevChannel) : null;
+    if (calibration && calibration.sensitivity_mv_pa === null) return fail('缺少有效灵敏度');
+    if (!calibration && row.full_scale_v_peak === nextVPeak && previousRange === nextVPeak) {
+      if (!asset) return { ok: true, kind: 'workbench_only' };
+      const status = bindings[asset.hardware_id];
+      const binding = status && 'result' in status && status.result.state === 'bound' ? status.result.binding : null;
+      return { ok: true, kind: 'managed', asset, binding };
+    }
     const nextDoc: WorkbenchDocument = {
       ...prevDoc,
-      rows: prevDoc.rows.map(item => matches(item) ? {
-        ...item,
-        full_scale_v_peak: nextVPeak,
-        sensitivity_mv_pa: nextSensitivityMvPa,
-        calibration_source: 'manual',
-        last_calibrated_at_ms: editedAt,
-      } : item),
+      rows: prevDoc.rows.map(item => matches(item) ? { ...item, full_scale_v_peak: nextVPeak, ...calibration } : item),
     };
-    const repairDoc = dyblue && asset && previousRange !== nextVPeak ? {
+    const repairDoc = asset && previousRange !== nextVPeak ? {
       ...prevDoc,
       rows: prevDoc.rows.map(item => matches(item) ? { ...item, full_scale_v_peak: nextVPeak } : item),
     } : null;
@@ -745,10 +762,40 @@ export function DevelopManagedInputs({
       let result: Extract<CommitPhysicalValuesResult, { ok: true }> = { ok: true, kind: 'workbench_only' };
       if (asset) {
         try {
-          const committed = await saveChannelCalibration(asset, channelIndex, nextVPeak, nextSensitivityMvPa);
-          result = { ok: true, kind: 'managed', ...committed };
+          if (calibration?.sensitivity_mv_pa != null) {
+            const committed = await saveChannelCalibration(asset, channelIndex, nextVPeak, calibration.sensitivity_mv_pa);
+            result = { ok: true, kind: 'managed', ...committed };
+          } else {
+            const updated = await writeCalibration(asset, channelIndex, nextVPeak, null);
+            // A range-only save repairs the workbench on the backend. Read it back instead of rewriting it.
+            try {
+              const diskDoc = await loadStoredWorkbenchStrict();
+              adoptVerifiedWorkbench(diskDoc);
+              if (!diskDoc.rows.some(item => item.id === rowId && item.hardware_id === asset.hardware_id
+                && item.physical_channel === row.physical_channel)
+                || diskDoc.rows.some(item => matches(item) && item.full_scale_v_peak !== nextVPeak)) {
+                throw new Error('磁盘量程与保存结果不一致');
+              }
+            } catch (error) {
+              setLoadError('量程变更结果待核对，请重新读取。');
+              return fail(`量程变更结果待核对：${sanitizeDeviceText(errorMessage(error))}`, true);
+            }
+            const status = await checkBinding(updated);
+            const binding = 'result' in status && status.result.state === 'bound' ? status.result.binding : null;
+            return { ok: true, kind: 'managed', asset: updated, binding };
+          }
         } catch (error) {
           const message = sanitizeDeviceText(errorMessage(error));
+          if (!calibration) {
+            const code = isObject(error) ? error.code : undefined;
+            // The range intent can be durable even when its sidecar replay returns a storage error.
+            if (code === 'STORAGE_ERROR' || message.startsWith('量程变更已')
+              || (code !== 'STALE_REVISION' && isAmbiguousWriteError(error))) {
+              setLoadError('量程变更结果待核对，请重新读取。');
+              return fail(`量程变更结果待核对：${message}`, true);
+            }
+            return fail(`保存校准失败：${message}`);
+          }
           if (!isAmbiguousWriteError(error)) return fail(`保存校准失败：${message}`);
           setLoadError('校准写入结果待核对，请重新读取。');
           return fail(`校准写入结果待核对：${message}`, true);
@@ -774,7 +821,8 @@ export function DevelopManagedInputs({
         if (result.kind === 'managed') {
           try {
             const restored = await writeCalibration(result.asset, channelIndex, previousRange,
-              prevChannel?.trusted === true, prevChannel?.correction_db ?? null);
+              { trusted: prevChannel?.trusted === true, correction_db: prevChannel?.correction_db ?? null,
+                snapshot_copy: true, standard_spl: prevChannel?.standard_spl ?? null });
             await checkBinding(restored);
           } catch (rollbackError) {
             setLoadError('校准恢复结果待核对，请重新读取。');
@@ -786,7 +834,7 @@ export function DevelopManagedInputs({
     } finally {
       if (mountedRef.current) setRowBusy(prev => ({ ...prev, [rowId]: false }));
     }
-  }, [canWrite, editsBlocked, inventory, saveChannelCalibration, saveWorkbench, adoptVerifiedWorkbench, writeCalibration, checkBinding]);
+  }, [canWrite, editsBlocked, inventory, bindings, saveChannelCalibration, saveWorkbench, adoptVerifiedWorkbench, writeCalibration, checkBinding]);
 
   const commitCellNumber = useCallback((row: ChannelRow, kind: 'range' | 'sens', raw: string) => {
     const key = `${row.id}:${kind}`;
@@ -804,18 +852,18 @@ export function DevelopManagedInputs({
     const latest = verifiedWorkbenchRef.current?.rows.find(item => item.id === row.id);
     if (!latest) return;
     const prevRange = latest.full_scale_v_peak ?? (latest.protocol === 'Dyblue' ? DYBLUE_DEFAULT_RANGE_V : DEFAULT_CARD_V_PEAK);
-    const prevSens = latest.sensitivity_mv_pa ?? DEFAULT_SENSITIVITY_MV_PA;
     if (kind === 'range') {
-      if (Math.abs(parsed - prevRange) < 1e-12) return;
-      void commitPhysicalValues(row.id, parsed, prevSens);
+      const displayedRange = latest.protocol === 'Dyblue' ? latest.full_scale_v_peak : Number(cleanNumericText(prevRange));
+      if (parsed === displayedRange) return;
+      void commitPhysicalValues(row.id, parsed);
     } else {
-      if (Math.abs(parsed - prevSens) < 1e-12) return;
+      if (parsed === latest.sensitivity_mv_pa || parsed === Number(cleanNumericText(latest.sensitivity_mv_pa))) return;
       void commitPhysicalValues(row.id, prevRange, parsed);
     }
   }, [canWrite, editsBlocked, commitPhysicalValues]);
 
   const changePhysicalChannel = useCallback(async (row: ChannelRow, nextCh: number) => {
-    if (!canWrite || editsBlocked || !inventory || nextCh === row.physical_channel) return;
+    if (!canWrite || editsBlocked || !workbench || !inventory || nextCh === row.physical_channel) return;
     const asset = row.hardware_id ? inventory.find(item => item.hardware_id === row.hardware_id) : undefined;
     if (!asset) {
       updateWorkbench(doc => ({
@@ -826,19 +874,11 @@ export function DevelopManagedInputs({
     }
     const channelData = asset.calibration?.channels?.find(ch => ch.channel_index === nextCh - 1);
     const vPeak = authoritativeRangeVForAssetChannel(asset, nextCh - 1, row.full_scale_v_peak ?? undefined);
-    let nextSens = row.sensitivity_mv_pa ?? DEFAULT_SENSITIVITY_MV_PA;
-    let nextSource = row.calibration_source;
-    if (channelData?.trusted && channelData.correction_db != null) {
-      const derived = sensitivityMvPaFromCorrectionDb(channelData.correction_db, vPeak);
-      if (derived != null) {
-        nextSens = derived;
-        nextSource = 'manual';
-      }
-    } else if (nextSens > 0) {
+    const sensitivity = calibrationForMapping(row, workbench.rows, asset.hardware_id, nextCh, channelData);
+    if (!hasTrustedCalibration(channelData) && sensitivity.sensitivity_mv_pa !== null) {
       setRowBusy(prev => ({ ...prev, [row.id]: true }));
       try {
-        await saveChannelCalibration(asset, nextCh - 1, vPeak, nextSens);
-        nextSource = 'manual';
+        await saveChannelCalibration(asset, nextCh - 1, vPeak, sensitivity.sensitivity_mv_pa);
       } catch (error) {
         if (mountedRef.current) {
           setFeedback({ text: `切换通道校准同步失败：${sanitizeDeviceText(errorMessage(error))}`, error: true });
@@ -854,11 +894,10 @@ export function DevelopManagedInputs({
         ...item,
         physical_channel: nextCh,
         full_scale_v_peak: vPeak,
-        sensitivity_mv_pa: nextSens,
-        calibration_source: nextSource,
+        ...sensitivity,
       } : item),
     }));
-  }, [canWrite, editsBlocked, inventory, saveChannelCalibration, updateWorkbench]);
+  }, [canWrite, editsBlocked, workbench, inventory, saveChannelCalibration, updateWorkbench]);
 
   const changeRowRate = useCallback(async (row: ChannelRow, nextRate: number) => {
     const prevDoc = verifiedWorkbenchRef.current;
@@ -936,11 +975,14 @@ export function DevelopManagedInputs({
       replacement = registered.managed_input;
       adoptAsset(replacement);
       await bindHardwareToEndpoint(replacement, binding.host, endpoint, null);
-      for (const ch of oldAsset.dyblue_channel_ranges ?? oldAsset.calibration.channels) {
+      for (const ch of oldAsset.calibration.channels) {
         if (ch.channel_index >= maxCh) continue;
         const vPeak = authoritativeRangeVForAssetChannel(oldAsset, ch.channel_index);
-        if (!ch.trusted && (binding.host !== 'Dyblue' || vPeak === DYBLUE_DEFAULT_RANGE_V)) continue;
-        replacement = await writeCalibration(replacement, ch.channel_index, vPeak, ch.trusted, ch.correction_db);
+        const defaultRange = binding.host === 'Dyblue' ? DYBLUE_DEFAULT_RANGE_V : DEFAULT_CARD_V_PEAK;
+        if (!ch.trusted && vPeak === defaultRange) continue;
+        replacement = await writeCalibration(replacement, ch.channel_index, vPeak,
+          { trusted: ch.trusted, correction_db: ch.trusted ? ch.correction_db : null,
+            snapshot_copy: true, standard_spl: ch.standard_spl ?? null });
       }
       const replacementRevision = await readBindingRevision(replacement);
       backup = await renameAsset(oldAsset, backupAlias);
@@ -1067,21 +1109,30 @@ export function DevelopManagedInputs({
     }
   }, []);
 
-  const handleAppliedCapture = useCallback(async (rowId: string, candidateMvPa: number) => {
+  const handleAppliedCapture = useCallback(async (rowId: string, candidateMvPa: number, committedAsset: unknown) => {
     const doc = verifiedWorkbenchRef.current;
     const row = doc?.rows.find(item => item.id === rowId);
-    if (!doc || !row) throw new Error('通道行已不存在');
-    await saveWorkbench({
-      ...doc,
-      rows: doc.rows.map(item => item.hardware_id === row.hardware_id && item.physical_channel === row.physical_channel ? {
-        ...item,
-        sensitivity_mv_pa: candidateMvPa,
-        calibration_source: 'acoustic_capture',
-        last_calibrated_at_ms: Date.now(),
-      } : item),
-    });
+    try {
+      if (!doc || !row) throw new Error('通道行已不存在');
+      if (!validAsset(committedAsset) || committedAsset.hardware_id !== row.hardware_id) throw new Error('校准更新回执与当前设备不一致');
+      adoptAsset(committedAsset);
+      const calibratedAt = Date.now();
+      await saveWorkbench({
+        ...doc,
+        rows: doc.rows.map(item => item.hardware_id === row.hardware_id && item.physical_channel === row.physical_channel ? {
+          ...item,
+          sensitivity_mv_pa: candidateMvPa,
+          calibration_source: 'acoustic_capture',
+          last_calibrated_at_ms: calibratedAt,
+        } : item),
+      });
+    } catch (error) {
+      const pendingSync = '校准已写入硬件配置，通道列表保存失败，请重新读取。';
+      if (mountedRef.current) setLoadError(pendingSync);
+      throw new Error(`${pendingSync}${errorMessage(error)}`);
+    }
     await refreshInventoryAndBindings();
-  }, [saveWorkbench, refreshInventoryAndBindings]);
+  }, [adoptAsset, saveWorkbench, refreshInventoryAndBindings]);
 
   const noteRow = workbench?.rows.find(item => item.id === noteRowId) ?? null;
 
@@ -1194,7 +1245,7 @@ export function DevelopManagedInputs({
 
           {hasConflict && (
             <div className="error-banner" role="alert">
-              网口设备量程冲突：磁盘记录与硬件量程不一致，未自动覆盖。请核对量程后再录制。{' '}
+              输入设备量程冲突：磁盘记录与硬件量程不一致，未自动覆盖。请核对量程后再录制。{' '}
               <button type="button" className="secondary compact" disabled={loading || mutating || anyRowBusy || !!calibrationRowId} onClick={onRetry}>重新读取</button>
             </div>
           )}
@@ -1383,7 +1434,6 @@ export function DevelopManagedInputs({
                         <td
                           key="chain-range"
                           data-column="chain-range"
-                          title="链路正弦满量程的 RMS 等效声压级，并非麦克风最大声压级"
                         >
                           {chainRange === null ? '未校准' : `${chainRange.toFixed(2)} dB SPL`}
                         </td>
@@ -1425,14 +1475,10 @@ export function DevelopManagedInputs({
                         <td
                           key="card-range"
                           data-column="card-range"
-                          title="采集卡峰值电压（Vpeak）；正数幅值"
                         >
                           {row.protocol === 'Dyblue' ? (
                             <select aria-label={`${row.name}量程`} value={row.full_scale_v_peak ?? ''} disabled={rowDisabled}
-                              onChange={event => {
-                                const latest = verifiedWorkbenchRef.current?.rows.find(item => item.id === row.id);
-                                if (latest) void commitPhysicalValues(row.id, Number(event.target.value), latest.sensitivity_mv_pa ?? DEFAULT_SENSITIVITY_MV_PA);
-                              }}>
+                              onChange={event => commitCellNumber(row, 'range', event.target.value)}>
                               {!DYBLUE_RANGE_OPTIONS_V.some(range => range === row.full_scale_v_peak) && (
                                 <option value={row.full_scale_v_peak ?? ''} disabled>{row.full_scale_v_peak == null ? '未配置' : dyblueRangeLabel(row.full_scale_v_peak)}</option>
                               )}
@@ -1468,7 +1514,7 @@ export function DevelopManagedInputs({
                       ),
                       calibration: (
                         <td key="calibration" data-column="calibration" className="audio-calibration" title={calStatus}>
-                          <span className={calStatus === '需复核' ? 'audio-warning' : 'audio-muted'}>{calStatus}</span>
+                          <span className={calibrationBadgeClass(calStatus)}>{calStatus}</span>
                           <button
                             type="button"
                             data-calibration-row={row.id}
@@ -1654,7 +1700,7 @@ export function DevelopManagedInputs({
           bindings={bindings}
           initialRowId={calibrationRowId}
           blocked={blocked}
-          canWrite={canWrite}
+          canWrite={canWrite && !loading && !repairDeferred && !loadError}
           captureEnabled={calibrationCaptureEnabled && !hasConflict && !loading && !repairDeferred && !loadError}
           onSavePhysicalParams={commitPhysicalValues}
           onAppliedCapture={handleAppliedCapture}

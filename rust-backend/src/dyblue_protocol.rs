@@ -240,9 +240,8 @@ pub struct ChannelScale {
     pub range_v: f64,
 }
 
-/// Decode analog words, skipping DIN1 on each frame. Return whether any
-/// normalized sample reaches full scale; do not clamp it. On error the caller
-/// must discard the whole scratch block, even if some samples were decoded.
+/// Decode analog words to physical volts, skipping DIN1 on each frame.
+/// Report overload without clamping. Leave the entire output unchanged on error.
 pub fn decode_24bit_frames(
     payload: &[u8],
     scales: &[ChannelScale],
@@ -263,23 +262,26 @@ pub fn decode_24bit_frames(
     {
         return Err(invalid_data("网口设备数据帧长度无效"));
     }
-    let mut clipped = false;
-    for (frame, samples) in payload
-        .chunks_exact(frame_bytes)
-        .zip(output.chunks_exact_mut(scales.len()))
-    {
-        for ((bytes, scale), sample) in frame.chunks_exact(4).zip(scales).zip(samples) {
+    let decoded = payload.chunks_exact(frame_bytes).flat_map(|frame| {
+        frame.chunks_exact(4).zip(scales).map(|(bytes, scale)| {
             let word = i32::from_le_bytes(bytes.try_into().expect("four-byte ADC word"));
             // Discard the high 8 status bits and sign-extend bit 23 (PDF p.26).
             let raw24 = (word << 8) >> 8;
             let volts = f64::from(raw24) * scale.multiplier / scale.divisor;
-            let normalized = (volts / scale.range_v) as f32;
-            if !normalized.is_finite() {
-                return Err(invalid_data("网口设备返回了非有限采样值"));
-            }
-            clipped |= normalized.abs() >= 1.0;
-            *sample = normalized;
+            (volts, scale.range_v)
+        })
+    });
+    let mut clipped = false;
+    for (volts, range) in decoded.clone() {
+        if !(volts as f32).is_finite() {
+            return Err(invalid_data("网口设备返回了非有限采样值"));
         }
+        clipped |= volts.abs() >= range;
+    }
+    // A second pass avoids allocating on the capture path while preserving
+    // the previous output if any conversion overflowed.
+    for (sample, (volts, _)) in output.iter_mut().zip(decoded) {
+        *sample = volts as f32;
     }
     Ok(clipped)
 }
@@ -891,8 +893,24 @@ pub(crate) mod tests {
         let payload: Vec<_> = words.into_iter().flat_map(u32::to_le_bytes).collect();
         let mut output = [0.0; 4];
         assert!(decode_24bit_frames(&payload, &scales, &mut output).unwrap());
-        assert_eq!(output, [0.5, -1.0, 0.25, 0.0]);
+        assert_eq!(output, [1.0, -0.5, 0.5, 0.0]);
         assert!(decode_24bit_frames(&payload[..payload.len() - 1], &scales, &mut output).is_err());
+    }
+
+    #[test]
+    fn dyblue_voltage_is_range_independent_and_overflow_keeps_output_intact() {
+        let payload: Vec<_> = [50_u32, 0, 100, 0].into_iter().flat_map(u32::to_le_bytes).collect();
+        for range_v in [0.1, 0.5, 1.0, 10.0] {
+            let scale = ChannelScale { multiplier: 1.0, divisor: 1000.0, range_v };
+            let mut output = [9.0; 2];
+            assert_eq!(decode_24bit_frames(&payload, &[scale], &mut output).unwrap(), range_v == 0.1);
+            assert_eq!(output, [0.05, 0.1]);
+        }
+        let payload: Vec<_> = [1_u32, 0, 2, 0].into_iter().flat_map(u32::to_le_bytes).collect();
+        let scale = ChannelScale { multiplier: f64::from(f32::MAX), divisor: 1.0, range_v: 10.0 };
+        let mut output = [9.0; 2];
+        assert!(decode_24bit_frames(&payload, &[scale], &mut output).is_err());
+        assert_eq!(output, [9.0; 2]);
     }
 
     #[test]

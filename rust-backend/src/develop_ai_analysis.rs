@@ -1426,7 +1426,11 @@ mod tests {
         tool_params: &str,
         timeout_ms: i64,
     ) -> (PathBuf, Value) {
-        let python = PathBuf::from(std::env::var_os("JINGCHEN_AI_TEST_PYTHON").unwrap());
+        let python = std::env::var_os("JINGCHEN_AI_TEST_PYTHON").map(PathBuf::from).unwrap_or_else(|| {
+            let output = std::process::Command::new("python").args(["-I", "-c", "import sys; print(sys.executable)"]).output().expect("Python is required by the AI fixture");
+            assert!(output.status.success());
+            PathBuf::from(std::str::from_utf8(&output.stdout).unwrap().trim())
+        });
         assert!(python.is_absolute());
         let entrypoint =
             ai_runtime::command_line(&[python.into_os_string(), "-I".into(), "mock.py".into()])
@@ -1472,9 +1476,13 @@ mod tests {
         average_lower: Option<f64>,
         config_id: i64,
     ) -> (AnalysisCaptureInput, InitialAttempt) {
+        native_fixture_with_format(root, toolchain, average_lower, config_id, false, "synthetic")
+    }
+
+    fn native_fixture_with_format(root: &Path, toolchain: Value, average_lower: Option<f64>, config_id: i64, float: bool, sn: &str) -> (AnalysisCaptureInput, InitialAttempt) {
         let run_db = root.join("run_v2.db");
         let db = Connection::open(&run_db).unwrap();
-        db.execute_batch("PRAGMA application_id=1245924688; PRAGMA user_version=2;
+        db.execute_batch("PRAGMA application_id=1245924688; PRAGMA user_version=3;
             CREATE TABLE run (run_id TEXT PRIMARY KEY, ingress_kind TEXT, trigger_source TEXT, state TEXT,
                 causal_revision INTEGER, config_id INTEGER, hardware_id INTEGER, config_snapshot_json TEXT,
                 hardware_snapshot_json TEXT, calibration_snapshot_json TEXT);
@@ -1483,7 +1491,7 @@ mod tests {
                 container_format TEXT, sample_rate_hz INTEGER, channel_count INTEGER, frame_count INTEGER,
                 duration_ms INTEGER, byte_size INTEGER, closed_verified_at TEXT, created_at TEXT);
             CREATE TABLE analysis_attempt (attempt_id TEXT PRIMARY KEY);").unwrap();
-        let mut config = json!({"schema":"analysis-input/v1","workorder":{"sn":"synthetic"},
+        let mut config = json!({"schema":"analysis-input/v1","workorder":{"sn":sn},
             "config":{"config_id":config_id,"config_name":"fixture","input_hardware_device_id":42,
                 "input_device_samplerate":48000,"selected_channels":[7,2],
                 "channels":[{"channel_index":7},{"channel_index":2}]},
@@ -1515,27 +1523,20 @@ mod tests {
             context: json!({"config":config,"hardware":hardware,"binding":binding,
                 "calibration":calibration,"frame_origin":"resident_cursor"}),
         };
-        let mut writer = DevelopAudioWriter::create(root, "TEST0001.WAV", spec, 32 * 1024).unwrap();
-        let identity = writer.identity().clone();
-        writer.activate(&identity).unwrap();
-        writer
-            .bind_window(
-                100,
-                json!({"mode":"resident_cursor","trigger_clock_verified":false}),
-            )
-            .unwrap();
-        writer
-            .append_projected(
-                ProjectedChunk {
-                    source_generation: 42,
-                    first_source_frame: 100,
-                    samples: Arc::from([0.125_f32, -0.25].repeat(960)),
-                },
-                &|| false,
-            )
-            .unwrap();
-        writer.seal_complete().unwrap();
-        drop(writer);
+        let trigger = json!({"mode":"resident_cursor","trigger_clock_verified":false});
+        let samples = [0.125_f32, -0.25].repeat(960);
+        let identity = if float {
+            let mut writer = DevelopAudioWriter::create(root, "TEST0001.WAV", spec, 32 * 1024).unwrap();
+            let identity = writer.identity().clone();
+            writer.activate(&identity).unwrap();
+            writer.bind_window(100, trigger).unwrap();
+            writer.append_projected(ProjectedChunk { source_generation: 42, first_source_frame: 100,
+                samples: Arc::from(samples) }, &|| false).unwrap();
+            writer.seal_complete().unwrap();
+            identity
+        } else {
+            crate::develop_capture_recovery_rpc::tests::legacy_pcm_capture(root, "TEST0001.WAV", spec, 100, trigger, &samples)
+        };
         db.execute(
             "INSERT INTO run VALUES(?1,'CAPTURED','MANUAL','ACTIVE',0,?5,42,?2,?3,?4)",
             params![
@@ -1550,14 +1551,16 @@ mod tests {
         )
         .unwrap();
         db.execute(
-            "INSERT INTO audio VALUES(?1,?2,?3,'CAPTURED_AUDIO',?4,1,?5,'WAV_PCM',
-                48000,2,960,20,3884,'2026-01-01','2026-01-01')",
+            "INSERT INTO audio VALUES(?1,?2,?3,'CAPTURED_AUDIO',?4,1,?5,?6,
+                48000,2,960,20,?7,'2026-01-01','2026-01-01')",
             params![
                 AUDIO,
                 SAVE,
                 RUN,
                 identity.source_identity,
-                identity.logical_wav_path.to_str().unwrap()
+                identity.logical_wav_path.to_str().unwrap(),
+                if float { "WAV_IEEE_FLOAT" } else { "WAV_PCM" },
+                fs::metadata(&identity.logical_wav_path).unwrap().len(),
             ],
         )
         .unwrap();
@@ -1891,6 +1894,29 @@ mod tests {
                 Some(&[0; 32])
             )
             .is_err());
+        }
+    }
+
+    #[test]
+    fn resident_stress_fixture_checks_sealed_payloads_for_both_capture_encodings() {
+        for float in [true, false] {
+            let root = tempfile::tempdir().unwrap();
+            let package = root.path().join("program");
+            fs::create_dir(&package).unwrap();
+            fs::write(package.join("mock.py"), include_bytes!("../../desktop/tests/fixtures/develop-s7-stress-ai.py")).unwrap();
+            let (config_db, recipe) = register_mock(root.path(), &package, ExecutionMode::Resident, "{}", 4000);
+            let (mut source, attempt) = native_fixture_with_format(root.path(), recipe, None, 32, float, "PLC-A-01");
+            let digest = source.verified_pcm_digest(&|| false).unwrap().sha256;
+            let ai_runs = root.path().join("ai_runs");
+            let worker = DevelopAiRunner::default();
+            let result = worker.execute(&config_db, &ai_runs, &mut source, &attempt, Duration::from_secs(10), || false).unwrap();
+            assert!(worker.shutdown());
+            assert!(result.matches_attempt(&attempt));
+            let choice: Value = serde_json::from_slice(&fs::read(ai_runs.join(ATTEMPT).join("artifacts").join("choice.json")).unwrap()).unwrap();
+            assert_eq!(choice["pcm16_sha256"], hex_digest(&digest));
+            assert_eq!(choice["frames"], 960);
+            assert_eq!(choice["window_start_frame"], 240);
+            assert_eq!(choice["window_end_frame_exclusive"], 720);
         }
     }
 

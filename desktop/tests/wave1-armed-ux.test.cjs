@@ -909,6 +909,31 @@ test('archive keeps queries, paging, selection and export usable', async () => {
   });
 });
 
+test('archive exports native Float32 and PCM16 while excluding imported Float32', async () => {
+  for (const [format, imported] of [['WAV_PCM', false], ['WAV_IEEE_FLOAT', false], ['WAV_IEEE_FLOAT', true]]) {
+    const entry = row(1);
+    entry.audio.container_format = format;
+    if (imported) {
+      entry.ingress_kind = 'IMPORTED';
+      entry.audio.source_kind = 'IMPORTED_SOURCE';
+    }
+    const exports = [];
+    await mount(archive(), {
+      invoke: async method => {
+        assert.equal(method, 'runs.archive');
+        return { available: true, entries: [entry], next_cursor: null };
+      },
+      exportDevelopRunAudio: async request => { exports.push(request); return ok({ cancelled: false }); },
+    }, async doc => {
+      await click(control(doc, '选当前页'));
+      const exportButton = control(doc, '导出');
+      assert.equal(exportButton.disabled, imported, format);
+      if (!imported) await click(exportButton);
+      assert.deepEqual(exports, imported ? [] : [{ run_id: entry.run_id, audio_id: entry.audio.audio_id }]);
+    });
+  }
+});
+
 test('history review stays usable during capture but pauses playback', async () => {
   const fixture = require('./fixtures/develop-historical-dashboard.json');
   let rows = [1, 2].map(index => ({ ...row(index), config_id: fixture.config_id, causal_revision: fixture.causal_revision,
