@@ -1101,10 +1101,32 @@ fn develop_channel_workbench_range_preflights_the_repaired_document_before_stagi
     old["rows"][0]["notes"] = json!("x".repeat("kept".len() + (256 * 1024 - size)));
     assert_eq!(serde_json::to_vec(&old).unwrap().len(), 256 * 1024);
     rpc.ok("devices.channel_workbench_save", old.clone());
-    rpc.error("devices.save_managed_calibration", json!({"hardware_id":"1",
+    let request = json!({"hardware_id":"1",
         "expected_hardware_revision":"1","expected_calibration_revision":"0",
-        "channel_index":0,"range_only":true,"full_scale_v_peak":2.625}), "WORKBENCH_INVALID");
-    assert!(!fixture.data_dir.join(RANGE_FILE).exists());
+        "channel_index":0,"range_only":true,"full_scale_v_peak":2.625});
+    rpc.error("devices.save_managed_calibration", request.clone(), "WORKBENCH_INVALID");
+    let range_path = fixture.data_dir.join(RANGE_FILE);
+    assert!(!range_path.exists());
+    assert_eq!(rpc.ok("devices.channel_workbench_get", json!({})), old);
+
+    // Materialize a valid initial range record without growing the workbench.
+    let mut initial = request.clone();
+    initial["full_scale_v_peak"] = json!(1.0);
+    rpc.ok("devices.save_managed_calibration", initial);
+    let original_range_doc = std::fs::read(&range_path).unwrap();
+    let stored_calibration = || -> (i64, i64, String, String) {
+        conn.query_row("SELECT hardware_revision, calibration_revision, calibration_json, updated_time
+                        FROM managed_audio_input_table WHERE hardware_id=1", [], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        }).unwrap()
+    };
+    let before = stored_calibration();
+    let mut combined = request;
+    combined["range_only"] = json!(false);
+    combined["correction_db"] = json!(120.0);
+    rpc.error("devices.save_managed_calibration", combined, "WORKBENCH_INVALID");
+    assert_eq!(stored_calibration(), before);
+    assert_eq!(std::fs::read(range_path).unwrap(), original_range_doc);
     assert_eq!(rpc.ok("devices.channel_workbench_get", json!({})), old);
 }
 

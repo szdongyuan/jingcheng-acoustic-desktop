@@ -503,28 +503,42 @@ impl RangeState {
         range_v: Option<f64>,
         binding_sync: Option<BindingSync>,
     ) -> Result<bool, RpcError> {
-        if !asset.is_dyblue()
-            && range_v.is_none()
-            && !self.ranges.assets.contains_key(&asset.hardware_id)
-        {
+        let id = asset.hardware_id;
+        let index = usize::from(target.channel_index);
+        let stored = self.ranges.assets.get(&id);
+        if !asset.is_dyblue() && range_v.is_none() && stored.is_none() {
             return Ok(false);
         }
-        if !self.ranges.assets.contains_key(&asset.hardware_id) {
-            let ranges = self.resolve_channel_ranges(asset)?;
+        let range_only = asset.calibration.version == CALIBRATION_VERSION
+            && asset.calibration.channels[index].channel_calibration_revision
+                == target.channel_calibration_revision;
+        let (previous, resolved) = match stored {
+            Some(entry) if !range_only => (entry.channels[index].full_scale_v_peak, None),
+            _ => {
+                let ranges = self.resolve_channel_ranges(asset)?;
+                (ranges[index], Some(ranges))
+            }
+        };
+        let range = range_v.unwrap_or(previous);
+        if range != previous || range_only {
+            // Validate the exact repair replay would make before recording the intent.
+            let mut candidate = self.workbench.clone();
+            if repair_workbench_range(
+                &mut candidate,
+                id,
+                target.channel_index,
+                previous,
+                range,
+                range_only,
+            ) {
+                validate_workbench_write(&candidate)?;
+            }
+        }
+        if let Some(ranges) = resolved {
             self.materialize(asset, &ranges);
         }
-        let channel = &mut self
-            .ranges
-            .assets
-            .get_mut(&asset.hardware_id)
-            .unwrap()
-            .channels[usize::from(target.channel_index)];
-        channel.stage(
-            target,
-            range_v.unwrap_or(channel.full_scale_v_peak),
-            asset.calibration.version,
-            binding_sync,
-        );
+        let channel = &mut self.ranges.assets.get_mut(&id).unwrap().channels[index];
+        channel.stage(target, range, asset.calibration.version, binding_sync);
         files.persist(&self.ranges, "range_stage")?;
         Ok(true)
     }
@@ -566,27 +580,6 @@ impl RangeState {
             channel.pending_update = None;
         }
         files.persist(&self.ranges, "range_promote")
-    }
-
-    pub(crate) fn preflight_range_only(
-        &self,
-        asset: &ManagedInputAsset,
-        index: u16,
-        range: f64,
-    ) -> Result<(), RpcError> {
-        let previous = self.resolve_channel_ranges(asset)?[usize::from(index)];
-        let mut candidate = self.workbench.clone();
-        if repair_workbench_range(
-            &mut candidate,
-            asset.hardware_id,
-            index,
-            previous,
-            range,
-            true,
-        ) {
-            validate_workbench_write(&candidate)?;
-        }
-        Ok(())
     }
 
     pub(crate) fn enriched_ranges(&self, asset: &ManagedInputAsset) -> Result<Value, RpcError> {

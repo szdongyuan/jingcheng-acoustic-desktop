@@ -370,7 +370,6 @@ pub(crate) fn save_manual_calibration(
             let range = range.expect("validated range-only request");
             let assets = read_inventory(tx)?;
             let mut state = files.reconcile(&assets)?;
-            state.preflight_range_only(&asset, channel.channel_index, range)?;
             let in_use = managed_input_in_use(tx, asset.hardware_id)?;
             state.stage(&files, &asset, channel, Some(range), None)?;
             let repaired = files.reconcile(&assets).map_err(|(code, detail)| {
