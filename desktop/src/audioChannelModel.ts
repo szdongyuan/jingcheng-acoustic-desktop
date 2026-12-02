@@ -237,7 +237,10 @@ export function channelSensitivityForRow(
   if (hasTrustedCalibration(channel)) {
     const source = channel.standard_spl != null ? 'acoustic_capture' : 'manual';
     if (row && agreesWithCorrection(row.sensitivity_mv_pa, channel.correction_db)) {
-      return { calibration_source: row.calibration_source ?? source, sensitivity_mv_pa: row.sensitivity_mv_pa };
+      return {
+        calibration_source: source === 'manual' && row.calibration_source === 'default' ? 'default' : source,
+        sensitivity_mv_pa: row.sensitivity_mv_pa,
+      };
     }
     return { calibration_source: source, sensitivity_mv_pa: sensitivityMvPaFromCorrectionDb(channel.correction_db) };
   }

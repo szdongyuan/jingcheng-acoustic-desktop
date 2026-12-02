@@ -555,7 +555,7 @@ for (const [host, source, sensitivity, label] of [
   ['Wasapi', 'manual', 1000, '手动参数'],
   ['Asio', 'acoustic_capture', 500.123456789123, '录音校准'],
 ]) test(`${host} reconciles generic ranges and preserves exact ${source} calibration on table and modal range edits`, async () => {
-  const saved = { ...channel(0, 0.5, sensitivity), standard_spl: 94 };
+  const saved = { ...channel(0, 0.5, sensitivity), ...(source === 'acoustic_capture' && { standard_spl: 94 }) };
   if (source !== 'default') saved.correction_db += 0.003456789;
   const input = asset({ host, channels: [saved, channel(1, 10)] });
   if (host === 'Dyblue') input.dyblue_channel_ranges = [channel(0, 10, sensitivity), channel(1)];
@@ -731,7 +731,7 @@ for (const code of ['INVALID_ARGUMENT', 'STALE_REVISION', 'WORKBENCH_INVALID']) 
 
 for (const code of ['STORAGE_ERROR', 'STORAGE_UNAVAILABLE']) test(`a committed range with ${code} remains blocked until inventory replays it`, async () => {
   const original = asset({ channels: [{ ...channel(0, 10, 1000), standard_spl: 94 }, channel(1)] });
-  const s = store({ inputs: [original] });
+  const s = store({ inputs: [original], disk: workbench([row('主麦', '5', { calibration_source: 'acoustic_capture' })]) });
   let replay;
   s.overrides[rpc.save_managed_calibration] = (p, normal) => {
     replay = normal;
@@ -753,8 +753,15 @@ for (const code of ['STORAGE_ERROR', 'STORAGE_UNAVAILABLE']) test(`a committed r
   });
 });
 
-test('acoustic apply stays locked on failed workbench sync and a reread recovers the committed sensitivity and badge', async () => {
-  const s = store();
+for (const [initialCalibration, sensitivity, source, initialBadge, lockedBadge] of [
+  ['uncalibrated', 1000, 'manual', '需复核', '手动参数'],
+  ['matching default', 50, 'default', '默认参数', '默认参数'],
+  ['matching manual', 50, 'manual', '手动参数', '手动参数'],
+]) test(`acoustic apply stays locked on failed workbench sync and a reread recovers sensitivity and badge (${initialCalibration})`, async () => {
+  const s = store({
+    inputs: [asset({ channels: [channel(0, 10, initialCalibration === 'uncalibrated' ? null : sensitivity), channel(1)] })],
+    disk: workbench([row('主麦', '5', { sensitivity_mv_pa: sensitivity, calibration_source: source })]),
+  });
   let started;
   s.overrides[rpc.calibration_start] = p => { started = p; return ok(captureSnapshot(p, 'measured', { correction_db: 120 })); };
   s.overrides[rpc.calibration_apply] = () => {
@@ -767,13 +774,14 @@ test('acoustic apply stays locked on failed workbench sync and a reread recovers
   };
   s.overrides[rpc.channel_workbench_save] = () => scanRejection('STORAGE_ERROR', 'CPAL 磁盘写入失败');
   await mount(s, async (doc, show) => {
-    assert.equal(tableBadge(doc).textContent, '需复核');
+    assert.equal(tableBadge(doc).textContent, initialBadge);
     await click(field(doc, '主麦校准'));
     await click(button(modal(doc), '重新校准'));
     await click(button(modal(doc), '应用校准'));
-    assert.equal(s.disk.rows[0].sensitivity_mv_pa, 1000);
+    assert.equal(s.disk.rows[0].sensitivity_mv_pa, sensitivity);
+    assert.equal(s.disk.rows[0].calibration_source, source);
     assert.equal(s.assets.get('5').calibration.channels[0].correction_db, 120);
-    assert.equal(tableBadge(doc).textContent, '手动参数', 'the committed trusted asset is adopted while the old row remains locked');
+    assert.equal(tableBadge(doc).textContent, lockedBadge, 'the committed trusted asset is adopted while the old row remains locked');
     assert.match(doc.body.textContent, /校准已写入硬件配置，通道列表保存失败，请重新读取/);
     assert.doesNotMatch(doc.querySelector('[role="alertdialog"]').textContent, /CPAL/i);
     assert.equal(field(doc, '主麦灵敏度').disabled, true);
@@ -788,6 +796,7 @@ test('acoustic apply stays locked on failed workbench sync and a reread recovers
     assert.equal(field(doc, '主麦灵敏度').value, '50');
     assert.equal(field(doc, '主麦灵敏度').disabled, false);
     assert.ok(Math.abs(correction(s.disk.rows[0].sensitivity_mv_pa) - 120) < 1e-10);
+    if (sensitivity === 50) assert.equal(s.disk.rows[0].sensitivity_mv_pa, 50, 'preserve the exact matching value');
     assert.equal(s.disk.rows[0].calibration_source, 'acoustic_capture');
     assert.equal(tableBadge(doc).textContent, '录音校准');
     await click(field(doc, '主麦校准'));
@@ -797,9 +806,24 @@ test('acoustic apply stays locked on failed workbench sync and a reread recovers
   });
 });
 
+test('reread downgrades the acoustic badge when a manual save clears standard SPL without changing sensitivity', async () => {
+  const saved = { ...channel(0, 10, 50), standard_spl: 94 };
+  const s = store({ inputs: [asset({ channels: [saved, channel(1)] })],
+    disk: workbench([row('主麦', '5', { sensitivity_mv_pa: 50, calibration_source: 'acoustic_capture' })]) });
+  await mount(s, async (doc, show) => {
+    assert.equal(tableBadge(doc).textContent, '录音校准');
+    delete s.assets.get('5').calibration.channels[0].standard_spl;
+    await show({ refresh: 1 });
+    assert.equal(tableBadge(doc).textContent, '手动参数');
+    assert.equal(s.disk.rows[0].sensitivity_mv_pa, 50);
+    assert.equal(s.disk.rows[0].calibration_source, 'manual');
+    assert.equal(s.count(rpc.save_managed_calibration), 0);
+  });
+});
+
 test('confirming a rounded sensitivity display does not overwrite the saved calibration', async () => {
   const sensitivity = 500.123456789123;
-  const s = store({ inputs: [asset({ channels: [channel(0, 10, sensitivity), channel(1)] })],
+  const s = store({ inputs: [asset({ channels: [{ ...channel(0, 10, sensitivity), standard_spl: 94 }, channel(1)] })],
     disk: workbench([row('主麦', '5', { sensitivity_mv_pa: sensitivity, calibration_source: 'acoustic_capture' })]) });
   await mount(s, async doc => {
     const input = field(doc, '主麦灵敏度');
