@@ -1152,7 +1152,7 @@ fn dyblue_voltage_e2e_save_optional_standard_spl() {
     let initial = r#"{"version":2,"channels":[{"channel_index":0,"trusted":false,"channel_calibration_revision":0,"correction_db":null}]}"#;
     conn.execute("INSERT INTO managed_audio_input_table VALUES (1,'Input',1,NULL,'USB','Windows WASAPI',48000,1,0,?1,'now','now')", [initial]).unwrap();
     let get = |rpc: &mut RpcHarness| rpc.ok("devices.managed_inputs", json!({}))["inputs"][0].clone();
-    let mut request = json!({"hardware_id":"1","channel_index":0,"trusted":true,"correction_db":120.0});
+    let mut request = json!({"hardware_id":"1","channel_index":0,"trusted":true,"correction_db":120.0,"snapshot_copy":true});
     for clear in [None, Some(Value::Null)] {
         let asset = get(&mut rpc);
         request["expected_hardware_revision"] = asset["hardware_revision"].clone();
@@ -1172,9 +1172,81 @@ fn dyblue_voltage_e2e_save_optional_standard_spl() {
             Some(null) => request["standard_spl"] = null,
             None => { request.as_object_mut().unwrap().remove("standard_spl"); }
         }
-        rpc.ok("devices.save_managed_calibration", request.clone());
+        let mut manual = request.clone();
+        manual.as_object_mut().unwrap().remove("snapshot_copy");
+        rpc.ok("devices.save_managed_calibration", manual);
         assert!(get(&mut rpc)["calibration"]["channels"][0]["standard_spl"].is_null());
     }
+}
+
+#[test]
+fn managed_calibration_snapshot_copy_and_rollback_preserve_migrated_extreme() {
+    const METHOD: &str = "devices.save_managed_calibration";
+    let fixture = Fixture::new(true);
+    let conn = Connection::open(&fixture.db_path).unwrap();
+    let legacy = r#"{"version":1,"channels":[{"channel_index":0,"trusted":true,"channel_calibration_revision":3,"correction_db":400.0,"standard_spl":94.0}]}"#;
+    let empty = r#"{"version":2,"channels":[{"channel_index":0,"trusted":false,"channel_calibration_revision":0,"correction_db":null}]}"#;
+    conn.execute("INSERT INTO managed_audio_input_table VALUES (1,'original',4,NULL,'USB','Windows WASAPI',48000,1,3,?1,'now','now'), (2,'replacement',1,NULL,'USB','Windows WASAPI',51200,1,0,?2,'now','now')", [legacy, empty]).unwrap();
+    std::fs::write(fixture.data_dir.join("develop_channel_workbench.json"), workbench(&json!({"hardware_id":"1"}), &[1e-6]).to_string()).unwrap();
+    let mut rpc = fixture.rpc();
+    let get = |rpc: &mut RpcHarness, id: &str| rpc.ok("devices.managed_inputs", json!({}))["inputs"]
+        .as_array().unwrap().iter().find(|asset| asset["hardware_id"] == id).unwrap().clone();
+    let request = |asset: &Value, correction_db| json!({"hardware_id":asset["hardware_id"], "channel_index":0,
+        "expected_hardware_revision":asset["hardware_revision"], "expected_calibration_revision":asset["calibration_revision"],
+        "correction_db":correction_db, "full_scale_v_peak":1e-6});
+    let original = get(&mut rpc, "1");
+    let reference = &original["calibration"]["channels"][0];
+    assert_eq!(original["calibration"]["version"], 2);
+    assert_eq!(reference["correction_db"], 520.0);
+    assert_eq!(reference["standard_spl"], 94.0);
+    let replacement = get(&mut rpc, "2");
+    rpc.error(METHOD, request(&replacement, 520.0), "INVALID_ARGUMENT");
+    let mut copy = request(&replacement, 520.0);
+    copy["snapshot_copy"] = json!(true);
+    copy["standard_spl"] = reference["standard_spl"].clone();
+    let saved = rpc.ok(METHOD, copy)["managed_input"].clone();
+    assert_eq!(saved, get(&mut rpc, "2"));
+    assert_eq!(saved["descriptor"]["sample_rate_hz"], 51200.0);
+    let check_reference = |asset: &Value| {
+        for key in ["trusted", "correction_db", "standard_spl"] {
+            assert_eq!(asset["calibration"]["channels"][0][key], reference[key]);
+        }
+        assert_eq!(asset["channel_ranges"][0]["full_scale_v_peak"], 1e-6);
+    };
+    check_reference(&saved);
+    assert_eq!(get(&mut rpc, "1"), original);
+
+    // A failed workbench save must restore the original tuple, not a rounded value
+    // derived from the workbench display, after the manual edit advanced revisions.
+    let edited = rpc.ok(METHOD, request(&original, 400.0))["managed_input"].clone();
+    assert!(edited["calibration"]["channels"][0]["standard_spl"].is_null());
+    let mut restore = request(&edited, 520.0);
+    restore["standard_spl"] = json!(94);
+    restore["snapshot_copy"] = json!(true);
+    rpc.ok(METHOD, restore);
+    check_reference(&get(&mut rpc, "1"));
+
+    let mut invalid = request(&saved, 120.0);
+    invalid["standard_spl"] = json!(94);
+    rpc.error(METHOD, invalid, "INVALID_ARGUMENT");
+    for flag in [json!(null), json!("true")] {
+        let mut invalid = request(&saved, 120.0);
+        invalid["snapshot_copy"] = flag;
+        rpc.error(METHOD, invalid, "INVALID_ARGUMENT");
+    }
+    for correction_db in [-520.001, 520.001] {
+        let mut invalid = request(&saved, correction_db);
+        invalid["snapshot_copy"] = json!(true);
+        rpc.error(METHOD, invalid, "INVALID_ARGUMENT");
+    }
+    let mut negative = request(&saved, -520.0);
+    negative["snapshot_copy"] = json!(true);
+    negative["range_only"] = json!(true);
+    rpc.error(METHOD, negative.clone(), "INVALID_ARGUMENT");
+    assert_eq!(get(&mut rpc, "2"), saved);
+    negative["range_only"] = json!(false);
+    rpc.ok(METHOD, negative);
+    assert_eq!(get(&mut rpc, "2")["calibration"]["channels"][0]["correction_db"], -520.0);
 }
 
 #[test]

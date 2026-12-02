@@ -3,6 +3,9 @@
 
 use super::{
     develop_analysis_store::AnalysisStore,
+    develop_capture_plan::{
+        frozen_golden_references, CapturePlan, GoldenReferenceTiming, GOLDEN_REFERENCES,
+    },
     develop_capture_recovery_rpc,
     develop_live_monitor::DevelopLiveMonitor,
     develop_playback_input, develop_run_audio_export, develop_run_data_export,
@@ -11,14 +14,17 @@ use super::{
     },
 };
 use jingchen_backend::{
-    develop_analysis_inputs::FrozenDevelopAnalysis, live_monitor_output::MonitorCallbackSlot,
+    develop_analysis_inputs::{FrozenDevelopAnalysis, RegisteredPcmFacts},
+    develop_capture_audio::{DevelopArtifactIdentity, DevelopAudioSpec},
+    live_monitor_output::MonitorCallbackSlot,
     playback_output::render_clip_to_vec,
+    wav_store::WavSpec,
 };
-use rusqlite::Connection;
+use rusqlite::{params, Connection};
 use serde_json::{json, Value};
 use std::{
     fs,
-    io::{self, BufRead, BufReader, Read, Write},
+    io::{self, BufRead, BufReader, Cursor, Read, Write},
     net::{TcpListener, TcpStream},
     path::Path,
     sync::{
@@ -373,10 +379,10 @@ fn spread(label: &str, values: &[f64], max: f64) {
     );
 }
 
-fn amplitude(label: &str, samples: &[f32], range: f64, rms: f64, rms_db: f64) -> [f64; 2] {
+fn rms_and_peak(samples: &[f32]) -> (f64, f64) {
     assert!(
         samples.len() >= PERIOD && samples.len() % PERIOD == 0,
-        "{label}: incomplete tone periods"
+        "incomplete tone periods"
     );
     let peak = samples
         .iter()
@@ -384,6 +390,11 @@ fn amplitude(label: &str, samples: &[f32], range: f64, rms: f64, rms_db: f64) ->
         .fold(0.0, f64::max);
     let rendered_rms =
         (samples.iter().map(|&s| f64::from(s).powi(2)).sum::<f64>() / samples.len() as f64).sqrt();
+    (rendered_rms, peak)
+}
+
+fn amplitude(label: &str, samples: &[f32], range: f64, rms: f64, rms_db: f64) -> [f64; 2] {
+    let (rendered_rms, peak) = rms_and_peak(samples);
     close(label, db(rendered_rms), rms_db, 0.01);
     let expected_peak = (rms * std::f64::consts::SQRT_2 * ADC / range).round() * range / ADC;
     close(label, peak, expected_peak, 1e-6);
@@ -394,6 +405,39 @@ fn amplitude(label: &str, samples: &[f32], range: f64, rms: f64, rms_db: f64) ->
         close(label, db(peak), -76.9897, 0.05);
     }
     [db(rendered_rms), db(peak)]
+}
+
+fn assert_unquantized_renderers(plan: &CapturePlan) {
+    let frames = 32 * PERIOD; // the headless callback starts at its 160 ms watermark
+    let samples: Vec<f32> = (0..frames)
+        .map(|frame| volts(frame, 0.0001) as f32)
+        .collect();
+    let (monitor, rendered) = headless_monitor();
+    let mut sender = monitor
+        .start_for_window("unquantized", plan.config_id, plan, RATE, 1, || Ok(None))
+        .expect("enable the 0 dB headless live monitor");
+    for (packet, block) in samples.chunks(PERIOD).enumerate() {
+        sender.publish((packet * PERIOD) as u64, Instant::now(), block);
+    }
+    let live = rendered.recv_timeout(DEADLINE).unwrap();
+    monitor.stop_all();
+
+    let spec = WavSpec {
+        sample_rate: RATE,
+        channels: 1,
+        expected_frames: frames as u64,
+    };
+    let mut wav = spec.float32_finished_header().unwrap();
+    wav.extend(samples.iter().flat_map(|s| s.to_le_bytes()));
+    let historical = render_clip_to_vec(Cursor::new(wav), vec![0], 0..frames as u64, 0.0).unwrap();
+    for (label, samples) in [
+        ("unquantized live monitor", live),
+        ("unquantized playback", historical),
+    ] {
+        let (rms, peak) = rms_and_peak(&samples);
+        close(label, db(rms), -80.0000, 0.01);
+        close(label, db(peak), -76.9897, 0.01);
+    }
 }
 
 fn edit_range(rpc: &mut RpcHarness, asset: &mut Value, range: f64) {
@@ -466,9 +510,22 @@ fn verify_capture(db_path: &Path, run: &Value, encoding: &str, sample_format: &s
         source.calibration_json(),
     )
     .unwrap();
+    let mut goldens = source.golden_references().map(|reference| {
+        assert_eq!(reference["state"], "frozen");
+        let evidence = serde_json::from_value(reference["evidence"].clone()).unwrap();
+        analysis
+            .reopen_goldens(
+                &db_path.with_file_name("golden_samples"),
+                &evidence,
+                &|| false,
+            )
+            .unwrap()
+    });
+    assert_eq!(analysis.has_required_goldens().unwrap(), goldens.is_some());
     let analyzed = source
-        .with_verified_pcm(&|| false, |pcm| {
-            analysis.analyze_verified_pcm(pcm, || false)
+        .with_verified_pcm(&|| false, |pcm| match &mut goldens {
+            Some(goldens) => analysis.analyze_verified_pcm_with_goldens(pcm, goldens, || false),
+            None => analysis.analyze_verified_pcm(pcm, || false),
         })
         .unwrap()
         .unwrap();
@@ -483,6 +540,23 @@ fn closed_loop_matrix() {
     let legacy = seed_v2(&fixture.data_dir);
     assert_eq!(db_version(&db_path), 2);
     let legacy_analysis = verify_capture(&db_path, &legacy, "WAV_PCM", "PCM_S16LE");
+    let golden_fft = &legacy_analysis["channels"][0]["fft"];
+    assert_eq!(golden_fft["golden_mode"], "delta");
+    let (tone_bin, _) = golden_fft["frequencies_hz"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .enumerate()
+        .map(|(bin, hz)| (bin, (hz.as_f64().unwrap() - 1000.0).abs()))
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .unwrap();
+    let tone_delta = golden_fft["levels_db"][tone_bin].as_f64().unwrap();
+    close(
+        "legacy 1 kHz Golden delta",
+        tone_delta,
+        db(0.05 / 0.04),
+        0.05,
+    );
     let legacy_playback = run_playback(&db_path, &legacy, 0, u64::from(RATE));
     let legacy_mono = export_mono(&db_path, &legacy, "legacy-before.zip", 16);
 
@@ -502,7 +576,7 @@ fn closed_loop_matrix() {
     bind_card_to(&mut rpc, &asset, Value::Null, DEVICE);
     let mut asset = rpc.ok("devices.save_managed_calibration", json!({"hardware_id":asset["hardware_id"],
         "expected_hardware_revision":asset["hardware_revision"],"expected_calibration_revision":asset["calibration_revision"],
-        "channel_index":0,"trusted":true,"correction_db":120.0,"standard_spl":94.0}))["managed_input"].clone();
+        "channel_index":0,"trusted":true,"correction_db":120.0,"standard_spl":94.0,"snapshot_copy":true}))["managed_input"].clone();
     assert_eq!(asset["calibration"]["version"], 2);
     assert_eq!(asset["calibration"]["channels"][0]["standard_spl"], 94.0);
     init_capture_fixture(&fixture, &asset["hardware_id"], 2.0);
@@ -522,6 +596,9 @@ fn closed_loop_matrix() {
         db.execute("UPDATE test_config_table SET input_device_samplerate=?1, analysis_duration=1.0,
             analysis_window_offset_ms=500, output_device_name='headless WASAPI', output_device_hostapi='Windows WASAPI',
             output_device_samplerate=?1", [RATE]).unwrap();
+        let tx = db.unchecked_transaction().unwrap();
+        let plan = CapturePlan::read(&tx, CONFIG.parse().unwrap(), &json!({})).unwrap();
+        assert_unquantized_renderers(&plan);
     }
     let mut observations = [Vec::new(), Vec::new()];
     let mut generation = None;
@@ -732,6 +809,7 @@ fn closed_loop_matrix() {
     );
     let float_mono = export_mono(&db_path, &float, "float-after.zip", 32);
     verify_mixed_archive(&db_path, &[legacy, float], &[legacy_mono, float_mono]);
+    assert_interrupted_pcm_recovery(&db_path, &mut rpc);
 }
 
 fn initial_result(path: &Path, ids: &Value) -> Value {
@@ -767,23 +845,37 @@ fn db_version(path: &Path) -> i64 {
 }
 
 fn seed_v2(root: &Path) -> Value {
-    use jingchen_backend::{develop_capture_audio::DevelopAudioSpec, wav_store::WavSpec};
-    use rusqlite::params;
-    const RUN: &str = "12345678-1234-4321-8234-123456789001";
-    const AUDIO: &str = "12345678-1234-4321-8234-123456789002";
-    const SAVE: &str = "12345678-1234-4321-8234-123456789003";
-    const TIME: &str = "2026-01-01T00:00:00.000000Z";
     let (_old, path, db) = crate::develop_capture_store::tests::fixture(2);
     drop(db);
     let store_path = root.join("run_v2.db");
     fs::copy(&path, &store_path).unwrap();
-    let db = Connection::open(store_path).unwrap();
-    let dir = root.join("run_audio");
-    fs::create_dir(&dir).unwrap();
+    fs::create_dir(root.join("run_audio")).unwrap();
+    let (run, _) = seed_legacy_run(&store_path, None);
+    run
+}
+
+fn seed_legacy_run(
+    db_path: &Path,
+    interrupted_prefix: Option<&[f32]>,
+) -> (Value, DevelopArtifactIdentity) {
+    const TIME: &str = "2026-01-01T00:00:00.000000Z";
+    let (suffix, leaf, origin, first) = if interrupted_prefix.is_some() {
+        ("2", "LEGACY02.WAV", "resident_cursor", 4096)
+    } else {
+        ("1", "LEGACY01.WAV", "fresh_stream", 0)
+    };
+    let (run_id, audio_id, save_id) = (
+        format!("12345678-1234-4321-8234-12345678900{suffix}"),
+        format!("12345678-1234-4321-8234-12345678901{suffix}"),
+        format!("12345678-1234-4321-8234-12345678902{suffix}"),
+    );
+    let db = Connection::open(db_path).unwrap();
+    let dir = db_path.with_file_name("run_audio");
     let config_id = CONFIG.parse::<i64>().unwrap();
-    let config = json!({"schema":"analysis-input/v1", "config":{
+    let mut config = json!({"schema":"analysis-input/v1", "config":{
         "config_id":config_id,"config_name":"legacy","input_hardware_device_id":42,"input_device_samplerate":RATE,
-        "selected_channels":[0],"channels":[{"channel_index":0,"spl_weighting":"Z","spl_average_upper_enabled":true,
+        "analysis_duration":1.0,"analysis_window_offset_ms":0,
+        "selected_channels":[0],"channels":[{"channel_index":0,"fft_nfft":4096,"spl_weighting":"Z","spl_average_upper_enabled":true,
          "spl_average_upper_limit":150.0,"loudness_unit":"phon","steady_segment_config":{"enabled":false}}]},
         "channel_mapping":{"schema":"audio-channel-map/v1","channel_order":[0]},"workorder":{"sn":"legacy"},
         "analysis":{"window_start_seconds":0.0,"window_end_seconds":1.0,"algorithm_revision":"legacy-judgment/v1",
@@ -793,48 +885,152 @@ fn seed_v2(root: &Path) -> Value {
     let managed = json!({"hardware_id":"42","alias":"legacy"});
     let binding =
         json!({"hardware_id":"42","binding_revision":"7","sample_rate_hz":RATE,"channel_count":1});
+    let wav = WavSpec {
+        sample_rate: RATE,
+        channels: 1,
+        expected_frames: u64::from(RATE),
+    };
+    let golden = if interrupted_prefix.is_none() {
+        let root = db_path.with_file_name("golden_samples");
+        fs::create_dir(&root).unwrap();
+        let path = root.join("REFERENCE.WAV");
+        // Historical reference: PCM16 at the same ±10 V full scale, 20% quieter.
+        let mut bytes = wav.pcm16_finished_header().unwrap();
+        bytes.extend(
+            (0..RATE as usize)
+                .flat_map(|i| ((volts(i, 0.04) / 10.0 * 32767.0).round() as i16).to_le_bytes()),
+        );
+        fs::write(&path, bytes).unwrap();
+        let row = config["config"]["channels"][0].as_object_mut().unwrap();
+        row.extend(json!({"golden_sample_path":path,"golden_sample_source_channel":0,
+            "golden_sample_start_sample":0,"golden_sample_num_samples":RATE,
+            "golden_sample_start_ms":0,"golden_sample_duration_ms":1000,"golden_sample_sample_rate":RATE,
+            "fft_golden_mode":"delta","fft_band_limits":[{"kind":"upper","points":[
+                {"freq":950.0,"limit":4.0},{"freq":1050.0,"limit":4.0}]}]})
+            .as_object().unwrap().clone());
+        let frozen = FrozenDevelopAnalysis::decode(
+            RegisteredPcmFacts {
+                audio_id: &audio_id,
+                config_id,
+                hardware_id: 42,
+                sample_rate: RATE,
+                channel_count: 1,
+                frame_count: u64::from(RATE),
+            },
+            &config.to_string(),
+            &calibration.to_string(),
+        )
+        .unwrap();
+        assert!(frozen.has_required_goldens().unwrap());
+        let goldens = frozen.freeze_goldens(&root, &|| false).unwrap();
+        Some(frozen_golden_references(
+            &goldens,
+            GoldenReferenceTiming::AfterAdmission,
+        ))
+    } else {
+        None
+    };
+    let mut context = json!({"config":config,"hardware":managed,"binding":binding,"calibration":calibration,"frame_origin":origin});
+    if let Some(golden) = &golden {
+        context[GOLDEN_REFERENCES] = golden.clone();
+    }
     // The old ±10 V driver wrote normalized FS, with 140 dB re FS.
-    let samples: Vec<_> = (0..RATE as usize)
-        .map(|i| (volts(i, 0.05) / 10.0) as f32)
-        .collect();
+    let complete_samples;
+    let samples = if let Some(prefix) = interrupted_prefix {
+        prefix
+    } else {
+        complete_samples = (0..RATE as usize)
+            .map(|i| (volts(i, 0.05) / 10.0) as f32)
+            .collect::<Vec<_>>();
+        &complete_samples
+    };
     let identity = develop_capture_recovery_rpc::tests::legacy_pcm_capture(
         &dir,
-        "LEGACY01.WAV",
+        leaf,
         DevelopAudioSpec {
-            run_id: RUN.into(),
-            audio_id: AUDIO.into(),
-            save_job_id: SAVE.into(),
-            source_identity: crate::develop_capture_plan::capture_source_identity(42, 7, RUN),
+            run_id: run_id.clone(),
+            audio_id: audio_id.clone(),
+            save_job_id: save_id.clone(),
+            source_identity: crate::develop_capture_plan::capture_source_identity(42, 7, &run_id),
             source_generation: 1,
-            wav: WavSpec {
-                sample_rate: RATE,
-                channels: 1,
-                expected_frames: u64::from(RATE),
-            },
+            wav,
             source_channels: vec![0],
             calibration_trailer: Vec::new(),
-            context: json!({"config":config,"hardware":managed,"binding":binding,"calibration":calibration,"frame_origin":"fresh_stream"}),
+            context,
         },
-        0,
-        json!({"mode":"fresh_stream","trigger_clock_verified":false}),
-        &samples,
+        first,
+        json!({"mode":origin,"trigger_clock_verified":false}),
+        samples,
     );
-    let hardware =
+    let mut hardware =
         json!({"managed_input":managed,"native_binding":binding,"capture_artifacts":identity});
+    if let Some(golden) = golden {
+        hardware[GOLDEN_REFERENCES] = golden;
+    }
     db.execute("INSERT INTO run(run_id,ingress_kind,trigger_source,config_id,hardware_id,causal_revision,
-        config_snapshot_json,hardware_snapshot_json,calibration_snapshot_json,state,judgment,judgment_source,
-        accepted_at,terminal_at,updated_at,terminal_code,judged_at)
-        VALUES (?1,'CAPTURED','MANUAL',?2,42,2,?3,?4,?5,'SUCCEEDED','PASS','AUTOMATIC',?6,?6,?6,'OK',?6)",
-        params![RUN,config_id,config.to_string(),hardware.to_string(),calibration.to_string(),TIME]).unwrap();
-    db.execute("INSERT INTO audio VALUES (?1,?2,?3,'CAPTURED_AUDIO',?4,1,?5,'WAV_PCM',?6,1,?6,1000,?7,?8,?8)",
-        params![AUDIO,SAVE,RUN,identity.source_identity,identity.logical_wav_path.to_str().unwrap(),RATE,
-        fs::metadata(&identity.logical_wav_path).unwrap().len(),TIME]).unwrap();
-    json!({"run_id":RUN,"audio_id":AUDIO})
+        config_snapshot_json,hardware_snapshot_json,calibration_snapshot_json,state,judgment_source,accepted_at,updated_at)
+        VALUES (?1,'CAPTURED','MANUAL',?2,42,0,?3,?4,?5,'ACTIVE','NONE',?6,?6)",
+        params![run_id,config_id,config.to_string(),hardware.to_string(),calibration.to_string(),TIME]).unwrap();
+    if interrupted_prefix.is_none() {
+        db.execute("UPDATE run SET state='SUCCEEDED', causal_revision=2, judgment='PASS', judgment_source='AUTOMATIC',
+            judged_at=?2, terminal_at=?2, terminal_code='OK' WHERE run_id=?1", params![run_id,TIME]).unwrap();
+        db.execute("INSERT INTO audio VALUES (?1,?2,?3,'CAPTURED_AUDIO',?4,1,?5,'WAV_PCM',?6,1,?6,1000,?7,?8,?8)",
+            params![audio_id,save_id,run_id,identity.source_identity,identity.logical_wav_path.to_str().unwrap(),RATE,
+            fs::metadata(&identity.logical_wav_path).unwrap().len(),TIME]).unwrap();
+    }
+    (json!({"run_id":run_id,"audio_id":audio_id}), identity)
+}
+
+fn assert_interrupted_pcm_recovery(db_path: &Path, rpc: &mut RpcHarness) {
+    use sha2::{Digest, Sha256};
+    assert_eq!(db_version(db_path), 3);
+    let (ids, identity) = seed_legacy_run(db_path, Some(&[0.5, -0.5, 0.25]));
+    assert_eq!(identity.sample_format, "PCM_S16LE");
+    let expected = [0x00, 0x40, 0x00, 0xc0, 0x00, 0x20];
+    let hash = format!("{:x}", Sha256::digest(expected));
+    // Simulate extra uncommitted WAV bytes and a torn next journal entry.
+    for (path, tail) in [
+        (&identity.logical_wav_path, &[0x34, 0x12, 0x56][..]),
+        (&identity.journal_guid_path, &[0x9a, 0xbc, 0xde][..]),
+    ] {
+        let mut file = fs::OpenOptions::new().append(true).open(path).unwrap();
+        file.write_all(tail).unwrap();
+        file.sync_all().unwrap();
+    }
+    let before = [&identity.logical_wav_path, &identity.journal_guid_path]
+        .map(|path| fs::read(path).unwrap());
+    let request = json!({"run_id":ids["run_id"]});
+    let inspected = rpc.ok("runs.capture_recovery", request.clone());
+    assert_eq!(inspected["journal_tail"], "truncated");
+    assert_eq!(inspected["recording_sealed"], false);
+    assert_eq!(inspected["audio_registration"], "absent");
+    let copy = rpc.ok("runs.capture_export_recovery", request);
+    let prefix =
+        json!({"start_frame":"4096","end_frame_exclusive":"4099","frames":"3","pcm16_sha256":hash});
+    assert_eq!(inspected["verified_prefix"], prefix);
+    for (field, value) in prefix.as_object().unwrap() {
+        assert_eq!(&copy[field], value);
+    }
+    assert_eq!(copy["business_completion_proved"], false);
+    let restored = fs::read(copy["path"].as_str().unwrap()).unwrap();
+    let mut expected_wav = WavSpec {
+        sample_rate: RATE,
+        channels: 1,
+        expected_frames: 3,
+    }
+    .pcm16_finished_header()
+    .unwrap();
+    expected_wav.extend_from_slice(&expected);
+    assert_eq!(restored, expected_wav);
+    assert_eq!(
+        [&identity.logical_wav_path, &identity.journal_guid_path]
+            .map(|path| fs::read(path).unwrap()),
+        before
+    );
 }
 
 fn export_mono(db: &Path, run: &Value, leaf: &str, bits: u16) -> Vec<u8> {
     use jingchen_backend::wav_validation::validate_wav_and_hash;
-    use std::io::Cursor;
     let target = db.with_file_name(leaf);
     let (report, ()) = develop_run_audio_export::export_authorized(
         db,
@@ -904,7 +1100,6 @@ fn verify_mixed_archive(db: &Path, runs: &[Value; 2], mono: &[Vec<u8>; 2]) {
         zip.by_name(&name).unwrap().read_to_end(&mut bytes).unwrap();
         // Only the dedicated mono export attaches a calibration LIST chunk.
         use jingchen_backend::wav_validation::validate_wav_and_hash;
-        use std::io::Cursor;
         let (actual, payload) = validate_wav_and_hash(&mut Cursor::new(&bytes), RATE).unwrap();
         let (expected, expected_payload) =
             validate_wav_and_hash(&mut Cursor::new(expected), RATE).unwrap();

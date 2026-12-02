@@ -452,7 +452,9 @@ export function DevelopManagedInputs({
 
   const writeCalibration = useCallback(async (
     asset: ManagedInput, channelIndex: number, vPeak: number,
-    calibration: { trusted: boolean; correction_db: number | null; standard_spl?: number | null } | null,
+    calibration: { trusted: boolean; correction_db: number | null } & (
+      { snapshot_copy: true; standard_spl: number | null } | { snapshot_copy?: never; standard_spl?: never }
+    ) | null,
   ): Promise<ManagedInput> => {
     const { managed_input: updated } = await invokeManagedHardware<{ managed_input: ManagedInput }>('devices.save_managed_calibration', {
       hardware_id: asset.hardware_id,
@@ -820,7 +822,7 @@ export function DevelopManagedInputs({
           try {
             const restored = await writeCalibration(result.asset, channelIndex, previousRange,
               { trusted: prevChannel?.trusted === true, correction_db: prevChannel?.correction_db ?? null,
-                standard_spl: prevChannel?.standard_spl ?? null });
+                snapshot_copy: true, standard_spl: prevChannel?.standard_spl ?? null });
             await checkBinding(restored);
           } catch (rollbackError) {
             setLoadError('校准恢复结果待核对，请重新读取。');
@@ -980,7 +982,7 @@ export function DevelopManagedInputs({
         if (!ch.trusted && vPeak === defaultRange) continue;
         replacement = await writeCalibration(replacement, ch.channel_index, vPeak,
           { trusted: ch.trusted, correction_db: ch.trusted ? ch.correction_db : null,
-            standard_spl: ch.standard_spl ?? null });
+            snapshot_copy: true, standard_spl: ch.standard_spl ?? null });
       }
       const replacementRevision = await readBindingRevision(replacement);
       backup = await renameAsset(oldAsset, backupAlias);

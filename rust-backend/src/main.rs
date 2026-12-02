@@ -3807,6 +3807,8 @@ fn serve(
                         .ok_or(("INVALID_ARGUMENT", "请选择设备的物理通道".into()))?;
                     let range_only = params.get("range_only").map(|value| value.as_bool()
                         .ok_or(("INVALID_ARGUMENT", "range_only 必须为布尔值".into()))).transpose()?.unwrap_or(false);
+                    let snapshot_copy = params.get("snapshot_copy").map(|value| value.as_bool()
+                        .ok_or(("INVALID_ARGUMENT", "snapshot_copy 必须为布尔值".into()))).transpose()?.unwrap_or(false);
                     let (trusted, correction_db) = if range_only { (false, None) } else {
                         let trusted = match params.get("trusted") {
                             None => true,
@@ -3833,7 +3835,12 @@ fn serve(
                         full_scale_v_peak: range("full_scale_v_peak")?,
                         dyblue_full_scale_v_peak: range("dyblue_full_scale_v_peak")?,
                     };
-                    develop_managed_input_write::save_manual_calibration(&backend.db_path, &develop_data_dir, &request)?
+                    let save = if snapshot_copy {
+                        develop_managed_input_write::copy_calibration_snapshot
+                    } else {
+                        develop_managed_input_write::save_manual_calibration
+                    };
+                    save(&backend.db_path, &develop_data_dir, &request)?
                 };
                 Ok(json!({"managed_input":asset}))
             })();

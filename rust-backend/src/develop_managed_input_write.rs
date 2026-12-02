@@ -350,10 +350,36 @@ fn require_retained_identity(tx: &Transaction<'_>, hardware_id: i64) -> Result<(
     Ok(())
 }
 
+const NEW_CALIBRATION_LIMIT_DB: f64 = 400.0;
+const V2_SNAPSHOT_LIMIT_DB: f64 = 520.0;
+
 pub(crate) fn save_manual_calibration(
     path: &Path,
     data: &Path,
     request: &SaveCalibration,
+) -> Result<Value> {
+    if request.standard_spl.is_some() {
+        return Err(invalid("手动校准不能设置标准声压级"));
+    }
+    save_requested_calibration(path, data, request, NEW_CALIBRATION_LIMIT_DB)
+}
+
+pub(crate) fn copy_calibration_snapshot(
+    path: &Path,
+    data: &Path,
+    request: &SaveCalibration,
+) -> Result<Value> {
+    if request.range_only {
+        return Err(invalid("不能同时复制校准快照和仅更新量程"));
+    }
+    save_requested_calibration(path, data, request, V2_SNAPSHOT_LIMIT_DB)
+}
+
+fn save_requested_calibration(
+    path: &Path,
+    data: &Path,
+    request: &SaveCalibration,
+    correction_limit_db: f64,
 ) -> Result<Value> {
     let files = develop_channel_workbench::lock(data)?;
     let conn = database::open_device_settings(path, true).map_err(db_error)?;
@@ -384,6 +410,7 @@ pub(crate) fn save_manual_calibration(
         path,
         &files,
         request,
+        correction_limit_db,
         &store,
         |_| Ok(()),
         |(), asset| store.preserve_after_calibration(asset, request.expected_hardware_revision),
@@ -405,6 +432,7 @@ pub(crate) fn save_measured_calibration(
         path,
         &files,
         request,
+        NEW_CALIBRATION_LIMIT_DB,
         &store,
         |tx| store.hold_current(tx, request.hardware_id, expected),
         |held, asset| {
@@ -419,6 +447,7 @@ fn save_calibration_with_binding<Hold>(
     path: &Path,
     files: &develop_channel_workbench::Sidecars<'_>,
     request: &SaveCalibration,
+    correction_limit_db: f64,
     store: &NativeBindingStore<'_>,
     hold: impl FnOnce(&Transaction<'_>) -> Result<Hold>,
     sync: impl FnOnce(Hold, &ManagedInputAsset) -> Result<PreserveBindingOutcome>,
@@ -426,7 +455,7 @@ fn save_calibration_with_binding<Hold>(
     let mut ranges = None;
     let mut expected_binding = None;
     let mut staged = false;
-    let result = save_calibration_inner(path, request, |tx, previous, target, range| {
+    let result = save_calibration_inner(path, request, correction_limit_db, |tx, previous, target, range| {
         let in_use = managed_input_in_use(tx, previous.hardware_id)?;
         let mut state = files.reconcile(&read_inventory(tx)?)?;
         let prior = match store.current(tx, request.hardware_id) {
@@ -494,7 +523,8 @@ fn save_calibration_with_binding<Hold>(
 
 #[cfg(test)]
 fn save_calibration(path: &Path, request: &SaveCalibration) -> Result<ManagedInputAsset> {
-    save_calibration_inner(path, request, |_, _, _, _| Ok(())).map(|(asset, ())| asset)
+    save_calibration_inner(path, request, NEW_CALIBRATION_LIMIT_DB, |_, _, _, _| Ok(()))
+        .map(|(asset, ())| asset)
 }
 
 fn validate_calibration_target<'a>(
@@ -529,6 +559,7 @@ fn validate_calibration_target<'a>(
 fn save_calibration_inner<Guard>(
     path: &Path,
     request: &SaveCalibration,
+    correction_limit_db: f64,
     lock_binding: impl FnOnce(
         &Transaction<'_>,
         &ManagedInputAsset,
@@ -537,12 +568,12 @@ fn save_calibration_inner<Guard>(
     ) -> Result<Guard>,
 ) -> Result<(ManagedInputAsset, Guard)> {
     match (request.trusted, request.correction_db) {
-        (true, Some(db)) if db.is_finite() && (-400.0..=400.0).contains(&db) => {}
+        (true, Some(db)) if (-correction_limit_db..=correction_limit_db).contains(&db) => {}
         (false, None) => {}
         _ => {
-            return Err(invalid(
-                "可信校准须提供 -400 至 400 dB 内的修正值，未校准状态须使用 null",
-            ))
+            return Err(invalid(&format!(
+                "可信校准须提供 -{correction_limit_db} 至 {correction_limit_db} dB 内的修正值，未校准状态须使用 null",
+            )))
         }
     }
     if request
@@ -937,7 +968,7 @@ mod tests {
         for invalid in [0.0, -94.0, f64::INFINITY, f64::NAN] {
             calibration.standard_spl = Some(invalid);
             assert_eq!(
-                save_manual_calibration(&path, temp.path(), &calibration)
+                copy_calibration_snapshot(&path, temp.path(), &calibration)
                     .unwrap_err()
                     .0,
                 "INVALID_ARGUMENT",
@@ -947,7 +978,7 @@ mod tests {
         calibration.trusted = false;
         calibration.correction_db = None;
         assert_eq!(
-            save_manual_calibration(&path, temp.path(), &calibration)
+            copy_calibration_snapshot(&path, temp.path(), &calibration)
                 .unwrap_err()
                 .0,
             "INVALID_ARGUMENT",
@@ -956,7 +987,7 @@ mod tests {
             calibration.trusted = true;
             calibration.correction_db = Some(94.0);
             calibration.standard_spl = Some(114.0);
-            let changed = save_manual_calibration(&path, temp.path(), &calibration).unwrap();
+            let changed = copy_calibration_snapshot(&path, temp.path(), &calibration).unwrap();
             assert_eq!(changed["calibration"]["channels"][1]["standard_spl"], 114.0);
             let persisted = crate::develop_managed_inputs::get(&path, 1)
                 .unwrap()

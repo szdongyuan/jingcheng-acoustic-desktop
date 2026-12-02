@@ -115,6 +115,9 @@ function store({ inputs = [asset()], disk = workbench([row()]) } = {}) {
             s.disk.rows.filter(r => r.hardware_id === p.hardware_id && r.physical_channel === p.channel_index + 1)
               .forEach(r => { r.full_scale_v_peak = range; });
           } else {
+            if (Math.abs(p.correction_db) > (p.snapshot_copy ? 520 : 400) || (!p.snapshot_copy && p.standard_spl != null)) {
+              return reject('INVALID_ARGUMENT');
+            }
             Object.assign(next, { trusted: p.trusted ?? true, correction_db: p.correction_db, standard_spl: p.standard_spl ?? null,
               channel_calibration_revision: ch.channel_calibration_revision + 1 });
             const { full_scale_v_peak, ...calibration } = next;
@@ -932,10 +935,11 @@ test('legacy Dyblue range inventory still supplies ranges for discovered uncalib
   assert.deepEqual(model.parseWorkbenchDocument(projected.doc), projected.doc);
 });
 
-for (const [sensitivity, source, standardSpl] of [[1000, 'manual', null], [50, 'acoustic_capture', 94]]) {
-  test(`switching the native sample rate copies ${source} calibration and non-default ranges`, async () => {
+for (const [source, standardSpl, correctionDb] of [['manual', null, correction(1000)], ['acoustic_capture', 94, 120], ['acoustic_capture', 94, 520]]) {
+  test(`switching the native sample rate copies ${source} calibration (${correctionDb} dB) and non-default ranges`, async () => {
     const host = 'Wasapi';
-    const calibrated = { ...channel(0, 2.5, sensitivity), standard_spl: standardSpl };
+    const sensitivity = readings.sensitivityMvPaFromCorrectionDb(correctionDb);
+    const calibrated = { ...channel(0, 2.5, sensitivity), correction_db: correctionDb, standard_spl: standardSpl };
     const a = asset({ host, channels: [calibrated, channel(1, 0.5)] });
     const s = store({ inputs: [a], disk: workbench([row('主麦', '5', { protocol: host, full_scale_v_peak: 2.5,
       sensitivity_mv_pa: sensitivity, calibration_source: source })]) });
@@ -946,10 +950,11 @@ for (const [sensitivity, source, standardSpl] of [[1000, 'manual', null], [50, '
       assert.deepEqual(replacement.channel_ranges.map(ch => ch.full_scale_v_peak), [2.5, 0.5]);
       assert.equal(replacement.calibration.channels[0].correction_db, calibrated.correction_db);
       assert.equal(replacement.calibration.channels[0].standard_spl, standardSpl);
+      assert.equal(s.params(rpc.save_managed_calibration)[0].snapshot_copy, true);
       assert.equal(s.disk.rows[0].calibration_source, source);
       await show({ refresh: 1 });
       assert.equal(field(doc, '主麦量程').value, '2.5');
-      assert.equal(field(doc, '主麦灵敏度').value, String(sensitivity));
+      assert.equal(field(doc, '主麦灵敏度').value, readings.cleanNumericText(sensitivity));
     });
   });
 }
@@ -1067,10 +1072,12 @@ for (const ack of ['direct', 'lost']) test(`managed calibration mirrors siblings
   });
 });
 
-for (const trusted of [false, true]) for (const lost of [false, true]) test(`rolls back only a rejected edit (trusted=${trusted}, lost=${lost})`, async () => {
-  const original = { ...channel(0, 10, trusted ? 50 : null), standard_spl: trusted ? 94 : null };
+for (const correctionDb of [null, 120, 520]) for (const lost of [false, true]) test(`rolls back only a rejected edit (correction=${correctionDb}, lost=${lost})`, async () => {
+  const trusted = correctionDb !== null;
+  const sensitivity = readings.sensitivityMvPaFromCorrectionDb(correctionDb);
+  const original = { ...channel(0, 10, sensitivity), correction_db: correctionDb, standard_spl: trusted ? 94 : null };
   const s = store({ inputs: [asset({ channels: [original, channel(1)] })],
-    disk: workbench([trusted ? row('主麦', '5', { sensitivity_mv_pa: 50,
+    disk: workbench([trusted ? row('主麦', '5', { sensitivity_mv_pa: sensitivity,
       calibration_source: 'acoustic_capture' }) : row()]) });
   s.overrides[rpc.channel_workbench_save] = () => lost ? timeout() : reject('WORKBENCH_RANGE_CONFLICT');
   await mount(s, async doc => {
@@ -1079,7 +1086,8 @@ for (const trusted of [false, true]) for (const lost of [false, true]) test(`rol
     assert.equal(calls.length, 2);
     assert.deepEqual(calls[1], { hardware_id: '5', expected_hardware_revision: '2', expected_calibration_revision: '1',
       channel_index: 0, range_only: false, trusted, correction_db: original.correction_db,
-      standard_spl: original.standard_spl, full_scale_v_peak: 10, dyblue_full_scale_v_peak: 10 });
+      standard_spl: original.standard_spl, snapshot_copy: true, full_scale_v_peak: 10, dyblue_full_scale_v_peak: 10 });
+    assert.notEqual(calls[0].snapshot_copy, true, 'manual edit does not use snapshot bounds');
     assert.equal(calls[0].standard_spl ?? null, null, 'manual edit clears the acoustic reference');
     const restored = s.assets.get('5').calibration.channels[0];
     assert.equal(restored.standard_spl, original.standard_spl);
