@@ -2,9 +2,9 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
   DEFAULT_CARD_V_PEAK,
+  chainFullScaleSpl,
   cleanNumericText,
-  correctionDbFromPhysical,
-  liveSplFromRmsFs,
+  liveSplFromRmsVolts,
   numberText,
   sanitizeDeviceText,
   sensitivityMvPaFromCorrectionDb,
@@ -12,9 +12,11 @@ import {
 import {
   DYBLUE_DEFAULT_RANGE_V,
   DYBLUE_RANGE_OPTIONS_V,
+  calibrationBadgeClass,
   dyblueRangeLabel,
   exactNumber,
   protocolLabel,
+  rowCalibrationStatus,
   type BindingStatus,
   type ChannelRow,
   type ManagedInput,
@@ -23,7 +25,6 @@ import {
 import type { CommitPhysicalValuesResult } from './DevelopManagedInputs';
 import { errorMessage, invokeManagedHardwareReply } from './backend';
 import { CalibrationWaveform, type EnvelopePoint } from './CalibrationWaveform';
-import { chainFullScaleSpl } from './audioReadings';
 
 type Purpose = 'calibration' | 'test';
 type Phase =
@@ -181,7 +182,8 @@ export function AudioCalibrationModal({
   blocked: boolean;
   canWrite: boolean;
   captureEnabled: boolean;
-  onSavePhysicalParams: (rowId: string, fullScaleVPeak: number, sensitivityMvPa: number) => Promise<CommitPhysicalValuesResult>;
+  onSavePhysicalParams: (rowId: string, fullScaleVPeak: number, editedSensitivityMvPa: number | undefined,
+    origin: 'settings') => Promise<CommitPhysicalValuesResult>;
   onAppliedCapture: (rowId: string, candidateMvPa: number) => Promise<void>;
   onQuickRebind: (hardwareId: string) => Promise<void>;
   onClose: () => void;
@@ -335,7 +337,10 @@ export function AudioCalibrationModal({
       const sMvPa = isFinitePositive(settings.sensitivity, '灵敏度');
       validateCaptureParams(settings);
       setCommand('saveParams');
-      const result = await onSavePhysicalParams(row.id, vPeak, sMvPa);
+      // Compare against the displayed baseline: it may have fewer digits than the saved value.
+      const nextRange = vPeak === Number(baseline.voltage) ? row.full_scale_v_peak ?? vPeak : vPeak;
+      const editedSensitivity = sMvPa === Number(baseline.sensitivity) || sMvPa === row.sensitivity_mv_pa ? undefined : sMvPa;
+      const result = await onSavePhysicalParams(row.id, nextRange, editedSensitivity, 'settings');
       if (!mountedRef.current) return null;
       if (!result.ok) {
         setPopupError(result.message);
@@ -378,6 +383,7 @@ export function AudioCalibrationModal({
     && row.sensitivity_mv_pa != null && row.sensitivity_mv_pa > 0
     ? row.sensitivity_mv_pa : null;
   const chainRange = chainFullScaleSpl(row.full_scale_v_peak, validSensitivity);
+  const calibrationStatus = rowCalibrationStatus(row, inventory);
 
   const matchingJob = !!job && !!asset && !!activeBinding
     && job.hardwareId === asset.hardware_id
@@ -438,8 +444,7 @@ export function AudioCalibrationModal({
 
   const applyCandidate = async () => {
     if (!job || !matchingJob || jobPurpose !== 'calibration' || job.phase !== 'measured' || job.correctionDb == null) return;
-    const vPeak = row.full_scale_v_peak ?? DEFAULT_CARD_V_PEAK;
-    const candidateMvPa = sensitivityMvPaFromCorrectionDb(job.correctionDb, vPeak);
+    const candidateMvPa = sensitivityMvPaFromCorrectionDb(job.correctionDb);
     if (candidateMvPa == null) {
       setPopupError('实测灵敏度超出有效范围');
       return;
@@ -512,14 +517,14 @@ export function AudioCalibrationModal({
   const isTest = jobPurpose === 'test';
   const readyResult = !!job && matchingJob && !isTest && job.phase === 'measured' && appliedJobId !== job.jobId;
   const candidateMvPa = readyResult && job?.correctionDb != null
-    ? sensitivityMvPaFromCorrectionDb(job.correctionDb, row.full_scale_v_peak ?? DEFAULT_CARD_V_PEAK)
+    ? sensitivityMvPaFromCorrectionDb(job.correctionDb)
     : null;
   const canStart = captureEnabled && row.enabled && !!asset && !!activeBinding;
 
   const activeRms = matchingJob && isTest && job
     ? (job.phase === 'measured' ? job.rms : captureActive ? job.liveRms : null)
     : null;
-  const displaySpl = activeRms !== null ? liveSplFromRmsFs(activeRms, row.full_scale_v_peak, validSensitivity) : null;
+  const displaySpl = liveSplFromRmsVolts(activeRms, validSensitivity);
 
   const statusText = command === 'start'
     ? '正在启动'
@@ -602,8 +607,9 @@ export function AudioCalibrationModal({
           <div className="calibration-summary-block">
             <p aria-label="当前灵敏度">
               当前灵敏度：{validSensitivity === null ? '未校准' : `${numberText(validSensitivity)} mV/Pa`}
+              {calibrationStatus !== '未标定' && <>{' '}<span className={calibrationBadgeClass(calibrationStatus)}>{calibrationStatus}</span></>}
             </p>
-            <p aria-label="采集链量程" title="采集链正弦 RMS 等效满幅声压级，不代表麦克风最大声压级">
+            <p aria-label="采集链量程">
               采集链量程：{chainRange === null ? '未校准' : `${numberText(chainRange, 2)} dB SPL`}
             </p>
           </div>
@@ -708,7 +714,6 @@ export function AudioCalibrationModal({
                   {validSensitivity !== null && <span className="muted">当前 {numberText(validSensitivity)}</span>}
                 </p>
               )}
-              {appliedJobId && job?.jobId === appliedJobId && <p className="calibration-applied-copy">结果已应用</p>}
               {!row.hardware_id && <p className="disabled-hint">请先在表格「设备」列选择系统输入设备后再开始录制。</p>}
               <p className="muted">
                 上次校准时间：
@@ -742,7 +747,7 @@ export function AudioCalibrationModal({
               </>
             ) : (
               <>
-                {validSensitivity !== null && (
+                {!readyResult && validSensitivity !== null && (
                   <button
                     type="button"
                     className="primary"
@@ -765,15 +770,10 @@ export function AudioCalibrationModal({
                     重新录制
                   </button>
                 )}
+                <button type="button" disabled={locked} onClick={() => setView('settings')}>校准设置…</button>
               </>
             )}
           </div>
-
-          {view === 'main' && (
-            <nav className="calibration-tools" aria-label="校准设置">
-              <button type="button" disabled={locked} onClick={() => setView('settings')}>校准设置…</button>
-            </nav>
-          )}
         </div>
 
         <footer className="calibration-dialog-footer">
