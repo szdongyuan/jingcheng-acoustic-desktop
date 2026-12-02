@@ -163,7 +163,7 @@ with closing(sqlite3.connect(path.as_uri() + "?mode=rw", uri=True)) as db, db:
             package = path.parent / "isolated-resident-ai"
             package.mkdir()
             (package / "fixture.py").write_text('''
-import hashlib, json, pathlib, sys, time, wave
+import hashlib, json, pathlib, struct, sys, time
 for line in sys.stdin:
     message = json.loads(line)
     assert message["message_type"] == "analyze"
@@ -175,9 +175,13 @@ for line in sys.stdin:
     assert segment["channels"] == [0, 1] and segment["source_channels"] == [1, 0]
     assert segment["metadata"]["window_start_frame"] == 4800
     assert segment["metadata"]["window_end_frame_exclusive"] == 28800
-    with wave.open(segment["audio_path"], "rb") as saved:
-        assert saved.getnchannels() == 2 and saved.getframerate() == 48000
-        pcm = saved.readframes(saved.getnframes())
+    saved = pathlib.Path(segment["audio_path"]).read_bytes()
+    assert saved[:4] == b"RIFF" and saved[38:42] == b"fact" and saved[50:54] == b"data"
+    assert struct.unpack_from("<HHI", saved, 20) == (3, 2, 48000)
+    size, = struct.unpack_from("<I", saved, 54)
+    frames, = struct.unpack_from("<I", saved, 46)
+    pcm = saved[58:58 + size]
+    assert len(pcm) == size == frames * 8
     assert hashlib.sha256(pcm).hexdigest() == segment["metadata"]["pcm16_sha256"]
     artifacts = pathlib.Path(message["artifacts_dir"])
     (artifacts / "waiting").touch(exist_ok=False)

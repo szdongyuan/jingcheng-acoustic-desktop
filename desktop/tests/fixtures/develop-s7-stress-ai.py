@@ -3,12 +3,13 @@
 import argparse
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
+import struct
 import sys
 import time
-import wave
 
 
 def check(condition, detail):
@@ -37,20 +38,49 @@ def inspect_wav(segment):
     audio = Path(segment["audio_path"])
     check(audio.is_absolute(), "mock AI WAV path must be absolute")
     hash_pcm = hashlib.sha256()
-    with wave.open(str(audio), "rb") as wav:
-        rate = wav.getframerate()
-        frames = wav.getnframes()
-        check(wav.getsampwidth() == 2 and wav.getnchannels() == len(columns)
-              and rate == segment["sample_rate"], "mock AI WAV format mismatch")
+    with audio.open("rb") as wav:
+        file_size = os.fstat(wav.fileno()).st_size
+        header = wav.read(12)
+        check(len(header) == 12 and header[:4] == b"RIFF" and header[8:] == b"WAVE"
+              and struct.unpack_from("<I", header, 4)[0] + 8 == file_size, "invalid mock AI RIFF")
+        fmt = payload = fact = None
+        while wav.tell() < file_size:
+            header = wav.read(8)
+            check(len(header) == 8, "truncated mock AI RIFF chunk")
+            tag, size = struct.unpack("<4sI", header)
+            offset = wav.tell()
+            next_chunk = offset + size + (size & 1)
+            check(next_chunk <= file_size, "mock AI RIFF chunk exceeds the file size")
+            if tag == b"fmt ":
+                check(fmt is None and size >= 16, "invalid mock AI fmt chunk")
+                fmt = struct.unpack("<HHIIHH", wav.read(16))
+            elif tag == b"data":
+                check(payload is None, "duplicate mock AI data chunk")
+                payload = offset, size
+            elif tag == b"fact":
+                check(fact is None and size >= 4, "invalid mock AI fact chunk")
+                fact, = struct.unpack("<I", wav.read(4))
+            wav.seek(next_chunk)
+        check(fmt is not None and payload is not None, "mock AI WAV format or data missing")
+        encoding, count, rate, byte_rate, align, bits = fmt
+        check((encoding, bits) in ((1, 16), (3, 32)) and count == len(columns)
+              and rate > 0 and rate == segment["sample_rate"] and align == count * (bits // 8)
+              and byte_rate == rate * align, "mock AI WAV format mismatch")
+        offset, remaining = payload
+        frames, remainder = divmod(remaining, align)
+        check(remainder == 0 and fact in (None, frames), "mock AI frame count mismatch")
         check(type(start) is int and type(end) is int and 0 <= start < end <= frames,
               "mock AI analysis window is outside the saved recording")
-        remaining = frames
+        wav.seek(offset)
         while remaining:
-            count = min(remaining, 65536)
-            data = wav.readframes(count)
-            check(len(data) == count * len(columns) * 2, "mock AI WAV payload is truncated")
+            size = min(remaining, 65536)
+            data = wav.read(size)
+            check(len(data) == size, "mock AI WAV payload is truncated")
+            if encoding == 3:
+                check(all(math.isfinite(sample) for sample, in struct.iter_unpack("<f", data)),
+                      "mock AI Float32 payload contains non-finite samples")
             hash_pcm.update(data)
-            remaining -= count
+            remaining -= size
     digest = hash_pcm.hexdigest()
     check(digest == metadata["pcm16_sha256"], "mock AI WAV digest mismatch")
     return {

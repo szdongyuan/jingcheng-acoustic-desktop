@@ -92,7 +92,8 @@ function writeResidentWorkerScript(dir, logDir, label, score, delaySec) {
   fs.mkdirSync(logDir, { recursive: true });
   const scriptPath = path.join(dir, 'worker.py');
   const source = [
-    'import hashlib, json, os, sys, time, wave',
+    'import hashlib, json, os, struct, sys, time',
+    'from pathlib import Path',
     `LABEL = ${JSON.stringify(label)}`,
     `SCORE = ${score}`,
     `DELAY_SEC = ${delaySec}`,
@@ -110,11 +111,14 @@ function writeResidentWorkerScript(dir, logDir, label, score, delaySec) {
     '    req = msg["request"]',
     '    seg = req["segments"][0]',
     '    wav_path = seg["audio_path"]',
-    '    with wave.open(wav_path, "rb") as w:',
-    '        ch = w.getnchannels()',
-    '        sr = w.getframerate()',
-    '        nf = w.getnframes()',
-    '        pcm = w.readframes(nf)',
+    '    wav = Path(wav_path).read_bytes()',
+    '    assert wav[:4] == b"RIFF" and wav[38:42] == b"fact" and wav[50:54] == b"data"',
+    '    tag, ch, sr, _, align, bits = struct.unpack_from("<HHIIHH", wav, 20)',
+    '    assert (tag, align, bits) == (3, ch * 4, 32)',
+    '    nf, = struct.unpack_from("<I", wav, 46)',
+    '    size, = struct.unpack_from("<I", wav, 54)',
+    '    pcm = wav[58:58 + size]',
+    '    assert len(pcm) == size == nf * align',
     '    sha = hashlib.sha256(pcm).hexdigest()',
     '    assert ch == len(seg["source_channels"]), (ch, seg["source_channels"])',
     '    assert sha == seg["metadata"]["pcm16_sha256"]',
@@ -283,14 +287,25 @@ function verifyWavFile(wavPath, expectedChannels, expectedFrames) {
   const buf = fs.readFileSync(wavPath);
   assert.equal(buf.toString('ascii', 0, 4), 'RIFF');
   assert.equal(buf.toString('ascii', 8, 12), 'WAVE');
-  assert.equal(buf.readUInt16LE(20), 1, 'PCM format');
+  assert.equal(buf.readUInt16LE(20), 3, 'IEEE Float32 format');
   const channels = buf.readUInt16LE(22);
   const sampleRate = buf.readUInt32LE(24);
   const bitsPerSample = buf.readUInt16LE(34);
   assert.equal(channels, expectedChannels, 'WAV channel count mismatch');
   assert.equal(sampleRate, SAMPLE_RATE, 'WAV sample rate mismatch');
-  assert.equal(bitsPerSample, 16, 'WAV bit depth mismatch');
-  assert.equal(buf.length, 44 + expectedFrames * channels * 2, `WAV size mismatch: ${wavPath}`);
+  assert.equal(bitsPerSample, 32, 'WAV bit depth mismatch');
+  assert.equal(buf.toString('ascii', 38, 42), 'fact');
+  assert.equal(buf.readUInt32LE(46), expectedFrames);
+  assert.equal(buf.toString('ascii', 50, 54), 'data');
+  const dataBytes = expectedFrames * channels * 4;
+  assert.equal(buf.readUInt32LE(54), dataBytes);
+  assert.equal(buf.readUInt32LE(4) + 8, buf.length, `RIFF size mismatch: ${wavPath}`);
+  const end = 58 + dataBytes;
+  assert.ok(end <= buf.length, `truncated WAV data: ${wavPath}`);
+  if (end < buf.length) {
+    assert.equal(buf.toString('ascii', end, end + 4), 'LIST');
+    assert.equal(end + 8 + buf.readUInt32LE(end + 4), buf.length);
+  }
 }
 
 function queryRunDb(runDbPath) {

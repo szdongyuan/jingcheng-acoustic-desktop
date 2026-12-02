@@ -1,7 +1,7 @@
 //! Native runs' audio-only export in the original develop v2 ZIP format.
 //!
 //! The portable format includes a complete mono WAV per source channel. It
-//! retains every original PCM16 sample without exporting a recovered prefix.
+//! retains every original encoded sample without exporting a recovered prefix.
 
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
@@ -22,7 +22,8 @@ use jingchen_backend::anchored_wav::AnchoredDirectory;
 use jingchen_backend::develop_capture_audio::DevelopArtifactIdentity;
 use jingchen_backend::wall_clock::timestamp_parts;
 use jingchen_backend::wav_calibration_metadata::build_single_channel_metadata;
-use jingchen_backend::wav_store::{WavContainer, WavSpec};
+use jingchen_backend::wav_store::{checked_riff_size, WavContainer, WavSpec};
+use jingchen_backend::wav_validation::WavEncoding;
 use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -282,21 +283,14 @@ impl PreparedRun {
             channels: 1,
             expected_frames: registered.frame_count,
         };
-        let interleaved = WavSpec {
-            channels: registered.channel_count,
-            ..mono
-        };
-        let header_len = interleaved.pcm16_header_len().map_err(failure)?;
-        let expected_pcm_bytes = interleaved
-            .expected_frames
-            .checked_mul(u64::from(interleaved.channels) * 2);
-        if interleaved.pcm16_container().map_err(failure)? != WavContainer::Riff
-            || expected_pcm_bytes
-                .and_then(|bytes| bytes.checked_add(header_len))
-                .and_then(|bytes| bytes.checked_add(identity.trailer_bytes))
-                != Some(registered.byte_size)
+        let encoding = identity.encoding().map_err(failure)?;
+        let header_len = identity.header_bytes;
+        if identity.payload_bytes(registered.frame_count).map_err(failure)?
+            .checked_add(header_len)
+            .and_then(|bytes| bytes.checked_add(identity.trailer_bytes))
+            != Some(registered.byte_size)
         {
-            return Err(invalid("登记的 WAV 不是可导出的完整原生 PCM16 RIFF"));
+            return Err(invalid("登记的 WAV 不是可导出的完整原生 RIFF"));
         }
         let manifest = RecordManifest::new(
             sequence,
@@ -306,6 +300,7 @@ impl PreparedRun {
             &calibration,
             &channels,
             mono,
+            encoding,
         )?;
         Ok(Self {
             source,
@@ -336,6 +331,7 @@ impl PreparedRun {
                 input,
                 &mut spool,
                 channel_count,
+                self.manifest.sample_bytes,
                 self.manifest.pcm_len,
                 self.trailer_bytes,
                 &source_digest,
@@ -533,33 +529,35 @@ fn split_samples(
     input: &mut (impl Read + ?Sized),
     output: &mut File,
     channel_count: u16,
+    sample_bytes: usize,
     pcm_len: u64,
     trailer_bytes: u64,
     expected: &[u8; 32],
     cancelled: &impl Fn() -> bool,
 ) -> Result<Vec<[u8; 32]>> {
     let channels = usize::from(channel_count);
-    let frame_width = channels * 2;
+    let frame_width = channels * sample_bytes;
     let block_frames = (BLOCK_BYTES / frame_width).max(1);
     let mut pcm = vec![0; block_frames * frame_width];
-    let mut mono = vec![0; block_frames * 2];
+    let mut mono = vec![0; block_frames * sample_bytes];
     let mut digest = Sha256::new();
     let mut channel_digests = vec![Sha256::new(); channels];
     // The pinned source verifier matched this frame count to the WAV data chunk.
     let mut position = 0;
     while position != pcm_len {
         check_cancel(cancelled)?;
-        let frames = ((pcm_len - position) / 2).min(block_frames as u64) as usize;
+        let frames = ((pcm_len - position) / sample_bytes as u64).min(block_frames as u64) as usize;
         let batch = &mut pcm[..frames * frame_width];
         input.read_exact(batch).map_err(failure)?;
         digest.update(&*batch);
-        let channel_batch = &mut mono[..frames * 2];
+        let channel_batch = &mut mono[..frames * sample_bytes];
         for (channel, hasher) in channel_digests.iter_mut().enumerate() {
+            let offset = channel * sample_bytes;
             for (dst, frame) in channel_batch
-                .chunks_exact_mut(2)
+                .chunks_exact_mut(sample_bytes)
                 .zip(batch.chunks_exact(frame_width))
             {
-                dst.copy_from_slice(&frame[channel * 2..channel * 2 + 2]);
+                dst.copy_from_slice(&frame[offset..offset + sample_bytes]);
             }
             output
                 .seek(SeekFrom::Start(pcm_len * channel as u64 + position))
@@ -567,7 +565,7 @@ fn split_samples(
             output.write_all(channel_batch).map_err(failure)?;
             hasher.update(&*channel_batch);
         }
-        position += frames as u64 * 2;
+        position += (frames * sample_bytes) as u64;
     }
     if &<[u8; 32]>::from(digest.finalize()) != expected {
         return Err(invalid("复制的完整 PCM 样本与原生录音封存摘要不符"));
@@ -611,13 +609,14 @@ struct RecordManifest {
     path: String,
     contents: Vec<u8>,
     channels: Vec<RecordChannel>,
+    sample_bytes: usize,
     pcm_len: u64,
 }
 
 struct RecordChannel {
     source_channel: u16,
     path: String,
-    header: [u8; 44],
+    header: Vec<u8>,
     trailer: Vec<u8>,
 }
 
@@ -636,6 +635,7 @@ impl RecordManifest {
         calibration: &Value,
         channels: &[u16],
         mono: WavSpec,
+        encoding: WavEncoding,
     ) -> Result<Self> {
         let workorder = &frozen["workorder"];
         let text = |keys: [&str; 2]| {
@@ -649,9 +649,13 @@ impl RecordManifest {
         let model = text(["model", "product_model"]);
         let directory = format!("records/{sequence:06}_{}", sn_segment(sn));
         let path = format!("{directory}/manifest.json");
+        let sample_bytes = match encoding {
+            WavEncoding::Pcm => 2,
+            WavEncoding::IeeeFloat => 4,
+        };
         let pcm_len = mono
             .expected_frames
-            .checked_mul(2)
+            .checked_mul(sample_bytes as u64)
             .ok_or_else(|| invalid("单通道 RIFF 样本长度超限"))?;
         let channels = channels
             .iter()
@@ -663,7 +667,7 @@ impl RecordManifest {
                 Ok(RecordChannel {
                     source_channel,
                     path: format!("{directory}/audio/CH{}.wav", u32::from(source_channel) + 1),
-                    header: mono_header(mono.sample_rate, pcm_len, trailer.len())?,
+                    header: mono_header(mono, encoding, pcm_len, trailer.len())?,
                     trailer,
                 })
             })
@@ -688,6 +692,7 @@ impl RecordManifest {
             path,
             contents: serde_json::to_vec(&record).map_err(failure)?,
             channels,
+            sample_bytes,
             pcm_len,
         })
     }
@@ -733,7 +738,7 @@ impl RecordManifest {
             if member.name() != item.path || member.size() != item.byte_size(self.pcm_len) {
                 return Err(invalid("压缩包中音频通道身份或长度不符"));
             }
-            let mut header = [0; 44];
+            let mut header = vec![0; item.header.len()];
             member.read_exact(&mut header).map_err(failure)?;
             let mut digest = Sha256::new();
             let copied = copy_bounded(&mut member, &mut digest, self.pcm_len, cancelled)?;
@@ -811,22 +816,19 @@ fn verify_package(
     Ok(())
 }
 
-fn mono_header(sample_rate: u32, pcm_len: u64, trailer_len: usize) -> Result<[u8; 44]> {
-    let data = u32::try_from(pcm_len).map_err(|_| invalid("单通道 RIFF 样本长度超限"))?;
-    let riff = data
-        .checked_add(36)
-        .and_then(|size| size.checked_add(u32::try_from(trailer_len).ok()?))
-        .ok_or_else(|| invalid("单通道 RIFF 长度超限"))?;
-    let rate = sample_rate
-        .checked_mul(2)
-        .ok_or_else(|| invalid("音频字节速率超限"))?;
-    let mut bytes =
-        *b"RIFF    WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00        \x02\x00\x10\x00data    ";
-    bytes[4..8].copy_from_slice(&riff.to_le_bytes());
-    bytes[24..28].copy_from_slice(&sample_rate.to_le_bytes());
-    bytes[28..32].copy_from_slice(&rate.to_le_bytes());
-    bytes[40..44].copy_from_slice(&data.to_le_bytes());
-    Ok(bytes)
+fn mono_header(mono: WavSpec, encoding: WavEncoding, pcm_len: u64, trailer_len: usize) -> Result<Vec<u8>> {
+    let mut header = match encoding {
+        WavEncoding::Pcm => {
+            if mono.pcm16_container().map_err(failure)? != WavContainer::Riff {
+                return Err(invalid("单通道 RIFF 长度超限"));
+            }
+            mono.pcm16_finished_header()
+        }
+        WavEncoding::IeeeFloat => mono.float32_finished_header(),
+    }.map_err(failure)?;
+    let riff_size = checked_riff_size(header.len() as u64, pcm_len, trailer_len as u64).map_err(failure)?;
+    header[4..8].copy_from_slice(&riff_size.to_le_bytes());
+    Ok(header)
 }
 
 fn copy_bounded(
@@ -1120,6 +1122,7 @@ pub(crate) mod tests {
         channel_order: [u16; 2],
         samples: [f32; 6],
         with_trailer: bool,
+        float: bool,
     ) -> DevelopArtifactIdentity {
         let RunAudioExportSelection { run_id, audio_id } = selection;
         let config = json!({
@@ -1157,25 +1160,19 @@ pub(crate) mod tests {
             context: json!({"config":config,"hardware":managed,"binding":binding,
                 "calibration":calibration,"frame_origin":"fresh_stream"}),
         };
-        let mut wav = DevelopAudioWriter::create(root, filename, spec, 1024).unwrap();
-        let identity = wav.identity().clone();
-        wav.activate(&identity).unwrap();
-        wav.bind_window(
-            0,
-            json!({"mode":"fresh_stream","trigger_clock_verified":false}),
-        )
-        .unwrap();
-        wav.append_projected(
-            ProjectedChunk {
-                source_generation: 42,
-                first_source_frame: 0,
-                samples: Arc::from(samples),
-            },
-            &|| false,
-        )
-        .unwrap();
-        wav.seal_complete().unwrap();
-        drop(wav);
+        let trigger = json!({"mode":"fresh_stream","trigger_clock_verified":false});
+        let identity = if float {
+            let mut wav = DevelopAudioWriter::create(root, filename, spec, 1024).unwrap();
+            let identity = wav.identity().clone();
+            wav.activate(&identity).unwrap();
+            wav.bind_window(0, trigger).unwrap();
+            wav.append_projected(ProjectedChunk { source_generation: 42, first_source_frame: 0,
+                samples: Arc::from(samples) }, &|| false).unwrap();
+            wav.seal_complete().unwrap();
+            identity
+        } else {
+            crate::develop_capture_recovery_rpc::tests::legacy_pcm_capture(root, filename, spec, 0, trigger, &samples)
+        };
         let hardware =
             json!({"managed_input":managed,"native_binding":binding,"capture_artifacts":identity});
         connection
@@ -1193,8 +1190,9 @@ pub(crate) mod tests {
             )
             .unwrap();
         let size = fs::metadata(&identity.logical_wav_path).unwrap().len();
-        connection.execute("INSERT INTO audio VALUES (?1,?2,?3,'CAPTURED_AUDIO',?4,1,?5,'WAV_PCM',48000,2,3,1,?6,?7,?7)",
-            params![audio_id,save_id,run_id,identity.source_identity,identity.logical_wav_path.to_str().unwrap(),size,FINISHED]).unwrap();
+        connection.execute("INSERT INTO audio VALUES (?1,?2,?3,'CAPTURED_AUDIO',?4,1,?5,?6,48000,2,3,1,?7,?8,?8)",
+            params![audio_id,save_id,run_id,identity.source_identity,identity.logical_wav_path.to_str().unwrap(),
+                if float { "WAV_IEEE_FLOAT" } else { "WAV_PCM" },size,FINISHED]).unwrap();
         identity
     }
 
@@ -1207,7 +1205,14 @@ pub(crate) mod tests {
         root: &Path,
         with_trailer: bool,
     ) -> (Connection, RunAudioExportSelection, DevelopArtifactIdentity) {
+        stereo_fixture_with_format(root, with_trailer, false)
+    }
+
+    fn stereo_fixture_with_format(root: &Path, with_trailer: bool, float: bool)
+        -> (Connection, RunAudioExportSelection, DevelopArtifactIdentity)
+    {
         let connection = create_store(&root.join("run_v2.db"));
+        if float { connection.execute_batch("PRAGMA user_version=3").unwrap(); }
         let selection = RunAudioExportSelection {
             run_id: RUN.into(),
             audio_id: AUDIO.into(),
@@ -1222,6 +1227,7 @@ pub(crate) mod tests {
             [3, 0],
             [0.5, -0.5, 0.25, -0.25, 1.0, 0.0],
             with_trailer,
+            float,
         );
         (connection, selection, identity)
     }
@@ -1308,6 +1314,31 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn exports_float_mono_without_reencoding_the_payload() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap();
+        let output = root.join("record.zip");
+        let (_, _, identity) = stereo_fixture_with_format(&root, true, true);
+        let report = export(&root.join("run_v2.db"), RUN, AUDIO, &output, Arc::new(AtomicBool::new(false))).unwrap();
+        let source = fs::read(&identity.logical_wav_path).unwrap();
+        let samples = [0.5_f32, -0.5, 0.25, -0.25, 1.0, 0.0];
+        let payload: Vec<_> = samples.into_iter().flat_map(f32::to_le_bytes).collect();
+        assert_eq!(&source[58..82], payload);
+        assert_eq!(report.pcm16_sha256, hex(&Sha256::digest(payload)));
+        let mut zip = ZipArchive::new(File::open(output).unwrap()).unwrap();
+        for (column, physical) in [3, 0].into_iter().enumerate() {
+            let mut bytes = Vec::new();
+            zip.by_name(&format!("records/000001_fixture/audio/CH{}.wav", physical + 1)).unwrap().read_to_end(&mut bytes).unwrap();
+            let mono: Vec<_> = samples.into_iter().skip(column).step_by(2).flat_map(f32::to_le_bytes).collect();
+            assert_eq!(&bytes[38..42], b"fact");
+            assert_eq!(&bytes[46..50], &3u32.to_le_bytes());
+            assert_eq!(&bytes[58..70], mono);
+            assert_eq!(validate_wav_and_hash(&mut Cursor::new(&bytes), 48_000).unwrap().1, <[u8;32]>::from(Sha256::digest(mono)));
+            assert!(read_from_reader(&mut Cursor::new(bytes)).unwrap().is_some());
+        }
+    }
+
+    #[test]
     fn split_samples_reads_exact_pcm_and_requires_the_declared_trailer_length() {
         let pcm = [1, 2, 3, 4, 5, 6, 7, 8];
         let mut source = pcm.to_vec();
@@ -1317,6 +1348,7 @@ pub(crate) mod tests {
         let hashes = split_samples(
             &mut source.as_slice(),
             &mut spool,
+            2,
             2,
             4,
             4,
@@ -1338,6 +1370,7 @@ pub(crate) mod tests {
                 &mut source.as_slice(),
                 &mut spool,
                 2,
+                2,
                 4,
                 declared,
                 &digest,
@@ -1351,10 +1384,11 @@ pub(crate) mod tests {
     fn mono_riff_size_checks_trailer_at_the_u32_limit() {
         // The maximum even RIFF size leaves space for a four-byte trailer here.
         let pcm_len = u64::from(u32::MAX) - 1 - 36 - 4;
-        let header = mono_header(48_000, pcm_len, 4).unwrap();
+        let mono = WavSpec {sample_rate: 48_000, channels: 1, expected_frames: pcm_len / 2};
+        let header = mono_header(mono, WavEncoding::Pcm, pcm_len, 4).unwrap();
         assert_eq!(header[4..8], (u32::MAX - 1).to_le_bytes());
         assert_eq!(header[40..44], (pcm_len as u32).to_le_bytes());
-        assert!(mono_header(48_000, pcm_len, 6).is_err());
+        assert!(mono_header(mono, WavEncoding::Pcm, pcm_len, 6).is_err());
     }
 
     #[test]
@@ -1467,6 +1501,7 @@ pub(crate) mod tests {
             " CON/a. ",
             [3, 0],
             [0.5, -0.5, 0.25, -0.25, 1.0, 0.0],
+            false,
             false,
         );
         assert!(serde_json::to_value(&identity)
@@ -1588,6 +1623,7 @@ pub(crate) mod tests {
             [3, 0],
             [0.5, -0.5, 0.25, -0.25, 1.0, 0.0],
             false,
+            false,
         );
         let second_file = record_audio_fixture(
             &root,
@@ -1598,6 +1634,7 @@ pub(crate) mod tests {
             " CON/a. ",
             [2, 5],
             [-0.25, 0.75, 0.0, -0.125, -1.0, 0.25],
+            false,
             false,
         );
         declare_trailer_bytes(&connection, &second.run_id, 0);

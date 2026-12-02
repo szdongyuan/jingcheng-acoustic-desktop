@@ -830,29 +830,20 @@ pub(crate) mod tests {
                 context: json!({"config":config,"hardware":managed,"binding":binding,
                     "calibration":calibration,"frame_origin":"fresh_stream"}),
             };
-            let mut writer =
-                DevelopAudioWriter::create(&audio_dir, "HISTSTFT.WAV", spec, n as usize * 8)
-                    .unwrap();
-            let identity = writer.identity().clone();
-            writer.activate(&identity).unwrap();
-            writer
-                .bind_window(
-                    0,
-                    json!({"mode":"fresh_stream","trigger_clock_verified":false}),
-                )
-                .unwrap();
+            let trigger = json!({"mode":"fresh_stream","trigger_clock_verified":false});
             let samples = (0..n * 2).map(|_| sample(&mut seed)).collect::<Vec<_>>();
-            writer
-                .append_projected(
-                    ProjectedChunk {
-                        source_generation: 42,
-                        first_source_frame: 0,
-                        samples: Arc::from(samples),
-                    },
-                    &|| false,
-                )
-                .unwrap();
-            writer.seal_complete().unwrap();
+            let identity = if float {
+                let mut writer = DevelopAudioWriter::create(&audio_dir, "HISTSTFT.WAV", spec, n as usize * 8).unwrap();
+                let identity = writer.identity().clone();
+                writer.activate(&identity).unwrap();
+                writer.bind_window(0, trigger).unwrap();
+                writer.append_projected(ProjectedChunk {source_generation: 42, first_source_frame: 0,
+                    samples: Arc::from(samples)}, &|| false).unwrap();
+                writer.seal_complete().unwrap();
+                identity
+            } else {
+                crate::develop_capture_recovery_rpc::tests::legacy_pcm_capture(&audio_dir, "HISTSTFT.WAV", spec, 0, trigger, &samples)
+            };
             let hw = json!({"managed_input":managed,"native_binding":binding,"capture_artifacts":identity});
             (
                 identity.logical_wav_path,
@@ -946,7 +937,7 @@ pub(crate) mod tests {
 
     #[test]
     fn captured_and_imported_pcm16_and_float_preserve_range_mapping_calibration_and_db_reference() {
-        for (captured, float) in [(true, false), (false, false), (false, true)] {
+        for (captured, float) in [(true, false), (true, true), (false, false), (false, true)] {
             let f = fixture(captured, float, 8000, 0.5, false);
             let mut cache = HistoricalStftCache::default();
             let (a, b) = if captured { (3, 1) } else { (0, 1) };

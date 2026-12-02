@@ -101,8 +101,9 @@ function selectRun(row: Row): SelectedRun {
   if (!uuid.test(row.run_id)) issue = '运行编号无法核对';
   else if (!terminal.has(row.state)) issue = '运行尚未结束';
   else if (!audioId) issue = '缺少已登记音频';
-  else if (row.ingress_kind !== 'CAPTURED' || row.audio?.source_kind !== 'CAPTURED_AUDIO' || row.audio.container_format !== 'WAV_PCM') {
-    issue = '该项音频不属于原生 PCM 录音';
+  else if (row.ingress_kind !== 'CAPTURED' || row.audio?.source_kind !== 'CAPTURED_AUDIO'
+    || (row.audio.container_format !== 'WAV_PCM' && row.audio.container_format !== 'WAV_IEEE_FLOAT')) {
+    issue = '该项音频不属于原生 WAV 录音';
   }
   return { audioId, issue, faultVersion: archiveFaultVersion(row), terminal: terminal.has(row.state) };
 }

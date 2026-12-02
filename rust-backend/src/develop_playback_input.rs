@@ -187,7 +187,7 @@ impl SavedAudio {
             self.source_kind.as_str(),
             self.format.as_str(),
         ) {
-            ("CAPTURED", "CAPTURED_AUDIO", "WAV_PCM") => true,
+            ("CAPTURED", "CAPTURED_AUDIO", "WAV_PCM" | "WAV_IEEE_FLOAT") => true,
             ("IMPORTED", "IMPORTED_SOURCE", "WAV_PCM" | "WAV_IEEE_FLOAT") => true,
             _ => false,
         };
@@ -324,7 +324,8 @@ pub(crate) fn open(
         if !encoding_matches
             || info.channels != row.channels
             || info.frames != row.frames
-            || (row.ingress == "CAPTURED" && info.bits_per_sample != 16)
+            || (row.ingress == "CAPTURED"
+                && !matches!((info.encoding, info.bits_per_sample), (WavEncoding::Pcm, 16) | (WavEncoding::IeeeFloat, 32)))
         {
             return Err(unavailable("实际 WAV 格式、通道或帧数与登记不一致"));
         }
@@ -651,6 +652,25 @@ pub(crate) mod tests {
         let mut samples = [0.0; 4];
         assert_eq!(wav.read_frames(&mut samples).unwrap(), 2);
         assert_eq!(samples, [0.5, -0.5, 0.0, 0.25]);
+    }
+
+    #[test]
+    fn captured_float_playback_accepts_32_bit_volts_and_clamps_at_output() {
+        let (_root, db, conn, path) = fixture();
+        let spec = jingchen_backend::wav_store::WavSpec {sample_rate:48_000, channels:2, expected_frames:3};
+        fs::remove_file(&path).unwrap();
+        let mut store = jingchen_backend::wav_store::WavStore::create_new(&path, spec).unwrap();
+        store.append(&[3.0, 0.0, -3.0, 0.0, 0.125, 0.0]).unwrap();
+        store.finish(jingchen_backend::wav_store::FinishMode::Complete);
+        drop(store);
+        conn.execute_batch("UPDATE audio SET container_format='WAV_IEEE_FLOAT',byte_size=82;
+            UPDATE run SET config_snapshot_json=json_set(config_snapshot_json,'$.config.monitor_gain_db',0.0);").unwrap();
+        let request = RunPlaybackRequest::read(&json!({"run_id":RUN,"audio_id":AUDIO,"channel_indices":[4]})).unwrap();
+        let prepared = open(&db, &request, Arc::default()).unwrap();
+        let rendered = jingchen_backend::playback_output::render_clip_to_vec(
+            prepared.reader, prepared.columns, prepared.range, prepared.gain_db,
+        ).unwrap();
+        assert_eq!(rendered, [1.0, -1.0, 0.125]);
     }
 
     #[test]

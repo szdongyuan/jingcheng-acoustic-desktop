@@ -136,7 +136,7 @@ impl PreparedArm {
         if let Some(hold) = PREPARATION_BARRIER.get() {
             hold(canceled)?;
         }
-        CaptureStore::new(&data.join("run_v2.db")).check_encoding(WavEncoding::Pcm)?;
+        CaptureStore::new(&data.join("run_v2.db")).check_encoding(WavEncoding::IeeeFloat)?;
         let connection = database::open_configuration(configuration, true)
             .map_err(|detail| ("CONFIG_SNAPSHOT_ERROR", detail))?;
         let plans = StationPlanSet::load(

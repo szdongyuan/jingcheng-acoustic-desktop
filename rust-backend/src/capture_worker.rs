@@ -8281,7 +8281,8 @@ mod tests {
             Err(PreparedEnvelopeError::NotSubmitted { reason:PretriggerError::NeedMoreAudio, bound }) => bound,
             other => panic!("expected guard: {other:?}"),
         };
-        let bits = [0x8000_0000_u32, 0x7fc0_0042, 0x3f80_0000, 0x4000_0000];
+        // CPAL rejects non-finite samples before custody, even for an invalid QPC.
+        let bits = [0x8000_0000_u32, 0x3f00_0042, 0x3f80_0000, 0x4000_0000];
         let samples = bits.map(f32::from_bits);
         worker.input.synthetic_push_with_qpc(&samples, Some(0.0), 0, 1_018_000_000);
         worker.input.synthetic_push_with_qpc(&[12.0, 13.0, 14.0, 15.0], Some(0.0), 1_012_000_000, 1_022_000_000);

@@ -6,7 +6,8 @@ use jingchen_backend::audio::CaptureFilterPolicy;
 use jingchen_backend::audio_output::FrozenOutput;
 use jingchen_backend::develop_analysis_inputs::{FrozenDevelopAnalysis, RegisteredPcmFacts};
 use jingchen_backend::develop_goldens::DevelopGoldens;
-use jingchen_backend::wav_store::{WavContainer, WavSpec};
+use jingchen_backend::wav_calibration_metadata::build_capture_metadata;
+use jingchen_backend::wav_store::{checked_riff_size, WavContainer, WavSpec};
 use jingchen_backend::{config_read, legacy_config};
 use rusqlite::{params, OptionalExtension, Transaction};
 use serde_json::{json, Map, Value};
@@ -40,6 +41,13 @@ pub(crate) struct CapturePlan {
 }
 
 impl CapturePlan {
+    pub(crate) fn calibration_trailer(&self) -> Result<Vec<u8>> {
+        build_capture_metadata(&self.physical_columns, &self.calibration_snapshot)
+            .map_err(|error| ("CAPTURE_STORE_WAV", error))?
+            .encode_info_list_chunk()
+            .map_err(|error| ("CAPTURE_STORE_WAV", error.to_string()))
+    }
+
     pub(crate) fn requests_goldens(&self) -> Result<bool> {
         jingchen_backend::develop_goldens::has_requested_goldens(
             &self.config_snapshot["config"],
@@ -182,10 +190,9 @@ impl CapturePlan {
             channels: columns.len() as u16,
             expected_frames: frames as u64,
         };
-        if spec.pcm16_container().map_err(invalid)? != WavContainer::Riff {
-            return Err(invalid(
-                "录音目标超出了当前 develop 分析可读取的 RIFF 文件容量",
-            ));
+        let capacity = || invalid("录音目标超出了当前 develop 分析可读取的 RIFF 文件容量");
+        if spec.container().map_err(invalid)? != WavContainer::Riff {
+            return Err(capacity());
         }
         let filter_policy = CaptureFilterPolicy::from_config(&config);
         let mut config_snapshot = json!({
@@ -244,7 +251,7 @@ impl CapturePlan {
         if !channel_standard_spls.is_empty() {
             calibration_snapshot["channel_standard_spls"] = json!(channel_standard_spls);
         }
-        Ok(Self {
+        let plan = Self {
             config_id,
             hardware,
             physical_columns: columns,
@@ -254,7 +261,11 @@ impl CapturePlan {
             calibration_snapshot,
             frozen_output,
             current_meter: Ok(None),
-        })
+        };
+        let payload_bytes = spec.expected_frames * u64::from(spec.channels) * 4;
+        checked_riff_size(spec.header_len().map_err(invalid)?, payload_bytes, plan.calibration_trailer()?.len() as u64)
+            .map_err(|_| capacity())?;
+        Ok(plan)
     }
 }
 
@@ -628,6 +639,17 @@ mod tests {
             calibration_sha256: String::new(),
         };
         (raw, hardware)
+    }
+
+    #[test]
+    fn capture_capacity_counts_float_samples_and_calibration_trailer() {
+        let (mut config, hardware) = inputs();
+        let riff_frames = (u64::from(u32::MAX) - 50) / (4 * 2);
+        for frames in [riff_frames, riff_frames + 2] {
+            config["config"]["record_duration"] = json!(frames as f64 / hardware.descriptor.sample_rate_hz);
+            let error = CapturePlan::freeze(config.clone(), 1, hardware.clone(), &json!({}), None).err().unwrap();
+            assert_eq!(error.1, "录音目标超出了当前 develop 分析可读取的 RIFF 文件容量");
+        }
     }
 
     #[test]

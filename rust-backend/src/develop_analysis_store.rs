@@ -439,7 +439,9 @@ pub(crate) fn next_automatic_initial_analysis(
            FROM main.run AS r JOIN main.audio AS a ON a.run_id=r.run_id COLLATE BINARY
           WHERE r.state='ACTIVE' AND r.causal_revision=0
             AND ((r.ingress_kind='CAPTURED' COLLATE BINARY AND r.trigger_source IN ('SCANNER','MANUAL')
-                   AND a.source_kind='CAPTURED_AUDIO' COLLATE BINARY AND a.container_format='WAV_PCM' COLLATE BINARY)
+                   AND a.source_kind='CAPTURED_AUDIO' COLLATE BINARY
+                   AND (a.container_format='WAV_PCM' COLLATE BINARY
+                        OR (?7=3 AND a.container_format='WAV_IEEE_FLOAT' COLLATE BINARY)))
                  OR (r.ingress_kind='IMPORTED' COLLATE BINARY AND r.trigger_source='IMPORT' COLLATE BINARY
                    AND a.source_kind='IMPORTED_SOURCE' COLLATE BINARY
                    AND (a.container_format='WAV_PCM' COLLATE BINARY
@@ -698,7 +700,7 @@ impl<'path> AnalysisStore<'path> {
              WHERE a.run_id=?1 COLLATE BINARY AND a.audio_id=?2 COLLATE BINARY
                AND r.ingress_kind=?3 COLLATE BINARY AND a.source_kind=?4 COLLATE BINARY
                AND (a.container_format='WAV_PCM' COLLATE BINARY
-                    OR (?3='IMPORTED' AND ?5=3 AND a.container_format='WAV_IEEE_FLOAT' COLLATE BINARY))",
+                    OR (?5=3 AND a.container_format='WAV_IEEE_FLOAT' COLLATE BINARY))",
             params![run_id,audio_id,ingress_kind,source_kind,schema],
             |row| Ok(RegisteredAudio {
                 db_path:self.db_path.to_owned(),run_id:run_id.into(),audio_id:audio_id.into(),
@@ -1038,7 +1040,7 @@ mod tests {
             "UPDATE run SET causal_revision=1",
             "UPDATE run SET ingress_kind='IMPORTED'",
             "UPDATE audio SET source_kind='IMPORTED_AUDIO'",
-            "UPDATE audio SET container_format='WAV_IEEE_FLOAT'",
+            "UPDATE audio SET container_format='FLAC'",
         ] {
             conn.execute_batch(sql).unwrap();
             assert_eq!(next_automatic_initial_analysis(&path, None).unwrap(), None, "{sql}");
@@ -1047,6 +1049,19 @@ mod tests {
         assert!(next_automatic_initial_analysis(&path, None).unwrap().is_some());
         conn.execute("INSERT INTO analysis_attempt (attempt_id,run_id,audio_id,attempt_kind,state,queued_at,updated_at) VALUES (?1,?2,?3,'REANALYSIS','QUEUED',?4,?4)", params![ATTEMPT,RUN,AUDIO,SUBMITTED]).unwrap();
         assert_eq!(next_automatic_initial_analysis(&path, None).unwrap(), None);
+    }
+
+    #[test]
+    fn v3_captured_float_is_a_registered_and_automatic_candidate() {
+        let (_root, path, conn) = fixture();
+        let snapshot = json!({"workorder":{"scanner_ingress":{"schema":SCANNER_INGRESS_SCHEMA}}});
+        conn.execute("UPDATE run SET trigger_source='SCANNER',config_snapshot_json=?1", [snapshot.to_string()]).unwrap();
+        conn.execute_batch("PRAGMA user_version=3; UPDATE audio SET container_format='WAV_IEEE_FLOAT';").unwrap();
+        let registered = AnalysisStore::new(&path).registered_audio(RUN, AUDIO).unwrap();
+        assert_eq!(registered.container_format(), "WAV_IEEE_FLOAT");
+        assert_eq!(next_automatic_initial_analysis(&path, None).unwrap(), Some(AutomaticInitialAnalysis {
+            run_id:RUN.into(), audio_id:AUDIO.into(), accepted_at:SUBMITTED.into(), imported:false,
+        }));
     }
 
     #[test]

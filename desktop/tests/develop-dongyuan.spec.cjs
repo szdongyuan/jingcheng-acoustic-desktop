@@ -197,6 +197,31 @@ test('develop maintains a registered Dongyuan input and saves its configuration'
   }
 });
 
+function expectNativeWav(wav, frames, channels, rate, tag = 3) {
+  expect(wav.toString('ascii', 0, 4)).toBe('RIFF');
+  expect(wav.readUInt32LE(4) + 8).toBe(wav.length);
+  expect(wav.readUInt16LE(20)).toBe(tag);
+  expect(wav.readUInt16LE(22)).toBe(channels);
+  expect(wav.readUInt32LE(24)).toBe(rate);
+  const width = tag === 3 ? 4 : 2;
+  expect(wav.readUInt16LE(34)).toBe(width * 8);
+  if (tag === 3) {
+    expect(wav.toString('ascii', 38, 42)).toBe('fact');
+    expect(wav.readUInt32LE(46)).toBe(frames);
+  }
+  const start = tag === 3 ? 58 : 44;
+  expect(wav.toString('ascii', start - 8, start - 4)).toBe('data');
+  const size = frames * channels * width;
+  expect(wav.readUInt32LE(start - 4)).toBe(size);
+  const end = start + size;
+  expect(wav.length).toBeGreaterThanOrEqual(end);
+  if (end < wav.length) {
+    expect(wav.toString('ascii', end, end + 4)).toBe('LIST');
+    expect(end + 8 + wav.readUInt32LE(end + 4)).toBe(wav.length);
+  }
+  return wav.subarray(start, end);
+}
+
 test('develop records the selected configuration through the Electron controls', async ({}, info) => {
   test.setTimeout(90_000);
   const root = fs.realpathSync(preparedFixture);
@@ -270,11 +295,7 @@ test('develop records the selected configuration through the Electron controls',
     const finalPath = fs.realpathSync(captured.path);
     expect(path.dirname(finalPath).toLowerCase()).toBe(path.join(root, 'data', 'run_audio').toLowerCase());
     const wav = fs.readFileSync(finalPath);
-    expect(wav.toString('ascii', 0, 4)).toBe('RIFF');
-    expect(wav.readUInt16LE(20)).toBe(1);
-    expect(wav.readUInt32LE(24)).toBe(48000);
-    expect(wav.readUInt16LE(34)).toBe(16);
-    expect(wav.length).toBe(44 + 48000 * 2 * wav.readUInt16LE(22));
+    expectNativeWav(wav, 48000, wav.readUInt16LE(22), 48000);
     await page.screenshot({ path: info.outputPath('develop-dongyuan-recorded.png') });
     if (fixture.analysis) {
       await expect(page.getByText('分析已保存', { exact: true })).toBeVisible({ timeout: 30_000 });
@@ -333,9 +354,10 @@ test('develop records the selected configuration through the Electron controls',
       const newFiles = fs.readdirSync(recoveryFolder).filter(name => /\.wav$/i.test(name) && !priorFiles.has(name));
       expect(newFiles).toHaveLength(1);
       const restored = fs.readFileSync(path.join(recoveryFolder, newFiles[0]));
-      expect(restored.toString('ascii', 0, 4)).toBe('RIFF');
-      expect(restored.length).toBe(44 + original.frames * 2 * restored.readUInt16LE(22));
-      expect(createHash('sha256').update(restored.subarray(44)).digest('hex')).toBe(original.pcm16_sha256);
+      const tag = restored.readUInt16LE(20);
+      expect([1, 3]).toContain(tag);
+      const payload = expectNativeWav(restored, original.frames, restored.readUInt16LE(22), restored.readUInt32LE(24), tag);
+      expect(createHash('sha256').update(payload).digest('hex')).toBe(original.pcm16_sha256);
     }
     if (fixture.overlap) {
       const [left, right] = fixture.overlap.runs;
@@ -432,11 +454,7 @@ test('develop records the selected configuration through the Electron controls',
       const peerPath = fs.realpathSync(saved.path);
       expect(path.dirname(peerPath).toLowerCase()).toBe(path.join(root, 'data', 'run_audio').toLowerCase());
       const peer = fs.readFileSync(peerPath);
-      expect(peer.toString('ascii', 0, 4)).toBe('RIFF');
-      expect(peer.readUInt16LE(22)).toBe(right.channels.length);
-      expect(peer.readUInt32LE(24)).toBe(right.sample_rate_hz);
-      expect(peer.readUInt16LE(34)).toBe(16);
-      expect(peer.length).toBe(44 + right.frames * 2 * right.channels.length);
+      expectNativeWav(peer, right.frames, right.channels.length, right.sample_rate_hz);
 
       await expect(task).toHaveValue(leftRun.run_id);
       await expect(controls.locator('.status-badge')).toHaveText('录音已停止');

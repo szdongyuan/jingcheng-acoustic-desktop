@@ -154,6 +154,14 @@ impl WavSpec {
         Ok(header(self, self.expected_frames, PayloadFormat::Pcm16))
     }
 
+    /// Header for a complete IEEE Float32 RIFF file of exactly this geometry.
+    pub fn float32_finished_header(self) -> Result<Vec<u8>, String> {
+        if self.container()? != WavContainer::Riff {
+            return Err("Float32 WAV exceeds RIFF capacity".into());
+        }
+        Ok(header(self, self.expected_frames, PayloadFormat::Float32))
+    }
+
     fn encoded_header_len(self, format: PayloadFormat) -> u64 {
         if self.is_rf64(format) {
             format.riff_header_len() + RF64_DS64_LEN
@@ -346,7 +354,16 @@ impl WavStore<crate::anchored_wav::AnchoredWav> {
         file: crate::anchored_wav::AnchoredWav,
         spec: WavSpec,
     ) -> Result<Self, WavError> {
-        Self::from_anchored_with_format(file, spec, PayloadFormat::Float32, Vec::new())
+        Self::from_anchored_with_trailer(file, spec, Vec::new())
+    }
+
+    /// Initialize an IEEE Float32 WAV and append the trailer only on complete finalization.
+    pub fn from_anchored_with_trailer(
+        file: crate::anchored_wav::AnchoredWav,
+        spec: WavSpec,
+        trailer: Vec<u8>,
+    ) -> Result<Self, WavError> {
+        Self::from_anchored_with_format(file, spec, PayloadFormat::Float32, trailer)
     }
 
     /// Initialize an already-exclusively-created file as signed PCM16 WAV.
@@ -474,8 +491,8 @@ impl<W: WavFile> WavStore<W> {
         if received > self.spec.expected_frames {
             return Err(self.latch("input exceeds the expected recording frame count"));
         }
-        if self.format == PayloadFormat::Pcm16 && samples.iter().any(|sample| !sample.is_finite()) {
-            return Err(self.latch("PCM16 input contains a non-finite sample"));
+        if samples.iter().any(|sample| !sample.is_finite()) {
+            return Err(self.latch("WAV input contains a non-finite sample"));
         }
         self.received_frames = received;
         if samples.is_empty() {
@@ -707,7 +724,7 @@ fn patch_riff_size(file: &mut impl WavFile, riff_size: u32) -> io::Result<()> {
     file.sync_all()
 }
 
-pub(crate) fn checked_riff_size(
+pub fn checked_riff_size(
     header_bytes: u64,
     data_bytes: u64,
     trailer_bytes: u64,
@@ -997,16 +1014,20 @@ mod tests {
     }
 
     #[test]
-    fn pcm16_nonfinite_block_keeps_prior_complete_frames_without_silent_conversion() {
-        for invalid in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
-            let mut store = pcm16_memory_store(3);
-            store.append(&[0.5, -0.5]).unwrap();
-            store.sync().unwrap();
-            assert!(store.append(&[0.125, 0.25, invalid, -1.0]).is_err());
-            let report = store.finish(FinishMode::Complete);
-            assert_eq!(report.outcome, WavOutcome::Partial);
-            assert_eq!((report.received_frames, report.durable_frames), (1, 1));
-            assert_eq!(store.file.bytes.len(), 48);
+    fn nonfinite_block_keeps_synced_prefix_unchanged_in_both_encodings() {
+        for new_store in [pcm16_memory_store, memory_store] {
+            for invalid in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+                let mut store = new_store(3);
+                store.append(&[0.5, -0.5]).unwrap();
+                store.sync().unwrap();
+                let synced = store.file.bytes.clone();
+                assert!(store.append(&[0.125, 0.25, invalid, -1.0]).is_err());
+                assert_eq!(store.file.bytes, synced);
+                let report = store.finish(FinishMode::Complete);
+                assert_eq!(report.outcome, WavOutcome::Partial);
+                assert_eq!((report.received_frames, report.durable_frames), (1, 1));
+                assert_eq!(store.file.bytes, synced);
+            }
         }
     }
 

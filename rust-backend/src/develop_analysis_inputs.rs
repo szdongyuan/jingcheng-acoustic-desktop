@@ -8,7 +8,7 @@ use std::ops::Range;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
-use crate::playback_wav::{Container, WavStream, MAX_CHANNELS};
+use crate::playback_wav::{Container, Encoding, WavStream, MAX_CHANNELS};
 use crate::record_analysis::{self, AcousticFacts, AnalysisError, RecordAnalysis};
 
 const MAX_SNAPSHOT_BYTES: usize = 1024 * 1024;
@@ -345,7 +345,11 @@ impl FrozenDevelopAnalysis {
                 "已登记录音与分析所需的 WAV 几何不一致",
             ));
         }
-        wav.restore_develop_pcm16_scale()?;
+        match (info.encoding, info.bits_per_sample) {
+            (Encoding::Pcm, 16) => wav.restore_develop_pcm16_scale()?,
+            (Encoding::Float, 32) => {},
+            _ => return Err(AnalysisError::Unavailable("已登记录音需要 PCM16 或 IEEE Float32 WAV")),
+        }
         Ok(wav)
     }
 }
@@ -665,6 +669,33 @@ mod tests {
         assert!(channels[1].spl_leq_db.is_none());
         assert!(channels[2].spl_leq_db.is_none());
         assert_eq!(measured.judgment.status, JudgmentStatus::Ok);
+    }
+
+    #[test]
+    fn captured_float_preserves_submillivolt_spl() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("VOLTAGE.WAV");
+        let spec = crate::wav_store::WavSpec { sample_rate: 48_000, channels: 3, expected_frames: 4800 };
+        let mut store = crate::wav_store::WavStore::create_new(&path, spec).unwrap();
+        let samples: Vec<_> = (0..spec.expected_frames).flat_map(|frame| {
+            let phase = std::f64::consts::TAU * (frame % 48) as f64 / 48.0;
+            [(0.0001 * std::f64::consts::SQRT_2 * phase.sin()) as f32, 0.0, 0.0]
+        }).collect();
+        store.append(&samples).unwrap();
+        assert_eq!(store.finish(crate::wav_store::FinishMode::Complete).outcome, crate::wav_store::WavOutcome::Complete);
+        drop(store);
+        let mut config = envelope();
+        config["config"]["input_device_samplerate"] = json!(48_000);
+        config["analysis"]["window_start_seconds"] = json!(0.0);
+        config["analysis"]["window_end_seconds"] = json!(0.1);
+        let calibration = json!({"hardware_id":7,"calibration_revision":3,"calibration_version":2,
+            "channels":[[4,true,1,120.0],[2,true,1,94.0]]});
+        let frozen = FrozenDevelopAnalysis::decode(
+            RegisteredPcmFacts {sample_rate: spec.sample_rate, frame_count: spec.expected_frames, ..facts()},
+            &config.to_string(), &calibration.to_string(),
+        ).unwrap();
+        let measured = frozen.analyze_verified_pcm(std::fs::File::open(path).unwrap(), || false).unwrap();
+        assert!((measured.channels[0].spl_leq_db.unwrap() - 40.0).abs() < 0.005);
     }
 
     const WINDOW_CASES: [(f64, f64, u32, u64, Range<u64>); 3] = [

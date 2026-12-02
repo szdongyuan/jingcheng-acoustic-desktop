@@ -2,13 +2,12 @@
 
 from contextlib import closing
 import hashlib
-import io
 import json
+import math
 from pathlib import Path
 import sqlite3
 import struct
 import sys
-import wave
 import zlib
 
 
@@ -50,16 +49,25 @@ def verify_audio(data, row, cycle, recovery):
     assert audio_path.parent == (data / "run_audio").resolve(strict=True)
     assert audio_path == Path(observed["path"]).resolve(strict=True)
     content = audio_path.read_bytes()
-    with wave.open(io.BytesIO(content)) as recording:
-        channels, rate, frames = recording.getnchannels(), recording.getframerate(), recording.getnframes()
-        assert recording.getsampwidth() == 2 and recording.getcomptype() == "NONE"
-        pcm = recording.readframes(frames)
+    assert content[:4] == b"RIFF" and content[8:16] == b"WAVEfmt "
+    assert len(content) == row["byte_size"] == struct.unpack_from("<I", content, 4)[0] + 8
+    fmt_size, tag, channels, rate, byte_rate, align, bits, extra = struct.unpack_from("<IHHIIHHH", content, 16)
+    assert (fmt_size, tag, align, bits, extra) == (18, 3, channels * 4, 32, 0)
+    assert byte_rate == rate * align
+    assert content[38:42] == b"fact" and content[50:54] == b"data"
+    fact_size, frames = struct.unpack_from("<II", content, 42)
+    data_bytes, = struct.unpack_from("<I", content, 54)
+    assert fact_size == 4 and data_bytes == frames * align
+    end = 58 + data_bytes
+    pcm = content[58:end]
+    assert len(pcm) == data_bytes and all(math.isfinite(sample) for sample, in struct.iter_unpack("<f", pcm))
+    if end != len(content):
+        assert content[end:end + 4] == b"LIST" and content[end + 8:end + 12] == b"INFO"
+        assert end + 8 + struct.unpack_from("<I", content, end + 4)[0] == len(content)
     assert rate == geometry["sample_rate_hz"] == row["sample_rate_hz"] == recovery["sample_rate"]
     assert channels == len(geometry["channels"]) == row["channel_count"] == recovery["channels"]
     assert frames == geometry["frames"] == row["frame_count"] == int(recovery["expected_frames"])
-    assert row["source_kind"] == "CAPTURED_AUDIO" and row["container_format"] == "WAV_PCM"
-    assert len(content) == row["byte_size"] == 44 + frames * channels * 2
-    assert len(pcm) == frames * channels * 2
+    assert row["source_kind"] == "CAPTURED_AUDIO" and row["container_format"] == "WAV_IEEE_FLOAT"
     assert [observed[key] for key in ("target_frames", "received_frames", "durable_frames", "native_accepted_frames")] == [frames] * 4
     assert observed["phase"] == "saved" and observed["frame_origin"] == "plc_observed_cursor"
     assert observed["volatile_recovery_blocks"] == 0 and not observed["preparation_custody_retained"]

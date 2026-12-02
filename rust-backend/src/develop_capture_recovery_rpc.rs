@@ -21,7 +21,7 @@ use rusqlite::{
 use serde_json::{json, Value};
 
 use crate::develop_analysis_store::{AnalysisStore, RegisteredAudio};
-use crate::develop_capture_store::PlcObservedCursor;
+use crate::develop_capture_store::{encoding_text, PlcObservedCursor};
 use crate::develop_run_history::schema_version;
 use crate::develop_run_judgment::develop_uuid;
 
@@ -213,11 +213,11 @@ where
     ))?;
     let identity: DevelopArtifactIdentity =
         serde_json::from_value(identity_value).map_err(|_| invalid("原生录音文件身份格式无效"))?;
+    let encoding = identity.encoding().map_err(invalid)?;
     if identity.run_id != run_id
         || !develop_uuid(&identity.audio_id)
         || !develop_uuid(&identity.save_job_id)
         || identity.container != "RIFF"
-        || identity.sample_format != "PCM_S16LE"
         || identity.sample_rate == 0
         || identity.channels == 0
         || identity.expected_frames == 0
@@ -300,7 +300,7 @@ where
              COALESCE(audio_id=?2 COLLATE BINARY AND save_job_id=?3 COLLATE BINARY
               AND run_id=?1 COLLATE BINARY AND source_kind='CAPTURED_AUDIO'
               AND source_identity=?4 COLLATE BINARY AND content_revision=1
-              AND final_path=?5 COLLATE BINARY AND container_format='WAV_PCM'
+              AND final_path=?5 COLLATE BINARY AND container_format=?11 COLLATE BINARY
               AND sample_rate_hz=?6 AND channel_count=?7 AND frame_count=?8
               AND duration_ms=?9 AND byte_size=?10
               AND typeof(closed_verified_at)='text' AND length(CAST(closed_verified_at AS BLOB)) BETWEEN 1 AND 64
@@ -322,7 +322,8 @@ where
             identity.channels,
             frame_count,
             duration_ms,
-            byte_size
+            byte_size,
+            encoding_text(encoding),
         ])
         .map_err(db_error)?;
     let mut audio_for_run_exists = false;
@@ -532,9 +533,7 @@ fn cancelled_error() -> (&'static str, String) {
 }
 
 fn completed_wav_bytes(identity: &DevelopArtifactIdentity) -> Option<u64> {
-    identity.expected_frames
-        .checked_mul(u64::from(identity.channels))?
-        .checked_mul(2)?
+    identity.payload_bytes(identity.expected_frames).ok()?
         .checked_add(identity.header_bytes)?
         .checked_add(identity.trailer_bytes)
 }
@@ -557,6 +556,7 @@ fn registered_matches_snapshot(db: &DbSnapshot, registered: &RegisteredAudio) ->
         && registered.sample_rate_hz == identity.sample_rate
         && registered.channel_count == identity.channels
         && registered.frame_count == identity.expected_frames
+        && identity.encoding().is_ok_and(|encoding| encoding_text(encoding) == registered.container_format())
         && Some(registered.byte_size) == expected_bytes
         && u128::from(registered.duration_ms) == expected_duration
 }
@@ -578,7 +578,7 @@ fn same_db_snapshot(before: &DbSnapshot, after: &DbSnapshot) -> bool {
         && before.audio_verified_at == after.audio_verified_at
 }
 
-/// Open an explicitly registered native CAPTURED PCM16 recording.
+/// Open an explicitly registered native CAPTURED WAV recording.
 /// Recoverable partial prefixes, journal publication notes and legacy Python
 /// files are not audio-registration or analysis authority.
 pub(crate) fn open_analysis_capture(
@@ -650,7 +650,7 @@ pub(crate) fn open_analysis_capture_typed(
         } else {
             (
                 "CAPTURE_ANALYSIS_SOURCE",
-                format!("完整 PCM16 录音核验失败：{detail}"),
+                format!("完整 WAV 录音核验失败：{detail}"),
             )
         }
     })?;
@@ -852,11 +852,9 @@ pub(crate) fn copy_confirmed_prefix(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
-    use jingchen_backend::develop_capture_audio::{
-        DevelopAudioSpec, DevelopAudioWriter, ProjectedChunk,
-    };
+    use jingchen_backend::develop_capture_audio::DevelopAudioSpec;
     use jingchen_backend::wav_store::WavSpec;
     use sha2::{Digest, Sha256};
     use std::io::{Seek, SeekFrom, Write};
@@ -964,24 +962,8 @@ mod tests {
             calibration_trailer: Vec::new(),
             context,
         };
-        let mut writer = DevelopAudioWriter::create(&root, "RECOV001.WAV", spec, 1024).unwrap();
-        let identity = writer.identity().clone();
-        writer.activate(&identity).unwrap();
-        writer.bind_window(first, trigger).unwrap();
-        if with_checkpoint {
-            writer
-                .append_projected(
-                    ProjectedChunk {
-                        source_generation: 42,
-                        first_source_frame: first,
-                        samples: Arc::from([0.5f32, -0.5]),
-                    },
-                    &|| false,
-                )
-                .unwrap();
-            writer.checkpoint().unwrap();
-        }
-        drop(writer);
+        let samples: &[f32] = if with_checkpoint { &[0.5, -0.5] } else { &[] };
+        let identity = legacy_pcm_capture(&root, "RECOV001.WAV", spec, first, trigger, samples);
         let mut hardware = json!({"managed_input":managed, "native_binding":binding,
             "capture_artifacts":identity});
         let trigger_source = if let Some(observation) = plc {
@@ -1009,6 +991,62 @@ mod tests {
             db,
             identity,
         }
+    }
+
+    /// Build the historical on-disk journal independently of the new capture writer.
+    pub(crate) fn legacy_pcm_capture(
+        root: &Path, leaf: &str, spec: DevelopAudioSpec, first: u64, trigger: Value, samples: &[f32],
+    ) -> DevelopArtifactIdentity {
+        use jingchen_backend::{anchored_wav::AnchoredDirectory, wav_store::{FinishMode, WavStore}};
+        use std::io::Write;
+
+        let anchor = AnchoredDirectory::open(root).unwrap();
+        let directory_identity = anchor.identity().clone();
+        let wav = anchor.create_wav(leaf, &directory_identity).unwrap();
+        let journal_leaf = format!("{}.JCR", leaf.strip_suffix(".WAV").unwrap());
+        let mut journal = AnchoredDirectory::open(root).unwrap().create_recovery(&journal_leaf, &directory_identity).unwrap();
+        let identity = DevelopArtifactIdentity {
+            run_id: spec.run_id, audio_id: spec.audio_id, save_job_id: spec.save_job_id,
+            source_identity: spec.source_identity, source_generation: spec.source_generation,
+            logical_wav_path: wav.path().to_owned(), wav_guid_path: wav.resolved_guid_path().to_owned(),
+            journal_guid_path: journal.resolved_guid_path().to_owned(), directory_identity,
+            wav_file_identity: wav.file_identity().clone(), journal_file_identity: journal.file_identity().clone(),
+            sample_rate: spec.wav.sample_rate, channels: spec.wav.channels, source_channels: spec.source_channels,
+            expected_frames: spec.wav.expected_frames, header_bytes: 44, trailer_bytes: spec.calibration_trailer.len() as u64,
+            container: "RIFF".into(), sample_format: "PCM_S16LE".into(),
+            context_sha256: Sha256::digest(serde_json::to_vec(&spec.context).unwrap()).into(),
+        };
+        let mut wav = WavStore::from_anchored_pcm16_with_trailer(wav, spec.wav, spec.calibration_trailer).unwrap();
+        let mut records = vec![json!({"kind":"prepared","identity":identity,"context":spec.context}),
+            json!({"kind":"bound","first_source_frame":first,"trigger":trigger})];
+        if !samples.is_empty() {
+            wav.append(samples).unwrap();
+            let complete = samples.len() as u64 == spec.wav.expected_frames * u64::from(spec.wav.channels);
+            if complete {
+                assert_eq!(wav.finish(FinishMode::Complete).outcome, jingchen_backend::wav_store::WavOutcome::Complete);
+            } else {
+                wav.sync().unwrap();
+            }
+            let digest = wav.durable_payload_digest().unwrap();
+            records.push(json!({"kind":"checkpoint","frames":digest.frames,"sha256":digest.sha256}));
+            if complete {
+                records.push(json!({"kind":"sealed","frames":digest.frames,"sha256":digest.sha256}));
+            }
+        }
+        journal.write_all(b"JCDV0001").unwrap();
+        let mut hash = [0u8; 32];
+        for (index, record) in records.into_iter().enumerate() {
+            let data = serde_json::to_vec(&record).unwrap();
+            let mut frame = (data.len() as u32).to_le_bytes().to_vec();
+            frame.extend_from_slice(&(index as u64).to_le_bytes());
+            frame.extend_from_slice(&hash);
+            frame.extend_from_slice(&data);
+            hash = Sha256::digest(&frame).into();
+            frame.extend_from_slice(&hash);
+            journal.write_all(&frame).unwrap();
+        }
+        journal.sync_all().unwrap();
+        identity
     }
 
     fn register_audio(fixture: &Fixture) -> RegisteredAudio {
@@ -1076,27 +1114,8 @@ mod tests {
             context,
         };
         let root = fixture.path.parent().unwrap();
-        let mut writer = DevelopAudioWriter::create(root, "RECOV002.WAV", spec, 1024).unwrap();
-        fixture.identity = writer.identity().clone();
-        writer.activate(&fixture.identity).unwrap();
-        writer
-            .bind_window(
-                first,
-                json!({"mode":origin,"trigger_clock_verified":false}),
-            )
-            .unwrap();
-        writer
-            .append_projected(
-                ProjectedChunk {
-                    source_generation: 42,
-                    first_source_frame: first,
-                    samples: Arc::from([0.5f32, -0.5, 0.0, 0.25, -0.25, 1.0]),
-                },
-                &|| false,
-            )
-            .unwrap();
-        writer.seal_complete().unwrap();
-        drop(writer);
+        fixture.identity = legacy_pcm_capture(root, "RECOV002.WAV", spec, first,
+            json!({"mode":origin,"trigger_clock_verified":false}), &[0.5, -0.5, 0.0, 0.25, -0.25, 1.0]);
         hardware["capture_artifacts"] = serde_json::to_value(&fixture.identity).unwrap();
         fixture
             .db

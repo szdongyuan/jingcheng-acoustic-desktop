@@ -704,7 +704,7 @@ mod tests {
             })
             .unwrap();
         writer
-            .append(&[f32::from_bits(0x8000_0000), f32::from_bits(0x7f80_0001)])
+            .append(&[-0.0, f32::MAX])
             .unwrap();
         assert_eq!(writer.sync().unwrap().wav.durable_frames, 1);
         writer.append(&[0.25, -0.5]).unwrap();
@@ -763,7 +763,7 @@ mod tests {
             (1, 48_000, digest.sha256)
         );
         let exported = fs::read(&result.target).unwrap();
-        assert_eq!(&exported[58..], &[0, 0, 0, 0x80, 1, 0, 0x80, 0x7f]);
+        assert_eq!(&exported[58..], &[0, 0, 0, 0x80, 0xff, 0xff, 0x7f, 0x7f]);
         assert_eq!(fs::read(&source).unwrap(), before);
         assert_eq!(
             Connection::open(&database)
