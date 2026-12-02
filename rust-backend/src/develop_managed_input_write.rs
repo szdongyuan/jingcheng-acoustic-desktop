@@ -367,12 +367,15 @@ pub(crate) fn save_manual_calibration(
         return write(path, |tx| {
             let asset = load(tx, request.hardware_id)?;
             let (channel, range) = validate_calibration_target(&asset, request)?;
+            let range = range.expect("validated range-only request");
             let assets = read_inventory(tx)?;
             let mut state = files.reconcile(&assets)?;
-            state.resolve_channel_ranges(&asset)?;
+            state.preflight_range_only(&asset, channel.channel_index, range)?;
             let in_use = managed_input_in_use(tx, asset.hardware_id)?;
-            state.stage(&files, &asset, channel, range, None)?;
-            let repaired = files.reconcile(&assets)?;
+            state.stage(&files, &asset, channel, Some(range), None)?;
+            let repaired = files.reconcile(&assets).map_err(|(code, detail)| {
+                (code, format!("量程变更已记录，通道工作台同步将自动重试：{detail}"))
+            })?;
             enrich_managed_asset(&repaired, &asset, in_use)
         });
     }

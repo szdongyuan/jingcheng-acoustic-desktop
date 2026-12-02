@@ -1090,6 +1090,44 @@ fn fault_once(path: &Path, stage: &'static str) {
 }
 
 #[test]
+fn develop_channel_workbench_range_preflights_the_repaired_document_before_staging() {
+    let fixture = Fixture::new(true);
+    let mut rpc = fixture.rpc();
+    let conn = Connection::open(&fixture.db_path).unwrap();
+    let calibration = r#"{"version":2,"channels":[{"channel_index":0,"trusted":false,"channel_calibration_revision":0,"correction_db":null}]}"#;
+    conn.execute("INSERT INTO managed_audio_input_table VALUES (1,'Input',1,NULL,'USB','Windows WASAPI',48000,1,0,?1,'now','now')", [calibration]).unwrap();
+    let mut old = workbench(&json!({"hardware_id":"1"}), &[1.0]);
+    let size = serde_json::to_vec(&old).unwrap().len();
+    old["rows"][0]["notes"] = json!("x".repeat("kept".len() + (256 * 1024 - size)));
+    assert_eq!(serde_json::to_vec(&old).unwrap().len(), 256 * 1024);
+    rpc.ok("devices.channel_workbench_save", old.clone());
+    rpc.error("devices.save_managed_calibration", json!({"hardware_id":"1",
+        "expected_hardware_revision":"1","expected_calibration_revision":"0",
+        "channel_index":0,"range_only":true,"full_scale_v_peak":2.625}), "WORKBENCH_INVALID");
+    assert!(!fixture.data_dir.join(RANGE_FILE).exists());
+    assert_eq!(rpc.ok("devices.channel_workbench_get", json!({})), old);
+}
+
+#[test]
+fn develop_channel_workbench_enriches_native_ranges_without_a_range_doc() {
+    for host in ["Windows WASAPI", "ASIO"] {
+        let fixture = Fixture::new(true);
+        let mut rpc = fixture.rpc();
+        let conn = Connection::open(&fixture.db_path).unwrap();
+        let calibration = r#"{"version":2,"channels":[{"channel_index":0,"trusted":true,"channel_calibration_revision":3,"correction_db":120.0},{"channel_index":1,"trusted":false,"channel_calibration_revision":0,"correction_db":null}]}"#;
+        conn.execute("INSERT INTO managed_audio_input_table VALUES (1,'Input',4,NULL,'USB',?1,48000,2,3,?2,'now','now')", (host, calibration)).unwrap();
+        rpc.ok("devices.channel_workbench_save", workbench(&json!({"hardware_id":"1"}), &[2.6]));
+        let assets = rpc.ok("devices.managed_inputs", json!({}));
+        assert_eq!(assets["inputs"][0]["channel_ranges"], json!([
+            {"channel_index":0,"full_scale_v_peak":2.6,"trusted":true,"correction_db":120.0,"channel_calibration_revision":3},
+            {"channel_index":1,"full_scale_v_peak":1.0,"trusted":false,"correction_db":null,"channel_calibration_revision":0}
+        ]));
+        assert!(assets["inputs"][0].get("dyblue_channel_ranges").is_none());
+        assert!(!fixture.data_dir.join(RANGE_FILE).exists());
+    }
+}
+
+#[test]
 fn develop_channel_workbench_range_only_rpc_replays_without_recalibration() {
     for host in ["Windows WASAPI", "ASIO", "dyblue"] {
         let fixture = Fixture::new(true);
@@ -1124,9 +1162,16 @@ fn develop_channel_workbench_range_only_rpc_replays_without_recalibration() {
         rpc.error("devices.save_managed_calibration", edit.clone(), "INVALID_ARGUMENT");
         assert_eq!(range_doc(&fixture), original);
         edit["full_scale_v_peak"] = json!(2.5);
-        fault_once(&fixture.data_dir, "workbench_repair");
-        rpc.error("devices.save_managed_calibration", edit.clone(), "STORAGE_ERROR");
-        assert_eq!(rpc.ok("devices.channel_workbench_get", json!({})), old);
+        let fault = if host == "ASIO" { "range_clear" } else { "workbench_repair" };
+        fault_once(&fixture.data_dir, fault);
+        let message = rpc.error("devices.save_managed_calibration", edit.clone(), "STORAGE_ERROR");
+        assert!(message.as_str().unwrap().contains("将自动重试"), "{host}: {message}");
+        let before_replay = rpc.ok("devices.channel_workbench_get", json!({}));
+        if fault == "range_clear" {
+            assert_eq!(before_replay["rows"][0]["full_scale_v_peak"], 2.5);
+        } else {
+            assert_eq!(before_replay, old);
+        }
         let channel = |doc: Value| doc["assets"]["1"]["channels"][0].clone();
         assert!(channel(range_doc(&fixture))["pending_update"].is_object());
         let repaired = get(&mut rpc);
@@ -1138,6 +1183,18 @@ fn develop_channel_workbench_range_only_rpc_replays_without_recalibration() {
         assert_eq!(active["full_scale_v_peak"], 2.5);
         assert_eq!(active["legacy_import_correction_db"], 87.9588);
         assert!(active["pending_update"].is_null());
+        assert_eq!(repaired["channel_ranges"][0]["full_scale_v_peak"], 2.5);
+        if host == "dyblue" {
+            assert_eq!(repaired["channel_ranges"], repaired["dyblue_channel_ranges"]);
+        } else {
+            rpc.ok("devices.channel_workbench_save", workbench(&repaired, &[]));
+            let detached = get(&mut rpc);
+            assert_eq!(detached["channel_ranges"][0]["full_scale_v_peak"], 2.5);
+            let mut rebound = workbench(&detached, &[2.5]);
+            rebound["rows"][0]["id"] = json!("new-row");
+            rpc.ok("devices.channel_workbench_save", rebound);
+            assert_eq!(get(&mut rpc)["channel_ranges"], detached["channel_ranges"]);
+        }
         let files = develop_channel_workbench::lock(&fixture.data_dir).unwrap();
         let assets = crate::develop_managed_inputs::read_inventory(&conn).unwrap();
         let ranges = files.reconcile(&assets).unwrap().resolve_channel_ranges(&assets[0]).unwrap();

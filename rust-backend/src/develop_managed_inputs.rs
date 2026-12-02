@@ -191,9 +191,11 @@ pub(crate) fn enrich_managed_asset(
 ) -> Result<Value> {
     let mut dto = json!(asset);
     dto["in_use"] = json!(in_use);
+    let channel_ranges = ranges.enriched_ranges(asset)?;
     if asset.is_dyblue() {
-        dto["dyblue_channel_ranges"] = ranges.enriched_ranges(asset)?;
+        dto["dyblue_channel_ranges"] = channel_ranges.clone();
     }
+    dto["channel_ranges"] = channel_ranges;
     Ok(dto)
 }
 

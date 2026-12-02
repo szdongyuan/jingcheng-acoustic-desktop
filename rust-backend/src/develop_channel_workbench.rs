@@ -23,6 +23,7 @@ use crate::develop_native_binding::{
 
 const FILE_NAME: &str = "develop_channel_workbench.json";
 const RANGE_FILE: &str = "develop_dyblue_channel_ranges.json";
+const LOCK_FILE: &str = ".develop_sidecars.lock";
 static DYBLUE_SIDECAR_LOCK: Mutex<()> = Mutex::new(());
 const MAX_BYTES: usize = 256 * 1024;
 // Up to six 508-channel assets, including a pending intent on every channel.
@@ -57,13 +58,18 @@ fn load(data_dir: &Path) -> Result<Value, RpcError> {
     }
 }
 
-fn save(data_dir: &Path, payload: &Value) -> Result<Value, RpcError> {
+fn validate_workbench_write(payload: &Value) -> Result<(), RpcError> {
     validate(payload)?;
     let encoded = serde_json::to_vec(payload)
         .map_err(|e| ("WORKBENCH_INVALID", format!("序列化通道工作台失败：{e}")))?;
     if encoded.len() > MAX_BYTES {
         return Err(("WORKBENCH_INVALID", "通道工作台数据超出大小限制".into()));
     }
+    Ok(())
+}
+
+fn save(data_dir: &Path, payload: &Value) -> Result<Value, RpcError> {
+    validate_workbench_write(payload)?;
     replace_json(data_dir, FILE_NAME, payload)?;
     Ok(payload.clone())
 }
@@ -125,10 +131,11 @@ fn publish_json(tmp: tempfile::NamedTempFile, target: &Path) -> io::Result<()> {
     tmp.persist(target).map(|_| ()).map_err(|error| error.error)
 }
 
-// Keep the guard across the fresh SQLite snapshot and both atomic file
-// replacements. Its methods never acquire the mutex again (including replay).
+// Keep both locks across the fresh SQLite snapshot and atomic file replacements.
+// Release the OS lock first by closing its handle, then the in-process mutex.
 pub(crate) struct Sidecars<'a> {
     pub(crate) data: &'a Path,
+    _lock_file: fs::File,
     _guard: MutexGuard<'static, ()>,
 }
 
@@ -198,11 +205,50 @@ pub(crate) struct RangeState {
 }
 
 pub(crate) fn lock(data: &Path) -> Result<Sidecars<'_>, RpcError> {
+    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+    use windows_sys::Win32::{
+        Storage::FileSystem::{
+            LockFileEx, FILE_SHARE_READ, FILE_SHARE_WRITE, LOCKFILE_EXCLUSIVE_LOCK,
+        },
+        System::IO::OVERLAPPED,
+    };
+
+    let guard = DYBLUE_SIDECAR_LOCK
+        .lock()
+        .map_err(|_| ("STORAGE_ERROR", "无法锁定输入设备配置".into()))?;
+    let storage = |error: io::Error| ("STORAGE_ERROR", format!("无法锁定输入设备配置：{error}"));
+    // Even a first reader must serialize with a concurrent first writer.
+    // A missing workbench still reads as the default document.
+    fs::create_dir_all(data).map_err(storage)?;
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        // Do not let another process replace the lockfile while a handle is open.
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .open(data.join(LOCK_FILE))
+        .map_err(storage)?;
+    let mut region = OVERLAPPED::default();
+    // SAFETY: the file is synchronous and both arguments remain valid until
+    // the blocking call returns. A byte beyond EOF is a valid lock region.
+    if unsafe {
+        LockFileEx(
+            file.as_raw_handle(),
+            LOCKFILE_EXCLUSIVE_LOCK,
+            0,
+            1,
+            0,
+            &mut region,
+        )
+    } == 0
+    {
+        return Err(storage(io::Error::last_os_error()));
+    }
     Ok(Sidecars {
         data,
-        _guard: DYBLUE_SIDECAR_LOCK
-            .lock()
-            .map_err(|_| ("STORAGE_ERROR", "无法锁定网口设备配置".into()))?,
+        _lock_file: file,
+        _guard: guard,
     })
 }
 
@@ -522,21 +568,71 @@ impl RangeState {
         files.persist(&self.ranges, "range_promote")
     }
 
+    pub(crate) fn preflight_range_only(
+        &self,
+        asset: &ManagedInputAsset,
+        index: u16,
+        range: f64,
+    ) -> Result<(), RpcError> {
+        let previous = self.resolve_channel_ranges(asset)?[usize::from(index)];
+        let mut candidate = self.workbench.clone();
+        if repair_workbench_range(
+            &mut candidate,
+            asset.hardware_id,
+            index,
+            previous,
+            range,
+            true,
+        ) {
+            validate_workbench_write(&candidate)?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn enriched_ranges(&self, asset: &ManagedInputAsset) -> Result<Value, RpcError> {
-        Ok(Value::Array(self.channels(asset.hardware_id)?.iter().map(|channel| {
-            // Source rows covered by an outstanding write-ahead intent are
-            // recoverable, not unexplained conflicts in a mutation reply.
-            let conflict = channel_rows(&self.workbench, asset.hardware_id, channel.channel_index).any(|row| {
-                let range = row["full_scale_v_peak"].as_f64();
-                range != Some(channel.full_scale_v_peak) && !channel.pending_update.as_ref()
-                    .is_some_and(|p| range == Some(p.expected_source_range_v))
-            });
-            let mut view = json!({"channel_index":channel.channel_index,"full_scale_v_peak":channel.full_scale_v_peak,
-                "trusted":channel.trusted,"correction_db":channel.correction_db,
-                "channel_calibration_revision":channel.channel_calibration_revision});
-            if conflict { view["workbench_conflict"] = json!(true); }
-            view
-        }).collect()))
+        let id = asset.hardware_id;
+        let dyblue = asset.is_dyblue();
+        let authoritative = self.ranges.assets.get(&id);
+        if dyblue && authoritative.is_none() {
+            return Err(missing_range(id));
+        }
+        let views = asset
+            .calibration
+            .channels
+            .iter()
+            .map(|cal| {
+                let index = cal.channel_index;
+                let (range, conflict) = if let Some(entry) = authoritative {
+                    let channel = &entry.channels[usize::from(index)];
+                    // Source rows covered by an outstanding write-ahead intent are
+                    // recoverable, not unexplained conflicts in a mutation reply.
+                    let conflict = channel_rows(&self.workbench, id, index).any(|row| {
+                        let value = &row["full_scale_v_peak"];
+                        let range = value.as_f64();
+                        (dyblue || !value.is_null())
+                            && range != Some(channel.full_scale_v_peak)
+                            && !channel
+                                .pending_update
+                                .as_ref()
+                                .is_some_and(|p| range == Some(p.expected_source_range_v))
+                    });
+                    (channel.full_scale_v_peak, conflict)
+                } else {
+                    (
+                        workbench_range(&self.workbench, id, index, false)?.unwrap_or(1.0),
+                        false,
+                    )
+                };
+                let mut view = json!({"channel_index":index,"full_scale_v_peak":range,
+                "trusted":cal.trusted,"correction_db":cal.correction_db,
+                "channel_calibration_revision":cal.channel_calibration_revision});
+                if conflict {
+                    view["workbench_conflict"] = json!(true);
+                }
+                Ok(view)
+            })
+            .collect::<Result<Vec<_>, RpcError>>()?;
+        Ok(Value::Array(views))
     }
 
     pub(crate) fn resolve_channel_ranges(
@@ -588,14 +684,6 @@ impl RangeState {
     pub(crate) fn legacy_import_correction(&self, hardware_id: u64, channel: u16) -> Option<f64> {
         self.ranges.assets.get(&hardware_id)?.channels[usize::from(channel)]
             .legacy_import_correction_db
-    }
-
-    fn channels(&self, id: u64) -> Result<&[ChannelRange], RpcError> {
-        self.ranges
-            .assets
-            .get(&id)
-            .map(|e| e.channels.as_slice())
-            .ok_or_else(|| missing_range(id))
     }
 
     fn clear_matching(&mut self, assets: &[ManagedInputAsset]) -> bool {
@@ -727,22 +815,14 @@ impl RangeState {
         }
         let mut workbench_changed = false;
         for (id, index, pending) in &repairs {
-            let id = id.to_string();
-            for row in self.workbench["rows"]
-                .as_array_mut()
-                .expect("validated workbench")
-                .iter_mut()
-            {
-                if matching_row(row, &id, *index)
-                    && ((row["full_scale_v_peak"].as_f64()
-                        == Some(pending.expected_source_range_v)
-                        && pending.expected_source_range_v != pending.full_scale_v_peak)
-                        || (row["full_scale_v_peak"].is_null() && pending.is_range_only()))
-                {
-                    row["full_scale_v_peak"] = json!(pending.full_scale_v_peak);
-                    workbench_changed = true;
-                }
-            }
+            workbench_changed |= repair_workbench_range(
+                &mut self.workbench,
+                *id,
+                *index,
+                pending.expected_source_range_v,
+                pending.full_scale_v_peak,
+                pending.is_range_only(),
+            );
         }
         if workbench_changed {
             files.checkpoint("workbench_repair")?;
@@ -880,6 +960,29 @@ fn matching_row(row: &Value, id: &str, index: u16) -> bool {
             .as_u64()
             .is_some_and(|value| id.parse::<u64>() == Ok(value));
     matches_id && row["physical_channel"].as_f64() == Some(f64::from(index) + 1.0)
+}
+
+fn repair_workbench_range(
+    doc: &mut Value,
+    id: u64,
+    index: u16,
+    previous: f64,
+    target: f64,
+    fill_missing: bool,
+) -> bool {
+    let id = id.to_string();
+    let mut changed = false;
+    for row in doc["rows"].as_array_mut().expect("validated workbench") {
+        let range = &row["full_scale_v_peak"];
+        if matching_row(row, &id, index)
+            && ((previous != target && range.as_f64() == Some(previous))
+                || (fill_missing && range.is_null()))
+        {
+            row["full_scale_v_peak"] = json!(target);
+            changed = true;
+        }
+    }
+    changed
 }
 
 fn workbench_range(
@@ -1023,6 +1126,96 @@ mod tests {
         assert_eq!(save(dir.path(), &replacement).unwrap(), replacement);
         assert_eq!(load(dir.path()).unwrap(), replacement);
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn develop_channel_workbench_os_lock_covers_the_uncommitted_migration_intent() {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::{
+            Foundation::ERROR_LOCK_VIOLATION,
+            Storage::FileSystem::{LockFileEx, LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY},
+            System::IO::OVERLAPPED,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("not-yet-created");
+        assert_eq!(
+            lock(&data).unwrap().load_workbench().unwrap(),
+            default_document()
+        );
+        let path = dir.path().join("config.db");
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch("CREATE TABLE managed_audio_input_table(hardware_id, alias, hardware_revision,
+            stable_backend_uid, descriptor_device_name, descriptor_hostapi_name, descriptor_sample_rate_hz,
+            descriptor_input_channels, calibration_revision, calibration_json);").unwrap();
+        let legacy = r#"{"version":1,"channels":[{"channel_index":0,"trusted":true,"channel_calibration_revision":3,"correction_db":140.0}]}"#;
+        conn.execute("INSERT INTO managed_audio_input_table VALUES (1,'Input',4,NULL,'USB','Windows WASAPI',48000,1,3,?1)", [legacy]).unwrap();
+        save(
+            &data,
+            &json!({"version":1,"known_hardware_ids":[],"rows":[{
+                "hardware_id":"1","physical_channel":1,"full_scale_v_peak":10.0
+            }]}),
+        )
+        .unwrap();
+
+        let lock_path = data.join(".develop_sidecars.lock");
+        let contender = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+            .unwrap();
+        let probe = |file: &fs::File| {
+            let mut region = OVERLAPPED::default();
+            // SAFETY: the independent file handle and stack region remain live for the call.
+            let acquired = unsafe {
+                LockFileEx(
+                    file.as_raw_handle(),
+                    LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
+                    0,
+                    1,
+                    0,
+                    &mut region,
+                )
+            };
+            (acquired == 0).then(io::Error::last_os_error)
+        };
+        let probe_data = data.clone();
+        let probe_db = path.clone();
+        inject_fault(
+            &data,
+            "range_migrate_commit",
+            Box::new(move || {
+                let sqlite = Connection::open(probe_db).unwrap();
+                assert_eq!(read_inventory(&sqlite).unwrap()[0].calibration.version, 1);
+                let bytes = fs::read(probe_data.join(RANGE_FILE)).unwrap();
+                let stage: Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(
+                    stage["assets"]["1"]["channels"][0]["pending_update"]
+                        ["target_calibration_version"],
+                    2
+                );
+                match probe(&contender).and_then(|e| e.raw_os_error()) {
+                    Some(code) if code == ERROR_LOCK_VIOLATION as i32 => Ok(()),
+                    outcome => Err(io::Error::other(format!(
+                        "independent handle was not excluded: {outcome:?}"
+                    ))),
+                }
+            }),
+        );
+        replay_on_startup(&path, &data).unwrap();
+        assert_eq!(
+            read_inventory(&conn).unwrap()[0].calibration.channels[0].correction_db,
+            Some(120.0)
+        );
+        let after = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(lock_path)
+            .unwrap();
+        assert!(probe(&after).is_none());
     }
 
     #[test]

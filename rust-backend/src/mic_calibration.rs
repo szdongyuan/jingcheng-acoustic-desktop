@@ -300,7 +300,10 @@ impl Window {
         data: &[f32],
         clip_threshold_v: f64,
     ) -> Result<(), MeasureError> {
-        self.push_samples(sample_start, data, -clip_threshold_v, clip_threshold_v)
+        // Capture rounds the sample to f32 volts, so the rails must use the
+        // same precision as the sample before comparison in the accumulator.
+        let rail = f64::from(clip_threshold_v as f32);
+        self.push_samples(sample_start, data, -rail, rail)
     }
 
     fn push_samples(
@@ -383,6 +386,24 @@ mod tests {
     use super::*;
     use crate::cpal_input::HostKind;
     use std::sync::mpsc;
+
+    #[test]
+    fn mic_calibration_window_clips_at_the_rounded_float32_rails() {
+        for range in [2.6_f64, 10.0] {
+            let rail = range as f32;
+            let below = f32::from_bits(rail.to_bits() - 1);
+            for polarity in [-1.0_f32, 1.0] {
+                let mut window = Window::mono_with_duration(8, 2).unwrap();
+                let mut samples = [0.0_f32; 24];
+                samples[8] = polarity * below;
+                window.push_volts(0, &samples, range).unwrap();
+                let mut window = Window::mono_with_duration(8, 2).unwrap();
+                samples[8] = polarity * rail;
+                assert!(matches!(window.push_volts(0, &samples, range), Err(MeasureError::Signal(_))),
+                    "voltage rail not detected: range {range}, sample {}", samples[8]);
+            }
+        }
+    }
 
     #[test]
     fn mic_calibration_window_measures_volts_above_one_and_clips_at_range() {
