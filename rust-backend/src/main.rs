@@ -190,6 +190,8 @@ mod develop_torque;
 mod runtime_resources;
 #[cfg(all(windows, test))]
 mod rpc_dispatch_tests;
+#[cfg(all(test, windows, feature = "production-audio"))]
+mod dyblue_voltage_e2e_tests;
 #[cfg(windows)]
 mod test_run_plan;
 mod users;
@@ -2792,6 +2794,8 @@ struct WindowsRpcContext {
     device_write_gate: Arc<Mutex<DeviceWriteGate>>,
     read_epoch: Arc<ReadSessionEpoch>,
     limit_layout: Arc<LimitLayoutCoordination>,
+    #[cfg(feature = "production-audio")]
+    live_monitor: Option<Arc<develop_live_monitor::DevelopLiveMonitor>>,
 }
 
 #[cfg(windows)]
@@ -2805,6 +2809,8 @@ impl WindowsRpcContext {
             read_epoch: Arc::clone(&gate.read_epoch),
             device_write_gate: Arc::new(Mutex::new(gate)),
             limit_layout: Arc::default(),
+            #[cfg(feature = "production-audio")]
+            live_monitor: None,
         })
     }
 }
@@ -2866,7 +2872,9 @@ fn serve(
     #[cfg(windows)]
     let mut develop_initialized = false;
     #[cfg(windows)]
-    let WindowsRpcContext { input, wake_handle, input_closed, develop_data_dir, device_write_gate, read_epoch, limit_layout } = windows;
+    let WindowsRpcContext { input, wake_handle, input_closed, develop_data_dir, device_write_gate, read_epoch, limit_layout,
+        #[cfg(feature = "production-audio")] live_monitor,
+    } = windows;
     #[cfg(windows)]
     let develop_run_db = develop_data_dir.join("run_v2.db");
     #[cfg(windows)]
@@ -2901,7 +2909,10 @@ fn serve(
     #[cfg(windows)]
     let develop_plc_configuration_changed = Arc::new(AtomicBool::new(false));
     #[cfg(all(windows, feature = "production-audio"))]
-    let mut develop_recording = develop_capture_rpc::ManualRecorder::new(resources.resident_sources(), develop_data_dir.clone());
+    let mut develop_recording = match live_monitor {
+        Some(monitor) => develop_capture_rpc::ManualRecorder::with_monitor(resources.resident_sources(), develop_data_dir.clone(), monitor),
+        None => develop_capture_rpc::ManualRecorder::new(resources.resident_sources(), develop_data_dir.clone()),
+    };
     #[cfg(all(windows, feature = "production-audio"))]
     let mut develop_analysis = develop_analysis_rpc::AnalysisJobs::default();
     #[cfg(all(windows, feature = "production-audio"))]
@@ -3812,9 +3823,13 @@ fn serve(
                         params.get(field).map(|value| value.as_f64()
                             .ok_or(("INVALID_ARGUMENT", "请输入输入设备硬件量程".into()))).transpose()
                     };
+                    let standard_spl = match params.get("standard_spl") {
+                        None | Some(Value::Null) => None,
+                        Some(value) => Some(value.as_f64().ok_or(("INVALID_ARGUMENT", "请输入标准声压级".into()))?),
+                    };
                     let request = develop_managed_input_write::SaveCalibration {
                         hardware_id, expected_hardware_revision, expected_calibration_revision, channel_index,
-                        trusted, correction_db, standard_spl: None, range_only,
+                        trusted, correction_db, standard_spl, range_only,
                         full_scale_v_peak: range("full_scale_v_peak")?,
                         dyblue_full_scale_v_peak: range("dyblue_full_scale_v_peak")?,
                     };

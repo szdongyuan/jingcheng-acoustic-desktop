@@ -542,11 +542,15 @@ impl Control {
 
 impl ManualRecorder {
     pub(crate) fn new(fleet: Arc<ResidentFleet>, data: PathBuf) -> Self {
+        Self::with_monitor(fleet, data, Arc::new(DevelopLiveMonitor::default()))
+    }
+
+    pub(crate) fn with_monitor(fleet: Arc<ResidentFleet>, data: PathBuf, live_monitor: Arc<DevelopLiveMonitor>) -> Self {
         Self {
             data,
             jobs: Vec::new(),
             fleet,
-            live_monitor: Arc::new(DevelopLiveMonitor::default()),
+            live_monitor,
             saved_notify: Arc::new(AtomicBool::new(false)),
             wake_handle: crate::WakeHandle::default(),
             recovery_worker: None,

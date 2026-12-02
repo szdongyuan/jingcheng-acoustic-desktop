@@ -4,8 +4,8 @@ use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
-const DEADLINE: Duration = Duration::from_secs(10);
-const CONFIG: &str = "9007199254740993";
+pub(super) const DEADLINE: Duration = Duration::from_secs(10);
+pub(super) const CONFIG: &str = "9007199254740993";
 const SAVE_BUSY: &str = "已有后台保存或导出任务正在执行，请稍后再试";
 const READ_BUSY: &str = "已有后台查询或判定正在执行";
 const POOL_BUSY: &str = "同时进行的后台查询过多，请稍后再试";
@@ -87,7 +87,7 @@ impl Write for ReplyWriter {
     }
 }
 
-struct RpcHarness {
+pub(super) struct RpcHarness {
     send: mpsc::Sender<MainEvent>,
     replies: mpsc::Receiver<Value>,
     server: Option<thread::JoinHandle<()>>,
@@ -106,7 +106,20 @@ impl RpcHarness {
         rpc
     }
 
+    #[cfg(feature = "production-audio")]
+    pub(super) fn with_monitor(fixture: &Fixture, monitor: Arc<develop_live_monitor::DevelopLiveMonitor>) -> Self {
+        let mut rpc = Self::start_with(&fixture.db_path, &fixture.data_dir, |context| {
+            context.live_monitor = Some(monitor);
+        });
+        rpc.login();
+        rpc
+    }
+
     fn start(db_path: &Path, data_dir: &Path) -> Self {
+        Self::start_with(db_path, data_dir, |_| {})
+    }
+
+    fn start_with(db_path: &Path, data_dir: &Path, configure: impl FnOnce(&mut WindowsRpcContext)) -> Self {
         let (send, receiver) = mpsc::channel();
         let (reply, replies) = mpsc::channel();
         let (finished, done) = mpsc::channel();
@@ -116,9 +129,10 @@ impl RpcHarness {
         };
         let wake_handle = WakeHandle::default();
         wake_handle.attach(send.clone());
-        let windows =
+        let mut windows =
             WindowsRpcContext::new(input, wake_handle, Arc::default(), data_dir.to_owned())
                 .unwrap();
+        configure(&mut windows);
         let gate = Arc::clone(&windows.device_write_gate);
         let layout = Arc::clone(&windows.limit_layout);
         let pauses: PendingPauses = Arc::default();
@@ -199,7 +213,7 @@ impl RpcHarness {
         result
     }
 
-    fn ok(&mut self, method: &str, params: Value) -> Value {
+    pub(super) fn ok(&mut self, method: &str, params: Value) -> Value {
         let id = self.dispatch(method, params);
         self.result(id)
     }
@@ -282,14 +296,14 @@ fn add_plc(db: &Connection) {
     .unwrap();
 }
 
-struct Fixture {
+pub(super) struct Fixture {
     _root: tempfile::TempDir,
-    db_path: PathBuf,
-    data_dir: PathBuf,
+    pub(super) db_path: PathBuf,
+    pub(super) data_dir: PathBuf,
 }
 
 impl Fixture {
-    fn new(develop: bool) -> Self {
+    pub(super) fn new(develop: bool) -> Self {
         let root = tempfile::tempdir().unwrap();
         let data_dir = root.path().canonicalize().unwrap();
         let db_path = data_dir.join("settings.db");
@@ -1055,7 +1069,7 @@ fn bind_card(rpc: &mut RpcHarness, asset: &Value, expected_binding_revision: Val
     bind_card_to(rpc, asset, expected_binding_revision, "dyblue:loopback")
 }
 
-fn bind_card_to(
+pub(super) fn bind_card_to(
     rpc: &mut RpcHarness,
     asset: &Value,
     expected_binding_revision: Value,
@@ -1128,6 +1142,39 @@ fn develop_channel_workbench_range_preflights_the_repaired_document_before_stagi
     assert_eq!(stored_calibration(), before);
     assert_eq!(std::fs::read(range_path).unwrap(), original_range_doc);
     assert_eq!(rpc.ok("devices.channel_workbench_get", json!({})), old);
+}
+
+#[test]
+fn dyblue_voltage_e2e_save_optional_standard_spl() {
+    let fixture = Fixture::new(true);
+    let mut rpc = fixture.rpc();
+    let conn = Connection::open(&fixture.db_path).unwrap();
+    let initial = r#"{"version":2,"channels":[{"channel_index":0,"trusted":false,"channel_calibration_revision":0,"correction_db":null}]}"#;
+    conn.execute("INSERT INTO managed_audio_input_table VALUES (1,'Input',1,NULL,'USB','Windows WASAPI',48000,1,0,?1,'now','now')", [initial]).unwrap();
+    let get = |rpc: &mut RpcHarness| rpc.ok("devices.managed_inputs", json!({}))["inputs"][0].clone();
+    let mut request = json!({"hardware_id":"1","channel_index":0,"trusted":true,"correction_db":120.0});
+    for clear in [None, Some(Value::Null)] {
+        let asset = get(&mut rpc);
+        request["expected_hardware_revision"] = asset["hardware_revision"].clone();
+        request["expected_calibration_revision"] = asset["calibration_revision"].clone();
+        for invalid in [json!("94"), json!(0), json!(-94)] {
+            request["standard_spl"] = invalid;
+            rpc.error("devices.save_managed_calibration", request.clone(), "INVALID_ARGUMENT");
+            assert_eq!(get(&mut rpc), asset);
+        }
+        request["standard_spl"] = json!(94);
+        let saved = rpc.ok("devices.save_managed_calibration", request.clone())["managed_input"].clone();
+        assert_eq!(saved["calibration"]["channels"][0]["standard_spl"], 94.0);
+        assert_eq!(get(&mut rpc), saved);
+        request["expected_hardware_revision"] = saved["hardware_revision"].clone();
+        request["expected_calibration_revision"] = saved["calibration_revision"].clone();
+        match clear {
+            Some(null) => request["standard_spl"] = null,
+            None => { request.as_object_mut().unwrap().remove("standard_spl"); }
+        }
+        rpc.ok("devices.save_managed_calibration", request.clone());
+        assert!(get(&mut rpc)["calibration"]["channels"][0]["standard_spl"].is_null());
+    }
 }
 
 #[test]
@@ -1535,7 +1582,7 @@ fn dyblue_rpc_rejects_duplicate_identity_for_both_writes() {
 }
 
 #[cfg(feature = "production-audio")]
-fn poll(mut read: impl FnMut() -> Value, done: impl Fn(&Value) -> bool) -> Value {
+pub(super) fn poll(mut read: impl FnMut() -> Value, done: impl Fn(&Value) -> bool) -> Value {
     let deadline = Instant::now() + DEADLINE;
     loop {
         let state = read();
@@ -1645,7 +1692,7 @@ fn dyblue_rpc_measured_hold_rollback_and_uncertain_commit_replay() {
 }
 
 #[cfg(feature = "production-audio")]
-fn init_capture_fixture(fixture: &Fixture, hardware_id: &Value, record_seconds: f64) {
+pub(super) fn init_capture_fixture(fixture: &Fixture, hardware_id: &Value, record_seconds: f64) {
     let conn = Connection::open(&fixture.db_path).unwrap();
     conn.execute("UPDATE test_config_table SET input_hardware_device_id=?1, input_device_samplerate=8000,
         selected_channels='[0]',record_duration=?2,analysis_duration=0.2,analysis_window_offset_ms=0,
