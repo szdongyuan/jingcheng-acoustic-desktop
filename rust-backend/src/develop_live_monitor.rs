@@ -53,8 +53,13 @@ type OutputRunner = Arc<
 struct MonitorSettings {
     route: OutputRoute,
     output_device: String,
-    source_channel: usize,
+    source_channel: u16,
     gain_db: f64,
+}
+
+pub(crate) struct WindowMonitor {
+    pub(crate) sender: LiveMonitorSender,
+    pub(crate) source_channel: u16,
 }
 
 #[derive(Clone, Default)]
@@ -240,13 +245,14 @@ impl DevelopLiveMonitor {
         self.next_id.fetch_add(1, Ordering::Relaxed) + 1
     }
 
+    #[cfg(test)]
     pub(crate) fn start_for_window(
         &self,
         run_id: &str,
         config_id: i64,
         plan: &CapturePlan,
         input_rate: u32,
-        input_channels: usize,
+        input_channels: u16,
         share_permit: impl FnMut() -> Result<Option<WasapiMonitorPermit>, String> + Send + 'static,
     ) -> Option<LiveMonitorSender> {
         self.start_for_window_with_id(
@@ -257,7 +263,7 @@ impl DevelopLiveMonitor {
             input_rate,
             input_channels,
             share_permit,
-        )
+        ).map(|monitor| monitor.sender)
     }
 
     pub(crate) fn start_for_window_with_id(
@@ -267,9 +273,9 @@ impl DevelopLiveMonitor {
         config_id: i64,
         plan: &CapturePlan,
         input_rate: u32,
-        input_channels: usize,
+        input_channels: u16,
         share_permit: impl FnMut() -> Result<Option<WasapiMonitorPermit>, String> + Send + 'static,
-    ) -> Option<LiveMonitorSender> {
+    ) -> Option<WindowMonitor> {
         let machine = auth::device_binding_fingerprint().ok();
         let settings = match parse_settings(plan, input_channels, machine.as_deref()) {
             Ok(Some(settings)) => settings,
@@ -291,8 +297,8 @@ impl DevelopLiveMonitor {
 
         let (sender, receiver, control) = match live_monitor_channel_with_options(
             input_rate,
-            input_channels,
-            settings.source_channel,
+            usize::from(input_channels),
+            usize::from(settings.source_channel),
             settings.gain_db,
             MONITOR_CAPACITY_MS,
             MONITOR_PREBUFFER_MS,
@@ -314,7 +320,7 @@ impl DevelopLiveMonitor {
                 run_id: run_id.to_owned(),
                 config_id,
                 output_device: settings.output_device,
-                source_channel: settings.source_channel,
+                source_channel: usize::from(settings.source_channel),
                 gain_db: settings.gain_db,
                 disabled: false,
                 control,
@@ -324,7 +330,7 @@ impl DevelopLiveMonitor {
             receiver,
             share_permit: Box::new(share_permit),
         }));
-        Some(sender)
+        Some(WindowMonitor { sender, source_channel: settings.source_channel })
     }
 
     pub(crate) fn release_idle_grace(&self) {
@@ -755,7 +761,7 @@ impl ActiveWorker {
 
 fn parse_settings(
     plan: &CapturePlan,
-    input_channels: usize,
+    input_channels: u16,
     machine_fingerprint: Option<&str>,
 ) -> Result<Option<MonitorSettings>, String> {
     let config = &plan.config_snapshot["config"];
@@ -803,14 +809,14 @@ fn parse_settings(
         Value::Null => plan
             .physical_columns
             .first()
-            .map(|&col| usize::from(col))
+            .copied()
             .ok_or_else(|| "实时监听缺少有效的输入通道".to_owned())?,
         other => other
             .as_f64()
             .filter(|v| {
                 v.is_finite() && v.fract() == 0.0 && *v >= 0.0 && *v < input_channels as f64
             })
-            .map(|v| v as usize)
+            .map(|v| v as u16)
             .ok_or_else(|| "监听通道无效或超出输入硬件范围".to_owned())?,
     };
     let gain_db = match &config["monitor_gain_db"] {
@@ -845,6 +851,7 @@ mod tests {
         .unwrap();
         CapturePlan {
             config_id: 1,
+            filter_policy: jingchen_backend::audio::CaptureFilterPolicy::disabled(),
             hardware: ManagedInputAsset {
                 hardware_id: 1,
                 alias: "Dongyuan".into(),

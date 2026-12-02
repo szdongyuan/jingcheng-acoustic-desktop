@@ -243,31 +243,57 @@ impl FrozenDevelopAnalysis {
         if cancelled() {
             return Err(AnalysisError::Cancelled);
         }
-        let mut wav = WavStream::open(source)?;
-        let info = wav.info();
-        if info.container != Container::Riff
-            || info.sample_rate != self.sample_rate
-            || usize::from(info.channels) != self.source_channels.len()
-            || info.frames != self.frame_count
-        {
-            return Err(AnalysisError::Unavailable(
-                "已登记录音与分析所需的 WAV 几何不一致",
-            ));
-        }
-        wav.restore_develop_pcm16_scale()?;
         record_analysis::analyze_develop_pcm(
-            wav,
-            AcousticFacts {
-                audio_id: &self.audio_id,
-                sample_rate: self.sample_rate,
-                source_channels: &self.source_channels,
-                config: &self.config,
-                calibration: &self.calibration,
-            },
+            self.open_verified_pcm(source)?,
+            self.acoustic_facts(),
             self.frame_range.clone(),
             self.ai_required,
             cancelled,
         )
+    }
+
+    pub fn analyze_verified_pcm_options(
+        &self,
+        source: impl Read + Seek,
+        options: record_analysis::AnalysisOptions,
+        cancelled: impl Fn() -> bool + Sync,
+    ) -> Result<RecordAnalysis, AnalysisError> {
+        if cancelled() {
+            return Err(AnalysisError::Cancelled);
+        }
+        record_analysis::analyze_develop_pcm_options(
+            self.open_verified_pcm(source)?, self.acoustic_facts(), self.frame_range(),
+            self.ai_required, options, cancelled,
+        )
+    }
+
+    #[cfg(windows)]
+    pub fn compute_verified_pcm_hd_stft(
+        &self,
+        source: impl Read + Seek,
+        source_channel: u16,
+        cancelled: &impl Fn() -> bool,
+    ) -> Result<(crate::dsp::QuantizedStftGrid, Option<[f64; 2]>), AnalysisError> {
+        if cancelled() {
+            return Err(AnalysisError::Cancelled);
+        }
+        let column = self.source_channels.iter().position(|&id| id == source_channel)
+            .ok_or(AnalysisError::Unavailable("已登记录音没有所选分析通道"))?;
+        let mut wav = self.open_verified_pcm(source)?;
+        record_analysis::imported::compute_wav_channel_hd_stft(
+            &mut wav, self.frame_range(), column as u16, Some(source_channel),
+            &self.config, &self.calibration, cancelled,
+        )
+    }
+
+    fn acoustic_facts(&self) -> AcousticFacts<'_> {
+        AcousticFacts {
+            audio_id: &self.audio_id,
+            sample_rate: self.sample_rate,
+            source_channels: &self.source_channels,
+            config: &self.config,
+            calibration: &self.calibration,
+        }
     }
 
     /// As above, with references previously frozen and retained for this run.
@@ -282,6 +308,30 @@ impl FrozenDevelopAnalysis {
         if cancelled() {
             return Err(AnalysisError::Cancelled);
         }
+        record_analysis::analyze_develop_pcm_with_goldens(
+            self.open_verified_pcm(source)?, self.acoustic_facts(), self.frame_range(),
+            self.ai_required, goldens, cancelled,
+        )
+    }
+
+    #[cfg(windows)]
+    pub fn analyze_verified_pcm_with_goldens_options(
+        &self,
+        source: impl Read + Seek,
+        goldens: &mut crate::develop_goldens::DevelopGoldens,
+        options: record_analysis::AnalysisOptions,
+        cancelled: impl Fn() -> bool + Sync,
+    ) -> Result<RecordAnalysis, AnalysisError> {
+        if cancelled() {
+            return Err(AnalysisError::Cancelled);
+        }
+        record_analysis::analyze_develop_pcm_with_goldens_options(
+            self.open_verified_pcm(source)?, self.acoustic_facts(), self.frame_range(),
+            self.ai_required, goldens, options, cancelled,
+        )
+    }
+
+    fn open_verified_pcm<R: Read + Seek>(&self, source: R) -> Result<WavStream<R>, AnalysisError> {
         let mut wav = WavStream::open(source)?;
         let info = wav.info();
         if info.container != Container::Riff
@@ -294,20 +344,7 @@ impl FrozenDevelopAnalysis {
             ));
         }
         wav.restore_develop_pcm16_scale()?;
-        record_analysis::analyze_develop_pcm_with_goldens(
-            wav,
-            AcousticFacts {
-                audio_id: &self.audio_id,
-                sample_rate: self.sample_rate,
-                source_channels: &self.source_channels,
-                config: &self.config,
-                calibration: &self.calibration,
-            },
-            self.frame_range.clone(),
-            self.ai_required,
-            goldens,
-            cancelled,
-        )
+        Ok(wav)
     }
 }
 

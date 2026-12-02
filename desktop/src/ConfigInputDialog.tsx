@@ -8,6 +8,7 @@ type InputFields = {
   vibration_view_channel_index: number | null;
   monitor_channel_index: number | null;
   monitor_gain_db: number;
+  capture_highpass_20hz_enabled: boolean;
 };
 
 type InputChannel = { index: number; calibration_valid: boolean };
@@ -76,6 +77,9 @@ export function readInputStatus(value: unknown, configId: string, develop: boole
     || (current.monitor_channel_index !== null && !indexValue(current.monitor_channel_index))
     || typeof current.monitor_gain_db !== 'number' || !Number.isFinite(current.monitor_gain_db)
     || !Array.isArray(data.devices) || !textList(data.warnings)) return null;
+  const capture_highpass_20hz_enabled = Object.hasOwn(current, 'capture_highpass_20hz_enabled')
+    ? current.capture_highpass_20hz_enabled : true;
+  if (typeof capture_highpass_20hz_enabled !== 'boolean') return null;
   const devices: InputDevice[] = [];
   for (const value of data.devices) {
     const device = readDevice(value, develop);
@@ -85,14 +89,15 @@ export function readInputStatus(value: unknown, configId: string, develop: boole
   const { hardware_id, selected_channels, vibration_view_channel_index, monitor_channel_index, monitor_gain_db } = current;
   return {
     revision: data.revision, devices, warnings: data.warnings,
-    current: { hardware_id, selected_channels, vibration_view_channel_index, monitor_channel_index, monitor_gain_db },
+    current: { hardware_id, selected_channels, vibration_view_channel_index, monitor_channel_index, monitor_gain_db,
+      capture_highpass_20hz_enabled },
   };
 }
 
 export function inputDraftFrom(fields: InputFields, develop: boolean): InputDraft {
   return {
     ...fields,
-    selected_channels: develop || (fields.hardware_id !== null && fields.selected_channels.length <= 2) ? fields.selected_channels : [],
+    selected_channels: develop || fields.hardware_id !== null ? fields.selected_channels : [],
     monitor_gain_db: String(fields.monitor_gain_db),
     clear_incompatible_golden: false,
   };
@@ -117,21 +122,38 @@ function inputSelection(snapshot: InputStatus, draft: InputDraft, develop: boole
 }
 
 export function prepareConfigInputEdit(snapshot: InputStatus, draft: InputDraft, develop: boolean) {
-  const { device, channels, hasChannel, incompatible, orphaned } = inputSelection(snapshot, draft, develop);
   const gain = draft.monitor_gain_db.trim() ? Number(draft.monitor_gain_db) : NaN;
-  const validChannels = !!device && channels.length >= 1 && channels.length <= 2
-    && new Set(channels).size === channels.length && channels.every(hasChannel);
-  if (!Number.isFinite(gain) || gain < -60 || gain > 35 || orphaned
-    || (draft.hardware_id !== null && (!validChannels
+  if (!Number.isFinite(gain) || gain < -60 || gain > 35) return null;
+
+  const { current } = snapshot;
+  // A filter-only edit preserves the saved input, even if it no longer matches the catalog.
+  const highpassOnly = !draft.clear_incompatible_golden
+    && draft.capture_highpass_20hz_enabled !== current.capture_highpass_20hz_enabled
+    && draft.hardware_id === current.hardware_id
+    && draft.vibration_view_channel_index === current.vibration_view_channel_index
+    && draft.monitor_channel_index === current.monitor_channel_index
+    && gain === current.monitor_gain_db
+    && draft.selected_channels.length === current.selected_channels.length
+    && draft.selected_channels.every((channel, index) => channel === current.selected_channels[index]);
+
+  const { device, channels, hasChannel, incompatible, orphaned } = inputSelection(snapshot, draft, develop);
+  if (develop && draft.hardware_id !== null && !device?.hardware_revision) return null;
+  if (!highpassOnly) {
+    const validChannels = !!device && channels.length >= 1 && channels.length <= 2
+      && new Set(channels).size === channels.length && channels.every(hasChannel);
+    if (orphaned || (draft.hardware_id !== null && (!validChannels
       || (draft.vibration_view_channel_index !== null && !channels.includes(draft.vibration_view_channel_index))
       || (draft.monitor_channel_index !== null && !hasChannel(draft.monitor_channel_index))))
-    || (incompatible > 0 && !draft.clear_incompatible_golden)) return null;
+      || (incompatible > 0 && !draft.clear_incompatible_golden)) return null;
+  }
+  const keepSelection = highpassOnly || !!device;
   return { revision: snapshot.revision, input: {
     hardware_id: draft.hardware_id,
-    selected_channels: device ? channels : [],
-    vibration_view_channel_index: device ? draft.vibration_view_channel_index : null,
-    monitor_channel_index: device ? draft.monitor_channel_index : null,
+    selected_channels: keepSelection ? channels : [],
+    vibration_view_channel_index: keepSelection ? draft.vibration_view_channel_index : null,
+    monitor_channel_index: keepSelection ? draft.monitor_channel_index : null,
     monitor_gain_db: gain,
+    capture_highpass_20hz_enabled: draft.capture_highpass_20hz_enabled,
     clear_incompatible_golden: incompatible > 0 && draft.clear_incompatible_golden,
     ...(develop ? { expected_hardware_revision: device?.hardware_revision ?? null } : {}),
   } };
@@ -146,6 +168,9 @@ export function ConfigInputFields({ snapshot, draft, develop, editing, onDraft, 
   inline?: boolean;
 }) {
   const { device, channels, hasChannel, incompatible, oversized, orphaned } = inputSelection(snapshot, draft, develop);
+  // Keep the saved Legacy selection for filter-only saves, but start the two-slot editor empty.
+  const visibleChannels = !develop && channels.length > 2 ? [] : channels;
+  const [firstChannel, secondChannel] = visibleChannels;
   const missingDevice = draft.hardware_id !== null && !device;
 
   function chooseDevice(value: string) {
@@ -162,8 +187,8 @@ export function ConfigInputFields({ snapshot, draft, develop, editing, onDraft, 
 
   function chooseChannel(position: 0 | 1, index: number | null) {
     if (oversized) return;
-    const first = position === 0 ? index : channels[0] ?? null;
-    const second = position === 1 ? index : channels[1] ?? null;
+    const first = position === 0 ? index : firstChannel ?? null;
+    const second = position === 1 ? index : secondChannel ?? null;
     changeChannels(first === null ? [] : second === null ? [first] : [first, second]);
   }
 
@@ -220,12 +245,12 @@ export function ConfigInputFields({ snapshot, draft, develop, editing, onDraft, 
         </div>}
       </> : <div className="config-input-grid">
         <label><span id="config-input-channel-first">录音通道 1</span><select aria-labelledby="config-input-channel-first"
-          value={channels[0] ?? ''} disabled={!editing || oversized} onChange={event => chooseChannel(0, selectedIndex(event.target.value))}>
-          <option value="">请选择</option>{channelOptions(channels[0], channels[1])}
+          value={firstChannel ?? ''} disabled={!editing || oversized} onChange={event => chooseChannel(0, selectedIndex(event.target.value))}>
+          <option value="">请选择</option>{channelOptions(firstChannel, secondChannel)}
         </select></label>
         <label><span id="config-input-channel-second">录音通道 2（可选）</span><select aria-labelledby="config-input-channel-second"
-          value={channels[1] ?? ''} disabled={!editing || oversized || channels.length === 0} onChange={event => chooseChannel(1, selectedIndex(event.target.value))}>
-          <option value="">不录制第 2 路</option>{channelOptions(channels[1], channels[0])}
+          value={secondChannel ?? ''} disabled={!editing || oversized || firstChannel === undefined} onChange={event => chooseChannel(1, selectedIndex(event.target.value))}>
+          <option value="">不录制第 2 路</option>{channelOptions(secondChannel, firstChannel)}
         </select></label>
       </div>}
       {!inline && channels.length === 2 && <button type="button" className="secondary" disabled={!editing}
@@ -233,15 +258,15 @@ export function ConfigInputFields({ snapshot, draft, develop, editing, onDraft, 
       {inline && channels.some(index => !hasChannel(index)) && <p className="hardware-warning">已保存的录音顺序包含当前硬件没有的通道。</p>}
       {inline && !oversized && channels.some(index => !hasChannel(index)) &&
         <button type="button" className="secondary" disabled={!editing} onClick={() => changeChannels(channels.filter(hasChannel))}>移除不可用的录音通道</button>}
-      {device.channels.some(channel => channels.includes(channel.index) && !channel.calibration_valid) &&
+      {device.channels.some(channel => visibleChannels.includes(channel.index) && !channel.calibration_valid) &&
         <p className="hardware-warning">所选通道的校准数据需要在硬件管理中检查。</p>}
       <div className="config-input-grid">
         <label>振动视图通道<select value={draft.vibration_view_channel_index ?? ''} disabled={!editing}
           onChange={event => onDraft({ ...draft, vibration_view_channel_index: selectedIndex(event.target.value) })}>
           <option value="">未指定</option>
-          {draft.vibration_view_channel_index !== null && !channels.includes(draft.vibration_view_channel_index) &&
+          {draft.vibration_view_channel_index !== null && !visibleChannels.includes(draft.vibration_view_channel_index) &&
             <option value={draft.vibration_view_channel_index} disabled>{channelLabel(draft.vibration_view_channel_index)}（未选为录音通道）</option>}
-          {[...new Set(channels)].filter(index => !inline || hasChannel(index)).map(index =>
+          {[...new Set(visibleChannels)].filter(index => !inline || hasChannel(index)).map(index =>
             <option key={index} value={index}>{inline ? `输入${index + 1}` : channelLabel(index)}</option>)}
         </select></label>
         <label>监听通道<select value={draft.monitor_channel_index ?? ''} disabled={!editing}
@@ -252,6 +277,8 @@ export function ConfigInputFields({ snapshot, draft, develop, editing, onDraft, 
     </>}
     <label>监听增益（dB）<input type="number" required={!inline} min={-60} max={35} step="any" value={draft.monitor_gain_db} disabled={!editing}
       onChange={event => onDraft({ ...draft, monitor_gain_db: event.target.value })} /></label>
+    <label className="checkbox-label"><input type="checkbox" checked={draft.capture_highpass_20hz_enabled} disabled={!editing}
+      onChange={event => onDraft({ ...draft, capture_highpass_20hz_enabled: event.target.checked })} />启动音频通道20Hz高通滤波</label>
     {incompatible > 0 && <>
       <p className="hardware-warning">有 {incompatible} 个黄金样本绑定与所选输入不兼容。清除绑定后，依赖黄金样本的判定项将保持待判定，直到重新绑定匹配的样本。</p>
       <label className="checkbox-label"><input type="checkbox" checked={draft.clear_incompatible_golden} disabled={!editing}

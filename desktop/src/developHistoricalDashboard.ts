@@ -7,7 +7,7 @@ import {
   dashboardPanelTitles, parseDashboardLayout, parseDevelopDashboardLayout, resolveDashboardChannel,
   type DashboardLayout, type DashboardPanel, type DashboardPhysicalChannel,
 } from './dashboardLayout';
-import { stftScoreMetrics, vibrationFrequencyMetrics, vibrationPulseMetrics } from './vibrationMetrics';
+import { vibrationFrequencyMetrics, vibrationPulseMetrics } from './vibrationMetrics';
 
 export type HistoricalDashboardSelection = {
   runId: string;
@@ -21,7 +21,9 @@ type SavedState = 'saved' | 'not_saved' | 'unavailable';
 type Verdict = 'PASS' | 'FAIL' | null;
 type AcousticPlotOptions = Pick<ComponentProps<typeof AnalysisLines>, 'steadyHighlight' | 'hoverUnit' | 'hoverEndInclusive' | 'lowerLimit' | 'upperLimit'>;
 type LineProps = Pick<ComponentProps<typeof AnalysisLines>, 'label' | 'x' | 'series' | 'xUnit' | 'yUnit' | 'logFrequency' | 'viewportKey'> & AcousticPlotOptions;
-type HeatmapProps = Pick<ComponentProps<typeof AnalysisHeatmap>, 'label' | 'times' | 'frequencies' | 'levels' | 'levelUnit' | 'colorScaleDb' | 'current' | 'viewportKey' | 'timeRangeSec'>;
+type HeatmapProps = Pick<ComponentProps<typeof AnalysisHeatmap>, 'label' | 'times' | 'frequencies' | 'levels' | 'quantized' | 'levelUnit' | 'colorScaleDb' | 'current' | 'viewportKey' | 'timeRangeSec'>;
+
+export type ChartMetricPill = { text: string; tone?: 'ok' | 'ng' | 'hd'; title?: string };
 
 export type HistoricalDashboardPlot = { kind: 'lines'; props: LineProps } | { kind: 'heatmap'; props: HeatmapProps };
 export type HistoricalDashboardPanel = {
@@ -30,11 +32,11 @@ export type HistoricalDashboardPanel = {
   channel: number | null;
   channelLabel: string | null;
   plot: HistoricalDashboardPlot | null;
-  metricPills?: string[];
+  metricPills?: Array<string | ChartMetricPill>;
+  current?: HeatmapProps['current'];
+  timeRangeSec?: HeatmapProps['timeRangeSec'];
 };
-export type DevelopHistoricalDashboard = {
-  runId: string;
-  configId: string;
+export type DevelopHistoricalDashboard = HistoricalDashboardSelection & {
   configName: string | null;
   workorder: { sn: string | null; model: string | null };
   layout: DashboardLayout | null;
@@ -208,9 +210,8 @@ function currentTrace(raw: unknown): HeatmapProps['current'] | undefined {
   return { unit, points: times.map((time, index) => ({ time, value: values[index] })) };
 }
 
-function stftPlot(title: string, raw: unknown, rawCurrent: unknown, timeRangeSec: HeatmapProps['timeRangeSec']): HistoricalDashboardPlot | null {
+function stftPlot(title: string, raw: unknown, { current, timeRangeSec }: Pick<HeatmapProps, 'current' | 'timeRangeSec'>): HistoricalDashboardPlot | null {
   const chart = dictionary(raw);
-  const current = currentTrace(rawCurrent);
   const spec = chart && parseStft({
     times_sec: chart.times_sec,
     frequencies_hz: chart.frequencies_hz,
@@ -231,17 +232,14 @@ function stftPlot(title: string, raw: unknown, rawCurrent: unknown, timeRangeSec
 }
 
 function plotFor(
-  panel: DashboardPanel, title: string, charts: Record<string, unknown> | null, analysisWindow: DevelopHistoricalDashboard['analysisWindow'],
+  panel: DashboardPanel, title: string, charts: Record<string, unknown> | null, stftOptions: Pick<HeatmapProps, 'current' | 'timeRangeSec'>,
 ): HistoricalDashboardPlot | null {
   if (!charts) return null;
   switch (panel.type) {
     case 'result_summary': return null;
     case 'stft':
     case 'vibration_stft':
-      return stftPlot(title, charts.stft, charts.current_trace, analysisWindow
-        ?? timeWindow(dictionary(charts.spl)?.x_axis_range_sec)
-        ?? timeWindow(dictionary(charts.loudness)?.x_axis_range_sec)
-        ?? undefined);
+      return stftPlot(title, charts.stft, stftOptions);
     case 'spectrum':
     case 'vibration_spectrum':
       return frequencyPlot(title, charts.fft, 'frequencies_hz');
@@ -272,10 +270,62 @@ function plotFor(
   }
 }
 
+function acousticMetricPills(
+  metric: 'spl' | 'loudness', chart: Record<string, unknown> | null, lane: string,
+  summary: DevelopHistoricalDashboard['summary'], steady: DevelopHistoricalDashboard['steadySegment'],
+  failures: DevelopHistoricalDashboard['steadySegmentFailures'],
+): ChartMetricPill[] {
+  const laneSteady = savedChannelLabel(summary?.steady_segment_channel_label) === lane ? steady : undefined;
+  const failure = failures.find(item => item.channelLabel === lane);
+  const nested = chart?.steady_status === undefined ? dictionary(chart?.steady_segment) : null;
+  const nestedMode = nested?.aggregation_mode;
+  const legacyScope = nestedMode === 'max_of_segments' || nestedMode === 'combined_average' || nestedMode === 'separate_segments' ? nested : null;
+  const chartScope = legacyScope ?? chart;
+  const chartStatus = chart?.steady_status ?? legacyScope?.status;
+  const authoritative = chartStatus === 'ok' || chartStatus === 'failed' || chartStatus === 'disabled';
+  const status = authoritative ? chartStatus : failure ? 'failed' : laneSteady?.status;
+  if (status === 'failed') return [{ text: '4段分段失败 · NG', tone: 'ng',
+    title: (authoritative ? text(chartScope?.failure_reason) : failure?.reason ?? laneSteady?.failure_reason) ?? undefined }];
+
+  const mode = authoritative ? chartScope?.aggregation_mode : laneSteady?.aggregation_mode;
+  const separate = status === 'ok' && mode === 'separate_segments';
+  const pills: ChartMetricPill[] = [];
+  if (status === 'ok') pills.push({ text: separate ? '第3/4段分判' : mode === 'combined_average' ? '第3/4段合并' : '第3/4段平稳', tone: 'ok' });
+  else if (status === 'disabled') pills.push({ text: '全窗口' });
+
+  const spl = metric === 'spl';
+  const averageKey = `${metric}_average`;
+  const rowKeys = separate ? [`${averageKey}_segment3`, `${averageKey}_segment4`] : [averageKey, metric];
+  const laneRows = Array.isArray(summary?.rows) ? summary.rows.map(dictionary)
+    .filter(row => savedChannelLabel(row?.channel_label) === lane) : [];
+  const rows = rowKeys.map(key => laneRows.find(row => row?.item_key === key));
+  const readings = rows.map(row => /^([+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)(?:\s+(dB(?: SPL)?|sone|phon))?$/.exec(text(row?.actual_display) ?? ''));
+  const loudnessUnit = chart?.unit ?? laneSteady?.segment3?.loudness_unit ?? readings.find(reading => reading?.[2])?.[2];
+  if (!spl && loudnessUnit !== 'sone' && loudnessUnit !== 'phon') return pills;
+  const unit = spl ? 'dB' : loudnessUnit;
+  const fields = separate ? (spl ? ['segment3_leq_db', 'segment4_leq_db'] : ['segment3_average', 'segment4_average'])
+    : (spl ? ['leq_db', 'peak_db'] : ['average', 'peak']);
+  const savedSegment = [laneSteady?.segment3, laneSteady?.segment4];
+  const values = fields.map((field, index) => {
+    if (chart && Object.hasOwn(chart, field)) return chart[field];
+    const segmentValue = separate ? savedSegment[index]?.[spl ? 'spl_leq_db' : 'loudness_average'] : null;
+    const reading = readings[index];
+    const value = rows[index]?.actual_value;
+    if (reading?.[2] && reading[2] !== unit && !(spl && reading[2] === 'dB SPL')) return segmentValue;
+    return segmentValue ?? (finite(value) ? value : reading ? Number(reading[1]) : null);
+  });
+  if (values.some(finite)) {
+    const [first, second] = values.map(value => finite(value) ? value.toFixed(1) : '--');
+    pills.push({ text: separate ? `3段 ${first} / 4段 ${second} ${unit}` : `${spl ? 'Leq' : '均'} ${first} / 峰 ${second} ${unit}` });
+  }
+  return pills;
+}
+
 function panelMetricPills(panel: DashboardPanel, charts: Record<string, unknown> | null): string[] {
   if (!charts) return [];
   if (panel.type === 'stft' || panel.type === 'vibration_stft') {
-    return stftScoreMetrics(dictionary(charts.stft_score)?.summary_score);
+    const score = dictionary(charts.stft_score)?.summary_score;
+    return finite(score) ? [`评分 ${score.toFixed(1)}`] : [];
   }
   const vibration = dictionary(charts.vibration);
   if (!vibration) return [];
@@ -339,24 +389,31 @@ export function parseDevelopHistoricalDashboard(
   const steadySegmentChannelLabel = steadySegment ? savedChannelLabel(summary?.steady_segment_channel_label)
     ?? readSavedSummaryRows(summary?.rows).find(row => row.key === 'stft_score')?.channelLabel
     ?? (primaryAcoustic ? `CH${primaryAcoustic.source_channel + 1}` : null) : null;
+  const steadySegmentFailures = readSavedSteadySegmentFailures(summary);
   const panels: HistoricalDashboardPanel[] = (layout?.panels ?? []).map(panel => {
     const title = dashboardPanelTitles[panel.type];
     const channel = resolveDashboardChannel(panel, physical) ?? null;
     const channelCharts = channel === null ? null : dictionary(charts?.[String(channel)]);
-    const plot = channelCharts ? plotFor(panel, title, channelCharts, analysisWindow) : null;
+    const stftOptions = panel.type === 'stft' || panel.type === 'vibration_stft' ? {
+      current: currentTrace(channelCharts?.current_trace),
+      timeRangeSec: analysisWindow ?? timeWindow(dictionary(channelCharts?.spl)?.x_axis_range_sec)
+        ?? timeWindow(dictionary(channelCharts?.loudness)?.x_axis_range_sec) ?? undefined,
+    } : {};
+    const plot = plotFor(panel, title, channelCharts, stftOptions);
     const channelLabel = channel === null ? null : text(labels?.[String(channel)]) ?? '通道 ' + (channel + 1);
     if (plot) plot.props.viewportKey = [expected.runId, expected.successfulAttemptId, panel.id, channel].join('/');
-    const metricPills = panelMetricPills(panel, channelCharts);
-    return metricPills.length > 0
-      ? { panel, title, channel, channelLabel, plot, metricPills }
-      : { panel, title, channel, channelLabel, plot };
+    const metricPills = (panel.type === 'spl' || panel.type === 'loudness') && channel !== null
+      ? acousticMetricPills(panel.type, dictionary(channelCharts?.[panel.type]), `CH${channel + 1}`, summary, steadySegment, steadySegmentFailures)
+      : panelMetricPills(panel, channelCharts);
+    return { panel, title, channel, channelLabel, plot, ...stftOptions, ...(metricPills.length && { metricPills }) };
   });
   return {
-    runId: expected.runId, configId: expected.configId,
+    runId: expected.runId, configId: expected.configId, causalRevision: expected.causalRevision,
+    manualRevision: expected.manualRevision, successfulAttemptId: expected.successfulAttemptId,
     configName: text(frozen.config_name) ?? text(frozen.name),
     workorder: { sn: text(workorder.sn) ?? text(workorder.sn_code), model: text(workorder.model) ?? text(workorder.product_model) },
     layout, panels, summary, steadySegment, steadySegmentChannelLabel,
-    steadySegmentFailures: readSavedSteadySegmentFailures(summary), analysisWindow,
+    steadySegmentFailures, analysisWindow,
     currentJudgment: data.judgment, originalJudgment: data.original_analysis_judgment, faultType: text(data.fault_type),
     resultState: data.result_state, chartsState: data.charts_state,
     resultMessage: text(data.result_message), chartsMessage: text(data.charts_message),

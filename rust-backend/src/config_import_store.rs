@@ -14,8 +14,10 @@ use jingchen_backend::config_read::{
 use jingchen_backend::config_timing::window_fits;
 use jingchen_backend::fault_type_codec;
 use jingchen_backend::golden_assets::GoldenBinding;
-use jingchen_backend::legacy_channel::normalize_channel;
-use jingchen_backend::legacy_config::normalize_config;
+use jingchen_backend::legacy_channel::{
+    derive_stft_win_hop, normalize_channel, DEFAULT_SPL_TIME_CONSTANT,
+};
+use jingchen_backend::legacy_config::{normalize_config, CAPTURE_HIGHPASS_20HZ_COLUMN};
 use jingchen_backend::record_analysis::golden_frame_options;
 use rusqlite::{
     params, params_from_iter,
@@ -239,7 +241,7 @@ pub(crate) fn apply<P>(
     let timestamp: String = tx
         .query_row("SELECT datetime('now','+8 hours')", [], |row| row.get(0))
         .map_err(db_error)?;
-    let config_table = Table::load(
+    let mut config_table = Table::load(
         &tx,
         CONFIG,
         "config_id",
@@ -250,12 +252,56 @@ pub(crate) fn apply<P>(
             "selected_channels",
         ],
     )?;
-    let channel_table = Table::load(
+    let mut channel_table = Table::load(
         &tx,
         CHANNEL,
         "channel_config_id",
         &["config_id", "channel_index"],
     )?;
+    let stft_columns = ["stft_win_length", "stft_hop"];
+    // Preserve a legacy schema when every imported pair can be reconstructed
+    // from the compatibility fields that actually survive the write.
+    if stft_columns
+        .iter()
+        .any(|name| !channel_table.columns.contains(*name))
+        && prepared.channels.values().any(|channel| {
+            let stored = |name| {
+                channel
+                    .get(name)
+                    .filter(|_| channel_table.columns.contains(name))
+            };
+            let (size, hop) = derive_stft_win_hop(
+                stored("stft_nfft").and_then(Value::as_u64),
+                stored("stft_overlap").and_then(Value::as_f64),
+            );
+            channel["stft_win_length"].as_u64() != Some(size as u64)
+                || channel["stft_hop"].as_u64() != Some(hop as u64)
+        })
+    {
+        for name in stft_columns {
+            if channel_table.columns.insert(name.into()) {
+                tx.execute_batch(&format!(
+                    "ALTER TABLE main.{CHANNEL} ADD COLUMN {name} INTEGER"
+                ))
+                .map_err(db_error)?;
+            }
+        }
+    }
+    let spl_time_constant = "spl_time_constant";
+    if !channel_table.columns.contains(spl_time_constant)
+        && prepared.channels.values().any(|channel| {
+            channel
+                .get(spl_time_constant)
+                .and_then(Value::as_f64)
+                .is_some_and(|seconds| seconds != DEFAULT_SPL_TIME_CONSTANT)
+        })
+    {
+        tx.execute_batch(&format!(
+            "ALTER TABLE main.{CHANNEL} ADD COLUMN {spl_time_constant} REAL DEFAULT {DEFAULT_SPL_TIME_CONSTANT}"
+        ))
+        .map_err(db_error)?;
+        channel_table.columns.insert(spl_time_constant.into());
+    }
     let binding_table = Table::load(
         &tx,
         AI_BINDING,
@@ -272,6 +318,22 @@ pub(crate) fn apply<P>(
         .transpose()?;
     let mut config_fields =
         config_fields(prepared.config.clone(), destination.matching_hardware_id)?;
+    let highpass = CAPTURE_HIGHPASS_20HZ_COLUMN;
+    match (
+        config_fields.contains_key(highpass),
+        config_table.columns.contains(highpass),
+    ) {
+        // Overwrite must reset an existing OFF value for an older package.
+        (false, true) => {
+            config_fields.insert(highpass.into(), Value::Bool(true));
+        }
+        (false, false) => {} // Default ON without changing the old schema.
+        (true, true) => {}   // The explicit value is already in config_fields.
+        (true, false) => {
+            crate::config_input::add_capture_highpass_column(&tx).map_err(db_error)?;
+            config_table.columns.insert(highpass.into());
+        }
+    }
     let defaults = default_config_fields()?;
     if action == ConfigAction::Create {
         config_fields.insert("created_time".into(), json!(timestamp));
@@ -313,6 +375,13 @@ pub(crate) fn apply<P>(
                 prepared.warnings.push(format!(
                     "通道 {index} 未包含黄金样本，已清除关联和叠加曲线。"
                 ));
+            }
+        }
+        // Omit only derived fields that the legacy columns can reconstruct.
+        // The table writer must still reject missing nondefault legacy fields.
+        for name in stft_columns {
+            if !channel_table.columns.contains(name) {
+                channel.remove(name);
             }
         }
         channel_table.write(
@@ -605,7 +674,11 @@ fn prepare(config: &Value, ai_binding: &Value) -> Result<PreparedConfig> {
             return Err(invalid("分析窗偏移必须为不小于 0 的整数"));
         }
     }
-    for key in ["allow_incomplete_recording_analysis", "scan_triggers_test"] {
+    for key in [
+        "allow_incomplete_recording_analysis",
+        "scan_triggers_test",
+        CAPTURE_HIGHPASS_20HZ_COLUMN,
+    ] {
         if raw.get(key).is_some_and(|value| !value.is_boolean()) {
             return Err(invalid(format!("导入字段 {key} 必须为布尔值")));
         }
@@ -1170,6 +1243,256 @@ mod tests {
         Ok((BTreeMap::new(), ()))
     }
 
+    const HPF: &str = jingchen_backend::legacy_config::CAPTURE_HIGHPASS_20HZ_COLUMN;
+
+    fn import_highpass(conn: &mut Connection, config: &Value, action: ConfigAction) -> i64 {
+        let preview = inspect(conn, config, &Value::Null).unwrap();
+        apply(
+            conn,
+            config,
+            &Value::Null,
+            &preview.revision,
+            action,
+            AiAction::Clear,
+            None,
+            no_golden,
+        )
+        .unwrap()
+        .config_id
+        .parse()
+        .unwrap()
+    }
+
+    #[test]
+    fn legacy_package_only_defaults_on_when_the_destination_column_exists() {
+        let mut conn = fixture();
+        let legacy = archive();
+        let id = import_highpass(&mut conn, &legacy, ConfigAction::Create);
+        assert!(get_config(&conn, id).unwrap()["config"].get(HPF).is_none());
+        conn.execute_batch("ALTER TABLE test_config_table ADD COLUMN capture_highpass_20hz_enabled INTEGER DEFAULT 0").unwrap();
+        assert_eq!(get_config(&conn, id).unwrap()["config"][HPF], 0);
+        assert_eq!(
+            import_highpass(&mut conn, &legacy, ConfigAction::Overwrite),
+            id
+        );
+        assert_eq!(get_config(&conn, id).unwrap()["config"][HPF], 1);
+    }
+
+    #[test]
+    fn explicit_highpass_values_migrate_and_survive_reexport() {
+        use jingchen_backend::config_package_export::{write_config_only_package, AiBinding};
+        use std::io::Cursor;
+
+        for enabled in [true, false] {
+            let mut conn = fixture();
+            let mut package = archive();
+            package[HPF] = json!(enabled);
+            let id = import_highpass(&mut conn, &package, ConfigAction::Create);
+            let raw = get_config(&conn, id).unwrap();
+            assert_eq!(raw["config"][HPF], i64::from(enabled));
+            let saved = normalize_config(&raw, Some(0)).unwrap();
+            let ai: AiBinding = serde_json::from_value(binding()).unwrap();
+            let mut bytes = Cursor::new(Vec::new());
+            write_config_only_package(&mut bytes, &saved, &ai, "2026-11-17T00:00:00Z", &|| false)
+                .unwrap();
+            bytes.set_position(0);
+            assert_eq!(
+                read_config_package(bytes, &|| false).unwrap().config[HPF],
+                enabled
+            );
+
+            package[HPF] = json!(!enabled);
+            assert_eq!(
+                import_highpass(&mut conn, &package, ConfigAction::Overwrite),
+                id
+            );
+            assert_eq!(
+                get_config(&conn, id).unwrap()["config"][HPF],
+                i64::from(!enabled)
+            );
+        }
+    }
+
+    #[test]
+    fn malformed_highpass_is_rejected_before_normalization_or_any_write() {
+        let mut conn = fixture();
+        let legacy = archive();
+        let id = import_highpass(&mut conn, &legacy, ConfigAction::Create);
+        let original = get_config(&conn, id).unwrap();
+        let preview = inspect(&conn, &legacy, &Value::Null).unwrap();
+        let changes = conn.total_changes();
+        for bad in [json!("false"), json!(123), Value::Null] {
+            let mut package = legacy.clone();
+            package[HPF] = bad;
+            let err = inspect(&conn, &package, &Value::Null).err().unwrap();
+            assert_eq!(err.0, "INVALID_ARGUMENT");
+            assert!(err.1.contains(HPF));
+            let err = apply(
+                &mut conn,
+                &package,
+                &Value::Null,
+                &preview.revision,
+                ConfigAction::Overwrite,
+                AiAction::Clear,
+                None,
+                no_golden,
+            )
+            .err()
+            .unwrap();
+            assert_eq!(err.0, "INVALID_ARGUMENT");
+            assert_eq!(get_config(&conn, id).unwrap(), original);
+            assert_eq!(conn.total_changes(), changes);
+        }
+    }
+
+    #[test]
+    fn highpass_import_rolls_back_ddl_and_config_when_a_later_write_fails() {
+        let mut conn = fixture();
+        let mut package = archive();
+        let id = import_highpass(&mut conn, &package, ConfigAction::Create);
+        let original = get_config(&conn, id).unwrap();
+        package[HPF] = json!(false);
+        package["record_duration"] = json!(0.5);
+        conn.execute_batch(
+            "CREATE TRIGGER reject_channel BEFORE UPDATE ON channel_config_table
+            WHEN EXISTS(SELECT 1 FROM pragma_table_info('test_config_table', 'main')
+                WHERE name='capture_highpass_20hz_enabled')
+            BEGIN SELECT RAISE(ABORT, 'fixture rollback'); END;",
+        )
+        .unwrap();
+        let preview = inspect(&conn, &package, &Value::Null).unwrap();
+        let before = conn.total_changes();
+        let err = apply(
+            &mut conn,
+            &package,
+            &Value::Null,
+            &preview.revision,
+            ConfigAction::Overwrite,
+            AiAction::Clear,
+            None,
+            no_golden,
+        )
+        .err()
+        .unwrap();
+        assert_eq!(err.0, "DATABASE_ERROR");
+        assert!(err.1.contains("fixture rollback"));
+        assert!(
+            conn.total_changes() > before,
+            "the config write ran before the failure"
+        );
+        assert_eq!(get_config(&conn, id).unwrap(), original);
+    }
+
+    fn v1_package(source: &Value) -> jingchen_backend::config_package_import::ImportedConfigPackage {
+        use jingchen_backend::config_package_export::write_config_only_package;
+        use std::io::Cursor;
+
+        let mut bytes = Cursor::new(Vec::new());
+        let ai = serde_json::from_value(binding()).unwrap();
+        let summary =
+            write_config_only_package(&mut bytes, source, &ai, "2026-11-20T00:00:00Z", &|| false)
+                .unwrap();
+        assert_eq!(summary.format_version, 1);
+        bytes.set_position(0);
+        read_config_package(bytes, &|| false).unwrap()
+    }
+
+    #[test]
+    fn v1_package_preserves_legacy_spl_time_constant_across_highpass_matrix() {
+        for migrated_highpass in [false, true] {
+            for highpass in [None, Some(false), Some(true)] {
+                let mut conn = fixture();
+                let mut legacy = archive();
+                if migrated_highpass {
+                    legacy[HPF] = json!(false);
+                }
+                let id = import_highpass(&mut conn, &legacy, ConfigAction::Create);
+                legacy["config_name"] = json!("Existing sibling");
+                legacy["channels"][0]["spl_time_constant"] = json!(0.035);
+                legacy["channels"][1]["spl_time_constant"] = Value::Null;
+                let sibling = import_highpass(&mut conn, &legacy, ConfigAction::Create);
+                assert!(get_config(&conn, sibling).unwrap()["channels"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|row| row.get("spl_time_constant").is_none()));
+
+                let mut source = archive();
+                source["channels"][1]["spl_time_constant"] = json!(0.125);
+                if let Some(enabled) = highpass {
+                    source[HPF] = json!(enabled);
+                }
+                let package = v1_package(&source);
+                assert_eq!(
+                    import_highpass(&mut conn, &package.config, ConfigAction::Overwrite),
+                    id
+                );
+                let raw = get_config(&conn, id).unwrap();
+                let restored = normalize_config(&raw, Some(0)).unwrap();
+                let channel = restored["channels"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|row| row["channel_index"] == 0)
+                    .unwrap();
+                assert_eq!(channel["spl_time_constant"], 0.125);
+                let expected_highpass = highpass.map(i64::from).or(migrated_highpass.then_some(1));
+                assert_eq!(
+                    raw["config"].get(HPF).and_then(Value::as_i64),
+                    expected_highpass
+                );
+                assert!(get_config(&conn, sibling).unwrap()["channels"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|row| row["spl_time_constant"] == 0.035));
+            }
+        }
+    }
+
+    #[test]
+    fn v1_package_rolls_back_spl_and_highpass_migrations_on_later_channel_failure() {
+        let mut conn = fixture();
+        let mut source = archive();
+        let id = import_highpass(&mut conn, &source, ConfigAction::Create);
+        let original = get_config(&conn, id).unwrap();
+        source[HPF] = json!(false);
+        source["record_duration"] = json!(0.5);
+        source["channels"][1]["spl_time_constant"] = json!(0.125);
+        let package = v1_package(&source);
+        conn.execute_batch(
+            "CREATE TRIGGER reject_second_channel BEFORE UPDATE ON channel_config_table
+            WHEN NEW.channel_index = 1
+                AND EXISTS(SELECT 1 FROM pragma_table_info('channel_config_table', 'main')
+                    WHERE name = 'spl_time_constant')
+                AND EXISTS(SELECT 1 FROM pragma_table_info('test_config_table', 'main')
+                    WHERE name = 'capture_highpass_20hz_enabled')
+            BEGIN SELECT RAISE(ABORT, 'fixture rollback after SPL write'); END;",
+        )
+        .unwrap();
+        let ai = serde_json::to_value(&package.ai_binding).unwrap();
+        let preview = inspect(&conn, &package.config, &ai).unwrap();
+        let before = conn.total_changes();
+        let error = apply(
+            &mut conn,
+            &package.config,
+            &ai,
+            &preview.revision,
+            ConfigAction::Overwrite,
+            AiAction::Reuse,
+            None,
+            no_golden,
+        )
+        .unwrap_err();
+        assert_eq!(error.0, "DATABASE_ERROR");
+        assert!(error.1.contains("fixture rollback after SPL write"));
+        assert!(
+            conn.total_changes() >= before + 3,
+            "config, AI binding and first channel were written"
+        );
+        assert_eq!(get_config(&conn, id).unwrap(), original);
+    }
+
     #[test]
     fn package_layout_default_follows_original_generation_and_preserves_custom_v2() {
         let legacy = archive();
@@ -1481,6 +1804,144 @@ mod tests {
         assert_eq!(saved["config"]["output_device_name"], "Playback Output");
         assert_eq!(saved["config"]["output_device_samplerate"], 44100.0);
         assert!(saved["config"].get("output_endpoint").is_none());
+    }
+
+    fn import_stft_package(conn: &mut Connection, settings: Value) -> Result<ImportResult> {
+        use jingchen_backend::config_package_export::write_config_only_package;
+        use std::io::Cursor;
+
+        let mut source = archive();
+        source["channels"][1]
+            .as_object_mut()
+            .unwrap()
+            .extend(object(settings).unwrap());
+        let mut output = Cursor::new(Vec::new());
+        let ai = serde_json::from_value(binding()).unwrap();
+        write_config_only_package(&mut output, &source, &ai, "2026-11-20T00:00:00Z", &|| false)
+            .unwrap();
+        output.set_position(0);
+        let package = read_config_package(output, &|| false).unwrap();
+        let ai = serde_json::to_value(&package.ai_binding).unwrap();
+        let preview = inspect(conn, &package.config, &ai)?;
+        apply(
+            conn,
+            &package.config,
+            &ai,
+            &preview.revision,
+            ConfigAction::Create,
+            AiAction::Reuse,
+            None,
+            no_golden,
+        )
+    }
+
+    fn stft_legacy_fixture() -> Connection {
+        let conn = fixture();
+        conn.execute_batch(
+            "ALTER TABLE channel_config_table ADD COLUMN stft_nfft INTEGER;
+             ALTER TABLE channel_config_table ADD COLUMN stft_overlap REAL;",
+        )
+        .unwrap();
+        conn
+    }
+
+    #[test]
+    fn legacy_stft_package_imports_losslessly_without_adding_columns() {
+        let mut conn = stft_legacy_fixture();
+        import_stft_package(&mut conn, json!({"stft_nfft":2048,"stft_overlap":0.75})).unwrap();
+        let raw = get_config(&conn, 1).unwrap();
+        let normalized = normalize_config(&raw, Some(0)).unwrap();
+        let channel = normalized["channels"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|channel| channel["channel_index"] == 0)
+            .unwrap();
+        assert_eq!(channel["stft_win_length"], 2048);
+        assert_eq!(channel["stft_hop"], 512);
+        assert_eq!(channel["stft_nfft"], 2048);
+        assert_eq!(channel["stft_overlap"], 0.75);
+        for row in raw["channels"].as_array().unwrap() {
+            assert!(row.get("stft_win_length").is_none());
+            assert!(row.get("stft_hop").is_none());
+        }
+    }
+
+    #[test]
+    fn stft_package_adds_columns_for_custom_hops_in_legacy_schemas() {
+        for has_win_length in [false, true] {
+            let mut conn = stft_legacy_fixture();
+            if has_win_length {
+                conn.execute_batch(
+                    "ALTER TABLE channel_config_table ADD COLUMN stft_win_length INTEGER",
+                )
+                .unwrap();
+            }
+            import_stft_package(&mut conn, json!({"stft_win_length":1024,"stft_hop":300})).unwrap();
+            let raw = get_config(&conn, 1).unwrap();
+            let channel = raw["channels"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|channel| channel["channel_index"] == 0)
+                .unwrap();
+            assert_eq!(channel["stft_win_length"], 1024);
+            assert_eq!(channel["stft_hop"], 300);
+        }
+    }
+
+    #[test]
+    fn import_rejects_missing_columns_for_nondefault_legacy_stft_settings() {
+        for (column, schema) in [
+            (
+                "stft_overlap",
+                "ALTER TABLE channel_config_table ADD COLUMN stft_nfft INTEGER",
+            ),
+            (
+                "stft_nfft",
+                "ALTER TABLE channel_config_table ADD COLUMN stft_overlap REAL",
+            ),
+        ] {
+            let mut conn = fixture();
+            conn.execute_batch(schema).unwrap();
+            let result =
+                import_stft_package(&mut conn, json!({"stft_nfft":2048,"stft_overlap":0.75}));
+            let error = result.expect_err("must not discard a nondefault legacy STFT setting");
+            assert_eq!(error.0, "INVALID_SCHEMA");
+            assert!(error.1.contains(column));
+            assert_stft_import_rolled_back(&conn);
+        }
+    }
+
+    #[test]
+    fn failed_stft_package_import_rolls_back_lazy_columns_and_rows() {
+        let mut conn = stft_legacy_fixture();
+        conn.execute_batch(
+            "CREATE TRIGGER fail_second_channel BEFORE INSERT ON channel_config_table
+            WHEN NEW.channel_index = 1 BEGIN SELECT RAISE(ABORT, 'fixture rejected channel'); END;",
+        )
+        .unwrap();
+        let error = import_stft_package(&mut conn, json!({"stft_win_length":1024,"stft_hop":300}))
+            .unwrap_err();
+        assert_eq!(error.0, "DATABASE_ERROR");
+        assert!(error.1.contains("fixture rejected channel"));
+        assert_stft_import_rolled_back(&conn);
+    }
+
+    fn assert_stft_import_rolled_back(conn: &Connection) {
+        let stft_columns: i64 = conn.query_row(
+            "SELECT count(*) FROM pragma_table_info('channel_config_table') WHERE name IN ('stft_win_length', 'stft_hop')",
+            [], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(stft_columns, 0);
+        for table in [CONFIG, CHANNEL, AI_BINDING] {
+            let count: i64 = conn
+                .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            assert_eq!(count, 0, "{table}");
+        }
     }
 
     #[test]

@@ -155,6 +155,9 @@ function historical(data) {
   return h(HistoricalAnalysisDashboard, { available: true, selection, cache: new HistoricalAnalysisCache(async () => data.saved) });
 }
 
+const historySegmentRows = card => [...card.querySelectorAll('tbody tr')].filter(row => /^第[34]段$/.test(row.cells[0].textContent));
+const cellText = row => [...row.cells].map(cell => cell.textContent);
+
 for (const [mode, badge] of [
   ['legacy', null], ['legacy-null', null], ['disabled', '全分析窗口 · 已关闭平稳段开关'],
   ['max_of_segments', '第 3/4 段较大值 · 1.20 s'], ['combined_average', '第 3/4 段合并平均 · 2.40 s'],
@@ -162,26 +165,36 @@ for (const [mode, badge] of [
   const data = fixture(mode);
   window.backend = { invoke: async method => { assert.equal(method, 'runs.history'); return data.history; } };
   await render(h('div', null, current(data), history()));
-  for (const section of document.querySelectorAll('.analysis-summary, .develop-run-card')) {
-    assert.equal(section.querySelector('.steady-scope')?.textContent ?? null, badge);
-    if (mode === 'max_of_segments' || mode === 'combined_average') assert.match(section.textContent, /2\.00–3\.20 s.*4\.00–5\.20 s/);
-  }
-  assert.equal(document.querySelectorAll('.analysis-summary, .develop-run-card').length, 2);
-  assert.match(document.querySelector('.develop-run-card').textContent, /SN：SN-1 · 型号：M7 · 扭矩：2\.00 N·m/);
+  const currentSummary = document.querySelector('.analysis-summary');
+  const card = document.querySelector('.develop-run-card');
+  assert.equal(currentSummary.querySelector('.steady-scope')?.textContent ?? null, badge);
+  const enabled = mode === 'max_of_segments' || mode === 'combined_average';
+  const segments = historySegmentRows(card);
+  if (enabled) {
+    assert.match(currentSummary.textContent, /2\.00–3\.20 s.*4\.00–5\.20 s/);
+    assert.deepEqual(segments.map(cellText), [['第3段', '60.8 dB / 12.75 sone', '-', '正常'], ['第4段', '63.3 dB / 16.25 sone', '-', '正常']]);
+    assert.ok(segments.every(row => row.cells[3].className === 'pass'));
+  } else assert.equal(segments.length, 0);
+  assert.equal(card.querySelector('.steady-summary'), null);
+  assert.match(card.textContent, /SN：SN-1 · 型号：M7 · 扭矩：2\.00 N·m/);
 }));
 
 for (const ng of [false, true]) test(`separate segments (${ng ? 'Seg 4 NG' : 'all pass'}) render real thresholds and ranges in both dashboards`, async () => mount(async ({ render, document, window, canvases }) => {
   const data = fixture('separate_segments', ng);
   window.backend = { invoke: async () => data.history };
   await render(h('div', null, current(data), historical(data), history()));
-  for (const section of document.querySelectorAll('.analysis-summary, .develop-run-card')) {
-    assert.match(section.querySelector('.steady-scope').textContent, /第 3\/4 段分别判定/);
-    const groups = [...section.querySelectorAll('.steady-segment-row')];
-    assert.equal(groups.length, 2);
-    assert.match(groups[0].textContent, /第 3 段.*通过.*61\.00.*13\.00/);
-    assert.match(groups[1].textContent, ng ? /第 4 段.*不通过.*63\.50.*16\.50/ : /第 4 段.*通过.*63\.50.*16\.50/);
-    assert.match(section.textContent, /PLC 上报峰值取两段较大值/);
-  }
+  const section = document.querySelector('.analysis-summary');
+  assert.match(section.querySelector('.steady-scope').textContent, /第 3\/4 段分别判定/);
+  const groups = [...section.querySelectorAll('.steady-segment-row')];
+  assert.equal(groups.length, 2);
+  assert.match(groups[0].textContent, /第 3 段.*通过.*61\.00.*13\.00/);
+  assert.match(groups[1].textContent, ng ? /第 4 段.*不通过.*63\.50.*16\.50/ : /第 4 段.*通过.*63\.50.*16\.50/);
+  assert.match(section.textContent, /PLC 上报峰值取两段较大值/);
+  const card = document.querySelector('.develop-run-card');
+  const segments = historySegmentRows(card);
+  assert.equal(card.querySelector('.steady-summary'), null);
+  assert.deepEqual(segments.map(cellText), [['第3段', '60.8 dB / 12.75 sone', '-', '通过'], ['第4段', '63.3 dB / 16.25 sone', '-', ng ? '不通过' : '通过']]);
+  assert.deepEqual(segments.map(row => row.cells[3].className), ['pass', ng ? 'fail' : 'pass']);
   const details = document.querySelector('[aria-label="限值判定明细"]').textContent;
   for (const segment of [3, 4]) for (const label of ['声压级', '等效声压级', '响度', '平均响度']) assert.ok(details.includes(`第 ${segment} 段${label}`));
   assert.ok(!details.includes('_segment'));
@@ -217,7 +230,7 @@ test('history reports aggregate peaks without pass styling when segment 4 fails'
   window.backend = { invoke: async method => { assert.equal(method, 'runs.history'); return data.history; } };
   await render(history());
   const card = document.querySelector('.develop-run-card');
-  assert.match(card.querySelector('.steady-segment-row[data-result="ng"]').textContent, /第 4 段.*不通过/);
+  assert.equal(historySegmentRows(card)[1].cells[3].textContent, '不通过');
   const rows = [...card.querySelectorAll('tbody tr')];
   const rowFor = label => rows.find(row => row.querySelector('th').textContent === label);
   for (const [label, measured] of [['峰值声压级', '63.50 dB SPL'], ['峰值响度', '16.50 sone']]) {
@@ -244,7 +257,7 @@ for (const constrained of [true, undefined]) test(`mixed-mode history retains a 
   window.backend = { invoke: async () => data.history };
   await render(history());
   const card = document.querySelector('.develop-run-card');
-  assert.equal(card.querySelectorAll('.steady-segment-row[data-result="ok"]').length, 2);
+  assert.deepEqual(historySegmentRows(card).map(row => row.cells[3].className), ['pass', 'pass']);
   const rowFor = label => [...card.querySelectorAll('tbody tr')].find(row => row.querySelector('th').textContent === label);
   const splCells = rowFor('峰值声压级').cells;
   assert.equal(splCells[1].textContent, '78.20 dB SPL');
@@ -277,12 +290,14 @@ for (const [primaryFailed, legacyLabel] of [[true, false], [false, false], [true
   window.backend = { invoke: async method => { assert.equal(method, 'runs.history'); return data.history; } };
   await render(history());
   const card = document.querySelector('.develop-run-card');
-  const badges = [...card.querySelectorAll('.steady-scope')];
-  assert.equal(badges.filter(badge => badge.textContent.includes('4 段分段失败 · 直接判 NG')).length, 1);
-  assert.match(badges.find(badge => badge.dataset.status === 'failed').textContent, new RegExp(`${failed}.*4 段分段失败 · 直接判 NG`));
-  assert.match(badges[0].textContent, /主通道 CH1/);
-  assert.ok(card.querySelector('.steady-failure[role="alert"]').textContent.includes(failureReason));
-  assert.match(card.querySelector('.steady-failure[role="alert"]').parentElement.querySelector('.steady-plc-note').textContent, /若执行 PLC 结果上报.*使用 -1\.0 占位/);
+  assert.equal(card.querySelector('.steady-summary, .steady-failure, .steady-plc-note'), null);
+  const segments = historySegmentRows(card);
+  assert.deepEqual(segments.map(cellText), [['第3段', '--', '-', '分段失败'], ['第4段', '--', '-', '分段失败']]);
+  for (const row of segments) {
+    assert.equal(row.cells[3].className, 'fail');
+    assert.ok(row.cells[1].title.includes(failureReason));
+    assert.ok(row.cells[1].title.includes(failed));
+  }
   const averages = [...card.querySelectorAll('.develop-run-averages dd')];
   assert.deepEqual(averages.map(cell => cell.textContent), ['63.75', '--']);
   assert.ok(!averages[0].classList.contains('steady-average-failed'));
@@ -295,7 +310,7 @@ for (const [primaryFailed, legacyLabel] of [[true, false], [false, false], [true
   assert.equal(loudnessRow.cells[3].className, 'fail');
 }));
 
-test('selecting a saved Develop run displays its scope and localized breach details outside the chart grid', async () => mount(async ({ render, document }) => {
+test('selecting a saved Develop run keeps the chart grid without a top results summary', async () => mount(async ({ render, document }) => {
   const legacy = fixture('legacy');
   const ng = fixture('separate_segments', true);
   const nextSelection = { ...selection, runId: 'saved-segment-ng' };
@@ -306,28 +321,19 @@ test('selecting a saved Develop run displays its scope and localized breach deta
   const load = selected => render(h(HistoricalAnalysisDashboard, { available: true, selection: selected, cache }));
   await load(selection);
   const section = () => document.querySelector('[aria-label="历史结果摘要"]');
-  assert.ok(section());
-  assert.ok(!section().querySelector('.steady-scope'));
-  assert.match(section().textContent, /63\.50 dB SPL/);
+  assert.equal(section(), null);
   await load(nextSelection);
-  assert.equal(section(), null, 'do not attribute retained rows to the newly selected run');
+  assert.equal(section(), null);
   assert.equal(document.querySelectorAll('.configured-dashboard-grid canvas').length, 2, 'retained charts stay mounted while loading');
   await act(async () => finishRead({ ...ng.saved, run_id: nextSelection.runId }));
-  assert.match(section().querySelector('.steady-scope').textContent, /第 3\/4 段分别判定/);
-  const table = section().querySelector('[aria-label="限值判定明细"]');
-  assert.match(table.textContent, /第 3 段声压级.*61\.00 dB SPL.*通过/);
-  assert.match(table.textContent, /第 4 段声压级.*不通过/);
-  assert.match(table.textContent, /第 4 段响度.*不通过/);
-  assert.ok(table.textContent.includes(splBreach));
-  assert.ok(table.textContent.includes(loudnessBreach));
-  assert.ok(!table.textContent.includes('_segment'));
-  assert.ok(!table.textContent.includes('无效行'));
+  assert.equal(section(), null);
   const grid = document.querySelector('.configured-dashboard-grid');
-  assert.equal(section().parentElement, grid.parentElement);
+  assert.equal(grid.parentElement.className, 'historical-dashboard-stage');
   assert.equal(grid.querySelectorAll(':scope > [data-dashboard-panel] canvas').length, 2);
+  assert.deepEqual([...grid.querySelectorAll('.panel-heading .chart-metric-pill.ok')].map(pill => pill.textContent), ['第3/4段分判', '第3/4段分判']);
 }));
 
-test('saved mixed results distinguish the passing primary CH1 breakdown from the failed CH2 check', async () => mount(async ({ render, document }) => {
+test('saved mixed results render each lane’s own scope and SPL/loudness measurements beside the title', async () => mount(async ({ render, document }) => {
   const primary = fixture('separate_segments');
   const secondary = fixture('separate_segments', true);
   const { saved } = primary;
@@ -339,19 +345,22 @@ test('saved mixed results distinguish the passing primary CH1 breakdown from the
   Object.assign(summary.rows.find(row => row.item_key === 'stft_score'), { channel_label: 'CH1' });
   Object.assign(summary.rows.find(row => row.item_key === 'spl_segment4'), { channel_label: 'CH2', status: 'NG', detail: splBreach });
   Object.assign(summary.rows.find(row => row.item_key === 'loudness_segment4'), { channel_label: '--' });
+  saved.frozen_config.result_dashboard_layout = { ...savedLayout, rows: 2, panels: [...acousticPanels,
+    ...acousticPanels.map(panel => ({ ...panel, id: `${panel.id}-secondary`, channel: 'selected_2', row: 1 }))] };
+  Object.assign(saved.review.chart_payload[0].spl, { segment3_leq_db: 25.1, segment4_leq_db: 28.4 });
+  Object.assign(saved.review.chart_payload[0].loudness, { segment3_average: 0.52, segment4_average: 0.81 });
+  Object.assign(saved.review.chart_payload[1].spl, { steady_status: 'ok', aggregation_mode: 'max_of_segments', leq_db: 42.1, peak_db: 48.5 });
+  Object.assign(saved.review.chart_payload[1].loudness, { steady_status: 'ok', aggregation_mode: 'max_of_segments', average: 7.3, peak: 8.5 });
   await render(historical(primary));
-  const section = document.querySelector('[aria-label="历史结果摘要"]');
-  const breakdown = section.querySelector('.steady-summary');
-  assert.match(breakdown.textContent, /主通道 CH1/);
-  assert.match(breakdown.querySelector('.steady-segment-row[data-result="ok"]:last-child').textContent, /第 4 段.*通过/);
-  const failingRow = section.querySelector('[data-verdict="ng"]').closest('tr');
-  assert.equal(failingRow.querySelector('th').textContent, 'CH2 · 第 4 段声压级');
-  assert.match(failingRow.textContent, /不通过/);
-  assert.ok(failingRow.textContent.includes(splBreach));
-  assert.ok(!section.textContent.includes('-- · 第 4 段响度'));
+  assert.equal(document.querySelector('[aria-label="历史结果摘要"]'), null);
+  const pills = id => [...document.querySelectorAll(`[data-dashboard-panel="${id}"] .panel-heading .chart-metric-pill`)].map(pill => pill.textContent);
+  assert.deepEqual(pills('spl'), ['第3/4段分判', '3段 25.1 / 4段 28.4 dB']);
+  assert.deepEqual(pills('loudness'), ['第3/4段分判', '3段 0.5 / 4段 0.8 sone']);
+  assert.deepEqual(pills('spl-secondary'), ['第3/4段平稳', 'Leq 42.1 / 峰 48.5 dB']);
+  assert.deepEqual(pills('loudness-secondary'), ['第3/4段平稳', '均 7.3 / 峰 8.5 sone']);
 }));
 
-test('saved dashboard shows both channel failure reasons without duplicating the primary alert', async () => mount(async ({ render, document }) => {
+test('saved dashboard shows both channel failure reasons in NG title pill tooltips', async () => mount(async ({ render, document }) => {
   const data = fixture('failed');
   const { saved } = data;
   const secondaryReason = '第 4 段在起始偏移后剩余长度不足 1.20 s';
@@ -364,16 +373,13 @@ test('saved dashboard shows both channel failure reasons without duplicating the
   summary.steady_segment_channel_label = 'CH1';
   summary.steady_segment_failures = [{ channel_label: 'CH1', reason }, { channel_label: 'CH2', reason: secondaryReason }];
   summary.rows.find(row => row.item_key === 'steady_segment').channel_label = 'CH1';
+  saved.frozen_config.result_dashboard_layout = { ...savedLayout, rows: 2, panels: [...acousticPanels,
+    ...acousticPanels.map(panel => ({ ...panel, id: `${panel.id}-secondary`, channel: 'selected_2', row: 1 }))] };
   await render(historical(data));
-  const section = document.querySelector('[aria-label="历史结果摘要"]');
-  assert.match(section.querySelector('.steady-scope').textContent, /主通道 CH1/);
-  const alerts = [...section.querySelectorAll('[role="alert"]')];
-  assert.equal(alerts.length, 2);
-  assert.equal(alerts.filter(alert => alert.textContent.includes(reason)).length, 1);
-  const secondaryAlert = alerts.find(alert => alert.textContent.includes(secondaryReason));
-  assert.ok(secondaryAlert);
-  assert.match(secondaryAlert.parentElement.textContent, /CH2 4 段分段失败/);
-  assert.match(section.querySelector('table').textContent, /CH1 · 4 段平稳段.*不通过/);
+  assert.equal(document.querySelector('[aria-label="历史结果摘要"]'), null);
+  const pills = [...document.querySelectorAll('.configured-dashboard-grid .panel-heading .chart-metric-pill.ng')];
+  assert.deepEqual(pills.map(pill => pill.textContent), Array(4).fill('4段分段失败 · NG'));
+  assert.deepEqual(pills.map(pill => pill.title), [reason, reason, secondaryReason, secondaryReason]);
 }));
 
 test('saved failure attribution reads legacy failing rows and bounds modern lists', () => {
@@ -451,22 +457,19 @@ test('failed segmentation shows NG, reason and no scalar fallback while both cur
   assert.equal(parsed.loudness.average, null);
   assert.equal(parseDevelopHistoricalDashboard(data.saved, selection).steadySegment.status, 'failed');
   await render(h('div', null, current(data), historical(data), history()));
-  const plcNote = /若执行 PLC 结果上报.*已映射.*无其他有效通道实测值.*分段失败.*使用 -1\.0 占位.*不会触发缺项报错/;
-  for (const section of document.querySelectorAll('.analysis-summary, .develop-run-card')) {
-    assert.match(section.textContent, /4 段分段失败 · 直接判 NG/);
+  const currentSummary = document.querySelector('.analysis-summary');
+  const card = document.querySelector('.develop-run-card');
+  assert.match(currentSummary.textContent, /4 段分段失败 · 直接判 NG/);
+  assert.ok(currentSummary.querySelector('[role="alert"]').textContent.includes(reason));
+  assert.deepEqual(historySegmentRows(card).map(cellText), [['第3段', '--', '-', '分段失败'], ['第4段', '--', '-', '分段失败']]);
+  for (const section of [currentSummary, card]) {
     assert.match(section.textContent, /不通过/);
-    const note = section.querySelector('.steady-plc-note')?.textContent ?? '';
-    assert.match(note, plcNote);
-    assert.doesNotMatch(note, /写入|正常.*完成/);
-    assert.ok(section.querySelector('[role="alert"]').textContent.includes(reason));
     assert.ok((section.textContent.match(/--/g) || []).length >= 4);
     assert.ok(!section.textContent.includes('63.50'));
   }
   assert.match(document.querySelector('[aria-label="限值判定明细"]').textContent, /4 段平稳段.*不通过/);
-  const savedSummary = document.querySelector('[aria-label="历史结果摘要"]');
-  assert.match(savedSummary?.textContent ?? '', /4 段平稳段.*不通过/);
-  assert.ok(savedSummary.textContent.includes(reason));
-  assert.match(savedSummary.querySelector('.steady-plc-note').textContent, plcNote);
+  assert.equal(document.querySelector('[aria-label="历史结果摘要"]'), null);
+  assert.doesNotMatch(document.body.textContent, /PLC 说明：|不回退全分析窗口统计/);
   const charts = [...document.querySelectorAll('canvas')];
   assert.equal(charts.length, 4);
   for (const canvas of charts) {

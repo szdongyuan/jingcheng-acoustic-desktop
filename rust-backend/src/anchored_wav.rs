@@ -84,11 +84,57 @@ impl AnchoredFileIdentity {
     }
 }
 
+/// In-memory stamp for an already verified WAV, not a persisted custody ID.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AnchoredWavStamp {
+    identity: AnchoredFileIdentity,
+    len: u64,
+    last_write_time: u64,
+}
+
+impl AnchoredWavStamp {
+    /// Reopen the original ordinary leaf under pinned ancestors and compare
+    /// handle metadata only. No WAV parsing, hashing, or decoding.
+    pub fn revalidate(&self, path: &Path) -> Result<bool, AnchorError> {
+        let (_, stamp) = AnchoredDirectory::open_selected_wav(path)?.wav_stamp()?;
+        Ok(*self == stamp)
+    }
+}
+
+/// Carries the original caller-facing error alongside the typed WAV absence.
+#[derive(Debug)]
+pub enum AudioOpenError<E> {
+    AudioMissing(E),
+    Other(E),
+}
+
+impl<E> From<E> for AudioOpenError<E> {
+    fn from(error: E) -> Self {
+        Self::Other(error)
+    }
+}
+
+impl<E> AudioOpenError<E> {
+    pub fn into_inner(self) -> E {
+        match self {
+            Self::AudioMissing(error) | Self::Other(error) => error,
+        }
+    }
+
+    pub fn map<T>(self, convert: impl FnOnce(E) -> T) -> AudioOpenError<T> {
+        match self {
+            Self::AudioMissing(error) => AudioOpenError::AudioMissing(convert(error)),
+            Self::Other(error) => AudioOpenError::Other(convert(error)),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AnchorErrorKind {
     InvalidPath,
     DirectoryChanged,
     AlreadyExists,
+    WavNotFound,
     Unavailable,
     OutcomeUncertain,
     CreatedUnverified,
@@ -101,6 +147,19 @@ pub struct AnchorError {
     /// If present, a new empty file might have been created. Never retry with
     /// a different name or remove this path without inspecting recovery state.
     pub possible_file: Option<PathBuf>,
+}
+impl AnchorError {
+    pub fn is_not_found(&self) -> bool {
+        self.kind == AnchorErrorKind::WavNotFound
+    }
+
+    pub(crate) fn into_audio_open_error<E>(self, convert: impl FnOnce(Self) -> E) -> AudioOpenError<E> {
+        if self.is_not_found() {
+            AudioOpenError::AudioMissing(convert(self))
+        } else {
+            AudioOpenError::Other(convert(self))
+        }
+    }
 }
 impl std::fmt::Display for AnchorError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -609,13 +668,13 @@ impl AnchoredDirectory {
         parent.open_read_wav(name, None)
     }
 
-    fn open_read_wav(
+    pub(crate) fn open_read_wav(
         self,
         name: &str,
         expected_file_id: Option<&[u8; 16]>,
     ) -> Result<AnchoredReadWav, AnchorError> {
         validate_existing_wav_leaf(name)?;
-        self.open_read_file(name, expected_file_id)
+        self.open_read_file(name, expected_file_id, true)
     }
 
     /// Open a previously saved recovery file by its original handle-derived
@@ -650,7 +709,7 @@ impl AnchoredDirectory {
             return Err(error(AnchorErrorKind::DirectoryChanged,
                 "recovery parent path or identity differs from the saved anchor", None));
         }
-        let read = directory.open_read_file(name, Some(expected_file.file_id()))?;
+        let read = directory.open_read_file(name, Some(expected_file.file_id()), false)?;
         let mut standard = FILE_STANDARD_INFO::default();
         let standard_ok = unsafe {
             GetFileInformationByHandleEx(
@@ -681,6 +740,7 @@ impl AnchoredDirectory {
         self,
         name: &str,
         expected_file_id: Option<&[u8; 16]>,
+        is_wav: bool,
     ) -> Result<AnchoredReadWav, AnchorError> {
         if self.allow_create {
             return Err(error(
@@ -715,7 +775,11 @@ impl AnchoredDirectory {
             .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
             .open(&canonical_path)
             .map_err(|e| error(
-                AnchorErrorKind::Unavailable,
+                if is_wav && e.kind() == io::ErrorKind::NotFound {
+                    AnchorErrorKind::WavNotFound
+                } else {
+                    AnchorErrorKind::Unavailable
+                },
                 format!("cannot open existing WAV for exclusive reading: {e}"),
                 None,
             ))?;
@@ -751,6 +815,8 @@ impl AnchoredDirectory {
             file,
             resolved_guid_path: observed_path,
             ancestors: self.ancestors.into(),
+            len: metadata.len(),
+            last_write_time: metadata.last_write_time(),
         })
     }
 
@@ -1228,8 +1294,22 @@ pub(crate) struct AnchoredReadWav {
     file: File,
     resolved_guid_path: PathBuf,
     ancestors: std::sync::Arc<[File]>,
+    // Observed on the validated handle, which denies write/delete sharing.
+    len: u64,
+    last_write_time: u64,
 }
 impl AnchoredReadWav {
+    pub(crate) fn wav_stamp(&self) -> Result<(PathBuf, AnchoredWavStamp), AnchorError> {
+        let metadata = self.file.metadata().map_err(|e| error(
+            AnchorErrorKind::Unavailable, format!("cannot inspect existing WAV: {e}"), None,
+        ))?;
+        Ok((self.resolved_guid_path.clone(), AnchoredWavStamp {
+            identity: AnchoredFileIdentity(file_identity(&self.file)?),
+            len: metadata.len(),
+            last_write_time: metadata.last_write_time(),
+        }))
+    }
+
     /// Retain the exact read-only file object for a process worker. This
     /// duplicate is only a pin: the worker must reopen its own read cursor.
     pub(crate) fn retain_for_offline_worker(&self) -> io::Result<OfflineWavPin> {
@@ -1336,6 +1416,32 @@ impl Seek for AnchoredRecovery {
     }
 }
 
+/// In-memory identity and metadata of a verified journal. Reopening checks
+/// them on the pinned handle without scanning journal contents.
+#[derive(Clone)]
+pub struct AnchoredJournalStamp {
+    path: PathBuf,
+    directory: DirectoryIdentity,
+    file: AnchoredFileIdentity,
+    len: u64,
+    last_write_time: u64,
+}
+
+impl AnchoredJournalStamp {
+    pub fn revalidate(&self) -> Result<(), AnchorError> {
+        let journal =
+            AnchoredDirectory::open_existing_recovery(&self.path, &self.directory, &self.file)?;
+        if journal.file.len != self.len || journal.file.last_write_time != self.last_write_time {
+            return Err(error(
+                AnchorErrorKind::Unavailable,
+                "recovery file length or last-write time differs from the verified journal",
+                None,
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Read-only JCR pinned together with the exact previously saved identities.
 /// It grants no acknowledgement authority and cannot be cloned or written.
 pub struct AnchoredReadRecovery {
@@ -1344,6 +1450,16 @@ pub struct AnchoredReadRecovery {
     file_identity: AnchoredFileIdentity,
 }
 impl AnchoredReadRecovery {
+    pub(crate) fn stamp(&self) -> AnchoredJournalStamp {
+        AnchoredJournalStamp {
+            path: self.resolved_guid_path().to_owned(),
+            directory: self.directory_identity.clone(),
+            file: self.file_identity.clone(),
+            len: self.file.len,
+            last_write_time: self.file.last_write_time,
+        }
+    }
+
     pub fn resolved_guid_path(&self) -> &Path {
         self.file.resolved_guid_path()
     }
@@ -1397,6 +1513,32 @@ mod tests {
         assert!(!directory.join("RECOV002.JCR").exists());
     }
     use std::fs;
+
+    #[test]
+    fn only_final_wav_not_found_is_typed_and_revalidation_checks_the_handle() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap();
+        let wav = root.join("audio.wav");
+        let open_error = |path: &Path| AnchoredDirectory::open_selected_wav(path).err().unwrap();
+        let missing = open_error(&wav);
+        assert!(missing.is_not_found());
+        assert!(missing.to_string().starts_with("cannot open existing WAV for exclusive reading:"));
+        assert!(!open_error(&root.join("missing").join("audio.wav")).is_not_found());
+        fs::write(&wav, b"old").unwrap();
+        let pinned = AnchoredDirectory::open_selected_wav(&wav).unwrap();
+        let (path, identity) = pinned.wav_stamp().unwrap();
+        drop(pinned);
+        assert!(identity.revalidate(&path).unwrap());
+        fs::write(&wav, b"changed in place").unwrap();
+        assert!(!identity.revalidate(&path).unwrap());
+        fs::rename(&wav, root.join("old.wav")).unwrap();
+        fs::write(&wav, b"old").unwrap();
+        assert!(!identity.revalidate(&path).unwrap());
+        fs::remove_file(&wav).unwrap();
+        assert!(identity.revalidate(&path).unwrap_err().is_not_found());
+        fs::create_dir(&wav).unwrap();
+        assert!(!identity.revalidate(&path).unwrap_err().is_not_found());
+    }
 
     #[test]
     fn canonical_volume_path_accepts_only_the_strict_local_guid_namespace() {

@@ -83,6 +83,42 @@ pub struct CaptureRequestSpec {
     pub target_frames: u64,
 }
 
+/// Frozen selection of physical channels that use the 20 Hz high-pass view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CaptureFilterPolicy {
+    pub highpass_20hz_enabled: bool,
+    pub vibration_channel: Option<u16>,
+}
+
+impl CaptureFilterPolicy {
+    pub fn disabled() -> Self {
+        Self::default()
+    }
+
+    pub fn from_config(config: &serde_json::Value) -> Self {
+        Self {
+            highpass_20hz_enabled: crate::legacy_config::capture_highpass_20hz_enabled(config),
+            vibration_channel: config["vibration_view_channel_index"]
+                .as_u64()
+                .and_then(|channel| u16::try_from(channel).ok()),
+        }
+    }
+
+    pub fn filters_channel(&self, ch: u16) -> bool {
+        self.highpass_20hz_enabled && self.vibration_channel != Some(ch)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn capture_filter_policy_defaults_on_and_exempts_the_physical_vibration_channel() {
+    let policy = CaptureFilterPolicy::from_config(&serde_json::json!({"vibration_view_channel_index": 1}));
+    assert!(policy.filters_channel(0));
+    assert!(!policy.filters_channel(1));
+    assert!(!CaptureFilterPolicy::from_config(&serde_json::json!({"capture_highpass_20hz_enabled": false})).filters_channel(0));
+    assert!(!CaptureFilterPolicy::disabled().filters_channel(0));
+}
+
 /// A view into the input block; the caller must copy or write it before the
 /// callback-owned block is reused. Indices are relative to the session window.
 #[derive(Debug, PartialEq)]
@@ -91,6 +127,8 @@ pub struct RetainedBlock<'a> {
     pub sample_start: u64,
     pub sample_end: u64,
     pub data: &'a [f32],
+    /// The same physical frames in the resident stream's alternate plane.
+    pub filtered: Option<&'a [f32]>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1145,14 +1183,23 @@ impl<'a> DevelopHistoryHandoff<'a> {
         self.history.info()
     }
 
+    pub fn prepare_seed(
+        self,
+        channels: Box<[usize]>,
+        samples: Arc<[f32]>,
+    ) -> Result<DevelopHistoryReady<'a>, (Self, Box<[usize]>, Arc<[f32]>, DevelopHistoryError)> {
+        self.prepare_seed_with_policy(channels, CaptureFilterPolicy::disabled(), samples)
+    }
+
     /// Project the complete pinned interval into a caller-preallocated unique
     /// Arc. The caller must charge that allocation to its global byte budget
     /// before calling; this function allocates no seed storage. Invalid channel
     /// maps and lengths leave the pin and output unchanged. A panic while
     /// copying faults the coordinator and keeps the original pin protected.
-    pub fn prepare_seed(
+    pub fn prepare_seed_with_policy(
         mut self,
         channels: Box<[usize]>,
+        policy: CaptureFilterPolicy,
         mut samples: Arc<[f32]>,
     ) -> Result<DevelopHistoryReady<'a>, (Self, Box<[usize]>, Arc<[f32]>, DevelopHistoryError)>
     {
@@ -1160,7 +1207,7 @@ impl<'a> DevelopHistoryHandoff<'a> {
             return Err((self, channels, samples, DevelopHistoryError::SeedNotUnique));
         };
         self.history.state = HandoffState::Transferring;
-        let copied = self.ring.copy_projected(self.pin, &channels, output);
+        let copied = self.ring.copy_projected_with_policy(self.pin, &channels, policy, output);
         self.history.state = HandoffState::Prepared;
         if let Err(error) = copied {
             return Err((self, channels, samples, DevelopHistoryError::Pin(error)));
@@ -1714,6 +1761,14 @@ impl CaptureCoordinator {
         &'coordinator mut self,
         block: AudioBlock<'data>,
     ) -> Result<PreparedBlock<'coordinator, 'data>, CaptureError> {
+        self.prepare_block_with_filtered(block, None)
+    }
+
+    pub(crate) fn prepare_block_with_filtered<'coordinator, 'data>(
+        &'coordinator mut self,
+        block: AudioBlock<'data>,
+        filtered: Option<&'data [f32]>,
+    ) -> Result<PreparedBlock<'coordinator, 'data>, CaptureError> {
         if self.fault.is_some() {
             return Err(CaptureError::StreamFaulted);
         }
@@ -1793,6 +1848,7 @@ impl CaptureCoordinator {
                 sample_start: owner.retained_frames,
                 sample_end: new_retained,
                 data: &block.data[start..end],
+                filtered: filtered.map(|samples| &samples[start..end]),
             });
             updates.push((id, bounds, new_retained));
         }

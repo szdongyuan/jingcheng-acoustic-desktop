@@ -129,7 +129,7 @@ export class HistoricalAnalysisCache {
     }
     cached.key = selectionKey(next);
     cached.lastUsed = ++this.lastUse;
-    cached.snapshot = { ...cached.snapshot, currentJudgment: judgment, faultType };
+    cached.snapshot = { ...cached.snapshot, manualRevision: next.manualRevision, currentJudgment: judgment, faultType };
     return true;
   }
 

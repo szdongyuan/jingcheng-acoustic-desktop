@@ -4076,8 +4076,9 @@ test('Electron 新建董源配置并按物理通道保存和判定', async () =>
     await metrics.getByLabel('FFT 点数').selectOption('2048');
     await metrics.getByLabel('FFT 计权').selectOption('C');
     await metrics.getByLabel('FFT 横轴').selectOption('log');
-    await metrics.locator('[name="stft_nfft"]').selectOption('8192');
-    await metrics.locator('[name="stft_overlap"]').fill('0.75');
+    await metrics.getByLabel('STFT 窗长（win_length）').selectOption('4096');
+    await metrics.locator('[name="stft_hop"]').fill('1024');
+    await expect(metrics.getByText(/重叠率 75\.0% · nfft = 4096/)).toBeVisible();
     await metrics.locator('[name="stft_color_scale_enabled"]').check();
     await metrics.locator('[name="stft_color_scale_min_db"]').fill('-96');
     await metrics.locator('[name="stft_color_scale_max_db"]').fill('-3');
@@ -4140,7 +4141,7 @@ test('Electron 新建董源配置并按物理通道保存和判定', async () =>
       loudness_unit: 'phon', loudness_upper_enabled: true, loudness_upper_limit: 180,
       loudness_average_upper_enabled: true, loudness_average_upper_limit: 170,
       fft_nfft: 2048, fft_weighting: 'C', fft_x_axis_scale: 'log', oct_weighting: 'Z',
-      stft_nfft: 8192, stft_overlap: 0.75,
+      stft_win_length: 4096, stft_hop: 1024, stft_nfft: 4096, stft_overlap: 0.75,
       stft_color_scale_enabled: true, stft_color_scale_min_db: -96.0, stft_color_scale_max_db: -3.0,
       stft_score_enabled: true, stft_score_summary_mode: 'mean',
       stft_score_loudness_reference_sone: 6.5, stft_score_modulation_reference: 0.15,
@@ -4165,17 +4166,22 @@ test('Electron 新建董源配置并按物理通道保存和判定', async () =>
     await expect(page.locator('.analysis-summary')).toContainText(/峰值响度.*phon/);
     await page.getByRole('button', { name: '显示响度', exact: true }).click();
     await expect(page.getByRole('img', { name: /^响度趋势/ })).toBeVisible();
-    const analysis = await page.evaluate(job_id => window.backend.invoke('test.analysis_status', { job_id }), saved.job_id);
+    let analysis;
+    await expect.poll(async () => {
+      analysis = await page.evaluate(job_id => window.backend.invoke('test.analysis_status', { job_id }), saved.job_id);
+      return analysis.stft_state;
+    }, { timeout: 15_000 }).toBe('ready');
     const soundChannel = analysis.result.channels.find(channel => channel.source_channel === 0);
     expect(soundChannel.fft).toMatchObject({ weighting: 'C', axis_scale: 'log' });
     expect(soundChannel.fft.frequencies_hz[0]).toBeGreaterThan(0);
     expect(soundChannel.octave.weighting).toBe('Z');
-    expect(soundChannel.stft.color_scale_db).toEqual([-96, -3]);
+    expect(analysis.stft['0'].color_scale_db).toEqual([-96, -3]);
+    expect(analysis.stft['0'].tile).toMatchObject({ win_length: 4096, hop: 1024 });
     const score = soundChannel.stft_score;
     expect(score).toMatchObject({ summary_mode: 'mean', summary_score: expect.any(Number) });
-    const expectedWindows = Math.floor((144_000 - 8192) / 2048) + 1;
+    const expectedWindows = Math.floor((144_000 - 4096) / 1024) + 1;
     expect(score.times_sec).toHaveLength(expectedWindows);
-    expect(score.times_sec[0]).toBeCloseTo(4096 / 48_000, 9);
+    expect(score.times_sec[0]).toBeCloseTo(2048 / 48_000, 9);
     expect(score.summary_score).toBeCloseTo(score.scores.reduce((sum, value) => sum + value, 0) / expectedWindows, 9);
     expect(analysis.result.channels.find(channel => channel.source_channel === 5).stft_score).toBeNull();
     expect(analysis.result.judgment.status).toBe('ok');

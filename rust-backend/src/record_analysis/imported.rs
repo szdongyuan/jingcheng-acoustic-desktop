@@ -9,7 +9,12 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{json, Value};
 
 use crate::config_timing::decimal_audio_window_frames;
-use crate::dsp::{stft_hop, DspEngine};
+use crate::dsp::DspEngine;
+#[cfg(windows)]
+use crate::{
+    anchored_wav::{AnchoredWavStamp, AudioOpenError},
+    dsp::QuantizedStftGrid,
+};
 use crate::limit_judgment::{parse_json_tables, validate_tables, LimitKind};
 use crate::offline_dsp::Source as OfflineSource;
 use crate::playback_wav::{WavInfo, WavStream};
@@ -22,8 +27,8 @@ use super::overview::{self, OverviewLane};
 use super::{
     analyze_channel, check_cancelled, configured_channel, configured_role, mic_sensitivity,
     stft_color_scale, stft_parameters, supports_configured_window, value_number, AnalysisError,
-    ChannelAnalysis, ChannelContext, ChannelRole, CheckStatus, JudgmentCheck, JudgmentMetric,
-    RecordJudgment, SegmentSelection, MAX_ANALYSIS_SAMPLES,
+    AnalysisOptions, ChannelAnalysis, ChannelContext, ChannelRole, CheckStatus, JudgmentCheck,
+    JudgmentMetric, RecordJudgment, SegmentSelection, MAX_ANALYSIS_SAMPLES,
 };
 
 #[cfg(windows)]
@@ -179,18 +184,23 @@ impl<R: Read + Seek> OriginalWavReader for R {}
 #[cfg(windows)]
 impl ImportedSource {
     pub fn open(path: &Path) -> Result<Self, AnalysisError> {
+        Self::open_typed(path).map_err(AudioOpenError::into_inner)
+    }
+
+    pub fn open_typed(path: &Path) -> Result<Self, AudioOpenError<AnalysisError>> {
         if !path
             .extension()
             .and_then(|value| value.to_str())
             .is_some_and(|value| value.eq_ignore_ascii_case("wav"))
         {
-            return Err(AnalysisError::Unavailable("请选择 WAV 文件"));
+            return Err(AnalysisError::Unavailable("请选择 WAV 文件").into());
         }
-        let file =
-            crate::anchored_wav::AnchoredDirectory::open_selected_wav(path).map_err(|_| {
+        let file = crate::anchored_wav::AnchoredDirectory::open_selected_wav(path).map_err(|error| {
+            error.into_audio_open_error(|_| {
                 AnalysisError::Unavailable("无法打开所选 WAV 文件，请确认本机文件可读且未被占用")
-            })?;
-        Self::from_anchored(file)
+            })
+        })?;
+        Ok(Self::from_anchored(file)?)
     }
 
     fn from_anchored(file: crate::anchored_wav::AnchoredReadWav) -> Result<Self, AnalysisError> {
@@ -225,6 +235,38 @@ impl ImportedSource {
             .map_err(AnalysisError::from)
     }
 
+    pub fn wav_stamp(&self) -> Result<(std::path::PathBuf, AnchoredWavStamp), AnalysisError> {
+        if self.recorded.is_some() {
+            return Err(AnalysisError::Unavailable("需要单独选择要导入的原始 WAV"));
+        }
+        self.wav.get_ref().wav_stamp().map_err(|_| {
+            AnalysisError::Unavailable("无法取得原 WAV 的固定文件身份")
+        })
+    }
+
+    pub fn compute_hd_stft(
+        &mut self,
+        config: &Value,
+        calibration: &Value,
+        request: &ImportRequest,
+        source_channel: u16,
+        cancelled: &impl Fn() -> bool,
+    ) -> Result<(QuantizedStftGrid, Option<[f64; 2]>), AnalysisError> {
+        if self.recorded.is_some() {
+            return Err(AnalysisError::Unavailable("需要单独选择要导入的原始 WAV"));
+        }
+        let info = self.wav.info();
+        let assignment = active_assignments(request, info.channels, config)?
+            .into_iter()
+            .find(|assignment| assignment.wav_channel() == source_channel)
+            .ok_or(AnalysisError::Unavailable("原 WAV 没有所选分析通道"))?;
+        let (start, end) = window_frames(info, request, &mut Vec::new())?;
+        compute_wav_channel_hd_stft(
+            &mut self.wav, start..end, source_channel, assignment.config_channel(), config,
+            if request.use_calibration { calibration } else { &Value::Null }, cancelled,
+        )
+    }
+
     pub(crate) fn wav_for_clip(&self) -> &WavStream<crate::anchored_wav::AnchoredReadWav> {
         &self.wav
     }
@@ -251,6 +293,7 @@ impl ImportedSource {
             &mut golden,
             ai_required,
             &offline,
+            true,
             &is_cancelled,
         )?;
         let lanes = overview_lanes(self.wav.info(), &analysis, config, calibration, request);
@@ -298,7 +341,16 @@ pub fn analyze_wav(
     is_cancelled: impl Fn() -> bool,
 ) -> Result<ImportAnalysis, AnalysisError> {
     let mut golden = GoldenSamples::new(golden_root);
-    analyze_wav_inner(source, config, calibration, request, &mut golden, Some(false), &is_cancelled)
+    analyze_wav_inner(
+        source,
+        config,
+        calibration,
+        request,
+        &mut golden,
+        Some(false),
+        AnalysisOptions::default(),
+        &is_cancelled,
+    )
 }
 
 /// Analyze a portable reader using pre-pinned develop golden references and explicit AI requirement.
@@ -312,11 +364,43 @@ pub fn analyze_wav_with_goldens(
     ai_required: Option<bool>,
     is_cancelled: impl Fn() -> bool,
 ) -> Result<ImportAnalysis, AnalysisError> {
+    analyze_wav_with_goldens_options(
+        source,
+        config,
+        calibration,
+        request,
+        goldens,
+        ai_required,
+        AnalysisOptions::default(),
+        is_cancelled,
+    )
+}
+
+#[cfg(windows)]
+pub fn analyze_wav_with_goldens_options(
+    source: impl Read + Seek,
+    config: &Value,
+    calibration: &Value,
+    request: &ImportRequest,
+    goldens: Option<&mut crate::develop_goldens::DevelopGoldens>,
+    ai_required: Option<bool>,
+    options: AnalysisOptions,
+    is_cancelled: impl Fn() -> bool,
+) -> Result<ImportAnalysis, AnalysisError> {
     let mut golden = match goldens {
         Some(goldens) => GoldenSamples::new_develop(goldens),
         None => GoldenSamples::new(None),
     };
-    analyze_wav_inner(source, config, calibration, request, &mut golden, ai_required, &is_cancelled)
+    analyze_wav_inner(
+        source,
+        config,
+        calibration,
+        request,
+        &mut golden,
+        ai_required,
+        options,
+        &is_cancelled,
+    )
 }
 
 fn analyze_wav_inner(
@@ -326,6 +410,7 @@ fn analyze_wav_inner(
     request: &ImportRequest,
     golden: &mut GoldenSamples<'_>,
     ai_required: Option<bool>,
+    options: AnalysisOptions,
     is_cancelled: &impl Fn() -> bool,
 ) -> Result<ImportAnalysis, AnalysisError> {
     check_cancelled(is_cancelled)?;
@@ -338,11 +423,14 @@ fn analyze_wav_inner(
         golden,
         ai_required,
         &OfflineSource::default(),
+        options.include_display_stft,
         is_cancelled,
     )?;
-    let lanes = overview_lanes(wav.info(), &analysis, config, calibration, request);
-    let result = overview::compute(&mut wav, &lanes, is_cancelled);
-    apply_overview(&mut analysis, result)?;
+    if options.include_display_stft {
+        let lanes = overview_lanes(wav.info(), &analysis, config, calibration, request);
+        let result = overview::compute(&mut wav, &lanes, is_cancelled);
+        apply_overview(&mut analysis, result)?;
+    }
     Ok(analysis)
 }
 
@@ -358,6 +446,75 @@ fn imported_sensitivity(
     }
 }
 
+/// Shared by the two Develop custody paths after they resolve the WAV column
+/// and apply the same frozen calibration as primary analysis.
+#[cfg(windows)]
+pub(crate) fn compute_wav_channel_hd_stft(
+    wav: &mut WavStream<impl Read + Seek>,
+    window: std::ops::Range<u64>,
+    column: u16,
+    config_channel: Option<u16>,
+    config: &Value,
+    calibration: &Value,
+    cancelled: &impl Fn() -> bool,
+) -> Result<(QuantizedStftGrid, Option<[f64; 2]>), AnalysisError> {
+    use crate::dsp::DspError;
+
+    check_cancelled(cancelled)?;
+    let rate = wav.info().sample_rate;
+    if window.is_empty() || window.end > wav.info().frames || !supports_configured_window(&window, rate) {
+        return Err(AnalysisError::Unavailable("原 WAV 分析帧范围无效或超出容量"));
+    }
+    let frames = usize::try_from(window.end - window.start)
+        .map_err(|_| AnalysisError::Unavailable("原 WAV 分析帧范围超出容量"))?;
+    let rate = f64::from(rate);
+    let origin = window.start as f64 / rate;
+    let settings = config_channel.and_then(|index| configured_channel(config, index));
+    let (size, hop) = stft_parameters(settings);
+    let gain = config_channel.and_then(|index| mic_sensitivity(calibration, index)).unwrap_or(1.0);
+    let read = |wav: &mut WavStream<_>, output: &mut [f64]| -> Result<(), AnalysisError> {
+        let mut filled = 0;
+        while filled < output.len() {
+            check_cancelled(cancelled)?;
+            let n = wav.read_channel(column, &mut output[filled..])?;
+            if n == 0 {
+                return Err(AnalysisError::Unavailable("WAV 在配置的分析窗口内提前结束"));
+            }
+            for value in &mut output[filled..filled + n] {
+                *value *= gain;
+                if !value.is_finite() {
+                    return Err(DspError::NumericalInstability.into());
+                }
+            }
+            filled += n;
+        }
+        Ok(())
+    };
+    wav.seek_frame(window.start)?;
+    let mut dsp = DspEngine::new();
+    let grid = if frames <= MAX_ANALYSIS_SAMPLES {
+        let mut samples = Vec::new();
+        samples.try_reserve_exact(frames).map_err(|_| DspError::AllocationFailed)?;
+        samples.resize(frames, 0.0);
+        read(wav, &mut samples)?;
+        dsp.compute_quantized_stft_grid_cancellable(&samples, rate, origin, size, hop, cancelled)?
+    } else {
+        // Very long windows use the same grid algorithm without buffering the
+        // entire lane; retain only the preceding frame's overlap.
+        dsp.quantized_stft_from_frames(
+            frames, rate, origin, size, hop,
+            |start, frame| {
+                let start = window.start + start as u64;
+                let overlap = wav.frames_read().saturating_sub(start) as usize;
+                frame.copy_within(size - overlap.., 0);
+                read(wav, &mut frame[overlap..])
+            },
+            cancelled,
+        )?
+    };
+    Ok((grid, stft_color_scale(settings)))
+}
+
 fn overview_lanes(
     info: WavInfo,
     analysis: &ImportAnalysis,
@@ -368,20 +525,20 @@ fn overview_lanes(
     analysis
         .assignments
         .iter()
-        .filter_map(|assignment| {
+        .map(|assignment| {
             let mapped = assignment.config_channel();
             let settings = mapped.and_then(|index| configured_channel(config, index));
-            let (size, overlap) = stft_parameters(settings)?;
+            let (size, hop) = stft_parameters(settings);
             let size = size.min(usize::try_from(info.frames).unwrap_or(usize::MAX));
             let gain =
                 imported_sensitivity(calibration, request.use_calibration, mapped).unwrap_or(1.0);
-            Some(OverviewLane {
+            OverviewLane {
                 wav_channel: assignment.wav_channel(),
                 size,
-                hop: stft_hop(size, overlap),
+                hop: hop.min(size),
                 gain,
                 color_scale_db: stft_color_scale(settings),
-            })
+            }
         })
         .collect()
 }
@@ -410,6 +567,7 @@ fn analyze_stream(
     golden: &mut GoldenSamples<'_>,
     ai_required: Option<bool>,
     offline: &OfflineSource,
+    include_display_stft: bool,
     is_cancelled: &impl Fn() -> bool,
 ) -> Result<ImportAnalysis, AnalysisError> {
     check_cancelled(is_cancelled)?;
@@ -562,6 +720,7 @@ fn analyze_stream(
                 offline.map(|source| (source, info, wav_channel)),
                 loudness,
                 load_reference,
+                include_display_stft,
                 is_cancelled,
             )?
         } else {
@@ -572,6 +731,7 @@ fn analyze_stream(
                 context,
                 &mut loudness_budget,
                 load_reference,
+                include_display_stft,
                 is_cancelled,
             )?
         };
@@ -983,18 +1143,19 @@ mod tests {
     fn overview_keeps_energy_beyond_the_chosen_window_and_rerun_keeps_exact_frames() {
         let config = json!({
             "selected_channels":[5],
-            "channels":[{"channel_index":5,"stft_nfft":64,"stft_overlap":0.75}]
+            "channels":[{"channel_index":5,"stft_win_length":256,"stft_hop":64}]
         });
         let request: ImportRequest = serde_json::from_value(json!({
             "start_seconds":9, "duration_seconds":1, "use_calibration":true,
             "assignments":[{"wav_channel":0,"kind":"config","config_channel":5},
                            {"wav_channel":1,"kind":"ignore"}],
-            "frame_range":{"start_frame":"117","end_frame":"2017"}
+            "frame_range":{"start_frame":"234","end_frame":"4034"}
         }))
         .unwrap();
-        let mut source = pcm_wav(8000, 8000, &[500.0, 250.0]);
-        let tail = pcm_wav(8000, 4000, &[1500.0, 250.0]);
-        source[44 + 4000 * 4..].copy_from_slice(&tail[44..]);
+        // Choose tones on singleton bins of the projected 256-point grid.
+        let mut source = pcm_wav(16000, 16000, &[562.5, 250.0]);
+        let tail = pcm_wav(16000, 8000, &[1562.5, 250.0]);
+        source[44 + 8000 * 4..].copy_from_slice(&tail[44..]);
         let calibration = json!({"In6":{"deviation_value":2.0}});
         let result = analyze_wav(
             Cursor::new(&source),
@@ -1005,15 +1166,15 @@ mod tests {
             || false,
         )
         .unwrap();
-        assert_eq!((result.start_frame, result.end_frame), (117, 2017));
+        assert_eq!((result.start_frame, result.end_frame), (234, 4034));
         assert_eq!(result.overview.len(), 1);
         let overview = &result.overview[0];
         assert_eq!(overview.wav_channel, 0);
         assert!(!overview.sampled);
         let final_column = overview.stft.times_sec.len() - 1;
-        assert!(overview_level(overview, 500.0, 0) > -15.0);
-        assert!(overview_level(overview, 1500.0, 0) < -45.0);
-        assert!(overview_level(overview, 1500.0, final_column) > -15.0);
+        assert!(overview_level(overview, 562.5, 0) > -15.0);
+        assert!(overview_level(overview, 1562.5, 0) < -45.0);
+        assert!(overview_level(overview, 1562.5, final_column) > -15.0);
         assert!(overview.stft.times_sec[final_column] > 0.99);
         assert!(
             result.channels[0]
@@ -1028,8 +1189,8 @@ mod tests {
 
         let mut rerun = request.clone();
         rerun.frame_range = Some(ImportFrameRange {
-            start_frame: 5361,
-            end_frame: 6127,
+            start_frame: 10722,
+            end_frame: 12254,
         });
         let next = analyze_wav(
             Cursor::new(&source),
@@ -1040,14 +1201,14 @@ mod tests {
             || false,
         )
         .unwrap();
-        assert_eq!((next.start_frame, next.end_frame), (5361, 6127));
+        assert_eq!((next.start_frame, next.end_frame), (10722, 12254));
         assert_eq!(
             serde_json::to_value(next.overview).unwrap(),
             serde_json::to_value(&result.overview).unwrap()
         );
         rerun.frame_range = Some(ImportFrameRange {
-            start_frame: 5361,
-            end_frame: 8001,
+            start_frame: 10722,
+            end_frame: 16001,
         });
         assert!(analyze_wav(
             Cursor::new(&source),
@@ -1060,14 +1221,61 @@ mod tests {
         .is_err());
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn imported_options_skip_selected_and_overview_stft() {
+        let rate = 48_000;
+        let source = pcm_wav(rate, 24_000, &[1000.0]);
+        let settings = json!({"channel_index":0,"stft_win_length":256,"stft_hop":64});
+        let config = json!({"selected_channels":[0],"channels":[settings]});
+        let request = ImportRequest {
+            start_seconds: 0.1,
+            duration_seconds: 0.3,
+            frame_range: None,
+            use_calibration: true,
+            assignments: vec![ChannelAssignment::Config {
+                wav_channel: 0,
+                config_channel: 0,
+            }],
+        };
+        let calibration = json!({"In1":{"deviation_value":1.0}});
+        let run = |options| {
+            analyze_wav_with_goldens_options(
+                Cursor::new(&source),
+                &config,
+                &calibration,
+                &request,
+                None,
+                Some(false),
+                options,
+                || false,
+            )
+            .unwrap()
+        };
+        let mut full = run(AnalysisOptions::default());
+        assert!(full.channels[0].stft.take().is_some());
+        assert!(full.channels[0].stft_score.is_some());
+        assert!(!full.overview.is_empty());
+        full.overview.clear();
+        let deferred = run(AnalysisOptions {
+            include_display_stft: false,
+        });
+        assert!(deferred.channels[0].stft.is_none());
+        assert!(deferred.overview.is_empty());
+        assert_eq!(
+            serde_json::to_value(full).unwrap(),
+            serde_json::to_value(deferred).unwrap()
+        );
+    }
+
     #[test]
     fn selected_score_uses_full_canonical_sones_even_when_stft_plot_is_too_large() {
         use super::super::stft_score::{Plan, SummaryPolicy};
         use crate::loudness::LoudnessMeter;
 
         let rate = 48_000;
-        let window = 3_451..17_010;
-        let mut source = pcm_wav(rate, 20_000, &[1000.0]);
+        let window = 3_451..42_010;
+        let mut source = pcm_wav(rate, 44_000, &[1000.0]);
         let pressure: Vec<_> = source[44..]
             .chunks_exact_mut(2)
             .enumerate()
@@ -1081,8 +1289,8 @@ mod tests {
             })
             .collect();
         let settings = json!({
-            "channel_index":5, "fft_nfft":128, "stft_nfft":511,
-            "stft_overlap":0.999, "loudness_unit":"phon",
+            "channel_index":5, "fft_nfft":128, "stft_win_length":4096,
+            "stft_hop":64, "loudness_unit":"phon",
             "stft_score_summary_mode":"mean", "stft_score_loudness_reference_sone":40.0,
             "stft_color_scale_enabled":true, "stft_color_scale_min_db":-90,
             "stft_color_scale_max_db":-6
@@ -1112,6 +1320,7 @@ mod tests {
             &mut no_goldens,
             Some(false),
             &OfflineSource::default(),
+            true,
             &|| false,
         )
         .unwrap();

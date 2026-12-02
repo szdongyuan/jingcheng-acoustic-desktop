@@ -12,16 +12,17 @@ use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 
 use jingchen_backend::{
-    anchored_wav::AnchoredDirectory,
+    anchored_wav::{AnchoredDirectory, AnchoredWavStamp, AudioOpenError},
+    dsp::QuantizedStftGrid,
     develop_goldens::{DevelopGoldens, ImportGoldenEvidence},
     legacy_channel::float_value,
     playback_wav::{Container, Encoding, WavInfo},
     record_analysis::{
         imported::{
-            analyze_wav_with_goldens, ChannelAssignment, ImportAnalysis, ImportFrameRange,
+            analyze_wav_with_goldens_options, ChannelAssignment, ImportAnalysis, ImportFrameRange,
             ImportRequest, ImportedSource,
         },
-        JudgmentStatus,
+        AnalysisOptions, JudgmentStatus,
     },
 };
 use rusqlite::{params, OptionalExtension};
@@ -36,6 +37,7 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 
 use crate::develop_analysis_store::RegisteredAudio;
+use crate::develop_capture_recovery_rpc::StftAudioOpenError;
 use crate::develop_run_history::{open_read_only, schema_version};
 use crate::develop_run_judgment::develop_uuid;
 
@@ -149,6 +151,20 @@ impl VerifiedImportInput {
             .map_err(source_error)
     }
 
+    pub(crate) fn wav_stamp(&self) -> Result<(PathBuf, AnchoredWavStamp)> {
+        self.source.wav_stamp().map_err(source_error)
+    }
+
+    pub(crate) fn compute_hd_stft(
+        &mut self,
+        source_channel: u16,
+        cancelled: &impl Fn() -> bool,
+    ) -> Result<(QuantizedStftGrid, Option<[f64; 2]>)> {
+        self.source.compute_hd_stft(
+            &self.config, &self.calibration, &self.request, source_channel, cancelled,
+        ).map_err(analysis_error)
+    }
+
     pub(crate) fn require_initial_source(&self, audio: &RegisteredAudio) -> Result<()> {
         let source = &self.registration;
         if source.run_state != "ACTIVE" || source.causal_revision != 0
@@ -164,6 +180,7 @@ impl VerifiedImportInput {
         running_revision: i64,
         goldens: Option<&mut DevelopGoldens>,
         uses_ai: bool,
+        options: AnalysisOptions,
         canceled: &impl Fn() -> bool,
     ) -> Result<ImportedAcousticResult> {
         if self.registration.run_state != "ACTIVE"
@@ -174,20 +191,21 @@ impl VerifiedImportInput {
         // The shared attempt store has already committed the exact RUNNING
         // transition. The analysis still rechecks the whole registered source.
         self.registration.causal_revision = running_revision;
-        self.analyze_with_goldens(goldens, uses_ai, canceled)
+        self.analyze_with_goldens(goldens, uses_ai, options, canceled)
     }
 
     pub(crate) fn analyze(
         &mut self,
         canceled: &impl Fn() -> bool,
     ) -> Result<ImportedAcousticResult> {
-        self.analyze_with_goldens(None, false, canceled)
+        self.analyze_with_goldens(None, false, AnalysisOptions::default(), canceled)
     }
 
     fn analyze_with_goldens(
         &mut self,
         goldens: Option<&mut DevelopGoldens>,
         uses_ai: bool,
+        options: AnalysisOptions,
         canceled: &impl Fn() -> bool,
     ) -> Result<ImportedAcousticResult> {
         check_cancel(canceled)?;
@@ -196,13 +214,14 @@ impl VerifiedImportInput {
             .source
             .with_original_wav(|_, reader| {
                 reader.seek(SeekFrom::Start(0)).map_err(analysis_error)?;
-                analyze_wav_with_goldens(
+                analyze_wav_with_goldens_options(
                     reader,
                     &self.config,
                     &self.calibration,
                     &self.request,
                     goldens,
                     Some(uses_ai),
+                    options,
                     canceled,
                 )
                 .map_err(|error| {
@@ -249,9 +268,18 @@ pub(crate) fn open(
     audio_id: &str,
     canceled: &impl Fn() -> bool,
 ) -> Result<VerifiedImportInput> {
+    open_for_stft(db_path, run_id, audio_id, canceled).map_err(AudioOpenError::into_inner)
+}
+
+fn pin_registered_wav(
+    db_path: &Path,
+    run_id: &str,
+    audio_id: &str,
+    canceled: &impl Fn() -> bool,
+) -> std::result::Result<(ImportedRegistration, AnchoredDirectory, ImportedSource), StftAudioOpenError> {
     check_cancel(canceled)?;
     if !develop_uuid(run_id) || !develop_uuid(audio_id) {
-        return Err(invalid("请指定有效的离线导入运行及音频编号"));
+        return Err(invalid("请指定有效的离线导入运行及音频编号").into());
     }
     let registration = read_registration(db_path, run_id, audio_id)?;
     let run_audio = db_path
@@ -259,9 +287,56 @@ pub(crate) fn open(
         .ok_or_else(|| invalid("缺少运行库目录"))?
         .join("run_audio");
     let directory = AnchoredDirectory::open(&run_audio).map_err(source_error)?;
-    let mut source = ImportedSource::open(&registration.final_path).map_err(source_error)?;
+    let source = ImportedSource::open_typed(&registration.final_path).map_err(|error| {
+        match error.map(source_error) {
+            AudioOpenError::AudioMissing(error) => {
+                // A missing leaf is meaningful only at the verified managed
+                // directory, not on an unrelated persisted path.
+                let parent = registration.final_path.parent();
+                if parent == Some(run_audio.as_path())
+                    || parent == Some(directory.resolved_guid_directory())
+                    || parent.and_then(|p| std::fs::canonicalize(p).ok())
+                        .zip(std::fs::canonicalize(&run_audio).ok())
+                        .is_some_and(|(actual, expected)| actual == expected)
+                {
+                    AudioOpenError::AudioMissing(error)
+                } else {
+                    AudioOpenError::Other(error)
+                }
+            }
+            other => other,
+        }
+    })?;
+    check_geometry(source.info(), &registration)?;
+    Ok((registration, directory, source))
+}
+
+/// Check the managed leaf is readable without hashing audio when there is
+/// no prior cache identity to affirm.
+pub(crate) fn probe_for_stft(
+    db_path: &Path,
+    run_id: &str,
+    audio_id: &str,
+    canceled: &impl Fn() -> bool,
+) -> std::result::Result<(), StftAudioOpenError> {
+    let (_, directory, mut source) = pin_registered_wav(db_path, run_id, audio_id, canceled)?;
+    source.with_original_wav(|path, _| {
+        if path.parent() != Some(directory.resolved_guid_directory()) {
+            return Err(invalid("已登记导入文件不在受管录音目录中"));
+        }
+        fixed_file_id(path).map(drop)
+    }).map_err(source_error)??;
+    Ok(())
+}
+
+pub(crate) fn open_for_stft(
+    db_path: &Path,
+    run_id: &str,
+    audio_id: &str,
+    canceled: &impl Fn() -> bool,
+) -> std::result::Result<VerifiedImportInput, StftAudioOpenError> {
+    let (registration, directory, mut source) = pin_registered_wav(db_path, run_id, audio_id, canceled)?;
     let info = source.info();
-    check_geometry(info, &registration)?;
     let hardware = parse_object(&registration.hardware_json)?;
     let proof = hardware
         .get("import_artifact")
@@ -298,7 +373,7 @@ pub(crate) fn open(
         || envelope["config"]["config_id"].as_i64() != Some(registration.config_id)
         || !envelope["analysis"].is_object()
     {
-        return Err(invalid("离线导入的冻结分析配置不一致"));
+        return Err(invalid("离线导入的冻结分析配置不一致").into());
     }
     let config = envelope["config"].clone();
     let (assignments, mapped) =
@@ -1164,7 +1239,7 @@ mod tests {
         let running = store.start(&attempt, queued.causal_revision, std::time::SystemTime::now()).unwrap();
 
         let measured = input
-            .analyze_for_attempt_with_goldens(running.causal_revision, Some(&mut goldens), false, &|| false)
+            .analyze_for_attempt_with_goldens(running.causal_revision, Some(&mut goldens), false, AnalysisOptions::default(), &|| false)
             .unwrap();
         assert!(measured.analysis.warnings.iter().any(|w| w.code == "golden_resampled"));
         assert!(measured.automatic_judgment().is_some());
@@ -1333,7 +1408,7 @@ mod tests {
         let running = store.start(&attempt, queued.causal_revision, std::time::SystemTime::now()).unwrap();
 
         let measured = input
-            .analyze_for_attempt_with_goldens(running.causal_revision, None, true, &|| false)
+            .analyze_for_attempt_with_goldens(running.causal_revision, None, true, AnalysisOptions::default(), &|| false)
             .unwrap();
         assert_eq!(
             (measured.analysis.start_frame, measured.analysis.end_frame),

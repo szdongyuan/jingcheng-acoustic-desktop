@@ -26,8 +26,9 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 
 use crate::anchored_wav::{
-    AnchoredDirectory, AnchoredFileIdentity, AnchoredReadRecovery, AnchoredReadWav,
-    AnchoredRecovery, AnchoredWav, DirectoryIdentity,
+    AnchoredDirectory, AnchoredFileIdentity, AnchoredJournalStamp, AnchoredReadRecovery,
+    AnchoredReadWav, AnchoredRecovery, AnchoredWav, AnchoredWavStamp, AudioOpenError,
+    DirectoryIdentity,
 };
 use crate::wav_calibration_metadata::build_capture_metadata;
 use crate::wav_store::{
@@ -1188,43 +1189,80 @@ impl DevelopRecovery {
         identity: &DevelopArtifactIdentity,
         cancelled: &impl Fn() -> bool,
     ) -> Result<Self, String> {
+        Self::open_typed(identity, cancelled).map_err(AudioOpenError::into_inner)
+    }
+
+    pub fn open_typed(
+        identity: &DevelopArtifactIdentity,
+        cancelled: &impl Fn() -> bool,
+    ) -> Result<Self, AudioOpenError<String>> {
         if cancelled_or_panicked(cancelled) {
-            return Err("recovery cancelled".into());
+            return Err("recovery cancelled".to_owned().into());
         }
         check_recovery_identity(identity)?;
-        let mut journal = AnchoredDirectory::open_existing_recovery(
-            &identity.journal_guid_path,
-            &identity.directory_identity,
-            &identity.journal_file_identity,
-        )
-        .map_err(|error| error.to_string())?;
+        let mut journal = Self::open_journal(identity)?;
         let snapshot = scan_journal(&mut journal, identity, cancelled)?;
-        let parent = identity
-            .wav_guid_path
-            .parent()
-            .ok_or("WAV parent missing")?;
-        let name = identity
-            .wav_guid_path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .ok_or("invalid WAV leaf")?;
-        let directory =
-            AnchoredDirectory::open_persisted(parent).map_err(|error| error.to_string())?;
-        if directory.identity() != &identity.directory_identity {
-            return Err("WAV directory identity changed".into());
-        }
-        let wav = directory
-            .open_existing_wav(name, identity.wav_file_identity.file_id())
-            .map_err(|error| error.to_string())?;
-        if wav.resolved_guid_path() != identity.wav_guid_path {
-            return Err("WAV path identity changed".into());
-        }
+        let wav = Self::open_wav(identity, Some(identity.wav_file_identity.file_id()))?;
         Ok(Self {
             snapshot,
             wav,
             _journal: journal,
             verified_complete: None,
         })
+    }
+
+    fn open_journal(identity: &DevelopArtifactIdentity) -> Result<AnchoredReadRecovery, String> {
+        AnchoredDirectory::open_existing_recovery(
+            &identity.journal_guid_path,
+            &identity.directory_identity,
+            &identity.journal_file_identity,
+        )
+        .map_err(|error| error.to_string())
+    }
+
+    fn open_wav(
+        identity: &DevelopArtifactIdentity,
+        expected_file_id: Option<&[u8; 16]>,
+    ) -> Result<AnchoredReadWav, AudioOpenError<String>> {
+        let parent = identity
+            .wav_guid_path
+            .parent()
+            .ok_or_else(|| "WAV parent missing".to_owned())?;
+        let name = identity
+            .wav_guid_path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| "invalid WAV leaf".to_owned())?;
+        let directory =
+            AnchoredDirectory::open_persisted(parent).map_err(|error| error.to_string())?;
+        if directory.identity() != &identity.directory_identity {
+            return Err("WAV directory identity changed".to_owned().into());
+        }
+        let wav = match expected_file_id {
+            Some(expected) => directory.open_existing_wav(name, expected),
+            None => directory.open_read_wav(name, None),
+        }
+        .map_err(|error| error.into_audio_open_error(|error| error.to_string()))?;
+        if wav.resolved_guid_path() != identity.wav_guid_path {
+            return Err("WAV path identity changed".to_owned().into());
+        }
+        Ok(wav)
+    }
+
+    pub fn wav_stamp(&self) -> Result<(PathBuf, AnchoredWavStamp), String> {
+        self.wav.wav_stamp().map_err(|error| error.to_string())
+    }
+
+    pub fn journal_stamp(&self) -> AnchoredJournalStamp {
+        self._journal.stamp()
+    }
+
+    /// Cheap custody check for a frontend grid whose prior identity was lost.
+    /// Do not scan the journal, hash the PCM, or validate a chart on this path.
+    pub fn probe_files(identity: &DevelopArtifactIdentity) -> Result<(), AudioOpenError<String>> {
+        check_recovery_identity(identity)?;
+        let _journal = Self::open_journal(identity)?;
+        Self::open_wav(identity, None).map(drop)
     }
 
     pub fn snapshot(&self) -> &DevelopRecoverySnapshot {

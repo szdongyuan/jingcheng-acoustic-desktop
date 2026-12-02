@@ -6,13 +6,188 @@
 //! callback. The algorithms mirror `app/service/analysis/dsp.py`, including
 //! its window normalization and per-block A/C weighting semantics.
 
+use base64::{engine::general_purpose::STANDARD, Engine as _};
+use flate2::{write::ZlibEncoder, Compression};
 use rustfft::{num_complex::Complex, Fft, FftPlanner};
 use std::f64::consts::PI;
 use std::fmt;
+use std::io::Write;
+use std::ops::Range;
 use std::sync::Arc;
 
 pub(crate) const REF_PRESSURE: f64 = 20e-6;
 const MAGNITUDE_FLOOR: f64 = 1e-30;
+pub const MAX_HD_STFT_WIN_LENGTH: usize = 4096;
+pub const MAX_HD_STFT_ROWS: usize = MAX_HD_STFT_WIN_LENGTH / 2 + 1;
+pub const MAX_HD_STFT_COLS: usize = 8192;
+pub const MAX_HD_STFT_CELLS: usize = 16_777_216;
+pub const MAX_HD_STFT_WIRE_BYTES: usize = 12 * 1024 * 1024;
+
+#[derive(Debug)]
+pub struct QuantizedStftGrid {
+    pub rows: usize,
+    pub total_cols: usize,
+    pub time_start_sec: f64,
+    pub time_step_sec: f64,
+    pub freq_start_hz: f64,
+    pub freq_step_hz: f64,
+    pub data_min_db: f64,
+    pub data_max_db: f64,
+    pub win_length: usize,
+    pub hop: usize,
+    /// Row-major, lowest frequency first; 0 is null, 1..=255 are linear in dB.
+    pub data: Vec<u8>,
+}
+
+#[derive(Debug, serde::Serialize)]
+pub struct QuantizedStftTile {
+    pub col_offset: usize,
+    pub cols: usize,
+    pub total_cols: usize,
+    pub next_col_offset: Option<usize>,
+    pub rows: usize,
+    pub time_start_sec: f64,
+    pub time_step_sec: f64,
+    pub freq_start_hz: f64,
+    pub freq_step_hz: f64,
+    pub data_min_db: f64,
+    pub data_max_db: f64,
+    pub levels_u8_zlib_b64: String,
+    pub win_length: usize,
+    pub hop: usize,
+}
+
+impl QuantizedStftGrid {
+    /// Encode the largest attempted prefix that fits the complete reply budget.
+    pub fn encode_tile(
+        &self,
+        col_offset: usize,
+        max_reply_bytes: usize,
+        serialize_envelope: impl Fn(QuantizedStftTile) -> serde_json::Value,
+    ) -> Result<serde_json::Value, DspError> {
+        self.encode_tile_cancellable(col_offset, max_reply_bytes, serialize_envelope, || false)
+    }
+
+    pub fn encode_tile_cancellable(
+        &self,
+        col_offset: usize,
+        max_reply_bytes: usize,
+        serialize_envelope: impl Fn(QuantizedStftTile) -> serde_json::Value,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<serde_json::Value, DspError> {
+        if col_offset >= self.total_cols {
+            return Err(DspError::InvalidTileOffset);
+        }
+        let mut cols = self.total_cols - col_offset;
+        loop {
+            if cancelled() {
+                return Err(DspError::Cancelled);
+            }
+            let reply = serialize_envelope(self.encode_columns_cancellable(
+                col_offset..col_offset + cols,
+                &cancelled,
+            )?);
+            if cancelled() {
+                return Err(DspError::Cancelled);
+            }
+            let fits = serde_json::to_vec(&reply)
+                .map_err(|_| DspError::StftEncodingFailed)?
+                .len() <= max_reply_bytes;
+            if cancelled() {
+                return Err(DspError::Cancelled);
+            }
+            if fits {
+                return Ok(reply);
+            }
+            if cols == 1 {
+                return Err(DspError::StftReplyTooLarge);
+            }
+            cols /= 2;
+        }
+    }
+
+    pub(crate) fn encode_columns(&self, cols: Range<usize>) -> Result<QuantizedStftTile, DspError> {
+        self.encode_columns_cancellable(cols, &|| false)
+    }
+
+    fn encode_columns_cancellable(
+        &self,
+        cols: Range<usize>,
+        cancelled: &impl Fn() -> bool,
+    ) -> Result<QuantizedStftTile, DspError> {
+        if !(1..=MAX_HD_STFT_WIN_LENGTH).contains(&self.win_length) {
+            return Err(DspError::InvalidFftSize);
+        }
+        if !(1..=MAX_HD_STFT_ROWS).contains(&self.rows)
+            || !(1..=MAX_HD_STFT_COLS).contains(&self.total_cols)
+            || !self
+                .rows
+                .checked_mul(self.total_cols)
+                .is_some_and(|cells| cells <= MAX_HD_STFT_CELLS && cells == self.data.len())
+        {
+            return Err(DspError::InputLengthMismatch);
+        }
+        let mut encoder = ZlibEncoder::new(Vec::new(), Compression::fast());
+        let mut write_chunk = |chunk: &[u8]| {
+            if cancelled() {
+                return Err(DspError::Cancelled);
+            }
+            encoder.write_all(chunk).map_err(|_| DspError::StftEncodingFailed)
+        };
+        if cols == (0..self.total_cols) {
+            for chunk in self.data.chunks(64 * 1024) {
+                write_chunk(chunk)?;
+            }
+        } else {
+            for row in self.data.chunks_exact(self.total_cols) {
+                write_chunk(&row[cols.clone()])?;
+            }
+        }
+        if cancelled() {
+            return Err(DspError::Cancelled);
+        }
+        let compressed = encoder.finish().map_err(|_| DspError::StftEncodingFailed)?;
+        if cancelled() {
+            return Err(DspError::Cancelled);
+        }
+        Ok(QuantizedStftTile {
+            col_offset: cols.start,
+            cols: cols.len(),
+            total_cols: self.total_cols,
+            next_col_offset: (cols.end < self.total_cols).then_some(cols.end),
+            rows: self.rows,
+            time_start_sec: self.time_start_sec,
+            time_step_sec: self.time_step_sec,
+            freq_start_hz: self.freq_start_hz,
+            freq_step_hz: self.freq_step_hz,
+            data_min_db: self.data_min_db,
+            data_max_db: self.data_max_db,
+            levels_u8_zlib_b64: STANDARD.encode(compressed),
+            win_length: self.win_length,
+            hop: self.hop,
+        })
+    }
+
+    /// Max-pool an already bounded grid for a whole-status reply, without tiling.
+    #[cfg(windows)]
+    pub(crate) fn pool_time_columns(&mut self, max_cols: usize) {
+        let group = self.total_cols.div_ceil(max_cols);
+        let cols = self.total_cols.div_ceil(group);
+        for row in 0..self.rows {
+            let start = row * self.total_cols;
+            for col in 0..cols {
+                let first = col * group;
+                let last = (first + group).min(self.total_cols);
+                self.data[row * cols + col] =
+                    *self.data[start + first..start + last].iter().max().unwrap();
+            }
+        }
+        self.data.truncate(self.rows * cols);
+        self.total_cols = cols;
+        self.time_start_sec += (group - 1) as f64 * self.time_step_sec * 0.5;
+        self.time_step_sec *= group as f64;
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DspError {
@@ -20,8 +195,15 @@ pub enum DspError {
     EmptyInput,
     InputLengthMismatch,
     InvalidSampleRate,
+    InvalidCutoff,
+    InvalidChannelCount,
+    InvalidChannelIndex,
     InvalidFftSize,
     InvalidOverlap,
+    InvalidStftHop,
+    InvalidTileOffset,
+    StftEncodingFailed,
+    StftReplyTooLarge,
     InvalidTimeConstant,
     InvalidChunkDuration,
     InvalidWeighting,
@@ -38,8 +220,15 @@ impl fmt::Display for DspError {
             Self::EmptyInput => "audio input is empty",
             Self::InputLengthMismatch => "FFT input length does not match its declared window",
             Self::InvalidSampleRate => "sample rate must be finite and positive",
-            Self::InvalidFftSize => "FFT size must be positive",
+            Self::InvalidCutoff => "cutoff must be finite, positive and below Nyquist",
+            Self::InvalidChannelCount => "channel count must be positive",
+            Self::InvalidChannelIndex => "channel index is outside the filter bank",
+            Self::InvalidFftSize => "FFT size is outside the supported range",
             Self::InvalidOverlap => "overlap must be finite and in [0, 1)",
+            Self::InvalidStftHop => "STFT hop must be positive",
+            Self::InvalidTileOffset => "STFT tile offset is outside the grid",
+            Self::StftEncodingFailed => "cannot encode STFT tile",
+            Self::StftReplyTooLarge => "STFT reply exceeds its byte budget",
             Self::InvalidTimeConstant => "time constant must be finite and positive",
             Self::InvalidChunkDuration => "chunk duration must be finite and positive",
             Self::InvalidWeighting => "weighting must be A, C or Z",
@@ -80,6 +269,23 @@ fn valid_samples(samples: &[f64]) -> Result<(), DspError> {
     } else {
         Ok(())
     }
+}
+
+fn stft_frame_count(samples: usize, rate: f64, size: usize, hop: usize) -> Result<usize, DspError> {
+    valid_rate(rate)?;
+    if size == 0 {
+        return Err(DspError::InvalidFftSize);
+    }
+    if hop == 0 {
+        return Err(DspError::InvalidStftHop);
+    }
+    if samples == 0 {
+        return Err(DspError::EmptyInput);
+    }
+    if samples < size {
+        return Err(DspError::InputLengthMismatch);
+    }
+    Ok(1 + (samples - size) / hop)
 }
 
 fn a_weight_linear(frequency: f64) -> f64 {
@@ -159,6 +365,11 @@ pub struct StftWindow {
 impl StftWindow {
     /// Compute one complete window from already validated samples.
     pub fn levels(&mut self, samples: &[f64]) -> impl Iterator<Item = f64> + '_ {
+        self.magnitudes(samples)
+            .map(|magnitude| 20.0 * magnitude.max(MAGNITUDE_FLOOR).log10())
+    }
+
+    fn magnitudes(&mut self, samples: &[f64]) -> impl Iterator<Item = f64> + '_ {
         assert_eq!(samples.len(), self.weights.len());
         for ((bin, &sample), &weight) in self.buffer.iter_mut().zip(samples).zip(&self.weights) {
             *bin = Complex::new(sample * weight, 0.0);
@@ -167,7 +378,7 @@ impl StftWindow {
             .process_with_scratch(&mut self.buffer, &mut self.scratch);
         self.buffer[..self.weights.len() / 2 + 1]
             .iter()
-            .map(|bin| 20.0 * (bin.norm() / self.weight_sum).max(MAGNITUDE_FLOOR).log10())
+            .map(|bin| bin.norm() / self.weight_sum)
     }
 
     pub fn levels_into(&mut self, samples: &[f64], out: &mut Vec<f64>) {
@@ -531,30 +742,38 @@ impl DspEngine {
         if !overlap.is_finite() || !(0.0..1.0).contains(&overlap) {
             return Err(DspError::InvalidOverlap);
         }
-        valid_samples(samples)?;
         let size = nfft.min(samples.len());
-        let hop = stft_hop(size, overlap);
+        self.stft_with_hop_cancellable(samples, rate, size, stft_hop(size, overlap), cancelled)
+    }
+
+    /// Periodic Hann with an explicit hop and no partial or padded windows.
+    pub(crate) fn stft_with_hop_cancellable(
+        &mut self,
+        samples: &[f64],
+        rate: f64,
+        win_length: usize,
+        hop: usize,
+        cancelled: &impl Fn() -> bool,
+    ) -> Result<Stft, DspError> {
+        if cancelled() {
+            return Err(DspError::Cancelled);
+        }
+        let size = win_length;
+        stft_frame_count(samples.len(), rate, size, hop)?;
+        valid_samples(samples)?;
         let mut window = self.stft_window(size);
         let bins = size / 2 + 1;
         let frequencies = (0..bins).map(|i| i as f64 * rate / size as f64).collect();
         let mut times = Vec::new();
         let mut levels_db = vec![Vec::new(); bins];
-        let mut start: usize = 0;
-        while start <= samples.len() - size {
+        for (index, frame) in samples.windows(size).step_by(hop).enumerate() {
             if cancelled() {
                 return Err(DspError::Cancelled);
             }
-            times.push((start as f64 + size as f64 / 2.0) / rate);
-            for (row, level) in levels_db
-                .iter_mut()
-                .zip(window.levels(&samples[start..start + size]))
-            {
+            times.push(((index * hop) as f64 + size as f64 / 2.0) / rate);
+            for (row, level) in levels_db.iter_mut().zip(window.levels(frame)) {
                 row.push(level);
             }
-            let Some(next) = start.checked_add(hop) else {
-                break;
-            };
-            start = next;
         }
         if cancelled() {
             return Err(DspError::Cancelled);
@@ -563,6 +782,133 @@ impl DspEngine {
             times,
             frequencies,
             levels_db,
+        })
+    }
+
+    pub fn compute_quantized_stft_grid_cancellable(
+        &mut self,
+        samples: &[f64],
+        rate: f64,
+        window_start_sec: f64,
+        win_length: usize,
+        hop: usize,
+        cancelled: &impl Fn() -> bool,
+    ) -> Result<QuantizedStftGrid, DspError> {
+        for block in samples.chunks(FFT_INPUT_BLOCK) {
+            if cancelled() {
+                return Err(DspError::Cancelled);
+            }
+            valid_samples(block)?;
+        }
+        self.quantized_stft_from_frames(
+            samples.len(),
+            rate,
+            window_start_sec,
+            win_length,
+            hop,
+            |start, frame| {
+                frame.copy_from_slice(&samples[start..start + win_length]);
+                Ok(())
+            },
+            cancelled,
+        )
+    }
+
+    /// The frame provider is called at increasing, window-relative sample offsets.
+    /// It can reuse the overlap from the preceding frame when decoding WAV data.
+    pub(crate) fn quantized_stft_from_frames<E: From<DspError>>(
+        &mut self,
+        sample_count: usize,
+        rate: f64,
+        window_start_sec: f64,
+        win_length: usize,
+        hop: usize,
+        mut read_frame: impl FnMut(usize, &mut [f64]) -> Result<(), E>,
+        cancelled: &impl Fn() -> bool,
+    ) -> Result<QuantizedStftGrid, E> {
+        if cancelled() {
+            return Err(DspError::Cancelled.into());
+        }
+        if win_length > MAX_HD_STFT_WIN_LENGTH {
+            return Err(DspError::InvalidFftSize.into());
+        }
+        let raw_cols = stft_frame_count(sample_count, rate, win_length, hop)?;
+        let rows = win_length / 2 + 1;
+        let max_cols = MAX_HD_STFT_COLS.min(MAX_HD_STFT_CELLS / rows);
+        let group = raw_cols.div_ceil(max_cols);
+        let total_cols = raw_cols.div_ceil(group);
+        let time_start_sec =
+            window_start_sec + ((group - 1) as f64 * hop as f64 + win_length as f64) * 0.5 / rate;
+        let time_step_sec = hop as f64 * group as f64 / rate;
+        let freq_step_hz = rate / win_length as f64;
+        if !time_start_sec.is_finite() || !time_step_sec.is_finite() || freq_step_hz == 0.0 {
+            return Err(DspError::NumericalInstability.into());
+        }
+
+        let cells = total_cols * rows;
+        let mut peaks = reserved_fft_vec(cells)?;
+        peaks.resize(cells, f64::NEG_INFINITY);
+        let mut frame = reserved_fft_vec(win_length)?;
+        frame.resize(win_length, 0.0);
+        let mut window = self.stft_window(win_length);
+        // Keep only the pooled peaks, contiguous in FFT-bin order while writing.
+        for index in 0..raw_cols {
+            if cancelled() {
+                return Err(DspError::Cancelled.into());
+            }
+            read_frame(index * hop, &mut frame)?;
+            let start = index / group * rows;
+            for (peak, magnitude) in peaks[start..start + rows]
+                .iter_mut()
+                .zip(window.magnitudes(&frame))
+            {
+                if magnitude.is_finite() {
+                    *peak = peak.max(magnitude);
+                }
+            }
+        }
+        let mut minimum = f64::INFINITY;
+        let mut maximum = f64::NEG_INFINITY;
+        for col in peaks.chunks_exact_mut(rows) {
+            if cancelled() {
+                return Err(DspError::Cancelled.into());
+            }
+            for value in col.iter_mut().filter(|value| value.is_finite()) {
+                *value = 20.0 * value.max(MAGNITUDE_FLOOR).log10();
+                minimum = minimum.min(*value);
+                maximum = maximum.max(*value);
+            }
+        }
+        if minimum > maximum {
+            (minimum, maximum) = (0.0, 0.0); // All cells are null.
+        }
+        let mut data = reserved_fft_vec(cells)?;
+        for row in 0..rows {
+            if cancelled() {
+                return Err(DspError::Cancelled.into());
+            }
+            data.extend(peaks[row..].iter().step_by(rows).map(|&db| {
+                if !db.is_finite() {
+                    0
+                } else if minimum == maximum {
+                    1
+                } else {
+                    1 + (254.0 * ((db - minimum) / (maximum - minimum))).round() as u8
+                }
+            }));
+        }
+        Ok(QuantizedStftGrid {
+            rows,
+            total_cols,
+            time_start_sec,
+            time_step_sec,
+            freq_start_hz: 0.0,
+            freq_step_hz,
+            data_min_db: minimum,
+            data_max_db: maximum,
+            win_length,
+            hop,
+            data,
         })
     }
 
@@ -685,6 +1031,124 @@ struct SosSection {
     b: [f64; 3],
     a: [f64; 2],
     zi: [f64; 2],
+}
+
+pub const CAPTURE_HIGHPASS_CUTOFF_HZ: f64 = 20.0;
+
+fn butterworth_highpass(cutoff_hz: f64, rate: f64) -> Result<[SosSection; 2], DspError> {
+    valid_rate(rate)?;
+    if !(cutoff_hz.is_finite() && cutoff_hz > 0.0 && cutoff_hz < rate * 0.5) {
+        return Err(DspError::InvalidCutoff);
+    }
+    // Pre-warp for the bilinear transform; cascade the lower-Q pole pair first.
+    let t = (PI * (cutoff_hz / rate)).tan();
+    let t2 = t * t;
+    Ok([PI / 8.0, 3.0 * PI / 8.0].map(|pole_angle| {
+        let damping = 2.0 * pole_angle.cos() * t;
+        let k = 1.0 / (1.0 + damping + t2);
+        SosSection {
+            b: [k, -2.0 * k, k],
+            a: [2.0 * (t2 - 1.0) * k, (1.0 - damping + t2) * k],
+            zi: [-k, k],
+        }
+    }))
+}
+
+/// Streaming fourth-order Butterworth high-pass filter for one capture channel.
+#[derive(Debug)]
+pub struct CaptureHighPassFilter {
+    sections: [SosSection; 2],
+    states: Option<[SosState; 2]>,
+}
+
+impl CaptureHighPassFilter {
+    pub fn new(cutoff_hz: f64, rate: f64) -> Result<Self, DspError> {
+        Ok(Self {
+            sections: butterworth_highpass(cutoff_hz, rate)?,
+            states: None,
+        })
+    }
+
+    /// Replace non-finite samples with silence without advancing the filter.
+    pub fn process_sample(&mut self, x: f32) -> f32 {
+        if !x.is_finite() {
+            return 0.0;
+        }
+        let x = f64::from(x);
+        let [first, second] = self.states.get_or_insert_with(|| {
+            // The first section's exact DC delays cancel b0*x. Its output
+            // is zero, so the second section must start at rest, not at x.
+            [
+                SosState::new(self.sections[0], x),
+                SosState::with_delays(self.sections[1], [0.0; 2]),
+            ]
+        });
+        second.push(first.push(x)) as f32
+    }
+}
+
+/// Independent filter state for each physical channel of interleaved input.
+#[derive(Debug)]
+pub struct ChannelHighPassBank {
+    channels: usize,
+    filters: Vec<CaptureHighPassFilter>,
+}
+
+impl ChannelHighPassBank {
+    pub fn new(channels: usize, cutoff_hz: f64, rate: f64) -> Result<Self, DspError> {
+        if channels == 0 {
+            return Err(DspError::InvalidChannelCount);
+        }
+        let sections = butterworth_highpass(cutoff_hz, rate)?;
+        let mut filters = Vec::new();
+        filters
+            .try_reserve_exact(channels)
+            .map_err(|_| DspError::AllocationFailed)?;
+        filters.resize_with(channels, || CaptureHighPassFilter {
+            sections,
+            states: None,
+        });
+        Ok(Self { channels, filters })
+    }
+
+    pub fn process_interleaved_into(
+        &mut self,
+        raw: &[f32],
+        filtered: &mut [f32],
+    ) -> Result<(), DspError> {
+        self.process_interleaved_masked_into(raw, filtered, None)
+    }
+
+    /// Copy a skipped channel verbatim without advancing its state. On invalid
+    /// geometry neither the output nor the filter bank is modified.
+    pub fn process_interleaved_masked_into(
+        &mut self,
+        raw: &[f32],
+        filtered: &mut [f32],
+        skip_channel: Option<usize>,
+    ) -> Result<(), DspError> {
+        if raw.len() != filtered.len() || raw.len() % self.channels != 0 {
+            return Err(DspError::InputLengthMismatch);
+        }
+        if skip_channel.is_some_and(|index| index >= self.channels) {
+            return Err(DspError::InvalidChannelIndex);
+        }
+        for (input, output) in raw
+            .chunks_exact(self.channels)
+            .zip(filtered.chunks_exact_mut(self.channels))
+        {
+            for (index, ((&sample, target), filter)) in
+                input.iter().zip(output).zip(&mut self.filters).enumerate()
+            {
+                *target = if skip_channel == Some(index) {
+                    sample
+                } else {
+                    filter.process_sample(sample)
+                };
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1099,6 +1563,7 @@ fn solve_two_by_two(mut a: [[f64; 2]; 2], mut b: [f64; 2]) -> Result<[f64; 2], D
     Ok([x, y])
 }
 
+#[derive(Debug)]
 struct SosState {
     b: [f64; 3],
     a: [f64; 2],
@@ -1108,11 +1573,15 @@ struct SosState {
 
 impl SosState {
     fn new(section: SosSection, initial: f64) -> Self {
+        Self::with_delays(section, section.zi.map(|zi| zi * initial))
+    }
+
+    fn with_delays(section: SosSection, [delay1, delay2]: [f64; 2]) -> Self {
         Self {
             b: section.b,
             a: section.a,
-            delay1: section.zi[0] * initial,
-            delay2: section.zi[1] * initial,
+            delay1,
+            delay2,
         }
     }
 
@@ -1177,6 +1646,425 @@ fn filter_sos_blocks<'a, I: Iterator<Item = &'a mut f64>>(
 }
 
 #[cfg(test)]
+mod capture_highpass_tests {
+    use super::*;
+
+    const RATES: [f64; 4] = [48_000.0, 51_200.0, 96_000.0, 192_000.0];
+    const CUTOFF: f64 = CAPTURE_HIGHPASS_CUTOFF_HZ;
+
+    #[test]
+    fn constant_dc_starts_and_stays_at_bit_exact_positive_zero() {
+        for rate in RATES {
+            for dc in [-f32::MAX, -0.37, -0.0, 0.73, f32::MAX] {
+                let mut filter = CaptureHighPassFilter::new(CUTOFF, rate).unwrap();
+                for _ in 0..4096 {
+                    assert_eq!(filter.process_sample(dc).to_bits(), 0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn butterworth_response_at_all_capture_rates() {
+        for rate in RATES {
+            for (hz, min_db, max_db) in [
+                (0.0, f64::NEG_INFINITY, -60.0),
+                (5.0, -50.0, -40.0),
+                (10.0, -26.0, -20.0),
+                (20.0, -3.5, -2.5),
+                (100.0, -0.1, 0.1),
+                (1000.0, -0.1, 0.1),
+            ] {
+                let mut filter = CaptureHighPassFilter::new(CUTOFF, rate).unwrap();
+                let frames = rate as usize;
+                let (mut input_power, mut output_power) = (0.0, 0.0);
+                for i in 0..2 * frames {
+                    let x = (2.0 * PI * hz * i as f64 / rate).cos() as f32;
+                    let y = filter.process_sample(x);
+                    if i >= frames {
+                        input_power += f64::from(x).powi(2);
+                        output_power += f64::from(y).powi(2);
+                    }
+                }
+                let db = 10.0 * (output_power / input_power).log10();
+                assert!(
+                    (min_db..=max_db).contains(&db),
+                    "{rate} Hz @ {hz} Hz: {db} dB"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn interleaved_chunks_match_single_pass_and_masked_channel_stays_raw() {
+        for rate in RATES {
+            let raw: Vec<_> = (0..9001)
+                .flat_map(|i| {
+                    let phase = 2.0 * PI * i as f64 / rate;
+                    [
+                        0.5 + ((5.0 * phase).sin() + (100.0 * phase).sin() + (1000.0 * phase).sin())
+                            as f32,
+                        -(10.0 * phase).cos() as f32,
+                    ]
+                })
+                .collect();
+            let mut single_pass = vec![0.0; raw.len()];
+            ChannelHighPassBank::new(2, CUTOFF, rate)
+                .unwrap()
+                .process_interleaved_into(&raw, &mut single_pass)
+                .unwrap();
+            let mut reference = [(); 2].map(|()| CaptureHighPassFilter::new(CUTOFF, rate).unwrap());
+            for (input, output) in raw.chunks_exact(2).zip(single_pass.chunks_exact(2)) {
+                for (channel, filter) in reference.iter_mut().enumerate() {
+                    assert_eq!(
+                        output[channel].to_bits(),
+                        filter.process_sample(input[channel]).to_bits()
+                    );
+                }
+            }
+            for skip in [None, Some(1)] {
+                let mut bank = ChannelHighPassBank::new(2, CUTOFF, rate).unwrap();
+                let mut split = vec![0.0; raw.len()];
+                let mut start = 0;
+                for frames in [1, 7, 256, 3, 2048, 6686] {
+                    let end = start + 2 * frames;
+                    bank.process_interleaved_masked_into(
+                        &raw[start..end],
+                        &mut split[start..end],
+                        skip,
+                    )
+                    .unwrap();
+                    start = end;
+                }
+                assert_eq!(start, raw.len());
+                for (i, y) in split.iter().enumerate() {
+                    let expected = if skip == Some(i % 2) {
+                        raw[i]
+                    } else {
+                        single_pass[i]
+                    };
+                    assert_eq!(y.to_bits(), expected.to_bits());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn non_finite_samples_do_not_initialize_or_advance_the_filter() {
+        let rate = RATES[0];
+        let bad = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY];
+        let mut actual = CaptureHighPassFilter::new(CUTOFF, rate).unwrap();
+        let mut expected = CaptureHighPassFilter::new(CUTOFF, rate).unwrap();
+        for x in bad {
+            assert_eq!(actual.process_sample(x).to_bits(), 0);
+        }
+        assert_eq!(actual.process_sample(0.5).to_bits(), 0);
+        expected.process_sample(0.5);
+        for x in [-0.8, 1.0, 0.3, 0.0] {
+            let y = actual.process_sample(x);
+            assert!(y.is_finite());
+            assert_eq!(y.to_bits(), expected.process_sample(x).to_bits());
+            for bad_x in bad {
+                assert_eq!(actual.process_sample(bad_x).to_bits(), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_filter_and_buffer_geometry() {
+        for rate in [
+            0.0,
+            -48_000.0,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            39.0,
+            40.0,
+        ] {
+            assert!(CaptureHighPassFilter::new(CUTOFF, rate).is_err(), "{rate}");
+        }
+        for cutoff in [
+            0.0,
+            -1.0,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            24_000.0,
+            24_001.0,
+        ] {
+            assert!(
+                CaptureHighPassFilter::new(cutoff, 48_000.0).is_err(),
+                "{cutoff}"
+            );
+        }
+        assert!(ChannelHighPassBank::new(0, CUTOFF, RATES[0]).is_err());
+        let mut bank = ChannelHighPassBank::new(2, CUTOFF, RATES[0]).unwrap();
+        assert!(bank
+            .process_interleaved_into(&[1.0; 3], &mut [0.0; 3])
+            .is_err());
+        assert!(bank
+            .process_interleaved_into(&[1.0; 4], &mut [0.0; 2])
+            .is_err());
+        assert!(bank
+            .process_interleaved_masked_into(&[1.0; 4], &mut [0.0; 4], Some(2))
+            .is_err());
+        let mut output = [1.0; 2];
+        bank.process_interleaved_into(&[0.25, 0.75], &mut output)
+            .unwrap();
+        assert_eq!(output.map(f32::to_bits), [0; 2]);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn explicit_hop_and_quantized_stft_use_the_same_complete_hann_frames() {
+    let mut dsp = DspEngine::new();
+    for (size, hop) in [(256, 64), (1024, 256)] {
+        let samples: Vec<_> = (0..size + 3 * hop + hop / 2)
+            .map(|i| (i as f64 * 0.27).sin())
+            .collect();
+        let stft = dsp
+            .stft_with_hop_cancellable(&samples, 48_000.0, size, hop, &|| false)
+            .unwrap();
+        assert_eq!(stft, dsp.stft(&samples, 48_000.0, size, 0.75).unwrap());
+        assert_eq!(stft.times.len(), 4);
+        let grid = dsp
+            .compute_quantized_stft_grid_cancellable(&samples, 48_000.0, 1.5, size, hop, &|| false)
+            .unwrap();
+        assert_eq!((grid.total_cols, grid.rows), (4, size / 2 + 1));
+        assert_eq!(grid.time_start_sec, 1.5 + size as f64 / 96_000.0);
+        assert_eq!(grid.time_step_sec, hop as f64 / 48_000.0);
+        let step = (grid.data_max_db - grid.data_min_db) / 254.0;
+        for (value, expected) in grid.data.iter().zip(stft.levels_db.iter().flatten()) {
+            assert!(*value > 0);
+            assert!(
+                (grid.data_min_db + f64::from(*value - 1) * step - expected).abs()
+                    <= step * 0.50001
+            );
+        }
+    }
+}
+
+#[test]
+fn hd_stft_validates_inputs_cancels_and_pools_only_past_internal_bounds() {
+    let mut dsp = DspEngine::new();
+    let calls = std::cell::Cell::new(0);
+    let cancelled = || {
+        calls.set(calls.get() + 1);
+        calls.get() > 8
+    };
+    let samples = vec![0.0; MAX_HD_STFT_COLS + 4];
+    assert_eq!(
+        dsp.compute_quantized_stft_grid_cancellable(&samples, 8.0, 1.5, 4, 1, &cancelled)
+            .unwrap_err(),
+        DspError::Cancelled
+    );
+    assert_eq!(
+        dsp.compute_quantized_stft_grid_cancellable(&[f64::NAN], 8.0, 0.0, 1, 1, &|| false)
+            .unwrap_err(),
+        DspError::NonFiniteSample
+    );
+    assert_eq!(
+        dsp.compute_quantized_stft_grid_cancellable(&[0.0], 0.0, 0.0, 1, 1, &|| false)
+            .unwrap_err(),
+        DspError::InvalidSampleRate
+    );
+    assert!(dsp
+        .compute_quantized_stft_grid_cancellable(&[0.0], 8.0, 0.0, 2, 1, &|| false)
+        .is_err());
+    assert!(dsp
+        .compute_quantized_stft_grid_cancellable(&[0.0], 8.0, 0.0, 1, 0, &|| false)
+        .is_err());
+    assert!(dsp
+        .compute_quantized_stft_grid_cancellable(&[0.0], 8.0, 0.0, 0, 1, &|| false)
+        .is_err());
+    let grid = dsp
+        .compute_quantized_stft_grid_cancellable(&samples, 8.0, 1.5, 4, 1, &|| false)
+        .unwrap();
+    assert_eq!(grid.total_cols, (MAX_HD_STFT_COLS + 1).div_ceil(2));
+    assert_eq!(grid.time_start_sec, 1.5 + 5.0 / 16.0);
+    assert_eq!(grid.time_step_sec, 2.0 / 8.0);
+    assert_eq!(grid.data_min_db, grid.data_max_db);
+    assert!(grid.data.iter().all(|&value| value != 0));
+}
+
+#[test]
+fn hd_stft_rejects_oversized_fft_before_reading_frames() {
+    let mut dsp = DspEngine::new();
+    let oversized = 8192;
+    let samples = vec![0.0; oversized];
+    assert_eq!(
+        dsp.compute_quantized_stft_grid_cancellable(
+            &samples,
+            48_000.0,
+            0.0,
+            oversized,
+            64,
+            &|| false
+        )
+        .unwrap_err(),
+        DspError::InvalidFftSize
+    );
+    let mut reads = 0;
+    assert_eq!(
+        dsp.quantized_stft_from_frames(
+            oversized,
+            48_000.0,
+            0.0,
+            oversized,
+            64,
+            |_, _| {
+                reads += 1;
+                Ok::<(), DspError>(())
+            },
+            &|| false
+        )
+        .unwrap_err(),
+        DspError::InvalidFftSize
+    );
+    assert_eq!(reads, 0);
+}
+
+#[test]
+fn hd_stft_encoders_reject_grids_outside_wire_dimension_limits() {
+    for (rows, total_cols, win_length) in [
+        (4097, 1, 4096),
+        (1, 8193, 4096),
+        (2049, 8192, 4096),
+        (1, 1, 8192),
+    ] {
+        let grid = QuantizedStftGrid {
+            rows,
+            total_cols,
+            time_start_sec: 0.0,
+            time_step_sec: 0.01,
+            freq_start_hz: 0.0,
+            freq_step_hz: 1.0,
+            data_min_db: -60.0,
+            data_max_db: -20.0,
+            win_length,
+            hop: 64,
+            data: vec![1; rows * total_cols],
+        };
+        assert!(
+            grid.encode_tile(0, MAX_HD_STFT_WIRE_BYTES, |tile| serde_json::json!(tile))
+                .is_err(),
+            "{rows}x{total_cols}"
+        );
+        assert!(grid.encode_columns(0..1).is_err(), "{rows}x{total_cols}");
+    }
+}
+
+#[test]
+fn hd_stft_tiles_round_trip_exact_nine_second_grids_in_complete_replies() {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    use serde_json::json;
+    use std::io::Read;
+
+    let mut dsp = DspEngine::new();
+    for (rate, cols) in [(48_000, 6687), (51_200, 7137)] {
+        for noisy in [false, true] {
+            let mut state = 0x87f6a2e9u32;
+            let samples: Vec<_> = (0..rate * 9)
+                .map(|i| {
+                    if noisy {
+                        state ^= state << 13;
+                        state ^= state >> 17;
+                        state ^= state << 5;
+                        state as f64 / u32::MAX as f64 - 0.5
+                    } else {
+                        (2.0 * PI * (i % 64) as f64 / 64.0).sin()
+                    }
+                })
+                .collect();
+            let grid = dsp
+                .compute_quantized_stft_grid_cancellable(
+                    &samples,
+                    rate as f64,
+                    1.5,
+                    4096,
+                    64,
+                    &|| false,
+                )
+                .unwrap();
+            assert_eq!((grid.total_cols, grid.rows), (cols, 2049));
+            assert_eq!(grid.time_start_sec, 1.5 + 2048.0 / rate as f64);
+            assert_eq!(grid.time_step_sec, 64.0 / rate as f64);
+            let mut offset = 0;
+            let budget = MAX_HD_STFT_WIRE_BYTES;
+            // In addition to the tile itself, the caller has arbitrary JSON fields.
+            let extra = "x".repeat(if noisy { 4 * 1024 * 1024 } else { 128 });
+            let envelope = |tile| json!({"result":{"stft":tile,"other":extra}});
+            assert!(grid.encode_tile(cols, budget, envelope).is_err());
+            assert!(grid.encode_tile(0, 64, |tile| json!(tile)).is_err());
+            while offset < cols {
+                let reply = grid.encode_tile(offset, budget, envelope).unwrap();
+                assert!(serde_json::to_vec(&reply).unwrap().len() <= budget);
+                let tile = &reply["result"]["stft"];
+                assert_eq!(tile["col_offset"], offset);
+                assert_eq!(tile["total_cols"], cols);
+                let count = tile["cols"].as_u64().unwrap() as usize;
+                assert!(count > 0);
+                if offset == 0 {
+                    assert_eq!(count < cols, noisy);
+                }
+                let compressed = STANDARD
+                    .decode(tile["levels_u8_zlib_b64"].as_str().unwrap())
+                    .unwrap();
+                let mut data = Vec::new();
+                flate2::read::ZlibDecoder::new(&compressed[..])
+                    .read_to_end(&mut data)
+                    .unwrap();
+                assert_eq!(data.len(), count * grid.rows);
+                for (row, bytes) in grid.data.chunks_exact(cols).zip(data.chunks_exact(count)) {
+                    assert_eq!(bytes, &row[offset..offset + count]);
+                }
+                offset += count;
+                assert_eq!(
+                    tile["next_col_offset"].as_u64().map(|value| value as usize),
+                    (offset < cols).then_some(offset)
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn quantized_tile_encoding_cancels_between_chunks_before_retrying_compression() {
+    use std::cell::Cell;
+    let rows = 2049;
+    let cols = 7137;
+    let mut seed = 0x87f6a2e9u32;
+    let grid = QuantizedStftGrid {
+        rows, total_cols: cols, time_start_sec: 0.0, time_step_sec: 0.001,
+        freq_start_hz: 0.0, freq_step_hz: 1.0, data_min_db: -90.0, data_max_db: 0.0,
+        win_length: 4096, hop: 64, data: (0..rows * cols).map(|_| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed as u8
+        }).collect(),
+    };
+    // Both contiguous tiles and sliced rows must stop before the envelope is
+    // built. Looking only at elapsed wall time would be flaky in CI.
+    for offset in [0, 1] {
+        let checks = Cell::new(0);
+        let result = grid.encode_tile_cancellable(offset, 1, |_| panic!("encoded after cancellation"), || {
+            checks.set(checks.get() + 1);
+            checks.get() >= 9
+        });
+        assert_eq!(result, Err(DspError::Cancelled));
+        assert_eq!(checks.get(), 9);
+    }
+    let attempts = Cell::new(0);
+    let result = grid.encode_tile_cancellable(0, 1, |tile| {
+        attempts.set(attempts.get() + 1);
+        serde_json::json!(tile)
+    }, || attempts.get() != 0);
+    assert_eq!(result, Err(DspError::Cancelled));
+    assert_eq!(attempts.get(), 1);
+}
+
 #[test]
 fn stft_processing_cancels_between_fft_windows() {
     use std::cell::Cell;

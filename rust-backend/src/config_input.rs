@@ -5,7 +5,10 @@
 //! native input stream or changes a hardware profile.
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
-use jingchen_backend::{config_read, dashboard_layout, legacy_config};
+use jingchen_backend::{
+    config_read, dashboard_layout,
+    legacy_config::{self, capture_highpass_20hz_enabled, CAPTURE_HIGHPASS_20HZ_COLUMN},
+};
 use rusqlite::{params, types::ValueRef, Connection, Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -47,6 +50,7 @@ struct Selection {
     vibration_view_channel_index: Option<u16>,
     monitor_channel_index: Option<u16>,
     monitor_gain_db: f64,
+    pub capture_highpass_20hz_enabled: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -81,6 +85,21 @@ pub(crate) struct InputEdit {
     monitor_channel_index: Option<u16>,
     monitor_gain_db: f64,
     clear_incompatible_golden: bool,
+    #[serde(default = "default_true")]
+    pub capture_highpass_20hz_enabled: bool,
+}
+
+pub(crate) fn default_true() -> bool {
+    true
+}
+
+/// Add the optional toggle when an edit or import requires an explicit value.
+/// The caller has checked the schema within its immediate write transaction.
+pub(crate) fn add_capture_highpass_column(tx: &Transaction<'_>) -> rusqlite::Result<()> {
+    tx.execute_batch(&format!(
+        "ALTER TABLE main.test_config_table ADD COLUMN
+        {CAPTURE_HIGHPASS_20HZ_COLUMN} INTEGER NOT NULL DEFAULT 1"
+    ))
 }
 
 #[derive(Debug, Serialize)]
@@ -127,6 +146,31 @@ pub(crate) fn update(
             "配置或受管输入硬件已变化，请重新读取后保存".into(),
         ));
     }
+    let config = &snapshot.raw["config"];
+    let current = &snapshot.status.current;
+    let highpass_changed =
+        current.capture_highpass_20hz_enabled != edit.capture_highpass_20hz_enabled;
+    // A toggle alone must not resync stale descriptors or validate saved
+    // channels and golden samples against a changed catalog.
+    if highpass_changed
+        && !edit.clear_incompatible_golden
+        && edit.hardware_id == current.hardware_id
+        && edit.selected_channels == current.selected_channels
+        && edit.vibration_view_channel_index == current.vibration_view_channel_index
+        && edit.monitor_channel_index == current.monitor_channel_index
+        && edit.monitor_gain_db == current.monitor_gain_db
+    {
+        crate::develop_config_input::update_config(
+            &tx,
+            config_id,
+            config.as_object().expect("stored configuration row"),
+            &[(
+                CAPTURE_HIGHPASS_20HZ_COLUMN,
+                i64::from(edit.capture_highpass_20hz_enabled).into(),
+            )],
+        )?;
+        return complete(tx, config_id, true, Vec::new());
+    }
     let device = edit
         .hardware_id
         .as_deref()
@@ -171,7 +215,6 @@ pub(crate) fn update(
             warnings.push("超出当前设备范围的同采样率黄金样本仍保存在原通道配置中。".into());
         }
     }
-    let config = &snapshot.raw["config"];
     let layout = if device.is_some() {
         set_dashboard_channels(
             &config["result_dashboard_layout"],
@@ -181,19 +224,33 @@ pub(crate) fn update(
     } else {
         None
     };
-    let changed = introduces_selection_change(config, hardware_id, device, &edit)
+    let changed = highpass_changed
+        || introduces_selection_change(config, hardware_id, device, &edit)
         || layout.is_some()
         || !incompatible.is_empty();
     if changed {
         let selected = serde_json::to_string(&edit.selected_channels).map_err(db_error)?;
+        let highpass_assignment = if highpass_changed {
+            if config.get(CAPTURE_HIGHPASS_20HZ_COLUMN).is_none() {
+                add_capture_highpass_column(&tx).map_err(db_error)?;
+            }
+            format!(
+                "{CAPTURE_HIGHPASS_20HZ_COLUMN}={},",
+                i64::from(edit.capture_highpass_20hz_enabled)
+            )
+        } else {
+            String::new()
+        };
         let previous = tx.total_changes();
         let updated = tx
             .execute(
-                "UPDATE main.test_config_table SET input_hardware_device_id=?1,
+                &format!(
+                    "UPDATE main.test_config_table SET input_hardware_device_id=?1,
              input_device_name=?2,input_device_hostapi=?3,input_device_samplerate=?4,
              selected_channels=?5,vibration_view_channel_index=?6,monitor_channel_index=?7,
              monitor_gain_db=?8,result_dashboard_layout=coalesce(?9,result_dashboard_layout),
-             updated_time=datetime('now','+8 hours') WHERE config_id=?10",
+             {highpass_assignment}updated_time=datetime('now','+8 hours') WHERE config_id=?10"
+                ),
                 params![
                     hardware_id,
                     device.map(|device| device.name.as_str()),
@@ -220,6 +277,15 @@ pub(crate) fn update(
             ));
         }
     }
+    complete(tx, config_id, changed, warnings)
+}
+
+fn complete(
+    tx: Transaction<'_>,
+    config_id: i64,
+    changed: bool,
+    warnings: Vec<String>,
+) -> Result<InputUpdate> {
     tx.commit().map_err(|error| {
         (
             "COMMIT_UNCERTAIN",
@@ -470,6 +536,7 @@ fn current_selection(raw: &Value, devices: &[Device], warnings: &mut Vec<String>
         vibration_view_channel_index,
         monitor_channel_index,
         monitor_gain_db: normalized["monitor_gain_db"].as_f64().unwrap_or(0.0),
+        capture_highpass_20hz_enabled: capture_highpass_20hz_enabled(config),
     }
 }
 
@@ -743,12 +810,103 @@ mod tests {
             monitor_channel_index: None,
             monitor_gain_db: 0.0,
             clear_incompatible_golden: false,
+            capture_highpass_20hz_enabled: true,
         }
     }
 
     fn save(db: &mut Connection, edit: InputEdit) -> Result<InputUpdate> {
         let status = inspect(db, 1, MACHINE)?;
         update(db, 1, MACHINE, &status.revision, edit)
+    }
+
+    #[test]
+    fn highpass_only_preserves_stale_descriptor_channels_layout_and_golden() {
+        let mut db = fixture();
+        save(&mut db, choose("1", &[0, 3])).unwrap();
+        set_golden(&db, 11, "keep.wav", 48_000);
+        let layout = dashboard_layout::default_layout().to_string();
+        db.execute(
+            "UPDATE test_config_table SET result_dashboard_layout=?1 WHERE config_id=1",
+            [layout],
+        )
+        .unwrap();
+        db.execute_batch(
+            "INSERT INTO test_config_table(config_id,config_name) VALUES(2,'sibling');
+            UPDATE input_hardware_table SET samplerate=96000,channel_count=2 WHERE hardware_id=1;",
+        )
+        .unwrap();
+        let key = legacy_config::CAPTURE_HIGHPASS_20HZ_COLUMN;
+        let status = serde_json::to_value(inspect(&db, 1, MACHINE).unwrap()).unwrap();
+        assert_eq!(status["current"][key], true);
+        assert_eq!(status["devices"][0]["incompatible_golden"], 1);
+        let mut expected = config_read::get_config(&db, 1).unwrap();
+        assert!(expected["config"].get(key).is_none());
+
+        for enabled in [false, true] {
+            db.execute(
+                "UPDATE test_config_table SET updated_time='before toggle' WHERE config_id=1",
+                [],
+            )
+            .unwrap();
+            let edit = InputEdit {
+                capture_highpass_20hz_enabled: enabled,
+                ..choose("1", &[0, 3])
+            };
+            assert!(save(&mut db, edit).unwrap().changed);
+            let status = serde_json::to_value(inspect(&db, 1, MACHINE).unwrap()).unwrap();
+            assert_eq!(status["current"][key], enabled);
+            let saved = config_read::get_config(&db, 1).unwrap();
+            assert_ne!(saved["config"]["updated_time"], "before toggle");
+            expected["config"]["updated_time"] = saved["config"]["updated_time"].clone();
+            expected["config"][key] = json!(i64::from(enabled));
+            assert_eq!(saved, expected);
+        }
+        assert_eq!(config_read::get_config(&db, 2).unwrap()["config"][key], 1);
+        let invalid = InputEdit {
+            monitor_gain_db: 2.0,
+            ..choose("1", &[0, 3])
+        };
+        assert_eq!(save(&mut db, invalid).unwrap_err().0, "INVALID_ARGUMENT");
+        assert_eq!(
+            save(&mut db, choose("1", &[0])).unwrap_err().0,
+            "GOLDEN_REBIND_REQUIRED"
+        );
+        let confirmed = InputEdit {
+            clear_incompatible_golden: true,
+            capture_highpass_20hz_enabled: false,
+            ..choose("1", &[0])
+        };
+        assert!(save(&mut db, confirmed).unwrap().changed);
+        let saved = config_read::get_config(&db, 1).unwrap();
+        assert_eq!(saved["config"]["input_device_samplerate"], 96_000.0);
+        assert_eq!(saved["config"][key], 0);
+        assert!(saved["channels"][0]["golden_sample_path"].is_null());
+    }
+
+    #[test]
+    fn highpass_toggle_rolls_back_lazy_ddl_and_trigger_changes() {
+        let mut db = fixture();
+        save(&mut db, choose("1", &[0])).unwrap();
+        let before = config_read::get_config(&db, 1).unwrap();
+        db.execute_batch(
+            "CREATE TABLE audit(note TEXT);
+            CREATE TRIGGER input_audit AFTER UPDATE ON test_config_table
+            WHEN EXISTS(SELECT 1 FROM pragma_table_info('test_config_table', 'main')
+                WHERE name='capture_highpass_20hz_enabled')
+            BEGIN INSERT INTO audit VALUES('unexpected'); END;",
+        )
+        .unwrap();
+        let off = InputEdit {
+            capture_highpass_20hz_enabled: false,
+            ..choose("1", &[0])
+        };
+        assert_eq!(save(&mut db, off).unwrap_err().0, "UNEXPECTED_SIDE_EFFECT");
+        assert_eq!(config_read::get_config(&db, 1).unwrap(), before);
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM audit", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
     }
 
     #[test]

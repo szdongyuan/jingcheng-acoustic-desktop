@@ -1124,6 +1124,7 @@ mod tests {
         ).unwrap();
         CapturePlan {
             config_id: 5,
+            filter_policy: jingchen_backend::audio::CaptureFilterPolicy::disabled(),
             hardware: ManagedInputAsset {
                 hardware_id: 7,
                 alias: "Test microphone".into(),

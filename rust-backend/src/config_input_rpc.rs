@@ -100,6 +100,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn omitted_highpass_rpc_field_defaults_on_and_explicit_off_is_accepted() {
+        let mut payload = json!({
+            "hardware_id": "1", "selected_channels": [0],
+            "vibration_view_channel_index": null, "monitor_channel_index": null,
+            "monitor_gain_db": 0, "clear_incompatible_golden": false,
+        });
+        let omitted: InputEdit = serde_json::from_value(payload.clone()).unwrap();
+        assert!(omitted.capture_highpass_20hz_enabled);
+        payload["capture_highpass_20hz_enabled"] = json!(false);
+        let off: InputEdit = serde_json::from_value(payload.clone()).unwrap();
+        assert!(!off.capture_highpass_20hz_enabled);
+        payload["capture_highpass_20hz_enabled"] = json!(null);
+        assert!(serde_json::from_value::<InputEdit>(payload).is_err());
+    }
+
+    #[test]
     fn recording_excludes_input_edits_before_any_database_access() {
         let resources = Arc::new(RuntimeResources::default());
         let _capture = resources.begin(Work::Capture).unwrap();

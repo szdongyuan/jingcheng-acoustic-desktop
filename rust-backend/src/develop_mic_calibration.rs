@@ -421,6 +421,7 @@ fn measure_resident(
             ticket,
             vec![job.request.channel_index],
             opening.target_frames,
+            jingchen_backend::audio::CaptureFilterPolicy::disabled(),
             Arc::clone(&job.cancel),
             Arc::clone(&abort),
         )

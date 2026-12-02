@@ -312,6 +312,7 @@ impl StationPlan {
         root.insert("workorder".into(), Value::Object(workorder));
         let capture = CapturePlan {
             config_id: self.capture.config_id,
+            filter_policy: self.capture.filter_policy,
             hardware: self.capture.hardware.clone(),
             physical_columns: self.capture.physical_columns.clone(),
             spec: self.capture.spec,

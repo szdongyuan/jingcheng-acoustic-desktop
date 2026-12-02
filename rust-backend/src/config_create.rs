@@ -5,6 +5,7 @@
 //! not create channel rows, AI bindings, files, or hardware resources.
 use crate::config_id_history::next_config_id;
 use crate::dashboard_layout::{default_develop_layout, default_layout};
+use crate::legacy_config::CAPTURE_HIGHPASS_20HZ_COLUMN;
 use rusqlite::{
     params, params_from_iter, types::Value, Connection, OptionalExtension, Transaction,
     TransactionBehavior,
@@ -104,6 +105,7 @@ pub fn create_config(conn: &mut Connection, name: &str) -> Result<i64> {
         ("analysis_duration", 3.0.into()),
         ("allow_incomplete_recording_analysis", 0.into()),
         ("scan_triggers_test", 0.into()),
+        (CAPTURE_HIGHPASS_20HZ_COLUMN, 1.into()),
         ("selected_channels", Value::Text("[]".into())),
         (
             "result_dashboard_layout",
@@ -354,6 +356,18 @@ mod tests {
         );
         let time_valid: i64 = conn.query_row("SELECT abs((julianday(created_time)-julianday('now','+8 hours'))*86400)<120 FROM test_config_table WHERE config_id=?1", [rust_id], |row| row.get(0)).unwrap();
         assert_eq!(time_valid, 1);
+    }
+
+    #[test]
+    fn capture_highpass_is_written_on_only_if_the_column_exists() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        legacy_schema(&conn);
+        let first = create_config(&mut conn, "unmigrated").unwrap();
+        let key = crate::legacy_config::CAPTURE_HIGHPASS_20HZ_COLUMN;
+        assert!(!row_values(&conn, first).contains_key(key));
+        conn.execute_batch("ALTER TABLE test_config_table ADD COLUMN capture_highpass_20hz_enabled INTEGER DEFAULT 0").unwrap();
+        let second = create_config(&mut conn, "migrated").unwrap();
+        assert_eq!(row_values(&conn, second)[key], Value::Integer(1));
     }
 
     #[test]

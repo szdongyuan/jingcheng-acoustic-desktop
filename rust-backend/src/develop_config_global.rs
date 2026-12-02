@@ -144,7 +144,8 @@ mod tests {
                     "allow_incomplete_recording_analysis":true}},
             "input":{"revision":input["revision"],"input":{
                 "hardware_id":null,"expected_hardware_revision":null,"selected_channels":[],
-                "vibration_view_channel_index":null,"monitor_channel_index":null,"monitor_gain_db":3}},
+                "vibration_view_channel_index":null,"monitor_channel_index":null,"monitor_gain_db":3,
+                "capture_highpass_20hz_enabled":false}},
             "plc":{"revision":plc["revision"],"plc_id":"9"}
         });
         let read = || {
@@ -158,6 +159,20 @@ mod tests {
         let original = read();
         assert_eq!(update(&path, request.clone()).unwrap_err().0, "INVALID_ARGUMENT");
         assert_eq!(read(), original);
+        let has_highpass = || {
+            connection
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM pragma_table_info('test_config_table', 'main')
+                WHERE name='capture_highpass_20hz_enabled')",
+                    [],
+                    |row| row.get::<_, bool>(0),
+                )
+                .unwrap()
+        };
+        assert!(
+            !has_highpass(),
+            "a later section failure must roll back the migration"
+        );
 
         request["plc"]["plc_id"] = json!("3");
         assert_eq!(
@@ -165,6 +180,23 @@ mod tests {
             json!({"config_id_exact":"1","changed":true,"warnings":[]})
         );
         assert_eq!(read(), ("并行工位".into(), 2.5, 200, 3.0, Some(3)));
+        let key = "capture_highpass_20hz_enabled";
+        let inspect = || {
+            serde_json::to_value(
+                develop_config_input::inspect(&connection, 1, &root.path().join("bindings.db"))
+                    .unwrap(),
+            )
+            .unwrap()
+        };
+        assert!(has_highpass());
+        let off = inspect();
+        assert_eq!(off["current"][key], false);
         assert_eq!(update(&path, request).unwrap_err().0, "STALE_CONFIG");
+        let omitted = json!({"config_id":"1", "input":{"revision":off["revision"],"input":{
+            "hardware_id":null,"expected_hardware_revision":null,"selected_channels":[],
+            "vibration_view_channel_index":null,"monitor_channel_index":null,"monitor_gain_db":3
+        }}});
+        assert_eq!(update(&path, omitted).unwrap()["changed"], true);
+        assert_eq!(inspect()["current"][key], true);
     }
 }

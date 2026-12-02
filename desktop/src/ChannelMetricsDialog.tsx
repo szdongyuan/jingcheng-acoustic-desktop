@@ -4,7 +4,7 @@ import { invokeChannelMetrics } from './backend';
 import {
   confirmsMetricsPatch, copySegment3LimitsToSegment4, defaultSteadyDraft, enabledRuleCount, fftSizes, hasHarmonicScoreSettings,
   hasLoudnessSettings, hasStftSettings, loudnessUnits, metricsDraft, metricsPatch, readMetricChannel, readMetricChannels,
-  steadyGeometryFields, steadyModeOptions, steadyNumberFields, weightingValues,
+  steadyGeometryFields, steadyModeOptions, steadyNumberFields, stftWinLengths, weightingValues,
   type Curve, type CurveKind, type CurvePoint, type FlagField, type LimitDraft, type LimitErrors, type LimitField, type LimitFlag,
   type MetricChannel, type MetricsDraft, type SteadyDraft, type SteadyErrors, type TextField,
 } from './channelMetricsData';
@@ -25,21 +25,28 @@ function Choice({ label, name, disabled, value, options, onChange }: {
   </select></label>;
 }
 
-function StftSettings({ draft, editing, advancedScore, onText, onFlag }: {
-  draft: MetricsDraft; editing: boolean; advancedScore: boolean;
+function StftSettings({ draft, editing, advancedScore, hopError, onText, onFlag }: {
+  draft: MetricsDraft; editing: boolean; advancedScore: boolean; hopError?: string;
   onText: (field: TextField, value: string) => void; onFlag: (field: FlagField, value: boolean) => void;
 }) {
   const scoreEnabled = draft.flags.stft_score_enabled;
-  const numeric = (field: TextField, label: string, disabled = false, title?: string) => <label>{label}
-    <input name={field} type="number" step="any" disabled={disabled} value={draft.text[field]} title={title}
+  const winLength = Number(draft.text.stft_win_length);
+  const hop = Number(draft.text.stft_hop);
+  const numeric = (field: TextField, label: string, disabled = false) => <label>{label}
+    <input name={field} type="number" step="any" disabled={disabled} value={draft.text[field]}
       onChange={event => onText(field, event.target.value)} />
   </label>;
   return <div className="channel-metrics-acoustic">
     <fieldset className="channel-metric-group" disabled={!editing}><legend>STFT 参数</legend>
       <div className="channel-metrics-grid">
-        <Choice label="STFT 点数" name="stft_nfft" value={draft.text.stft_nfft} options={fftSizes} onChange={value => onText('stft_nfft', value)} />
-        {numeric('stft_overlap', 'STFT 重叠率', false, '0.5 表示 50% 重叠')}
+        <Choice label="STFT 窗长（win_length）" name="stft_win_length" value={draft.text.stft_win_length}
+          options={stftWinLengths} onChange={value => onText('stft_win_length', value)} />
+        <ValidatedNumber label="STFT 步长（hop）" name="stft_hop" value={draft.text.stft_hop}
+          min={64} max={winLength} step={1} error={hopError} onChange={value => onText('stft_hop', value)} />
       </div>
+      {!hopError && <p className="channel-metric-hint">
+        重叠率 {((1 - hop / winLength) * 100).toFixed(1)}% · nfft = {winLength} · 帧步进 ≈ {(hop / 48).toFixed(2)} ms（@ 48 kHz）
+      </p>}
       <label className="checkbox-label"><input type="checkbox" name="stft_color_scale_enabled" checked={draft.flags.stft_color_scale_enabled}
         onChange={event => onFlag('stft_color_scale_enabled', event.target.checked)} />固定色阶</label>
       <div className="channel-metrics-grid">
@@ -69,11 +76,12 @@ function StftSettings({ draft, editing, advancedScore, onText, onFlag }: {
   </div>;
 }
 
-function ValidatedNumber({ label, value, error, disabled, min, max, onChange }: {
-  label: string; value: string; error?: string; disabled?: boolean; min?: number; max?: number; onChange: (value: string) => void;
+function ValidatedNumber({ label, name, value, error, disabled, min, max, step = 'any', onChange }: {
+  label: string; name?: string; value: string; error?: string; disabled?: boolean; min?: number; max?: number;
+  step?: number | 'any'; onChange: (value: string) => void;
 }) {
   const errorId = useId();
-  return <label>{label}<input type="number" step="any" value={value} disabled={disabled} min={min} max={max}
+  return <label>{label}<input name={name} type="number" step={step} value={value} disabled={disabled} min={min} max={max}
     className={error ? 'invalid' : undefined} aria-invalid={error ? true : undefined} aria-describedby={error ? errorId : undefined}
     onChange={event => onChange(event.target.value)} />
     {error && <span id={errorId} className="channel-metric-field-error">{error}</span>}
@@ -319,9 +327,10 @@ export function ChannelMetricsDialog({ configId, canEdit, initialChannel, onClos
 
   const channel = selection?.channel;
   const draft = selection?.draft;
-  const changes = channel && draft ? metricsPatch(channel.settings, draft) : null;
+  const changes = channel && draft ? metricsPatch(channel.settings, draft, channel.stft_params_materialized) : null;
   const editing = canEdit && !operation && !review;
-  const canSave = editing && changes?.dirty && !changes.error;
+  const canSave = editing && channel && changes && (changes.dirty || !channel.stft_params_materialized)
+    && !changes.error && !changes.hopError;
   const uncertain = review === 'uncertain' || review === 'checked';
 
   function chooseChannel(value: string) {
@@ -368,7 +377,8 @@ export function ChannelMetricsDialog({ configId, canEdit, initialChannel, onClos
       const outcome = dictionary(reply.value);
       const saved = readMetricChannel(outcome?.channel);
       if (outcome?.config_id !== configId || typeof outcome.changed !== 'boolean' || !saved
-        || saved.channel_index !== channel.channel_index || !confirmsMetricsPatch(saved.settings, changes)) {
+        || saved.channel_index !== channel.channel_index || !confirmsMetricsPatch(saved.settings, changes)
+        || (changes.patch.stft_win_length !== undefined && !saved.stft_params_materialized)) {
         setError('后端未确认声学参数的保存结果。');
         setReview('uncertain');
         return;
@@ -411,7 +421,7 @@ export function ChannelMetricsDialog({ configId, canEdit, initialChannel, onClos
           editing={editing} errors={changes.steadyErrors} onChange={changeSteady} />}
         <AcousticLimits key={channel.channel_index} draft={draft} changes={changes} editing={editing} showLoudness={hasLoudnessSettings(channel.settings)}
           onSteady={changeSteady} onText={changeText} onFlag={changeFlag} />
-        {hasStftSettings(channel.settings) && <StftSettings draft={draft} editing={editing}
+        {hasStftSettings(channel.settings) && <StftSettings draft={draft} editing={editing} hopError={changes.hopError}
           advancedScore={hasHarmonicScoreSettings(channel.settings)}
           onText={changeText} onFlag={changeFlag} />}
         <fieldset className="channel-metric-group" disabled={!editing}><legend>FFT</legend>

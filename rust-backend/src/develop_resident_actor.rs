@@ -1,12 +1,12 @@
 //! A source thread owns CPAL, history, and the windows on one endpoint. It
 //! hands bounded, ordered PCM to independent storage workers.
 
+use crate::develop_live_monitor::WindowMonitor;
 use crate::develop_stream_generation;
 use crossbeam_queue::ArrayQueue;
-use jingchen_backend::audio::{DevelopCursorWindow, RetainedBlock};
+use jingchen_backend::audio::{CaptureFilterPolicy, DevelopCursorWindow, RetainedBlock};
 use jingchen_backend::audio_generation::ActiveAudioGeneration;
 use jingchen_backend::audio_process_lease::WasapiMonitorPermit;
-use jingchen_backend::capture_worker::LiveMonitorSender;
 use jingchen_backend::cpal_input::InputConfig;
 use jingchen_backend::develop_capture_source::{ProjectedBlock, SourceOutcome};
 use jingchen_backend::develop_resident_input::{
@@ -29,7 +29,7 @@ use std::{
 
 type Result<T> = std::result::Result<T, (&'static str, String)>;
 pub(crate) const MAX_RECORDINGS: usize = 6;
-const RESIDENT_BYTES: usize = 256 * 1024 * 1024;
+const RESIDENT_BYTES: usize = 384 * 1024 * 1024;
 const QUEUE_BLOCKS: usize = 256;
 const QUEUE_BYTES: usize = 16 * 1024 * 1024;
 const RETAIN_IDLE: Duration = Duration::from_secs(20);
@@ -158,16 +158,18 @@ struct Admission {
     ticket: ResidentTriggerTicket,
     columns: Vec<u16>,
     frames: u64,
+    filter_policy: CaptureFilterPolicy,
     feed: Arc<Feed>,
-    monitor: Option<LiveMonitorSender>,
+    monitor: Option<WindowMonitor>,
     reply: SyncSender<Result<u64>>,
 }
 
 struct LiveWindow {
     bounds: DevelopCursorWindow,
     columns: Vec<u16>,
+    filter_policy: CaptureFilterPolicy,
     feed: Arc<Feed>,
-    monitor: Option<LiveMonitorSender>,
+    monitor: Option<WindowMonitor>,
     stop: Option<WindowStop>,
     history: Option<AcceptedResidentTicket>,
 }
@@ -535,10 +537,11 @@ impl ResidentSource {
         ticket: ResidentTriggerTicket,
         columns: Vec<u16>,
         frames: u64,
+        filter_policy: CaptureFilterPolicy,
         canceled: Arc<AtomicBool>,
         writer_failed: Arc<AtomicBool>,
     ) -> Result<ResidentWindow> {
-        self.attach_with_monitor(ticket, columns, frames, canceled, writer_failed, None)
+        self.attach_with_monitor(ticket, columns, frames, filter_policy, canceled, writer_failed, None)
     }
 
     pub(crate) fn attach_with_monitor(
@@ -546,9 +549,10 @@ impl ResidentSource {
         ticket: ResidentTriggerTicket,
         columns: Vec<u16>,
         frames: u64,
+        filter_policy: CaptureFilterPolicy,
         canceled: Arc<AtomicBool>,
         writer_failed: Arc<AtomicBool>,
-        monitor: Option<LiveMonitorSender>,
+        monitor: Option<WindowMonitor>,
     ) -> Result<ResidentWindow> {
         let feed = Arc::new(Feed {
             blocks: ArrayQueue::new(QUEUE_BLOCKS),
@@ -568,6 +572,7 @@ impl ResidentSource {
                 ticket,
                 columns,
                 frames,
+                filter_policy,
                 feed: Arc::clone(&feed),
                 monitor,
                 reply,
@@ -942,6 +947,7 @@ fn admit(
             .columns
             .iter()
             .any(|column| *column >= input.channels)
+        || command.monitor.as_ref().is_some_and(|monitor| monitor.source_channel >= input.channels)
     {
         let _ = command.reply.send(Err((
             "CAPTURE_WINDOW_REFUSED",
@@ -1006,7 +1012,7 @@ fn admit(
                     .and_then(|data| {
                         source
                             .history()
-                            .copy_projected_for_recovery(pin, &channels, data)
+                            .copy_projected_for_recovery_with_policy(pin, &channels, command.filter_policy, data)
                             .ok()
                     })
                     .is_some();
@@ -1062,6 +1068,7 @@ fn admit(
     windows.push(LiveWindow {
         bounds,
         columns: command.columns,
+        filter_policy: command.filter_policy,
         feed: command.feed,
         monitor: command.monitor,
         stop: None,
@@ -1085,7 +1092,7 @@ fn stage_seed(
         Err(error) => return Err((format!("历史录音窗口未接纳 ({error:?})"), samples)),
     };
     let ready = handoff
-        .prepare_seed(channels, samples)
+        .prepare_seed_with_policy(channels, command.filter_policy, samples)
         .map_err(|(_, _, samples, error)| (format!("历史录音复制失败 ({error:?})"), samples))?;
     ready
         .try_handoff(|info, _, samples| {
@@ -1111,7 +1118,7 @@ fn fanout(
     staged
         .try_reserve_exact(blocks.len())
         .map_err(|error| error.to_string())?;
-    for (block_idx, block) in blocks.iter().enumerate() {
+    for block in blocks {
         let Some((window_idx, window)) = windows
             .iter()
             .enumerate()
@@ -1148,14 +1155,31 @@ fn fanout(
         samples
             .try_reserve_exact(sample_count)
             .map_err(|error| error.to_string())?;
-        for frame in block.data.chunks_exact(input_channels).take(frame_count) {
-            samples.extend(window.columns.iter().map(|col| frame[usize::from(*col)]));
+        let filtered = if window.filter_policy.highpass_20hz_enabled {
+            block.filtered.ok_or("窗口缺少高通采样")?
+        } else {
+            block.data
+        };
+        let raw_len = frame_count * input_channels;
+        for (raw, filtered) in block.data[..raw_len].chunks_exact(input_channels)
+            .zip(filtered.chunks_exact(input_channels))
+        {
+            samples.extend(window.columns.iter().map(|&col| {
+                let frame = if window.filter_policy.filters_channel(col) { filtered } else { raw };
+                frame[usize::from(col)]
+            }));
         }
+        let monitor_samples = window.monitor.as_ref().map(|monitor| {
+            let source = if window.filter_policy.filters_channel(monitor.source_channel) {
+                filtered
+            } else {
+                block.data
+            };
+            &source[..raw_len]
+        });
         staged.push((
             window_idx,
-            block_idx,
-            block_start,
-            frame_count * input_channels,
+            monitor_samples,
             ProjectedBlock {
                 start_frame: block_start,
                 frames,
@@ -1164,13 +1188,12 @@ fn fanout(
         ));
     }
     let observed_at = Instant::now();
-    for (window_idx, block_idx, block_start, raw_len, block) in staged {
+    for (window_idx, monitor_samples, block) in staged {
         let window = &mut windows[window_idx];
+        let start_frame = block.start_frame;
         push_projected(&window.feed, block)?;
-        if let Some(monitor) = window.monitor.as_mut() {
-            if !monitor.is_stopped() {
-                monitor.publish(block_start, observed_at, &blocks[block_idx].data[..raw_len]);
-            }
+        if let Some((monitor, samples)) = window.monitor.as_mut().zip(monitor_samples) {
+            monitor.sender.publish(start_frame, observed_at, samples);
         }
     }
     Ok(true)
@@ -1212,7 +1235,7 @@ fn end_window(
         .saturating_sub(window.bounds.source_start);
     if outcome == SourceOutcome::Complete {
         if let Some(monitor) = window.monitor {
-            monitor.finish_gracefully();
+            monitor.sender.finish_gracefully();
         }
         window
             .feed
@@ -1326,7 +1349,7 @@ mod tests {
 
         let target = 24_000;
         let window = source
-            .attach(ticket, vec![0], target, canceled, Arc::default())
+            .attach(ticket, vec![0], target, CaptureFilterPolicy::disabled(), canceled, Arc::default())
             .unwrap();
         assert_eq!(window.source_start, start);
         let mut next = start;
@@ -1358,6 +1381,20 @@ mod tests {
         fleet.join();
     }
 
+    fn single_slot_feed() -> Arc<Feed> {
+        Arc::new(Feed {
+            blocks: ArrayQueue::new(1),
+            bytes: AtomicUsize::new(0),
+            durable_frames: AtomicU64::new(0),
+            confirmed_frames: AtomicU64::new(0),
+            ended: OnceLock::new(),
+            reader: thread::current(),
+            canceled: Arc::default(),
+            writer_failed: Arc::default(),
+            abandoned: AtomicBool::new(false),
+        })
+    }
+
     fn window(capture_id: u64, source_start: u64, columns: Vec<u16>) -> LiveWindow {
         LiveWindow {
             bounds: DevelopCursorWindow {
@@ -1368,20 +1405,304 @@ mod tests {
                 source_end: source_start + 100,
             },
             columns,
-            feed: Arc::new(Feed {
-                blocks: ArrayQueue::new(1),
-                bytes: AtomicUsize::new(0),
-                durable_frames: AtomicU64::new(0),
-                confirmed_frames: AtomicU64::new(0),
-                ended: OnceLock::new(),
-                reader: thread::current(),
-                canceled: Arc::default(),
-                writer_failed: Arc::default(),
-                abandoned: AtomicBool::new(false),
-            }),
+            filter_policy: CaptureFilterPolicy::disabled(),
+            feed: single_slot_feed(),
             monitor: None,
             stop: None,
             history: None,
+        }
+    }
+
+    // Fake only the device boundary: the real source still opens, decodes,
+    // filters, publishes its cursor, and writes both resident history planes.
+    fn serve_resident_fixture(
+        listener: std::net::TcpListener,
+        packets: Receiver<Vec<u8>>,
+        rate: u32,
+    ) -> std::io::Result<()> {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::TcpStream;
+
+        fn command(socket: &mut BufReader<TcpStream>) -> std::io::Result<String> {
+            let mut line = String::new();
+            socket.read_line(&mut line)?;
+            Ok(line.trim_end().into())
+        }
+        fn attribute(socket: &mut BufReader<TcpStream>, value: &str) -> std::io::Result<()> {
+            write!(socket.get_mut(), "{}\n{value}\n", value.len())
+        }
+        let accept = || -> std::io::Result<_> {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                match listener.accept() {
+                    Ok((socket, _)) => {
+                        socket.set_nonblocking(false)?;
+                        socket.set_nodelay(true)?;
+                        socket.set_read_timeout(Some(Duration::from_secs(5)))?;
+                        socket.set_write_timeout(Some(Duration::from_secs(5)))?;
+                        return Ok(BufReader::new(socket));
+                    }
+                    Err(error)
+                        if error.kind() == std::io::ErrorKind::WouldBlock
+                            && Instant::now() < deadline => thread::sleep(TICK),
+                    Err(error) => return Err(error),
+                }
+            }
+        };
+        listener.set_nonblocking(true)?;
+        let mut probe = accept()?;
+        for (name, value) in [
+            ("MachineId", "actor-hpf"),
+            ("Model", "VE3668N"),
+            ("DeviceStatus", "Available"),
+            ("INPUT voltage0 InputRange", "1.0"),
+            ("INPUT voltage1 InputRange", "1.0"),
+        ] {
+            assert_eq!(command(&mut probe)?, format!("READ iio:device0 {name}"));
+            attribute(&mut probe, value)?;
+        }
+        assert_eq!(
+            command(&mut probe)?,
+            "READ iio:device0 INPUT voltage2 InputRange"
+        );
+        writeln!(probe.get_mut(), "-2")?;
+
+        let mut control = accept()?;
+        // Five device writes, then three writes and four readbacks per lane.
+        for _ in 0..(5 + 2 * 7) {
+            let line = command(&mut control)?;
+            let mut words = line.split_ascii_whitespace();
+            let verb = words.next().unwrap();
+            let argument = words.last().unwrap();
+            if verb == "WRITE" {
+                let count = argument.parse::<usize>().unwrap();
+                control.read_exact(&mut [0; 32][..count])?;
+                writeln!(control.get_mut(), "{count}")?;
+            } else {
+                assert_eq!(verb, "READ");
+                let value = match argument {
+                    "InputRange" | "AccelSensitivity" | "ScaleMultiplier" => "1.0",
+                    "ScaleDivisor" => "1024",
+                    _ => panic!("unexpected fixture control request: {line}"),
+                };
+                attribute(&mut control, value)?;
+            }
+        }
+        let mut data = accept()?;
+        assert_eq!(command(&mut data)?, "OPEN2 iio:device0 1 00000203 CYCLIC");
+        writeln!(data.get_mut(), "0")?;
+        assert_eq!(command(&mut control)?, "READ iio:device0 SamplingFrequency");
+        attribute(&mut control, &rate.to_string())?;
+        loop {
+            let line = command(&mut data)?;
+            if line == "CLOSE iio:device0" {
+                return writeln!(data.get_mut(), "0");
+            }
+            let requested: usize = line
+                .strip_prefix("READBUF2 iio:device0 ")
+                .unwrap()
+                .parse()
+                .unwrap();
+            match packets.recv_timeout(Duration::from_millis(10)) {
+                Ok(packet) => {
+                    assert!(packet.len() <= requested);
+                    write!(data.get_mut(), "{}\n00000203\n", packet.len())?;
+                    data.get_mut().write_all(&packet)?;
+                }
+                Err(RecvTimeoutError::Timeout) => writeln!(data.get_mut(), "0")?,
+                Err(RecvTimeoutError::Disconnected) => return Ok(()),
+            }
+        }
+    }
+
+    #[test]
+    fn actor_admission_joins_filtered_seeds_to_live_pcm_and_recovers_a_refused_seed() {
+        use jingchen_backend::cpal_input::{DyblueOpenConfig, HostKind};
+        use jingchen_backend::develop_resident_input::ResidentTicketStatus;
+        use jingchen_backend::dsp::{ChannelHighPassBank, CAPTURE_HIGHPASS_CUTOFF_HZ};
+        use jingchen_backend::dyblue_protocol::DyblueEndpoint;
+        use jingchen_backend::pretrigger_ring::RingError;
+        use std::net::TcpListener;
+
+        const RATE: u32 = 8000;
+        const BLOCK: usize = 32;
+        const END: usize = 3 * BLOCK - 7;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = DyblueEndpoint {
+            ip: "127.0.0.1".into(),
+            port: listener.local_addr().unwrap().port(),
+        };
+        let (send_packet, packets) = mpsc::channel();
+        let device = thread::spawn(move || serve_resident_fixture(listener, packets, RATE));
+        let input = InputConfig {
+            host: HostKind::Dyblue,
+            device_id: "dyblue:actor-hpf".into(),
+            sample_rate: RATE,
+            channels: 2,
+            max_callback_frames: BLOCK,
+            queue_capacity: 8,
+            dyblue: Some(DyblueOpenConfig {
+                channels: 2,
+                sample_rate: RATE,
+                channel_ranges_v: vec![1.0; 2],
+                endpoints: vec![endpoint],
+            }),
+        };
+        let memory = ResidentMemory::new(2 * 1024 * 1024);
+        let mut source = DevelopResidentInput::open(
+            &input,
+            1,
+            HistoryLimits {
+                retained_packets: 16,
+                concurrent_windows: MAX_RECORDINGS,
+            },
+            &memory,
+        ).unwrap();
+        source.start().unwrap();
+        let observer = source.cursor_observer();
+        let policy = CaptureFilterPolicy {
+            highpass_20hz_enabled: true,
+            vibration_channel: Some(1),
+        };
+        // The first block evolves the filter before the trigger. Starting a
+        // new filter at the seed boundary would disagree with this reference.
+        let words: Vec<_> = (0..3 * BLOCK as i32)
+            .map(|n| [320 + (37 * n % 400), -400 + 5 * n])
+            .collect();
+        let raw: Vec<_> = words.iter().flatten().map(|&word| word as f32 / 1024.0).collect();
+        let mut filtered = vec![0.0; raw.len()];
+        ChannelHighPassBank::new(2, CAPTURE_HIGHPASS_CUTOFF_HZ, f64::from(RATE)).unwrap()
+            .process_interleaved_masked_into(&raw, &mut filtered, Some(1)).unwrap();
+        let send = |block: usize| {
+            let end = (block + 1) * BLOCK;
+            let payload = words[block * BLOCK..end].iter()
+                .flat_map(|&[acoustic, vibration]| {
+                    [acoustic, vibration, 0].into_iter().flat_map(i32::to_le_bytes)
+                })
+                .collect();
+            send_packet.send(payload).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(1);
+            while !observer.observe().is_ok_and(|ticket| ticket.observation().source_cursor == end as u64) {
+                assert!(Instant::now() < deadline, "fixture packet did not reach the resident source");
+                thread::sleep(TICK);
+            }
+        };
+        send(0);
+        assert_eq!(source.pump(1), Ok(1));
+        let start = BLOCK as u64;
+        let make_admission = |filter_policy| {
+            let (reply, received) = mpsc::sync_channel(1);
+            let feed = single_slot_feed();
+            let command = Admission {
+                ticket: observer.observe().unwrap(),
+                columns: vec![0, 1],
+                frames: END as u64 - start,
+                filter_policy,
+                feed: Arc::clone(&feed),
+                monitor: None,
+                reply,
+            };
+            (command, received, ResidentWindow { source_start: start, feed })
+        };
+        let accepted = [
+            make_admission(policy),
+            make_admission(CaptureFilterPolicy::disabled()),
+        ];
+        let (refusal, refused_reply, refused_window) = make_admission(policy);
+        let refused_ticket = refusal.ticket.clone();
+        send(1);
+        assert_eq!(source.pump(1), Ok(1));
+
+        let mut windows = Vec::new();
+        let mut readers = Vec::new();
+        for (command, reply, reader) in accepted {
+            assert!(matches!(
+                admit(&input, &mut source, &mut windows, command).unwrap(),
+                AdmissionResult::Attached
+            ));
+            assert_eq!(reply.try_recv().unwrap(), Ok(start));
+            let seed = reader.receive(Some(Duration::ZERO)).unwrap();
+            assert_eq!((seed.start_frame, seed.frames), (start, BLOCK as u64));
+            readers.push((reader, seed));
+        }
+        assert_eq!(windows.len(), 2);
+        send(2);
+        assert_eq!(source.pump_to(1, |blocks| fanout(blocks, &mut windows)), Ok(1));
+        for ((window, (reader, seed)), reference) in windows.iter().zip(readers).zip([&filtered, &raw]) {
+            let live = reader.receive(Some(Duration::ZERO)).unwrap();
+            assert_eq!((live.start_frame, live.frames), (2 * start, END as u64 - 2 * start));
+            let joined: Vec<_> = seed.samples.iter().chain(live.samples.iter()).copied().collect();
+            assert_eq!(joined, reference[2 * BLOCK..2 * END]);
+            assert!(window_complete(&mut source, window).unwrap());
+            let pin = window.history.as_ref().unwrap().history.pin();
+            assert_eq!(source.history().pin_range(pin), Ok(start..2 * start));
+            assert_eq!(
+                source.history().acknowledge_transfer(pin, TransferAcknowledgement::WriterQueueAccepted),
+                Ok(true)
+            );
+            assert_eq!(source.history().pin_range(pin), Err(RingError::InvalidPin));
+        }
+
+        // A full writer queue refuses inside stage_seed's handoff, after the
+        // pin's copy is prepared. The actor must recover through that same pin.
+        push_projected(&refusal.feed, ProjectedBlock {
+            start_frame: 0,
+            frames: 1,
+            samples: Arc::from([0.0, 0.0]),
+        }).unwrap();
+        let Err((code, detail)) = admit(&input, &mut source, &mut windows, refusal) else {
+            panic!("the prepared seed must hit the full queue");
+        };
+        assert_eq!(code, "CAPTURE_SOURCE_FAULT");
+        assert!(detail.contains("已预留的录音队列未接纳采样"), "{detail}");
+        assert_eq!(refused_ticket.status(), ResidentTicketStatus::Available);
+        assert_eq!(windows.len(), 2);
+        assert_eq!(
+            refused_reply.try_recv().unwrap(),
+            Ok(start),
+            "prepared seed must remain recoverable"
+        );
+        let ended = refused_window.result().expect("actor must publish a recovery outcome");
+        assert_eq!(ended.outcome, SourceOutcome::Failed(detail));
+        assert_eq!(ended.accepted_frames, END as u64 - start);
+        let history = ended.history.expect("prepared pin should provide the full recovery seed");
+        assert_eq!((history.start_frame, history.frames), (start, END as u64 - start));
+        assert_eq!(history.samples.as_ref(), &filtered[2 * BLOCK..2 * END]);
+
+        assert!(source.stop(Duration::from_secs(2)).clean());
+        device.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn shared_packet_allows_independent_window_policies_and_physical_monitor_channels() {
+        use jingchen_backend::capture_worker::live_monitor_channel_with_options;
+        let mut windows = [window(1, 0, vec![0, 1]), window(2, 0, vec![0, 1]), window(3, 0, vec![1])];
+        let policy = CaptureFilterPolicy { highpass_20hz_enabled: true, vibration_channel: Some(1) };
+        windows[0].filter_policy = policy;
+        windows[2].filter_policy = policy;
+        let mut receivers: Vec<_> = windows.iter_mut().zip([1, 0, 0]).map(|(window, ch)| {
+            let (sender, receiver, _) = live_monitor_channel_with_options(8000, 2, usize::from(ch), 0.0, 100, 10, 0).unwrap();
+            window.monitor = Some(WindowMonitor { sender, source_channel: ch });
+            receiver
+        }).collect();
+        let raw = [0.5, -0.25, 0.625, -0.375].repeat(40);
+        let filtered = [0.125, 0.0, 0.25, 0.125].repeat(40);
+        let blocks = [1, 2, 3].map(|capture_id| RetainedBlock { capture_id, sample_start: 0, sample_end: 80,
+            data: &raw, filtered: Some(&filtered) });
+        push_projected(&windows[2].feed, ProjectedBlock { start_frame: 0, frames: 1, samples: Arc::from([0.0]) }).unwrap();
+        assert_eq!(fanout(&blocks, &mut windows), Ok(false));
+        assert!(windows[..2].iter().all(|window| window.feed.blocks.is_empty()));
+        let previously_queued = ResidentWindow { source_start: 0, feed: Arc::clone(&windows[2].feed) };
+        assert_eq!(previously_queued.receive(None).unwrap().samples.as_ref(), &[0.0]);
+        assert_eq!(fanout(&blocks, &mut windows), Ok(true));
+        let expected_blocks = [[0.125, -0.25, 0.25, -0.375].repeat(40), raw, [-0.25, -0.375].repeat(40)];
+        for (window, expected) in windows.iter().zip(expected_blocks) {
+            assert_eq!(window.feed.blocks.pop().unwrap().samples.as_ref(), expected);
+        }
+        for (receiver, expected) in receivers.iter_mut().zip([[-0.25, -0.375], [0.5, 0.625], [0.125, 0.25]]) {
+            let mut actual = [0.; 2];
+            assert_eq!(receiver.fill(&mut actual, 1), 2);
+            assert_eq!(actual, expected);
         }
     }
 
@@ -1398,7 +1719,7 @@ mod tests {
             tx.publish(0, Instant::now(), &[0.25; 128]);
             let mut window = window(1, 0, vec![0]);
             let writer = Arc::clone(&window.feed);
-            window.monitor = Some(tx);
+            window.monitor = Some(WindowMonitor { sender: tx, source_channel: 0 });
             let complete = outcome == SourceOutcome::Complete;
             end_window(window, outcome, 100, None);
             assert!(writer.ended.get().is_some());
@@ -1471,6 +1792,7 @@ mod tests {
             sample_start: 0,
             sample_end: 1,
             data: &[7.0, 8.0],
+            filtered: None,
         };
         assert_eq!(fanout(&[initial], &mut windows), Ok(true));
         windows[0].feed.writer_failed.store(true, Ordering::Release);
@@ -1490,12 +1812,14 @@ mod tests {
                 sample_start: 0,
                 sample_end: 4,
                 data: &frames,
+                filtered: None,
             },
             RetainedBlock {
                 capture_id: 1,
                 sample_start: 3,
                 sample_end: 7,
                 data: &frames,
+                filtered: None,
             },
         ];
         assert_eq!(fanout(&blocks, &mut windows), Ok(false));

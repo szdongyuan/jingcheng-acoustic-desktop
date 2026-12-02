@@ -24,7 +24,7 @@ use std::mem::size_of;
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::audio::{frames_for_duration, SESSION_WARMUP_SECONDS};
+use crate::audio::{frames_for_duration, CaptureFilterPolicy, SESSION_WARMUP_SECONDS};
 use crate::candidate_coverage::{CandidateCoverage, DevelopCandidateCoverage};
 use crate::pretrigger_alignment::{retained_candidates, CandidateError};
 use crate::qpc_alignment::{
@@ -311,6 +311,7 @@ pub struct PretriggerRing {
     channels: usize,
     capacity_frames: usize,
     samples: Box<[f32]>,
+    filtered: Option<Box<[f32]>>,
     channel_marks: Box<[u8]>,
     packets: Box<[Packet]>,
     packet_head: usize,
@@ -323,7 +324,7 @@ pub struct PretriggerRing {
 }
 
 impl PretriggerRing {
-    /// Requested layout bytes for the four preallocated boxed slices, before
+    /// Requested layout bytes for a raw-only ring's preallocated slices, before
     /// allocation. This includes samples, channel marks, packet descriptors
     /// and all protection slots, but excludes allocator rounding/metadata,
     /// input queues, writer state and other sources' allocations. A production
@@ -334,12 +335,32 @@ impl PretriggerRing {
         max_packets: usize,
         max_pins: usize,
     ) -> Result<usize, RingError> {
+        Self::required_plane_bytes(channels, capacity_frames, max_packets, max_pins, false)
+    }
+
+    pub fn required_dual_allocation_bytes(
+        channels: u16,
+        capacity_frames: usize,
+        max_packets: usize,
+        max_pins: usize,
+    ) -> Result<usize, RingError> {
+        Self::required_plane_bytes(channels, capacity_frames, max_packets, max_pins, true)
+    }
+
+    fn required_plane_bytes(
+        channels: u16,
+        capacity_frames: usize,
+        max_packets: usize,
+        max_pins: usize,
+        dual: bool,
+    ) -> Result<usize, RingError> {
         if channels == 0 || capacity_frames == 0 || max_packets == 0 || max_pins == 0 {
             return Err(RingError::InvalidConfiguration);
         }
         let channels = usize::from(channels);
         let sample_count = capacity_frames
             .checked_mul(channels)
+            .and_then(|samples| samples.checked_mul(1 + usize::from(dual)))
             .ok_or(RingError::MemoryLimit)?;
         let bytes = accounted_allocation_bytes(sample_count, channels, max_packets, max_pins)
             .ok_or(RingError::MemoryLimit)?;
@@ -347,6 +368,19 @@ impl PretriggerRing {
             return Err(RingError::MemoryLimit);
         }
         Ok(bytes)
+    }
+
+    pub fn new_dual(
+        generation: u64,
+        sample_rate: u32,
+        channels: u16,
+        capacity_frames: usize,
+        max_packets: usize,
+        max_pins: usize,
+        memory_limit_bytes: usize,
+    ) -> Result<Self, RingError> {
+        Self::new_with_planes(generation, sample_rate, channels, capacity_frames, max_packets,
+            max_pins, memory_limit_bytes, true)
     }
 
     pub fn new(
@@ -358,29 +392,37 @@ impl PretriggerRing {
         max_pins: usize,
         memory_limit_bytes: usize,
     ) -> Result<Self, RingError> {
-        if generation == 0
-            || sample_rate == 0
-            || channels == 0
-            || capacity_frames == 0
-            || max_packets == 0
-            || max_pins == 0
-        {
+        Self::new_with_planes(generation, sample_rate, channels, capacity_frames, max_packets,
+            max_pins, memory_limit_bytes, false)
+    }
+
+    fn new_with_planes(
+        generation: u64,
+        sample_rate: u32,
+        channels: u16,
+        capacity_frames: usize,
+        max_packets: usize,
+        max_pins: usize,
+        memory_limit_bytes: usize,
+        dual: bool,
+    ) -> Result<Self, RingError> {
+        if generation == 0 || sample_rate == 0 {
             return Err(RingError::InvalidConfiguration);
         }
-        let bytes =
-            Self::required_allocation_bytes(channels, capacity_frames, max_packets, max_pins)?;
-        let channels = usize::from(channels);
-        let sample_count = capacity_frames
-            .checked_mul(channels)
-            .ok_or(RingError::MemoryLimit)?;
+        let bytes = Self::required_plane_bytes(channels, capacity_frames, max_packets, max_pins, dual)?;
         if bytes > memory_limit_bytes {
             return Err(RingError::MemoryLimit);
         }
-        let mut samples = Vec::new();
-        samples
-            .try_reserve_exact(sample_count)
-            .map_err(|_| RingError::AllocationFailed)?;
-        samples.resize(sample_count, 0.0);
+        let channels = usize::from(channels);
+        let sample_count = capacity_frames * channels;
+        let allocate_plane = || {
+            let mut samples = Vec::new();
+            samples.try_reserve_exact(sample_count).map_err(|_| RingError::AllocationFailed)?;
+            samples.resize(sample_count, 0.0);
+            Ok(samples.into_boxed_slice())
+        };
+        let samples = allocate_plane()?;
+        let filtered = dual.then(allocate_plane).transpose()?;
         let mut packets = Vec::new();
         packets
             .try_reserve_exact(max_packets)
@@ -402,7 +444,8 @@ impl PretriggerRing {
             sample_rate,
             channels,
             capacity_frames,
-            samples: samples.into_boxed_slice(),
+            samples,
+            filtered,
             channel_marks: channel_marks.into_boxed_slice(),
             packets: packets.into_boxed_slice(),
             packet_head: 0,
@@ -435,7 +478,7 @@ impl PretriggerRing {
     /// headers and rounding are separate. No input or protection is changed.
     pub fn allocated_bytes(&self) -> Result<usize, RingError> {
         accounted_allocation_bytes(
-            self.samples.len(),
+            self.samples.len() + self.filtered.as_ref().map_or(0, |plane| plane.len()),
             self.channel_marks.len(),
             self.packets.len(),
             self.pins.len(),
@@ -448,6 +491,18 @@ impl PretriggerRing {
         Err(RingError::Faulted(fault))
     }
 
+    /// Append parallel views of the same packet under one eviction decision.
+    pub fn push_dual(
+        &mut self,
+        generation: u64,
+        sample_start: u64,
+        raw: &[f32],
+        filtered: &[f32],
+        wasapi_qpc: Option<RawPacketQpc>,
+    ) -> Result<(), RingError> {
+        self.push_planes(generation, sample_start, raw, Some(filtered), wasapi_qpc)
+    }
+
     /// Append exactly one complete, interleaved input packet. An overflow or
     /// discontinuity latches a fault, while already-pinned history remains
     /// readable for recovery. Stale-generation blocks are never joined.
@@ -458,13 +513,28 @@ impl PretriggerRing {
         interleaved: &[f32],
         wasapi_qpc: Option<RawPacketQpc>,
     ) -> Result<(), RingError> {
+        self.push_planes(generation, sample_start, interleaved, None, wasapi_qpc)
+    }
+
+    fn push_planes(
+        &mut self,
+        generation: u64,
+        sample_start: u64,
+        interleaved: &[f32],
+        filtered: Option<&[f32]>,
+        wasapi_qpc: Option<RawPacketQpc>,
+    ) -> Result<(), RingError> {
         if generation != self.generation {
             return Err(RingError::GenerationMismatch);
         }
         if let Some(fault) = self.fault {
             return Err(RingError::Faulted(fault));
         }
-        if interleaved.is_empty() || interleaved.len() % self.channels != 0 {
+        if interleaved.is_empty()
+            || interleaved.len() % self.channels != 0
+            || filtered.is_some() != self.filtered.is_some()
+            || filtered.is_some_and(|samples| samples.len() != interleaved.len())
+        {
             return self.fail(RingFault::InvalidBlock);
         }
         let frames = interleaved.len() / self.channels;
@@ -524,9 +594,14 @@ impl PretriggerRing {
         let first_frames = frames.min(self.capacity_frames - slot);
         let first_samples = first_frames * self.channels;
         let index = slot * self.channels;
-        self.samples[index..index + first_samples].copy_from_slice(&interleaved[..first_samples]);
-        self.samples[..interleaved.len() - first_samples]
-            .copy_from_slice(&interleaved[first_samples..]);
+        let write = |plane: &mut [f32], packet: &[f32]| {
+            plane[index..index + first_samples].copy_from_slice(&packet[..first_samples]);
+            plane[..packet.len() - first_samples].copy_from_slice(&packet[first_samples..]);
+        };
+        write(&mut self.samples, interleaved);
+        if let Some((plane, packet)) = self.filtered.as_deref_mut().zip(filtered) {
+            write(plane, packet);
+        }
         self.packet_head = (self.packet_head + discard) % self.packets.len();
         self.packet_len -= discard;
         let tail = (self.packet_head + self.packet_len) % self.packets.len();
@@ -1393,11 +1468,21 @@ impl PretriggerRing {
         channels: &[usize],
         output: &mut [f32],
     ) -> Result<(), RingError> {
+        self.copy_projected_with_policy(id, channels, CaptureFilterPolicy::disabled(), output)
+    }
+
+    pub fn copy_projected_with_policy(
+        &mut self,
+        id: PinId,
+        channels: &[usize],
+        policy: CaptureFilterPolicy,
+        output: &mut [f32],
+    ) -> Result<(), RingError> {
         let pin = self.get_pin(id)?;
         if pin.copied {
             return Err(RingError::CopyAlreadyPrepared);
         }
-        self.copy_projected_samples(pin, channels, output)?;
+        self.copy_projected_samples(pin, channels, policy, output)?;
         self.pin_mut(id)?.copied = true;
         Ok(())
     }
@@ -1412,14 +1497,25 @@ impl PretriggerRing {
         channels: &[usize],
         output: &mut [f32],
     ) -> Result<(), RingError> {
+        self.copy_projected_for_recovery_with_policy(id, channels, CaptureFilterPolicy::disabled(), output)
+    }
+
+    pub fn copy_projected_for_recovery_with_policy(
+        &mut self,
+        id: PinId,
+        channels: &[usize],
+        policy: CaptureFilterPolicy,
+        output: &mut [f32],
+    ) -> Result<(), RingError> {
         let pin = self.get_pin(id)?;
-        self.copy_projected_samples(pin, channels, output)
+        self.copy_projected_samples(pin, channels, policy, output)
     }
 
     fn copy_projected_samples(
         &mut self,
         pin: Pin,
         channels: &[usize],
+        policy: CaptureFilterPolicy,
         output: &mut [f32],
     ) -> Result<(), RingError> {
         if channels.is_empty() {
@@ -1441,14 +1537,23 @@ impl PretriggerRing {
             if *mark != 0 {
                 return Err(RingError::InvalidOutput);
             }
-            *mark = 1;
+            let uses_filter = policy.filters_channel(channel as u16);
+            if uses_filter && self.filtered.is_none() {
+                return Err(RingError::InvalidOutput);
+            }
+            *mark = if uses_filter { 2 } else { 1 };
         }
         let start_slot = (pin.start % self.capacity_frames as u64) as usize;
+        // If no filtered plane exists, no validated channel can select it.
+        let filtered = self.filtered.as_deref().unwrap_or(&self.samples);
         for (frame_index, target) in output.chunks_exact_mut(channels.len()).enumerate() {
-            let slot = (start_slot + frame_index) % self.capacity_frames;
-            let source = &self.samples[slot * self.channels..(slot + 1) * self.channels];
+            let start = ((start_slot + frame_index) % self.capacity_frames) * self.channels;
             for (value, &channel) in target.iter_mut().zip(channels) {
-                *value = source[channel];
+                *value = if self.channel_marks[channel] == 2 {
+                    filtered[start + channel]
+                } else {
+                    self.samples[start + channel]
+                };
             }
         }
         Ok(())
@@ -1760,6 +1865,29 @@ mod tests {
             ring.acknowledge_transfer(pin, TransferAcknowledgement::WriterQueueAccepted),
             Ok(true)
         );
+    }
+
+    #[test]
+    fn dual_planes_share_wrapping_pin_eviction_and_acknowledgement() {
+        let policy = CaptureFilterPolicy { highpass_20hz_enabled: true, vibration_channel: Some(1) };
+        let mut ring = PretriggerRing::new_dual(7, 48_000, 2, 3, 4, 1, 4096).unwrap();
+        ring.push_dual(7, 2, &[1., 2., 3., 4.], &[11., 12., 13., 14.], None).unwrap();
+        let pin = ring.pin(7, 2..4).unwrap();
+        assert_eq!(ring.push_dual(7, 4, &[5., 6., 7., 8.], &[15., 16., 17., 18.], None),
+            Err(RingError::Faulted(RingFault::ProtectedHistory)));
+        assert_eq!(ring.retained_range(), Some(2..4));
+        let mut out = [0.; 4];
+        ring.copy_projected_for_recovery_with_policy(pin, &[1, 0], policy, &mut out).unwrap();
+        assert_eq!(out, [2., 11., 4., 13.]);
+        assert_eq!(ring.acknowledge_transfer(pin, TransferAcknowledgement::WriterQueueAccepted), Err(RingError::CopyIncomplete));
+        ring.copy_projected_with_policy(pin, &[0, 1], policy, &mut out).unwrap();
+        assert_eq!(out, [11., 2., 13., 4.]);
+        assert_eq!(ring.copy_projected_with_policy(pin, &[0, 1], policy, &mut out), Err(RingError::CopyAlreadyPrepared));
+        ring.copy_projected_for_recovery_with_policy(pin, &[0, 1], policy, &mut out).unwrap();
+        assert_eq!(out, [11., 2., 13., 4.]);
+        ring.copy_projected_for_recovery(pin, &[0, 1], &mut out).unwrap();
+        assert_eq!(out, [1., 2., 3., 4.]);
+        assert_eq!(ring.acknowledge_transfer(pin, TransferAcknowledgement::WriterQueueAccepted), Ok(true));
     }
 
     #[test]

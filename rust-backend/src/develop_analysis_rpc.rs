@@ -771,6 +771,7 @@ fn run_analysis(
             failure,
         )
     };
+    let options = jingchen_backend::record_analysis::AnalysisOptions { include_display_stft: false };
     let computation =
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<Option<_>> {
             let can_decide_segmentation = jingchen_backend::record_analysis::has_steady_segment_candidate(&envelope["config"]);
@@ -801,6 +802,7 @@ fn run_analysis(
                         revision,
                         goldens.as_mut(),
                         uses_ai,
+                        options,
                         &canceled,
                     )?;
                     let missing_golden_error = missing_golden_error.or_else(|| {
@@ -864,9 +866,9 @@ fn run_analysis(
             let decoded = source
                 .with_verified_pcm(&canceled, |mut pcm| {
                     if let Some(goldens) = &mut goldens {
-                        frozen.analyze_verified_pcm_with_goldens(&mut pcm, goldens, canceled)
+                        frozen.analyze_verified_pcm_with_goldens_options(&mut pcm, goldens, options, canceled)
                     } else {
-                        frozen.analyze_verified_pcm(&mut pcm, canceled)
+                        frozen.analyze_verified_pcm_options(&mut pcm, options, canceled)
                     }
                 })?
                 .map_err(worker_error)?;
@@ -1127,6 +1129,52 @@ mod tests {
             attempt_id: ATTEMPT.into(),
             control: control(phase),
             worker,
+        }
+    }
+
+    #[test]
+    fn initial_captured_and_imported_analysis_commit_without_display_stft() {
+        use crate::develop_historical_stft::tests as fixtures;
+        use rusqlite::Connection;
+        for captured in [true, false] {
+            let f = fixtures::fixture_for_initial_analysis(captured);
+            let resources = Arc::new(RuntimeResources::default());
+            let gate = Arc::new(Mutex::new(DeviceWriteGate::new().unwrap()));
+            let mut jobs = AnalysisJobs::default();
+            let request = json!({"run_id":fixtures::RUN,"audio_id":fixtures::AUDIO});
+            jobs.start(AnalysisInputPaths {configuration: &f.db, runs: &f.db}, &request, 0,
+                gate, &resources, if captured {AnalysisMode::Manual} else {AnalysisMode::Imported}).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !jobs.finished() {
+                assert!(Instant::now() < deadline);
+                thread::sleep(Duration::from_millis(10));
+            }
+            let status = jobs.status_for_run(0, &request["run_id"], &request["audio_id"]).unwrap();
+            assert_eq!(status["phase"], "succeeded", "{status}");
+            assert_eq!(status["judgment"], "PASS");
+            let db = Connection::open(&f.db).unwrap();
+            let (attempt, judgment, payload): (String, String, String) = db.query_row(
+                "SELECT attempt_id,judgment,result_payload_json FROM analysis_attempt WHERE state='SUCCEEDED'",
+                [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            ).unwrap();
+            let saved = crate::develop_run_judgment::read_saved_result::<Value>(
+                &f.db, &payload, &attempt, &judgment, 12 * 1024 * 1024, &|| false,
+            ).unwrap().result;
+            let charts = saved["chart_payload"].as_object().unwrap();
+            assert_eq!(charts.len(), 2);
+            assert!(charts.values().all(|chart| chart.get("stft").is_none()));
+            let sound = &charts[if captured {"3"} else {"0"}];
+            assert!(sound["stft_score"]["summary_score"].is_number(), "{sound}");
+            assert!(sound["spl"]["leq_db"].is_number());
+            assert!(sound["loudness"]["average"].is_number());
+            assert_eq!(sound["spl"]["steady_status"], "disabled");
+            assert_eq!(sound["loudness"]["steady_status"], "disabled");
+            if captured {
+                for chart in charts.values() {
+                    assert_eq!(chart["current_trace"]["times_sec"], json!([1.516]));
+                }
+            }
+            jobs.shutdown();
         }
     }
 
