@@ -23,7 +23,7 @@ const METRICS = [
 ];
 const OFFSETS = {
   start_signal_offset: '0.0', res_testing_signal_offset: '0.1', res_finish_signal_offset: '0.2', res_result_offset: '0.3',
-  rotation_speed_offset: '2.0', sn_code_offset: '4.0', product_model_offset: '32.0', res_error_code_offset: '72.0',
+  rotation_speed_offset: '2.0', sn_code_offset: '6.0', product_model_offset: '32.0', res_error_code_offset: '72.0',
   res_sn_code_offset: '84.0', current_value_offset: '136.0', res_product_model_offset: '192.0',
   ...Object.fromEntries([...METRICS.map(([, key, byte]) => [key, byte]), ...LIMITS].map(([key, byte]) => [key, `${byte}.0`])),
 };
@@ -36,13 +36,13 @@ function testOrder(index, round) {
   const station = index === 0 ? 'A' : 'B';
   const sequence = String(round).padStart(2, '0');
   return { sn: `PLC-${station}-${sequence}`, model: `MOTOR-${station}-${sequence}`,
-    rotation_speed: index === 0 ? 1234 + round : -2345 - round, current: (index === 0 ? 1.25 : 2.5) + round / 16 };
+    rotation_speed: index === 0 ? 1234.5 + round : -2345.25 - round, current: (index === 0 ? 1.25 : 2.5) + round / 16 };
 }
 
 function seedCycle(station, cycle) {
   const { sn, model, rotation_speed: speed, current } = cycle.order;
-  station.memory.writeInt16BE(speed, 2);
-  station.setText(4, 15, sn);
+  station.memory.writeFloatBE(speed, 2);
+  station.setText(6, 15, sn);
   station.setText(32, 36, model);
   station.memory.writeInt16BE(123, 72);
   station.setText(84, 15, 'WAITING');
@@ -54,7 +54,8 @@ function seedCycle(station, cycle) {
 
 function captureResult(station, cycle, view) {
   const { sn, model, current, ...workorder } = cycle.order;
-  assert.deepEqual(view.workorder, { sn, model, ...workorder }, `${sn} changed station work order`);
+  assert.deepEqual(view.workorder, { sn, model, ...workorder,
+    torque: null, torque_source: null, torque_status: null }, `${sn} changed station work order`);
   const pass = station.bit(3);
   assert.deepEqual(station.writes.slice(cycle.writeStart), [
     { kind: 'bit', address: 1, value: true }, { kind: 'bit', address: 0, value: false },

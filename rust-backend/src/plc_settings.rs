@@ -1092,6 +1092,8 @@ mod tests {
         };
         let mut cases = vec![
             ("rotation_speed_offset", "119.0"),
+            ("rotation_speed_offset", "118.0"),
+            ("rotation_speed_offset", "117.0"),
             ("res_testing_signal_offset", "123.7"),
             ("sn_code_offset", "106.0"),
             ("product_model_offset", "84.0"),
@@ -1234,20 +1236,23 @@ mod tests {
             saved["profile"]["offsets"]["res_testing_signal_offset"],
             "0.1"
         );
-        let mut overlap = view(&saved);
-        overlap
-            .offsets
-            .insert("res_testing_signal_offset".into(), Some("0.0".into()));
-        assert_eq!(
-            save(&mut conn, Some((plc_id, token(&saved))), overlap)
-                .unwrap_err()
-                .0,
-            "INVALID_ARGUMENT"
-        );
-        assert_eq!(
-            status(&conn, plc_id).unwrap()["revision"],
-            saved["revision"]
-        );
+        for (address, field) in [
+            ("0.0", "start_signal_offset"),
+            ("24.0", "rotation_speed_offset"),
+            ("25.0", "rotation_speed_offset"),
+        ] {
+            let mut overlap = view(&saved);
+            overlap
+                .offsets
+                .insert("res_testing_signal_offset".into(), Some(address.into()));
+            let error = save(&mut conn, Some((plc_id, token(&saved))), overlap).unwrap_err();
+            assert_eq!(error.0, "INVALID_ARGUMENT");
+            assert!(
+                error.1.contains(field) && error.1.contains("重叠"),
+                "{error:?}"
+            );
+            assert_eq!(status(&conn, plc_id).unwrap(), saved);
+        }
     }
 
     #[test]

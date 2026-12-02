@@ -58,7 +58,7 @@ enum Kind {
 }
 
 const DEVELOP_OFFSETS: &[(Field, &str, Kind)] = &[
-    (Field::Speed, "rotation_speed_offset", Kind::Int16),
+    (Field::Speed, "rotation_speed_offset", Kind::Real),
     (Field::Testing, "res_testing_signal_offset", Kind::Bit),
 ];
 

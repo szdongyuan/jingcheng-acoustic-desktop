@@ -1210,9 +1210,9 @@ mod tests {
             assert_eq!((audio.frame_count, audio.sample_rate_hz), (target, 48_000));
             let config: Value = serde_json::from_str(audio.frozen_inputs().0).unwrap();
             let expected = if index == 0 {
-                ("PLC-A", "MOTOR-A", 1234)
+                ("PLC-A", "MOTOR-A", 1234.5)
             } else {
-                ("PLC-B", "MOTOR-B", -2345)
+                ("PLC-B", "MOTOR-B", -2345.25)
             };
             assert_eq!(config["workorder"]["sn"], expected.0);
             assert_eq!(config["workorder"]["model"], expected.1);
@@ -1661,7 +1661,13 @@ mod tests {
         let gate = Arc::new(Mutex::new(gate));
         let mut analysis = AnalysisJobs::default();
 
-        for cycle in 1..=3 {
+        for (index, (speed, expected_json)) in
+            [(1500.0_f32, "1500.0"), (1500.5, "1500.5"), (-0.0, "0.0")]
+                .into_iter()
+                .enumerate()
+        {
+            let cycle = index as u64 + 1;
+            io.write_bytes(7, 90, &speed.to_be_bytes()).unwrap();
             // The simulator raises Start but never clears Finish after cycle 1.
             io.write_bit(7, 0, 2, true).unwrap();
             let start = reader.poll_start(&mut io, &audio, &clock).unwrap();
@@ -1672,6 +1678,10 @@ mod tests {
             reader.tracker_mut().submit(trigger.id, |_| Submission::Submitted).unwrap();
             let order = read_trigger_workorder(&mut reader, &mut io, &plan, trigger.id).unwrap();
             let station = Arc::new(plan.with_workorder(&reader, &start, &order, generation).unwrap());
+            assert_eq!(
+                station.capture.config_snapshot["workorder"]["rotation_speed"].to_string(),
+                expected_json,
+            );
             let run_id = new_uuid().unwrap();
             let (mut writer, checkpoint) = plc_capture_fixture(data.path(), &station, run_id.clone(), cycle * 48_000);
             reader.tracker_mut().resolve(trigger.id, Resolution::Accepted).unwrap();

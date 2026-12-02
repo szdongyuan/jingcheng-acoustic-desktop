@@ -975,6 +975,8 @@ mod tests {
         for (offset, field) in [
             ("0", "start_signal_offset"),
             ("21", "rotation_speed_offset"),
+            ("22", "rotation_speed_offset"),
+            ("23", "rotation_speed_offset"),
             ("29", "res_score_offset"),
             ("70", "sn_code_offset"),
             ("90", "product_model_offset"),

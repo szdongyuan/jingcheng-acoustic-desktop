@@ -58,7 +58,7 @@ impl FrozenPlcInput {
         (self.start.byte, self.start.bit)
     }
 
-    /// SN STRING, model STRING and signed INT16 speed offsets respectively.
+    /// SN STRING, model STRING and REAL speed offsets respectively.
     pub(crate) fn workorder_offsets(&self) -> (Option<u32>, Option<u32>, Option<u32>) {
         (self.sn, self.model, self.speed)
     }
@@ -191,7 +191,7 @@ impl FrozenPlcInput {
                 .ok_or("PLC 开始位地址为空或无效")?;
             let sn = optional_offset(row, "sn_code_offset", SN_BYTES + 2)?;
             let model = optional_offset(row, "product_model_offset", MODEL_BYTES + 2)?;
-            let speed = optional_offset(row, "rotation_speed_offset", 2)?;
+            let speed = optional_offset(row, "rotation_speed_offset", 4)?;
             if rows.next().map_err(db_error)?.is_some() {
                 return Err("PLC 地址映射重复".into());
             }
@@ -306,7 +306,7 @@ pub(crate) struct ObservedWorkorder {
     /// None means no offset was configured; Some("") is a configured empty value.
     pub(crate) sn: Option<String>,
     pub(crate) model: Option<String>,
-    pub(crate) rotation_speed: Option<i16>,
+    pub(crate) rotation_speed: Option<f32>,
     pub(crate) torque: Option<f32>,
     pub(crate) torque_source: Option<String>,
     pub(crate) torque_status: Option<String>,
@@ -319,7 +319,7 @@ impl PartialEq for ObservedWorkorder {
             && self.plc_id == other.plc_id
             && self.sn == other.sn
             && self.model == other.model
-            && self.rotation_speed == other.rotation_speed
+            && self.rotation_speed.map(f32::to_bits) == other.rotation_speed.map(f32::to_bits)
             && self.torque.map(f32::to_bits) == other.torque.map(f32::to_bits)
             && self.torque_source == other.torque_source
             && self.torque_status == other.torque_status
@@ -448,8 +448,12 @@ impl TriggerReader {
             let rotation_speed = match self.plan.speed {
                 None => None,
                 Some(offset) => {
-                    let data = read_exact(io, self.plan.db, offset, 2, "转速")?;
-                    Some(i16::from_be_bytes([data[0], data[1]]))
+                    let data = read_exact(io, self.plan.db, offset, 4, "转速")?;
+                    let value = f32::from_be_bytes([data[0], data[1], data[2], data[3]]);
+                    if !value.is_finite() {
+                        return Err("PLC 转速数值无效".into());
+                    }
+                    Some(if value == 0.0 { 0.0 } else { value })
                 }
             };
             let observed_torque = crate::develop_torque::resolve_torque(
@@ -651,15 +655,8 @@ mod tests {
         )
         .unwrap();
         assert!(FrozenPlcInput::load(&conn, 1, None).is_err());
-        conn.execute("UPDATE plc_field_offset_table SET start_signal_offset='1.0',rotation_speed_offset='2097151' WHERE plc_id=12", []).unwrap();
-        assert!(FrozenPlcInput::load(&conn, 1, None).is_err());
         conn.execute(
-            "UPDATE plc_field_offset_table SET rotation_speed_offset=NULL WHERE plc_id=12",
-            [],
-        )
-        .unwrap();
-        conn.execute(
-            "UPDATE plc_field_offset_table SET sn_code_offset='4.1' WHERE plc_id=12",
+            "UPDATE plc_field_offset_table SET start_signal_offset='1.0',sn_code_offset='4.1' WHERE plc_id=12",
             [],
         )
         .unwrap();
@@ -675,6 +672,27 @@ mod tests {
         )
         .unwrap();
         assert!(FrozenPlcInput::load(&conn, 1, None).is_err());
+    }
+
+    #[test]
+    fn speed_offset_must_fit_four_bytes() {
+        let conn = fixture();
+        for offset in 2_097_148..=2_097_151 {
+            conn.execute(
+                "UPDATE plc_field_offset_table SET rotation_speed_offset=?1 WHERE plc_id=12",
+                [format!("{offset}.0")],
+            )
+            .unwrap();
+            let plan = FrozenPlcInput::load(&conn, 2, None);
+            if offset == 2_097_148 {
+                assert_eq!(plan.unwrap().speed, Some(offset));
+            } else {
+                assert!(
+                    plan.unwrap_err().contains("rotation_speed_offset"),
+                    "{offset}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -722,7 +740,7 @@ mod tests {
         io.bytes[40] = 36;
         io.bytes[41] = 4;
         io.bytes[42..46].copy_from_slice(b"M-01");
-        io.bytes[90..92].copy_from_slice(&(-321_i16).to_be_bytes());
+        io.bytes[90..94].copy_from_slice(&(-321.25_f32).to_be_bytes());
         assert_eq!(
             reader.read_workorder(&mut io, event.id).unwrap(),
             ObservedWorkorder {
@@ -731,13 +749,13 @@ mod tests {
                 plc_id: 11,
                 sn: Some("SN-A".into()),
                 model: Some("M-01".into()),
-                rotation_speed: Some(-321),
+                rotation_speed: Some(-321.25),
                 torque: None,
                 torque_source: None,
                 torque_status: None,
             }
         );
-        assert_eq!(&io.reads[3..], &[(7, 8, 17), (7, 40, 38), (7, 90, 2)]);
+        assert_eq!(&io.reads[3..], &[(7, 8, 17), (7, 40, 38), (7, 90, 4)]);
         assert!(reader
             .read_workorder(
                 &mut io,
@@ -863,8 +881,7 @@ mod tests {
         assert_eq!(io.reads, vec![(8, 1, 1), (8, 1, 1)]);
     }
 
-    #[test]
-    fn short_signed_speed_read_keeps_original_trigger_pending() {
+    fn pending_speed_order() -> (TriggerReader, Memory, DetectedTrigger) {
         let mut reader =
             TriggerReader::new(FrozenPlcInput::load(&fixture(), 1, None).unwrap(), 4).unwrap();
         let clock = QpcClock::new().unwrap();
@@ -881,10 +898,53 @@ mod tests {
         else {
             panic!("edge missing")
         };
-        io.short = Some(90);
-        assert!(reader.read_workorder(&mut io, event.id).is_err());
-        assert_eq!(reader.tracker().pending().unwrap().event.id, event.id);
-        assert!(reader.tracker().observation_gap().is_some());
+        (reader, io, event)
+    }
+
+    #[test]
+    fn speed_reads_preserve_fractions_and_normalize_negative_zero() {
+        let (mut reader, mut io, event) = pending_speed_order();
+        for (value, expected) in [(1500.5_f32, 1500.5_f32), (-0.0, 0.0)] {
+            io.bytes[90..94].copy_from_slice(&value.to_be_bytes());
+            let order = reader.read_workorder(&mut io, event.id).unwrap();
+            assert_eq!(order.rotation_speed.map(f32::to_bits), Some(expected.to_bits()));
+        }
+    }
+
+    #[test]
+    fn nonfinite_speed_keeps_original_trigger_pending_and_invalidates_baseline() {
+        let clock = QpcClock::new().unwrap();
+        let audio = ActiveAudioGeneration::new(0);
+        for value in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let (mut reader, mut io, event) = pending_speed_order();
+            io.bytes[90..94].copy_from_slice(&value.to_be_bytes());
+            assert_eq!(
+                reader.read_workorder(&mut io, event.id).unwrap_err(),
+                "PLC 转速数值无效"
+            );
+            assert_eq!(reader.tracker().pending().unwrap().event, event);
+            assert!(reader.tracker().observation_gap().is_some());
+            assert_eq!(
+                reader.poll_start(&mut io, &audio, &clock).unwrap().observation,
+                Observation::Reconnected { level: true, released: None }
+            );
+        }
+    }
+
+    #[test]
+    fn failed_and_short_four_byte_speed_reads_keep_original_trigger_pending() {
+        for (failed, short, expected) in [
+            (Some(90), None, "读取 PLC 转速 失败：injected read error"),
+            (None, Some(90), "读取 PLC 转速 长度不足或不匹配"),
+        ] {
+            let (mut reader, mut io, event) = pending_speed_order();
+            io.failed = failed;
+            io.short = short;
+            assert_eq!(reader.read_workorder(&mut io, event.id).unwrap_err(), expected);
+            assert_eq!(io.reads.last(), Some(&(7, 90, 4)));
+            assert_eq!(reader.tracker().pending().unwrap().event, event);
+            assert!(reader.tracker().observation_gap().is_some());
+        }
     }
 
     #[test]

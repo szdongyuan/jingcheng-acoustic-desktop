@@ -125,7 +125,7 @@ class TestPlcSimulatorCore(unittest.TestCase):
                 "stationA",
                 sn="MOTOR-SN-7788990",
                 model="JC-900",
-                rotation_speed=1800,
+                rotation_speed=-1800.25,
                 current=2.35,
                 torque=21.75,
             )
@@ -134,7 +134,7 @@ class TestPlcSimulatorCore(unittest.TestCase):
             block = client_a.read_bytes(1002, 0, 140)
             self.assertTrue((block[0] & 0x01) != 0)
             self.assertAlmostEqual(struct.unpack_from(">f", block, 2)[0], 2.35, places=3)
-            self.assertEqual(struct.unpack_from(">h", block, 6)[0], 1800)
+            self.assertEqual(client_a.read_bytes(1002, 180, 4), struct.pack(">f", -1800.25))
             self.assertEqual(block[62], 16)
             self.assertEqual(block[63], 15)
             self.assertEqual(_read_s7_string(block, 62), "MOTOR-SN-778899")
@@ -153,6 +153,8 @@ class TestPlcSimulatorCore(unittest.TestCase):
             after = mgr.get_state()["servers"]["stationA"]["readback"]
             self.assertTrue(after["res_finish"])
             self.assertTrue(after["res_result"])
+            self.assertEqual(after["rotation_speed"], -1800.25)
+            self.assertEqual(client_a.read_bytes(1002, 180, 4), struct.pack(">f", -1800.25))
             self.assertAlmostEqual(after["res_score"], 88.5, places=2)
             self.assertAlmostEqual(after["res_spl"], 62.5, places=2)
             self.assertAlmostEqual(after["res_loudness"], 4.25, places=2)
@@ -181,11 +183,13 @@ class TestPlcSimulatorCore(unittest.TestCase):
                 models=["MOD-X"],
                 torque_min=10.0,
                 torque_max=15.0,
+                rotation_speed=1500.5,
             )
             self.assertTrue(started["random_loop"]["active"])
             self.assertEqual(started["random_loop"]["dispatched_cycles"], 1)
 
             c1 = client_a if started["random_loop"]["current_station"] == "stationA" else client_b
+            self.assertEqual(c1.read_bytes(1002, 180, 4), struct.pack(">f", 1500.5))
             c1.write_bit(1002, 64, True)
             c1.write_bit(1002, 64, False)
             c1.write_bit(1002, 65, True)

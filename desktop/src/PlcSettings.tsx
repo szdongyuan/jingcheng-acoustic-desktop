@@ -375,7 +375,7 @@ function PlcProfileDialog({ dialog, canEdit, startupSupported, reload, onClose, 
     });
   }
 
-  const address = (key: AddressKey, label: string, type: 'bit' | 'text' | 'real' | 'int') => {
+  const address = (key: AddressKey, label: string, type: 'bit' | 'text' | 'real') => {
     if (!develop && (key === 'res_testing_signal_offset' || key === 'rotation_speed_offset')) return null;
     return <label key={key}>{label}
       <input value={draft?.offsets[key] ?? ''} disabled={!fieldsEnabled} inputMode="decimal" placeholder={type === 'bit' ? '字节.位' : '字节地址'}
