@@ -75,24 +75,12 @@ impl RegisteredAudio {
         )
     }
 
-    /// A recording may be complete while its configured AI is unavailable.
-    /// Leave its initial attempt unclaimed until the corresponding AI path
-    /// can execute. Reading the registered audio for playback stays possible.
-    pub(crate) fn require_initial_without_ai(&self) -> Result<()> {
-        let snapshot = self.initial_snapshot()?;
-        if requires_initial_ai(&snapshot) {
-            return Err(ai_unavailable(&snapshot));
-        }
-        Ok(())
-    }
-
-    fn initial_snapshot(&self) -> Result<Value> {
-        serde_json::from_str(&self.frozen.config)
-            .map_err(|_| conflict("本次分析的冻结配置 JSON 无效"))
-    }
-
+    // The analysis scheduler is only wired in production-audio builds.
+    #[cfg_attr(not(any(feature = "production-audio", test)), allow(dead_code))]
     fn check_initial_input(&self) -> Result<bool> {
-        check_initial_analysis_input(&self.initial_snapshot()?)
+        let snapshot = serde_json::from_str(&self.frozen.config)
+            .map_err(|_| conflict("本次分析的冻结配置 JSON 无效"))?;
+        check_initial_analysis_input(&snapshot)
     }
 }
 

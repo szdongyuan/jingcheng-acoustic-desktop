@@ -263,7 +263,6 @@ impl PreparedRun {
     ) -> Result<Self> {
         let RunAudioExportSelection { run_id, audio_id } = selection;
         let registered = store.registered_audio(run_id, audio_id)?;
-        registered.require_initial_without_ai()?;
         let facts = read_terminal(db_path, run_id)?;
         let source = open_analysis_capture(db_path, &registered, cancelled.clone())?;
         if source.run_state != facts.state || source.causal_revision != facts.causal_revision {
@@ -1123,14 +1122,20 @@ pub(crate) mod tests {
         samples: [f32; 6],
         with_trailer: bool,
         float: bool,
+        toolchain: Option<Value>,
     ) -> DevelopArtifactIdentity {
         let RunAudioExportSelection { run_id, audio_id } = selection;
-        let config = json!({
+        let mut config = json!({
             "schema":"analysis-input/v1","config":{"config_id":32,"config_name":"配置","selected_channels":channel_order},
             "channel_mapping":{"schema":"audio-channel-map/v1","channel_order":channel_order},
             "workorder":{"sn":sn,"model":"型号"},
             "analysis":{"window_start_seconds":0.0,"window_end_seconds":0.00004}
         });
+        if let Some(toolchain) = toolchain {
+            config["config"]["ai_binding"] = json!({"enabled":true,"toolchain_id":toolchain["toolchain_id"]});
+            config["analysis"]["algorithm_revision"] = json!("legacy-judgment/v1");
+            config["analysis"]["toolchain"] = toolchain;
+        }
         let managed = json!({"hardware_id":"42","alias":"device"});
         let binding = json!({"hardware_id":"42","binding_revision":"7","sample_rate_hz":48000,"channel_count":6});
         let mut calibration = json!({"hardware_id":42,"calibration_revision":1,
@@ -1228,6 +1233,7 @@ pub(crate) mod tests {
             [0.5, -0.5, 0.25, -0.25, 1.0, 0.0],
             with_trailer,
             float,
+            None,
         );
         (connection, selection, identity)
     }
@@ -1336,6 +1342,33 @@ pub(crate) mod tests {
             assert_eq!(validate_wav_and_hash(&mut Cursor::new(&bytes), 48_000).unwrap().1, <[u8;32]>::from(Sha256::digest(mono)));
             assert!(read_from_reader(&mut Cursor::new(bytes)).unwrap().is_some());
         }
+    }
+
+    #[test]
+    fn exports_sealed_float_audio_from_a_terminal_ai_run() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap();
+        let db = root.join("run_v2.db");
+        let conn = create_store(&db);
+        conn.execute_batch("PRAGMA user_version=3").unwrap();
+        let selection = RunAudioExportSelection { run_id: RUN.into(), audio_id: AUDIO.into() };
+        let toolchain = json!({
+            "toolchain_id":"fixture-ai", "execution_revision":format!("sha256:{}", "a".repeat(64)),
+            "execution_mode":"resident_process", "entrypoint":"offline.exe", "package_dir":root.join("offline"),
+            "timeout_seconds":10.0, "params":{},
+        });
+        let samples = [3.0_f32, -0.0, 0.0001, 0.25, -2.5, -0.5];
+        record_audio_fixture(&root, &conn, &selection, SAVE, "AIFLOAT.WAV", "fixture", [3, 0], samples,
+            true, true, Some(toolchain));
+
+        let target = root.join("ai-record.zip");
+        let report = export(&db, RUN, AUDIO, &target, Arc::new(AtomicBool::new(false))).unwrap();
+        let source_bytes: Vec<_> = samples.into_iter().flat_map(f32::to_le_bytes).collect();
+        assert_eq!(report.pcm16_sha256, hex(&Sha256::digest(source_bytes)));
+        let mut zip = ZipArchive::new(File::open(target).unwrap()).unwrap();
+        let mut mono = Vec::new();
+        zip.by_name("records/000001_fixture/audio/CH4.wav").unwrap().read_to_end(&mut mono).unwrap();
+        assert_eq!(&mono[58..70], &samples.into_iter().step_by(2).flat_map(f32::to_le_bytes).collect::<Vec<_>>());
     }
 
     #[test]
@@ -1503,6 +1536,7 @@ pub(crate) mod tests {
             [0.5, -0.5, 0.25, -0.25, 1.0, 0.0],
             false,
             false,
+            None,
         );
         assert!(serde_json::to_value(&identity)
             .unwrap()
@@ -1624,6 +1658,7 @@ pub(crate) mod tests {
             [0.5, -0.5, 0.25, -0.25, 1.0, 0.0],
             false,
             false,
+            None,
         );
         let second_file = record_audio_fixture(
             &root,
@@ -1636,6 +1671,7 @@ pub(crate) mod tests {
             [-0.25, 0.75, 0.0, -0.125, -1.0, 0.25],
             false,
             false,
+            None,
         );
         declare_trailer_bytes(&connection, &second.run_id, 0);
         drop(connection);
