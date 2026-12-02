@@ -5,7 +5,9 @@ import time
 import unittest
 from unittest.mock import Mock, patch
 
-from s7_sim_core import BIT_FINISH, BIT_START, BIT_TESTING, DEFAULT_STATION_DB, PlcSimulatorManager
+from s7_sim_core import (
+    BIT_FINISH, BIT_START, BIT_TESTING, DB_MEMORY_BYTES, DEFAULT_STATION_DB, PlcSimulatorManager,
+)
 
 
 def _tpkt(body: bytes) -> bytes:
@@ -250,6 +252,48 @@ class TestRandomLoopFinishAck(unittest.TestCase):
         # Finish only qualifies once Testing falls.
         client.write_bit(DEFAULT_STATION_DB, BIT_FINISH, True)
         client.write_bit(DEFAULT_STATION_DB, BIT_TESTING, False)
+
+    def test_rejected_real_workorder_update_leaves_db_and_state_unchanged(self) -> None:
+        for field in ("rotation_speed", "torque", "current"):
+            with self.subTest(field=field):
+                before_bytes = self.a.read_bytes(DEFAULT_STATION_DB, 0, DB_MEMORY_BYTES)
+                before_state = self.mgr.get_state()
+                values = dict(rotation_speed=1234.5, torque=21.75, current=2.5)
+                values[field] = 1e39
+                with self.assertRaises(OverflowError):
+                    self.mgr.update_workorder("stationA", sn="changed", model="changed", **values)
+                self.assertEqual(self.mgr.get_state(), before_state)
+                self.assertEqual(self.a.read_bytes(DEFAULT_STATION_DB, 0, DB_MEMORY_BYTES), before_bytes)
+
+    def test_rejected_real_loop_start_leaves_idle_state_and_db_unchanged(self) -> None:
+        for values in (dict(rotation_speed=1e39), dict(torque_min=-1e39), dict(torque_max=1e39)):
+            with self.subTest(values=values):
+                before_bytes = self.a.read_bytes(DEFAULT_STATION_DB, 0, DB_MEMORY_BYTES)
+                before_state = self.mgr.get_state()
+                # Invalid bounds must fail even if the first sampled torque would fit.
+                with patch("s7_sim_core.random.uniform", return_value=12.5):
+                    with self.assertRaises(OverflowError):
+                        self.mgr.start_random_loop(stations=["stationA"], **values)
+                self.assertEqual(self.mgr.get_state(), before_state)
+                self.assertEqual(self.a.read_bytes(DEFAULT_STATION_DB, 0, DB_MEMORY_BYTES), before_bytes)
+
+    def test_rejected_loop_restart_keeps_existing_finish_ack(self) -> None:
+        with patch("s7_sim_core.threading.Timer") as timer:
+            self.mgr.start_random_loop(stations=["stationA"], total_cycles=1)
+            self.start_testing(self.a)
+            self.finish(self.a)
+            ack = timer.call_args
+            before_bytes = self.a.read_bytes(DEFAULT_STATION_DB, 0, DB_MEMORY_BYTES)
+            before_state = self.mgr.get_state()
+            with self.assertRaises(OverflowError):
+                self.mgr.start_random_loop(stations=["stationA"], rotation_speed=1e39)
+            timer.return_value.cancel.assert_not_called()
+            self.assertEqual(self.mgr.get_state(), before_state)
+            self.assertEqual(self.a.read_bytes(DEFAULT_STATION_DB, 0, DB_MEMORY_BYTES), before_bytes)
+            ack.args[1](*ack.kwargs["args"])
+            state = self.mgr.get_state()["random_loop"]
+            self.assertEqual(state["completed_cycles"], 1)
+            self.assertFalse(state["active"])
 
     def test_interval_skips_busy_ticks_and_acks_both_cycles(self) -> None:
         self.mgr.start_random_loop(mode="interval", total_cycles=2, interval_ms=100)

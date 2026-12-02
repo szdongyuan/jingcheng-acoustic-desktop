@@ -590,7 +590,7 @@ impl Profile {
                 };
             }
         }
-        check_ranges(&mappings)?;
+        check_ranges(&mappings, false)?;
         Ok(mappings)
     }
 
@@ -691,7 +691,7 @@ impl EditorLayout {
         {
             return Err("已配置 PLC 测试中位，需要配置完成位".into());
         }
-        validate_mappings(&mappings)
+        validate_mappings(&mappings, true)
     }
 }
 
@@ -699,12 +699,12 @@ fn parse_mappings<'a>(
     value_at: impl Fn(&'static str) -> Option<&'a str>,
 ) -> Result<Vec<Mapping>, String> {
     let mappings = parse_address_fields(value_at)?;
-    validate_mappings(&mappings)?;
+    validate_mappings(&mappings, false)?;
     Ok(mappings)
 }
 
-fn validate_mappings(mappings: &[Mapping]) -> Result<(), String> {
-    check_ranges(mappings)?;
+fn validate_mappings(mappings: &[Mapping], reserve_speed: bool) -> Result<(), String> {
+    check_ranges(mappings, reserve_speed)?;
     if !mappings
         .iter()
         .any(|mapping| mapping.field == Field::Finish)
@@ -815,14 +815,18 @@ fn parse_layout<'a>(
     Ok(mappings)
 }
 
-fn check_ranges(mappings: &[Mapping]) -> Result<(), String> {
+fn check_ranges(mappings: &[Mapping], reserve_speed: bool) -> Result<(), String> {
     for (index, mapping) in mappings.iter().enumerate() {
         let range = mapping.address.bits();
         if range.end > (u64::from(MAX_BYTE_OFFSET) + 1) * 8 {
             return Err(format!("PLC 字段 {} 超出 DB 地址范围", mapping.name));
         }
         for other in &mappings[..index] {
-            if mappings_overlap(mapping, other) {
+            // Within a Develop profile, reserve the speed bytes even against reads.
+            let overlaps_speed = reserve_speed
+                && (mapping.field == Field::Speed || other.field == Field::Speed)
+                && overlaps(&range, &other.address.bits());
+            if overlaps_speed || mappings_overlap(mapping, other) {
                 return Err(format!(
                     "PLC 字段 {} 与 {} 的地址重叠",
                     mapping.name, other.name
@@ -1363,6 +1367,54 @@ mod tests {
         assert_eq!((result.outcome, result.error_code), ("ok", "0"));
         assert_eq!(io.bytes[120..124], (-1.0_f32).to_be_bytes());
         assert_eq!(io.writes.last(), Some(&Operation::Bit(0, 1, true)));
+    }
+
+    #[test]
+    fn profile_validation_still_allows_read_only_pairs_other_than_develop_speed() {
+        let value_at = |field| match field {
+            "rotation_speed_offset" => Some("2.0"),
+            "current_value_offset" | "sn_code_offset" => Some("4.0"),
+            _ => None,
+        };
+        EditorLayout::Legacy
+            .validate_profile(value_at, None)
+            .unwrap();
+        EditorLayout::Develop(None)
+            .validate_profile(
+                |field| match field {
+                    "rotation_speed_offset" => Some("30.0"),
+                    _ => value_at(field),
+                },
+                None,
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn peers_in_the_same_db_can_share_speed_unless_one_writes_its_bytes() {
+        let layout = |start, finish| {
+            develop_mappings(
+                |field| match field {
+                    "start_signal_offset" => Some(start),
+                    "res_finish_signal_offset" => Some(finish),
+                    "rotation_speed_offset" => Some("2.0"),
+                    _ => None,
+                },
+                None,
+                false,
+            )
+            .unwrap()
+        };
+        let own = layout("0.0", "0.1");
+        let peer = layout("0.2", "0.3");
+        check_peer_ranges(1, &own, 2, &peer).unwrap();
+
+        let peer_writes_speed = layout("0.2", "5.7");
+        let error = check_peer_ranges(1, &own, 2, &peer_writes_speed).unwrap_err();
+        assert!(
+            error.contains("rotation_speed_offset") && error.contains("res_finish_signal_offset"),
+            "{error}"
+        );
     }
 
     #[test]
