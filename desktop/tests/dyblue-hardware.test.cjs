@@ -84,7 +84,9 @@ function store({ inputs = [asset()], disk = workbench([row()]) } = {}) {
           return ok(b ?? { state: 'unbound', binding: null, binding_revision: null });
         }
         case rpc.register_managed_input: {
-          const a = asset({ id: String(++id), alias: p.alias, rate: p.sample_rate, host: p.host });
+          const range = p.host === 'Dyblue' ? 10 : 1;
+          const a = asset({ id: String(++id), alias: p.alias, rate: p.sample_rate, host: p.host,
+            channels: [channel(0, range), channel(1, range)] });
           assets.set(a.hardware_id, a); return ok({ managed_input: a });
         }
         case rpc.rename_managed_input: {
@@ -584,12 +586,6 @@ for (const [host, source, sensitivity, label] of [
 test('new row binds with default parameters, then manual and measured calibration change the source', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const s = store({ inputs: [], disk: workbench([], []) });
-  s.overrides[rpc.register_managed_input] = (_p, normal) => {
-    const reply = normal();
-    const a = reply.value.managed_input;
-    a.channel_ranges[0].full_scale_v_peak = 0.5;
-    return reply;
-  };
   let started;
   s.overrides[rpc.calibration_start] = (p) => {
     started = p;
@@ -602,8 +598,8 @@ test('new row binds with default parameters, then manual and measured calibratio
   };
   s.overrides[rpc.calibration_apply] = () => {
     const a = s.assets.get(started.hardware_id);
-    a.calibration.channels[0].correction_db = 120;
-    return ok(captureSnapshot(started, 'saved'));
+    Object.assign(a.calibration.channels[0], { correction_db: 120, standard_spl: 94 });
+    return ok(captureSnapshot(started, 'saved', { managed_input: a }));
   };
   await mount(s, async doc => {
     await click(button(doc, '新增输入'));
@@ -615,6 +611,7 @@ test('new row binds with default parameters, then manual and measured calibratio
     assert.equal(button(modal(doc), '重新校准').disabled, true);
     assert.match(modal(doc).textContent, /请先在表格「设备」列选择系统输入设备/);
     await click(button(modal(doc), '关闭'));
+    await number(field(doc, `${name}量程`), 0.5);
     await edit(field(doc, `${name}设备`), device('Wasapi').id);
     assert.deepEqual(s.params(rpc.save_managed_calibration)[0], { hardware_id: '6', expected_hardware_revision: '1',
       expected_calibration_revision: '0', channel_index: 0, trusted: true, correction_db: 120, range_only: false, full_scale_v_peak: 0.5 });
@@ -675,7 +672,8 @@ test('settings validates and undoes drafts, and a rejected range save leaves cal
     assert.doesNotMatch(alert.textContent, /CPAL/i);
     assert.deepEqual(s.disk, saved);
     assert.deepEqual(s.assets, inputs);
-    assert.equal(button(box, '撤销编辑').disabled, false);
+    assert.equal(button(box, '撤销编辑').disabled, false, 'local drafts remain undoable');
+    assert.equal(button(box, '应用参数').disabled, true, 'storage errors may be post-commit and require a reread');
   });
 });
 
@@ -719,6 +717,86 @@ test('range-only commit with unreadable workbench requires reloading and never o
   });
 });
 
+for (const code of ['INVALID_ARGUMENT', 'STALE_REVISION', 'WORKBENCH_INVALID']) test(`pre-commit range rejection ${code} leaves edits enabled`, async () => {
+  const s = store({ inputs: [asset({ channels: [channel(0, 10, 1000), channel(1)] })] });
+  s.overrides[rpc.save_managed_calibration] = () => reject(code);
+  await mount(s, async doc => {
+    await edit(field(doc, '主麦量程'), 1);
+    assert.match(doc.querySelector('[role="alert"]').textContent, new RegExp(`保存校准失败：${code}`));
+    assert.equal(field(doc, '主麦量程').disabled, false);
+    assert.equal(s.disk.rows[0].full_scale_v_peak, 10);
+    assert.equal(s.count(rpc.managed_inputs), 1);
+  });
+});
+
+for (const code of ['STORAGE_ERROR', 'STORAGE_UNAVAILABLE']) test(`a committed range with ${code} remains blocked until inventory replays it`, async () => {
+  const original = asset({ channels: [{ ...channel(0, 10, 1000), standard_spl: 94 }, channel(1)] });
+  const s = store({ inputs: [original] });
+  let replay;
+  s.overrides[rpc.save_managed_calibration] = (p, normal) => {
+    replay = normal;
+    const detail = code === 'STORAGE_ERROR' ? '量程同步失败' : '量程变更已记录，通道工作台同步将自动重试：磁盘不可用';
+    return scanRejection(code, detail);
+  };
+  s.overrides[rpc.managed_inputs] = (_, normal) => { if (replay) { replay(); replay = undefined; } return normal(); };
+  await mount(s, async (doc, show) => {
+    await edit(field(doc, '主麦量程'), 1);
+    assert.equal(field(doc, '主麦量程').disabled, true);
+    assert.match(doc.body.textContent, /量程变更结果待核对，请重新读取/);
+    assert.equal(s.disk.rows[0].full_scale_v_peak, 10);
+    await show({ refresh: 1 });
+    assert.equal(field(doc, '主麦量程').value, '1');
+    assert.equal(field(doc, '主麦量程').disabled, false);
+    assert.equal(s.count(rpc.save_managed_calibration), 1);
+    assert.equal(s.count(rpc.channel_workbench_save), 0);
+    assert.deepEqual(s.assets.get('5').calibration, original.calibration);
+  });
+});
+
+test('acoustic apply stays locked on failed workbench sync and a reread recovers the committed sensitivity and badge', async () => {
+  const s = store();
+  let started;
+  s.overrides[rpc.calibration_start] = p => { started = p; return ok(captureSnapshot(p, 'measured', { correction_db: 120 })); };
+  s.overrides[rpc.calibration_apply] = () => {
+    const a = s.assets.get('5');
+    Object.assign(a.calibration.channels[0], { trusted: true, correction_db: 120, standard_spl: 94 });
+    a.calibration_revision = bump(a.calibration_revision);
+    a.hardware_revision = bump(a.hardware_revision);
+    s.bindings.set('5', binding(a, '8'));
+    return ok(captureSnapshot(started, 'saved', { managed_input: a }));
+  };
+  s.overrides[rpc.channel_workbench_save] = () => scanRejection('STORAGE_ERROR', 'CPAL 磁盘写入失败');
+  await mount(s, async (doc, show) => {
+    assert.equal(tableBadge(doc).textContent, '需复核');
+    await click(field(doc, '主麦校准'));
+    await click(button(modal(doc), '重新校准'));
+    await click(button(modal(doc), '应用校准'));
+    assert.equal(s.disk.rows[0].sensitivity_mv_pa, 1000);
+    assert.equal(s.assets.get('5').calibration.channels[0].correction_db, 120);
+    assert.equal(tableBadge(doc).textContent, '手动参数', 'the committed trusted asset is adopted while the old row remains locked');
+    assert.match(doc.body.textContent, /校准已写入硬件配置，通道列表保存失败，请重新读取/);
+    assert.doesNotMatch(doc.querySelector('[role="alertdialog"]').textContent, /CPAL/i);
+    assert.equal(field(doc, '主麦灵敏度').disabled, true);
+    assert.equal(button(modal(doc), '重新校准').disabled, true);
+    assert.equal(s.count(rpc.calibration_apply), 1);
+    await click(button(doc.querySelector('[role="alertdialog"]'), '确定'));
+    await click(button(modal(doc), '校准设置…'));
+    assert.equal(button(modal(doc), '应用参数').disabled, true);
+    await click(button(modal(doc), '关闭'));
+    delete s.overrides[rpc.channel_workbench_save];
+    await show({ refresh: 1 });
+    assert.equal(field(doc, '主麦灵敏度').value, '50');
+    assert.equal(field(doc, '主麦灵敏度').disabled, false);
+    assert.ok(Math.abs(correction(s.disk.rows[0].sensitivity_mv_pa) - 120) < 1e-10);
+    assert.equal(s.disk.rows[0].calibration_source, 'acoustic_capture');
+    assert.equal(tableBadge(doc).textContent, '录音校准');
+    await click(field(doc, '主麦校准'));
+    assert.equal(modalBadge(doc).textContent, '录音校准');
+    await click(button(modal(doc), '重新校准'));
+    assert.equal(s.params(rpc.calibration_start).at(-1).expected_calibration_revision, '1');
+  });
+});
+
 test('confirming a rounded sensitivity display does not overwrite the saved calibration', async () => {
   const sensitivity = 500.123456789123;
   const s = store({ inputs: [asset({ channels: [channel(0, 10, sensitivity), channel(1)] })],
@@ -744,7 +822,7 @@ test('an unmapped Dyblue row can explicitly select the default range if its save
   });
 });
 
-test('rebinding an upgraded row keeps its saved source and sensitivity rather than projecting a new value', async () => {
+test('remapping to a calibrated device agrees with the destination correction and source', async () => {
   const host = 'Asio';
   const a = asset({ host, channels: [channel(0, 0.5, 49), channel(1)] });
   const s = store({ inputs: [a], disk: workbench([row('主麦', null, { protocol: host, sensitivity_mv_pa: 500,
@@ -752,10 +830,72 @@ test('rebinding an upgraded row keeps its saved source and sensitivity rather th
   await mount(s, async doc => {
     await edit(field(doc, '主麦设备'), device(host).id);
     assert.equal(s.disk.rows[0].full_scale_v_peak, 0.5);
-    assert.equal(s.disk.rows[0].sensitivity_mv_pa, 500);
-    assert.equal(s.disk.rows[0].calibration_source, 'acoustic_capture');
-    assert.equal(s.disk.rows[0].last_calibrated_at_ms, 1234);
+    assert.equal(field(doc, '主麦灵敏度').value, '49');
+    assert.ok(Math.abs(correction(s.disk.rows[0].sensitivity_mv_pa) - a.calibration.channels[0].correction_db) < 1e-10);
+    assert.equal(s.disk.rows[0].calibration_source, 'manual');
+    assert.equal(s.disk.rows[0].last_calibrated_at_ms, null);
     assert.equal(s.count(rpc.save_managed_calibration), 0);
+  });
+});
+
+test('same-channel migrated 500 and 1000 mV/Pa retain exact values and source badges', async () => {
+  const a = asset({ channels: [channel(0, 10, 500.0004), { ...channel(1, 0.5, 1000.0004), standard_spl: 94 }] });
+  const saved = [row('主麦', '5', { sensitivity_mv_pa: 500 }), row('副麦', '5', {
+    physical_channel: 2, sensitivity_mv_pa: 1000, full_scale_v_peak: 0.5, calibration_source: 'acoustic_capture',
+  })];
+  const s = store({ inputs: [a], disk: workbench(saved) });
+  await mount(s, async doc => {
+    assert.deepEqual(s.disk.rows, saved);
+    assert.equal(s.count(rpc.channel_workbench_save), 0);
+    assert.deepEqual([...doc.querySelectorAll('td[data-column="calibration"] .source-badge')].map(b => b.textContent), ['手动参数', '录音校准']);
+  });
+});
+
+test('trusted inventory repairs a mismatched default and infers acoustic source for untagged parameters', () => {
+  const a = asset({ channels: [{ ...channel(0, 10, 0.30049), standard_spl: 94 }, { ...channel(1, 10, 49), standard_spl: 114 }] });
+  const saved = [row('主麦', '5', { sensitivity_mv_pa: 0.3, calibration_source: null }),
+    row('副麦', '5', { physical_channel: 2, sensitivity_mv_pa: 50, calibration_source: 'default' })];
+  const projected = model.reconcileWorkbench(workbench(saved), [a], {}).doc.rows;
+  assert.equal(projected[0].sensitivity_mv_pa, 0.3, 'retain a three-decimal display value within 0.02 dB');
+  assert.equal(projected[0].calibration_source, 'acoustic_capture');
+  assert.ok(Math.abs(correction(projected[1].sensitivity_mv_pa) - a.calibration.channels[1].correction_db) < 1e-10);
+  assert.equal(projected[1].calibration_source, 'acoustic_capture');
+});
+
+for (const mode of ['physical channel', 'device']) test(`remapping ${mode} uses consistent saved metadata from the destination row`, async () => {
+  const primary = asset({ channels: [channel(0, 10, 1000), channel(1, 0.5, 50.01)] });
+  const secondary = asset({ id: '6', host: 'Wasapi', channels: [channel(0, 0.5, 50.01), channel(1, 1)] });
+  const origin = mode === 'device' ? row('主麦', null, { protocol: 'Wasapi' }) : row();
+  const destination = mode === 'device' ? row('副麦', '6', { protocol: 'Wasapi', device_id: device('Wasapi').id, device_name: device('Wasapi').name })
+    : row('副麦', '5', { physical_channel: 2 });
+  Object.assign(destination, { sensitivity_mv_pa: 50, calibration_source: 'default', full_scale_v_peak: 0.5, last_calibrated_at_ms: 1234 });
+  const destinationRows = [destination];
+  // With both channels in use, device selection keeps the row's requested CH1.
+  if (mode === 'device') destinationRows.push({ ...destination, id: 'CH2', name: 'CH2', physical_channel: 2, full_scale_v_peak: 1 });
+  const s = store({ inputs: mode === 'device' ? [secondary] : [primary], disk: workbench([origin, ...destinationRows], ['5', '6']) });
+  await mount(s, async doc => {
+    if (mode === 'device') await edit(field(doc, '主麦设备'), device('Wasapi').id);
+    else await edit(field(doc, '主麦通道'), 2);
+    const mapped = s.disk.rows[0];
+    assert.equal(mapped.hardware_id, destination.hardware_id);
+    assert.equal(mapped.physical_channel, destination.physical_channel);
+    assert.equal(mapped.sensitivity_mv_pa, 50);
+    assert.equal(mapped.calibration_source, 'default');
+    assert.equal(mapped.last_calibrated_at_ms, 1234);
+    assert.equal(s.count(rpc.save_managed_calibration), 0);
+  });
+});
+
+for (const host of ['Wasapi', 'Asio']) test(`first ${host} binding saves the unmapped draft range instead of the register default`, async () => {
+  const draft = row('主麦', null, { protocol: host, full_scale_v_peak: 2, sensitivity_mv_pa: 50, calibration_source: 'default' });
+  const s = store({ inputs: [], disk: workbench([draft], []) });
+  await mount(s, async (doc, show) => {
+    await edit(field(doc, '主麦设备'), device(host).id);
+    assert.equal(s.count(rpc.register_managed_input), 1);
+    assert.equal(s.params(rpc.save_managed_calibration)[0].full_scale_v_peak, 2);
+    assert.equal(s.assets.get(s.disk.rows[0].hardware_id).channel_ranges[0].full_scale_v_peak, 2);
+    await show({ refresh: 1 });
+    assert.equal(field(doc, '主麦量程').value, '2');
   });
 });
 

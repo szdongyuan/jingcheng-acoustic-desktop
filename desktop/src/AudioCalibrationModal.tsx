@@ -52,6 +52,7 @@ type CaptureJobSnapshot = {
   correctionDb: number | null;
   measuredDbfs: number | null;
   liveRms: number | null;
+  managedInput: unknown;
   envelope: EnvelopePoint[];
   error: string;
 };
@@ -153,6 +154,7 @@ function parseSnapshot(raw: unknown): CaptureJobSnapshot | null | undefined {
     correctionDb: typeof value.correction_db === 'number' && Number.isFinite(value.correction_db) ? value.correction_db : null,
     measuredDbfs: typeof value.measured_dbfs === 'number' && Number.isFinite(value.measured_dbfs) ? value.measured_dbfs : null,
     liveRms: typeof value.live_rms === 'number' && Number.isFinite(value.live_rms) ? value.live_rms : null,
+    managedInput: value.managed_input,
     envelope: parseEnvelope(value.envelope),
     error: typeof errObj?.message === 'string' ? sanitizeDeviceText(errObj.message) : '',
   };
@@ -184,7 +186,7 @@ export function AudioCalibrationModal({
   captureEnabled: boolean;
   onSavePhysicalParams: (rowId: string, fullScaleVPeak: number, editedSensitivityMvPa: number | undefined,
     origin: 'settings') => Promise<CommitPhysicalValuesResult>;
-  onAppliedCapture: (rowId: string, candidateMvPa: number) => Promise<void>;
+  onAppliedCapture: (rowId: string, candidateMvPa: number, committedAsset: unknown) => Promise<void>;
   onQuickRebind: (hardwareId: string) => Promise<void>;
   onClose: () => void;
 }) {
@@ -462,7 +464,7 @@ export function AudioCalibrationModal({
       if (snap !== undefined) setJob(snap);
       if (snap?.phase === 'saved') {
         setAppliedJobId(snap.jobId);
-        await onAppliedCapture(row.id, candidateMvPa);
+        await onAppliedCapture(row.id, candidateMvPa, snap.managedInput);
         if (mountedRef.current) {
           const next = settingsFromRow({ ...row, sensitivity_mv_pa: candidateMvPa }, {
             level: settings.level,
@@ -760,7 +762,7 @@ export function AudioCalibrationModal({
                 <button
                   type="button"
                   className="primary"
-                  disabled={locked || (readyResult ? candidateMvPa === null : !canStart)}
+                  disabled={locked || (readyResult ? !captureEnabled || candidateMvPa === null : !canStart)}
                   onClick={() => void (readyResult ? applyCandidate() : startCapture('calibration'))}
                 >
                   {readyResult ? '应用校准' : validSensitivity !== null ? '重新校准' : '开始校准'}

@@ -10,7 +10,7 @@ import {
 export type InputHost = 'Wasapi' | 'Asio' | 'Dyblue';
 export type InputFormat = { channels: number; min_sample_rate: number; max_sample_rate: number; sample_format: string };
 export type InputDevice = { host: InputHost; id: string; name: string; formats: InputFormat[] };
-export type ManagedChannel = { channel_index: number; trusted: boolean; correction_db: number | null };
+export type ManagedChannel = { channel_index: number; trusted: boolean; correction_db: number | null; standard_spl?: number | null };
 export type ManagedChannelRange = ManagedChannel & {
   full_scale_v_peak: number;
   channel_calibration_revision: number;
@@ -223,21 +223,38 @@ export function hasTrustedCalibration(channel: ManagedChannel | undefined): chan
   return channel?.trusted === true && channel.correction_db != null;
 }
 
+type ChannelSensitivity = Pick<ChannelRow, 'calibration_source' | 'sensitivity_mv_pa'>;
+
+function agreesWithCorrection(sensitivity: number | null | undefined, correctionDb: number): boolean {
+  const localDb = correctionDbFromPhysical(undefined, sensitivity);
+  return localDb !== null && Math.abs(localDb - correctionDb) <= 0.02;
+}
+
 export function channelSensitivityForRow(
-  { calibration_source, sensitivity_mv_pa }: Pick<ChannelRow, 'calibration_source' | 'sensitivity_mv_pa'>,
+  row: ChannelSensitivity | undefined,
   channel: ManagedChannel | undefined,
-): Pick<ChannelRow, 'calibration_source' | 'sensitivity_mv_pa'> {
-  if (calibration_source === 'manual' || calibration_source === 'acoustic_capture') {
-    return { calibration_source, sensitivity_mv_pa };
-  }
+): ChannelSensitivity {
   if (hasTrustedCalibration(channel)) {
-    if (calibration_source === 'default' && sensitivity_mv_pa != null) return { calibration_source, sensitivity_mv_pa };
-    const localDb = correctionDbFromPhysical(undefined, sensitivity_mv_pa);
-    const sensitivity = localDb !== null && Math.abs(localDb - channel.correction_db) <= 1e-3
-      ? sensitivity_mv_pa : sensitivityMvPaFromCorrectionDb(channel.correction_db);
-    if (sensitivity !== null) return { calibration_source: 'manual', sensitivity_mv_pa: sensitivity };
+    const source = channel.standard_spl != null ? 'acoustic_capture' : 'manual';
+    if (row && agreesWithCorrection(row.sensitivity_mv_pa, channel.correction_db)) {
+      return { calibration_source: row.calibration_source ?? source, sensitivity_mv_pa: row.sensitivity_mv_pa };
+    }
+    return { calibration_source: source, sensitivity_mv_pa: sensitivityMvPaFromCorrectionDb(channel.correction_db) };
   }
-  return { calibration_source: calibration_source ?? 'default', sensitivity_mv_pa: DEFAULT_SENSITIVITY_MV_PA };
+  if (row?.calibration_source === 'manual' || row?.calibration_source === 'acoustic_capture') {
+    return { calibration_source: row.calibration_source, sensitivity_mv_pa: row.sensitivity_mv_pa };
+  }
+  return { calibration_source: row?.calibration_source ?? 'default', sensitivity_mv_pa: DEFAULT_SENSITIVITY_MV_PA };
+}
+
+export function calibrationForMapping(
+  row: ChannelRow, rows: ChannelRow[], hardwareId: string, physicalChannel: number, channel: ManagedChannel | undefined,
+): ChannelSensitivity & Pick<ChannelRow, 'last_calibrated_at_ms'> {
+  const previous = !hasTrustedCalibration(channel) || (row.hardware_id === hardwareId && row.physical_channel === physicalChannel)
+    ? row
+    : rows.find(candidate => candidate.hardware_id === hardwareId && candidate.physical_channel === physicalChannel
+      && agreesWithCorrection(candidate.sensitivity_mv_pa, channel.correction_db));
+  return { ...channelSensitivityForRow(previous, channel), last_calibrated_at_ms: previous?.last_calibrated_at_ms ?? null };
 }
 
 export function reconcileWorkbench(
@@ -315,7 +332,7 @@ export function reconcileWorkbench(
     const singleChannel = channels.length === 1;
     for (const ch of channels) {
       const vPeak = authoritativeRangeVForAssetChannel(asset, ch.channel_index);
-      const sensitivity = channelSensitivityForRow({ calibration_source: null, sensitivity_mv_pa: null }, ch);
+      const sensitivity = channelSensitivityForRow(undefined, ch);
       nextRows.push({
         id: globalThis.crypto?.randomUUID?.() ?? `row-${asset.hardware_id}-${ch.channel_index}-${Date.now()}`,
         name: singleChannel ? asset.alias : `${asset.alias} CH${ch.channel_index + 1}`,
