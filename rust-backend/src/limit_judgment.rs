@@ -582,7 +582,7 @@ pub(crate) fn compare_all_bins(
 /// Project display-ready effective `(lower_limits_db, upper_limits_db)` onto `frequencies`.
 /// In `GoldenMode::Absolute`, includes `limit + reference_db` at every covered bin even when
 /// the Golden display overlay toggle is disabled.
-pub(crate) fn project_bounds(
+pub fn project_bounds(
     golden_mode: GoldenMode,
     frequencies: &[f64],
     reference: Option<ReferenceBins<'_>>,

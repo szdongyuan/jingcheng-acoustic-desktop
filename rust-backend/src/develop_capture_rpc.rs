@@ -1229,6 +1229,13 @@ fn capture_plc(
     )?;
     let _current_guard = control.start_current(observation, base_plan);
     control.preview.configure(base_plan, generation, window.source_start);
+    control.preview.spawn_golden_limits(
+        data,
+        &run_id,
+        base_plan,
+        request.golden_references.as_deref(),
+        &control.canceled,
+    );
     let base = CaptureWrite {
         data,
         plan: base_plan,
@@ -1584,6 +1591,13 @@ fn write_window(
     } else {
         capture_golden_references(data, &run_id, plan, window, control, &mut buffered)
     };
+    control.preview.spawn_golden_limits(
+        data,
+        &run_id,
+        plan,
+        golden_references.as_ref(),
+        &control.canceled,
+    );
     // The exact source window is already attached. Prepare its one writer on
     // a scoped worker while this thread drains the feed; user stop or a full
     // buffer never detaches a potentially committed writer or loses its reply.

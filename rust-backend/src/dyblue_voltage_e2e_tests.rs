@@ -624,14 +624,66 @@ fn closed_loop_matrix() {
                     p["phase"] == "ended"
                         || (frame("end_frame").saturating_sub(frame("source_start_frame"))
                             >= u64::from(RATE)
-                            && view["channels"][0]["spl"]["status"] == "measured")
+                            && view["channels"][0]["spl"]["status"] == "measured"
+                            && p["loudness"][0]["status"] == "measured")
                 },
             );
             let view = &preview["snapshot"];
-            let live_spl = view["channels"][0]["spl"]["level_db"]
+            let live_ch = &view["channels"][0];
+            let live_spl = live_ch["spl"]["level_db"]
                 .as_f64()
                 .unwrap_or_else(|| panic!("{label}: {preview}"));
             close(&format!("{label} live preview"), live_spl, spl, 0.01);
+            let live_spec_freqs = live_ch["spectrum"]["frequencies_hz"]
+                .as_array()
+                .unwrap_or_else(|| panic!("{label} missing live spectrum: {preview}"));
+            let live_spec_levels = live_ch["spectrum"]["levels_db"]
+                .as_array()
+                .unwrap_or_else(|| panic!("{label} missing live spectrum levels: {preview}"));
+            assert!(
+                !live_spec_freqs.is_empty() && live_spec_freqs.len() <= 160,
+                "{label}: invalid spectrum len {}",
+                live_spec_freqs.len()
+            );
+            assert_eq!(live_spec_freqs.len(), live_spec_levels.len());
+            let live_oct_freqs = live_ch["octave"]["frequencies_hz"]
+                .as_array()
+                .unwrap_or_else(|| panic!("{label} missing live octave: {preview}"));
+            let live_oct_levels = live_ch["octave"]["levels_db"]
+                .as_array()
+                .unwrap_or_else(|| panic!("{label} missing live octave levels: {preview}"));
+            assert!(
+                !live_oct_freqs.is_empty() && live_oct_freqs.len() <= 32,
+                "{label}: invalid octave len {}",
+                live_oct_freqs.len()
+            );
+            let oct_1k_idx = live_oct_freqs
+                .iter()
+                .position(|f| (f.as_f64().unwrap_or(0.0) - 1000.0).abs() < 1e-6)
+                .expect("1000 Hz band in live octave");
+            let oct_1k_db = live_oct_levels[oct_1k_idx]
+                .as_f64()
+                .unwrap_or_else(|| panic!("{label} null 1000 Hz octave bar: {preview}"));
+            close(&format!("{label} live 1/3-octave 1 kHz"), oct_1k_db, spl, 0.5);
+            let live_spl_trace = live_ch["spl_trace"]["levels_db"]
+                .as_array()
+                .unwrap_or_else(|| panic!("{label} missing live spl_trace: {preview}"));
+            assert!(!live_spl_trace.is_empty() && live_spl_trace.len() <= 240);
+            let live_loud_trace = live_ch["loudness_trace"]["values"]
+                .as_array()
+                .unwrap_or_else(|| panic!("{label} missing live loudness_trace: {preview}"));
+            assert!(!live_loud_trace.is_empty() && live_loud_trace.len() <= 240);
+            assert_eq!(live_ch["loudness_trace"]["unit"], "phon");
+            let live_vib_times = live_ch["vibration"]["times_sec"]
+                .as_array()
+                .unwrap_or_else(|| panic!("{label} missing live vibration: {preview}"));
+            assert!(!live_vib_times.is_empty() && live_vib_times.len() <= 240);
+            let live_dom_hz = live_ch["vibration"]["dominant_hz"]
+                .as_array()
+                .and_then(|arr| arr.last())
+                .and_then(Value::as_f64)
+                .unwrap_or_else(|| panic!("{label} missing live dominant_hz: {preview}"));
+            close(&format!("{label} live dominant_hz"), live_dom_hz, 1000.0, 2.0);
             if index == 0 {
                 card.assert_stream(range, opens_before);
                 assert_ne!(

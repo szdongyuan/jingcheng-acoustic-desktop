@@ -1,15 +1,55 @@
 import { useEffect, useState } from 'react';
-import { dictionary, finite, parseStft, parseWaveform, type TimeFrequency, type Waveform } from './analysisData';
+import { axis, dictionary, finite, parseStft, parseWaveform, samples, type TimeFrequency, type Waveform } from './analysisData';
+import type { AnalysisSample } from './AnalysisCharts';
 import { invoke } from './backend';
 import { parseCurrentTrace, type CurrentTrace } from './currentTrace';
 
 export type LiveSplUnavailableReason = 'uncalibrated' | 'invalid_settings' | 'no_signal' | 'awaiting_samples';
-type LiveSpl = { status: 'measured'; weighting: 'A' | 'C' | 'Z'; levelDb: number }
+export type LiveSpl = { status: 'measured'; weighting: 'A' | 'C' | 'Z'; levelDb: number }
   | { status: 'unavailable'; reason: LiveSplUnavailableReason };
 export type LiveLoudnessUnavailableReason = 'uncalibrated' | 'invalid_settings' | 'awaiting_samples' | 'stale' | 'calculation_failed';
-type LiveLoudness = { status: 'measured'; unit: 'sone' | 'phon'; value: number }
+export type LiveLoudness = { status: 'measured'; unit: 'sone' | 'phon'; value: number }
   | { status: 'unavailable'; reason: LiveLoudnessUnavailableReason };
-type PreviewChannel = { source: number; waveform: Waveform | null; stft: TimeFrequency | null; spl: LiveSpl | null };
+export type LiveSpectrum = {
+  frequenciesHz: number[];
+  levelsDb: number[];
+  lowerLimitsDb?: AnalysisSample[];
+  upperLimitsDb?: AnalysisSample[];
+};
+export type LiveOctave = {
+  frequenciesHz: number[];
+  levelsDb: AnalysisSample[];
+  lowerLimitsDb?: AnalysisSample[];
+  upperLimitsDb?: AnalysisSample[];
+};
+export type LiveSplTrace = {
+  timesSec: number[];
+  levelsDb: number[];
+  weighting: 'A' | 'C' | 'Z';
+};
+export type LiveLoudnessTrace = {
+  timesSec: number[];
+  values: number[];
+  unit: 'sone' | 'phon';
+};
+export type LiveVibration = {
+  timesSec: number[];
+  rmsValues: number[];
+  peakValues: number[];
+  fundamentalHz: AnalysisSample[];
+  dominantHz: AnalysisSample[];
+};
+export type PreviewChannel = {
+  source: number;
+  waveform: Waveform | null;
+  stft: TimeFrequency | null;
+  spl: LiveSpl | null;
+  spectrum: LiveSpectrum | null;
+  octave: LiveOctave | null;
+  splTrace: LiveSplTrace | null;
+  loudnessTrace: LiveLoudnessTrace | null;
+  vibration: LiveVibration | null;
+};
 type PreviewSnapshot = { sampleRate: number; channels: PreviewChannel[]; durationSec?: number };
 type PreviewState = {
   phase: 'waiting' | 'unavailable' | 'ended' | 'ready';
@@ -92,6 +132,117 @@ export function parseLiveLoudness(raw: unknown): LiveLoudness | null {
   return null;
 }
 
+function parseOptionalLimitSamples(raw: unknown, expectedCount: number): AnalysisSample[] | undefined | null {
+  if (raw === undefined || raw === null) return undefined;
+  return samples(raw, expectedCount);
+}
+
+function strictlyPositiveIncreasing(values: readonly number[]): boolean {
+  return values.every((value, index) => value > 0 && (index === 0 || value > values[index - 1]));
+}
+
+function nonNegativeMonotonic(values: readonly number[]): boolean {
+  return values.every((value, index) => value >= 0 && (index === 0 || value >= values[index - 1]));
+}
+
+export function parseLiveSpectrum(raw: unknown): LiveSpectrum | null {
+  const data = dictionary(raw);
+  if (!data) return null;
+  const frequenciesHz = axis(data.frequencies_hz, 160);
+  if (!frequenciesHz || !strictlyPositiveIncreasing(frequenciesHz)) return null;
+  if (!Array.isArray(data.levels_db) || data.levels_db.length !== frequenciesHz.length || !data.levels_db.every(finite)) {
+    return null;
+  }
+  const lowerLimitsDb = parseOptionalLimitSamples(data.lower_limits_db, frequenciesHz.length);
+  const upperLimitsDb = parseOptionalLimitSamples(data.upper_limits_db, frequenciesHz.length);
+  if (lowerLimitsDb === null || upperLimitsDb === null) return null;
+  return {
+    frequenciesHz,
+    levelsDb: data.levels_db,
+    ...(lowerLimitsDb && { lowerLimitsDb }),
+    ...(upperLimitsDb && { upperLimitsDb }),
+  };
+}
+
+export function parseLiveOctave(raw: unknown): LiveOctave | null {
+  const data = dictionary(raw);
+  if (!data) return null;
+  const frequenciesHz = axis(data.frequencies_hz, 32);
+  if (!frequenciesHz || !strictlyPositiveIncreasing(frequenciesHz)) return null;
+  const levelsDb = samples(data.levels_db, frequenciesHz.length);
+  if (!levelsDb) return null;
+  const lowerLimitsDb = parseOptionalLimitSamples(data.lower_limits_db, frequenciesHz.length);
+  const upperLimitsDb = parseOptionalLimitSamples(data.upper_limits_db, frequenciesHz.length);
+  if (lowerLimitsDb === null || upperLimitsDb === null) return null;
+  return {
+    frequenciesHz,
+    levelsDb,
+    ...(lowerLimitsDb && { lowerLimitsDb }),
+    ...(upperLimitsDb && { upperLimitsDb }),
+  };
+}
+
+export function parseLiveSplTrace(raw: unknown): LiveSplTrace | null {
+  const data = dictionary(raw);
+  if (!data) return null;
+  const timesSec = axis(data.times_sec, 240);
+  const { weighting } = data;
+  if (!timesSec || !nonNegativeMonotonic(timesSec)
+    || (weighting !== 'A' && weighting !== 'C' && weighting !== 'Z')
+    || !Array.isArray(data.levels_db) || data.levels_db.length !== timesSec.length
+    || !data.levels_db.every(finite)) {
+    return null;
+  }
+  return { timesSec, levelsDb: data.levels_db, weighting };
+}
+
+export function parseLiveLoudnessTrace(raw: unknown): LiveLoudnessTrace | null {
+  const data = dictionary(raw);
+  if (!data) return null;
+  const timesSec = axis(data.times_sec, 240);
+  const { unit } = data;
+  if (!timesSec || !nonNegativeMonotonic(timesSec)
+    || (unit !== 'sone' && unit !== 'phon')
+    || !Array.isArray(data.values) || data.values.length !== timesSec.length
+    || !data.values.every(value => finite(value) && value >= 0)) {
+    return null;
+  }
+  return { timesSec, values: data.values, unit };
+}
+
+export function parseLiveVibration(raw: unknown): LiveVibration | null {
+  const data = dictionary(raw);
+  if (!data) return null;
+  const timesSec = axis(data.times_sec, 240);
+  if (!timesSec || !nonNegativeMonotonic(timesSec)
+    || !Array.isArray(data.rms_values) || data.rms_values.length !== timesSec.length
+    || !data.rms_values.every(value => finite(value) && value >= 0)
+    || !Array.isArray(data.peak_values) || data.peak_values.length !== timesSec.length
+    || !data.peak_values.every(value => finite(value) && value >= 0)) {
+    return null;
+  }
+  const fundamentalHz = samples(data.fundamental_hz, timesSec.length);
+  const dominantHz = samples(data.dominant_hz, timesSec.length);
+  if (!fundamentalHz || !dominantHz
+    || !fundamentalHz.every(value => value === null || value > 0)
+    || !dominantHz.every(value => value === null || value > 0)) {
+    return null;
+  }
+  return {
+    timesSec,
+    rmsValues: data.rms_values,
+    peakValues: data.peak_values,
+    fundamentalHz,
+    dominantHz,
+  };
+}
+
+function parseOptionalField<T>(raw: unknown, parser: (value: unknown) => T | null): T | null | undefined {
+  if (raw === undefined || raw === null) return null;
+  const parsed = parser(raw);
+  return parsed === null ? undefined : parsed;
+}
+
 function parseSnapshot(raw: unknown, channelLimit: number, develop = false): PreviewSnapshot | null {
   const data = dictionary(raw);
   if (!data || !finite(data.sample_rate) || !Number.isSafeInteger(data.sample_rate) || data.sample_rate <= 0
@@ -103,10 +254,28 @@ function parseSnapshot(raw: unknown, channelLimit: number, develop = false): Pre
     if (!channel || !finite(channel.source_channel) || !Number.isSafeInteger(channel.source_channel) || channel.source_channel < 0
       || channels.some(current => current.source === channel.source_channel)) return null;
     const waveform = parseWaveform(channel.waveform, 160);
-    const stft = parseStft(channel.stft, '相对 dB', stftLimits);
+    const stft = channel.stft === undefined || channel.stft === null ? null : parseStft(channel.stft, '相对 dB', stftLimits);
     const emptyWaveform = Array.isArray(channel.waveform) && channel.waveform.length === 0;
-    if ((!waveform && !emptyWaveform) || (channel.stft !== null && !stft)) return null;
-    channels.push({ source: channel.source_channel, waveform, stft, spl: parseLiveSpl(channel.spl) });
+    const spectrum = parseOptionalField(channel.spectrum, parseLiveSpectrum);
+    const octave = parseOptionalField(channel.octave, parseLiveOctave);
+    const splTrace = parseOptionalField(channel.spl_trace, parseLiveSplTrace);
+    const loudnessTrace = parseOptionalField(channel.loudness_trace, parseLiveLoudnessTrace);
+    const vibration = parseOptionalField(channel.vibration, parseLiveVibration);
+    if ((!waveform && !emptyWaveform)
+      || (channel.stft !== null && channel.stft !== undefined && !stft)
+      || spectrum === undefined || octave === undefined || splTrace === undefined
+      || loudnessTrace === undefined || vibration === undefined) return null;
+    channels.push({
+      source: channel.source_channel,
+      waveform,
+      stft,
+      spl: parseLiveSpl(channel.spl),
+      spectrum,
+      octave,
+      splTrace,
+      loudnessTrace,
+      vibration,
+    });
   }
   const { source_start_frame: start, end_frame: end } = data;
   if (develop && isUint64(start) && isUint64(end)) {

@@ -7,16 +7,16 @@ const { act, createElement: h } = require(realpathSync.native(require.resolve('r
 const { createRoot } = require(realpathSync.native(require.resolve('react-dom/client')));
 const historicalFixture = require('./fixtures/develop-historical-dashboard.json');
 
-let server, App, TestPage, HistoricalAnalysisDashboard, AnalysisHeatmap, useLivePreview, parseHistorical, defaultLayout;
+let server, App, TestPage, HistoricalAnalysisDashboard, LiveRecordingDashboard, AnalysisHeatmap, useLivePreview, parseHistorical, defaultLayout, parsePresentation;
 before(async () => {
   const { createServer } = await import('vite');
   server = await createServer({ root: path.resolve(__dirname, '..'), server: { middlewareMode: true }, appType: 'custom', logLevel: 'silent' });
   ({ default: App, TestPage } = await server.ssrLoadModule('/src/App.tsx'));
-  ({ HistoricalAnalysisDashboard } = await server.ssrLoadModule('/src/AnalysisDashboard.tsx'));
+  ({ HistoricalAnalysisDashboard, LiveRecordingDashboard } = await server.ssrLoadModule('/src/AnalysisDashboard.tsx'));
   ({ AnalysisHeatmap } = await server.ssrLoadModule('/src/AnalysisCharts.tsx'));
   ({ useLivePreview } = await server.ssrLoadModule('/src/livePreview.ts'));
   ({ parseDevelopHistoricalDashboard: parseHistorical } = await server.ssrLoadModule('/src/developHistoricalDashboard.ts'));
-  ({ defaultDevelopDashboardLayout: defaultLayout } = await server.ssrLoadModule('/src/dashboardLayout.ts'));
+  ({ defaultDevelopDashboardLayout: defaultLayout, parseDashboardPresentation: parsePresentation } = await server.ssrLoadModule('/src/dashboardLayout.ts'));
 });
 after(async () => server?.close());
 
@@ -104,7 +104,7 @@ async function mount(element, bridge, run, selected = [one, two, three]) {
       const fills = [];
       canvas.set(this, { fills, clearRect() { fills.length = 0; }, fillRect(x, y, w, height) { fills.push({ color: typeof this.fillStyle === 'string' ? this.fillStyle : 'gradient', x, y, w, height }); },
         measureText: text => ({ width: String(text).length * 6 }), createLinearGradient: () => ({ addColorStop() {} }),
-        ...Object.fromEntries(['beginPath', 'clip', 'fillText', 'lineTo', 'moveTo', 'rect', 'restore', 'rotate', 'save', 'setTransform', 'stroke', 'strokeRect', 'translate'].map(key => [key, () => {}])),
+        ...Object.fromEntries(['beginPath', 'clip', 'fillText', 'lineTo', 'moveTo', 'rect', 'restore', 'rotate', 'roundRect', 'save', 'setLineDash', 'setTransform', 'stroke', 'strokeRect', 'translate'].map(key => [key, () => {}])),
       });
     }
     return canvas.get(this);
@@ -563,4 +563,165 @@ test('historical STFT panels independently overlay current using measured or per
   await mount(h(HistoricalAnalysisDashboard, { selection, available: true }), { invoke: async () => raw }, async ({ document: doc }) => {
     assert.equal(doc.querySelectorAll('canvas[aria-label*="右轴电流"]').length, 2);
   });
+});
+
+test('LiveRecordingDashboard renders live canvas charts across all 10 configured panel types, limit overlays, header pills, and fallback ChartGrid', async () => {
+  const allTenLayout = {
+    version: 2,
+    rows: 4,
+    columns: 3,
+    panels: [
+      panel('p-stft', 'stft', 'primary_acoustic', 0, 0),
+      panel('p-spectrum', 'spectrum', 'primary_acoustic', 0, 1),
+      panel('p-octave', 'octave', 'primary_acoustic', 0, 2),
+      panel('p-spl', 'spl', 'primary_acoustic', 1, 0),
+      panel('p-loudness', 'loudness', 'primary_acoustic', 1, 1),
+      panel('p-vib-stft', 'vibration_stft', 'vibration', 1, 2),
+      panel('p-vib-spec', 'vibration_spectrum', 'vibration', 2, 0),
+      panel('p-vib-oct', 'vibration_octave', 'vibration', 2, 1),
+      panel('p-vib-freq', 'vibration_frequency_stability', 'vibration', 2, 2),
+      panel('p-vib-pulse', 'vibration_pulse', 'vibration', 3, 0),
+    ],
+  };
+  const presentation = parsePresentation({
+    dashboard_layout: allTenLayout,
+    dashboard_channels: [
+      { source_channel: 0, kind: 'acoustic' },
+      { source_channel: 1, kind: 'vibration' },
+    ],
+  });
+  assert.ok(presentation);
+
+  const liveChannel0 = {
+    source_channel: 0,
+    waveform: [{ time_sec: 0, min: -0.5, max: 0.5 }, { time_sec: 0.25, min: -0.4, max: 0.4 }],
+    stft,
+    spl: { status: 'measured', weighting: 'A', level_db: 94.0, end_frame: '24000' },
+    spectrum: {
+      frequencies_hz: [100, 500, 1000, 2000],
+      levels_db: [22.0, 30.0, 94.0, 28.0],
+      lower_limits_db: [null, 74.0, 74.0, 74.0],
+      upper_limits_db: [null, 86.0, 86.0, 86.0],
+    },
+    octave: {
+      frequencies_hz: [25, 500, 1000, 2000],
+      levels_db: [null, 25.0, 94.0, 23.0],
+      lower_limits_db: [null, 74.0, 74.0, 74.0],
+      upper_limits_db: [null, 86.0, 86.0, 86.0],
+    },
+    spl_trace: { times_sec: [0.05, 0.10, 0.15], levels_db: [93.8, 94.0, 94.0], weighting: 'A' },
+    loudness_trace: { times_sec: [0.17, 0.42], values: [43.2, 43.41], unit: 'sone' },
+    vibration: {
+      times_sec: [0.125, 0.25],
+      rms_values: [1.0, 1.0],
+      peak_values: [1.414, 1.414],
+      fundamental_hz: [1000.0, 1000.0],
+      dominant_hz: [1000.0, 1000.0],
+    },
+  };
+  const liveChannel1 = {
+    source_channel: 1,
+    waveform: [{ time_sec: 0, min: -0.2, max: 0.2 }, { time_sec: 0.25, min: -0.2, max: 0.2 }],
+    stft,
+    spl: null,
+    spectrum: {
+      frequencies_hz: [60, 120, 180, 1000],
+      levels_db: [-12.0, -24.0, -8.0, -45.0],
+    },
+    octave: {
+      frequencies_hz: [31.5, 63, 125, 250],
+      levels_db: [-38.0, -11.5, -23.0, -40.0],
+    },
+    vibration: {
+      times_sec: [0.125, 0.25, 0.375],
+      rms_values: [0.14, 0.15, 0.14],
+      peak_values: [0.22, 0.25, 0.23],
+      fundamental_hz: [60.0, 60.0, 60.0],
+      dominant_hz: [180.0, 180.0, 180.0],
+    },
+  };
+
+  let currentReply = runId => ({
+    run_id: runId,
+    job_id: runId,
+    config_id: '2',
+    phase: 'capturing',
+    revision: '1',
+    loudness: [{ source_channel: 0, status: 'measured', unit: 'sone', value: 43.41, end_frame: '24000' }],
+    snapshot: {
+      sample_rate: 48000,
+      source_start_frame: '0',
+      end_frame: '24000',
+      channels: [liveChannel0, liveChannel1],
+    },
+  });
+
+  await mount(
+    h(LiveRecordingDashboard, { jobId: uuid(60), configId: '2', dashboard: presentation, develop: true, layoutStatus: 'ready' }),
+    { invoke: async (_, params) => currentReply(params.run_id ?? params.job_id) },
+    async ({ document: doc, render, canvas }) => {
+      for (const item of allTenLayout.panels) {
+        const section = doc.querySelector(`[data-dashboard-panel="${item.id}"]`);
+        assert.ok(section, `missing panel ${item.id}`);
+        const plotCanvas = section.querySelector('canvas');
+        assert.ok(plotCanvas, `panel ${item.id} (${item.type}) must render a live canvas chart`);
+      }
+
+      // 1/3-octave panels use AnalysisBars (vertical bars drawn via fillRect with #1d5fd6 + limit legend)
+      const octSection = doc.querySelector('[data-dashboard-panel="p-octave"]');
+      const octCanvas = octSection.querySelector('canvas');
+      assert.match(octCanvas.getAttribute('aria-label'), /1\/3 倍频程/);
+      const barFills = canvas.get(octCanvas).fills.filter(fill => fill.color === '#1d5fd6');
+      assert.equal(barFills.length, 3, 'null 25 Hz band skipped, 3 finite 1/3-octave bars drawn');
+      assert.match(octSection.textContent, /下限/);
+      assert.match(octSection.textContent, /上限/);
+
+      const vibOctCanvas = doc.querySelector('[data-dashboard-panel="p-vib-oct"] canvas');
+      assert.equal(canvas.get(vibOctCanvas).fills.filter(fill => fill.color === '#1d5fd6').length, 4);
+
+      // Spectrum panel shows limit legend when lower/upper limits are present
+      const specSection = doc.querySelector('[data-dashboard-panel="p-spectrum"]');
+      assert.match(specSection.textContent, /下限/);
+      assert.match(specSection.textContent, /上限/);
+
+      // SPL & Loudness header pills
+      const splHeading = doc.querySelector('[data-dashboard-panel="p-spl"] .analysis-card-heading');
+      assert.match(splHeading.textContent, /实时 94\.0 dB\(A\)/);
+      const loudHeading = doc.querySelector('[data-dashboard-panel="p-loudness"] .analysis-card-heading');
+      assert.match(loudHeading.textContent, /实时 43\.41 sone/);
+
+      // Collapsible details waveform remains intact in develop mode
+      const detailsWave = doc.querySelector('.develop-live-preview canvas[aria-label^="实时录音波形"]');
+      assert.ok(detailsWave, 'collapsible live waveform must remain intact');
+
+      // Fallback ChartGrid (non-develop default layout) also renders live spectrum, octave bars, trend & waveform
+      await render(h(LiveRecordingDashboard, { jobId: uuid(61), configId: '2', develop: false }));
+      const fallbackCards = [...doc.querySelectorAll('.legacy-dashboard-grid > section')];
+      assert.equal(fallbackCards.length, 6);
+      assert.ok(fallbackCards[2].querySelector('canvas'), 'fallback spectrum card renders live canvas');
+      assert.match(fallbackCards[3].querySelector('canvas').getAttribute('aria-label'), /1\/3 倍频程/);
+      assert.ok(fallbackCards[4].querySelector('canvas'), 'fallback trend card renders live canvas');
+      assert.ok(fallbackCards[5].querySelector('canvas[aria-label^="实时录音波形"]'));
+
+      // Fail-closed validation rejects oversized spectrum (> 160 bins)
+      currentReply = jobId => ({
+        job_id: jobId,
+        config_id: '2',
+        phase: 'capturing',
+        revision: '1',
+        snapshot: {
+          sample_rate: 48000,
+          channels: [{
+            ...liveChannel0,
+            spectrum: {
+              frequencies_hz: Array.from({ length: 161 }, (_, i) => 20 + i * 10),
+              levels_db: Array.from({ length: 161 }, () => -60),
+            },
+          }],
+        },
+      });
+      await render(h(LiveRecordingDashboard, { jobId: uuid(62), configId: '2', develop: false }));
+      assert.match(doc.body.textContent, /实时预览暂不可用/);
+    },
+  );
 });

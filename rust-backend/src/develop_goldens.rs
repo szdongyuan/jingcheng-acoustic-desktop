@@ -564,7 +564,7 @@ impl DevelopGoldens {
         Ok(())
     }
 
-    pub(crate) fn load(
+    pub fn load(
         &mut self,
         channel: &Value,
         config: &Value,
