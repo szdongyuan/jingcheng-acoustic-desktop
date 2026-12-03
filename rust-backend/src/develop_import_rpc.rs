@@ -24,7 +24,7 @@ use sha2::{Digest, Sha256};
 use crate::database;
 use crate::develop_capture_rpc::new_uuid;
 use crate::develop_import_audio::{self, ImportIds, ImportReceipt};
-use crate::develop_run_judgment::develop_uuid;
+use crate::develop_run_judgment::{develop_uuid, reserve_unique_run_id, RunIdReservation};
 
 type Error = (&'static str, String);
 type Result<T> = std::result::Result<T, Error>;
@@ -42,6 +42,7 @@ struct State {
 
 struct Selected {
     identity: SelectionId,
+    _reservation: Option<RunIdReservation>,
     config_db: PathBuf,
     config_id: i64,
     config_generation: Option<String>,
@@ -99,6 +100,7 @@ impl ImportSession {
     pub(crate) fn open(
         &self,
         config_db: &Path,
+        run_db: &Path,
         config_id: i64,
         expected_generation: Option<&str>,
         source_path: &Path,
@@ -152,11 +154,22 @@ impl ImportSession {
         tx.commit().map_err(db_error)?;
 
         let range = preview_window(info, &config)?;
+        let workorder_sn = config["workorder"]["sn"]
+            .as_str()
+            .or_else(|| config["workorder"]["barcode"].as_str())
+            .map(str::trim)
+            .filter(|sn| !sn.is_empty());
+        let stem_fallback = source_path
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .map(str::trim)
+            .filter(|stem| !stem.is_empty());
+        let reservation = reserve_unique_run_id(run_db, workorder_sn.or(stem_fallback), true)?;
         let identity = SelectionId {
             session,
             token: new_uuid()?,
             ids: ImportIds {
-                run_id: new_uuid()?,
+                run_id: reservation.run_id().to_owned(),
                 audio_id: new_uuid()?,
                 save_job_id: new_uuid()?,
             },
@@ -186,6 +199,7 @@ impl ImportSession {
             }
             state.current.replace(Selected {
                 identity,
+                _reservation: Some(reservation),
                 config_db: config_db.to_owned(),
                 config_id,
                 config_generation: expected_generation.map(str::to_owned),
@@ -436,6 +450,9 @@ impl SaveJob {
         let selected = find_mut(&mut state, self.identity.session, &self.identity.token)?;
         selected.phase = phase;
         selected.detail = detail;
+        if matches!(phase, Phase::Registered | Phase::Failed) {
+            selected._reservation = None;
+        }
         self.settled = true;
         Ok(())
     }
@@ -676,7 +693,7 @@ pub(crate) mod tests {
         }
 
         fn open_selection(&self, editor: &ImportSession) -> Value {
-            editor.open(&self.config, 1, None, &self.source, 7, &|| false).unwrap()
+            editor.open(&self.config, &self.run, 1, None, &self.source, 7, &|| false).unwrap()
         }
     }
 
@@ -988,8 +1005,10 @@ pub(crate) mod tests {
         let fixture = fixture();
         let editor = ImportSession::default();
         let view = editor
-            .open(&fixture.config, 1, None, &fixture.source, 7, &|| false)
+            .open(&fixture.config, &fixture.run, 1, None, &fixture.source, 7, &|| false)
             .unwrap();
+        assert!(view["run_id"].as_str().unwrap().starts_with("selected_"));
+        assert!(crate::develop_run_judgment::develop_run_id(view["run_id"].as_str().unwrap()));
         let token = json!({"source_token":view["source_token"]});
         assert_eq!(view["frames"], "4");
         assert_eq!(view["wav_channels"], 2);
@@ -1054,7 +1073,7 @@ pub(crate) mod tests {
         let fixture = fixture();
         let editor = ImportSession::default();
         let view = editor
-            .open(&fixture.config, 1, None, &fixture.source, 3, &|| false)
+            .open(&fixture.config, &fixture.run, 1, None, &fixture.source, 3, &|| false)
             .unwrap();
         let token = json!({"source_token":view["source_token"]});
         let result = editor.save(&fixture.run, 3, &save_request(&view), &|| false, || {
@@ -1077,7 +1096,7 @@ pub(crate) mod tests {
         );
         assert_eq!(
             editor
-                .open(&fixture.config, 1, None, &fixture.source, 3, &|| false)
+                .open(&fixture.config, &fixture.run, 1, None, &fixture.source, 3, &|| false)
                 .unwrap_err()
                 .0,
             "IMPORT_RECOVERY_REQUIRED"
@@ -1111,6 +1130,7 @@ pub(crate) mod tests {
             editor
                 .open(
                     &fixture.config,
+                    &fixture.run,
                     1,
                     Some("stale"),
                     &fixture.source,
@@ -1122,7 +1142,7 @@ pub(crate) mod tests {
             "CONFIG_SELECTION_CHANGED"
         );
         let view = editor
-            .open(&fixture.config, 1, None, &fixture.source, 5, &|| false)
+            .open(&fixture.config, &fixture.run, 1, None, &fixture.source, 5, &|| false)
             .unwrap();
         let token = json!({"source_token":view["source_token"]});
         let conn = Connection::open(&fixture.config).unwrap();
@@ -1135,5 +1155,41 @@ pub(crate) mod tests {
             "selected"
         );
         assert!(!fixture.run.parent().unwrap().join("run_audio").exists());
+    }
+
+    #[test]
+    fn case_only_wav_stems_mint_distinct_readable_run_ids_and_avoid_uncertain_collisions() {
+        let fixture = fixture();
+        let dir_lower = fixture.run.parent().unwrap().join("lower");
+        let dir_upper = fixture.run.parent().unwrap().join("upper");
+        fs::create_dir_all(&dir_lower).unwrap();
+        fs::create_dir_all(&dir_upper).unwrap();
+        let src_lower = dir_lower.join("part-a.wav");
+        let src_upper = dir_upper.join("PART-A.wav");
+        fs::write(&src_lower, &fixture.wav).unwrap();
+        fs::write(&src_upper, &fixture.wav).unwrap();
+
+        let editor_a = ImportSession::default();
+        let editor_b = ImportSession::default();
+        let view_a = editor_a
+            .open(&fixture.config, &fixture.run, 1, None, &src_lower, 1, &|| false)
+            .unwrap();
+        let view_b = editor_b
+            .open(&fixture.config, &fixture.run, 1, None, &src_upper, 2, &|| false)
+            .unwrap();
+        let run_a = view_a["run_id"].as_str().unwrap();
+        let run_b = view_b["run_id"].as_str().unwrap();
+        assert!(run_a.starts_with("part-a_"));
+        assert!(run_b.starts_with("PART-A_"));
+        assert_ne!(run_a.to_ascii_uppercase(), run_b.to_ascii_uppercase());
+
+        let (saved_a, ()) = editor_a
+            .save(&fixture.run, 1, &save_request(&view_a), &|| false, || Ok(()))
+            .unwrap();
+        assert_eq!(saved_a["phase"], "registered");
+        let (saved_b, ()) = editor_b
+            .save(&fixture.run, 2, &save_request(&view_b), &|| false, || Ok(()))
+            .unwrap();
+        assert_eq!(saved_b["phase"], "registered");
     }
 }

@@ -23,7 +23,7 @@ use serde_json::{json, Value};
 use crate::develop_analysis_store::{AnalysisStore, RegisteredAudio};
 use crate::develop_capture_store::{encoding_text, PlcObservedCursor};
 use crate::develop_run_history::schema_version;
-use crate::develop_run_judgment::develop_uuid;
+use crate::develop_run_judgment::{develop_run_id, develop_uuid};
 
 type Error = (&'static str, String);
 type Result<T> = std::result::Result<T, Error>;
@@ -608,7 +608,7 @@ pub(crate) fn open_analysis_capture_typed(
     registered: &RegisteredAudio,
     cancellation: impl Fn() -> bool + Send + 'static,
 ) -> std::result::Result<AnalysisCaptureInput, StftAudioOpenError> {
-    if !develop_uuid(&registered.run_id) || !develop_uuid(&registered.audio_id) {
+    if !develop_run_id(&registered.run_id) || !develop_uuid(&registered.audio_id) {
         return Err(invalid("分析需要有效的运行和音频编号").into());
     }
     let cancellation = Arc::new(Mutex::new(cancellation));
@@ -691,7 +691,7 @@ pub(crate) fn inspect_confirmed_prefix(
     run_id: &str,
     cancellation: impl Fn() -> bool + Send + 'static,
 ) -> Result<Value> {
-    if !develop_uuid(run_id) {
+    if !develop_run_id(run_id) {
         return Err(invalid("运行编号无效"));
     }
     let cancellation = Arc::new(Mutex::new(cancellation));
@@ -790,7 +790,7 @@ pub(crate) fn copy_confirmed_prefix(
     run_id: &str,
     cancellation: impl Fn() -> bool + Send + 'static,
 ) -> Result<Value> {
-    if !develop_uuid(run_id) {
+    if !develop_run_id(run_id) {
         return Err(invalid("运行编号无效"));
     }
     let cancellation = Arc::new(Mutex::new(cancellation));

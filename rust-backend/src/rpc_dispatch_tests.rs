@@ -2762,7 +2762,7 @@ fn imported_initial_analysis_commits_while_armed_and_capturing() {
     // Seed a real import, then keep the run DB's write slot until the
     // dispatcher has logged in and a resident capture has started.
     let editor = develop_import_rpc::ImportSession::default();
-    let source = editor.open(&fixture.config, 1, None, &fixture.source, 7, &|| false).unwrap();
+    let source = editor.open(&fixture.config, &fixture.run, 1, None, &fixture.source, 7, &|| false).unwrap();
     let (saved, ()) = editor.save(&fixture.run, 7, &develop_import_rpc::tests::save_request(&source),
         &|| false, || Ok(())).unwrap();
     assert_eq!(saved["phase"], "registered");

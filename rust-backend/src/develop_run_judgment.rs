@@ -5,11 +5,13 @@
 //! original attempt and every relevant row fact again before committing.
 
 use std::{
+    collections::HashSet,
     fmt,
     fs::{self, File, OpenOptions},
     io::{self, BufReader, Read},
     os::windows::fs::{MetadataExt, OpenOptionsExt},
     path::Path,
+    sync::{Mutex, OnceLock},
     time::{Duration, SystemTime},
 };
 
@@ -237,8 +239,8 @@ fn positive_revision(value: &Value) -> Option<i64> {
 fn request_id(params: &Value) -> Result<&str> {
     params["run_id"]
         .as_str()
-        .filter(|value| develop_uuid(value))
-        .ok_or_else(|| invalid("运行编号不是规范 UUIDv4"))
+        .filter(|value| develop_run_id(value))
+        .ok_or_else(|| invalid("运行编号无效"))
 }
 
 pub(crate) fn develop_uuid(value: &str) -> bool {
@@ -254,6 +256,326 @@ pub(crate) fn develop_uuid(value: &str) -> bool {
                 8 | 13 | 18 | 23 => byte == b'-',
                 _ => is_hex(byte),
             })
+}
+
+pub(crate) fn sanitize_run_sn_token(raw: Option<&str>) -> String {
+    let trimmed = raw.map(str::trim).unwrap_or("");
+    let mut mapped = String::with_capacity(trimmed.len().min(64));
+    for ch in trimmed.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '-' {
+            mapped.push(ch);
+        } else if !mapped.ends_with('_') {
+            mapped.push('_');
+        }
+    }
+    let stripped = mapped.trim_start_matches(['_', '-']).trim_end_matches('_');
+    let truncated = &stripped[..stripped.len().min(48)];
+    let token = truncated.trim_end_matches('_');
+    if token.is_empty() {
+        "NOSN".to_owned()
+    } else {
+        token.to_owned()
+    }
+}
+
+pub(crate) fn develop_run_id(value: &str) -> bool {
+    develop_uuid(value) || canonical_readable_run_id(value)
+}
+
+pub(crate) fn canonical_readable_run_id(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    // Suffix `_\d{8}_\d{6}_[A-Z0-9]{6}` is 23 bytes; `<SN_TOKEN>` is 1..=48 bytes -> 24..=71 bytes.
+    if !(24..=71).contains(&bytes.len()) {
+        return false;
+    }
+    let sn_end = bytes.len() - 23;
+    if !(1..=48).contains(&sn_end)
+        || !bytes[0].is_ascii_alphanumeric()
+        || !bytes[1..sn_end]
+            .iter()
+            .all(|&b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        || bytes[sn_end] != b'_'
+        || bytes[sn_end + 9] != b'_'
+        || bytes[sn_end + 16] != b'_'
+    {
+        return false;
+    }
+    let date_bytes = &bytes[sn_end + 1..sn_end + 9];
+    let time_bytes = &bytes[sn_end + 10..sn_end + 16];
+    let rand_bytes = &bytes[sn_end + 17..];
+    if !date_bytes.iter().all(u8::is_ascii_digit)
+        || !time_bytes.iter().all(u8::is_ascii_digit)
+        || !rand_bytes
+            .iter()
+            .all(|&b| b.is_ascii_uppercase() || b.is_ascii_digit())
+    {
+        return false;
+    }
+    let parse_num = |slice: &[u8]| -> u32 {
+        slice
+            .iter()
+            .fold(0u32, |acc, &b| acc * 10 + u32::from(b - b'0'))
+    };
+    let year = parse_num(&date_bytes[0..4]);
+    let month = parse_num(&date_bytes[4..6]);
+    let day = parse_num(&date_bytes[6..8]);
+    let hour = parse_num(&time_bytes[0..2]);
+    let minute = parse_num(&time_bytes[2..4]);
+    let second = parse_num(&time_bytes[4..6]);
+    if !(1..=9999).contains(&year) || !(1..=12).contains(&month) {
+        return false;
+    }
+    let is_leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_leap {
+                29
+            } else {
+                28
+            }
+        }
+        _ => return false,
+    };
+    (1..=max_day).contains(&day) && hour <= 23 && minute <= 59 && second <= 60
+}
+
+const RAND6_ALPHABET: &[u8; 36] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+
+pub(crate) fn draw_rand6() -> std::result::Result<[u8; 6], String> {
+    let mut out = [0u8; 6];
+    let mut filled = 0usize;
+    let mut buf = [0u8; 16];
+    while filled < 6 {
+        getrandom::fill(&mut buf).map_err(|e| format!("无法读取系统安全随机数：{e}"))?;
+        for &byte in &buf {
+            // 252 == 36 * 7: reject 252..=255 for zero modulo bias across [0-9A-Z].
+            if byte < 252 {
+                out[filled] = RAND6_ALPHABET[usize::from(byte % 36)];
+                filled += 1;
+                if filled == 6 {
+                    break;
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn format_utc8_timestamp(now: SystemTime) -> std::result::Result<String, String> {
+    let secs = match now.duration_since(SystemTime::UNIX_EPOCH) {
+        Ok(d) => i64::try_from(d.as_secs()).map_err(|_| "系统时间超出支持范围".to_owned())?,
+        Err(e) => {
+            let neg = i64::try_from(e.duration().as_secs())
+                .map_err(|_| "系统时间超出支持范围".to_owned())?;
+            -neg
+        }
+    };
+    let utc8_secs = secs
+        .checked_add(8 * 3600)
+        .ok_or_else(|| "系统时间超出支持范围".to_owned())?;
+    let days = utc8_secs.div_euclid(86_400);
+    let sec_of_day = utc8_secs.rem_euclid(86_400);
+    let hour = sec_of_day / 3600;
+    let minute = (sec_of_day % 3600) / 60;
+    let second = sec_of_day % 60;
+    // Howard Hinnant's civil_from_days algorithm (exact proleptic Gregorian calendar).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if month <= 2 { y + 1 } else { y };
+    if !(1..=9999).contains(&year) {
+        return Err("系统时间年份超出支持范围".into());
+    }
+    Ok(format!(
+        "{year:04}{month:02}{day:02}_{hour:02}{minute:02}{second:02}"
+    ))
+}
+
+#[allow(dead_code)]
+pub(crate) fn generate_develop_run_id(
+    sn: Option<&str>,
+    now: SystemTime,
+) -> std::result::Result<String, String> {
+    let token = sanitize_run_sn_token(sn);
+    let ts = format_utc8_timestamp(now)?;
+    let rand6 = draw_rand6()?;
+    let rand_str = std::str::from_utf8(&rand6).expect("ASCII [0-9A-Z]");
+    Ok(format!("{token}_{ts}_{rand_str}"))
+}
+
+static IN_FLIGHT_RUN_IDS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+
+fn in_flight_run_ids() -> &'static Mutex<HashSet<String>> {
+    IN_FLIGHT_RUN_IDS.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+#[derive(Debug)]
+pub(crate) struct RunIdReservation {
+    run_id: String,
+    upper_key: String,
+}
+
+impl RunIdReservation {
+    pub(crate) fn run_id(&self) -> &str {
+        &self.run_id
+    }
+}
+
+impl Drop for RunIdReservation {
+    fn drop(&mut self) {
+        let mut set = in_flight_run_ids()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        set.remove(&self.upper_key);
+    }
+}
+
+pub(crate) fn reserve_unique_run_id(
+    run_db_path: &Path,
+    sn: Option<&str>,
+    check_import_audio: bool,
+) -> Result<RunIdReservation> {
+    reserve_unique_run_id_at(
+        run_db_path,
+        sn,
+        SystemTime::now(),
+        check_import_audio,
+        draw_rand6,
+    )
+}
+
+pub(crate) fn reserve_unique_run_id_at(
+    run_db_path: &Path,
+    sn: Option<&str>,
+    now: SystemTime,
+    check_import_audio: bool,
+    mut draw: impl FnMut() -> std::result::Result<[u8; 6], String>,
+) -> Result<RunIdReservation> {
+    let mut in_flight = in_flight_run_ids()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let token = sanitize_run_sn_token(sn);
+    let ts = format_utc8_timestamp(now).map_err(|msg| ("RUN_ID_CLOCK", msg))?;
+    for _ in 0..1024 {
+        let rand6 = draw().map_err(|msg| ("RUN_ID_CSPRNG", msg))?;
+        if !rand6
+            .iter()
+            .all(|&b| b.is_ascii_uppercase() || b.is_ascii_digit())
+        {
+            return Err(("RUN_ID_CSPRNG", "生成的运行随机码不是大写字母或数字".into()));
+        }
+        let rand_str = std::str::from_utf8(&rand6).expect("ASCII [0-9A-Z]");
+        let candidate = format!("{token}_{ts}_{rand_str}");
+        let upper = candidate.to_ascii_uppercase();
+        if in_flight.contains(&upper) {
+            continue;
+        }
+        if run_id_exists_in_db(run_db_path, &candidate)? {
+            continue;
+        }
+        if check_import_audio && import_artifact_exists(run_db_path, &candidate, &upper)? {
+            continue;
+        }
+        in_flight.insert(upper.clone());
+        return Ok(RunIdReservation {
+            run_id: candidate,
+            upper_key: upper,
+        });
+    }
+    Err(("RUN_ID_EXHAUSTED", "无法分配不冲突的运行编号".into()))
+}
+
+fn run_id_exists_in_db(run_db_path: &Path, candidate: &str) -> Result<bool> {
+    if !run_db_path.is_absolute() {
+        return Ok(false);
+    }
+    let metadata = match fs::symlink_metadata(run_db_path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(db_error(error)),
+    };
+    if !metadata.is_file() || metadata.len() == 0 {
+        return Ok(false);
+    }
+    if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(("RUN_HISTORY_DATABASE", "运行数据库必须是普通文件".into()));
+    }
+    let conn = Connection::open_with_flags(
+        run_db_path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX
+            | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+    .map_err(db_error)?;
+    conn.busy_timeout(Duration::from_millis(250))
+        .map_err(db_error)?;
+    let has_run_table: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM main.sqlite_master WHERE type='table' AND name='run')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(db_error)?;
+    if !has_run_table {
+        return Ok(false);
+    }
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM main.run WHERE LOWER(run_id) = LOWER(?1) LIMIT 1)",
+        [candidate],
+        |row| row.get(0),
+    )
+    .map_err(db_error)
+}
+
+fn import_artifact_exists(run_db_path: &Path, candidate: &str, upper: &str) -> Result<bool> {
+    if !run_db_path.is_absolute() {
+        return Ok(false);
+    }
+    let Some(parent) = run_db_path.parent() else {
+        return Ok(false);
+    };
+    let run_audio = parent.join("run_audio");
+    match fs::symlink_metadata(&run_audio) {
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(db_error(error)),
+    }
+    for direct in [
+        run_audio.join(format!("{candidate}.wav")),
+        run_audio.join(format!(".import-{candidate}.json")),
+    ] {
+        match fs::symlink_metadata(&direct) {
+            Ok(_) => return Ok(true),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(db_error(error)),
+        }
+    }
+    let wav_upper = format!("{upper}.WAV");
+    let witness_upper = format!(".IMPORT-{upper}.JSON");
+    let staged_prefix = format!(".IMPORT-{upper}-");
+    for entry in fs::read_dir(&run_audio).map_err(db_error)? {
+        let entry = entry.map_err(db_error)?;
+        let name = entry.file_name();
+        let Some(text) = name.to_str() else {
+            continue;
+        };
+        let entry_upper = text.to_ascii_uppercase();
+        if entry_upper == wav_upper
+            || entry_upper == witness_upper
+            || (entry_upper.starts_with(&staged_prefix) && entry_upper.ends_with(".WAV.PART"))
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn is_hex(byte: u8) -> bool {
@@ -1039,5 +1361,174 @@ mod tests {
                 ["fault_label"],
             "不良"
         );
+    }
+
+    #[test]
+    fn sanitizes_sn_tokens_and_validates_dual_run_ids_with_exact_calendar_rules() {
+        use std::time::UNIX_EPOCH;
+
+        assert_eq!(sanitize_run_sn_token(None), "NOSN");
+        assert_eq!(sanitize_run_sn_token(Some("")), "NOSN");
+        assert_eq!(sanitize_run_sn_token(Some("   \t\r\n  ")), "NOSN");
+        assert_eq!(sanitize_run_sn_token(Some("---___///中文")), "NOSN");
+        assert_eq!(sanitize_run_sn_token(Some("  M-1-  ")), "M-1-");
+        assert_eq!(
+            sanitize_run_sn_token(Some(" _-SN/2026 #01·轴_ ")),
+            "SN_2026_01"
+        );
+        let long_sn = format!("{}//TAIL", "A".repeat(47));
+        let truncated = sanitize_run_sn_token(Some(&long_sn));
+        assert_eq!(truncated, "A".repeat(47));
+        assert!(!truncated.ends_with('_'));
+        let exact_48 = sanitize_run_sn_token(Some(&"B-".repeat(30)));
+        assert_eq!(exact_48.len(), 48);
+
+        let fixed_time = UNIX_EPOCH + Duration::from_secs(1_796_257_815); // 2026-12-03 00:30:15 UTC -> 08:30:15 UTC+8
+        let generated = generate_develop_run_id(Some("MD3726120204558"), fixed_time).unwrap();
+        assert!(
+            generated.starts_with("MD3726120204558_20261203_083015_"),
+            "unexpected generated run_id: {generated}"
+        );
+        assert_eq!(generated.len(), 15 + 1 + 8 + 1 + 6 + 1 + 6);
+        assert!(develop_run_id(&generated));
+
+        let nosn_generated = generate_develop_run_id(None, fixed_time).unwrap();
+        assert!(nosn_generated.starts_with("NOSN_20261203_083015_"));
+        assert!(develop_run_id(&nosn_generated));
+
+        for valid in [
+            RUN,
+            "a_20261203_083015_A3F9K2",
+            "M-1-_20240229_235960_000000",
+            "SN_01_20000229_000000_ZZZZZZ",
+            &format!("{}_20261231_235959_ABC123", "X".repeat(48)),
+        ] {
+            assert!(develop_run_id(valid), "expected valid run_id: {valid}");
+        }
+
+        for invalid_id in [
+            "",
+            "12345678-1234-4321-8234-12345678000A", // uppercase UUIDv4
+            "_SN_20261203_083015_A3F9K2",
+            "-SN_20261203_083015_A3F9K2",
+            "SN_20261203_083015_a3f9k2", // lowercase rand6
+            "SN_20260229_083015_A3F9K2", // 2026 is not leap year
+            "SN_19000229_083015_A3F9K2", // 1900 is not leap year
+            "SN_20260431_083015_A3F9K2", // April has 30 days
+            "SN_20260010_083015_A3F9K2", // month 00
+            "SN_20261310_083015_A3F9K2", // month 13
+            "SN_20261200_083015_A3F9K2", // day 00
+            "SN_20261203_240000_A3F9K2", // hour 24
+            "SN_20261203_086000_A3F9K2", // minute 60
+            "SN_20261203_083061_A3F9K2", // second 61
+            "SN_00000101_000000_A3F9K2", // year 0000
+            &format!("{}_20261231_235959_ABC123", "X".repeat(49)), // > 48 SN token (72 bytes)
+        ] {
+            assert!(
+                !develop_run_id(invalid_id),
+                "expected invalid run_id: {invalid_id}"
+            );
+        }
+    }
+
+    #[test]
+    fn serialized_case_insensitive_reservation_avoids_inflight_db_and_import_witness_collisions() {
+        use std::collections::VecDeque;
+        use std::time::UNIX_EPOCH;
+
+        let (_temporary, db_path, conn) = fixture(FAULTS);
+        let run_audio = db_path.parent().unwrap().join("run_audio");
+        fs::create_dir_all(&run_audio).unwrap();
+        let fixed_time = UNIX_EPOCH + Duration::from_secs(1_796_257_815); // 20261203_083015 UTC+8
+
+        // Seed DB with lowercase "db-sn_20261203_083015_DBCOLL"
+        conn.execute(
+            "INSERT INTO run(run_id, config_id, state) VALUES(?1, 7, 'SUCCEEDED')",
+            params!["db-sn_20261203_083015_DBCOLL"],
+        )
+        .unwrap();
+
+        // Seed run_audio with lowercase wav and witness files for "part-a"
+        fs::write(run_audio.join("part-a_20261203_083015_WAVCOL.wav"), b"riff").unwrap();
+        fs::write(
+            run_audio.join(".import-part-a_20261203_083015_WITCOL.json"),
+            b"{}",
+        )
+        .unwrap();
+        fs::write(
+            run_audio.join(".import-part-a_20261203_083015_PRTCOL-0123456789abcdef0123456789abcdef.wav.part"),
+            b"part",
+        )
+        .unwrap();
+
+        // 1. In-flight case-insensitive collision ("part-a" held -> "PART-A" draws next code)
+        let mut codes = VecDeque::from(["INFLGT", "UNIQUE"]);
+        let held = reserve_unique_run_id_at(
+            &db_path,
+            Some("part-a"),
+            fixed_time,
+            false,
+            || Ok(*codes.pop_front().unwrap().as_bytes().first_chunk::<6>().unwrap()),
+        )
+        .unwrap();
+        assert_eq!(held.run_id(), "part-a_20261203_083015_INFLGT");
+
+        let mut codes2 = VecDeque::from(["INFLGT", "NEXT01"]);
+        let second = reserve_unique_run_id_at(
+            &db_path,
+            Some("PART-A"),
+            fixed_time,
+            false,
+            || Ok(*codes2.pop_front().unwrap().as_bytes().first_chunk::<6>().unwrap()),
+        )
+        .unwrap();
+        assert_eq!(second.run_id(), "PART-A_20261203_083015_NEXT01");
+
+        // Dropping `held` releases its in-flight slot.
+        drop(held);
+        let mut codes3 = VecDeque::from(["INFLGT"]);
+        let reclaimed = reserve_unique_run_id_at(
+            &db_path,
+            Some("PART-A"),
+            fixed_time,
+            false,
+            || Ok(*codes3.pop_front().unwrap().as_bytes().first_chunk::<6>().unwrap()),
+        )
+        .unwrap();
+        assert_eq!(reclaimed.run_id(), "PART-A_20261203_083015_INFLGT");
+        drop(reclaimed);
+        drop(second);
+
+        // 2. DB case-insensitive collision ("DB-SN" collides with "db-sn_..._DBCOLL")
+        let mut db_codes = VecDeque::from(["DBCOLL", "DBOK02"]);
+        let db_reserved = reserve_unique_run_id_at(
+            &db_path,
+            Some("DB-SN"),
+            fixed_time,
+            false,
+            || Ok(*db_codes.pop_front().unwrap().as_bytes().first_chunk::<6>().unwrap()),
+        )
+        .unwrap();
+        assert_eq!(db_reserved.run_id(), "DB-SN_20261203_083015_DBOK02");
+        drop(db_reserved);
+
+        // 3. Offline import WAV / witness / staged-part case-only collisions
+        let mut import_codes = VecDeque::from(["WAVCOL", "WITCOL", "PRTCOL", "IMPOK3"]);
+        let import_reserved = reserve_unique_run_id_at(
+            &db_path,
+            Some("PART-A"),
+            fixed_time,
+            true,
+            || Ok(*import_codes.pop_front().unwrap().as_bytes().first_chunk::<6>().unwrap()),
+        )
+        .unwrap();
+        assert_eq!(import_reserved.run_id(), "PART-A_20261203_083015_IMPOK3");
+        drop(import_reserved);
+
+        // 4. Succeeds without blocking even while another connection holds BEGIN IMMEDIATE on run_v2.db
+        conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let under_writer_lock = reserve_unique_run_id(&db_path, Some("LOCK-TEST"), false).unwrap();
+        assert!(under_writer_lock.run_id().starts_with("LOCK-TEST_"));
+        conn.execute_batch("ROLLBACK").unwrap();
     }
 }

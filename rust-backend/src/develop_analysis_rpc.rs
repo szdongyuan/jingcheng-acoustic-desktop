@@ -11,7 +11,7 @@ use crate::develop_analysis_store::{
 };
 use crate::develop_capture_recovery_rpc::{open_analysis_capture, AnalysisCaptureInput};
 use crate::develop_import_analysis::{self, VerifiedImportInput};
-use crate::develop_run_judgment::develop_uuid;
+use crate::develop_run_judgment::{develop_run_id, develop_uuid};
 use crate::runtime_resources::{BackgroundIo, RuntimeResources, Work};
 use crate::{try_device_write_gate, DeviceWriteGate};
 use jingchen_backend::develop_analysis_inputs::FrozenDevelopAnalysis;
@@ -412,7 +412,7 @@ impl AnalysisJobs {
         resources: &Arc<RuntimeResources>,
         mode: AnalysisMode,
     ) -> Result<Value> {
-        let run_id = identifier(&params["run_id"])?;
+        let run_id = run_identifier(&params["run_id"])?;
         let audio_id = identifier(&params["audio_id"])?;
         if let Some(existing) = self
             .jobs
@@ -555,7 +555,7 @@ impl AnalysisJobs {
         run_id: &Value,
         audio_id: &Value,
     ) -> Result<Value> {
-        let run_id = identifier(run_id)?;
+        let run_id = run_identifier(run_id)?;
         let audio_id = identifier(audio_id)?;
         if let Some(job) = self.jobs.iter().rev().find(|job| {
             job.session == session && job.run_id == run_id && job.audio_id == audio_id
@@ -1074,6 +1074,14 @@ fn settle_unfinished(
         status.detail = Some(failure.detail);
     });
     Ok(())
+}
+
+fn run_identifier(value: &Value) -> Result<String> {
+    value
+        .as_str()
+        .filter(|id| develop_run_id(id))
+        .map(str::to_owned)
+        .ok_or(("INVALID_ARGUMENT", "分析的录音、运行或尝试编号无效".into()))
 }
 
 fn identifier(value: &Value) -> Result<String> {

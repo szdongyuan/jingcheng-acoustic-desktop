@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-use super::{db_error, develop_uuid, invalid, open, schema_version, Result, MAX_DB_RESULT_BYTES};
+use super::{db_error, develop_run_id, invalid, open, schema_version, Result, MAX_DB_RESULT_BYTES};
 
 const GOOD: &str = "良品";
 const GENERIC_BAD: &str = "不良";
@@ -357,7 +357,7 @@ fn validate_selection<'a>(mut run_ids: impl ExactSizeIterator<Item = &'a str>) -
         return Err(invalid("请选择 1 至 100 条运行"));
     }
     let mut seen = BTreeSet::new();
-    if run_ids.any(|id| !develop_uuid(id) || !seen.insert(id)) {
+    if run_ids.any(|id| !develop_run_id(id) || !seen.insert(id)) {
         return Err(invalid("运行编号无效或重复"));
     }
     Ok(())

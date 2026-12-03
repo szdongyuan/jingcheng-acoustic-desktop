@@ -2756,7 +2756,8 @@ mod tests {
 
         let (release, resume) = std::sync::mpsc::channel();
         let worker = thread::spawn(move || { let _ = resume.recv(); });
-        let job = Job { session:1, config_id:5, trigger:CaptureTrigger::Manual, run_id:"run".into(), control, worker };
+        control.update(|status| status.run_id = "run".into());
+        let job = Job { session:1, config_id:5, trigger:CaptureTrigger::Manual, capture_id:"cap".into(), control, worker };
         for phase in ["preparing", "capturing", "saving"] {
             job.control.update(|status| status.phase = phase);
             let active = job.snapshot().unwrap();

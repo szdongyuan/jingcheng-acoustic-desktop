@@ -725,3 +725,150 @@ test('LiveRecordingDashboard renders live canvas charts across all 10 configured
     },
   );
 });
+
+test('delayed-SN PLC capture keeps one pinned live card and uninterrupted preview across NOSN -> SN run_id transition', async () => {
+  const captureId = uuid(77);
+  const newerCaptureId = uuid(78);
+  const initialRunId = 'NOSN_20261203_083015_AAAAAA';
+  const finalRunId = 'PLC-SN-8899_20261203_083016_BBBBBB';
+  const newerRunId = 'ST1-SN-1001_20261203_083017_CCCCCC';
+  const layouts = layoutReads();
+  const previews = [];
+  let captureRuns = [];
+  let factoryState = { phase: 'idle', arm_id: null, can_disarm: false, stations: [] };
+  let historyEntries = [];
+  const bridge = {
+    invokeDashboardLayout(method, params, token) {
+      assert.equal(method, 'test.dashboard_layout');
+      return layouts.read(params, token);
+    },
+    async invoke(method, params) {
+      switch (method) {
+        case 'system.status': return status;
+        case 'auth.login': return { username: params.username, role: params.role };
+        case 'test.restore_config_selection': return { choices: [one, two], missing: [] };
+        case 'develop.capture_status': return { ...(captureRuns.at(-1) ?? { phase: 'idle' }), runs: captureRuns };
+        case 'develop.factory_status': return factoryState;
+        case 'develop.live_preview': previews.push(params); return preview(params.run_id, params.run_id === newerCaptureId ? '1' : '2');
+        case 'runs.history': return { available: true, entries: historyEntries, next_cursor: null };
+        case 'runs.historical_dashboard': return {
+          ...historicalFixture,
+          run_id: params.run_id,
+          config_id: '2',
+          causal_revision: params.expected.causal_revision,
+          manual_judgment_revision: params.expected.manual_judgment_revision,
+        };
+        default: assert.fail(`Unexpected RPC: ${method}`);
+      }
+    },
+  };
+
+  await mount(h(App), bridge, async ({ document: doc, poll, advance }) => {
+    await login(doc);
+    await resolve(layouts.calls[0], ok(wire(one)));
+    await resolve(layouts.calls[1], ok(wire(two)));
+
+    // 1. Station 2 starts PLC capture with NOSN_..., followed by Station 1 so Station 2 is non-head and pinnable!
+    captureRuns = [
+      {
+        capture_id: captureId,
+        run_id: initialRunId,
+        config_id: '2',
+        trigger_source: 'PLC',
+        phase: 'capturing',
+        target_frames: 48000,
+        durable_frames: 12000,
+        workorder: null,
+      },
+      {
+        capture_id: newerCaptureId,
+        run_id: newerRunId,
+        config_id: '1',
+        trigger_source: 'PLC',
+        phase: 'capturing',
+        target_frames: 48000,
+        durable_frames: 4000,
+        workorder: { sn: 'ST1-SN-1001', model: 'M-1001' },
+      },
+    ];
+    factoryState = {
+      phase: 'armed',
+      arm_id: 'arm-delayed-sn',
+      can_disarm: false,
+      stations: [
+        {
+          config_id: '2',
+          plc_id: '2',
+          config_generation: two.config_generation,
+          phase: 'pending',
+          capture_id: captureId,
+          run_id: initialRunId,
+          run_phase: 'capturing',
+          workorder: null,
+        },
+        {
+          config_id: '1',
+          plc_id: '1',
+          config_generation: one.config_generation,
+          phase: 'pending',
+          capture_id: newerCaptureId,
+          run_id: newerRunId,
+          run_phase: 'capturing',
+          workorder: { sn: 'ST1-SN-1001', model: 'M-1001', rotation_speed: 1500 },
+        },
+      ],
+    };
+    await advance(500);
+    await poll();
+
+    let cards = [...doc.querySelectorAll('.develop-run-card')];
+    assert.equal(cards.length, 2);
+    const station2Card = cards.find(card => card.textContent.includes('工位 2'));
+    assert.ok(station2Card);
+    assert.match(station2Card.textContent, /工位 2 · —/);
+    // Pin Station 2's non-head card (sets followLatest = false, pinnedLiveRunId = captureId)
+    await click(station2Card.querySelector('.develop-run-select'));
+    assert.ok(station2Card.classList.contains('selected'));
+    previews.length = 0;
+    await advance(150);
+    assert.ok(previews.length > 0 && previews.every(call => call.run_id === captureId),
+      'Pinned LiveRecordingDashboard polls by stable captureId');
+
+    // 2. S7 workorder resolves PLC-SN-8899 mid-capture: run_id changes while capture_id stays identical
+    captureRuns = [
+      {
+        capture_id: captureId,
+        run_id: finalRunId,
+        config_id: '2',
+        trigger_source: 'PLC',
+        phase: 'capturing',
+        target_frames: 48000,
+        durable_frames: 24000,
+        workorder: { sn: 'PLC-SN-8899', model: 'M-8899' },
+      },
+      captureRuns[1],
+    ];
+    factoryState = {
+      ...factoryState,
+      stations: [
+        {
+          ...factoryState.stations[0],
+          run_id: finalRunId,
+          workorder: { sn: 'PLC-SN-8899', model: 'M-8899', rotation_speed: 1500 },
+        },
+        factoryState.stations[1],
+      ],
+    };
+    await advance(500);
+    await poll();
+
+    cards = [...doc.querySelectorAll('.develop-run-card')];
+    assert.equal(cards.length, 2, 'must keep exact two live cards without duplicating or losing Station 2');
+    const updatedStation2Card = cards.find(card => card.textContent.includes('工位 2'));
+    assert.equal(updatedStation2Card, station2Card, 'DOM node stays mounted under stable captureId key');
+    assert.match(updatedStation2Card.textContent, /工位 2 · PLC-SN-8899/);
+    assert.doesNotMatch(updatedStation2Card.textContent, /录音状态待核对/, 'must never falsely enter reconciling_disappeared');
+    assert.ok(updatedStation2Card.classList.contains('selected'), 'pinned live card must stay selected across run_id transition');
+    assert.ok(previews.every(call => call.run_id === captureId), 'live preview continues uninterrupted under captureId');
+  }, [one, two]);
+});

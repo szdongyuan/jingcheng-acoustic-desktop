@@ -773,3 +773,77 @@ test("develop run data preload calls a fixed IPC channel", async () => {
   assert.deepEqual(await exposed.exportDevelopRunData(payload), { ok: true, value: { cancelled: true } });
   assert.deepEqual(calls, [["develop:export-run-data", payload]]);
 });
+
+test("packaged dist-electron/main.js path is preserved and electron/src runId validators match identically", async () => {
+  const mainJsPath = path.join(__dirname, "../dist-electron/main.js");
+  assert.equal(fs.existsSync(mainJsPath), true, "dist-electron/main.js must stay at its exact packaged path");
+
+  const electronRunId = require("../dist-electron/runId.js");
+  const ts = require("typescript");
+  const srcRunIdSource = fs.readFileSync(path.join(__dirname, "../src/runId.ts"), "utf8");
+  const srcExports = {};
+  vm.runInNewContext(
+    ts.transpileModule(srcRunIdSource, { compilerOptions: { module: ts.ModuleKind.CommonJS } }).outputText,
+    { exports: srcExports },
+  );
+
+  const cases = [
+    ["12345678-1234-4321-8234-123456789abc", true, true],
+    ["MD3726120204558_20261203_083015_A3F9K2", true, false],
+    ["NOSN_20240229_235960_000000", true, false],
+    ["M-1-_20000229_000000_ZZZZZZ", true, false],
+    [`${"A".repeat(48)}_20261231_235959_ABC123`, true, false],
+    ["a_20261203_083015_A3F9K2", true, false],
+    ["", false, false],
+    ["12345678-1234-4321-8234-123456789ABC", false, false],
+    ["_SN_20261203_083015_A3F9K2", false, false],
+    ["-SN_20261203_083015_A3F9K2", false, false],
+    ["SN_20261203_083015_a3f9k2", false, false],
+    ["SN_20260229_083015_A3F9K2", false, false],
+    ["SN_19000229_083015_A3F9K2", false, false],
+    ["SN_20260431_083015_A3F9K2", false, false],
+    ["SN_20261203_240000_A3F9K2", false, false],
+    ["SN_20261203_086000_A3F9K2", false, false],
+    ["SN_20261203_083061_A3F9K2", false, false],
+    ["SN_00000101_000000_A3F9K2", false, false],
+    [`${"A".repeat(49)}_20261231_235959_ABC123`, false, false],
+    [null, false, false],
+    [123, false, false],
+  ];
+
+  for (const [input, expectedRunId, expectedUuid] of cases) {
+    assert.equal(electronRunId.isRunId(input), expectedRunId, `electron isRunId(${String(input)})`);
+    assert.equal(srcExports.isRunId(input), expectedRunId, `src isRunId(${String(input)})`);
+    assert.equal(electronRunId.isUuid4(input), expectedUuid, `electron isUuid4(${String(input)})`);
+    assert.equal(srcExports.isUuid4(input), expectedUuid, `src isUuid4(${String(input)})`);
+  }
+
+  // Electron export bridges accept readable run_id alongside UUIDv4 while keeping audio_id strictly UUIDv4
+  const readableRun = "MD3726120204558_20261203_083015_A3F9K2";
+  const validAudio = "12345678-1234-4321-8234-123456782001";
+  const audioCancelled = await exportDevelopRunAudio(
+    { run_id: readableRun, audio_id: validAudio },
+    async () => null,
+    async () => ({ ticket: "ticket-1" }),
+  );
+  assert.deepEqual(audioCancelled, { cancelled: true });
+
+  await assert.rejects(
+    exportDevelopRunAudio(
+      { run_id: readableRun, audio_id: readableRun },
+      async () => assert.fail("non-UUID audio_id must be rejected"),
+      async () => assert.fail("non-UUID audio_id must not invoke backend"),
+    ),
+    error => error.code === "INVALID_REQUEST",
+  );
+
+  const dataCancelled = await exportDevelopRunData(
+    {
+      run_ids: [readableRun, "12345678-1234-4321-8234-123456781001"],
+      options: { include_excel: true, include_audio: false, include_database: false, include_current_csv: false },
+    },
+    async () => null,
+    async () => ({ ticket: "ticket-2", output_kind: "xlsx" }),
+  );
+  assert.deepEqual(dataCancelled, { cancelled: true });
+});

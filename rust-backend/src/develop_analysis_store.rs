@@ -19,7 +19,8 @@ use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
 
 use crate::{
     config_scan::SCANNER_INGRESS_SCHEMA, develop_analysis_artifacts::PublishedAnalysisArtifact,
-    develop_run_history::schema_version, develop_run_judgment::develop_uuid,
+    develop_run_history::schema_version,
+    develop_run_judgment::{develop_run_id, develop_uuid},
 };
 
 const BUSY_WINDOW: Duration = Duration::from_millis(25);
@@ -411,7 +412,7 @@ pub(crate) fn next_automatic_initial_analysis(
 ) -> Result<Option<AutomaticInitialAnalysis>> {
     if let Some((accepted_at, run_id)) = after {
         if accepted_at.is_empty() || accepted_at.len() > 64 || accepted_at.contains('\0')
-            || !develop_uuid(run_id)
+            || !develop_run_id(run_id)
         {
             return Err(invalid("自动分析候选游标无效"));
         }
@@ -434,7 +435,7 @@ pub(crate) fn next_automatic_initial_analysis(
                    AND a.source_kind='IMPORTED_SOURCE' COLLATE BINARY
                    AND (a.container_format='WAV_PCM' COLLATE BINARY
                         OR (?7=3 AND a.container_format='WAV_IEEE_FLOAT' COLLATE BINARY))))
-            AND typeof(r.run_id)='text' AND length(CAST(r.run_id AS BLOB)) BETWEEN 1 AND 64
+            AND typeof(r.run_id)='text' AND length(CAST(r.run_id AS BLOB)) BETWEEN 1 AND 128
             AND typeof(a.audio_id)='text' AND length(CAST(a.audio_id AS BLOB)) BETWEEN 1 AND 64
             AND typeof(r.accepted_at)='text' AND length(CAST(r.accepted_at AS BLOB)) BETWEEN 1 AND 64
             AND CASE WHEN typeof(r.config_snapshot_json)='text'
@@ -457,7 +458,7 @@ pub(crate) fn next_automatic_initial_analysis(
         |row| Ok(AutomaticInitialAnalysis { run_id:row.get(0)?, audio_id:row.get(1)?, accepted_at:row.get(2)?, imported:row.get(3)? }),
     ).optional().map_err(db_error)?;
     if result.as_ref().is_some_and(|candidate| {
-        !develop_uuid(&candidate.run_id) || !develop_uuid(&candidate.audio_id)
+        !develop_run_id(&candidate.run_id) || !develop_uuid(&candidate.audio_id)
             || candidate.accepted_at.contains('\0')
     }) {
         return Err(conflict("自动分析候选的运行或音频身份无效"));
@@ -480,7 +481,7 @@ impl<'path> AnalysisStore<'path> {
     }
 
     fn read_registered_audio(&self, run_id: &str, audio_id: &str, source: AudioSource) -> Result<RegisteredAudio> {
-        if !develop_uuid(run_id) || !develop_uuid(audio_id) {
+        if !develop_run_id(run_id) || !develop_uuid(audio_id) {
             return Err(invalid("分析需要有效的运行和音频编号"));
         }
         let mut conn = self.open(false)?;

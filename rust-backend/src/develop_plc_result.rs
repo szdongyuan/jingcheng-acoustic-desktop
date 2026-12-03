@@ -29,7 +29,7 @@ use crate::{
     develop_capture_rpc::{CaptureOrigin, PlcCaptureCheckpoint},
     develop_plc_output_plan::{OutputValues, S7Write, Verdict},
     develop_run_history::{open_read_only, schema_version},
-    develop_run_judgment::{develop_uuid, read_saved_result, VerifiedSavedResult},
+    develop_run_judgment::{develop_run_id, develop_uuid, read_saved_result, VerifiedSavedResult},
     develop_station_plan::StationRunPlan,
     plc_profile::AcousticPeak,
 };
@@ -122,7 +122,7 @@ pub(crate) fn resolve(
         .output
         .as_ref()
         .ok_or_else(|| invalid("工位没有显式 PLC 输出契约"))?;
-    if !develop_uuid(run_id)
+    if !develop_run_id(run_id)
         || !develop_uuid(audio_id)
         || !develop_uuid(attempt_id)
         || causal_revision <= 0

@@ -39,7 +39,7 @@ use windows_sys::Win32::Storage::FileSystem::{
 use crate::develop_analysis_store::RegisteredAudio;
 use crate::develop_capture_recovery_rpc::StftAudioOpenError;
 use crate::develop_run_history::{open_read_only, schema_version};
-use crate::develop_run_judgment::develop_uuid;
+use crate::develop_run_judgment::{develop_run_id, develop_uuid};
 
 type Error = (&'static str, String);
 type Result<T> = std::result::Result<T, Error>;
@@ -278,7 +278,7 @@ fn pin_registered_wav(
     canceled: &impl Fn() -> bool,
 ) -> std::result::Result<(ImportedRegistration, AnchoredDirectory, ImportedSource), StftAudioOpenError> {
     check_cancel(canceled)?;
-    if !develop_uuid(run_id) || !develop_uuid(audio_id) {
+    if !develop_run_id(run_id) || !develop_uuid(audio_id) {
         return Err(invalid("请指定有效的离线导入运行及音频编号").into());
     }
     let registration = read_registration(db_path, run_id, audio_id)?;

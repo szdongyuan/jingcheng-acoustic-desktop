@@ -860,8 +860,8 @@ function playbackBackend(starts) {
 }
 
 test('archive keeps queries, paging, selection and export usable', async () => {
-  const first = row(1), second = row(2);
-  const imported = { ...row(3), ingress_kind: 'IMPORTED', audio: { ...row(3).audio, source_kind: 'IMPORTED_SOURCE' } };
+  const first = { ...row(1), run_id: 'MD3726120204558_20261203_083015_A3F9K2' }, second = row(2);
+  const imported = { ...row(3), run_id: 'IMP-SAMPLE_20261203_083016_B4G8M1', ingress_kind: 'IMPORTED', audio: { ...row(3).audio, source_kind: 'IMPORTED_SOURCE' } };
   const cursor = { accepted_at: first.accepted_at, run_id: first.run_id };
   const queries = [], exports = [];
   await mount(archive(), { invoke: async (method, request) => {
@@ -872,6 +872,9 @@ test('archive keeps queries, paging, selection and export usable', async () => {
       : { available: true, entries: [first], next_cursor: cursor };
   }, exportDevelopRunAudio: async request => { exports.push(request); return ok({ cancelled: false }); } }, async doc => {
     assert.equal(byId(doc, 'archive-factory-lock-banner'), null);
+    const headers = [...doc.querySelectorAll('.develop-archive-table thead th')].map(th => th.textContent.trim());
+    assert.equal(headers[1], '运行编号');
+    assert.equal(headers.includes('运行 UUID'), false);
     const model = doc.querySelector('[aria-label="产品型号"]');
     const size = doc.querySelector('[aria-label="每页"]');
     assert.equal(model.disabled, false);
@@ -1180,7 +1183,7 @@ test('an unavailable archive reports capture or backend unavailability rather th
   });
 });
 
-const picked = { config_id: '7', config_generation: null, config_name: '样品配置', source_token: uuid(5), run_id: uuid(6), audio_id: uuid(7), save_job_id: uuid(8),
+const picked = { config_id: '7', config_generation: null, config_name: '样品配置', source_token: uuid(5), run_id: 'SAMPLE-WAV_20261203_083015_A3F9K2', audio_id: uuid(7), save_job_id: uuid(8),
   file_name: '样品.wav', sample_rate: 48000, wav_channels: 1, frames: '48000', default_start_seconds: 0, default_duration_seconds: 1,
   default_start_frame: '0', default_end_frame: '48000', selected_channels: [0], container_format: 'WAV_PCM', bits_per_sample: 16, valid_bits_per_sample: 16 };
 

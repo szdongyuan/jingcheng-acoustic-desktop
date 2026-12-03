@@ -322,7 +322,7 @@ with zipfile.ZipFile(target, "r") as archive:
 function verifiedSource(fixture, receipt) {
   expect(receipt.analysis?.fixture_judgment).toMatch(/^(PASS|FAIL)$/);
   expect(receipt.config_id).toMatch(/^[1-9]\d*$/);
-  expect(receipt.run_id).toMatch(/^[a-f0-9-]{36}$/);
+  expect(receipt.run_id).toMatch(/^([a-f0-9-]{36}|[A-Za-z0-9][A-Za-z0-9_-]{0,47}_\d{8}_\d{6}_[A-Z0-9]{6})$/);
   expect(receipt.audio_id).toMatch(/^[a-f0-9-]{36}$/);
   expect(path.isAbsolute(receipt.path)).toBe(true);
   expect(fs.lstatSync(receipt.path).isFile()).toBe(true);

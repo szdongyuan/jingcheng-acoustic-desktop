@@ -164,22 +164,23 @@ async function runAlternating({ page, root, scratch, configs, geometry, stations
         const acknowledged = drainResults(factory);
         const view = stationState(factory, cycle);
         assert.notEqual(view?.run_phase, 'faulted', `${cycle.order.sn} station fault: ${view?.detail ?? ''}`);
-        const candidates = capture.runs.filter(row => !known.has(row.run_id));
+        const candidates = capture.runs.filter(row => !known.has(row.capture_id ?? row.run_id));
         assert.ok(candidates.length <= 1, `unexpected extra runs during ${cycle.order.sn}`);
         const row = candidates[0];
         if (row) {
           assert.equal(row.config_id, cycle.configId);
           assert.equal(row.trigger_source, 'PLC');
           assert.ok(!['failed', 'canceled', 'commit_pending', 'interrupted'].includes(row.phase), `${cycle.order.sn}: ${JSON.stringify(row)}`);
-          cycle.firstRunId ??= row.run_id;
-          assert.equal(cycle.firstRunId, row.run_id, 'capture identity changed before saving');
+          const stableCaptureId = row.capture_id ?? row.run_id;
+          cycle.firstCaptureId ??= stableCaptureId;
+          assert.equal(cycle.firstCaptureId, stableCaptureId, 'capture identity changed before saving');
           if (row.phase === 'saved') {
             cycle.rawObservedMs = performance.now();
             const { frames } = cycle.geometry;
             assert.deepEqual([row.target_frames, row.durable_frames, row.received_frames], [frames, frames, frames],
               `${cycle.order.sn} raw capture closed without its full planned window`);
             cycle.raw = row;
-            known.add(row.run_id);
+            known.add(stableCaptureId);
             const next = plan[offset + 1];
             if (next) {
               next.afterFinishAck = acknowledged.has(next.index);

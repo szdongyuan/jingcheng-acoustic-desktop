@@ -31,7 +31,7 @@ use zip::{write::SimpleFileOptions, CompressionMethod, ZipArchive, ZipWriter};
 
 use crate::develop_excel_export::{build_excel_workbook, parse_utc_timestamp, validate_xlsx_bytes, ExcelRecordRow};
 use crate::develop_run_history::schema_version;
-use crate::develop_run_judgment::{develop_uuid, read_saved_result};
+use crate::develop_run_judgment::{develop_run_id, develop_uuid, read_saved_result};
 
 type Result<T> = std::result::Result<T, (&'static str, String)>;
 
@@ -89,7 +89,7 @@ pub(crate) fn validate_run_ids(run_ids: &[String]) -> Result<()> {
     }
     let mut seen = HashSet::with_capacity(run_ids.len());
     for (index, run_id) in run_ids.iter().enumerate() {
-        if !develop_uuid(run_id) {
+        if !develop_run_id(run_id) {
             return Err(invalid(&format!("第 {} 条记录的运行编号无效", index + 1)));
         }
         if !seen.insert(run_id.as_str()) {
@@ -701,7 +701,7 @@ struct RawPrimaryRow {
 }
 
 fn validate_primary(raw: RawPrimaryRow, selection_index: usize) -> std::result::Result<PrimaryRow, String> {
-    if !develop_uuid(&raw.run_id) {
+    if !develop_run_id(&raw.run_id) {
         return Err("run ID is invalid".into());
     }
     let accepted_at = raw.accepted_at.ok_or("accepted timestamp is missing")?;

@@ -3218,7 +3218,7 @@ fn serve(
                 };
                 let result = std::panic::catch_unwind(|| {
                     if let Some((config_id, generation, source_path)) = picked {
-                        editor.open(&config_db, config_id, generation.as_deref(), &source_path, session, &canceled)
+                        editor.open(&config_db, &run_db, config_id, generation.as_deref(), &source_path, session, &canceled)
                             .map(|value| (value, None))
                     } else if saving {
                         editor.save(&run_db, session, &params, &canceled, || {
@@ -3268,7 +3268,9 @@ fn serve(
                 if capture_generation & 1 == 1 || resources.capture_active() {
                     return Err(("CAPTURE_BUSY", "请在录音保存后导出录音".into()));
                 }
-                let identifier = |value: &Value| value.as_str().filter(|id| develop_run_judgment::develop_uuid(id))
+                let run_identifier = |value: &Value| value.as_str().filter(|id| develop_run_judgment::develop_run_id(id))
+                    .map(str::to_owned).ok_or(("INVALID_ARGUMENT", "请选择可核对的运行及音频".into()));
+                let audio_identifier = |value: &Value| value.as_str().filter(|id| develop_run_judgment::develop_uuid(id))
                     .map(str::to_owned).ok_or(("INVALID_ARGUMENT", "请选择可核对的运行及音频".into()));
                 let batch = params.get("selections").is_some();
                 let selections: Vec<develop_run_audio_export::RunAudioExportSelection> = if batch {
@@ -3282,7 +3284,7 @@ fn serve(
                         .map_err(|_| ("INVALID_ARGUMENT", "批量导出的运行与音频编号无效".into()))?
                 } else {
                     vec![develop_run_audio_export::RunAudioExportSelection {
-                        run_id: identifier(&params["run_id"])?, audio_id: identifier(&params["audio_id"])?,
+                        run_id: run_identifier(&params["run_id"])?, audio_id: audio_identifier(&params["audio_id"])?,
                     }]
                 };
                 if batch { develop_run_audio_export::validate_selection(&selections)?; }

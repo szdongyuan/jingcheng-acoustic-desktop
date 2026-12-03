@@ -562,7 +562,8 @@ async function runElectron(executable, root, scratch, settings, configs, station
         stations: configs.map(id => [id, 'confirmed']).sort(),
       });
       const runIds = confirmed.stations.map(row => row.run_id);
-      assert.ok(runIds.every(id => typeof id === 'string' && /^[a-f0-9-]{36}$/.test(id)));
+      assert.ok(runIds.every(id => typeof id === 'string'
+        && (/^[a-f0-9-]{36}$/.test(id) || /^[A-Za-z0-9][A-Za-z0-9_-]{0,47}_\d{8}_\d{6}_[A-Z0-9]{6}$/.test(id))));
       assert.equal(new Set(runIds).size, configs.length);
       const workorderCards = page.getByLabel('工位待机状态').getByRole('article');
       await expect(workorderCards).toHaveCount(configs.length);

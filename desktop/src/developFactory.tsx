@@ -19,7 +19,7 @@ type Workorder = {
 };
 export type DevelopFactoryStation = {
   configId: string; configGeneration: string | null; plcId: string; phase: string;
-  runId: string | null; runPhase: string | null; detail: string | null; workorder: Workorder | null;
+  captureId: string | null; runId: string | null; runPhase: string | null; detail: string | null; workorder: Workorder | null;
 };
 type PendingReceipt = { plcId: string; route: string; kind: string; runId: string };
 type Snapshot = {
@@ -76,6 +76,7 @@ function parseStatus(value: unknown): Snapshot | null {
     const row = dictionary(raw);
     if (!row || !isFactoryConfigId(row.config_id) || seen.has(row.config_id) || typeof row.phase !== 'string' || !row.phase
       || !isFactoryConfigId(row.plc_id) || (row.config_generation != null && !isConfigGeneration(row.config_generation))
+      || (row.capture_id != null && !isId(row.capture_id))
       || (row.run_id != null && !isId(row.run_id)) || (row.run_phase != null && typeof row.run_phase !== 'string')) return null;
     const order = dictionary(row.workorder);
     if (row.workorder != null && (!row.run_id || !order
@@ -86,7 +87,9 @@ function parseStatus(value: unknown): Snapshot | null {
       || (order.torque_status !== undefined && order.torque_status !== null && optionalText(order.torque_status) === null))) return null;
     seen.add(row.config_id);
     stations.push({ configId: row.config_id, configGeneration: typeof row.config_generation === 'string' ? row.config_generation : null,
-      plcId: row.plc_id, phase: row.phase, runId: (row.run_id as string | null | undefined) ?? null,
+      plcId: row.plc_id, phase: row.phase,
+      captureId: (row.capture_id as string | null | undefined) ?? null,
+      runId: (row.run_id as string | null | undefined) ?? null,
       runPhase: optionalText(row.run_phase), detail: optionalText(row.detail),
       workorder: order ? {
         sn: optionalText(order.sn),

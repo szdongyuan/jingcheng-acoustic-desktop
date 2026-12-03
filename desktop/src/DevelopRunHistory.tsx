@@ -559,7 +559,7 @@ export function DevelopRunHistory({ configIds, configNames, supported, available
     return !entry || entry.state === 'ACTIVE';
   }) : [];
   const visibleLiveIds = new Set(visibleLive.map(run => run.runId));
-  const selectedLiveRun = followLatest ? visibleLive[0]?.runId : pinnedLiveRunId;
+  const selectedLiveRun = followLatest ? visibleLive[0]?.captureId : pinnedLiveRunId;
   const selectedEntry = selectedLiveRun ? null : entriesByRunId.get(selectedRun ?? '') ?? null;
   const historyObservation = useRef({ activityRevision, onHistorySettled });
   historyObservation.current = { activityRevision, onHistorySettled };
@@ -821,13 +821,13 @@ export function DevelopRunHistory({ configIds, configNames, supported, available
     setFollowLatest(liveRunActive || visibleLive.length ? false : page?.entries[0]?.runId === runId);
     applySelection(runId);
   }
-  function selectLiveRun(runId: string) {
+  function selectLiveRun(captureId: string) {
     if (writeInFlight.current) return;
-    const head = runId === visibleLive[0]?.runId;
+    const head = captureId === visibleLive[0]?.captureId;
     invalidateTarget();
     setSelectedRun(null);
     setFollowLatest(head);
-    onSelectPendingRun?.(runId, head);
+    onSelectPendingRun?.(captureId, head);
   }
   function toggleFollowLatest() {
     if (writeInFlight.current || submitting) return;
@@ -943,11 +943,11 @@ export function DevelopRunHistory({ configIds, configNames, supported, available
         {(visibleLive.length > 0 || page?.available) && <div className="develop-run-list" ref={list} data-busy={busy ? 'true' : 'false'}>
           {visibleLive.map(run => {
             const entry = entriesByRunId.get(run.runId);
-            const selected = selectedLiveRun === run.runId;
-            return <article className={`develop-run-card active${selected ? ' selected' : ''}`} key={run.runId}
-              onClick={event => { if ((event.target as Element).closest?.('.develop-run-measurements')) selectLiveRun(run.runId); }}>
+            const selected = selectedLiveRun === run.captureId || selectedLiveRun === run.runId;
+            return <article className={`develop-run-card active${selected ? ' selected' : ''}`} key={run.captureId}
+              onClick={event => { if ((event.target as Element).closest?.('.develop-run-measurements')) selectLiveRun(run.captureId); }}>
               <button type="button" className="develop-run-select" aria-pressed={selected} disabled={submitting}
-                aria-label={`选择运行 ${run.runId}`} onClick={() => selectLiveRun(run.runId)}>
+                aria-label={`选择运行 ${run.runId}`} onClick={() => selectLiveRun(run.captureId)}>
                 <strong className="develop-run-config">{cardHeaderText(
                   entry?.configName || configNames?.get(run.configId) || `ID ${run.configId}`,
                   run.workorder?.sn ?? entry?.sn,

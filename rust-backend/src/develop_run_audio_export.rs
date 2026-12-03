@@ -40,7 +40,7 @@ use zip::{write::SimpleFileOptions, CompressionMethod, ZipArchive, ZipWriter};
 use crate::develop_analysis_store::AnalysisStore;
 use crate::develop_capture_recovery_rpc::{open_analysis_capture, AnalysisCaptureInput};
 use crate::develop_run_history::{open_read_only, schema_version};
-use crate::develop_run_judgment::develop_uuid;
+use crate::develop_run_judgment::{develop_run_id, develop_uuid};
 
 type Result<T> = std::result::Result<T, (&'static str, String)>;
 const ROOT_MANIFEST: &str = "export_manifest.json";
@@ -63,7 +63,7 @@ pub(crate) fn validate_selection(selections: &[RunAudioExportSelection]) -> Resu
     let mut runs = BTreeSet::new();
     let mut audio = BTreeSet::new();
     for (index, each) in selections.iter().enumerate() {
-        if !develop_uuid(&each.run_id) || !develop_uuid(&each.audio_id) {
+        if !develop_run_id(&each.run_id) || !develop_uuid(&each.audio_id) {
             if selections.len() == 1 {
                 return Err(invalid("导出需要可核对的运行及音频编号"));
             }

@@ -21,7 +21,7 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 
 use crate::develop_run_history::schema_version;
-use crate::develop_run_judgment::develop_uuid;
+use crate::develop_run_judgment::develop_run_id;
 
 type RpcError = (&'static str, String);
 type Result<T> = std::result::Result<T, RpcError>;
@@ -72,7 +72,7 @@ pub(crate) fn parse_run_ids(params: &Value) -> Result<Vec<String>> {
     }
     let mut seen = HashSet::with_capacity(request.run_ids.len());
     for (index, run_id) in request.run_ids.iter().enumerate() {
-        if !develop_uuid(run_id) {
+        if !develop_run_id(run_id) {
             return Err(invalid(&format!("第 {} 条记录的运行编号无效", index + 1)));
         }
         if !seen.insert(run_id.as_str()) {

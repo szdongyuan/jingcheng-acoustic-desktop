@@ -1,11 +1,11 @@
 import { BackendError } from "./backend";
+import { isRunId, isUuid4 } from "./runId";
 import path from "node:path";
 
 export const developRunAudioExportMethod = "develop.export_run_audio";
 export const developRunAudioExportTicket = "develop.export_run_audio_ticket";
 export const developRunDataExportMethod = "develop.export_run_data";
 export const developRunDataExportTicket = "develop.export_run_data_ticket";
-const uuid4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const sha256 = /^[0-9a-f]{64}$/;
 const maxRunAudioExports = 100;
 const maxRunDataExports = 10_000;
@@ -37,7 +37,7 @@ function runAudioPair(value: unknown): RunAudioSelection | null {
   const pair = record(value);
   if (!pair || Object.keys(pair).length !== 2 || !Object.hasOwn(pair, "run_id") || !Object.hasOwn(pair, "audio_id")) return null;
   const { run_id, audio_id } = pair;
-  if (typeof run_id !== "string" || !uuid4.test(run_id) || typeof audio_id !== "string" || !uuid4.test(audio_id)) return null;
+  if (!isRunId(run_id) || !isUuid4(audio_id)) return null;
   return { run_id, audio_id };
 }
 
@@ -91,7 +91,7 @@ function runDataRequest(value: unknown): DevelopRunDataExportRequest {
   const seen = new Set<string>();
   const run_ids: string[] = [];
   for (const item of incomingIds) {
-    if (typeof item !== "string" || !uuid4.test(item) || seen.has(item)) {
+    if (!isRunId(item) || seen.has(item)) {
       throw new BackendError("INVALID_REQUEST", `请选择 1 至 ${maxRunDataExports} 条不重复的运行记录`);
     }
     seen.add(item);

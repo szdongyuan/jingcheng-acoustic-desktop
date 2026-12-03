@@ -40,7 +40,7 @@ use windows_sys::Win32::Storage::FileSystem::{
 use crate::develop_channel_workbench::Sidecars;
 use crate::develop_managed_inputs::{read_by_hardware_id, read_inventory};
 use crate::develop_run_history::{open_read_only, schema_version};
-use crate::develop_run_judgment::develop_uuid;
+use crate::develop_run_judgment::{develop_run_id, develop_uuid};
 
 type Error = (&'static str, String);
 type Result<T> = std::result::Result<T, Error>;
@@ -62,7 +62,9 @@ pub(crate) struct ImportIds {
 impl ImportIds {
     fn validate(&self) -> Result<()> {
         let ids = [&self.run_id, &self.audio_id, &self.save_job_id];
-        if ids.iter().all(|id| develop_uuid(id))
+        if develop_run_id(&self.run_id)
+            && develop_uuid(&self.audio_id)
+            && develop_uuid(&self.save_job_id)
             && ids.into_iter().collect::<BTreeSet<_>>().len() == 3
         {
             Ok(())
