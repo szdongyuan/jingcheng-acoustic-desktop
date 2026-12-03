@@ -27,7 +27,7 @@ use crate::{
     },
     develop_import_analysis,
     develop_run_history::{open_read_only, schema_version},
-    develop_run_judgment::develop_uuid,
+    develop_run_judgment::{develop_run_id, develop_uuid},
     device_write_guard, encode_response, error_response,
     runtime_resources::{BackgroundIo, RuntimeResources},
     DeviceWriteGate, ReadSessionEpoch, SharedOutput,
@@ -64,7 +64,11 @@ impl Request {
                 .filter(|id| develop_uuid(id))
                 .map(str::to_owned)
         };
-        let run_id = uuid(&params["run_id"]).ok_or_else(|| invalid("历史运行编号无效"))?;
+        let run_id = params["run_id"]
+            .as_str()
+            .filter(|id| develop_run_id(id))
+            .map(str::to_owned)
+            .ok_or_else(|| invalid("历史运行编号无效"))?;
         let config_id =
             revision(&params["config_id"], 1).ok_or_else(|| invalid("历史运行配置编号无效"))?;
         let expected = params["expected"]

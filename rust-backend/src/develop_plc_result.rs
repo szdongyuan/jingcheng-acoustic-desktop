@@ -29,7 +29,7 @@ use crate::{
     develop_capture_rpc::{CaptureOrigin, PlcCaptureCheckpoint},
     develop_plc_output_plan::{OutputValues, S7Write, Verdict},
     develop_run_history::{open_read_only, schema_version},
-    develop_run_judgment::{develop_uuid, read_saved_result, VerifiedSavedResult},
+    develop_run_judgment::{develop_run_id, develop_uuid, read_saved_result, VerifiedSavedResult},
     develop_station_plan::StationRunPlan,
     plc_profile::AcousticPeak,
 };
@@ -122,7 +122,7 @@ pub(crate) fn resolve(
         .output
         .as_ref()
         .ok_or_else(|| invalid("工位没有显式 PLC 输出契约"))?;
-    if !develop_uuid(run_id)
+    if !develop_run_id(run_id)
         || !develop_uuid(audio_id)
         || !develop_uuid(attempt_id)
         || causal_revision <= 0
@@ -491,32 +491,10 @@ impl<'de> Deserialize<'de> for NativeCharts {
 
 const DISABLED_METRIC: f64 = -1.0;
 
-fn stft_score_disabled(frozen: &Value, selected: &[u16], vibration: Option<u64>) -> bool {
-    let Some(channels) = frozen["config"]["channels"].as_array() else {
-        return false;
-    };
-    let mut has_sound = false;
-    for &index in selected {
-        if vibration == Some(u64::from(index)) {
-            continue;
-        }
-        has_sound = true;
-        let disabled = channels
-            .iter()
-            .find(|channel| channel["channel_index"].as_u64() == Some(u64::from(index)))
-            .and_then(|channel| channel["stft_score_enabled"].as_bool())
-            == Some(false);
-        if !disabled {
-            return false;
-        }
-    }
-    has_sound
-}
-
 fn apply_disabled_metric_sentinels(
     values: &mut OutputValues,
-    frozen: &Value,
-    selected: &[u16],
+    _frozen: &Value,
+    _selected: &[u16],
     vibration: Option<u64>,
     ai_disabled: bool,
 ) {
@@ -526,9 +504,7 @@ fn apply_disabled_metric_sentinels(
     if ai_disabled {
         values.ai_score.get_or_insert(DISABLED_METRIC);
     }
-    if values.score.is_none() && stft_score_disabled(frozen, selected, vibration) {
-        values.score = Some(DISABLED_METRIC);
-    }
+    values.score.get_or_insert(DISABLED_METRIC);
 }
 
 fn project_metrics(
@@ -730,7 +706,6 @@ fn extract_metrics(
     let loudness =
         AcousticPeak::reduce(acoustic.map(|channel| (channel.loudness_max_sone, failed(channel))));
     let mut previous_position = None;
-    let mut chart_score = None;
     let mut vibration_rms: Option<f64> = None;
     for (index, lane) in &result.chart_payload.0 {
         let position = selected
@@ -749,7 +724,6 @@ fn extract_metrics(
             if !value.is_finite() {
                 return Err(invalid("频谱评分无效"));
             }
-            chart_score.get_or_insert(value);
         }
         if let Some(value) = lane
             .vibration
@@ -764,7 +738,7 @@ fn extract_metrics(
     }
     Ok(OutputValues {
         sn,
-        score: summary_value("stft_score").or(chart_score),
+        score: Some(DISABLED_METRIC),
         spl,
         loudness,
         vibration: vibration_rms,
@@ -880,20 +854,20 @@ mod tests {
     }
 
     #[test]
-    fn metrics_follow_develop_max_and_first_semantics_without_inventing_values() {
+    fn metrics_reduce_acoustic_peaks_and_ignore_historical_spectrum_scores() {
         let result: NativeResult = serde_json::from_value(result_json()).unwrap();
         let values =
             extract_metrics(&result, &[0, 1, 2], Some(2), Some("SN-1".into()), None).unwrap();
         assert_eq!(values.sn.as_deref(), Some("SN-1"));
-        assert_eq!(values.score, Some(88.5));
+        assert_eq!(values.score, Some(-1.0));
         assert_eq!(values.spl, AcousticPeak::Measured(75.0));
         assert_eq!(values.loudness, AcousticPeak::Measured(2.5));
         assert_eq!(values.vibration, Some(0.25));
         assert_eq!(values.ai_score, None);
 
         let mut missing = result_json();
-        missing["summary_payload"]["rows"][0]["actual_value"] = Value::Null;
-        missing["chart_payload"]["0"]["stft_score"]["summary_score"] = Value::Null;
+        missing["summary_payload"]["rows"].as_array_mut().unwrap().remove(0);
+        missing["chart_payload"]["0"].as_object_mut().unwrap().remove("stft_score");
         for channel in missing["judgment_payload"]["channel_results"]
             .as_array_mut()
             .unwrap()
@@ -904,7 +878,7 @@ mod tests {
         missing["chart_payload"]["2"]["vibration"]["overall_rms"] = Value::Null;
         let missing: NativeResult = serde_json::from_value(missing).unwrap();
         let values = extract_metrics(&missing, &[0, 1, 2], Some(2), None, None).unwrap();
-        assert!(values.score.is_none());
+        assert_eq!(values.score, Some(-1.0));
         assert_eq!(values.spl, AcousticPeak::Unavailable);
         assert_eq!(values.loudness, AcousticPeak::Unavailable);
         assert!(values.vibration.is_none() && values.ai_score.is_none() && values.sn.is_none());
@@ -1090,7 +1064,7 @@ mod tests {
             }
         });
         apply_disabled_metric_sentinels(&mut enabled_missing, &enabled_frozen, &[0, 2], Some(2), false);
-        assert_eq!(enabled_missing.score, None);
+        assert_eq!(enabled_missing.score, Some(-1.0));
         assert_eq!(enabled_missing.vibration, None);
         assert_eq!(enabled_missing.ai_score, None);
     }

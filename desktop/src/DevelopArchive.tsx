@@ -9,6 +9,7 @@ import { DevelopOfflineImport } from './DevelopOfflineImport';
 import type { HistoricalDashboardSelection } from './developHistoricalDashboard';
 import { DevelopPlaybackControls, resolveDefaultPlaybackChannel, verifiedChannelIds, type DevelopPlayback, type DevelopPlaybackTarget } from './developPlayback';
 import type { HistoricalAnalysisCache } from './historicalAnalysisCache';
+import { isRunId, isUuid4 } from './runId';
 import './DevelopManagementPages.css';
 
 type Cursor = { accepted_at: string; run_id: string };
@@ -45,7 +46,6 @@ type DeleteBatchReport = {
 const judgmentOptions = [['PASS', 'OK'], ['FAIL', 'NG'], ['unjudged', '未判定']] as const;
 const emptySearch: Search = { sn: '', model: '', fault: '', outcomes: ['PASS', 'FAIL', 'unjudged'], start: '', end: '', useStart: false, useEnd: false };
 const terminal = new Set(['SUCCEEDED', 'FAILED', 'NO_RESULT', 'CANCELED', 'INTERRUPTED']);
-const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const revision = /^(?:0|[1-9]\d{0,18})$/;
 const displayTime = new Intl.DateTimeFormat('sv-SE', { dateStyle: 'short', timeStyle: 'medium', timeZone: 'Asia/Shanghai' });
 const maxSelectedRuns = 100;
@@ -76,7 +76,7 @@ function currentChinaTime() {
 }
 
 function replayTarget(row: Row): DevelopPlaybackTarget | null {
-  if (!row.audio || !uuid.test(row.run_id) || !uuid.test(row.audio.audio_id) || !terminal.has(row.state)
+  if (!row.audio || !isRunId(row.run_id) || !isUuid4(row.audio.audio_id) || !terminal.has(row.state)
     || !Number.isInteger(row.audio.channel_count) || row.audio.channel_count < 1) return null;
   const channels = row.audio.channel_count;
   const channelIds = verifiedChannelIds(row.ingress_kind, row.selected_channels, channels);
@@ -87,7 +87,7 @@ function replayTarget(row: Row): DevelopPlaybackTarget | null {
 }
 
 function historicalTarget(row: Row): HistoricalDashboardSelection | null {
-  if (!uuid.test(row.run_id) || !revision.test(row.causal_revision)
+  if (!isRunId(row.run_id) || !revision.test(row.causal_revision)
     || (row.manual_judgment_revision !== null && !revision.test(row.manual_judgment_revision))) return null;
   const attempt = row.latest_successful_attempt;
   if (attempt && !attempt.audio_matches_run) return null;
@@ -96,9 +96,9 @@ function historicalTarget(row: Row): HistoricalDashboardSelection | null {
 }
 
 function selectRun(row: Row): SelectedRun {
-  const audioId = row.audio && uuid.test(row.audio.audio_id) ? row.audio.audio_id : null;
+  const audioId = row.audio && isUuid4(row.audio.audio_id) ? row.audio.audio_id : null;
   let issue = null;
-  if (!uuid.test(row.run_id)) issue = '运行编号无法核对';
+  if (!isRunId(row.run_id)) issue = '运行编号无法核对';
   else if (!terminal.has(row.state)) issue = '运行尚未结束';
   else if (!audioId) issue = '缺少已登记音频';
   else if (row.ingress_kind !== 'CAPTURED' || row.audio?.source_kind !== 'CAPTURED_AUDIO'
@@ -109,7 +109,7 @@ function selectRun(row: Row): SelectedRun {
 }
 
 function archiveFaultVersion(row: Row): ArchiveFaultVersion | null {
-  if (!uuid.test(row.run_id) || !terminal.has(row.state) || !revision.test(row.causal_revision)
+  if (!isRunId(row.run_id) || !terminal.has(row.state) || !revision.test(row.causal_revision)
     || (row.manual_judgment_revision !== null && !revision.test(row.manual_judgment_revision))) return null;
   return { run_id: row.run_id, state: row.state, causal_revision: row.causal_revision,
     manual_judgment_revision: row.manual_judgment_revision, judgment: row.judgment,
@@ -262,7 +262,7 @@ export function DevelopArchive({ supported, available, captureActive = false, ex
         const visibleById = new Map(pageRows.map(row => [row.run_id, row]));
         const entries = new Map<string, SelectedRun>();
         for (const id of reply.run_ids) {
-          if (typeof id !== 'string' || !uuid.test(id) || entries.has(id)) throw new Error('筛选结果的运行编号无法核对，请刷新后重试。');
+          if (!isRunId(id) || entries.has(id)) throw new Error('筛选结果的运行编号无法核对，请刷新后重试。');
           const row = visibleById.get(id);
           entries.set(id, row ? selectRun(row) : { audioId: null, issue: null, faultVersion: null, terminal: true });
         }
@@ -469,7 +469,7 @@ export function DevelopArchive({ supported, available, captureActive = false, ex
   const historyRows = pageRows.filter(row => {
     const history = historicalTarget(row);
     const imported = importPreviewSupported && row.ingress_kind === 'IMPORTED' && row.audio?.source_kind === 'IMPORTED_SOURCE'
-      && uuid.test(row.run_id) && uuid.test(row.audio.audio_id) && !history?.successfulAttemptId;
+      && isRunId(row.run_id) && isUuid4(row.audio.audio_id) && !history?.successfulAttemptId;
     return !imported && history !== null;
   });
   const activeHistoryRow = dialog?.kind === 'history'
@@ -603,13 +603,13 @@ export function DevelopArchive({ supported, available, captureActive = false, ex
       <ul>{selectionIssues.map(({ runId, issue }) => <li key={runId}><code>{runId}</code> {issue}</li>)}</ul>
     </details>}
     <div className="table-wrap develop-archive-table" data-busy={busy ? 'true' : 'false'}><table aria-label="运行记录">
-      <thead><tr><th>选择</th><th>运行 UUID</th><th>接收时间</th><th>SN</th><th>产品型号</th><th>扭矩</th><th>判定</th>
+      <thead><tr><th>选择</th><th>运行编号</th><th>接收时间</th><th>SN</th><th>产品型号</th><th>扭矩</th><th>判定</th>
         <th>判定来源</th><th>故障类型</th><th>查看分析结果</th><th>回放</th>{deleteSupported && <th>删除</th>}</tr></thead>
       <tbody>{pageRows.map(row => {
         const audio = replayTarget(row);
         const history = historicalTarget(row);
         const imported = importPreviewSupported && row.ingress_kind === 'IMPORTED' && row.audio?.source_kind === 'IMPORTED_SOURCE'
-          && uuid.test(row.run_id) && uuid.test(row.audio.audio_id) && !history?.successfulAttemptId
+          && isRunId(row.run_id) && isUuid4(row.audio.audio_id) && !history?.successfulAttemptId
           ? { kind: 'preview', runId: row.run_id, audioId: row.audio.audio_id } as const : null;
         const review: ArchiveDialog | null = imported ?? (history
           ? { kind: 'history', runId: row.run_id, fallbackRow: row, fallbackTarget: history } : null);

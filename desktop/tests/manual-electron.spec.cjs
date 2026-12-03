@@ -526,9 +526,10 @@ test('Electron 历史统计核对筛选、校准、明细和成对导出', async
     await expect(summary).toContainText('跳过记录1');
     await expect(summary).toContainText('失败记录1');
     await expect(summary).toContainText('使用当前声卡校准的旧档案1');
-    for (const metric of ['声压级峰值 dB', '平均声压级 dB', '响度峰值 sone', '平均响度 sone', '频谱最低得分']) {
+    for (const metric of ['声压级峰值 dB', '平均声压级 dB', '响度峰值 sone', '平均响度 sone']) {
       await expect(report.getByRole('rowheader', { name: metric, exact: true })).toBeVisible();
     }
+    await expect(report.getByRole('rowheader', { name: '频谱最低得分', exact: true })).toHaveCount(0);
     const details = report.getByRole('table', { name: '失败和跳过明细' });
     await expect(details).toContainText('statistics-missing');
     await expect(details).toContainText('statistics-skip');
@@ -561,7 +562,7 @@ test('Electron 历史统计核对筛选、校准、明细和成对导出', async
     const csv = csvBytes.subarray(3).toString('utf8');
     expect(csv.split('\r\n')[0].split(',')).toHaveLength(14);
     expect(csv).toContain("'+0000");
-    expect(csv).toContain('stft_score');
+    expect(csv).not.toContain('stft_score');
     expect(csv).not.toContain('statistics-old');
     const skippedRows = csv.split('\r\n').filter(line => line.startsWith('statistics-skip,'));
     expect(skippedRows).toHaveLength(1);
@@ -641,9 +642,10 @@ test('Electron 历史统计测量 120 秒整窗主频、A 计权和逐通道缺�
     await expect(summary).toContainText('有效记录1');
     await expect(summary).toContainText('跳过记录1');
     await expect(summary).toContainText('失败记录0');
-    for (const metric of ['声压级峰值 dB', '平均声压级 dB', '响度峰值 sone', '平均响度 sone', '频谱最低得分', '振动 RMS', '振动峰值', '振动峰值因子', '振动主频 Hz']) {
+    for (const metric of ['声压级峰值 dB', '平均声压级 dB', '响度峰值 sone', '平均响度 sone', '振动 RMS', '振动峰值', '振动峰值因子', '振动主频 Hz']) {
       await expect(dialog.getByRole('rowheader', { name: metric, exact: true })).toBeVisible();
     }
+    await expect(dialog.getByRole('rowheader', { name: '频谱最低得分', exact: true })).toHaveCount(0);
     const details = dialog.getByRole('table', { name: '失败和跳过明细' });
     await expect(details.getByRole('row').filter({ hasText: '缺少麦克风校准' })).toContainText('麦克风(CH2)');
 
@@ -655,7 +657,7 @@ test('Electron 历史统计测量 120 秒整窗主频、A 计权和逐通道缺�
     await expect(dialog.getByText('已保存 HTML 报告和 CSV 明细。')).toBeVisible();
     const csv = fs.readFileSync(path.join(root, 'history-long-window.csv'), 'utf8');
     const entries = csv.split('\r\n').filter(line => line.startsWith('history-long-window,')).map(line => line.split(','));
-    expect(entries).toHaveLength(10);
+    expect(entries).toHaveLength(9);
     const byMetric = new Map(entries.map(row => [row[8], row]));
     const rms = Math.sqrt((0.25 ** 2 + 0.5 ** 2) / 2);
     expect(Number(byMetric.get('vibration_rms')[10])).toBeCloseTo(rms, 10);
@@ -3394,10 +3396,9 @@ test('Electron 操作员导入 WAV，映射通道并重新分析临时结果', a
     await expect(dashboard).toContainText(/AI\s*(?:判定\s*)?未运行/);
     await expect(dashboard.getByLabel('显示通道').getByRole('option')).toHaveText(['CH6 / WAV 1', '仅图表 / WAV 2']);
     await expect(page.getByRole('button', { name: /手工合格/ })).toBeDisabled();
-    await expect(dashboard).toContainText(/峰值响度.*sone/);
-    const scoreSummary = dashboard.getByTestId('stft-score-summary');
-    await expect(scoreSummary).toContainText('分析区间 STFT 评分');
-    await expect(scoreSummary).toContainText('25% 分位数');
+    await expect(dashboard).not.toContainText(/峰值响度|STFT 评分/);
+    await expect(dashboard.getByTestId('stft-score-summary')).toHaveCount(0);
+    await expect(dashboard).toContainText(/平均\s*\d+\.\d+\s*dB/);
     await expect(dashboard.getByTestId('stft-color-scale')).toHaveCount(0);
     const checks = dashboard.getByRole('list', { name: '限值判定明细' });
     await expect(checks).toContainText(/CH6 \/ WAV 1 · 响度 · 合格/);
@@ -3917,9 +3918,9 @@ test('Electron 董源录音验证实时预览、黄金样本限值与原 WAV', a
     const reviewLanes = dashboard.getByLabel('显示通道');
     await expect(reviewLanes.getByRole('option')).toHaveText(['通道 1 / WAV 1', '通道 6 / WAV 2']);
     await reviewLanes.selectOption('0');
-    await expect(dashboard).toContainText(/峰值响度.*sone/);
-    const scoreSummary = dashboard.getByTestId('stft-score-summary');
-    await expect(scoreSummary).toContainText('15% 分位数');
+    await expect(dashboard).not.toContainText(/峰值响度|STFT 评分/);
+    await expect(dashboard.getByTestId('stft-score-summary')).toHaveCount(0);
+    await expect(dashboard).toContainText(/平均\s*\d+\.\d+\s*dB/);
     await expect(dashboard.getByTestId('stft-color-scale')).toHaveCount(0);
     await expect(page.getByRole('button', { name: /手工合格/ })).toBeDisabled();
 
@@ -3939,8 +3940,8 @@ test('Electron 董源录音验证实时预览、黄金样本限值与原 WAV', a
     expect(Number(frameNumbers[2].replaceAll(',', ''))).toBe(144000);
     await dashboard.getByRole('button', { name: '重新分析选区', exact: true }).click();
     await expect(dashboard.getByRole('status', { name: '本次分析帧区间' })).toContainText(range, { timeout: 15_000 });
-    await expect(dashboard).toContainText(/峰值响度.*sone/);
-    await expect(scoreSummary).toContainText('15% 分位数');
+    await expect(dashboard).not.toContainText(/峰值响度|STFT 评分/);
+    await expect(dashboard).toContainText(/平均\s*\d+\.\d+\s*dB/);
 
     await dashboard.getByRole('button', { name: '播放片段', exact: true }).click();
     const playback = dashboard.getByRole('status', { name: '片段播放状态' });
@@ -4162,10 +4163,12 @@ test('Electron 新建董源配置并按物理通道保存和判定', async () =>
     await page.getByLabel('显示通道').selectOption('0');
     await expect(page.getByRole('img', { name: /频谱.*对数/ })).toBeVisible();
     await expect(page.getByTestId('stft-color-scale')).toHaveCount(0);
-    await expect(page.getByTestId('stft-score-summary')).toContainText('平均分');
-    await expect(page.locator('.analysis-summary')).toContainText(/峰值响度.*phon/);
+    await expect(page.getByTestId('stft-score-summary')).toHaveCount(0);
+    await expect(page.locator('.analysis-summary')).not.toContainText(/峰值响度/);
+    await expect(page).toContainText(/平均\s*\d+\.\d+\s*dB/);
     await page.getByRole('button', { name: '显示响度', exact: true }).click();
     await expect(page.getByRole('img', { name: /^响度趋势/ })).toBeVisible();
+    await expect(page).toContainText(/平均\s*\d+\.\d+\s*phon/);
     let analysis;
     await expect.poll(async () => {
       analysis = await page.evaluate(job_id => window.backend.invoke('test.analysis_status', { job_id }), saved.job_id);
@@ -4177,12 +4180,7 @@ test('Electron 新建董源配置并按物理通道保存和判定', async () =>
     expect(soundChannel.octave.weighting).toBe('Z');
     expect(analysis.stft['0'].color_scale_db).toEqual([-96, -3]);
     expect(analysis.stft['0'].tile).toMatchObject({ win_length: 4096, hop: 1024 });
-    const score = soundChannel.stft_score;
-    expect(score).toMatchObject({ summary_mode: 'mean', summary_score: expect.any(Number) });
-    const expectedWindows = Math.floor((144_000 - 4096) / 1024) + 1;
-    expect(score.times_sec).toHaveLength(expectedWindows);
-    expect(score.times_sec[0]).toBeCloseTo(2048 / 48_000, 9);
-    expect(score.summary_score).toBeCloseTo(score.scores.reduce((sum, value) => sum + value, 0) / expectedWindows, 9);
+    expect(soundChannel.stft_score).toBeNull();
     expect(analysis.result.channels.find(channel => channel.source_channel === 5).stft_score).toBeNull();
     expect(analysis.result.judgment.status).toBe('ok');
     for (const metric of ['spl', 'spl_average', 'fft', 'octave', 'loudness', 'loudness_average']) {
@@ -4400,7 +4398,8 @@ async function provisionPlc(page, port) {
   await editor.getByLabel('电流地址', { exact: true }).fill('136');
   await editor.getByText('测量结果地址', { exact: true }).click();
   await editor.getByLabel('响度地址', { exact: true }).fill('140');
-  await editor.getByLabel('评分地址', { exact: true }).fill('144');
+  await expect(editor.getByLabel('评分地址', { exact: true })).toHaveCount(0);
+  await editor.getByLabel('AI 评分地址', { exact: true }).fill('144');
   await editor.getByRole('button', { name: '保存 PLC', exact: true }).click();
   await expect(editor).toHaveCount(0);
   await expect(page.getByLabel('PLC 工位').getByRole('option', { name: /Loopback S7/ })).toHaveCount(1);

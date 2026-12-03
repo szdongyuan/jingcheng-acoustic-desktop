@@ -579,6 +579,73 @@ pub(crate) fn compare_all_bins(
     .map(|(_, bands)| bands)
 }
 
+/// Project display-ready effective `(lower_limits_db, upper_limits_db)` onto `frequencies`.
+/// In `GoldenMode::Absolute`, includes `limit + reference_db` at every covered bin even when
+/// the Golden display overlay toggle is disabled.
+pub fn project_bounds(
+    golden_mode: GoldenMode,
+    frequencies: &[f64],
+    reference: Option<ReferenceBins<'_>>,
+    tables: &[LimitTable],
+) -> Result<(Option<Vec<Option<f64>>>, Option<Vec<Option<f64>>>)> {
+    let tables = normalize(tables)?;
+    validate_crossing(&tables, &|| false)?;
+    if tables.is_empty() {
+        return Ok((None, None));
+    }
+    if frequencies.len() > MAX_MEASUREMENTS
+        || frequencies
+            .len()
+            .checked_mul(tables.len())
+            .is_none_or(|work| work > MAX_TABLE_EVALUATIONS)
+    {
+        return Err(LimitError::ResourceLimit);
+    }
+    if frequencies.iter().any(|value| !value.is_finite()) {
+        return Err(LimitError::NonFiniteMeasurement);
+    }
+    let reference_levels = if golden_mode == GoldenMode::Off {
+        None
+    } else {
+        let reference = reference.ok_or(LimitError::UnsupportedGoldenMode)?;
+        if reference.frequencies != frequencies || reference.levels_db.len() != frequencies.len() {
+            return Err(LimitError::ReferenceAxisMismatch);
+        }
+        if !reference.levels_db.iter().any(|value| value.is_finite()) {
+            return Err(LimitError::NonFiniteMeasurement);
+        }
+        Some(reference.levels_db)
+    };
+    let mut lowers = reserved_vec(frequencies.len())?;
+    let mut uppers = reserved_vec(frequencies.len())?;
+    let mut has_lower = false;
+    let mut has_upper = false;
+    for (index, &frequency) in frequencies.iter().enumerate() {
+        let (mut lower, mut upper) = bounds_at(&tables, frequency, None)?;
+        if lower.is_some() || upper.is_some() {
+            if let (GoldenMode::Absolute, Some(reference)) = (golden_mode, reference_levels) {
+                let ref_level = reference[index];
+                if !ref_level.is_finite() {
+                    return Err(LimitError::NonFiniteMeasurement);
+                }
+                lower = lower.map(|limit| limit + ref_level);
+                upper = upper.map(|limit| limit + ref_level);
+                if lower.is_some_and(|value| !value.is_finite())
+                    || upper.is_some_and(|value| !value.is_finite())
+                    || matches!((lower, upper), (Some(a), Some(b)) if a >= b)
+                {
+                    return Err(LimitError::NumericalInstability);
+                }
+            }
+        }
+        has_lower |= lower.is_some();
+        has_upper |= upper.is_some();
+        lowers.push(lower);
+        uppers.push(upper);
+    }
+    Ok((has_lower.then_some(lowers), has_upper.then_some(uppers)))
+}
+
 fn check_cancelled(cancelled: &impl Fn() -> bool) -> Result<()> {
     if cancelled() {
         return Err(LimitError::Cancelled);

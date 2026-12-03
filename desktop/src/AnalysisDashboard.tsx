@@ -1,16 +1,16 @@
 import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type ComponentProps, type PointerEvent, type ReactNode, type RefObject } from 'react';
-import { AnalysisHeatmap, AnalysisLines, SteadySegmentFailure } from './AnalysisCharts';
-import { decodeLegacyAnalysisStft, dictionary, type TimeFrequency, type Waveform } from './analysisData';
+import { AnalysisBars, AnalysisHeatmap, AnalysisLines } from './AnalysisCharts';
+import { decodeLegacyAnalysisStft, dictionary, finite, type TimeFrequency, type Waveform } from './analysisData';
 import { clampFloatingRect, resizeFloatingRect, type FloatingRect, type ResizeEdge } from './chartResize';
 import {
   parseAnalysisResult, parsePartialAnalysisResult, parseRecordingAi, recordingAiLabels, steadyMeasurements,
   type AnalysisState, type ChannelAnalysis, type ChannelSteadySegmentAnalysis, type Levels, type LimitJudgment,
-  type RecordingAi, type SteadyHighlight, type StftScore,
+  type RecordingAi, type SteadyHighlight,
 } from './analysisResult';
 import { errorMessage, invoke, invokeManualCapture, type SpectrumCsvMetric } from './backend';
 import type { NativeSpectrumCsv, SpectrumExportSource } from './chartOutput';
 import { importedChannelLabel, readImportedFrameRange, type ImportedFrameRange } from './importedAudioData';
-import { useLivePreview, type LiveLoudnessUnavailableReason, type LiveSplUnavailableReason } from './livePreview';
+import { useLivePreview, type LiveLoudness, type LiveLoudnessUnavailableReason, type LiveSplUnavailableReason, type PreviewChannel } from './livePreview';
 import { describeJudgment, type StoredJudgment } from './recordingJudgment';
 import type { useImportedAudio } from './useImportedAudio';
 import { currentAxisLabel, parseCurrentTrace, type CurrentTrace } from './currentTrace';
@@ -18,7 +18,7 @@ import { dashboardPanelTitles, defaultDevelopDashboardLayout, isDefaultDashboard
 import type { ChartMetricPill, DevelopHistoricalDashboard, HistoricalDashboardSelection } from './developHistoricalDashboard';
 import { selectionKey, useHistoricalAnalysis, type HistoricalAnalysisCache, type StaleSelectionHandler } from './historicalAnalysisCache';
 import type { HistoricalStftCache, HistoricalStftState } from './historicalStftCache';
-import { stftScoreMetrics, vibrationFrequencyMetrics, vibrationPulseMetrics } from './vibrationMetrics';
+import { vibrationFrequencyMetrics, vibrationPulseMetrics } from './vibrationMetrics';
 import './AnalysisDashboard.css';
 
 type PanelPosition = { panel?: DashboardPanel; laneLabel?: string; emptyLabel?: string };
@@ -50,9 +50,51 @@ function StftError({ message, onRetry }: { message: string; onRetry?: () => void
   </div>;
 }
 
-function livePanelMetricPills(type: DashboardPanel['type'], lane: ChannelAnalysis | undefined): string[] {
+function completedAcousticMetricPills(metric: 'spl' | 'loudness', lane: ChannelAnalysis | undefined): ChartMetricPill[] {
   if (!lane) return [];
-  if (type === 'stft' || type === 'vibration_stft') return stftScoreMetrics(lane.stftScore?.summary);
+  const steady = lane.steadySegment;
+  if (steady?.status === 'failed') {
+    return [{ text: '4段分段失败 · NG', tone: 'ng', title: steady.failure_reason ?? undefined }];
+  }
+  const pills: ChartMetricPill[] = [];
+  const separate = steady?.status === 'ok' && steady.aggregation_mode === 'separate_segments';
+  if (steady?.status === 'ok') {
+    pills.push({
+      text: separate ? '第3/4段分判' : steady.aggregation_mode === 'combined_average' ? '第3/4段合并' : '第3/4段平稳',
+      tone: 'ok',
+    });
+  } else if (steady?.status === 'disabled') {
+    pills.push({ text: '全窗口' });
+  }
+  if (metric === 'spl') {
+    if (separate) {
+      const s3 = steady.segment3?.spl_leq_db;
+      const s4 = steady.segment4?.spl_leq_db;
+      if (finite(s3) || finite(s4)) {
+        pills.push({ text: `3段 ${finite(s3) ? s3.toFixed(1) : '--'} / 4段 ${finite(s4) ? s4.toFixed(1) : '--'} dB` });
+      }
+    } else if (finite(lane.spl)) {
+      pills.push({ text: `平均 ${lane.spl.toFixed(1)} dB` });
+    }
+    return pills;
+  }
+  const unit = lane.loudness?.unit ?? steady?.segment3?.loudness_unit;
+  if (unit !== 'sone' && unit !== 'phon') return pills;
+  if (separate) {
+    const s3 = steady.segment3?.loudness_average;
+    const s4 = steady.segment4?.loudness_average;
+    if (finite(s3) || finite(s4)) {
+      pills.push({ text: `3段 ${finite(s3) ? s3.toFixed(2) : '--'} / 4段 ${finite(s4) ? s4.toFixed(2) : '--'} ${unit}` });
+    }
+  } else if (finite(lane.loudness?.average)) {
+    pills.push({ text: `平均 ${lane.loudness.average.toFixed(2)} ${unit}` });
+  }
+  return pills;
+}
+
+function livePanelMetricPills(type: DashboardPanel['type'], lane: ChannelAnalysis | undefined): Array<string | ChartMetricPill> {
+  if (!lane) return [];
+  if (type === 'spl' || type === 'loudness') return completedAcousticMetricPills(type, lane);
   if (!lane.vibration) return [];
   if (type === 'vibration_frequency_stability') {
     return vibrationFrequencyMetrics(lane.vibration.fundamental, lane.vibration.dominant);
@@ -277,6 +319,7 @@ export function HistoricalAnalysisDashboard({ selection, available, cache, stftC
         </div>}
         <AnalysisHeatmap {...plot.props} />
       </>;
+      else if (plot?.kind === 'bars' && !hdPanel) content = <AnalysisBars {...plot.props} />;
       else if (plot?.kind === 'lines' && !hdPanel) content = <AnalysisLines {...plot.props} />;
       return <AnalysisCard key={dashboardPanel.id} panel={dashboardPanel} title={title}
         action={metricPillsAction(saved?.metricPills, waiting)}
@@ -306,38 +349,52 @@ function positiveFrequency(level: Levels): Levels | null {
   }
   const x = bins.map(index => level.x[index]);
   const y = bins.map(index => level.y[index]);
-  const reference = level.golden;
-  const golden = reference && bins.map(index => reference[index]);
+  const golden = level.golden && bins.map(index => level.golden![index]);
+  const lowerLimits = level.lowerLimits && bins.map(index => level.lowerLimits![index]);
+  const upperLimits = level.upperLimits && bins.map(index => level.upperLimits![index]);
   if (y.every(point => point === null) && !golden?.some(point => point !== null)) return null;
-  return { ...level, x, y, golden };
+  return { ...level, x, y, golden, lowerLimits, upperLimits };
 }
 
 function frequencyTraces(level: Levels, title: string) {
-  return level.difference
+  const hasLimits = Boolean(level.lowerLimits?.some(v => v !== null) || level.upperLimits?.some(v => v !== null));
+  const traces = level.difference
     ? [{ label: '与黄金样本的差值', values: level.y }, { label: '黄金样本参考（0 dB）', values: level.x.map(() => 0) }]
     : level.golden ? [{ label: '测量', values: level.y }, { label: '黄金样本', values: level.golden }]
-    : [{ label: title, values: level.y }];
+    : [{ label: hasLimits ? '测量' : title, values: level.y }];
+  if (level.lowerLimits?.some(v => v !== null)) traces.push({ label: '下限', values: level.lowerLimits });
+  if (level.upperLimits?.some(v => v !== null)) traces.push({ label: '上限', values: level.upperLimits });
+  return traces;
 }
 
-function FrequencyChart({ title, level: raw, log, viewportKey, nativeSpectrum, ...position }: PanelPosition & {
-  title: string; level: Levels | null; log?: boolean; viewportKey?: string; nativeSpectrum: NativeSpectrumCsv | null;
+function FrequencyChart({ title, level: raw, log, bars = false, viewportKey, nativeSpectrum, ...position }: PanelPosition & {
+  title: string; level: Levels | null; log?: boolean; bars?: boolean; viewportKey?: string; nativeSpectrum: NativeSpectrumCsv | null;
 }) {
-  const level = raw?.logarithmic ? positiveFrequency(raw) : raw;
+  const level = (bars || raw?.logarithmic) && raw ? positiveFrequency(raw) : raw;
   return <AnalysisCard title={title} {...position}>
-    {level && <AnalysisLines label={title} x={level.x} series={frequencyTraces(level, title)} viewportKey={viewportKey}
-      nativeSpectrum={nativeSpectrum}
-      xUnit={level.logarithmic ? '频率 (Hz，对数)' : '频率 (Hz)'} yUnit={scaleLabel(level)} logFrequency={log || level.logarithmic} />}
+    {level && (bars
+      ? <AnalysisBars label={title} x={level.x} series={frequencyTraces(level, title)} viewportKey={viewportKey}
+          nativeSpectrum={nativeSpectrum} yUnit={scaleLabel(level)} />
+      : <AnalysisLines label={title} x={level.x} series={frequencyTraces(level, title)} viewportKey={viewportKey}
+          nativeSpectrum={nativeSpectrum}
+          xUnit={level.logarithmic ? '频率 (Hz，对数)' : '频率 (Hz)'} yUnit={scaleLabel(level)} logFrequency={log || level.logarithmic} />)}
   </AnalysisCard>;
 }
 
 function currentSteadyHighlight(steady: ChannelSteadySegmentAnalysis | undefined, metric: 'spl' | 'loudness'): SteadyHighlight | undefined {
   if (!steady) return undefined;
   const { status, aggregation_mode, failure_reason } = steady;
-  return { status, aggregation_mode, failure_reason, segments: steadyMeasurements(steady).map(({ index, segment }) => ({
-    segment_index: index, start_sec: segment.start_sec, end_sec: segment.end_sec,
-    status: segment[`${metric}_pass`] === false || segment[`${metric}_average_pass`] === false ? 'ng' : 'ok',
-    lower_limit: segment[`${metric}_lower_limit`], upper_limit: segment[`${metric}_upper_limit`],
-  })) };
+  return { status, aggregation_mode, failure_reason, segments: steadyMeasurements(steady).map(({ index, segment }) => {
+    const value_label = metric === 'spl'
+      ? (segment.spl_leq_db !== null ? `${segment.spl_leq_db.toFixed(1)} dB` : undefined)
+      : (segment.loudness_average !== null ? `${segment.loudness_average.toFixed(2)} ${segment.loudness_unit}` : undefined);
+    return {
+      segment_index: index, start_sec: segment.start_sec, end_sec: segment.end_sec,
+      status: segment[`${metric}_pass`] === false || segment[`${metric}_average_pass`] === false ? 'ng' : 'ok',
+      ...(value_label && { value_label }),
+      lower_limit: segment[`${metric}_lower_limit`], upper_limit: segment[`${metric}_upper_limit`],
+    };
+  }) };
 }
 
 function splPlot(channel: ChannelAnalysis | undefined, viewportKey?: string) {
@@ -377,9 +434,14 @@ function SoundTrend({ channel }: { channel: ChannelAnalysis }) {
   const [showLoudness, setShowLoudness] = useState(false);
   const plottedLoudness = loudness && (!spl || showLoudness) ? loudness : null;
   const title = plottedLoudness ? `响度（${plottedLoudness.unit}）` : '声压级（dB SPL）';
+  const pills = completedAcousticMetricPills(plottedLoudness ? 'loudness' : 'spl', channel);
   const toggle = spl && loudness && <button type="button" className="secondary compact" onClick={() => setShowLoudness(value => !value)}>
     {plottedLoudness ? '显示声压级' : '显示响度'}</button>;
-  return <AnalysisCard title={title} action={toggle}>
+  const action = pills.length > 0 || toggle ? <>
+    {pills.length > 0 && <MetricPills pills={pills} />}
+    {toggle}
+  </> : undefined;
+  return <AnalysisCard title={title} action={action}>
     {plottedLoudness ? loudnessPlot(channel) : splPlot(channel)}
   </AnalysisCard>;
 }
@@ -421,24 +483,136 @@ function RecordingTimeFrequency({ stft, current, label, selection, viewportKey, 
   return caption && <p className="analysis-scale">{caption}</p>;
 }
 
-function StftScorePlot({ score, viewportKey }: { score: StftScore; viewportKey: string }) {
-  const method = score.mode === 'min' ? '最低分' : score.mode === 'mean' ? '平均分'
-    : score.percentile === undefined ? '分位数' : `${score.percentile}% 分位数`;
-  return <div className="stft-score">
-    <p data-testid="stft-score-summary">分析区间 STFT 评分 · {method} · <strong>{score.summary.toFixed(1)} 分</strong></p>
-    <details>
-      <summary>查看评分曲线</summary>
-      <AnalysisLines label="分析区间 STFT 评分曲线" x={score.times} series={[{ label: '评分', values: score.scores }]}
-        xUnit="时间 (s)" yUnit="评分" yBounds={{ min: 0, max: 100 }} viewportKey={viewportKey} />
-    </details>
-  </div>;
-}
-
 function liveCurrentReading(current: CurrentTrace) {
   const latest = current.points.at(-1);
   if (current.phase !== 'sampling' || !latest) return currentLabels[current.phase];
   if (latest.value === null) return '当前采样点缺失';
   return `${Number(latest.value.toPrecision(8))}${current.unit ? ` ${current.unit}` : ''}`;
+}
+
+function liveFrequencyUnit(lane: PreviewChannel | undefined, vibrationPanel: boolean) {
+  return !vibrationPanel && lane?.spl && !(lane.spl.status === 'unavailable' && lane.spl.reason === 'uncalibrated')
+    ? 'dB SPL' : 'dB';
+}
+
+function buildLiveLimitSeries(
+  values: ReadonlyArray<number | null>,
+  title: string,
+  lowerLimits?: ReadonlyArray<number | null>,
+  upperLimits?: ReadonlyArray<number | null>,
+) {
+  const hasLower = Boolean(lowerLimits?.some(v => v !== null));
+  const hasUpper = Boolean(upperLimits?.some(v => v !== null));
+  const series: Array<{ label: string; values: ReadonlyArray<number | null> }> = [
+    { label: hasLower || hasUpper ? '测量' : title, values },
+  ];
+  if (hasLower && lowerLimits) series.push({ label: '下限', values: lowerLimits });
+  if (hasUpper && upperLimits) series.push({ label: '上限', values: upperLimits });
+  return series;
+}
+
+function liveSpectrumPlot(lane: PreviewChannel | undefined, title: string, vibrationPanel: boolean, viewportKey?: string | number) {
+  const spectrum = lane?.spectrum;
+  if (!spectrum) return null;
+  const series = buildLiveLimitSeries(spectrum.levelsDb, title, spectrum.lowerLimitsDb, spectrum.upperLimitsDb);
+  return <AnalysisLines label={title} x={spectrum.frequenciesHz} series={series}
+    xUnit="频率 (Hz，对数)" yUnit={liveFrequencyUnit(lane, vibrationPanel)} logFrequency viewportKey={viewportKey} />;
+}
+
+function liveOctavePlot(lane: PreviewChannel | undefined, title: string, vibrationPanel: boolean, viewportKey?: string | number) {
+  const octave = lane?.octave;
+  if (!octave) return null;
+  const hasBars = octave.levelsDb.some(v => v !== null)
+    || Boolean(octave.lowerLimitsDb?.some(v => v !== null))
+    || Boolean(octave.upperLimitsDb?.some(v => v !== null));
+  if (!hasBars) return null;
+  const series = buildLiveLimitSeries(octave.levelsDb, title, octave.lowerLimitsDb, octave.upperLimitsDb);
+  return <AnalysisBars label={title} x={octave.frequenciesHz} series={series}
+    yUnit={liveFrequencyUnit(lane, vibrationPanel)} viewportKey={viewportKey} />;
+}
+
+function liveSplPlot(lane: PreviewChannel | undefined, viewportKey?: string | number) {
+  const trace = lane?.splTrace;
+  if (!trace) return null;
+  return <AnalysisLines label="实时声压级" x={trace.timesSec} series={[{ label: '声压级', values: trace.levelsDb }]}
+    xUnit="时间 (s)" yUnit={`dB SPL（${trace.weighting} 计权）`} hoverUnit="dB SPL" viewportKey={viewportKey} />;
+}
+
+function liveLoudnessPlot(lane: PreviewChannel | undefined, viewportKey?: string | number) {
+  const trace = lane?.loudnessTrace;
+  if (!trace) return null;
+  return <AnalysisLines label="实时响度趋势" x={trace.timesSec} series={[{ label: '响度', values: trace.values }]}
+    xUnit="时间 (s)" yUnit={`响度 (${trace.unit})`} hoverUnit={trace.unit} hoverEndInclusive={false} viewportKey={viewportKey} />;
+}
+
+function liveVibrationFrequencyPlot(lane: PreviewChannel | undefined, viewportKey?: string | number) {
+  const vib = lane?.vibration;
+  if (!vib) return null;
+  return <AnalysisLines label="实时振动频率稳定性" x={vib.timesSec}
+    series={[{ label: '基频', values: vib.fundamentalHz }, { label: '主频', values: vib.dominantHz }]}
+    xUnit="时间 (s)" yUnit="频率 (Hz)" viewportKey={viewportKey} />;
+}
+
+function liveVibrationPulsePlot(lane: PreviewChannel | undefined, viewportKey?: string | number) {
+  const vib = lane?.vibration;
+  if (!vib) return null;
+  return <AnalysisLines label="实时振动脉冲" x={vib.timesSec}
+    series={[{ label: '均方根值', values: vib.rmsValues }, { label: '峰值', values: vib.peakValues }]}
+    xUnit="时间 (s)" yUnit="振动幅值" viewportKey={viewportKey} />;
+}
+
+function liveStreamingMetricPills(
+  type: DashboardPanel['type'],
+  lane: PreviewChannel | undefined,
+  measuredLoudness: LiveLoudness | undefined,
+): Array<string | ChartMetricPill> {
+  if (type === 'spl') {
+    const spl = lane?.spl;
+    if (spl?.status === 'measured') {
+      return [`实时 ${spl.levelDb.toFixed(1)} dB(${spl.weighting})`];
+    }
+    const last = lane?.splTrace?.levelsDb.at(-1);
+    if (lane?.splTrace && last !== undefined && finite(last)) {
+      return [`实时 ${last.toFixed(1)} dB(${lane.splTrace.weighting})`];
+    }
+    return [];
+  }
+  if (type === 'loudness') {
+    if (measuredLoudness?.status === 'measured') {
+      return [`实时 ${measuredLoudness.value.toFixed(2)} ${measuredLoudness.unit}`];
+    }
+    const last = lane?.loudnessTrace?.values.at(-1);
+    if (lane?.loudnessTrace && last !== undefined && finite(last)) {
+      return [`实时 ${last.toFixed(2)} ${lane.loudnessTrace.unit}`];
+    }
+    return [];
+  }
+  if (type === 'vibration_frequency_stability' && lane?.vibration) {
+    return vibrationFrequencyMetrics(lane.vibration.fundamentalHz, lane.vibration.dominantHz);
+  }
+  if (type === 'vibration_pulse' && lane?.vibration) {
+    return vibrationPulseMetrics(lane.vibration.rmsValues, lane.vibration.peakValues);
+  }
+  return [];
+}
+
+function LiveSoundTrend({ channel, measuredLoudness, viewportKey }: {
+  channel: PreviewChannel; measuredLoudness: LiveLoudness | undefined; viewportKey?: string | number;
+}) {
+  const { splTrace, loudnessTrace } = channel;
+  const [showLoudness, setShowLoudness] = useState(false);
+  const plottedLoudness = loudnessTrace && (!splTrace || showLoudness) ? loudnessTrace : null;
+  const title = plottedLoudness ? `响度（${plottedLoudness.unit}）` : '声压级（dB SPL）';
+  const pills = liveStreamingMetricPills(plottedLoudness ? 'loudness' : 'spl', channel, measuredLoudness);
+  const toggle = splTrace && loudnessTrace && <button type="button" className="secondary compact" onClick={() => setShowLoudness(value => !value)}>
+    {plottedLoudness ? '显示声压级' : '显示响度'}</button>;
+  const action = pills.length > 0 || toggle ? <>
+    {pills.length > 0 && <MetricPills pills={pills} />}
+    {toggle}
+  </> : undefined;
+  return <AnalysisCard title={title} action={action}>
+    {plottedLoudness ? liveLoudnessPlot(channel, viewportKey) : liveSplPlot(channel, viewportKey)}
+  </AnalysisCard>;
 }
 
 export function LiveRecordingDashboard({ jobId, configId, dashboard, develop = false, layoutStatus }: {
@@ -528,15 +702,32 @@ export function LiveRecordingDashboard({ jobId, configId, dashboard, develop = f
     const measuredSpl = displayed?.spl;
     const measuredLoudness = activeLoudness.get(lane);
     const showCaption = currentPanel === panel.id;
-    const content = isTimeFrequencyPanel(panel) && (displayed?.stft || (showCaption && current))
-      ? <RecordingTimeFrequency label="实时时频图" stft={displayed?.stft} current={current} showCaption={showCaption}
-        viewportKey={lane} timeRangeSec={timeRangeSec} />
-      : panel.type === 'spl' && measuredSpl ? <p className="dashboard-live-reading">
+    const panelKey = `${jobId}:${panel.id}:${lane}`;
+    const action = metricPillsAction(liveStreamingMetricPills(panel.type, displayed, measuredLoudness));
+    let content: ReactNode = null;
+    if (isTimeFrequencyPanel(panel)) {
+      if (displayed?.stft || (showCaption && current)) {
+        content = <RecordingTimeFrequency label="实时时频图" stft={displayed?.stft} current={current} showCaption={showCaption}
+          viewportKey={lane} timeRangeSec={timeRangeSec} />;
+      }
+    } else if (panel.type === 'spectrum' || panel.type === 'vibration_spectrum') {
+      content = liveSpectrumPlot(displayed, title, panel.type === 'vibration_spectrum', panelKey);
+    } else if (panel.type === 'octave' || panel.type === 'vibration_octave') {
+      content = liveOctavePlot(displayed, title, panel.type === 'vibration_octave', panelKey);
+    } else if (panel.type === 'spl') {
+      content = liveSplPlot(displayed, panelKey) ?? (measuredSpl ? <p className="dashboard-live-reading">
         {measuredSpl.status === 'measured' ? `${measuredSpl.levelDb.toFixed(1)} dB(${measuredSpl.weighting})` : liveSplUnavailable[measuredSpl.reason]}
-      </p> : panel.type === 'loudness' && measuredLoudness ? <p className="dashboard-live-reading">
+      </p> : null);
+    } else if (panel.type === 'loudness') {
+      content = liveLoudnessPlot(displayed, panelKey) ?? (measuredLoudness ? <p className="dashboard-live-reading">
         {measuredLoudness.status === 'measured' ? `${loudnessNumber.format(measuredLoudness.value)} ${measuredLoudness.unit}` : liveLoudnessUnavailable[measuredLoudness.reason]}
-      </p> : null;
-    return <AnalysisCard key={panel.id} panel={panel} title={title} laneLabel={`通道 ${lane + 1}`}>{content}</AnalysisCard>;
+      </p> : null);
+    } else if (panel.type === 'vibration_frequency_stability') {
+      content = liveVibrationFrequencyPlot(displayed, panelKey);
+    } else if (panel.type === 'vibration_pulse') {
+      content = liveVibrationPulsePlot(displayed, panelKey);
+    }
+    return <AnalysisCard key={panel.id} panel={panel} title={title} action={action} laneLabel={`通道 ${lane + 1}`}>{content}</AnalysisCard>;
   }} />
     {develop && <details className="develop-analysis-details develop-live-preview">
       <summary>显示实时波形和声压级</summary>
@@ -545,14 +736,23 @@ export function LiveRecordingDashboard({ jobId, configId, dashboard, develop = f
     </details>}
   </div></ChartResetKey.Provider>;
 
+  const fallbackVibration = Boolean(channel && !channel.spl);
   return <ChartResetKey.Provider value={resetKey}><ChartGrid>
     <AnalysisCard title="检测结果">{summary}</AnalysisCard>
     <AnalysisCard title="时频图（频率Hz，幅值dB）">
       {(channel?.stft || current) && <RecordingTimeFrequency label="实时时频图" stft={channel?.stft} current={current} viewportKey={selected} />}
     </AnalysisCard>
-    <AnalysisCard title="频谱（dB）" />
-    <AnalysisCard title="倍频程（dB）" />
-    <AnalysisCard title="振动频率稳定性" />
+    <AnalysisCard title="频谱（dB）">
+      {liveSpectrumPlot(channel, '频谱（dB）', fallbackVibration, selected)}
+    </AnalysisCard>
+    <AnalysisCard title="倍频程（dB）">
+      {liveOctavePlot(channel, '倍频程（dB）', fallbackVibration, selected)}
+    </AnalysisCard>
+    {channel && (channel.splTrace || channel.loudnessTrace)
+      ? <LiveSoundTrend key={resetKey} channel={channel} measuredLoudness={loudness} viewportKey={selected} />
+      : <AnalysisCard title="振动频率稳定性" action={metricPillsAction(liveStreamingMetricPills('vibration_frequency_stability', channel, loudness))}>
+        {liveVibrationFrequencyPlot(channel, selected)}
+      </AnalysisCard>}
     <AnalysisCard title="录音波形">
       {channel?.waveform && <WaveformPlot label="实时录音波形" waveform={channel.waveform} viewportKey={selected} />}
     </AnalysisCard>
@@ -738,7 +938,6 @@ function SteadySegmentSummary({ steady }: { steady: ChannelSteadySegmentAnalysis
   const range = (start: number, end: number) => `${start.toFixed(2)}–${end.toFixed(2)} s`;
   return <div className="steady-summary">
     <span className="steady-scope" data-status={status}>{badge}</span>
-    {failed && <SteadySegmentFailure reason={steady.failure_reason ?? '未保存分段失败原因'} />}
     {status === 'ok' && (separate ? <>
       <div className="steady-segments">{segments.map(({ index, segment }) => {
         const { spl_pass, spl_average_pass, loudness_pass, loudness_average_pass, loudness_unit: unit } = segment;
@@ -974,10 +1173,7 @@ export function AnalysisDashboard({ analysis, judgment, judgmentPending, importe
           <dt>校准状态</dt><dd>{channel.calibrated ? '已应用校准' : '未校准'}</dd>
           {(steadyFailed || channel.spl !== null) && <><dt>等效声压级</dt>
             <dd>{steadyFailed ? '--' : `${channel.spl?.toFixed(1)} dB SPL`}</dd></>}
-          {steady && (steadyFailed || channel.splPeak !== null) && <><dt>峰值声压级</dt>
-            <dd>{steadyFailed ? '--' : `${channel.splPeak?.toFixed(1)} dB SPL`}</dd></>}
           {(steadyFailed || channel.loudness) && <>
-            <dt>峰值响度</dt><dd>{steadyFailed || channel.loudness?.peak == null ? '--' : `${loudnessNumber.format(channel.loudness.peak)} ${channel.loudness.unit}`}</dd>
             <dt>平均响度</dt><dd>{steadyFailed || channel.loudness?.average == null ? '--' : `${loudnessNumber.format(channel.loudness.average)} ${channel.loudness.unit}`}</dd>
           </>}
           {imported && !partial && !reviewAi && <><dt>AI 判定</dt><dd>未运行</dd></>}
@@ -1034,13 +1230,12 @@ export function AnalysisDashboard({ analysis, judgment, judgmentPending, importe
     }
     if (panel.type === 'octave' || panel.type === 'vibration_octave') {
       return <FrequencyChart key={panel.id} title={title} level={displayed?.octave ?? null} viewportKey={viewportKey}
-        nativeSpectrum={nativeSpectrum(source, 'octave')} log {...position} />;
+        nativeSpectrum={nativeSpectrum(source, 'octave')} log bars {...position} />;
     }
     let content: ReactNode = null;
     if (isTimeFrequencyPanel(panel)) {
       const meter = currentPanel === panel.id ? current : null;
-      const chart = brushPanel === panel.id ? rangeControl : timeFrequency(displayed, meter, viewportKey);
-      if (chart || displayed?.stftScore) content = <>{chart}{displayed?.stftScore && <StftScorePlot score={displayed.stftScore} viewportKey={viewportKey} />}</>;
+      content = brushPanel === panel.id ? rangeControl : timeFrequency(displayed, meter, viewportKey);
     } else if (panel.type === 'spl') content = splPlot(displayed, viewportKey);
     else if (panel.type === 'loudness') content = loudnessPlot(displayed, viewportKey);
     else if (panel.type === 'vibration_frequency_stability') content = vibrationFrequencyPlot(displayed?.vibration, viewportKey);
@@ -1052,14 +1247,11 @@ export function AnalysisDashboard({ analysis, judgment, judgmentPending, importe
   const stftBody = rangeControl ?? timeFrequency(channel, current, selectedViewport);
   return <ChartResetKey.Provider value={chartResetKey}><ChartGrid>
     <AnalysisCard title="检测结果" action={recordReviewAction}>{summary}</AnalysisCard>
-    <AnalysisCard title={timeFrequencyTitle} action={metricPillsAction(stftScoreMetrics(channel?.stftScore?.summary), stftLoading(channel))}>
-      {(stftBody || channel?.stftScore) && <>
-        {stftBody}
-        {channel?.stftScore && <StftScorePlot score={channel.stftScore} viewportKey={selectedViewport} />}
-      </>}
+    <AnalysisCard title={timeFrequencyTitle} action={metricPillsAction([], stftLoading(channel))}>
+      {stftBody}
     </AnalysisCard>
     <FrequencyChart title={spectrumTitle} level={channel?.fft ?? null} viewportKey={selectedViewport} nativeSpectrum={nativeSpectrum(channel?.source, 'fft')} />
-    <FrequencyChart title={octaveTitle} level={channel?.octave ?? null} viewportKey={selectedViewport} nativeSpectrum={nativeSpectrum(channel?.source, 'octave')} log />
+    <FrequencyChart title={octaveTitle} level={channel?.octave ?? null} viewportKey={selectedViewport} nativeSpectrum={nativeSpectrum(channel?.source, 'octave')} log bars />
     {channel && !isVibration ? <SoundTrend key={selectedViewport} channel={channel} />
       : <AnalysisCard title="振动频率稳定性" action={metricPillsAction(livePanelMetricPills('vibration_frequency_stability', channel ?? undefined))}>
         {vibrationFrequencyPlot(channel?.vibration, selectedViewport)}

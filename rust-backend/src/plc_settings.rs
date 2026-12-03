@@ -67,11 +67,13 @@ const MAX_SAFE_JSON_INTEGER: i64 = (1i64 << 53) - 1;
 // Leave room for the containing RPC, including config status and revision.
 const MAX_CATALOG_JSON_BYTES: usize = 8 * 1024 * 1024;
 
+const LEGACY_SCORE_OFFSET: &str = "res_score_offset";
+
 /// The develop schema adds the observed speed and testing handshake fields.
 /// The legacy protocol does not consume them, but they must participate in
 /// the editor snapshot and CAS even when an older UI omits them on save.
 fn profile_offset_names() -> impl Iterator<Item = &'static str> {
-    plc_profile::develop_offset_names()
+    plc_profile::develop_offset_names().filter(|&name| name != LEGACY_SCORE_OFFSET)
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -110,6 +112,7 @@ impl Profile {
             self.reconnect_interval_ms,
         )
         .map_err(invalid)?;
+        self.offsets.remove(LEGACY_SCORE_OFFSET);
         if self
             .offsets
             .keys()
@@ -217,7 +220,7 @@ impl Schema {
         if !offset.contains("plc_id") {
             return Err(("INVALID_SCHEMA", "PLC 配置表缺少必需字段".into()));
         }
-        let offsets: Vec<_> = profile_offset_names()
+        let offsets: Vec<_> = plc_profile::develop_offset_names()
             .filter(|name| offset.contains(*name))
             .collect();
         let station_projection = CONNECTION_COLUMNS
@@ -641,7 +644,13 @@ fn save_with_protocol(
             return Err(("INVALID_SCHEMA", format!("旧数据库缺少 PLC 字段 {name}")));
         }
     }
-    let value_at = |name: &'static str| desired.offsets[name].as_deref();
+    let value_at = |name: &'static str| {
+        if name == LEGACY_SCORE_OFFSET {
+            None
+        } else {
+            desired.offsets[name].as_deref()
+        }
+    };
     let plc_id = previous.as_ref().map(|profile| profile.id);
     let torque = plc_id
         .map(|id| crate::develop_torque::enabled_offset(&tx, id))
@@ -678,6 +687,14 @@ fn save_with_protocol(
         .iter()
         .copied()
         .filter_map(|name| {
+            if name == LEGACY_SCORE_OFFSET {
+                return previous
+                    .as_ref()
+                    .and_then(|profile| profile.offsets.as_ref())
+                    .and_then(|offsets| offsets.get(name))
+                    .and_then(Option::as_deref)
+                    .map(|_| (name, SqlValue::Null));
+            }
             let value = &desired.offsets[name];
             let old = existing_view
                 .as_ref()
@@ -985,6 +1002,26 @@ mod tests {
     }
 
     #[test]
+    fn saving_profile_clears_legacy_score_but_preserves_ai_mapping() {
+        let (_directory, mut conn) = fixture();
+        let created = save(&mut conn, None, draft().normalized().unwrap()).unwrap().value;
+        let plc_id = id(&created["plc_id"]).unwrap();
+        for supplied in [false, true] {
+            conn.execute("UPDATE plc_field_offset_table SET res_finish_signal_offset='0.2', res_score_offset='132.0', res_ai_score_offset='136.0' WHERE plc_id=?1", [plc_id]).unwrap();
+            let before = status(&conn, plc_id).unwrap();
+            assert!(!before["profile"]["offsets"].as_object().unwrap().contains_key("res_score_offset"));
+            let mut input = view(&before);
+            if supplied {
+                input.offsets.insert("res_score_offset".into(), Some("132.0".into()));
+            }
+            save(&mut conn, Some((plc_id, token(&before))), input.normalized().unwrap()).unwrap();
+            assert_eq!(conn.query_row("SELECT res_score_offset,res_ai_score_offset FROM plc_field_offset_table WHERE plc_id=?1", [plc_id],
+                |row| Ok((row.get::<_, Option<String>>(0)?, row.get::<_, String>(1)?))).unwrap(),
+                (None, "136.0".into()));
+        }
+    }
+
+    #[test]
     fn plc_save_rejects_torque_overlap_without_changing_the_profile() {
         let (_directory, mut conn) = fixture();
         conn.execute_batch("CREATE TABLE managed_audio_input_table(hardware_id INTEGER);
@@ -999,7 +1036,7 @@ mod tests {
         )
         .unwrap();
         let before = status(&conn, plc_id).unwrap();
-        for (field, address) in [("sn_code_offset", "106.0"), ("res_score_offset", "118.0")] {
+        for (field, address) in [("sn_code_offset", "106.0"), ("res_ai_score_offset", "118.0")] {
             let mut input = view(&before);
             input
                 .offsets

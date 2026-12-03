@@ -16,6 +16,7 @@ use crate::develop_plc_trigger_input::FrozenPlcInput;
 use crate::develop_resident_actor::{
     ResidentEnd, ResidentFleet, ResidentSource, ResidentWindow, MAX_RECORDINGS,
 };
+use crate::develop_run_judgment::{reserve_unique_run_id, sanitize_run_sn_token, RunIdReservation};
 use crate::develop_station_plan::{StationPlan, StationRunPlan};
 use crate::develop_volatile_recovery::{self, VolatileRunInput};
 use crate::runtime_resources::{BackgroundIo, RuntimeResources, Work};
@@ -259,17 +260,19 @@ struct Job {
     session: u64,
     config_id: i64,
     trigger: CaptureTrigger,
-    run_id: String,
+    capture_id: String,
     control: Arc<Control>,
     worker: JoinHandle<()>,
 }
 
 struct Control {
+    capture_id: String,
     canceled: Arc<AtomicBool>,
     writer_failed: Arc<AtomicBool>,
     saved_notify: Arc<AtomicBool>,
     wake: crate::WakeHandle,
     status: Mutex<Status>,
+    run_reservation: Mutex<Option<RunIdReservation>>,
     volatile_recovery: Mutex<Option<Arc<PendingRecovery>>>,
     preparation_custody: Mutex<Option<PreparationCustody>>,
     preview: Arc<preview::View>,
@@ -344,6 +347,7 @@ fn trimmed_workorder_text(text: &str) -> Option<&str> {
 }
 
 struct Status {
+    run_id: String,
     sn: Option<String>,
     model: Option<String>,
     phase: &'static str,
@@ -372,17 +376,41 @@ impl Status {
 }
 
 impl Control {
+    #[cfg(test)]
     fn new(saved_notify: Arc<AtomicBool>) -> Self {
         Self::with_wake(saved_notify, crate::WakeHandle::default())
     }
 
+    #[cfg(test)]
     fn with_wake(saved_notify: Arc<AtomicBool>, wake: crate::WakeHandle) -> Self {
+        Self::build(String::new(), String::new(), None, saved_notify, wake)
+    }
+
+    fn with_identity(
+        capture_id: String,
+        reservation: RunIdReservation,
+        saved_notify: Arc<AtomicBool>,
+        wake: crate::WakeHandle,
+    ) -> Self {
+        let run_id = reservation.run_id().to_owned();
+        Self::build(capture_id, run_id, Some(reservation), saved_notify, wake)
+    }
+
+    fn build(
+        capture_id: String,
+        run_id: String,
+        reservation: Option<RunIdReservation>,
+        saved_notify: Arc<AtomicBool>,
+        wake: crate::WakeHandle,
+    ) -> Self {
         Self {
+            capture_id,
             canceled: Arc::new(AtomicBool::new(false)),
             writer_failed: Arc::new(AtomicBool::new(false)),
             saved_notify,
             wake,
             status: Mutex::new(Status {
+                run_id,
                 sn: None,
                 model: None,
                 phase: "preparing",
@@ -402,11 +430,53 @@ impl Control {
                 detail: None,
                 code: None,
             }),
+            run_reservation: Mutex::new(reservation),
             volatile_recovery: Mutex::new(None),
             preparation_custody: Mutex::new(None),
             preview: Arc::new(preview::View::new()),
             current: Arc::default(),
         }
+    }
+
+    fn current_run_id(&self) -> String {
+        self.status
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .run_id
+            .clone()
+    }
+
+    fn has_uncertain_commit(&self) -> bool {
+        self.status
+            .lock()
+            .map_or(true, |status| status.phase == "commit_pending")
+    }
+
+    fn release_reservation_unless_uncertain(&self) {
+        if !self.has_uncertain_commit() {
+            self.run_reservation
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+        }
+    }
+
+    fn resolve_plc_workorder(
+        &self,
+        workorder: WorkorderSummary,
+        reservation: RunIdReservation,
+    ) -> String {
+        let final_run_id = reservation.run_id().to_owned();
+        self.update(|status| {
+            status.set_workorder(workorder);
+            status.run_id = final_run_id.clone();
+        });
+        *self
+            .run_reservation
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(reservation);
+        self.wake.wake();
+        final_run_id
     }
 
     fn start_current(
@@ -772,17 +842,25 @@ impl ManualRecorder {
         workorder: WorkorderSummary,
         perform: impl FnOnce(String, &Control, &ResidentFleet, u64) -> Result<()> + Send + 'static,
     ) -> Result<Value> {
-        let run_id = new_uuid()?;
+        let capture_id = new_uuid()?;
+        let initial_sn = match trigger {
+            CaptureTrigger::Plc => None,
+            CaptureTrigger::Manual | CaptureTrigger::Scanner => workorder.sn.as_deref(),
+        };
+        let reservation =
+            reserve_unique_run_id(&self.data.join("run_v2.db"), initial_sn, false)?;
+        let job_run = reservation.run_id().to_owned();
         // Reserve in admission order, before the writers can finish setup out of order.
         let monitor_order = self.live_monitor.reserve_start_id();
-        let control = Arc::new(Control::with_wake(
+        let control = Arc::new(Control::with_identity(
+            capture_id.clone(),
+            reservation,
             Arc::clone(&self.saved_notify),
             self.wake_handle.clone(),
         ));
         control.update(|status| status.set_workorder(workorder));
         if let Some(preview) = &self.preview { preview.register(&control.preview); }
         let job_control = Arc::clone(&control);
-        let job_run = run_id.clone();
         let fleet = Arc::clone(&self.fleet);
         let worker = thread::Builder::new()
             .name("develop-capture-writer".into())
@@ -806,6 +884,7 @@ impl ManualRecorder {
                     });
                 }
                 let _ = job_control.persist_recovery();
+                job_control.release_reservation_unless_uncertain();
                 job_control.wake.wake();
             })
             .map_err(internal)?;
@@ -835,7 +914,7 @@ impl ManualRecorder {
             session,
             config_id,
             trigger,
-            run_id,
+            capture_id,
             control,
             worker,
         });
@@ -854,10 +933,14 @@ impl ManualRecorder {
     /// Read only the exact session/run. Display data is provisional and may
     /// be dropped or stale; it is never recording or judgment evidence.
     pub(crate) fn live_preview(&self, session: u64, run_id: &Value, after: Option<u64>) -> Result<Value> {
+        let Some(requested) = run_id.as_str().filter(|id| !id.is_empty()) else {
+            return Err(("CAPTURE_STALE", "这条录音已停止或录音编号已变化".into()));
+        };
         let job = self.jobs.iter()
-            .find(|job| job.session == session && run_id.as_str() == Some(job.run_id.as_str()))
+            .find(|job| job.session == session && job.matches_id(requested))
             .ok_or(("CAPTURE_STALE", "这条录音已停止或录音编号已变化".into()))?;
-        let mut reply = job.control.preview.read(&job.run_id, job.config_id, after, !job.worker.is_finished());
+        let mut reply = job.control.preview.read(requested, job.config_id, after, !job.worker.is_finished());
+        reply["capture_id"] = json!(job.capture_id);
         if reply["phase"] != "ended" {
             if let Some(current) = job.control.current.live_full_snapshot() {
                 reply["current"] = current;
@@ -875,7 +958,7 @@ impl ManualRecorder {
             .collect::<Result<Vec<_>>>()?;
         let mut result = runs
             .iter()
-            .find(|run| focus.is_some_and(|job| run["run_id"] == job.run_id.as_str()))
+            .find(|run| focus.is_some_and(|job| run["capture_id"] == job.capture_id.as_str()))
             .cloned()
             .unwrap_or_else(|| json!({"phase":"idle"}));
         result["runs"] = Value::Array(runs);
@@ -884,10 +967,13 @@ impl ManualRecorder {
     }
 
     pub(crate) fn stop(&self, session: u64, run_id: &Value) -> Result<Value> {
+        let Some(requested) = run_id.as_str().filter(|id| !id.is_empty()) else {
+            return Err(("CAPTURE_STALE", "这条录音已停止或录音编号已变化".into()));
+        };
         let job = self
             .jobs
             .iter()
-            .find(|job| job.session == session && run_id.as_str() == Some(job.run_id.as_str()))
+            .find(|job| job.session == session && job.matches_id(requested))
             .ok_or(("CAPTURE_STALE", "这条录音已停止或录音编号已变化".into()))?;
         if matches!(job.trigger, CaptureTrigger::Plc) {
             return Err(("PLC_CAPTURE_OWNED", "这条录音由 PLC 检测控制，请等候工位完成".into()));
@@ -990,8 +1076,16 @@ impl ManualRecorder {
 }
 
 impl Job {
+    fn current_run_id(&self) -> String {
+        self.control.current_run_id()
+    }
+
+    fn matches_id(&self, id: &str) -> bool {
+        self.capture_id == id || self.current_run_id() == id
+    }
+
     fn has_uncertain_commit(&self) -> bool {
-        self.control.status.lock().map_or(true, |status| status.phase == "commit_pending")
+        self.control.has_uncertain_commit()
     }
 
     fn has_recovery(&self) -> bool {
@@ -1013,7 +1107,10 @@ impl Job {
             .map_or(0, |pending| pending.audio.block_count());
         let preparation_retained = self.control.preparation_custody.lock().map_err(internal)?.is_some();
         let mut snapshot = json!({
-            "config_id": self.config_id.to_string(), "run_id": self.run_id, "phase": status.phase,
+            "config_id": self.config_id.to_string(),
+            "capture_id": self.capture_id,
+            "run_id": status.run_id,
+            "phase": status.phase,
             "trigger_source": self.trigger.text(),
             "target_frames": status.target, "received_frames": status.received, "durable_frames": status.durable,
             "native_accepted_frames": status.native_accepted, "path": status.output,
@@ -1172,8 +1269,13 @@ fn capture_resident_window(
     monitor_order: u64,
 ) -> Result<()> {
     let observation = ticket.observation();
+    let monitor_id = if control.capture_id.is_empty() {
+        run.run_id.as_str()
+    } else {
+        control.capture_id.as_str()
+    };
     let (_monitor_guard, monitor_sender) =
-        attach_live_monitor(live_monitor, monitor_order, &run.run_id, run.plan, run.binding, source);
+        attach_live_monitor(live_monitor, monitor_order, monitor_id, run.plan, run.binding, source);
     let window = match source.attach_with_monitor(
         ticket,
         run.plan.physical_columns.clone(),
@@ -1216,8 +1318,13 @@ fn capture_plc(
             "PLC 触发与录音游标的源代数不一致".into(),
         ));
     }
+    let monitor_id = if control.capture_id.is_empty() {
+        run_id.as_str()
+    } else {
+        control.capture_id.as_str()
+    };
     let (_monitor_guard, monitor_sender) =
-        attach_live_monitor(live_monitor, monitor_order, &run_id, base_plan, binding, &request.source);
+        attach_live_monitor(live_monitor, monitor_order, monitor_id, base_plan, binding, &request.source);
     let window = request.source.attach_with_monitor(
         request.ticket,
         base_plan.physical_columns.clone(),
@@ -1229,6 +1336,13 @@ fn capture_plc(
     )?;
     let _current_guard = control.start_current(observation, base_plan);
     control.preview.configure(base_plan, generation, window.source_start);
+    control.preview.spawn_golden_limits(
+        data,
+        &run_id,
+        base_plan,
+        request.golden_references.as_deref(),
+        &control.canceled,
+    );
     let base = CaptureWrite {
         data,
         plan: base_plan,
@@ -1247,6 +1361,7 @@ fn capture_plc(
     });
     let mut buffered = VecDeque::new();
     let order = wait_plc_workorder(
+        data,
         &request.workorder,
         control,
         &mut buffered,
@@ -1261,9 +1376,10 @@ fn capture_plc(
         |wait| receive_preview(&window, control, Some(wait)),
     );
     match order {
-        Ok(order) => write_window(
+        Ok((order, final_run_id)) => write_window(
             CaptureWrite {
                 plan: &order.capture,
+                run_id: final_run_id,
                 ..base
             },
             &window,
@@ -1308,12 +1424,13 @@ impl PlcWorkorderContext<'_> {
 }
 
 fn wait_plc_workorder(
+    data: &Path,
     workorder: &Receiver<Result<Arc<StationRunPlan>>>,
     control: &Control,
     buffered: &mut VecDeque<ProjectedBlock>,
     expected: PlcWorkorderContext<'_>,
     receive: impl FnMut(Duration) -> std::result::Result<ProjectedBlock, RecvTimeoutError>,
-) -> Result<Arc<StationRunPlan>> {
+) -> Result<(Arc<StationRunPlan>, String)> {
     let order = receive_window_metadata(
         workorder, &control.canceled, buffered, PLC_WORKORDER_WAIT, receive,
     ).map_err(|failure| {
@@ -1332,8 +1449,19 @@ fn wait_plc_workorder(
         ));
     }
     let summary = WorkorderSummary::from_json(&order.capture.config_snapshot["workorder"]);
-    control.update(|status| status.set_workorder(summary));
-    Ok(order)
+    let final_run_id = if sanitize_run_sn_token(summary.sn.as_deref()) == "NOSN" {
+        control.update(|status| status.set_workorder(summary));
+        control.wake.wake();
+        control.current_run_id()
+    } else {
+        let final_reservation = reserve_unique_run_id(
+            &data.join("run_v2.db"),
+            summary.sn.as_deref(),
+            false,
+        )?;
+        control.resolve_plc_workorder(summary, final_reservation)
+    };
+    Ok((order, final_run_id))
 }
 
 enum MetadataWait {
@@ -1584,6 +1712,13 @@ fn write_window(
     } else {
         capture_golden_references(data, &run_id, plan, window, control, &mut buffered)
     };
+    control.preview.spawn_golden_limits(
+        data,
+        &run_id,
+        plan,
+        golden_references.as_ref(),
+        &control.canceled,
+    );
     // The exact source window is already attached. Prepare its one writer on
     // a scoped worker while this thread drains the feed; user stop or a full
     // buffer never detaches a potentially committed writer or loses its reply.
@@ -2442,6 +2577,19 @@ pub(crate) mod tests {
         run_id: String,
         first_frame: u64,
     ) -> (DevelopRunWriter, PlcCaptureCheckpoint) {
+        // At the fixture's 48 kHz sample rate, this 1 kHz tone exercises SPL.
+        plc_capture_fixture_with_samples(data, station, run_id, first_frame, |frame, _| {
+            0.125 * (std::f32::consts::TAU * (frame % 48) as f32 / 48.0).sin()
+        })
+    }
+
+    pub(crate) fn plc_capture_fixture_with_samples(
+        data: &Path,
+        station: &StationRunPlan,
+        run_id: String,
+        first_frame: u64,
+        sample_at: impl Fn(u64, u16) -> f32,
+    ) -> (DevelopRunWriter, PlcCaptureCheckpoint) {
         let trigger = station.workorder.trigger;
         let generation = trigger.audio_generation.unwrap().get();
         let origin = CaptureOrigin::plc_observed_cursor(station.plc.plc_id, trigger, first_frame)
@@ -2464,12 +2612,12 @@ pub(crate) mod tests {
         let spec = station.capture.spec;
         let halfway = spec.expected_frames / 2;
         let append = |run: &mut DevelopRunWriter, offset, frames| {
-            // At the fixture's 48 kHz sample rate, this 1 kHz tone exercises SPL.
             let channels = u64::from(spec.channels);
             let samples: Vec<_> = (0..frames * channels)
                 .map(|index| {
-                    let frame = index / channels;
-                    0.125 * (std::f32::consts::TAU * (frame % 48) as f32 / 48.0).sin()
+                    let frame = offset + index / channels;
+                    let channel = (index % channels) as u16;
+                    sample_at(frame, channel)
                 })
                 .collect();
             run.writer_mut()
@@ -3125,6 +3273,7 @@ pub(crate) mod tests {
             move |_, control, _, _| {
                 let mut buffered = VecDeque::new();
                 wait_plc_workorder(
+                    Path::new(""),
                     &metadata,
                     control,
                     &mut buffered,
@@ -3146,18 +3295,35 @@ pub(crate) mod tests {
                 Ok(())
             },
         ).unwrap();
+        assert!(crate::develop_run_judgment::develop_uuid(receipt["capture_id"].as_str().unwrap()));
+        assert!(receipt["run_id"].as_str().unwrap().starts_with("NOSN_"));
+        assert!(crate::develop_run_judgment::develop_run_id(receipt["run_id"].as_str().unwrap()));
         assert!(receipt.get("workorder").is_none());
         started_wait.recv_timeout(Duration::from_secs(2)).unwrap();
         let preparing = recorder.status(1).unwrap();
         assert_eq!(preparing["runs"][0]["phase"], "preparing");
+        assert_eq!(preparing["runs"][0]["capture_id"], receipt["capture_id"]);
+        assert_eq!(preparing["runs"][0]["run_id"], receipt["run_id"]);
         assert!(preparing["runs"][0].get("workorder").is_none());
+        let preview_before = recorder.live_preview(1, &receipt["capture_id"], None).unwrap();
+        assert_eq!(preview_before["run_id"], receipt["capture_id"]);
+        assert_eq!(preview_before["capture_id"], receipt["capture_id"]);
 
         deliver.send(Ok(order)).unwrap();
         completed_wait.recv_timeout(Duration::from_secs(2)).unwrap();
         let accepted = recorder.status(1).unwrap();
         let run = &accepted["runs"][0];
-        assert_eq!(run["run_id"], receipt["run_id"]);
+        assert_eq!(run["capture_id"], receipt["capture_id"]);
+        assert_ne!(run["run_id"], receipt["run_id"]);
+        assert!(run["run_id"].as_str().unwrap().starts_with("PLC-SN_"));
+        assert!(crate::develop_run_judgment::develop_run_id(run["run_id"].as_str().unwrap()));
         assert_eq!(run["workorder"], json!({"sn":"PLC-SN","model":"PLC-MODEL"}));
+        let preview_by_capture = recorder.live_preview(1, &receipt["capture_id"], None).unwrap();
+        assert_eq!(preview_by_capture["run_id"], receipt["capture_id"]);
+        assert_eq!(preview_by_capture["capture_id"], receipt["capture_id"]);
+        let preview_by_run = recorder.live_preview(1, &run["run_id"], None).unwrap();
+        assert_eq!(preview_by_run["run_id"], run["run_id"]);
+        assert_eq!(preview_by_run["capture_id"], receipt["capture_id"]);
         recorder.shutdown();
     }
 
@@ -3261,7 +3427,11 @@ pub(crate) mod tests {
     fn a_later_recording_does_not_discard_an_unknown_commit_record() {
         let resources = Arc::new(RuntimeResources::default());
         let old = Arc::new(Control::new(Arc::new(AtomicBool::new(false))));
-        old.update(|status| { status.phase = "commit_pending"; status.output = Some(PathBuf::from("previous.wav")); });
+        old.update(|status| {
+            status.run_id = "uncertain-run".into();
+            status.phase = "commit_pending";
+            status.output = Some(PathBuf::from("previous.wav"));
+        });
         let worker = thread::spawn(|| {});
         let deadline = Instant::now() + Duration::from_secs(1);
         while !worker.is_finished() {
@@ -3270,7 +3440,7 @@ pub(crate) mod tests {
         }
         let mut recorder = ManualRecorder {
             data: PathBuf::new(),
-            jobs: vec![Job { session:1, config_id:7, trigger:CaptureTrigger::Manual, run_id:"uncertain-run".into(),
+            jobs: vec![Job { session:1, config_id:7, trigger:CaptureTrigger::Manual, capture_id:"uncertain-cap".into(),
                 control:old, worker }],
             fleet: resources.resident_sources(),
             live_monitor: Arc::new(DevelopLiveMonitor::default()),
@@ -3289,7 +3459,7 @@ pub(crate) mod tests {
         }).unwrap();
         observed.recv_timeout(Duration::from_secs(1)).unwrap();
         assert_eq!(recorder.jobs.len(), 2);
-        assert_eq!(recorder.jobs[0].run_id, "uncertain-run");
+        assert_eq!(recorder.jobs[0].current_run_id(), "uncertain-run");
         assert!(recorder.jobs[0].has_uncertain_commit());
         release.send(()).unwrap();
         recorder.shutdown();
@@ -3592,6 +3762,7 @@ pub(crate) mod tests {
     #[test]
     fn shutdown_requires_worker_completion_and_preserves_unwritten_samples() {
         let control = Arc::new(Control::new(Arc::new(AtomicBool::new(false))));
+        control.update(|status| status.run_id = "test-run".into());
         let (release, wait) = sync_channel(0);
         let worker = thread::spawn(move || wait.recv().unwrap());
         let mut recorder = ManualRecorder {
@@ -3599,7 +3770,7 @@ pub(crate) mod tests {
                 session: 1,
                 config_id: 2,
                 trigger: CaptureTrigger::Manual,
-                run_id: "test-run".into(),
+                capture_id: "test-cap".into(),
                 control: Arc::clone(&control),
                 worker,
             }],
@@ -3671,12 +3842,13 @@ pub(crate) mod tests {
         let worker = thread::spawn(move || wait.recv().unwrap());
         let saved_notify = Arc::new(AtomicBool::new(false));
         let control = Arc::new(Control::new(Arc::clone(&saved_notify)));
+        control.update(|status| status.run_id = "notify-run".into());
         let recorder = ManualRecorder {
             jobs: vec![Job {
                 session: 1,
                 config_id: 2,
                 trigger: CaptureTrigger::Manual,
-                run_id: "notify-run".into(),
+                capture_id: "notify-cap".into(),
                 control: Arc::clone(&control),
                 worker,
             }],

@@ -55,6 +55,7 @@ test('projects exact old Python figures, time axes, workorder and frozen layout'
   const nonzero = sound.fft.frequencies_hz.map((value, index) => [value, index]).filter(([value]) => value > 0);
   assert.deepEqual(fft.x, nonzero.map(([value]) => value));
   assert.deepEqual(fft.series[0].values, nonzero.map(([, index]) => sound.fft.levels_db[index]));
+  assert.equal(panel(view, 'octave').plot.kind, 'bars');
   assert.deepEqual(panel(view, 'octave').plot.props.x, sound.octave.center_freqs_hz);
   assert.deepEqual(panel(view, 'spl').plot.props.x, sound.spl.times_sec);
   assert.deepEqual(panel(view, 'spl').plot.props.series[0].values, sound.spl.values_db);
@@ -229,6 +230,7 @@ test('supports capacity 24, promotes manual judgment in place, and prefetches qu
   await new Promise(resolve => setTimeout(resolve, 140));
   assert.equal(bgCache.peek(bgItems[0]), null);
 
+  await Promise.resolve();
   pending.shift()();
   await fgPromise;
   // After fg settles, prefetch sequentially warms bg-1 and bg-3 while swallowing bg-2 error cleanly.
@@ -237,4 +239,79 @@ test('supports capacity 24, promotes manual judgment in place, and prefetches qu
   assert.equal(bgCache.peek(bgItems[1]), null);
   assert.ok(bgCache.peek(bgItems[2]));
   active = false;
+});
+
+test('octave plot emits bars with precomputed effective limits and safe legacy frozen_config limit fallback', () => {
+  // 1) Modern payload with authoritative lower_limits_db / upper_limits_db (even in absolute mode without golden_overlay_levels_db).
+  const modern = structuredClone(fixture);
+  Object.assign(modern.review.chart_payload['4'].octave, {
+    center_freqs_hz: [25, 31.5, 40],
+    levels_db: [30, 34, 38],
+    golden_mode: 'absolute',
+    lower_limits_db: [null, 28, 30],
+    upper_limits_db: [null, 40, 44],
+  });
+  const modernOct = panel(parse(modern, selection), 'octave').plot;
+  assert.equal(modernOct.kind, 'bars');
+  assert.deepEqual(modernOct.props.series, [
+    { label: '测量', values: [30, 34, 38] },
+    { label: '下限', values: [null, 28, 30] },
+    { label: '上限', values: [null, 40, 44] },
+  ]);
+
+  // 2) Legacy payload predating lower_limits_db/upper_limits_db:
+  //    - off mode -> derives bounds from frozen_config.channels[].oct_band_limits
+  //    - delta mode -> derives bounds from frozen_config.channels[].oct_band_limits
+  //    - absolute mode WITH golden_overlay_levels_db -> adds golden_overlay + relative offset
+  //    - absolute mode WITHOUT golden_overlay_levels_db -> omits limit lines cleanly!
+  const legacyBase = () => {
+    const data = structuredClone(fixture);
+    data.frozen_config.channels[0].oct_band_limits = [
+      { kind: 'lower', points: [{ freq: 25, limit: -4 }, { freq: 40, limit: -4 }] },
+      { kind: 'upper', points: [{ freq: 25, limit: 6 }, { freq: 40, limit: 6 }] },
+    ];
+    data.review.chart_payload['4'].octave = {
+      center_freqs_hz: [25, 31.5, 40],
+      levels_db: [30, 34, 38],
+      golden_mode: 'off',
+    };
+    return data;
+  };
+
+  const legacyOff = legacyBase();
+  legacyOff.frozen_config.channels[0].oct_band_limits = [
+    { kind: 'upper', points: [{ freq: 25, limit: 50 }, { freq: 40, limit: 65 }] },
+  ];
+  assert.deepEqual(panel(parse(legacyOff, selection), 'octave').plot.props.series, [
+    { label: '测量', values: [30, 34, 38] },
+    { label: '上限', values: [50, 56.5, 65] },
+  ]);
+
+  const legacyDelta = legacyBase();
+  legacyDelta.frozen_config.channels[0].oct_golden_mode = 'delta';
+  legacyDelta.review.chart_payload['4'].octave.golden_mode = 'delta';
+  legacyDelta.review.chart_payload['4'].octave.levels_db = [1, 2, 3];
+  assert.deepEqual(panel(parse(legacyDelta, selection), 'octave').plot.props.series, [
+    { label: '与黄金样本的差值', values: [1, 2, 3] },
+    { label: '下限', values: [-4, -4, -4] },
+    { label: '上限', values: [6, 6, 6] },
+  ]);
+
+  const legacyAbsWithOverlay = legacyBase();
+  legacyAbsWithOverlay.frozen_config.channels[0].oct_golden_mode = 'absolute';
+  legacyAbsWithOverlay.review.chart_payload['4'].octave.golden_mode = 'absolute';
+  legacyAbsWithOverlay.review.chart_payload['4'].octave.golden_overlay_levels_db = [29, 32, 35];
+  assert.deepEqual(panel(parse(legacyAbsWithOverlay, selection), 'octave').plot.props.series, [
+    { label: '测量', values: [30, 34, 38] },
+    { label: '黄金样本', values: [29, 32, 35] },
+    { label: '下限', values: [25, 28, 31] },
+    { label: '上限', values: [35, 38, 41] },
+  ]);
+
+  const legacyAbsWithoutOverlay = legacyBase();
+  legacyAbsWithoutOverlay.frozen_config.channels[0].oct_golden_mode = 'absolute';
+  legacyAbsWithoutOverlay.review.chart_payload['4'].octave.golden_mode = 'absolute';
+  assert.deepEqual(panel(parse(legacyAbsWithoutOverlay, selection), 'octave').plot.props.series, [
+    { label: '测量', values: [30, 34, 38] },
+  ]);
 });

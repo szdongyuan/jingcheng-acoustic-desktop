@@ -6,6 +6,7 @@ import {
   defaultImportedDraft, importedFileDuration, importedWireRange, readImportedFrameRange, readImportedSource,
   validateImportedDraft, withImportedFrameRange, type ImportedDraft,
 } from './importedAudioData';
+import { isRunId, isUuid4 } from './runId';
 import { isTestConfigId, readTestConfigChoice, type TestConfigChoice } from './TestConfigSelector';
 
 type ChoicePage = { choices: TestConfigChoice[]; next: string | null };
@@ -53,7 +54,6 @@ function formatAnalysisFeedback(feedback: AnalysisFeedback): string {
   }
 }
 
-const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const knownPhases = new Set<unknown>(['selected', 'saving', 'registered', 'uncertain', 'published_unregistered', 'staged_only', 'failed']);
 const formatDuration = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 6 });
 const mappingPageSize = 24;
@@ -88,7 +88,7 @@ function readChoices(raw: unknown, cursor: string | null): ChoicePage {
 
 function sourceToken(raw: unknown): string | null {
   const token = dictionary(raw)?.source_token;
-  return typeof token === 'string' && uuid.test(token) ? token : null;
+  return isUuid4(token) ? token : null;
 }
 
 function readSelection(raw: unknown, config: TestConfigChoice): Selection | null {
@@ -98,8 +98,8 @@ function readSelection(raw: unknown, config: TestConfigChoice): Selection | null
   if (!value || !source || !token || value.config_generation !== (config.config_generation ?? null)) return null;
   const { run_id, audio_id, save_job_id, container_format, bits_per_sample, valid_bits_per_sample } = value;
   const range = readImportedFrameRange(value.default_start_frame, value.default_end_frame, source.frames);
-  if (typeof run_id !== 'string' || !uuid.test(run_id) || typeof audio_id !== 'string' || !uuid.test(audio_id)
-    || typeof save_job_id !== 'string' || !uuid.test(save_job_id) || new Set([run_id, audio_id, save_job_id]).size !== 3
+  if (!isRunId(run_id) || !isUuid4(audio_id)
+    || !isUuid4(save_job_id) || new Set([run_id, audio_id, save_job_id]).size !== 3
     || !range
     || (container_format !== 'WAV_PCM' && container_format !== 'WAV_IEEE_FLOAT')
     || typeof bits_per_sample !== 'number' || ![8, 16, 24, 32, 64].includes(bits_per_sample)

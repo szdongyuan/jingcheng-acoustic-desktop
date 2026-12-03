@@ -294,8 +294,9 @@ test('real Dyblue calibration, saved SPL, in-flight TCP drop and offline rescan'
       await start.click();
       await expect(panel.getByText('分析已保存', { exact: true })).toBeVisible({ timeout: 25_000 });
       await expect(completed).toHaveCount(1);
-      await expect(completed).toContainText('SN：DYBLUE-GOOD');
-      const average = completed.locator('.develop-run-averages').getByText('平均声压级', { exact: true }).locator('xpath=following-sibling::dd');
+      await expect(completed).toContainText('· DYBLUE-GOOD');
+      await expect(completed).not.toContainText('SN：');
+      const average = completed.getByRole('table', { name: '检测结果明细' }).getByRole('row').filter({ hasText: '声压级' }).getByRole('cell').first();
       await expect(average).toHaveText(/^\d+\.\d+ dB SPL$/);
       observed.splDb = parseFloat(await average.innerText());
       expect(observed.splDb).toBeGreaterThanOrEqual(93);
@@ -348,7 +349,7 @@ test('real Dyblue calibration, saved SPL, in-flight TCP drop and offline rescan'
       await button(history, '刷新').click();
       await expect(button(history, '刷新')).toBeEnabled();
       await expect(completed).toHaveCount(observed.completedBeforeDrop);
-      await expect(completed).toContainText('SN：DYBLUE-GOOD');
+      await expect(completed).toContainText('· DYBLUE-GOOD');
       expect(publishedResults(env, data)).toEqual(saved);
       return {
         runId: failed.run_id, elapsedMs, detail, completedCount: await completed.count(),

@@ -5181,10 +5181,11 @@ test('imported WAV maps channels, displays its temporary review and reanalyzes t
     assert.ok(dashboard.querySelector('canvas[aria-label*="WAV 波形"]'));
     assert.equal(dashboard.querySelectorAll('select option').length, 2);
     assert.ok(dashboard.querySelector('canvas[aria-label^="响度趋势"]'));
-    assert.match(dashboard.textContent, /峰值响度1\.25 sone.*平均响度1\.25 sone/);
+    assert.match(dashboard.textContent, /平均响度1\.25 sone/);
+    assert.doesNotMatch(dashboard.textContent, /峰值响度/);
     await changeImportedField(window, dashboard.querySelector('select'), '1');
     assert.equal(dashboard.querySelector('canvas[aria-label^="响度趋势"]'), null);
-    assert.doesNotMatch(dashboard.textContent, /峰值响度/);
+    assert.doesNotMatch(dashboard.textContent, /平均响度|峰值响度/);
     await React.act(async () => audioImportButton(document, '重新分析').click());
     assert.equal(mapping(1).value, 'config:5');
     assert.equal(mapping(3).value, 'ignore');
@@ -5261,11 +5262,11 @@ test('whole-file WAV brushing keeps exact frame boundaries through rerun and pla
     const fixedScaleCaptionCount = () => dashboard.querySelectorAll('[data-testid="stft-color-scale"]').length;
     const score = () => dashboard.querySelector('[data-testid="stft-score-summary"]')?.textContent;
     assert.equal(fixedScaleCaptionCount(), 0);
-    assert.match(score(), /分析区间 STFT 评分 · 25% 分位数 · 82\.5 分/);
+    assert.equal(score(), undefined);
     assert.ok(dashboard.querySelector('canvas[aria-label^="全文件时频图"]'));
     await React.act(async () => audioImportButton(dashboard, '显示分析区间时频图').click());
     assert.equal(fixedScaleCaptionCount(), 0);
-    assert.match(score(), /分析区间 STFT 评分/);
+    assert.equal(score(), undefined);
     await React.act(async () => audioImportButton(dashboard, '显示全文件时频图').click());
     await changeImportedField(window, select, '1');
     assert.equal(score(), undefined);
@@ -5293,7 +5294,7 @@ test('whole-file WAV brushing keeps exact frame boundaries through rerun and pla
     assert.equal(playbackRate()?.textContent.trim(), '8,000 Hz → 44,100 Hz');
     await changeImportedField(window, dashboard.querySelector('select'), '0');
     assert.equal(fixedScaleCaptionCount(), 0);
-    assert.match(score(), /分析区间 STFT 评分/);
+    assert.equal(score(), undefined);
     await brushImportedOverview(dashboard, window, 145, 345);
     assert.equal(status('WAV 选区'), '起始帧 2000 · 结束帧 6000（不含）');
     assert.match(status('片段播放状态'), /正在播放片段.*WAV 2 · 起始帧 1000 · 结束帧 5000（不含）/);
@@ -6611,7 +6612,7 @@ test('saved recording analysis polls until complete and switches charts by physi
     assert.match(charts.textContent, /录音分析已完成.*48000 Hz.*0\.25–1\.25 s.*45\.4 dB SPL.*待判定/);
     assert.deepEqual([...charts.querySelectorAll(':scope > section h2')].map(node => node.textContent),
       ['检测结果', '时频图（频率Hz，幅值dB）', '频谱（dB）', '倍频程（dB）', '声压级（dB SPL）', '录音波形']);
-    assert.equal(charts.querySelectorAll('canvas[role="img"]').length, 6);
+    assert.equal(charts.querySelectorAll('canvas[role="img"]').length, 5);
     const timeFrequency = charts.querySelector('canvas[aria-label^="时频图"]');
     const painted = [];
     const labels = [];
@@ -6625,9 +6626,9 @@ test('saved recording analysis polls until complete and switches charts by physi
     assert.deepEqual(painted.slice(1, 4), ['rgb(20 39 67)', 'rgb(244 220 100)', 'rgb(244 220 100)']);
     assert.ok(labels.includes('25') && labels.includes('35'));
     assert.equal(charts.querySelectorAll('[data-testid="stft-color-scale"]').length, 0);
-    assert.match(charts.querySelector('[data-testid="stft-score-summary"]').textContent, /分析区间 STFT 评分 · 平均分 · 83\.5 分/);
-    await React.act(async () => charts.querySelector('.stft-score summary').click());
-    assert.ok(charts.querySelector('details[open] canvas[aria-label^="分析区间 STFT 评分曲线"]'));
+    assert.equal(charts.querySelector('[data-testid="stft-score-summary"]'), null);
+    assert.equal(charts.querySelector('.stft-score'), null);
+    assert.doesNotMatch(charts.querySelector(':scope > section:nth-child(2) .panel-heading').textContent, /STFT|评分/);
     assert.match([...charts.querySelectorAll('canvas')].map(element => element.getAttribute('aria-label')).join(), /频谱.*dB SPL.*Z 计权/);
     const channel = charts.querySelector('select');
     await React.act(async () => {
@@ -6704,11 +6705,16 @@ test('recorded loudness shares the SPL card, follows its physical channel and pr
     const cards = () => [...charts.querySelectorAll(':scope > section')];
     const loudnessCanvas = () => charts.querySelector('canvas[aria-label^="响度趋势"]');
     assert.equal(cards().length, 6);
-    assert.match(cards()[0].textContent, /等效声压级45\.4 dB SPL.*峰值响度62\.5 phon.*平均响度55\.25 phon/);
+    assert.match(cards()[0].textContent, /等效声压级45\.4 dB SPL.*平均响度55\.25 phon/);
+    assert.doesNotMatch(cards()[0].textContent, /峰值声压级|峰值响度/);
     assert.match(cards()[0].querySelector('[aria-label="限值判定明细"]').textContent, /响度.*合格.*平均响度.*合格/);
     assert.ok(cards()[4].querySelector('canvas[aria-label^="声压级"]'));
+    assert.match(cards()[4].querySelector('.panel-heading').textContent, /平均 45\.4 dB/);
+    assert.doesNotMatch(cards()[4].querySelector('.panel-heading').textContent, /峰|Leq/);
     await React.act(async () => audioImportButton(cards()[4], '显示响度').click());
     assert.equal(cards()[4].querySelector('h2').textContent, '响度（phon）');
+    assert.match(cards()[4].querySelector('.panel-heading').textContent, /平均 55\.25 phon/);
+    assert.doesNotMatch(cards()[4].querySelector('.panel-heading').textContent, /峰/);
     assert.match(loudnessCanvas().getAttribute('aria-label'), /横轴时间 \(s\).*响度 \(phon\)/);
     await React.act(async () => audioImportButton(cards()[4], '显示声压级').click());
     assert.ok(cards()[4].querySelector('canvas[aria-label^="声压级"]'));
@@ -8684,8 +8690,8 @@ test('STFT editor validates enabled fixed bounds and patches only edited values'
     const save = goldenButton(dialog, '保存');
     const type = (label, value) => setMetricsField(dialog, window, label, value);
     assert.equal(metricsField(dialog, 'STFT 窗长（win_length）').value, '1024');
-    assert.equal(metricsField(dialog, 'STFT 评分分位数（%）').disabled, true);
-    assert.equal(metricsField(dialog, 'STFT 响度变化参考值（sone）').value, '');
+    assert.equal(dialog.querySelector('[name^="stft_score_"]'), null);
+    assert.doesNotMatch(dialog.textContent, /STFT 评分/);
     await type('STFT 窗长（win_length）', '4096');
     await type('STFT 步长（hop）', '4097');
     assert.equal(save.disabled, true);
@@ -8697,14 +8703,10 @@ test('STFT editor validates enabled fixed bounds and patches only edited values'
     assert.equal(save.disabled, true);
     assert.match(dialog.textContent, /下限小于上限/);
     await type('STFT 色阶上限（dB）', '-2');
-    await type('STFT 评分汇总方式', 'percentile');
-    await type('STFT 评分分位数（%）', '25');
-    await type('STFT 响度变化参考值（sone）', '0.2');
     assert.equal(save.disabled, false);
     await React.act(async () => save.click());
     assert.deepEqual(writes, [{ config_id: '7', channel_index: 0, revision: 'metric-channel-0', settings: {
       stft_win_length: 4096, stft_hop: 1024, stft_color_scale_enabled: true, stft_color_scale_max_db: -2,
-      stft_score_summary_mode: 'percentile', stft_score_percentile: 25, stft_score_modulation_reference: 0.2,
     } }]);
   });
 });

@@ -8,6 +8,7 @@ import json
 from math import isfinite
 import os
 from pathlib import Path
+import re
 import sqlite3
 import struct
 import sys
@@ -26,6 +27,32 @@ from verify_dongyuan_manual_recording import PASSWORD, Rpc
 RATE_HZ = 48_000
 OVERLAP_SECONDS = (8, 4)
 HOST_NAMES = {"Wasapi": "Windows WASAPI", "Asio": "ASIO"}
+UUID4_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\Z")
+READABLE_RUN_ID_RE = re.compile(r"^([A-Za-z0-9][A-Za-z0-9_-]{0,47})_(\d{8})_(\d{6})_([A-Z0-9]{6})\Z")
+
+
+def is_uuid4(value: object) -> bool:
+    return isinstance(value, str) and bool(UUID4_RE.match(value))
+
+
+def is_develop_run_id(value: object) -> bool:
+    if not isinstance(value, str) or not (23 <= len(value) <= 71) or not value.isascii():
+        return False
+    if is_uuid4(value):
+        return True
+    match = READABLE_RUN_ID_RE.match(value)
+    if not match:
+        return False
+    _, ymd, hms, _ = match.groups()
+    year, month, day = int(ymd[0:4]), int(ymd[4:6]), int(ymd[6:8])
+    hour, minute, second = int(hms[0:2]), int(hms[2:4]), int(hms[4:6])
+    if year < 1970 or not (1 <= month <= 12):
+        return False
+    leap = (year % 4 == 0 and year % 100 != 0) or (year % 400 == 0)
+    max_day = (31, 29 if leap else 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31)[month - 1]
+    if not (1 <= day <= max_day):
+        return False
+    return 0 <= hour <= 23 and 0 <= minute <= 59 and 0 <= second <= 60
 
 
 @dataclass(frozen=True)
@@ -224,6 +251,7 @@ def validate_saved(
     base: Path, run_path: Path, status: dict, *, config_id: str, frames: int,
     columns: list[int], frame_origin: str, trigger_source: str = "MANUAL",
 ) -> dict:
+    assert is_develop_run_id(status["run_id"]), status
     assert status["phase"] == "saved" and status["durable_frames"] == frames, status
     assert status["target_frames"] == frames, status
     assert status["native_accepted_frames"] >= frames and status["volatile_recovery_blocks"] == 0, status
@@ -275,6 +303,7 @@ def validate_saved(
 
 
 def validate_stopped(base: Path, run_path: Path, status: dict, *, channels: int) -> int:
+    assert is_develop_run_id(status["run_id"]), status
     frames = status["durable_frames"]
     assert status["phase"] == "canceled" and 0 < frames < status["target_frames"], status
     with closing(sqlite3.connect(run_path)) as db:
@@ -669,10 +698,15 @@ def self_test() -> None:
                             CREATE TABLE audio (run_id TEXT, audio_id TEXT, container_format TEXT, sample_rate_hz INTEGER,
                                 frame_count INTEGER, duration_ms INTEGER, channel_count INTEGER, final_path TEXT, byte_size INTEGER);
                         """)
+                        run_ids = (
+                            "RUN-0_20261203_083010_A3F9K0",
+                            "c00d1400-7c99-42d6-8cf3-7ee579d9377e",
+                            "NOSN_20261203_083012_A3F9K2",
+                        )
                         for index, (block, columns, offset, stopped) in enumerate((
                             (left, [1, 0], 100, False), (right, [0, 1], 101, False), (left[:1], [1, 0], 100, True),
                         )):
-                            run_id, audio_id = f"run-{index}", f"audio-{index}"
+                            run_id, audio_id = run_ids[index], f"audio-{index}"
                             path = audio_root / f"{index}.wav"
                             journal = path.with_suffix(".JCR")
                             journal.touch()
@@ -754,6 +788,16 @@ def self_test() -> None:
                     data = BytesIO(content[:offset] + replacement + content[offset + len(replacement):])
                     encoding = seek_to_wav_payload(data, frames=1, channels=2, rate=RATE_HZ, trailer_bytes=12)
                     list(payload_blocks(data, encoding, 1, 2))
+
+        def test_develop_run_id_dual_validation(self):
+            self.assertTrue(is_develop_run_id("c00d1400-7c99-42d6-8cf3-7ee579d9377e"))
+            self.assertTrue(is_develop_run_id("MD3726120204558_20261203_083015_A3F9K2"))
+            self.assertTrue(is_develop_run_id("NOSN_20240229_235960_000000"))
+            self.assertFalse(is_develop_run_id("NOSN_20260229_120000_A3F9K2"))
+            self.assertFalse(is_develop_run_id("NOSN_20261203_240000_A3F9K2"))
+            self.assertFalse(is_develop_run_id("NOSN_20261203_083015_a3f9k2"))
+            self.assertFalse(is_develop_run_id("_BAD_20261203_083015_A3F9K2"))
+            self.assertFalse(is_develop_run_id("A" * 49 + "_20261203_083015_A3F9K2"))
 
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(NativeWavTest)
     if not unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful():

@@ -36,6 +36,7 @@ export type LiveMetrics = { sourceChannel: number; spl: ReturnType<typeof parseL
 type LiveStage = 'pending' | 'preparing' | 'capturing' | 'saving' | 'commit_pending' | 'awaiting_analysis'
   | 'analyzing' | 'reconciling_disappeared' | 'awaiting_history';
 export type LiveRun = {
+  captureId: string;
   runId: string;
   configId: string;
   startSeq: number;
@@ -60,6 +61,7 @@ const activeAnalysis = new Set<AnalysisStatus['phase']>(['verifying', 'queued', 
 const terminalAnalysis = new Set<AnalysisStatus['phase']>(['succeeded', 'no_result', 'failed', 'canceled', 'interrupted']);
 type RecordingStatus = {
   phase: Phase;
+  capture_id?: string;
   run_id?: string;
   audio_id?: string | null;
   config_id?: string;
@@ -140,18 +142,37 @@ export function parseLiveMonitor(value: unknown): LiveMonitorTelemetry | null {
   };
 }
 
+function statusCaptureId(status: RecordingStatus): string | undefined {
+  return typeof status.capture_id === 'string' && status.capture_id ? status.capture_id : status.run_id;
+}
+
+function findLifecycleByRunId(ledger: Map<string, Lifecycle>, runId: string): Lifecycle | undefined {
+  const direct = ledger.get(runId);
+  if (direct) return direct;
+  for (const run of ledger.values()) {
+    if (run.runId === runId) return run;
+  }
+  return undefined;
+}
+
 function parseSnapshot(value: unknown): RecordingSnapshot {
   const latest = parseStatus(value);
   const liveMonitor = parseLiveMonitor(latest.live_monitor);
   const raw = dictionary(value)!;
   if (!Object.hasOwn(raw, 'runs')) return { latest, runs: null, liveMonitor };
   if (!Array.isArray(raw.runs)) throw new Error('无法核对录音任务列表。');
-  const seen = new Set<string>();
+  const seenCapture = new Set<string>();
+  const seenRun = new Set<string>();
   const runs = raw.runs.map(run => {
     const status = parseStatus(run);
-    if (typeof status.run_id !== 'string' || !status.run_id || typeof status.config_id !== 'string' || !status.config_id
-      || seen.has(status.run_id) || status.phase === 'idle') throw new Error('无法核对录音任务列表。');
-    seen.add(status.run_id);
+    const captureId = statusCaptureId(status);
+    if (typeof status.run_id !== 'string' || !status.run_id || !captureId
+      || typeof status.config_id !== 'string' || !status.config_id
+      || seenCapture.has(captureId) || seenRun.has(status.run_id) || status.phase === 'idle') {
+      throw new Error('无法核对录音任务列表。');
+    }
+    seenCapture.add(captureId);
+    seenRun.add(status.run_id);
     return status;
   });
   return { latest, runs, liveMonitor };
@@ -186,16 +207,17 @@ export function useDevelopCaptureSession({
   onPendingRunResolved?: (tempKey: string, runId: string | null) => void;
   historyEpoch?: number;
   factoryStations?: readonly DevelopFactoryStation[];
-  onLiveRun?: (recording: { runId: string; configId: string } | null) => void;
+  onLiveRun?: (recording: { captureId: string; runId: string; configId: string } | null) => void;
   onTerminalObservation?: (info?: { runId?: string; phase?: string }) => void;
   onPhaseChange?: (phase: string) => void;
 }) {
   const [snapshot, setSnapshot] = useState<RecordingSnapshot | null>(null);
   const snapshotRef = useRef<RecordingSnapshot | null>(null);
   const [liveRuns, setLiveRuns] = useState<LiveRun[]>([]);
-  const lifecycleByRunId = useRef(new Map<string, Lifecycle>());
+  const lifecycleByCaptureId = useRef(new Map<string, Lifecycle>());
   // Suppress stale capture/station snapshots. Retain metadata only if a new analysis may re-enter.
   const closedRuns = useRef(new Map<string, Lifecycle | null>());
+  const closedByRunId = useRef(new Map<string, string>());
   const historyChecks = useRef(new Set<Lifecycle>());
   const startSeq = useRef(0);
   const settings = useRef({ pinnedRunId, onPendingRunResolved, historyEpoch, analysisSupported, factoryStations });
@@ -218,8 +240,10 @@ export function useDevelopCaptureSession({
   onPhaseChangeRef.current = onPhaseChange;
   const configId = configs[0]?.config_id;
   const runs = snapshot?.runs;
-  const status = pinnedRunId != null ? runs?.find(run => run.run_id === pinnedRunId) ?? null
-    : runs?.find(run => run.run_id === focusedRun) ?? snapshot?.latest;
+  const matchesStatusKey = (run: RecordingStatus, key: string | null) =>
+    key != null && (statusCaptureId(run) === key || run.run_id === key);
+  const status = pinnedRunId != null ? runs?.find(run => matchesStatusKey(run, pinnedRunId)) ?? null
+    : runs?.find(run => matchesStatusKey(run, focusedRun)) ?? snapshot?.latest;
   const active = status ? activeRecording(status) : false;
   const anyActive = Boolean(runs?.some(activeRecording) || (snapshot && activeRecording(snapshot.latest))
     || liveRuns.some(run => run.stage === 'pending' || (preTerminalCapture.has(run.stage) && run.stage !== 'commit_pending')));
@@ -228,7 +252,8 @@ export function useDevelopCaptureSession({
   const recoveryBlocks = runs ? runs.reduce((total, run) => total + (run.volatile_recovery_blocks ?? 0), 0) : status?.volatile_recovery_blocks ?? 0;
   const canStart = enabled && controlsEnabled && available && snapshot !== null && !atCapacity && !sending && !!configId && recoveryBlocks === 0;
   const localJob = status?.trigger_source !== 'PLC';
-  const pinnedStage = pinnedRunId == null ? null : liveRuns.find(run => run.runId === pinnedRunId)?.stage;
+  const pinnedStage = pinnedRunId == null ? null
+    : liveRuns.find(run => run.captureId === pinnedRunId || run.runId === pinnedRunId)?.stage;
   const canStop = enabled && controlsEnabled && localJob && !!status?.run_id && !sending && !status.stop_requested
     && (status.phase === 'preparing' || status.phase === 'capturing')
     && (pinnedRunId == null || pinnedStage === 'preparing' || pinnedStage === 'capturing');
@@ -247,7 +272,17 @@ export function useDevelopCaptureSession({
   }, [enabled, focusRun]);
 
   function publishRuns() {
-    setLiveRuns([...lifecycleByRunId.current.values()].sort((a, b) => b.startSeq - a.startSeq));
+    setLiveRuns([...lifecycleByCaptureId.current.values()].sort((a, b) => b.startSeq - a.startSeq));
+  }
+
+  function findClosedByRunId(runId: string): Lifecycle | null | undefined {
+    if (closedRuns.current.has(runId)) return closedRuns.current.get(runId);
+    const closedCaptureId = closedByRunId.current.get(runId);
+    return closedCaptureId ? closedRuns.current.get(closedCaptureId) : undefined;
+  }
+
+  function isClosed(captureId: string, runId: string): boolean {
+    return closedRuns.current.has(captureId) || closedByRunId.current.has(runId);
   }
 
   function publishSnapshot(next: RecordingSnapshot | null) {
@@ -311,17 +346,24 @@ export function useDevelopCaptureSession({
   }
 
   function ingestCapture(next: RecordingSnapshot, completePoll: boolean) {
-    const ledger = lifecycleByRunId.current;
+    const ledger = lifecycleByCaptureId.current;
     const candidates = next.runs ?? [next.latest];
-    const visible = new Set(candidates.map(run => run.run_id));
+    const visible = new Set<string>();
+    for (const candidate of candidates) {
+      const cid = statusCaptureId(candidate);
+      if (cid) visible.add(cid);
+      if (candidate.run_id) visible.add(candidate.run_id);
+    }
     const pending = [...ledger.values()].filter(run => run.stage === 'pending');
     const ordered = candidates.flatMap(status => {
       const { run_id: runId, config_id: configId, phase } = status;
-      if (!runId || !configId || phase === 'idle' || closedRuns.current.has(runId)) return [];
-      const prior = ledger.get(runId);
+      const captureId = statusCaptureId(status);
+      if (!runId || !captureId || !configId || phase === 'idle' || isClosed(captureId, runId)) return [];
+      const prior = ledger.get(captureId)
+        ?? [...ledger.values()].find(item => !item.captureObserved && item.runId === runId);
       // A concurrent start's receipt, not an unrelated poll/receipt, owns its key handoff.
       if (!prior && pending.some(run => run.configId === configId && run.triggerSource === status.trigger_source)) return [];
-      return [{ status, runId, configId, phase, prior }];
+      return [{ status, captureId, runId, configId, phase, prior }];
     });
     const backfilledSeq = new Map<string, number>();
     let previousSeq = 0;
@@ -331,7 +373,7 @@ export function useDevelopCaptureSession({
       const lower = previousSeq < upper ? previousSeq : 0;
       const count = end - gapStart;
       for (let offset = 0; offset < count; offset++) {
-        backfilledSeq.set(ordered[gapStart + offset].runId, lower + (upper - lower) * (offset + 1) / (count + 1));
+        backfilledSeq.set(ordered[gapStart + offset].captureId, lower + (upper - lower) * (offset + 1) / (count + 1));
       }
     };
     for (const [index, { prior }] of ordered.entries()) {
@@ -348,11 +390,15 @@ export function useDevelopCaptureSession({
     }
     let newlyArrived: string | undefined;
     let wakeAnalysis = false;
-    for (const { status, runId, configId, phase, prior } of ordered) {
-      if (!prior?.captureObserved && activeRecording(status)) newlyArrived = runId;
-      const seq = prior?.captureObserved ? prior.startSeq : backfilledSeq.get(runId) ?? ++startSeq.current;
+    for (const { status, captureId, runId, configId, phase, prior } of ordered) {
+      if (prior && prior.captureId !== captureId) {
+        ledger.delete(prior.captureId);
+        settings.current.onPendingRunResolved?.(prior.captureId, captureId);
+      }
+      if (!prior?.captureObserved && activeRecording(status)) newlyArrived = captureId;
+      const seq = prior?.captureObserved ? prior.startSeq : backfilledSeq.get(captureId) ?? ++startSeq.current;
       let run: Lifecycle = {
-        ...prior, runId, configId, startSeq: seq, captureObserved: true,
+        ...prior, captureId, runId, configId, startSeq: seq, captureObserved: true,
         triggerSource: status.trigger_source ?? prior?.triggerSource,
         workorder: mergeWorkorder(status.workorder, prior?.workorder), audioId: status.audio_id ?? prior?.audioId,
         lastLiveMetrics: status.live_metrics ? { ...status.live_metrics,
@@ -378,14 +424,15 @@ export function useDevelopCaptureSession({
       }
       const job = latestAnalysisJobs.current.find(item => item.run_id === runId);
       if (job) run = observeAnalysis(run, job);
-      const station = settings.current.factoryStations?.find(item => item.runId === runId);
+      const station = settings.current.factoryStations?.find(item =>
+        item.captureId ? item.captureId === captureId : item.runId === runId);
       if (station) run = enrichFromStation(run, station);
-      ledger.set(runId, run);
+      ledger.set(captureId, run);
     }
     if (completePoll && next.runs) {
       for (const run of ledger.values()) {
-        if (!run.captureObserved || visible.has(run.runId) || !preTerminalCapture.has(run.stage)) continue;
-        ledger.set(run.runId, observeDisappearance(run));
+        if (!run.captureObserved || visible.has(run.captureId) || visible.has(run.runId) || !preTerminalCapture.has(run.stage)) continue;
+        ledger.set(run.captureId, observeDisappearance(run));
         wakeAnalysis = true;
       }
     }
@@ -397,52 +444,60 @@ export function useDevelopCaptureSession({
 
   function registerPendingIntent(configId: string, workorder: unknown, triggerSource: 'MANUAL' | 'SCANNER') {
     const seq = ++startSeq.current;
-    const runId = `pending:${seq}`;
-    lifecycleByRunId.current.set(runId, { runId, configId, startSeq: seq, triggerSource,
+    const tempKey = `pending:${seq}`;
+    lifecycleByCaptureId.current.set(tempKey, { captureId: tempKey, runId: tempKey, configId, startSeq: seq, triggerSource,
       workorder: parseWorkorder(workorder), stage: 'pending', label: liveLabels.pending });
     publishRuns();
-    return runId;
+    return tempKey;
   }
 
   function adoptScanReceipt(tempKey: string, receipt: unknown) {
-    const ledger = lifecycleByRunId.current;
+    const ledger = lifecycleByCaptureId.current;
     const pending = ledger.get(tempKey);
     if (!pending) return; // The session ended before the receipt arrived.
     const raw = dictionary(receipt);
     const runId = raw?.run_id;
+    const captureId = typeof raw?.capture_id === 'string' && raw.capture_id ? raw.capture_id : runId;
     if (typeof runId !== 'string' || !runId || runId.startsWith('pending:')
+      || typeof captureId !== 'string' || !captureId || captureId.startsWith('pending:')
       || (raw?.config_id !== undefined && raw.config_id !== pending.configId)) throw new Error('无法核对刚提交的录音任务。');
     // Older scanner bridges may only acknowledge the run ID.
     const phase = pending.triggerSource === 'SCANNER' ? 'preparing' : undefined;
     const next = parseSnapshot({ phase, config_id: pending.configId, trigger_source: pending.triggerSource, ...raw });
-    if (!next.runs?.some(run => run.run_id === runId)) {
-      next.runs = [...(next.runs ?? snapshotRef.current?.runs ?? []).filter(run => run.run_id !== runId), next.latest];
+    if (!next.runs?.some(run => statusCaptureId(run) === captureId || run.run_id === runId)) {
+      next.runs = [...(next.runs ?? snapshotRef.current?.runs ?? []).filter(
+        run => statusCaptureId(run) !== captureId && run.run_id !== runId,
+      ), next.latest];
     }
-    const existing = ledger.get(runId);
+    const existing = ledger.get(captureId) ?? findLifecycleByRunId(ledger, runId);
     ledger.delete(tempKey);
-    ledger.set(runId, { ...pending, ...existing, runId, startSeq: pending.startSeq,
+    if (existing && existing.captureId !== captureId) ledger.delete(existing.captureId);
+    ledger.set(captureId, { ...pending, ...existing, captureId, runId, startSeq: pending.startSeq,
       workorder: mergeWorkorder(existing?.workorder, pending.workorder), captureObserved: true });
     version.current += 1;
-    settings.current.onPendingRunResolved?.(tempKey, runId);
-    if (settings.current.pinnedRunId == null || settings.current.pinnedRunId === tempKey) setFocusedRun(runId);
+    settings.current.onPendingRunResolved?.(tempKey, captureId);
+    if (settings.current.pinnedRunId == null || settings.current.pinnedRunId === tempKey) setFocusedRun(captureId);
     ingestCapture(next, false);
   }
 
   function rejectPendingIntent(tempKey: string) {
-    if (!lifecycleByRunId.current.delete(tempKey)) return;
+    if (!lifecycleByCaptureId.current.delete(tempKey)) return;
     settings.current.onPendingRunResolved?.(tempKey, null);
     publishRuns();
   }
 
   function ackHistorySettled(epoch: number, rows: readonly { runId: string; state: string }[], configIds: readonly string[],
     lookup: (run: LiveRun, isActive: () => boolean) => Promise<ExactHistoryState | undefined>) {
-    const ledger = lifecycleByRunId.current;
+    const ledger = lifecycleByCaptureId.current;
     const states = new Map(rows.map(row => [row.runId, row.state]));
     const close = (run: Lifecycle, settled: boolean) => {
-      closedRuns.current.set(run.runId, settled ? null : run);
+      closedRuns.current.set(run.captureId, settled ? null : run);
+      closedByRunId.current.set(run.runId, run.captureId);
       if (closedRuns.current.size > 256) closedRuns.current.delete(closedRuns.current.keys().next().value!);
-      if (!settled) settings.current.onPendingRunResolved?.(run.runId, null);
-      return ledger.delete(run.runId);
+      if (closedByRunId.current.size > 256) closedByRunId.current.delete(closedByRunId.current.keys().next().value!);
+      if (!settled) settings.current.onPendingRunResolved?.(run.captureId, null);
+      else if (run.captureId !== run.runId) settings.current.onPendingRunResolved?.(run.captureId, run.runId);
+      return ledger.delete(run.captureId);
     };
     let changed = false;
     for (const run of ledger.values()) {
@@ -453,7 +508,7 @@ export function useDevelopCaptureSession({
       } else if (run.stage === 'awaiting_history' && configIds.includes(run.configId)) {
         changed = close(run, false) || changed;
       } else if (run.stage === 'reconciling_disappeared' && !state && !historyChecks.current.has(run)) {
-        const isActive = () => ledger.get(run.runId) === run;
+        const isActive = () => ledger.get(run.captureId) === run;
         historyChecks.current.add(run);
         void lookup(run, isActive).then(result => {
           if (isActive() && (result === 'missing' || result === 'settled') && close(run, result === 'settled')) publishRuns();
@@ -468,8 +523,9 @@ export function useDevelopCaptureSession({
     if (!enabled) {
       version.current += 1;
       captureRequest.current = false;
-      lifecycleByRunId.current.clear();
+      lifecycleByCaptureId.current.clear();
       closedRuns.current.clear();
+      closedByRunId.current.clear();
       latestAnalysisJobs.current = [];
       observedAttempts.current.clear();
       publishRuns();
@@ -483,23 +539,31 @@ export function useDevelopCaptureSession({
 
   useEffect(() => {
     if (!enabled || !factoryStations) return;
-    const ledger = lifecycleByRunId.current;
+    const ledger = lifecycleByCaptureId.current;
     const stationIds = new Set<string>();
     let changed = false;
     let wakeAnalysis = false;
     for (const station of factoryStations) {
       const runId = station.runId;
-      if (!runId || closedRuns.current.has(runId)) continue;
+      const captureId = station.captureId ?? runId;
+      if (!runId || !captureId || isClosed(captureId, runId)) continue;
+      stationIds.add(captureId);
       stationIds.add(runId);
-      const prior = ledger.get(runId);
-      const run: Lifecycle = prior ?? { runId, configId: station.configId, startSeq: ++startSeq.current,
-        triggerSource: 'PLC', stage: 'preparing', label: liveLabels.preparing, workorder: null };
-      ledger.set(runId, enrichFromStation(run, station));
+      const prior = ledger.get(captureId) ?? findLifecycleByRunId(ledger, runId);
+      if (prior && prior.captureId !== captureId) {
+        ledger.delete(prior.captureId);
+        settings.current.onPendingRunResolved?.(prior.captureId, captureId);
+      }
+      const run: Lifecycle = prior
+        ? { ...prior, captureId, runId }
+        : { captureId, runId, configId: station.configId, startSeq: ++startSeq.current,
+            triggerSource: 'PLC', stage: 'preparing', label: liveLabels.preparing, workorder: null };
+      ledger.set(captureId, enrichFromStation(run, station));
       changed = true;
     }
     for (const run of ledger.values()) {
-      if (run.triggerSource !== 'PLC' || run.captureObserved || stationIds.has(run.runId) || !preTerminalCapture.has(run.stage)) continue;
-      ledger.set(run.runId, observeDisappearance(run));
+      if (run.triggerSource !== 'PLC' || run.captureObserved || stationIds.has(run.captureId) || stationIds.has(run.runId) || !preTerminalCapture.has(run.stage)) continue;
+      ledger.set(run.captureId, observeDisappearance(run));
       changed = wakeAnalysis = true;
     }
     if (changed) publishRuns();
@@ -511,9 +575,10 @@ export function useDevelopCaptureSession({
       onLiveRunRef.current?.(null);
       return;
     }
-    onLiveRunRef.current?.(status?.phase === 'capturing' && status.run_id && status.config_id
-      ? { runId: status.run_id, configId: status.config_id } : null);
-  }, [enabled, status?.phase, status?.config_id, status?.run_id]);
+    const captureId = status ? statusCaptureId(status) : undefined;
+    onLiveRunRef.current?.(status?.phase === 'capturing' && captureId && status.run_id && status.config_id
+      ? { captureId, runId: status.run_id, configId: status.config_id } : null);
+  }, [enabled, status?.phase, status?.capture_id, status?.config_id, status?.run_id]);
   useEffect(() => () => {
     onLiveRunRef.current?.(null);
   }, []);
@@ -592,7 +657,7 @@ export function useDevelopCaptureSession({
         const result = await invoke<AnalysisStatus>('develop.analysis_status');
         if (live && result && Object.hasOwn(analysisPhases, result.phase)) {
           const jobs = Array.isArray(result.jobs) && result.jobs.length ? result.jobs : [result];
-          const ledger = lifecycleByRunId.current;
+          const ledger = lifecycleByCaptureId.current;
           const displayedAttempts = new Map(latestAnalysisJobs.current.map(job => [job.run_id, job.attempt_id]));
           const currentJobs = new Map<string, { job: AnalysisStatus; priority: number }>();
           for (const job of jobs) {
@@ -605,8 +670,9 @@ export function useDevelopCaptureSession({
             const newTerminal = attemptId && terminalAnalysis.has(job.phase) && !wasTerminal;
             // Observe every completion, even when a different attempt drives the card.
             if (newTerminal) observeTerminal(runId, job.phase, attemptId);
-            const trackedAttempt = ledger.get(runId)?.analysisAttemptId ?? displayedAttempts.get(runId)
-              ?? closedRuns.current.get(runId)?.analysisAttemptId;
+            const trackedAttempt = findLifecycleByRunId(ledger, runId)?.analysisAttemptId
+              ?? displayedAttempts.get(runId)
+              ?? findClosedByRunId(runId)?.analysisAttemptId;
             const isTop = result.run_id === runId && !!result.attempt_id && attemptId === result.attempt_id;
             if (wasTerminal && !isTop && !active && trackedAttempt && trackedAttempt !== attemptId) continue;
             const priority = active ? 3 : isTop ? 2 : newTerminal ? 1 : 0;
@@ -621,13 +687,14 @@ export function useDevelopCaptureSession({
             const attemptId = job.attempt_id;
             const active = activeAnalysis.has(job.phase);
             const freshAttempt = active && !!attemptId && !observedAttempts.current.has(attemptId);
-            const run = ledger.get(runId) ?? (freshAttempt ? closedRuns.current.get(runId) : null);
+            const run = findLifecycleByRunId(ledger, runId) ?? (freshAttempt ? findClosedByRunId(runId) : null);
             if (active) nextDelay = 120;
             if (run) {
               const next = observeAnalysis(run, job, freshAttempt);
               if (run !== next) {
-                closedRuns.current.delete(runId);
-                ledger.set(runId, next);
+                closedRuns.current.delete(run.captureId);
+                closedByRunId.current.delete(runId);
+                ledger.set(run.captureId, next);
                 changed = true;
               }
             }
@@ -677,7 +744,10 @@ export function useDevelopCaptureSession({
         adoptScanReceipt(tempKey, receipt);
       } else {
         const result = parseSnapshot(receipt);
-        if (!result.latest.run_id || result.latest.run_id !== params.run_id) throw new Error('无法核对刚提交的录音任务。');
+        const latestCaptureId = statusCaptureId(result.latest);
+        if (!result.latest.run_id || (result.latest.run_id !== params.run_id && latestCaptureId !== params.run_id)) {
+          throw new Error('无法核对刚提交的录音任务。');
+        }
         version.current += 1;
         ingestCapture(result, false);
       }
@@ -731,7 +801,7 @@ export function DevelopManualRecorder({ configs, workorder, available, controlsE
   captureRecoveryAvailable?: boolean;
   analysisSupported?: boolean;
   focusRun?: string | null;
-  onLiveRun?: (recording: { runId: string; configId: string } | null) => void;
+  onLiveRun?: (recording: { captureId: string; runId: string; configId: string } | null) => void;
   onTerminalObservation?: (info?: { runId?: string; phase?: string }) => void;
   onPhaseChange?: (phase: string) => void;
   session?: DevelopCaptureSession;
@@ -797,14 +867,21 @@ export function DevelopManualRecorder({ configs, workorder, available, controlsE
         ▷ 开始测试
       </button>
       <button type="button" className="secondary" disabled={!canStop}
-        onClick={() => { if (canStop && status?.run_id) void issue('develop.capture_stop', { run_id: status.run_id }); }}>
+        onClick={() => {
+          const stopId = status ? statusCaptureId(status) : undefined;
+          if (canStop && stopId) void issue('develop.capture_stop', { run_id: stopId });
+        }}>
         □ 停止测试
       </button>
     </div>
     <label className="develop-task-selector">当前录音任务<select aria-label="当前录音任务" value={taskId}
-      disabled={!multipleTasks || sending || !controlsEnabled} onChange={event => setFocusedRun(event.target.value)}>
+      disabled={!multipleTasks || sending || !controlsEnabled} onChange={event => {
+        const value = event.target.value;
+        const matched = runs?.find(run => run.run_id === value);
+        setFocusedRun(matched ? (statusCaptureId(matched) ?? value) : value);
+      }}>
       {!taskId && <option value="">{multipleTasks ? '请选择录音任务' : '仅单工位运行'}</option>}
-      {runs?.map(run => <option key={run.run_id} value={run.run_id}>
+      {runs?.map(run => <option key={statusCaptureId(run) ?? run.run_id} value={run.run_id}>
         {configs.find(config => config.config_id === run.config_id)?.config_name ?? `配置 ${run.config_id}`} · {phases[run.phase]}
       </option>)}
     </select></label>

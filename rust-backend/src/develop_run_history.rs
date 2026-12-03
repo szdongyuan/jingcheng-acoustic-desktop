@@ -22,7 +22,7 @@ use serde::{
 };
 use serde_json::{json, value::RawValue, Value};
 
-use crate::develop_run_judgment::{develop_uuid, read_saved_result};
+use crate::develop_run_judgment::{develop_run_id, develop_uuid, read_saved_result};
 
 const APPLICATION_ID: i64 = 1_245_924_688;
 const DEFAULT_PAGE_SIZE: usize = 20;
@@ -193,7 +193,7 @@ impl Query {
         let run_id = match params.get("run_id") {
             None => None,
             Some(value) if archive.is_none() && cursor.is_none() => Some(value.as_str()
-                .filter(|id| develop_uuid(id))
+                .filter(|id| develop_run_id(id))
                 .ok_or_else(|| invalid("运行记录 ID 无效"))?.to_owned()),
             Some(_) => return Err(invalid("精确运行记录查询不支持翻页或归档筛选")),
         };
@@ -803,7 +803,7 @@ impl ProjectedRun {
     fn wire(self, summary: Option<HistoryCardSummary>) -> Value {
         let run = self.run;
         let (frozen, judgment_permitted) = frozen_fields(run.config_snapshot_json.as_deref(), run.config_id);
-        let flags = if crate::develop_run_judgment::develop_uuid(&run.run_id)
+        let flags = if crate::develop_run_judgment::develop_run_id(&run.run_id)
             && crate::develop_run_judgment::valid_terminal_revision(
                 &run.state,
                 run.judgment.as_deref(),

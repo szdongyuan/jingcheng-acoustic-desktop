@@ -11,7 +11,7 @@ use crate::{
     develop_capture_plan::freeze_toolchain_for_config,
     develop_capture_recovery_rpc::AnalysisCaptureInput,
     develop_import_analysis::VerifiedImportInput,
-    develop_run_judgment::develop_uuid,
+    develop_run_judgment::{develop_run_id, develop_uuid},
 };
 use jingchen_backend::{
     anchored_wav::AnchoredDirectory,
@@ -537,7 +537,7 @@ impl DevelopAiRunner {
         check_budget(started, remaining, cancelled)?;
         if &attempt.audio != registered
             || !develop_uuid(&attempt.attempt_id)
-            || !develop_uuid(&attempt.audio.run_id)
+            || !develop_run_id(&attempt.audio.run_id)
             || !develop_uuid(&attempt.audio.audio_id)
         {
             return Err(error(

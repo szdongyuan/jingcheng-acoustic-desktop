@@ -199,7 +199,7 @@ function App() {
   const [historyFollowsLatest, setHistoryFollowsLatest] = useState(true);
   const [historyEpoch, setHistoryEpoch] = useState(0);
   const [statisticsRevision, setStatisticsRevision] = useState(0);
-  const [liveHandoff, setLiveHandoff] = useState<{ runId: string; configId: string; mode: 'live' | 'settling' } | null>(null);
+  const [liveHandoff, setLiveHandoff] = useState<LiveHandoffState>(null);
   const [pinnedLiveRunId, setPinnedLiveRunId] = useState<string | null>(null);
   const handlePendingRunResolved = useCallback((tempKey: string, runId: string | null) => {
     setPinnedLiveRunId(current => current === tempKey ? runId : current);
@@ -354,13 +354,14 @@ function App() {
   historyFollowsLatestRef.current = historyFollowsLatest;
   const livePreviewCapableRef = useRef(developLivePreviewCapable);
   livePreviewCapableRef.current = developLivePreviewCapable;
-  const handleDevelopLive = useCallback((recording: { runId: string; configId: string } | null) => {
+  const handleDevelopLive = useCallback((recording: { captureId: string; runId: string; configId: string } | null) => {
     setLiveHandoff(previous => {
       if (recording) {
-        if (previous?.mode === 'live' && previous.runId === recording.runId && previous.configId === recording.configId) {
+        if (previous?.mode === 'live' && previous.captureId === recording.captureId
+          && previous.runId === recording.runId && previous.configId === recording.configId) {
           return previous;
         }
-        return { runId: recording.runId, configId: recording.configId, mode: 'live' };
+        return { captureId: recording.captureId, runId: recording.runId, configId: recording.configId, mode: 'live' };
       }
       if (!previous) return null;
       if (previous.mode === 'settling') return previous;
@@ -386,7 +387,7 @@ function App() {
     const previous = factoryRunStates.current;
     const next = new Map<string, string>();
     for (const station of factoryStations) {
-      const stateKey = `${station.runId ?? ''}:${station.runPhase ?? ''}`;
+      const stateKey = `${station.captureId ?? station.runId ?? ''}:${station.runPhase ?? ''}`;
       next.set(station.configId, stateKey);
       if (!previous || previous.get(station.configId) === stateKey) continue;
       if (station.runPhase === 'capturing' || station.runPhase === 'analyzing') {
@@ -453,7 +454,7 @@ function App() {
     const deleted = new Set(deletedIds);
     historyCache?.invalidate(deletedIds);
     setHistoricalSelection(current => current && deleted.has(current.runId) ? null : current);
-    setLiveHandoff(current => current && deleted.has(current.runId) ? null : current);
+    setLiveHandoff(current => current && (deleted.has(current.runId) || deleted.has(current.captureId)) ? null : current);
     setPinnedLiveRunId(current => current && deleted.has(current) ? null : current);
     const cached = runHistoryStateCache.current;
     // Drop all cached rows and cursors without turning an unrelated pin into follow-latest.
@@ -792,7 +793,7 @@ const captureMonitorLabels = {
   starting: '正在启动监听', listening: '正在监听', unavailable: '监听不可用', stopped: '监听已停止',
 } as const;
 
-type LiveHandoffState = { runId: string; configId: string; mode: 'live' | 'settling' } | null;
+type LiveHandoffState = { captureId: string; runId: string; configId: string; mode: 'live' | 'settling' } | null;
 type TodayStatistics = { total: number; ok: number; ng: number; abnormal?: number };
 
 type TestPageProps = {
@@ -1050,9 +1051,9 @@ function useStationDashboards({ status, configs, cache, liveId, historyId, contr
 function resolveDevelopLive(session: DevelopCaptureSession, configIds: readonly string[], followsLatest: boolean,
   pinnedRunId: string | null, handoff: LiveHandoffState, history: HistoricalDashboardSelection | null, previewEnabled: boolean) {
   const liveRuns = session.liveRuns.filter(run => configIds.includes(run.configId));
-  const targetLive = followsLatest ? liveRuns[0] : liveRuns.find(run => run.runId === pinnedRunId);
+  const targetLive = followsLatest ? liveRuns[0] : liveRuns.find(run => run.captureId === pinnedRunId || run.runId === pinnedRunId);
   const matchingHandoff = followsLatest && handoff && (targetLive
-    ? targetLive.runId === handoff.runId && !['pending', 'preparing', 'reconciling_disappeared'].includes(targetLive.stage)
+    ? targetLive.captureId === handoff.captureId && !['pending', 'preparing', 'reconciling_disappeared'].includes(targetLive.stage)
     : handoff.mode === 'settling' && history?.runId === handoff.runId);
   const activeDevelopLive = previewEnabled
     ? targetLive?.stage === 'capturing' ? targetLive : matchingHandoff ? handoff : null
@@ -1198,13 +1199,14 @@ function TestPageContent({ status, selectedConfigs: configs, setSelectedConfigs,
   historyFollowsLatestRef.current = historyFollowsLatest;
   const livePreviewCapableRef = useRef(developLivePreviewCapable);
   livePreviewCapableRef.current = developLivePreviewCapable;
-  const handleDevelopLive = useCallback((recording: { runId: string; configId: string } | null) => {
+  const handleDevelopLive = useCallback((recording: { captureId: string; runId: string; configId: string } | null) => {
     setLiveHandoff(previous => {
       if (recording) {
-        if (previous?.mode === 'live' && previous.runId === recording.runId && previous.configId === recording.configId) {
+        if (previous?.mode === 'live' && previous.captureId === recording.captureId
+          && previous.runId === recording.runId && previous.configId === recording.configId) {
           return previous;
         }
-        return { runId: recording.runId, configId: recording.configId, mode: 'live' };
+        return { captureId: recording.captureId, runId: recording.runId, configId: recording.configId, mode: 'live' };
       }
       if (!previous) return null;
       if (previous.mode === 'settling') return previous;
@@ -1509,10 +1511,10 @@ function TestPageContent({ status, selectedConfigs: configs, setSelectedConfigs,
         <p>{analysisAvailable ? 'PLC 控制尚未接入。' : '实时分析及 PLC 控制尚未接入。'}</p></>
     : importSupported ? <strong>支持导入音频分析</strong>
       : <><strong>检测功能尚未接入</strong><p>录音、实时分析及 PLC 控制当前不可用，请继续使用原版程序执行产线检测。</p></>}</div></div>}
-    {activeDevelopLive && (!shownHistory || historyFollowsLatest) ? <LiveRecordingDashboard key={activeDevelopLive.runId} jobId={activeDevelopLive.runId}
+    {activeDevelopLive && (!shownHistory || historyFollowsLatest) ? <LiveRecordingDashboard key={activeDevelopLive.captureId} jobId={activeDevelopLive.captureId}
       configId={activeDevelopLive.configId}
       dashboard={liveDashboard.dashboard} layoutStatus={liveDashboard.status} develop />
-    : targetLive && (historyFollowsLatest || !shownHistory) ? <LiveRunStatusPanel run={targetLive} />
+    : targetLive && (historyFollowsLatest || !shownHistory) ? <LiveRunStatusPanel run={targetLive} configName={configNames?.get(targetLive.configId)} />
     : shownHistory ? <HistoricalAnalysisDashboard selection={shownHistory} cache={historyCache}
       fallbackLayout={resolveStationDashboard(shownHistory.configId).dashboard?.layout}
       available={controlsEnabled && status?.database?.ready === true}

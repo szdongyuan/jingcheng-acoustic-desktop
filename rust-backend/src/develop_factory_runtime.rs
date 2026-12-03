@@ -57,6 +57,7 @@ struct Running {
 }
 
 struct StationRun {
+    capture_id: Option<String>,
     id: Option<String>,
     phase: &'static str,
     detail: Option<String>,
@@ -429,6 +430,7 @@ fn station_status(
         "protocol_revision":site.map(|entry|entry.revision().to_string()),
         "layout_sha256":site.map(|entry|hex_sha256(entry.layout_sha256())),
         "protocol_reference":site.map(|entry|entry.protocol_reference()),
+        "capture_id":run.and_then(|run|run.capture_id.as_ref()),
         "run_id":run.and_then(|run|run.id.as_ref()),"run_phase":run.map(|run|run.phase),
         "workorder":order.map(|order| json!({"sn":order.sn, "model":order.model,
             "rotation_speed":order.rotation_speed.map(f64::from),
@@ -476,6 +478,7 @@ impl StationRun {
         workorder: Arc<OnceLock<ObservedWorkorder>>,
     ) -> Self {
         Self {
+            capture_id: value["capture_id"].as_str().map(str::to_owned),
             id: value["run_id"].as_str().map(str::to_owned),
             phase: "capturing",
             detail: None,
@@ -492,6 +495,7 @@ impl StationRun {
         workorder: Arc<OnceLock<ObservedWorkorder>>,
     ) -> Self {
         Self {
+            capture_id: None,
             id: None,
             phase: "faulted",
             detail: Some(detail),
@@ -518,14 +522,33 @@ impl StationRun {
         resources: &Arc<RuntimeResources>,
         session_gate: &Arc<Mutex<DeviceWriteGate>>,
     ) {
-        let Some(run_id) = self.id.as_deref() else {
-            return;
-        };
         match self.phase {
             "capturing" => {
-                let Some(recording) =
-                    recordings.and_then(|runs| runs.iter().find(|run| run["run_id"] == run_id))
-                else {
+                if self.capture_id.is_none() && self.id.is_none() {
+                    return;
+                }
+                let Some(recording) = recordings.and_then(|runs| {
+                    if let Some(cid) = self.capture_id.as_deref() {
+                        runs.iter()
+                            .find(|run| run["capture_id"].as_str() == Some(cid))
+                            .or_else(|| {
+                                self.id.as_deref().and_then(|rid| {
+                                    runs.iter().find(|run| run["run_id"].as_str() == Some(rid))
+                                })
+                            })
+                    } else {
+                        let rid = self.id.as_deref()?;
+                        runs.iter().find(|run| run["run_id"].as_str() == Some(rid))
+                    }
+                }) else {
+                    return;
+                };
+                if let Some(latest_run_id) = recording["run_id"].as_str().filter(|id| !id.is_empty()) {
+                    if self.id.as_deref() != Some(latest_run_id) {
+                        self.id = Some(latest_run_id.to_owned());
+                    }
+                }
+                let Some(run_id) = self.id.clone() else {
                     return;
                 };
                 match recording["phase"].as_str() {
@@ -545,7 +568,7 @@ impl StationRun {
                         ) {
                             Ok(value) => {
                                 let Some(attempt_id) = value["attempt_id"].as_str().filter(|_| {
-                                    value["run_id"] == run_id && value["audio_id"] == audio_id
+                                    value["run_id"] == run_id.as_str() && value["audio_id"] == audio_id
                                 }) else {
                                     self.fail("初次分析回执与工位录音不一致".into());
                                     return;
@@ -567,6 +590,9 @@ impl StationRun {
                 }
             }
             "analyzing" => {
+                let Some(run_id) = self.id.as_deref() else {
+                    return;
+                };
                 let Some(expected) = &self.analysis else {
                     self.fail("缺少工位初次分析回执".into());
                     return;
@@ -803,6 +829,7 @@ mod tests {
         let mut queue = VecDeque::from([
             StationRun::from_error("err".into(), None, Arc::clone(&workorder)),
             StationRun {
+                capture_id: None,
                 id: Some("run-1".into()),
                 phase: "confirmed",
                 detail: None,
@@ -812,6 +839,7 @@ mod tests {
                 workorder: Arc::clone(&workorder),
             },
             StationRun {
+                capture_id: None,
                 id: Some("run-2".into()),
                 phase: "capturing",
                 detail: None,
@@ -828,5 +856,67 @@ mod tests {
         assert_eq!(queue.len(), 1);
         assert_eq!(queue.front().unwrap().id.as_deref(), Some("run-2"));
         assert_eq!(queue.front().unwrap().phase, "capturing");
+    }
+
+    #[test]
+    fn station_run_tracks_stable_capture_id_across_deferred_plc_sn_resolution() {
+        let capture_id = "11111111-1111-4111-8111-111111111111";
+        let initial_run_id = "NOSN_20261203_083015_AAAAAA";
+        let final_run_id = "PLC-SN-8899_20261203_083016_BBBBBB";
+        let audio_id = "22222222-2222-4222-8222-222222222222";
+        let workorder = Arc::new(OnceLock::new());
+        let (tx, _rx) = mpsc::sync_channel(1);
+        let mut run = StationRun::from_started(
+            json!({"capture_id": capture_id, "run_id": initial_run_id}),
+            Some(tx),
+            workorder,
+        );
+        assert_eq!(run.capture_id.as_deref(), Some(capture_id));
+        assert_eq!(run.id.as_deref(), Some(initial_run_id));
+
+        let temp = tempfile::tempdir().unwrap();
+        let cfg_path = temp.path().join("cfg.db");
+        let run_path = temp.path().join("run_v2.db");
+        let mut analysis = AnalysisJobs::default();
+        let resources = Arc::new(RuntimeResources::default());
+        let gate = Arc::new(Mutex::new(DeviceWriteGate::new().unwrap()));
+        let paths = AnalysisInputPaths {
+            configuration: &cfg_path,
+            runs: &run_path,
+        };
+
+        // Mid-capture: S7 workorder resolves PLC-SN-8899, changing recording["run_id"] while keeping capture_id!
+        let mid_capture = vec![json!({
+            "capture_id": capture_id,
+            "run_id": final_run_id,
+            "phase": "capturing",
+        })];
+        run.advance(Some(&mid_capture), &mut analysis, paths, 1, &resources, &gate);
+        assert_eq!(run.phase, "capturing");
+        assert_eq!(run.id.as_deref(), Some(final_run_id));
+
+        let view = StationObservation {
+            phase: Phase::Pending,
+            pending: None,
+            gap: None,
+            overflow: None,
+            detail: None,
+        };
+        let status = station_status(1, view, Some(&run), None, false);
+        assert_eq!(status["capture_id"], capture_id);
+        assert_eq!(status["run_id"], final_run_id);
+
+        // Saved: latches final_run_id and starts initial analysis with final_run_id + audio_id
+        let saved = vec![json!({
+            "capture_id": capture_id,
+            "run_id": final_run_id,
+            "audio_id": audio_id,
+            "phase": "saved",
+        })];
+        run.advance(Some(&saved), &mut analysis, paths, 1, &resources, &gate);
+        assert_eq!(run.id.as_deref(), Some(final_run_id));
+        assert_eq!(run.phase, "analyzing");
+        assert_eq!(run.analysis.as_ref().unwrap().audio_id, audio_id);
+        analysis.shutdown();
     }
 }

@@ -27,7 +27,10 @@ use rusqlite::{
 };
 use serde_json::{json, Value};
 
-use crate::{develop_run_history::schema_version, develop_run_judgment::develop_uuid};
+use crate::{
+    develop_run_history::schema_version,
+    develop_run_judgment::{develop_run_id, develop_uuid},
+};
 
 const RUN_SCHEMA_V3: &str = include_str!("develop_run_schema_v3.sql");
 const APPLICATION_ID: i64 = 1_245_924_688;
@@ -197,7 +200,7 @@ impl<'held> VerifiedCaptureAudio<'held> {
         seal: CaptureWavSeal,
         expected_trailer: &[u8],
     ) -> Result<Self> {
-        if !develop_uuid(&seal.run_id)
+        if !develop_run_id(&seal.run_id)
             || !develop_uuid(&seal.audio_id)
             || !develop_uuid(&seal.save_job_id)
             || !bounded_text(&seal.source_identity)
@@ -344,7 +347,7 @@ struct EncodedAcceptance<'a> {
 
 impl<'a> EncodedAcceptance<'a> {
     fn new(conn: &Connection, run: &'a AcceptedCapture) -> Result<Self> {
-        if !develop_uuid(&run.run_id) || run.config_id <= 0 || run.hardware_id <= 0 {
+        if !develop_run_id(&run.run_id) || run.config_id <= 0 || run.hardware_id <= 0 {
             return Err(invalid("录音运行、配置或硬件标识无效"));
         }
         validate_capture_envelope(&run.config_snapshot)?;

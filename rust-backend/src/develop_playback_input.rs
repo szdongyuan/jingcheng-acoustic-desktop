@@ -33,7 +33,7 @@ use crate::{
     develop_analysis_store::AnalysisStore,
     develop_capture_recovery_rpc::{open_analysis_capture, AnalysisCaptureInput},
     develop_run_history::{open_read_only, schema_version},
-    develop_run_judgment::develop_uuid,
+    develop_run_judgment::{develop_run_id, develop_uuid},
 };
 
 type RpcError = (&'static str, String);
@@ -53,8 +53,8 @@ impl RunPlaybackRequest {
     pub(crate) fn read(params: &Value) -> Result<Self> {
         let run_id = params["run_id"]
             .as_str()
-            .filter(|id| develop_uuid(id))
-            .ok_or_else(|| invalid("运行编号须为规范 UUIDv4"))?
+            .filter(|id| develop_run_id(id))
+            .ok_or_else(|| invalid("运行编号无效"))?
             .to_owned();
         let audio_id = params["audio_id"]
             .as_str()

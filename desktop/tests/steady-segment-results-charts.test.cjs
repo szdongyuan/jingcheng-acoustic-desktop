@@ -6,14 +6,14 @@ const { JSDOM } = require('jsdom');
 const { act, createElement: h } = require(realpathSync.native(require.resolve('react')));
 const savedFixture = require('./fixtures/develop-historical-dashboard.json');
 
-let server, AnalysisDashboard, HistoricalAnalysisDashboard, AnalysisLines, DevelopRunHistory;
+let server, AnalysisDashboard, HistoricalAnalysisDashboard, AnalysisLines, AnalysisBars, DevelopRunHistory, LiveRunStatusPanel;
 let parseAnalysisResult, parseDevelopHistoricalDashboard, HistoricalAnalysisCache;
 before(async () => {
   const { createServer } = await import('vite');
   server = await createServer({ root: path.resolve(__dirname, '..'), server: { middlewareMode: true }, appType: 'custom', logLevel: 'silent' });
   ({ AnalysisDashboard, HistoricalAnalysisDashboard } = await server.ssrLoadModule('/src/AnalysisDashboard.tsx'));
-  ({ AnalysisLines } = await server.ssrLoadModule('/src/AnalysisCharts.tsx'));
-  ({ DevelopRunHistory } = await server.ssrLoadModule('/src/DevelopRunHistory.tsx'));
+  ({ AnalysisLines, AnalysisBars } = await server.ssrLoadModule('/src/AnalysisCharts.tsx'));
+  ({ DevelopRunHistory, LiveRunStatusPanel } = await server.ssrLoadModule('/src/DevelopRunHistory.tsx'));
   ({ parseAnalysisResult } = await server.ssrLoadModule('/src/analysisResult.ts'));
   ({ parseDevelopHistoricalDashboard } = await server.ssrLoadModule('/src/developHistoricalDashboard.ts'));
   ({ HistoricalAnalysisCache } = await server.ssrLoadModule('/src/historicalAnalysisCache.ts'));
@@ -163,20 +163,28 @@ for (const [mode, badge] of [
   ['max_of_segments', '第 3/4 段较大值 · 1.20 s'], ['combined_average', '第 3/4 段合并平均 · 2.40 s'],
 ]) test(`current summary and history distinguish ${mode}`, async () => mount(async ({ render, document, window }) => {
   const data = fixture(mode);
+  data.history.entries[0].config_name = '工位2';
   window.backend = { invoke: async method => { assert.equal(method, 'runs.history'); return data.history; } };
   await render(h('div', null, current(data), history()));
   const currentSummary = document.querySelector('.analysis-summary');
   const card = document.querySelector('.develop-run-card');
   assert.equal(currentSummary.querySelector('.steady-scope')?.textContent ?? null, badge);
   const enabled = mode === 'max_of_segments' || mode === 'combined_average';
+  const rows = [...card.querySelectorAll('tbody tr')];
+  assert.deepEqual(rows.map(row => row.cells[0].textContent), ['声压级', '响度', 'AI 分析', '第3段', '第4段']);
+  assert.equal(card.querySelector('.develop-run-averages'), null);
   const segments = historySegmentRows(card);
   if (enabled) {
     assert.match(currentSummary.textContent, /2\.00–3\.20 s.*4\.00–5\.20 s/);
     assert.deepEqual(segments.map(cellText), [['第3段', '60.8 dB / 12.75 sone', '-', '正常'], ['第4段', '63.3 dB / 16.25 sone', '-', '正常']]);
     assert.ok(segments.every(row => row.cells[3].className === 'pass'));
-  } else assert.equal(segments.length, 0);
+  } else {
+    assert.deepEqual(segments.map(cellText), [['第3段', '--', '-', '-'], ['第4段', '--', '-', '-']]);
+    assert.ok(segments.every(row => row.cells[3].className === ''));
+  }
   assert.equal(card.querySelector('.steady-summary'), null);
-  assert.match(card.textContent, /SN：SN-1 · 型号：M7 · 扭矩：2\.00 N·m/);
+  assert.equal(card.querySelector('.develop-run-config').textContent, '工位2 · SN-1 · 2.00 N·m');
+  assert.doesNotMatch(card.textContent, /配置：|SN：|型号|M7|峰值声压级|峰值响度|频谱得分/);
 }));
 
 for (const ng of [false, true]) test(`separate segments (${ng ? 'Seg 4 NG' : 'all pass'}) render real thresholds and ranges in both dashboards`, async () => mount(async ({ render, document, window, canvases }) => {
@@ -193,11 +201,15 @@ for (const ng of [false, true]) test(`separate segments (${ng ? 'Seg 4 NG' : 'al
   const card = document.querySelector('.develop-run-card');
   const segments = historySegmentRows(card);
   assert.equal(card.querySelector('.steady-summary'), null);
-  assert.deepEqual(segments.map(cellText), [['第3段', '60.8 dB / 12.75 sone', '-', '通过'], ['第4段', '63.3 dB / 16.25 sone', '-', ng ? '不通过' : '通过']]);
+  assert.deepEqual(segments.map(cellText), [['第3段', '60.8 dB / 12.75 sone', '-', 'OK'], ['第4段', '63.3 dB / 16.25 sone', '-', ng ? 'NG' : 'OK']]);
   assert.deepEqual(segments.map(row => row.cells[3].className), ['pass', ng ? 'fail' : 'pass']);
   const details = document.querySelector('[aria-label="限值判定明细"]').textContent;
   for (const segment of [3, 4]) for (const label of ['声压级', '等效声压级', '响度', '平均响度']) assert.ok(details.includes(`第 ${segment} 段${label}`));
   assert.ok(!details.includes('_segment'));
+  const currentSplPills = [...document.querySelectorAll('.configured-dashboard-grid:not(.historical-dashboard-stage *) [data-dashboard-type="spl"] .chart-metric-pill')].map(el => el.textContent);
+  const currentLoudPills = [...document.querySelectorAll('.configured-dashboard-grid:not(.historical-dashboard-stage *) [data-dashboard-type="loudness"] .chart-metric-pill')].map(el => el.textContent);
+  assert.deepEqual(currentSplPills, ['第3/4段分判', '3段 60.8 / 4段 63.3 dB']);
+  assert.deepEqual(currentLoudPills, ['第3/4段分判', '3段 12.75 / 4段 16.25 sone']);
   const charts = [...document.querySelectorAll('[data-dashboard-type="spl"] canvas, [data-dashboard-type="loudness"] canvas')];
   assert.equal(charts.length, 4);
   for (const canvas of charts) {
@@ -217,7 +229,11 @@ for (const ng of [false, true]) test(`separate segments (${ng ? 'Seg 4 NG' : 'al
     assert.deepEqual(commands.filter(c => c.kind === 'rect' && c.rect[3] === 191).map(c => c.color),
       ['#1d5fd622', ng ? '#dc262622' : '#15803d22']);
     assert.equal(commands.filter(c => c.kind === 'stroke' && c.dash.length && c.points.some(([x, y], i) => i % 2 === 1 && x === c.points[i - 1][0] && y === 200)).length, 2);
-    assert.ok(commands.some(c => c.text === '第3段 1.20s'));
+    const expectedSeg3 = sound ? '第3段 60.8 dB' : '第3段 12.75 sone';
+    const expectedSeg4 = (sound ? '第4段 63.3 dB' : '第4段 16.25 sone') + (ng ? ' · NG' : '');
+    assert.ok(commands.some(c => c.text === expectedSeg3), `missing ${expectedSeg3}`);
+    assert.ok(commands.some(c => c.text === expectedSeg4), `missing ${expectedSeg4}`);
+    assert.ok(!commands.some(c => /1\.20s/.test(c.text ?? '')), 'never render segment duration');
     assert.match(canvas.closest('figure').querySelector('figcaption').textContent, /第 3 段平稳区间.*第 4 段平稳区间/);
   }
   const savedLoudness = document.querySelector('.historical-dashboard-stage [data-dashboard-type="loudness"] canvas');
@@ -225,51 +241,54 @@ for (const ng of [false, true]) test(`separate segments (${ng ? 'Seg 4 NG' : 'al
   assert.match(savedLoudness.parentElement.querySelector('[role="tooltip"]').textContent, /4\.25 s.*16\.5 sone.*第 4 段平稳段/);
 }));
 
-test('history reports aggregate peaks without pass styling when segment 4 fails', async () => mount(async ({ render, document, window }) => {
+test('history reports unconstrained averages with compact tokens and supports >6 summary rows when segment 4 fails', async () => mount(async ({ render, document, window }) => {
   const data = fixture('separate_segments', true);
+  // Push extra segment check rows so summary_payload.rows.length > 6 (up to 32).
+  data.history.entries[0].summary_payload.rows = data.saved.review.summary_payload.rows;
+  assert.ok(data.history.entries[0].summary_payload.rows.length > 6);
   window.backend = { invoke: async method => { assert.equal(method, 'runs.history'); return data.history; } };
   await render(history());
   const card = document.querySelector('.develop-run-card');
-  assert.equal(historySegmentRows(card)[1].cells[3].textContent, '不通过');
+  assert.equal(historySegmentRows(card)[1].cells[3].textContent, 'NG');
   const rows = [...card.querySelectorAll('tbody tr')];
+  assert.equal(rows.length, 5);
   const rowFor = label => rows.find(row => row.querySelector('th').textContent === label);
-  for (const [label, measured] of [['峰值声压级', '63.50 dB SPL'], ['峰值响度', '16.50 sone']]) {
+  for (const [label, measured] of [['声压级', '63.25 dB SPL'], ['响度', '16.25 sone']]) {
     const row = rowFor(label);
     assert.equal(row.cells[1].textContent, measured);
-    assert.equal(row.cells[3].textContent, '见分段判定');
+    assert.equal(row.cells[3].textContent, '正常');
     assert.equal(row.cells[3].className, '');
   }
-  for (const label of ['频谱得分', 'AI 分析']) {
-    assert.equal(rowFor(label).cells[3].textContent, 'OK');
-    assert.equal(rowFor(label).cells[3].className, 'pass');
-  }
+  assert.equal(rowFor('AI 分析').cells[1].textContent, '0.08');
+  assert.equal(rowFor('AI 分析').cells[3].textContent, 'OK');
+  assert.equal(rowFor('AI 分析').cells[3].className, 'pass');
 }));
 
-for (const constrained of [true, undefined]) test(`mixed-mode history retains a shared SPL failure (${constrained === true ? 'constrained' : 'legacy'})`, async () => mount(async ({ render, document, window }) => {
+for (const constrained of [true, undefined]) test(`mixed-mode history retains a shared SPL average failure (${constrained === true ? 'constrained' : 'legacy'})`, async () => mount(async ({ render, document, window }) => {
   const data = fixture('separate_segments');
   const [entry] = data.history.entries;
   entry.judgment = 'FAIL';
   entry.selected_channels = [0, 1];
   const rows = entry.summary_payload.rows;
-  Object.assign(rows.find(row => row.item_key === 'spl'), { actual_display: '78.20 dB SPL', channel_label: 'CH2', status: 'NG',
+  Object.assign(rows.find(row => row.item_key === 'spl_average'), { actual_display: '78.20 dB SPL', channel_label: 'CH2', status: 'NG',
     ...(constrained !== undefined && { constrained }) });
-  Object.assign(rows.find(row => row.item_key === 'loudness'), { channel_label: 'CH1', constrained: false });
+  Object.assign(rows.find(row => row.item_key === 'loudness_average'), { channel_label: 'CH1', constrained: false });
   window.backend = { invoke: async () => data.history };
   await render(history());
   const card = document.querySelector('.develop-run-card');
   assert.deepEqual(historySegmentRows(card).map(row => row.cells[3].className), ['pass', 'pass']);
   const rowFor = label => [...card.querySelectorAll('tbody tr')].find(row => row.querySelector('th').textContent === label);
-  const splCells = rowFor('峰值声压级').cells;
+  const splCells = rowFor('声压级').cells;
   assert.equal(splCells[1].textContent, '78.20 dB SPL');
-  assert.equal(splCells[3].textContent, '不通过');
+  assert.equal(splCells[3].textContent, 'NG');
   assert.equal(splCells[3].className, 'fail');
-  const loudnessCells = rowFor('峰值响度').cells;
-  assert.equal(loudnessCells[1].textContent, '16.50 sone');
-  assert.equal(loudnessCells[3].textContent, '见分段判定');
+  const loudnessCells = rowFor('响度').cells;
+  assert.equal(loudnessCells[1].textContent, '16.25 sone');
+  assert.equal(loudnessCells[3].textContent, '正常');
   assert.equal(loudnessCells[3].className, '');
 }));
 
-for (const [primaryFailed, legacyLabel] of [[true, false], [false, false], [true, true]]) test(`history attributes ${primaryFailed ? 'primary CH1' : 'secondary CH2'} segmentation failure${legacyLabel ? ' in a legacy summary' : ''} without masking the healthy channel`, async () => mount(async ({ render, document, window }) => {
+for (const [primaryFailed, legacyLabel] of [[true, false], [false, false], [true, true]]) test(`history marks 分段不通过 + NG when ${primaryFailed ? 'primary CH1' : 'secondary CH2'} fails segmentation${legacyLabel ? ' in a legacy summary' : ''} while preserving AI verdict`, async () => mount(async ({ render, document, window }) => {
   const data = fixture(primaryFailed ? 'failed' : 'max_of_segments');
   const entry = data.history.entries[0];
   entry.selected_channels = [0, 1];
@@ -282,32 +301,24 @@ for (const [primaryFailed, legacyLabel] of [[true, false], [false, false], [true
   const row = key => summary.rows.find(row => row.item_key === key);
   if (legacyLabel) row('stft_score').channel_label = 'CH1';
   else summary.steady_segment_channel_label = 'CH1';
-  Object.assign(row('spl'), { actual_display: '65.10 dB SPL', status: 'OK', constrained: true, channel_label: healthy });
-  Object.assign(row('spl_average'), { actual_display: '--', actual_value: 63.75, status: 'OK', constrained: true, channel_label: healthy });
-  // A placeholder without a value is missing; even a numeric reading is not usable if attributed to the failed lane.
-  Object.assign(row('loudness'), { actual_display: '17.50 sone', status: 'OK', channel_label: ` ${failed} ` });
-  Object.assign(row('loudness_average'), { actual_display: '--', channel_label: '--', status: 'OK' });
+  Object.assign(row('spl_average'), { actual_display: '63.75 dB SPL', status: 'OK', constrained: true, channel_label: healthy });
+  Object.assign(row('loudness_average'), { actual_display: '15.20 sone', status: 'OK', constrained: true, channel_label: healthy });
+  Object.assign(row('ai'), { actual_display: '0.81', status: 'OK', constrained: true });
   window.backend = { invoke: async method => { assert.equal(method, 'runs.history'); return data.history; } };
   await render(history());
   const card = document.querySelector('.develop-run-card');
-  assert.equal(card.querySelector('.steady-summary, .steady-failure, .steady-plc-note'), null);
-  const segments = historySegmentRows(card);
-  assert.deepEqual(segments.map(cellText), [['第3段', '--', '-', '分段失败'], ['第4段', '--', '-', '分段失败']]);
-  for (const row of segments) {
-    assert.equal(row.cells[3].className, 'fail');
-    assert.ok(row.cells[1].title.includes(failureReason));
-    assert.ok(row.cells[1].title.includes(failed));
-  }
-  const averages = [...card.querySelectorAll('.develop-run-averages dd')];
-  assert.deepEqual(averages.map(cell => cell.textContent), ['63.75', '--']);
-  assert.ok(!averages[0].classList.contains('steady-average-failed'));
-  const [splRow, loudnessRow] = card.querySelectorAll('.develop-run-summary tbody tr');
-  assert.equal(splRow.cells[1].textContent, '65.10 dB SPL');
-  assert.equal(splRow.cells[3].textContent, '通过');
-  assert.equal(splRow.cells[3].className, 'pass');
-  assert.equal(loudnessRow.cells[1].textContent, '--');
-  assert.equal(loudnessRow.cells[3].textContent, '不通过');
-  assert.equal(loudnessRow.cells[3].className, 'fail');
+  assert.equal(card.querySelector('.steady-summary, .steady-failure, .steady-plc-note, .develop-run-averages'), null);
+  const allRows = [...card.querySelectorAll('.develop-run-summary tbody tr')];
+  assert.deepEqual(allRows.map(cellText), [
+    ['声压级', '分段不通过', '-', 'NG'],
+    ['响度', '--', '-', 'NG'],
+    ['AI 分析', '0.81', '-', 'OK'],
+    ['第3段', '--', '-', 'NG'],
+    ['第4段', '--', '-', 'NG'],
+  ]);
+  assert.deepEqual(allRows.map(r => r.cells[3].className), ['fail', 'fail', 'pass', 'fail', 'fail']);
+  assert.ok(allRows[0].cells[1].title.includes(failureReason));
+  assert.ok(allRows[0].cells[1].title.includes(failed));
 }));
 
 test('selecting a saved Develop run keeps the chart grid without a top results summary', async () => mount(async ({ render, document }) => {
@@ -355,9 +366,9 @@ test('saved mixed results render each lane’s own scope and SPL/loudness measur
   assert.equal(document.querySelector('[aria-label="历史结果摘要"]'), null);
   const pills = id => [...document.querySelectorAll(`[data-dashboard-panel="${id}"] .panel-heading .chart-metric-pill`)].map(pill => pill.textContent);
   assert.deepEqual(pills('spl'), ['第3/4段分判', '3段 25.1 / 4段 28.4 dB']);
-  assert.deepEqual(pills('loudness'), ['第3/4段分判', '3段 0.5 / 4段 0.8 sone']);
-  assert.deepEqual(pills('spl-secondary'), ['第3/4段平稳', 'Leq 42.1 / 峰 48.5 dB']);
-  assert.deepEqual(pills('loudness-secondary'), ['第3/4段平稳', '均 7.3 / 峰 8.5 sone']);
+  assert.deepEqual(pills('loudness'), ['第3/4段分判', '3段 0.52 / 4段 0.81 sone']);
+  assert.deepEqual(pills('spl-secondary'), ['第3/4段平稳', '平均 42.1 dB']);
+  assert.deepEqual(pills('loudness-secondary'), ['第3/4段平稳', '平均 7.30 sone']);
 }));
 
 test('saved dashboard shows both channel failure reasons in NG title pill tooltips', async () => mount(async ({ render, document }) => {
@@ -448,7 +459,7 @@ test('historical loudness rejects unknown units without dropping other charts', 
   assert.equal(view.panels.find(entry => entry.panel.type === 'spl').plot.kind, 'lines');
 });
 
-test('failed segmentation shows NG, reason and no scalar fallback while both curves remain', async () => mount(async ({ render, document, window, canvases }) => {
+test('failed segmentation shows NG title pills, 分段不通过 card row, zero alert prose and no scalar fallback while both curves remain', async () => mount(async ({ render, document, window, canvases }) => {
   const data = fixture('failed');
   window.backend = { invoke: async () => data.history };
   const parsed = parseAnalysisResult(data.raw).channels[0];
@@ -460,21 +471,29 @@ test('failed segmentation shows NG, reason and no scalar fallback while both cur
   const currentSummary = document.querySelector('.analysis-summary');
   const card = document.querySelector('.develop-run-card');
   assert.match(currentSummary.textContent, /4 段分段失败 · 直接判 NG/);
-  assert.ok(currentSummary.querySelector('[role="alert"]').textContent.includes(reason));
-  assert.deepEqual(historySegmentRows(card).map(cellText), [['第3段', '--', '-', '分段失败'], ['第4段', '--', '-', '分段失败']]);
+  assert.equal(currentSummary.querySelector('.steady-failure'), null);
+  assert.deepEqual([...card.querySelectorAll('tbody tr')].map(cellText), [
+    ['声压级', '分段不通过', '-', 'NG'],
+    ['响度', '--', '-', 'NG'],
+    ['AI 分析', '0.08', '-', 'OK'],
+    ['第3段', '--', '-', 'NG'],
+    ['第4段', '--', '-', 'NG'],
+  ]);
   for (const section of [currentSummary, card]) {
-    assert.match(section.textContent, /不通过/);
-    assert.ok((section.textContent.match(/--/g) || []).length >= 4);
+    assert.match(section.textContent, /不通过|NG/);
     assert.ok(!section.textContent.includes('63.50'));
   }
   assert.match(document.querySelector('[aria-label="限值判定明细"]').textContent, /4 段平稳段.*不通过/);
   assert.equal(document.querySelector('[aria-label="历史结果摘要"]'), null);
-  assert.doesNotMatch(document.body.textContent, /PLC 说明：|不回退全分析窗口统计/);
+  assert.doesNotMatch(document.body.textContent, /4 段平稳段分段失败：|PLC 说明：|不回退全分析窗口统计/);
+  const ngPills = [...document.querySelectorAll('.panel-heading .chart-metric-pill.ng')];
+  assert.equal(ngPills.length, 4, 'both current and historical SPL/loudness headers show 4段分段失败 · NG');
+  assert.ok(ngPills.every(pill => pill.textContent === '4段分段失败 · NG'));
   const charts = [...document.querySelectorAll('canvas')];
   assert.equal(charts.length, 4);
   for (const canvas of charts) {
     const commands = canvases.get(canvas).commands;
-    assert.ok(canvas.closest('figure').querySelector('[role="alert"]').textContent.includes(reason));
+    assert.equal(canvas.closest('figure').querySelector('[role="alert"]'), null);
     assert.equal(commands.filter(c => c.kind === 'rect').length, 0);
     assert.ok(commands.some(c => c.kind === 'stroke' && c.points.length === times.length && c.color === '#1d5fd6'));
   }
@@ -549,4 +568,88 @@ test('hover is opt-in, follows visible samples and leaves gesture/CSV behavior i
   await render(current(fixture('disabled')));
   await send('pointermove', 156, 100, 0, document.querySelector('[data-dashboard-type="spl"] canvas'));
   assert.match(tip().textContent, /全窗口统计区/);
+}));
+
+test('AnalysisBars renders 1/3-octave bars, skips null bands, draws ISO ticks & limit overlays, hovers and exports nativeSpectrum CSV', async () => mount(async ({ render, document, window, canvases }) => {
+  const isoFreqs = [25, 31.5, 40, 50, 63, 80, 100, 125, 160, 200, 250, 315, 400, 500, 630, 800, 1000, 1250, 1600, 2000, 2500, 3150, 4000, 5000, 6300, 8000, 10000, 12500, 16000];
+  const levels = isoFreqs.map((f, i) => (f === 40 || f === 80 ? null : 30 + (i % 7) * 4));
+  const lower = isoFreqs.map(f => (f >= 125 && f <= 4000 ? 22 : null));
+  const upper = isoFreqs.map(f => (f >= 125 && f <= 4000 ? 64 : null));
+  const golden = isoFreqs.map((f, i) => (f === 40 ? null : 28 + (i % 5) * 3));
+  const spectrumCalls = [];
+  const written = [];
+  window.backend = {
+    invokeSpectrumCsv(method, params) {
+      spectrumCalls.push({ method, params });
+      return Promise.resolve({ ok: true, value: { csv: 'center_frequency_hz,level_db\r\n1000,54\r\n' } });
+    },
+    writeChartOutput: async req => { written.push(req); return { ok: true }; },
+  };
+  await render(h(AnalysisBars, {
+    label: '倍频程（dB）',
+    x: isoFreqs,
+    series: [
+      { label: '测量', values: levels },
+      { label: '黄金样本', values: golden },
+      { label: '下限', values: lower },
+      { label: '上限', values: upper },
+    ],
+    yUnit: 'dB SPL（A 计权）',
+    nativeSpectrum: { source: { job_id: 'job-oct', audio_data_id: 'aud-oct' }, sourceChannel: 0, metric: 'octave' },
+  }));
+  const canvas = document.querySelector('canvas');
+  const commands = canvases.get(canvas).commands;
+  const barRects = commands.filter(c => c.kind === 'rect' && c.rect[2] >= 3 && c.rect[3] > 3);
+  // Exactly finite entries produce bars; the 2 null bands (40 Hz & 80 Hz) are skipped cleanly!
+  assert.equal(barRects.length, isoFreqs.length - 2);
+  // Standard ISO tick labels rendered along X axis.
+  const texts = commands.filter(c => c.kind === 'text').map(c => c.text);
+  for (const label of ['25', '31.5', '63', '125', '250', '500', '1k', '2k', '4k', '8k', '16k']) {
+    assert.ok(texts.includes(label), `expected ISO tick label ${label} in ${JSON.stringify(texts)}`);
+  }
+  // Upper and lower limit dashed overlay strokes + golden solid overlay stroke are drawn above bars.
+  const dashedOverlays = commands.filter(c => c.kind === 'stroke' && c.dash.length > 0 && c.points.length >= 2);
+  assert.ok(dashedOverlays.length >= 2, 'upper and lower limit curves drawn as dashed overlays');
+  assert.match(document.querySelector('figcaption').textContent, /测量.*黄金样本.*下限.*上限/);
+
+  // Pointer hover highlights nearest finite bar and displays kHz/Hz + dB readout.
+  const k1Index = isoFreqs.indexOf(1000);
+  const logMin = Math.log10(25) - (Math.log10(31.5) - Math.log10(25)) * 0.5;
+  const logMax = Math.log10(16000) + (Math.log10(16000) - Math.log10(12500)) * 0.5;
+  const k1ClientX = 20 + 45 + ((Math.log10(1000) - logMin) / (logMax - logMin)) * 400;
+  await act(async () => canvas.dispatchEvent(new window.PointerEvent('pointermove', { bubbles: true, clientX: k1ClientX, clientY: 100 })));
+  const tooltip = document.querySelector('[role="tooltip"]').textContent;
+  assert.match(tooltip, /1 kHz.*1000 Hz/);
+  assert.match(tooltip, new RegExp(`${levels[k1Index].toFixed(2)}`));
+
+  // Context menu nativeSpectrum CSV export works identically to AnalysisLines.
+  await act(async () => canvas.dispatchEvent(new window.PointerEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 200, clientY: 100, button: 2 })));
+  const exportAll = [...document.querySelectorAll('[role="menuitem"]')].find(el => el.textContent === '导出全部 CSV');
+  await act(async () => exportAll.click());
+  assert.equal(spectrumCalls.length, 1);
+  assert.equal(spectrumCalls[0].params.metric, 'octave');
+  assert.equal(written.length, 1);
+}));
+
+test('LiveRunStatusPanel renders single-line 配置名 · SN码 without 型号 or SN： prefix', async () => mount(async ({ render, document }) => {
+  await render(h('div', null,
+    h(LiveRunStatusPanel, {
+      configName: '工位2',
+      run: {
+        captureId: 'cap-1', runId: 'MD3726120204558_20261203_120000_ABC123', configId: '2',
+        stage: 'preparing', label: '准备录音', workorder: { sn: 'MD3726120204558', model: 'EVOLA N60AS RRMD37' },
+        torque: 1.25,
+      },
+    }),
+    h(LiveRunStatusPanel, {
+      configName: '工位3',
+      run: {
+        captureId: 'cap-2', runId: 'NOSN_20261203_120001_DEF456', configId: '3',
+        stage: 'preparing', label: '准备录音', workorder: { sn: '', model: 'SHOULD-NOT-SHOW' },
+      },
+    }),
+  ));
+  const headers = [...document.querySelectorAll('.develop-live-status .develop-run-config')].map(el => el.textContent);
+  assert.deepEqual(headers, ['工位2 · MD3726120204558 · 1.25 N·m', '工位3 · —']);
+  assert.doesNotMatch(document.body.textContent, /型号|EVOLA|SHOULD-NOT-SHOW|SN：|配置：/);
 }));

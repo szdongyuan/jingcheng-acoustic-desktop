@@ -13,7 +13,7 @@ use serde_json::{json, Map, Value};
 
 use crate::{
     develop_run_history::{dashboard_snapshot, open_read_only, DashboardSnapshot},
-    develop_run_judgment::{develop_uuid, read_saved_result, VerifiedSavedResult},
+    develop_run_judgment::{develop_run_id, develop_uuid, read_saved_result, VerifiedSavedResult},
 };
 
 const MAX_RESULT_READ_BYTES: u64 = 12 * 1024 * 1024;
@@ -35,7 +35,7 @@ impl<'a> Selection<'a> {
     fn read(params: &'a Value) -> Result<Self> {
         let run_id = params["run_id"]
             .as_str()
-            .filter(|id| develop_uuid(id))
+            .filter(|id| develop_run_id(id))
             .ok_or_else(|| invalid("历史运行编号无效"))?;
         let config_id = exact_revision(&params["config_id"], false)
             .ok_or_else(|| invalid("历史运行配置编号无效"))?;

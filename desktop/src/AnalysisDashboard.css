@@ -30,6 +30,7 @@
 .analysis-card .analysis-card-heading { flex-shrink: 0; }
 .analysis-card-heading:has(> .chart-metric-pills) { justify-content: flex-start; }
 .analysis-card-heading:has(> .chart-metric-pills) .analysis-card-title-group { flex: 0 1 auto; }
+.analysis-card-heading:has(> .chart-metric-pills) > button:not(.chart-restore) { margin-inline-start: auto; }
 .analysis-card[data-floating="true"] {
   position: fixed;
   z-index: 25;

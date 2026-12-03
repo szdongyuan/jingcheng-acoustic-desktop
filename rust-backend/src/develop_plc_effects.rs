@@ -22,7 +22,7 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 use windows_sys::Win32::Storage::FileSystem::MoveFileW;
 
-use crate::develop_run_judgment::develop_uuid;
+use crate::develop_run_judgment::develop_run_id;
 
 const FILE_NAME: &str = "develop_plc_effects.db";
 const BUSY_WINDOW: Duration = Duration::from_millis(60);
@@ -40,6 +40,19 @@ pub(crate) fn feedback_request_sha256(payload: &[u8]) -> [u8; 32] {
 }
 
 const ATTEMPTS: &str = "CREATE TABLE plc_attempt (
+    id INTEGER PRIMARY KEY CHECK(id BETWEEN 1 AND 100000),
+    token BLOB NOT NULL UNIQUE CHECK(length(token) = 16),
+    route TEXT NOT NULL CHECK(length(route) BETWEEN 1 AND 64),
+    generation BLOB NOT NULL CHECK(length(generation) = 8),
+    sequence BLOB NOT NULL CHECK(length(sequence) = 8),
+    kind INTEGER NOT NULL CHECK(kind IN (1, 2)),
+    run_id TEXT NOT NULL CHECK(length(run_id) BETWEEN 23 AND 71),
+    association TEXT NOT NULL CHECK(length(association) BETWEEN 1 AND 4096),
+    intent TEXT NOT NULL CHECK(length(intent) BETWEEN 1 AND 4096),
+    UNIQUE(route, generation, sequence, kind),
+    UNIQUE(run_id, kind)
+) STRICT";
+const LEGACY_ATTEMPTS: &str = "CREATE TABLE plc_attempt (
     id INTEGER PRIMARY KEY CHECK(id BETWEEN 1 AND 100000),
     token BLOB NOT NULL UNIQUE CHECK(length(token) = 16),
     route TEXT NOT NULL CHECK(length(route) BETWEEN 1 AND 64),
@@ -75,6 +88,19 @@ const NO_RECEIPT_REPLACE: &str = "CREATE TRIGGER plc_receipt_no_replace BEFORE I
 
 const SCHEMA: [&str; 10] = [
     ATTEMPTS,
+    RECEIPTS,
+    LATEST_ON_ROUTE,
+    NO_ROUTE_BYPASS,
+    NO_ATTEMPT_UPDATE,
+    NO_ATTEMPT_DELETE,
+    NO_ATTEMPT_REPLACE,
+    NO_RECEIPT_UPDATE,
+    NO_RECEIPT_DELETE,
+    NO_RECEIPT_REPLACE,
+];
+
+const LEGACY_SCHEMA: [&str; 10] = [
+    LEGACY_ATTEMPTS,
     RECEIPTS,
     LATEST_ON_ROUTE,
     NO_ROUTE_BYPASS,
@@ -174,7 +200,7 @@ impl PlcEffectIntent {
             .ok()
             .filter(|payload| !payload.is_empty() && payload.len() <= MAX_REQUEST_PAYLOAD_BYTES)
             .ok_or(JournalError::InvalidIntent)?;
-        if !develop_uuid(&self.run_id)
+        if !develop_run_id(&self.run_id)
             || self.endpoint.plc_id <= 0
             || self.endpoint.endpoint.port() == 0
             || self.endpoint.rack > 7
@@ -327,8 +353,11 @@ impl PlcEffectJournal {
     }
 
     pub(crate) fn open(data_dir: &Path) -> Result<Self> {
-        let conn = connect(&journal_path(data_dir)?)?;
-        check_schema(&conn)?;
+        let mut conn = connect(&journal_path(data_dir)?)?;
+        if check_schema(&conn).is_ok() {
+            return Ok(Self { conn });
+        }
+        upgrade_legacy_journal(&mut conn)?;
         Ok(Self { conn })
     }
 
@@ -646,14 +675,18 @@ fn connect(path: &Path) -> Result<Connection> {
 }
 
 fn check_schema(conn: &Connection) -> Result<()> {
+    check_schema_against(conn, &SCHEMA)
+}
+
+fn check_schema_against(conn: &Connection, expected: &[&str; 10]) -> Result<()> {
     let mut query = conn
         .prepare("SELECT sql FROM main.sqlite_schema WHERE sql IS NOT NULL")
         .map_err(storage)?;
     let mut rows = query.query([]).map_err(storage)?;
-    let mut seen = [false; SCHEMA.len()];
+    let mut seen = [false; 10];
     while let Some(row) = rows.next().map_err(storage)? {
         let sql: String = row.get(0).map_err(storage)?;
-        let index = SCHEMA
+        let index = expected
             .iter()
             .position(|known| *known == sql)
             .filter(|index| !seen[*index])
@@ -665,6 +698,176 @@ fn check_schema(conn: &Connection) -> Result<()> {
     } else {
         Err(JournalError::InvalidJournal)
     }
+}
+
+struct StoredAttemptRow {
+    id: i64,
+    token: Vec<u8>,
+    route: String,
+    generation: Vec<u8>,
+    sequence: Vec<u8>,
+    kind: i64,
+    run_id: String,
+    association: String,
+    intent: String,
+}
+
+struct StoredReceiptRow {
+    token: Vec<u8>,
+    kind: i64,
+    evidence: Vec<u8>,
+}
+
+fn upgrade_legacy_journal(conn: &mut Connection) -> Result<()> {
+    conn.pragma_update(Some(rusqlite::DatabaseName::Main), "foreign_keys", false)
+        .map_err(storage)?;
+    let fk_off: i64 = conn
+        .query_row("PRAGMA main.foreign_keys", [], |r| r.get(0))
+        .map_err(storage)?;
+    if fk_off != 0 {
+        let _ = conn.pragma_update(Some(rusqlite::DatabaseName::Main), "foreign_keys", true);
+        return Err(JournalError::InvalidJournal);
+    }
+
+    let migration_result = (|| -> Result<()> {
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Exclusive)
+            .map_err(storage)?;
+        if check_schema(&tx).is_ok() {
+            tx.commit().map_err(storage)?;
+            return Ok(());
+        }
+        check_schema_against(&tx, &LEGACY_SCHEMA)?;
+
+        let attempts = {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT id, token, route, generation, sequence, kind, run_id, association, intent
+                     FROM main.plc_attempt ORDER BY id ASC",
+                )
+                .map_err(storage)?;
+            let mut rows = stmt.query([]).map_err(storage)?;
+            let mut list = Vec::new();
+            while let Some(row) = rows.next().map_err(storage)? {
+                list.push(StoredAttemptRow {
+                    id: row.get(0).map_err(storage)?,
+                    token: row.get(1).map_err(storage)?,
+                    route: row.get(2).map_err(storage)?,
+                    generation: row.get(3).map_err(storage)?,
+                    sequence: row.get(4).map_err(storage)?,
+                    kind: row.get(5).map_err(storage)?,
+                    run_id: row.get(6).map_err(storage)?,
+                    association: row.get(7).map_err(storage)?,
+                    intent: row.get(8).map_err(storage)?,
+                });
+            }
+            list
+        };
+
+        let receipts = {
+            let mut stmt = tx
+                .prepare("SELECT token, kind, evidence FROM main.plc_receipt")
+                .map_err(storage)?;
+            let mut rows = stmt.query([]).map_err(storage)?;
+            let mut list = Vec::new();
+            while let Some(row) = rows.next().map_err(storage)? {
+                list.push(StoredReceiptRow {
+                    token: row.get(0).map_err(storage)?,
+                    kind: row.get(1).map_err(storage)?,
+                    evidence: row.get(2).map_err(storage)?,
+                });
+            }
+            list
+        };
+
+        tx.execute_batch(
+            "DROP TRIGGER plc_attempt_no_route_bypass;
+             DROP TRIGGER plc_attempt_no_update;
+             DROP TRIGGER plc_attempt_no_delete;
+             DROP TRIGGER plc_attempt_no_replace;
+             DROP TRIGGER plc_receipt_no_update;
+             DROP TRIGGER plc_receipt_no_delete;
+             DROP TRIGGER plc_receipt_no_replace;
+             DROP INDEX plc_latest_on_route;
+             DROP TABLE plc_receipt;
+             DROP TABLE plc_attempt;",
+        )
+        .map_err(storage)?;
+
+        // Step 5: Create ONLY the 2 tables first and restore ALL rows BEFORE installing triggers
+        // so same-route resolved-then-unresolved histories never trip plc_attempt_no_route_bypass.
+        tx.execute_batch(ATTEMPTS).map_err(storage)?;
+        tx.execute_batch(RECEIPTS).map_err(storage)?;
+
+        {
+            let mut insert_attempt = tx
+                .prepare(
+                    "INSERT INTO main.plc_attempt(id,token,route,generation,sequence,kind,run_id,association,intent)
+                     VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+                )
+                .map_err(storage)?;
+            for row in &attempts {
+                insert_attempt
+                    .execute(params![
+                        row.id,
+                        row.token,
+                        row.route,
+                        row.generation,
+                        row.sequence,
+                        row.kind,
+                        row.run_id,
+                        row.association,
+                        row.intent,
+                    ])
+                    .map_err(storage)?;
+            }
+        }
+        {
+            let mut insert_receipt = tx
+                .prepare("INSERT INTO main.plc_receipt(token,kind,evidence) VALUES(?1,?2,?3)")
+                .map_err(storage)?;
+            for row in &receipts {
+                insert_receipt
+                    .execute(params![row.token, row.kind, row.evidence])
+                    .map_err(storage)?;
+            }
+        }
+
+        // Step 6: Install LATEST_ON_ROUTE and all 7 CREATE TRIGGER statements verbatim.
+        for sql in &SCHEMA[2..] {
+            tx.execute_batch(sql).map_err(storage)?;
+        }
+
+        // Step 7: Verify PRAGMA main.foreign_key_check returns zero rows AND byte-for-byte check_schema.
+        let has_fk_violation = tx
+            .prepare("PRAGMA main.foreign_key_check")
+            .map_err(storage)?
+            .exists([])
+            .map_err(storage)?;
+        if has_fk_violation {
+            return Err(JournalError::InvalidJournal);
+        }
+        check_schema(&tx)?;
+        tx.commit()
+            .map_err(|error| JournalError::CommitUncertain(error.to_string()))
+    })();
+
+    // Step 8: Always restore PRAGMA main.foreign_keys = ON on both success and error rollback.
+    let restore = conn
+        .pragma_update(Some(rusqlite::DatabaseName::Main), "foreign_keys", true)
+        .map_err(storage)
+        .and_then(|()| {
+            let fk_on: i64 = conn
+                .query_row("PRAGMA main.foreign_keys", [], |r| r.get(0))
+                .map_err(storage)?;
+            if fk_on == 1 {
+                Ok(())
+            } else {
+                Err(JournalError::InvalidJournal)
+            }
+        });
+
+    migration_result.and(restore)
 }
 
 fn read_unresolved(conn: &Connection, route: &str) -> Result<Option<UnresolvedAttempt>> {
@@ -1130,5 +1333,149 @@ pub(crate) mod tests {
             }
             assert_eq!(issued, 1);
         });
+    }
+
+    #[test]
+    fn upgrades_legacy_journal_with_resolved_then_unresolved_same_route_and_accepts_readable_run_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE_NAME);
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .unwrap();
+        {
+            let mut conn = connect(&path).unwrap();
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .unwrap();
+            for sql in LEGACY_SCHEMA {
+                tx.execute_batch(sql).unwrap();
+            }
+            check_schema_against(&tx, &LEGACY_SCHEMA).unwrap();
+
+            // Route A: confirmed Reset (id=1) followed by unresolved ResultCommit (id=2) on the SAME route!
+            let reset_a = intent(EffectKind::Reset);
+            let witness_reset_a = reset_a.witness().unwrap();
+            let token_reset_a = [1u8; 16];
+            tx.execute(
+                "INSERT INTO main.plc_attempt(id,token,route,generation,sequence,kind,run_id,association,intent)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+                params![
+                    1i64,
+                    token_reset_a,
+                    reset_a.endpoint.route(),
+                    reset_a.trigger.id.generation.to_be_bytes(),
+                    reset_a.trigger.id.sequence.to_be_bytes(),
+                    reset_a.kind as i64,
+                    reset_a.run_id,
+                    witness_reset_a.association,
+                    witness_reset_a.action,
+                ],
+            )
+            .unwrap();
+            tx.execute(
+                "INSERT INTO main.plc_receipt(token,kind,evidence) VALUES(?1,1,?2)",
+                params![token_reset_a, reset_a.expected_readback_sha256],
+            )
+            .unwrap();
+
+            let result_a = intent(EffectKind::ResultCommit);
+            let witness_result_a = result_a.witness().unwrap();
+            let token_result_a = [2u8; 16];
+            tx.execute(
+                "INSERT INTO main.plc_attempt(id,token,route,generation,sequence,kind,run_id,association,intent)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+                params![
+                    2i64,
+                    token_result_a,
+                    result_a.endpoint.route(),
+                    result_a.trigger.id.generation.to_be_bytes(),
+                    result_a.trigger.id.sequence.to_be_bytes(),
+                    result_a.kind as i64,
+                    result_a.run_id,
+                    witness_result_a.association,
+                    witness_result_a.action,
+                ],
+            )
+            .unwrap();
+
+            tx.commit().unwrap();
+        }
+
+        // Open upgrades legacy journal cleanly without tripping plc_attempt_no_route_bypass or FK checks
+        let mut journal = PlcEffectJournal::open(dir.path()).unwrap();
+        let fk_enabled: i64 = journal
+            .conn
+            .query_row("PRAGMA main.foreign_keys", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(fk_enabled, 1);
+        assert!(!journal
+            .conn
+            .prepare("PRAGMA main.foreign_key_check")
+            .unwrap()
+            .exists([])
+            .unwrap());
+        check_schema(&journal.conn).unwrap();
+
+        // Confirmed reset + unresolved result on Route A are both preserved; Route A remains blocked!
+        assert_eq!(
+            journal.inspect(&intent(EffectKind::Reset)).unwrap(),
+            Some(AttemptStatus {
+                token: [1u8; 16],
+                observation: WriteObservation::ConfirmedReadback(
+                    intent(EffectKind::Reset).expected_readback_sha256
+                ),
+            })
+        );
+        let unresolved_a = journal
+            .inspect_unresolved(intent(EffectKind::ResultCommit).endpoint)
+            .unwrap()
+            .unwrap();
+        assert_eq!(unresolved_a.token, [2u8; 16]);
+
+        let mut blocked_same_route = intent(EffectKind::Reset);
+        blocked_same_route.trigger.id.sequence -= 1;
+        blocked_same_route.run_id = "PLC-SN-8899_20261203_083015_A3F9K2".to_string();
+        assert_eq!(
+            journal.claim(blocked_same_route).unwrap_err(),
+            JournalError::UnresolvedOnRoute
+        );
+
+        // Another route accepts readable run_ids (`24..=71` bytes) and persists receipts cleanly!
+        let mut readable = intent(EffectKind::Reset);
+        readable.endpoint.db = 9;
+        readable.run_id = "PLC-SN-8899_20261203_083015_A3F9K2".to_string();
+        let claim = new_claim(journal.claim(readable).unwrap());
+        let completed = claim.handoff(|i| WriteObservation::ConfirmedReadback(i.expected_readback_sha256));
+        assert_eq!(
+            journal.record(&completed).unwrap().observation,
+            WriteObservation::ConfirmedReadback([57; 32])
+        );
+        drop(journal);
+
+        // Reopen passes byte-for-byte check_schema directly on the already-upgraded journal
+        let reopened = PlcEffectJournal::open(dir.path()).unwrap();
+        check_schema(&reopened.conn).unwrap();
+    }
+
+    #[test]
+    fn corrupt_non_legacy_schema_fails_closed_and_restores_foreign_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE_NAME);
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .unwrap();
+        {
+            let conn = connect(&path).unwrap();
+            conn.execute_batch("CREATE TABLE bogus (id INTEGER PRIMARY KEY)")
+                .unwrap();
+        }
+        assert_eq!(
+            PlcEffectJournal::open(dir.path()).err(),
+            Some(JournalError::InvalidJournal)
+        );
     }
 }

@@ -30,8 +30,11 @@ use windows_sys::Win32::Storage::FileSystem::{
 use zip::{write::SimpleFileOptions, CompressionMethod, ZipArchive, ZipWriter};
 
 use crate::develop_excel_export::{build_excel_workbook, parse_utc_timestamp, validate_xlsx_bytes, ExcelRecordRow};
+use crate::develop_run_audio_export::{
+    build_export_base_slug, valid_two_level_audio_path, ExportSlugAllocator,
+};
 use crate::develop_run_history::schema_version;
-use crate::develop_run_judgment::{develop_uuid, read_saved_result};
+use crate::develop_run_judgment::{develop_run_id, develop_uuid, read_saved_result};
 
 type Result<T> = std::result::Result<T, (&'static str, String)>;
 
@@ -89,7 +92,7 @@ pub(crate) fn validate_run_ids(run_ids: &[String]) -> Result<()> {
     }
     let mut seen = HashSet::with_capacity(run_ids.len());
     for (index, run_id) in run_ids.iter().enumerate() {
-        if !develop_uuid(run_id) {
+        if !develop_run_id(run_id) {
             return Err(invalid(&format!("第 {} 条记录的运行编号无效", index + 1)));
         }
         if !seen.insert(run_id.as_str()) {
@@ -186,6 +189,7 @@ struct PackagedAudio {
     selected: bool,
     status: &'static str,
     reason: Option<String>,
+    directory: Option<String>,
     sample_rate_hz: Option<u32>,
     frame_count: Option<u64>,
     channels: Vec<PackagedAudioChannel>,
@@ -257,6 +261,7 @@ pub(crate) fn export_authorized<T>(
     let mut packaged_records = Vec::with_capacity(records.len());
     let mut attachment_members: Vec<ZipMember> = Vec::new();
     let mut staged_audio_seq = 0usize;
+    let mut slug_allocator = ExportSlugAllocator::new();
 
     for (idx, primary) in records.into_iter().enumerate() {
         check_cancel(&cancelled)?;
@@ -268,7 +273,7 @@ pub(crate) fn export_authorized<T>(
             match prepare_audio_channels(
                 &primary,
                 rows,
-                &directory,
+                &mut slug_allocator,
                 staging.path(),
                 &mut staged_audio_seq,
                 &cancelled,
@@ -292,6 +297,7 @@ pub(crate) fn export_authorized<T>(
                         selected: true,
                         status: "skipped",
                         reason: Some(clean_reason),
+                        directory: None,
                         sample_rate_hz: None,
                         frame_count: None,
                         channels: Vec::new(),
@@ -303,6 +309,7 @@ pub(crate) fn export_authorized<T>(
                 selected: false,
                 status: "not_selected",
                 reason: None,
+                directory: None,
                 sample_rate_hz: None,
                 frame_count: None,
                 channels: Vec::new(),
@@ -446,6 +453,14 @@ pub(crate) fn export_authorized<T>(
             if let Some(children) = by_prefix.remove(&record.directory) {
                 members.extend(children);
             }
+            if let Some(audio_dir) = record.audio.directory.as_deref() {
+                if let Some(children) = by_prefix.remove(audio_dir) {
+                    members.extend(children);
+                }
+            }
+        }
+        if !by_prefix.is_empty() {
+            return Err(("RUN_DATA_EXPORT_FAILED", "导出包存在未归属附件成员".into()));
         }
 
         let expected_names: BTreeSet<String> = members.iter().map(|m| m.name.clone()).collect();
@@ -701,7 +716,7 @@ struct RawPrimaryRow {
 }
 
 fn validate_primary(raw: RawPrimaryRow, selection_index: usize) -> std::result::Result<PrimaryRow, String> {
-    if !develop_uuid(&raw.run_id) {
+    if !develop_run_id(&raw.run_id) {
         return Err("run ID is invalid".into());
     }
     let accepted_at = raw.accepted_at.ok_or("accepted timestamp is missing")?;
@@ -898,7 +913,7 @@ enum CancelledOrError {
 fn prepare_audio_channels(
     primary: &PrimaryRow,
     audio_rows: &[AudioRow],
-    directory: &str,
+    slug_allocator: &mut ExportSlugAllocator,
     staging_dir: &Path,
     staged_seq: &mut usize,
     cancelled: &impl Fn() -> bool,
@@ -1008,6 +1023,16 @@ fn prepare_audio_channels(
     let width = usize::from(layout.info.bytes_per_sample);
     let channels_usize = usize::from(layout.info.channels);
     let frame_width = channels_usize * width;
+    let base_slug = build_export_base_slug(
+        &primary.run_id,
+        &primary.sn,
+        &primary.accepted_at,
+        primary.judgment.as_deref(),
+        primary.fault_type.as_deref(),
+    )
+    .map_err(skip)?;
+    let export_slug = slug_allocator.allocate(base_slug);
+    let audio_directory = format!("audio/{export_slug}");
 
     let mut staged_paths = Vec::with_capacity(channels_usize);
     let mut writers = Vec::with_capacity(channels_usize);
@@ -1023,7 +1048,10 @@ fn prepare_audio_channels(
         packaged_channels.push(PackagedAudioChannel {
             position: pos_idx + 1,
             source_channel,
-            path: format!("{directory}/audio/CH{}.wav", u32::from(source_channel) + 1),
+            path: format!(
+                "{audio_directory}/{export_slug}_CH{}.wav",
+                u32::from(source_channel) + 1
+            ),
         });
     }
 
@@ -1113,6 +1141,7 @@ fn prepare_audio_channels(
             selected: true,
             status: "exported",
             reason: None,
+            directory: Some(audio_directory),
             sample_rate_hz: Some(layout.info.sample_rate),
             frame_count: Some(layout.info.frames),
             channels: packaged_channels,
@@ -1580,6 +1609,9 @@ pub(crate) fn verify_declared_closure(
                 let p = ch["path"]
                     .as_str()
                     .ok_or_else(|| ("RUN_DATA_EXPORT_FAILED", "音频通道路径无效".into()))?;
+                if !valid_two_level_audio_path(p) {
+                    return Err(("RUN_DATA_EXPORT_FAILED", "音频通道层级路径无效".into()));
+                }
                 if !declared.insert(p.to_owned()) {
                     return Err(("RUN_DATA_EXPORT_FAILED", "音频通道路径重复".into()));
                 }
@@ -1595,6 +1627,13 @@ pub(crate) fn verify_declared_closure(
         return Err((
             "RUN_DATA_EXPORT_FAILED",
             "导出 ZIP 成员集合与清单声明不一致".into(),
+        ));
+    }
+    let upper_members: BTreeSet<String> = actual_members.iter().map(|m| m.to_uppercase()).collect();
+    if upper_members.len() != actual_members.len() {
+        return Err((
+            "RUN_DATA_EXPORT_FAILED",
+            "导出 ZIP 存在大小写冲突成员路径".into(),
         ));
     }
     Ok(())
@@ -1647,12 +1686,13 @@ fn verify_written_zip(
     file.seek(SeekFrom::Start(0)).map_err(failure)?;
     let mut archive = ZipArchive::new(file).map_err(failure)?;
     let mut actual_names = BTreeSet::new();
+    let mut actual_upper = HashSet::with_capacity(expected_names.len());
     let mut buf = vec![0u8; STREAM_CHUNK];
     for idx in 0..archive.len() {
         check_cancel(cancelled)?;
         let mut entry = archive.by_index(idx).map_err(failure)?;
         let name = entry.name().to_owned();
-        if !actual_names.insert(name.clone()) {
+        if !actual_names.insert(name.clone()) || !actual_upper.insert(name.to_uppercase()) {
             return Err(("RUN_DATA_EXPORT_FAILED", format!("ZIP 包含重复成员：{name}")));
         }
         if name == ROOT_MANIFEST {
@@ -2252,7 +2292,8 @@ mod tests {
             include_excel:false, include_audio:true, include_database:false, include_current_csv:false,
         }, &output, || false, || Ok(())).unwrap();
         let mut zip = ZipArchive::new(File::open(output).unwrap()).unwrap();
-        let path = zip.file_names().find(|name| name.ends_with("/CH3.wav")).unwrap().to_owned();
+        let slug = "SN-CAP-2_20261122_100001_784102_轴承异响";
+        let path = format!("audio/{slug}/{slug}_CH3.wav");
         let mut wav = Vec::new();
         zip.by_name(&path).unwrap().read_to_end(&mut wav).unwrap();
         assert_eq!(&wav[38..42], b"fact");
@@ -2305,13 +2346,21 @@ mod tests {
         assert_eq!(manifest["artifacts"]["excel"], "检测记录.xlsx");
         assert_eq!(manifest["artifacts"]["database"], "copy_data.sqlite3");
 
+        let slug2 = "SN-CAP-2_20261122_100001_784102_轴承异响";
+        let slug1 = "SN-IMPORT-1_20261122_090001_784101_OK";
         let mut rec1_str = String::new();
         zip.by_name("records/000001_SN-CAP-2/manifest.json").unwrap().read_to_string(&mut rec1_str).unwrap();
         let rec1: Value = serde_json::from_str(&rec1_str).unwrap();
         assert_eq!(rec1["ai"]["score"], 0.15);
         assert_eq!(rec1["ai"]["label"], "异响标签");
-        assert_eq!(rec1["audio"]["channels"][0]["path"], "records/000001_SN-CAP-2/audio/CH3.wav");
-        assert_eq!(rec1["audio"]["channels"][1]["path"], "records/000001_SN-CAP-2/audio/CH1.wav");
+        assert_eq!(rec1["audio"]["channels"][0]["path"], format!("audio/{slug2}/{slug2}_CH3.wav"));
+        assert_eq!(rec1["audio"]["channels"][1]["path"], format!("audio/{slug2}/{slug2}_CH1.wav"));
+
+        let mut rec2_str = String::new();
+        zip.by_name("records/000002_SN-IMPORT-1/manifest.json").unwrap().read_to_string(&mut rec2_str).unwrap();
+        let rec2: Value = serde_json::from_str(&rec2_str).unwrap();
+        assert_eq!(rec2["audio"]["channels"][0]["path"], format!("audio/{slug1}/{slug1}_CH1.wav"));
+        assert_eq!(rec2["audio"]["channels"][1]["path"], format!("audio/{slug1}/{slug1}_CH2.wav"));
 
         let mut curr_str = String::new();
         zip.by_name("records/000001_SN-CAP-2/current.csv").unwrap().read_to_string(&mut curr_str).unwrap();
@@ -2334,5 +2383,161 @@ mod tests {
         ).unwrap();
         assert_eq!(xlsx_receipt.output_kind, "xlsx");
         validate_xlsx_bytes(&fs::read(&target_xlsx).unwrap(), 3).unwrap();
+    }
+
+    #[test]
+    fn data_export_handles_readable_ids_reserved_names_and_case_insensitive_slug_dedup() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        fs::create_dir_all(data_dir.join("run_audio")).unwrap();
+        let db_path = data_dir.join("run_v2.db");
+        let conn = create_run_db(&db_path);
+
+        let wav = data_dir.join("run_audio").join("stereo.wav");
+        write_float32_stereo_wav(&wav, 48000, 32);
+        let wav_len = fs::metadata(&wav).unwrap().len() as i64;
+        let wav_path_str = wav.to_string_lossy().into_owned();
+
+        let cases = [
+            (
+                "sn-dup_20261203_083015_A3F9K2",
+                "12345678-1234-4321-8234-123456785001",
+                "sn-dup",
+                "2026-12-03T00:30:17.000000Z",
+                "PASS",
+                "AUTOMATIC",
+                None::<&str>,
+                None::<i64>,
+            ),
+            (
+                "SN-DUP_20261203_083015_A3F9K2",
+                "12345678-1234-4321-8234-123456785002",
+                "SN-DUP",
+                "2026-12-03T00:30:16.000000Z",
+                "PASS",
+                "AUTOMATIC",
+                None,
+                None,
+            ),
+            (
+                "NOSN_20261203_083015_B4G8M1",
+                "12345678-1234-4321-8234-123456785003",
+                "CON",
+                "2026-12-03T00:30:15.000000Z",
+                "FAIL",
+                "MANUAL",
+                Some("轴伤音"),
+                Some(1),
+            ),
+        ];
+
+        let mut run_ids = Vec::new();
+        for (run_id, audio_id, sn, accepted_at, judgment, source, fault, rev) in cases {
+            let snap = json!({
+                "schema": "analysis-input/v1",
+                "workorder": {"sn": sn, "model": "M-1"},
+                "channel_mapping": {"schema": "audio-channel-map/v1", "channel_order": [0, 1]}
+            });
+            conn.execute(
+                "INSERT INTO run VALUES (?1,'CAPTURED','MANUAL',1,1,?2,NULL,'SUCCEEDED',?3,?4,?5,1,?6,?7,'COMPLETED',NULL,?7,?7,?7)",
+                params![run_id, snap.to_string(), judgment, source, fault, rev, accepted_at],
+            ).unwrap();
+            conn.execute(
+                "INSERT INTO audio VALUES (?1,?2,'CAPTURED_AUDIO','WAV_IEEE_FLOAT',48000,2,32,1,?3,?4,?5,?4)",
+                params![audio_id, run_id, wav_len, accepted_at, wav_path_str],
+            ).unwrap();
+            run_ids.push(run_id.to_owned());
+        }
+        drop(conn);
+
+        let target_zip = dir.path().join("dedup-data.zip");
+        let (receipt, ()) = export_authorized(
+            &db_path,
+            &run_ids,
+            RunDataExportOptions {
+                include_excel: true,
+                include_audio: true,
+                include_database: false,
+                include_current_csv: false,
+            },
+            &target_zip,
+            || false,
+            || Ok(()),
+        )
+        .unwrap();
+        assert_eq!(receipt.counts.audio_files_emitted, 6);
+
+        let mut zip = ZipArchive::new(File::open(&target_zip).unwrap()).unwrap();
+        let expected_slugs = [
+            "sn-dup_20261203_083015_A3F9K2_OK",
+            "SN-DUP_20261203_083015_A3F9K2_OK_2",
+            "DEV_CON_20261203_083015_B4G8M1_轴伤音",
+        ];
+        for slug in expected_slugs {
+            for ch in [1, 2] {
+                let member = format!("audio/{slug}/{slug}_CH{ch}.wav");
+                assert!(zip.by_name(&member).is_ok(), "missing {member}");
+            }
+        }
+    }
+
+    #[test]
+    fn verify_declared_closure_rejects_legacy_audio_paths_and_case_collisions() {
+        let root = serde_json::to_vec(&json!({
+            "schema": "jingcheng-run-export-package/v2",
+            "artifacts": {"excel": null, "database": null},
+            "records": [
+                {"sequence": 1, "run_id": RUN1, "directory": "records/000001_a", "manifest": "records/000001_a/manifest.json"},
+                {"sequence": 2, "run_id": RUN2, "directory": "records/000002_b", "manifest": "records/000002_b/manifest.json"}
+            ]
+        })).unwrap();
+
+        let legacy_rec1 = serde_json::to_vec(&json!({
+            "schema": "jingcheng-run-export-record/v2",
+            "run": {"run_id": RUN1},
+            "audio": {"channels": [{"position": 1, "source_channel": 0, "path": "records/000001_a/audio/CH1.wav"}]},
+            "current": {"path": null}
+        })).unwrap();
+        let rec2_ok = serde_json::to_vec(&json!({
+            "schema": "jingcheng-run-export-record/v2",
+            "run": {"run_id": RUN2},
+            "audio": {"channels": [{"position": 1, "source_channel": 0, "path": "audio/slug2_OK/slug2_OK_CH1.wav"}]},
+            "current": {"path": null}
+        })).unwrap();
+        let mut manifests = HashMap::from([
+            ("records/000001_a/manifest.json".to_owned(), legacy_rec1),
+            ("records/000002_b/manifest.json".to_owned(), rec2_ok),
+        ]);
+        let members = BTreeSet::from([
+            "export_manifest.json".to_owned(),
+            "records/000001_a/manifest.json".to_owned(),
+            "records/000002_b/manifest.json".to_owned(),
+            "records/000001_a/audio/CH1.wav".to_owned(),
+            "audio/slug2_OK/slug2_OK_CH1.wav".to_owned(),
+        ]);
+        assert!(verify_declared_closure(&root, &manifests, &members).is_err());
+
+        let case_a = serde_json::to_vec(&json!({
+            "schema": "jingcheng-run-export-record/v2",
+            "run": {"run_id": RUN1},
+            "audio": {"channels": [{"position": 1, "source_channel": 0, "path": "audio/slug_ok/slug_ok_CH1.wav"}]},
+            "current": {"path": null}
+        })).unwrap();
+        let case_b = serde_json::to_vec(&json!({
+            "schema": "jingcheng-run-export-record/v2",
+            "run": {"run_id": RUN2},
+            "audio": {"channels": [{"position": 1, "source_channel": 0, "path": "audio/SLUG_OK/SLUG_OK_CH1.wav"}]},
+            "current": {"path": null}
+        })).unwrap();
+        manifests.insert("records/000001_a/manifest.json".to_owned(), case_a);
+        manifests.insert("records/000002_b/manifest.json".to_owned(), case_b);
+        let case_members = BTreeSet::from([
+            "export_manifest.json".to_owned(),
+            "records/000001_a/manifest.json".to_owned(),
+            "records/000002_b/manifest.json".to_owned(),
+            "audio/slug_ok/slug_ok_CH1.wav".to_owned(),
+            "audio/SLUG_OK/SLUG_OK_CH1.wav".to_owned(),
+        ]);
+        assert!(verify_declared_closure(&root, &manifests, &case_members).is_err());
     }
 }

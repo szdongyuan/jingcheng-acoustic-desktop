@@ -37,6 +37,7 @@ type HistoryEntry = {
   steadySegment?: ChannelSteadySegmentAnalysis;
   steadySegmentChannelLabel: string | null;
   steadySegmentFailures: { channelLabel: string; reason: string | null }[];
+  steadySegmentRowFailed: boolean;
 };
 type HistoryPage = { available: boolean; reason: string | null; entries: HistoryEntry[]; next: Cursor | null };
 type ManualTarget = {
@@ -60,8 +61,8 @@ function errorCode(failure: unknown): string | null {
   const code = (failure as { code?: unknown }).code;
   return typeof code === 'string' && code.length > 0 ? code : null;
 }
-const metrics = [
-  ['spl', '峰值声压级'], ['loudness', '峰值响度'], ['stft_score', '频谱得分'], ['ai', 'AI 分析'],
+const acousticAverageMetrics = [
+  ['spl_average', '声压级'], ['loudness_average', '响度'],
 ] as const;
 
 function historyChannelLabel(raw: unknown) {
@@ -74,11 +75,20 @@ function readSummary(raw: unknown) {
   const data = dictionary(raw);
   const steadySegment = parseSteadySegment(data?.steady_segment);
   if (steadySegment === null) throw new Error('运行历史平稳段结果无效。');
+  let steadySegmentRowFailed = false;
+  const legacyRowFailures: HistoryEntry['steadySegmentFailures'] = [];
   const rows = data?.rows;
-  if (Array.isArray(rows) && rows.length <= 6) {
+  if (Array.isArray(rows) && rows.length <= 32) {
     for (const value of rows) {
       const row = dictionary(value);
       if (row && typeof row.item_key === 'string') {
+        if (row.item_key === 'steady_segment' && /^(NG|FAIL)$/i.test(text(row.status)?.trim() ?? '')) {
+          steadySegmentRowFailed = true;
+          const channelLabel = historyChannelLabel(row.channel_label);
+          if (channelLabel && !legacyRowFailures.some(item => item.channelLabel === channelLabel)) {
+            legacyRowFailures.push({ channelLabel, reason: text(row.detail)?.trim() || null });
+          }
+        }
         summary.set(row.item_key, { ...row, constrained: typeof row.constrained === 'boolean' ? row.constrained : undefined });
       }
     }
@@ -92,11 +102,14 @@ function readSummary(raw: unknown) {
         steadySegmentFailures.push({ channelLabel, reason: text(failure?.reason)?.trim() || null });
       }
     }
+  } else {
+    steadySegmentFailures.push(...legacyRowFailures);
   }
-  // Older summaries already labeled the primary lane on the STFT row.
+  // Older summaries already labeled the primary lane on the STFT or SPL average row.
   const steadySegmentChannelLabel = historyChannelLabel(data?.steady_segment_channel_label)
-    ?? (steadySegment ? historyChannelLabel(summary.get('stft_score')?.channel_label) : null);
-  return { summary, steadySegment, steadySegmentChannelLabel, steadySegmentFailures };
+    ?? (steadySegment ? (historyChannelLabel(summary.get('stft_score')?.channel_label)
+      ?? historyChannelLabel(summary.get('spl_average')?.channel_label)) : null);
+  return { summary, steadySegment, steadySegmentChannelLabel, steadySegmentFailures, steadySegmentRowFailed };
 }
 
 function measurement(value: unknown): string | null {
@@ -114,13 +127,51 @@ function currentMeasurement(row: Record<string, unknown> | undefined) {
   return current && !/^CH\d+$/i.test(current) ? current : '-';
 }
 
-function metricResult(row: Record<string, unknown> | undefined, ai: boolean) {
-  const result = text(row?.result_display)?.trim() || text(row?.status)?.trim() || '-';
-  if (result.toUpperCase() === 'PASS') return '通过';
-  if (result.toUpperCase() === 'FAIL') return '不通过';
-  if (!ai && result.includes('不通过')) return '不通过';
-  if (!ai && result.includes('通过')) return '通过';
-  return result;
+function cardHeaderText(configLabel: string, sn: string | null | undefined, torque?: number | null) {
+  const trimmedSn = sn?.trim();
+  return `${configLabel} · ${trimmedSn || '—'}${torque != null ? ` · ${torque.toFixed(2)} N·m` : ''}`;
+}
+
+function compactAcousticVerdict(
+  row: HistorySummaryRow | undefined, hasReal: boolean, separate: boolean,
+): { verdict: string; tone?: 'pass' | 'fail' } {
+  if (!row) return { verdict: '-' };
+  const raw = text(row.result_display)?.trim() || text(row.status)?.trim() || '';
+  const upper = raw.toUpperCase();
+  if (upper === 'NG' || upper === 'FAIL' || raw.includes('不通过') || raw.includes('不合格')) {
+    return { verdict: 'NG', tone: 'fail' };
+  }
+  if (!raw || raw === '-' || raw === '--' || upper === 'UNAVAILABLE' || upper === 'NO_RESULT' || raw === '无结果') {
+    return { verdict: '-' };
+  }
+  if (row.constrained === false || (separate && row.constrained !== true)) {
+    return { verdict: hasReal ? '正常' : '-' };
+  }
+  if (raw === '正常') return { verdict: '正常', tone: 'pass' };
+  if (upper === 'OK' || upper === 'PASS' || raw.includes('通过') || raw.includes('合格')) {
+    return hasReal || row.constrained === true ? { verdict: 'OK', tone: 'pass' } : { verdict: '-' };
+  }
+  return { verdict: '-' };
+}
+
+function compactAiVerdict(row: HistorySummaryRow | undefined, hasReal: boolean): { verdict: string; tone?: 'pass' | 'fail' } {
+  if (!row) return { verdict: '-' };
+  const explicitResult = text(row.result_display)?.trim();
+  const raw = explicitResult || text(row.status)?.trim() || '';
+  const upper = raw.toUpperCase();
+  if (!raw || raw === '-' || raw === '--' || upper === 'UNAVAILABLE' || upper === 'NO_RESULT' || raw === '无结果') {
+    return { verdict: '-' };
+  }
+  if (row.constrained === false && !hasReal && !explicitResult) {
+    return { verdict: '-' };
+  }
+  if (upper === 'NG' || upper === 'FAIL' || raw.includes('不通过') || raw.includes('不合格')) {
+    return { verdict: 'NG', tone: 'fail' };
+  }
+  if (upper === 'OK' || upper === 'PASS' || raw.includes('通过') || raw.includes('合格')) {
+    return { verdict: 'OK', tone: 'pass' };
+  }
+  return { verdict: raw };
 }
 
 const unavailableMetric = {
@@ -139,25 +190,19 @@ function LiveMeasurements({ metrics }: { metrics?: LiveMetrics | null }) {
   </dl>;
 }
 
-function workorderText(sn: string | null | undefined, model: string | null | undefined, torque?: number | null) {
-  return `SN：${sn || '—'}${model ? ` · 型号：${model}` : ''}${torque != null ? ` · 扭矩：${torque.toFixed(2)} N·m` : ''}`;
-}
-
-export function LiveRunStatusPanel({ run }: { run: LiveRun }) {
+export function LiveRunStatusPanel({ run, configName }: { run: LiveRun; configName?: string }) {
   return <section className="panel legacy-card develop-live-status">
     <div className="panel-heading"><h2>实时运行状态</h2><span className="status-badge" role="status">{run.label}</span></div>
-    <p>{workorderText(run.workorder?.sn, run.workorder?.model, run.torque)}</p>
+    <p><strong className="develop-run-config">{cardHeaderText(configName || `ID ${run.configId}`, run.workorder?.sn, run.torque)}</strong></p>
     <LiveMeasurements metrics={run.lastLiveMetrics} />
   </section>;
 }
 
 function HistoryMeasurements({ entry }: { entry: HistoryEntry }) {
   if (entry.state === 'ACTIVE') return <div className="develop-run-measurements"><LiveMeasurements /></div>;
-  const { steadySegment: steady, steadySegmentChannelLabel, steadySegmentFailures } = entry;
+  const { steadySegment: steady, steadySegmentChannelLabel, steadySegmentFailures, steadySegmentRowFailed } = entry;
   const primaryFailed = steady?.status === 'failed';
   const primaryFailedChannel = primaryFailed ? steadySegmentChannelLabel : null;
-  const failedChannels = new Set(steadySegmentFailures.map(failure => failure.channelLabel));
-  if (primaryFailedChannel) failedChannels.add(primaryFailedChannel);
   const separate = steady?.status === 'ok' && steady.aggregation_mode === 'separate_segments';
   const reasons = steadySegmentFailures.filter(failure => failure.channelLabel !== primaryFailedChannel)
     .map(({ channelLabel, reason }) => `${channelLabel}：${reason ?? '未保存分段失败原因'}`);
@@ -166,51 +211,59 @@ function HistoryMeasurements({ entry }: { entry: HistoryEntry }) {
       ?? '未保存分段失败原因';
     reasons.unshift(primaryFailedChannel ? `${primaryFailedChannel}：${reason}` : reason);
   }
-  const failed = reasons.length > 0;
-  const showSegments = steady?.status === 'ok' || failed;
-  function acousticReading(row: HistorySummaryRow | undefined) {
-    const display = measurement(row?.actual_display);
-    const actual = measurement(row?.actual_value);
-    const real = [display, actual].find(value => value && value !== '-' && value !== '--');
-    const channel = historyChannelLabel(row?.channel_label);
-    const failed = (channel !== null && failedChannels.has(channel)) || (!real && (primaryFailed || failedChannels.size > 0));
-    return { failed, real, display: real ?? display ?? actual };
-  }
-  const splAverage = acousticReading(entry.summary.get('spl_average'));
-  const loudnessAverage = acousticReading(entry.summary.get('loudness_average'));
+  const anyAcousticSteadyFailed = primaryFailed || steadySegmentFailures.length > 0 || steadySegmentRowFailed;
+  const failureTitle = anyAcousticSteadyFailed && reasons.length > 0 ? reasons.join('\n') : undefined;
+  const aiRow = entry.summary.get('ai');
+  const aiReal = [measurement(aiRow?.actual_display), measurement(aiRow?.actual_value)].find(value => value && value !== '-' && value !== '--');
+  const aiVerdict = compactAiVerdict(aiRow, Boolean(aiReal));
+
   return <div className="develop-run-measurements">
-    <dl className="develop-run-averages">
-      <div><dt>平均声压级</dt><dd className={splAverage.failed ? 'steady-average-failed' : undefined}>{splAverage.failed ? '--' : splAverage.real ?? '--'}</dd></div>
-      <div><dt>平均响度</dt><dd className={loudnessAverage.failed ? 'steady-average-failed' : undefined}>{loudnessAverage.failed ? '--' : loudnessAverage.real ?? '--'}</dd></div>
-    </dl>
     <table className="develop-run-summary" aria-label="检测结果明细">
       <thead><tr><th scope="col">项目</th><th scope="col">实测值</th><th scope="col">电流</th><th scope="col">结果</th></tr></thead>
-      <tbody>{metrics.map(([key, label]) => {
+      <tbody>{acousticAverageMetrics.map(([key, label]) => {
         const row = entry.summary.get(key);
-        const acoustic = key === 'spl' || key === 'loudness' ? acousticReading(row) : null;
-        const savedStatus = text(row?.status)?.toUpperCase();
-        const reportOnly = separate && acoustic && !acoustic.failed && (row?.constrained === false
-          || (row?.constrained === undefined && !['NG', 'FAIL'].includes(savedStatus ?? '')));
-        const status = acoustic?.failed ? 'NG' : reportOnly ? undefined : savedStatus;
-        const result = reportOnly ? '见分段判定' : acoustic && (status === 'NG' || status === 'FAIL') ? '不通过'
-          : acoustic && status === 'OK' && row?.constrained === true ? '通过' : metricResult(row, key === 'ai');
-        const tone = status === 'PASS' || status === 'OK' ? 'pass' : status === 'FAIL' || status === 'NG' || status === 'NO_RESULT' ? 'fail' : undefined;
-        const display = acoustic ? (acoustic.failed ? '--' : acoustic.display) : measurement(row?.actual_display) ?? measurement(row?.actual_value);
+        if (anyAcousticSteadyFailed) {
+          return <tr key={key}><th scope="row">{label}</th>
+            <td title={failureTitle}>{key === 'spl_average' ? '分段不通过' : '--'}</td>
+            <td>{currentMeasurement(row)}</td><td className="fail">NG</td>
+          </tr>;
+        }
+        const display = measurement(row?.actual_display);
+        const rawActual = typeof row?.actual_value === 'number' && Number.isFinite(row.actual_value)
+          ? `${row.actual_value.toFixed(2)}${key === 'spl_average' ? ' dB SPL' : ''}`
+          : measurement(row?.actual_value);
+        const real = [display, rawActual].find(value => value && value !== '-' && value !== '--');
+        const { verdict, tone } = compactAcousticVerdict(row, Boolean(real), separate);
         return <tr key={key}><th scope="row">{label}</th>
-          <td>{display ?? '-'}</td>
-          <td>{currentMeasurement(row)}</td><td className={tone}>{result}</td>
+          <td>{real ?? '--'}</td>
+          <td>{currentMeasurement(row)}</td><td className={tone}>{verdict}</td>
         </tr>;
-      })}{showSegments && ([3, 4] as const).map(index => {
-        const segment = steady?.[`segment${index}`];
-        const readings = failed || !segment ? [] : [
+      })}<tr key="ai"><th scope="row">AI 分析</th>
+        <td>{aiReal ?? '-'}</td>
+        <td>{currentMeasurement(aiRow)}</td><td className={aiVerdict.tone}>{aiVerdict.verdict}</td>
+      </tr>{([3, 4] as const).map(index => {
+        if (anyAcousticSteadyFailed) {
+          return <tr key={`segment${index}`}><th scope="row">第{index}段</th>
+            <td title={failureTitle}>--</td>
+            <td>-</td><td className="fail">NG</td>
+          </tr>;
+        }
+        const segment = steady?.status === 'ok' ? steady[`segment${index}`] : null;
+        if (!segment) {
+          return <tr key={`segment${index}`}><th scope="row">第{index}段</th>
+            <td>--</td>
+            <td>-</td><td>-</td>
+          </tr>;
+        }
+        const readings = [
           segment.spl_leq_db !== null ? `${segment.spl_leq_db.toFixed(1)} dB` : null,
           segment.loudness_average !== null ? `${segment.loudness_average.toFixed(2)} ${segment.loudness_unit}` : null,
         ].filter(value => value !== null);
-        const passes = segment ? [segment.spl_pass, segment.spl_average_pass, segment.loudness_pass, segment.loudness_average_pass] : [];
-        const verdict = failed ? '分段失败' : !separate ? '正常' : passes.includes(false) ? '不通过' : passes.includes(true) ? '通过' : '未判定';
-        const tone = failed || verdict === '不通过' ? 'fail' : verdict === '未判定' ? undefined : 'pass';
+        const passes = [segment.spl_pass, segment.spl_average_pass, segment.loudness_pass, segment.loudness_average_pass];
+        const verdict = !separate ? '正常' : passes.includes(false) ? 'NG' : passes.includes(true) ? 'OK' : '正常';
+        const tone = verdict === 'NG' ? 'fail' : 'pass';
         return <tr key={`segment${index}`}><th scope="row">第{index}段</th>
-          <td title={failed ? reasons.join('\n') : undefined}>{readings.length ? readings.join(' / ') : '--'}</td>
+          <td>{readings.length ? readings.join(' / ') : '--'}</td>
           <td>-</td><td className={tone}>{verdict}</td>
         </tr>;
       })}</tbody>
@@ -502,7 +555,7 @@ export function DevelopRunHistory({ configIds, configNames, supported, available
     return !entry || entry.state === 'ACTIVE';
   }) : [];
   const visibleLiveIds = new Set(visibleLive.map(run => run.runId));
-  const selectedLiveRun = followLatest ? visibleLive[0]?.runId : pinnedLiveRunId;
+  const selectedLiveRun = followLatest ? visibleLive[0]?.captureId : pinnedLiveRunId;
   const selectedEntry = selectedLiveRun ? null : entriesByRunId.get(selectedRun ?? '') ?? null;
   const historyObservation = useRef({ activityRevision, onHistorySettled });
   historyObservation.current = { activityRevision, onHistorySettled };
@@ -764,13 +817,13 @@ export function DevelopRunHistory({ configIds, configNames, supported, available
     setFollowLatest(liveRunActive || visibleLive.length ? false : page?.entries[0]?.runId === runId);
     applySelection(runId);
   }
-  function selectLiveRun(runId: string) {
+  function selectLiveRun(captureId: string) {
     if (writeInFlight.current) return;
-    const head = runId === visibleLive[0]?.runId;
+    const head = captureId === visibleLive[0]?.captureId;
     invalidateTarget();
     setSelectedRun(null);
     setFollowLatest(head);
-    onSelectPendingRun?.(runId, head);
+    onSelectPendingRun?.(captureId, head);
   }
   function toggleFollowLatest() {
     if (writeInFlight.current || submitting) return;
@@ -886,13 +939,16 @@ export function DevelopRunHistory({ configIds, configNames, supported, available
         {(visibleLive.length > 0 || page?.available) && <div className="develop-run-list" ref={list} data-busy={busy ? 'true' : 'false'}>
           {visibleLive.map(run => {
             const entry = entriesByRunId.get(run.runId);
-            const selected = selectedLiveRun === run.runId;
-            return <article className={`develop-run-card active${selected ? ' selected' : ''}`} key={run.runId}
-              onClick={event => { if ((event.target as Element).closest?.('.develop-run-measurements')) selectLiveRun(run.runId); }}>
+            const selected = selectedLiveRun === run.captureId || selectedLiveRun === run.runId;
+            return <article className={`develop-run-card active${selected ? ' selected' : ''}`} key={run.captureId}
+              onClick={event => { if ((event.target as Element).closest?.('.develop-run-measurements')) selectLiveRun(run.captureId); }}>
               <button type="button" className="develop-run-select" aria-pressed={selected} disabled={submitting}
-                aria-label={`选择运行 ${run.runId}`} onClick={() => selectLiveRun(run.runId)}>
-                <strong className="develop-run-config">配置：{entry?.configName || configNames?.get(run.configId) || `ID ${run.configId}`}</strong>
-                <span>{workorderText(run.workorder?.sn ?? entry?.sn, run.workorder?.model ?? entry?.model, run.torque ?? entry?.torque)}</span>
+                aria-label={`选择运行 ${run.runId}`} onClick={() => selectLiveRun(run.captureId)}>
+                <strong className="develop-run-config">{cardHeaderText(
+                  entry?.configName || configNames?.get(run.configId) || `ID ${run.configId}`,
+                  run.workorder?.sn ?? entry?.sn,
+                  run.torque ?? entry?.torque,
+                )}</strong>
                 <strong className="develop-run-conclusion active">{run.label}</strong>
               </button>
               <div className="develop-run-measurements"><LiveMeasurements metrics={run.lastLiveMetrics} /></div>
@@ -923,8 +979,11 @@ export function DevelopRunHistory({ configIds, configNames, supported, available
               onClick={event => { if ((event.target as Element).closest?.('.develop-run-measurements')) selectRun(entry.runId); }}>
               <button type="button" className="develop-run-select" aria-pressed={selected}
                 disabled={submitting} aria-label={`选择运行 ${entry.runId}`} onClick={() => selectRun(entry.runId)}>
-                <strong className="develop-run-config">配置：{entry.configName || `ID ${entry.configId}`}</strong>
-                <span>{workorderText(entry.sn, entry.model, entry.torque)}</span>
+                <strong className="develop-run-config">{cardHeaderText(
+                  entry.configName || `ID ${entry.configId}`,
+                  entry.sn,
+                  entry.torque,
+                )}</strong>
                 <strong className={`develop-run-conclusion ${result.tone}`}>{result.label}{result.tone === 'fail' && entry.faultType && entry.faultType !== '不良' && `：${entry.faultType}`}</strong>
                 {recorded && <span>{recorded}{entry.judgment === 'FAIL' && entry.faultLabel ? `：${entry.faultLabel}` : ''}</span>}
               </button>

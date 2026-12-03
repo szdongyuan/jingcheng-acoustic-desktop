@@ -2,7 +2,10 @@ import { type AnalysisSample } from './AnalysisCharts';
 import { axis, dictionary, finite, parseStft, parseWaveform, samples, type TimeFrequency, type Waveform } from './analysisData';
 import { parseDashboardPresentation, type DashboardPresentation } from './dashboardLayout';
 
-export type Levels = { x: number[]; y: AnalysisSample[]; unit: string; weighting?: string; golden?: AnalysisSample[]; difference: boolean; logarithmic: boolean };
+export type Levels = {
+  x: number[]; y: AnalysisSample[]; unit: string; weighting?: string; golden?: AnalysisSample[];
+  lowerLimits?: AnalysisSample[]; upperLimits?: AnalysisSample[]; difference: boolean; logarithmic: boolean;
+};
 type LoudnessUnit = 'sone' | 'phon';
 export type LoudnessTrace = { time: number[]; values: number[]; unit: LoudnessUnit;
   peak: number | null; average: number | null; peakSone: number | null; averageSone: number | null };
@@ -23,7 +26,8 @@ export type ChannelSteadySegmentAnalysis = SteadyScope & {
   detected_segment_count: number | null; segment3: SegmentMeasurement | null; segment4: SegmentMeasurement | null;
 };
 export type SteadyChartBand = {
-  segment_index: 3 | 4; start_sec: number; end_sec: number; status: 'ok' | 'ng'; lower_limit?: number; upper_limit?: number;
+  segment_index: 3 | 4; start_sec: number; end_sec: number; status: 'ok' | 'ng';
+  value_label?: string; lower_limit?: number; upper_limit?: number;
 };
 export type SteadyHighlight = SteadyScope & { segments: readonly SteadyChartBand[] };
 export type StftScore = { times: number[]; scores: number[]; summary: number; mode: 'min' | 'mean' | 'percentile'; percentile?: number };
@@ -93,9 +97,13 @@ function levels(raw: unknown, xField: string, unit: string): Levels | null {
   const difference = data.golden_mode === 'delta';
   const reference = difference ? null : samples(data.golden_levels_db, x.length);
   const golden = reference?.some(point => point !== null) ? reference : undefined;
+  const rawLower = samples(data.lower_limits_db, x.length);
+  const rawUpper = samples(data.upper_limits_db, x.length);
+  const lowerLimits = rawLower?.some(point => point !== null) ? rawLower : undefined;
+  const upperLimits = rawUpper?.some(point => point !== null) ? rawUpper : undefined;
   if (!golden && y.every(point => point === null)) return null;
   const weighting = data.weighting === 'A' || data.weighting === 'C' || data.weighting === 'Z' ? data.weighting : undefined;
-  return { x, y, unit: difference ? 'dB 差值' : unit, weighting, golden, difference, logarithmic: data.axis_scale === 'log' };
+  return { x, y, unit: difference ? 'dB 差值' : unit, weighting, golden, lowerLimits, upperLimits, difference, logarithmic: data.axis_scale === 'log' };
 }
 
 function parseVibration(raw: unknown): ChannelAnalysis['vibration'] {
@@ -180,11 +188,17 @@ export function parseSteadyHighlight(raw: unknown): SteadyHighlight | undefined 
   for (const rawBand of data.segments) {
     const band = dictionary(rawBand);
     if (!band) return null;
-    const { segment_index, start_sec, end_sec, status, lower_limit, upper_limit } = band;
+    const { segment_index, start_sec, end_sec, status, value_label, lower_limit, upper_limit } = band;
     if ((segment_index !== 3 && segment_index !== 4) || (status !== 'ok' && status !== 'ng')
       || !nonnegative(start_sec) || !finite(end_sec) || end_sec <= start_sec
+      || (value_label != null && (typeof value_label !== 'string' || value_label.length > 128))
       || (lower_limit != null && !finite(lower_limit)) || (upper_limit != null && !finite(upper_limit))) return null;
-    segments.push({ segment_index, start_sec, end_sec, status, lower_limit: lower_limit ?? undefined, upper_limit: upper_limit ?? undefined });
+    const trimmedLabel = typeof value_label === 'string' ? value_label.trim() : '';
+    segments.push({
+      segment_index, start_sec, end_sec, status,
+      ...(trimmedLabel && { value_label: trimmedLabel }),
+      lower_limit: lower_limit ?? undefined, upper_limit: upper_limit ?? undefined,
+    });
   }
   segments.sort((a, b) => a.segment_index - b.segment_index);
   return segments[0].segment_index === 3 && segments[1].segment_index === 4 && segments[0].end_sec <= segments[1].start_sec
@@ -205,20 +219,6 @@ function parseLoudness(raw: unknown): LoudnessTrace | null {
     || time.some((point, index) => point < 0 || (index > 0 && point < time[index - 1]))
     || !nullableLoudness(max) || !nullableLoudness(average) || !nullableLoudness(max_sone) || !nullableLoudness(average_sone)) return null;
   return { time, values, unit, peak: max, average, peakSone: max_sone, averageSone: average_sone };
-}
-
-function parseStftScore(raw: unknown, start: number, end: number): StftScore | null {
-  const data = dictionary(raw);
-  if (!data) return null;
-  const { summary_score: summary, summary_mode: mode, percentile } = data;
-  const times = axis(data.times_sec, 512);
-  const scores = axis(data.scores, 512);
-  const isScore = (value: unknown): value is number => finite(value) && value >= 0 && value <= 100;
-  if (!times || !scores || times.length !== scores.length || !scores.every(isScore) || !isScore(summary)
-    || times.some((time, index) => time < start || time >= end || (index > 0 && time <= times[index - 1]))
-    || (mode !== 'min' && mode !== 'mean' && mode !== 'percentile')) return null;
-  if (mode === 'percentile' && percentile !== undefined && (!finite(percentile) || percentile <= 0 || percentile > 100)) return null;
-  return { times, scores, summary, mode, percentile: mode === 'percentile' && finite(percentile) ? percentile : undefined };
 }
 
 function parseLimitJudgment(raw: unknown): LimitJudgment | null {
@@ -243,8 +243,6 @@ export function parseAnalysisResult(raw: unknown): AnalysisResult | null {
   if (!result || !finite(result.sample_rate) || result.sample_rate <= 0
     || !finite(result.start_frame) || !finite(result.end_frame) || result.start_frame < 0 || result.end_frame <= result.start_frame
     || !Array.isArray(result.channels) || result.channels.length === 0) return null;
-  const startSecond = result.start_frame / result.sample_rate;
-  const endSecond = result.end_frame / result.sample_rate;
   const channels: ChannelAnalysis[] = [];
   for (const item of result.channels) {
     const channel = dictionary(item);
@@ -261,7 +259,7 @@ export function parseAnalysisResult(raw: unknown): AnalysisResult | null {
       waveform: parseWaveform(channel.waveform),
       fft: levels(channel.fft, 'frequencies_hz', decibels(acousticLevels, dictionary(channel.fft)?.unit)),
       stft: parseStft(channel.stft),
-      stftScore: acousticLevels ? parseStftScore(channel.stft_score, startSecond, endSecond) : null,
+      stftScore: null,
       octave: levels(channel.octave, 'frequencies_hz', decibels(acousticLevels, dictionary(channel.octave)?.unit)),
       spl: finite(channel.spl_leq_db) ? channel.spl_leq_db : null,
       splPeak: finite(channel.spl_max_db) ? channel.spl_max_db : null,

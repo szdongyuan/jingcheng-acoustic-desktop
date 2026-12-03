@@ -304,7 +304,9 @@ test('develop records the selected configuration through the Electron controls',
       await expect(page.getByRole('heading', { name: /历史分析/ })).toHaveCount(0);
       await expect(page.locator('.configured-dashboard-grid canvas').first()).toBeVisible({ timeout: 15_000 });
       const recordingCard = page.locator('.develop-run-card').filter({ has: page.getByRole('button', { name: `选择运行 ${captured.run_id}`, exact: true }) });
-      await expect(recordingCard.getByText('SN：PLAYWRIGHT-DONGYUAN · 型号：隔离实录', { exact: true })).toBeVisible();
+      await expect(recordingCard).toContainText('· PLAYWRIGHT-DONGYUAN');
+      await expect(recordingCard).not.toContainText('型号');
+      await expect(recordingCard).not.toContainText('隔离实录');
       await expect(recordingCard.getByRole('table', { name: '检测结果明细' })).toBeVisible();
       if (process.env.JINGCHEN_VERIFY_WASAPI_OUTPUT === '1') {
         expect(availability.capabilities.develop_playback).toBe(true);

@@ -4859,7 +4859,7 @@ mod tests {
             assert_eq!(analysis.channels[0].source_channel, 1);
             assert!(
                 analysis.channels[0].loudness.is_some()
-                    && analysis.channels[0].stft_score.is_some()
+                    && analysis.channels[0].stft_score.is_none()
             );
             assert!(analysis
                 .judgment

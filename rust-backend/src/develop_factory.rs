@@ -1749,4 +1749,361 @@ mod tests {
         }
         analysis.shutdown();
     }
+
+    #[test]
+    fn legacy_stft_score_db_and_secondary_channel_steady_failure_with_ai_complete_plc_writeback() {
+        use crate::develop_capture_rpc::{
+            tests::plc_capture_fixture_with_samples, RunWriterConclusion, RunWriterSettlement,
+        };
+        use crate::develop_plc_contracts::tests::protocol_fixture;
+        use jingchen_backend::{audio_generation::ActiveAudioGeneration, qpc_alignment::QpcClock};
+
+        let data = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(data.path()).unwrap();
+        let config_db_path = root.join("jingchen.db");
+        let run_db = root.join("run_v2.db");
+        crate::develop_capture_store::ensure_initialized(&run_db).unwrap();
+        let conn = protocol_fixture(&root, &[(1, 11, 7)]);
+        let python = std::env::var_os("JINGCHEN_AI_TEST_PYTHON")
+            .map(std::path::PathBuf::from)
+            .into_iter()
+            .chain(
+                std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+                    .map(|directory| directory.join("python.exe")),
+            )
+            .find(|path| path.is_absolute() && path.is_file())
+            .expect("local Python required for the AI PLC fixture");
+        let ai_package = root.join("ai_package");
+        std::fs::create_dir(&ai_package).unwrap();
+        std::fs::write(
+            ai_package.join("mock_ai.py"),
+            r#"
+import argparse, json
+from pathlib import Path
+parser = argparse.ArgumentParser()
+parser.add_argument('--request', required=True)
+parser.add_argument('--response', required=True)
+parser.add_argument('--artifacts-dir', required=True)
+args = parser.parse_args()
+request = json.loads(Path(args.request).read_text(encoding='utf-8'))
+segment = request['segments'][0]
+Path(args.response).write_text(json.dumps({
+    'protocol_version': 1, 'request_id': request['request_id'],
+    'test_run_id': request['test_run_id'], 'audio_id': segment['segment_id'],
+    'toolchain_id': request['toolchain_id'],
+    'ai_result': {'ai_label': 'PASS', 'score': 0.81},
+}), encoding='utf-8')
+"#,
+        )
+        .unwrap();
+        let command =
+            crate::ai_runtime::command_line(&[python.into_os_string(), "-I".into(), "mock_ai.py".into()])
+                .unwrap();
+        let command = String::from_utf16(&command[..command.len() - 1]).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE users_table(user_name TEXT, access_level TEXT, password TEXT);
+             CREATE TABLE ai_toolchain_table(toolchain_id TEXT PRIMARY KEY, display_name TEXT, version TEXT,
+                 entrypoint TEXT, package_dir TEXT, protocol_version INTEGER, execution_mode TEXT,
+                 default_timeout_ms INTEGER, params_json TEXT, enabled INTEGER, updated_time TEXT);
+             ALTER TABLE test_config_ai_binding_table ADD enabled INTEGER;
+             ALTER TABLE test_config_ai_binding_table ADD toolchain_id TEXT;
+             ALTER TABLE test_config_ai_binding_table ADD timeout_ms INTEGER;
+             UPDATE test_config_table SET record_duration=8.0, analysis_duration=8.0 WHERE config_id=1;
+             UPDATE plc_field_offset_table SET sn_code_offset='16.0', res_finish_signal_offset='8.1',
+                 res_score_offset='132.0', res_spl_offset='136.0', res_ai_score_offset='140.0', res_loudness_offset='144.0'
+                 WHERE plc_id=11;
+             ALTER TABLE channel_config_table ADD stft_score_enabled INTEGER NOT NULL DEFAULT 1;
+             ALTER TABLE channel_config_table ADD steady_segment_config_json TEXT;
+             UPDATE channel_config_table SET stft_score_enabled=1, steady_segment_config_json='{\"enabled\":true}';
+             UPDATE managed_audio_input_table SET calibration_json=json_set(calibration_json,
+                 '$.channels[0].correction_db', 94.0, '$.channels[1].correction_db', 94.0);",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO ai_toolchain_table VALUES ('plc-ai','Fixture','1',?1,?2,1,'oneshot_process',15000,'{\"decision_threshold\":0.5}',1,'fixture')",
+            rusqlite::params![command, ai_package.to_str().unwrap()],
+        )
+        .unwrap();
+        conn.execute("VACUUM INTO ?1", [config_db_path.to_str().unwrap()]).unwrap();
+        drop(conn);
+
+        let binding_path = root.join("develop_cpal_bindings.db");
+        let mut state = StationFeedbackState {
+            journal: Some(PlcEffectJournal::initialize(&root).unwrap()),
+            pending: VecDeque::new(),
+        };
+        let mut io = MockOverlapIo {
+            db_bytes: [(0, 0), (8, 0), (16, 15), (17, 1), (18, b'B'), (40, 36), (112, 15)].into(),
+        };
+        let stop = Arc::new(AtomicBool::new(false));
+        let clock = QpcClock::new().unwrap();
+        let audio = ActiveAudioGeneration::new(0);
+        let generation = NonZeroU64::new(1).unwrap();
+        audio.publish(generation).unwrap();
+        let resources = Arc::new(RuntimeResources::default());
+        let mut gate = DeviceWriteGate::new().unwrap();
+        gate.revoke_session().unwrap();
+        let gate = Arc::new(Mutex::new(gate));
+        let mut analysis = AnalysisJobs::default();
+
+        // Scenario (c): Legacy DB with stft_score_enabled=1 & res_score_offset='132.0', zero scalar limits & no AI -> PASS & -1.0 score sentinel.
+        {
+            let config_conn = Connection::open(&config_db_path).unwrap();
+            let plans = StationPlanSet::load(
+                &config_conn,
+                &binding_path,
+                &[StationSelection {
+                    config_id: 1,
+                    expected_generation: Some(None),
+                    output_contract: Some(loopback_output_contract()),
+                }],
+            )
+            .unwrap();
+            let plan = Arc::new(plans.into_stations().remove(0));
+            let output = plan.output().unwrap();
+            let mut reader = TriggerReader::new(plan.plc().clone(), 1).unwrap();
+            reader.poll_start(&mut io, &audio, &clock).unwrap();
+            io.write_bytes(7, 90, &1500.0_f32.to_be_bytes()).unwrap();
+            io.write_bit(7, 0, 2, true).unwrap();
+            let start = reader.poll_start(&mut io, &audio, &clock).unwrap();
+            let Observation::Detected(trigger) = start.observation else { panic!("expected Start edge") };
+            reader.tracker_mut().submit(trigger.id, |_| Submission::Submitted).unwrap();
+            let order = read_trigger_workorder(&mut reader, &mut io, &plan, trigger.id).unwrap();
+            let station = Arc::new(plan.with_workorder(&reader, &start, &order, generation).unwrap());
+            let run_id = new_uuid().unwrap();
+            let (mut writer, checkpoint) = plc_capture_fixture_with_samples(
+                &root,
+                &station,
+                run_id.clone(),
+                48_000,
+                |frame, _| {
+                    if frame % 96_000 >= 86_400 {
+                        0.0
+                    } else {
+                        0.125 * (std::f32::consts::TAU * (frame % 48) as f32 / 48.0).sin()
+                    }
+                },
+            );
+            reader.tracker_mut().resolve(trigger.id, Resolution::Accepted).unwrap();
+            assert!(acknowledge_trigger(&mut state, &mut io, &mut reader, trigger, &checkpoint, Some(output), &stop).unwrap());
+            let RunWriterSettlement::Saved { audio_id, journal_warning: None } =
+                writer.finish(RunWriterConclusion::Complete).unwrap() else { panic!("capture not saved") };
+            drop(writer);
+            let (send, receiver) = mpsc::sync_channel(1);
+            state.pending.push_back(PendingResult::new(
+                PendingMeta {
+                    plan: Arc::clone(&plan),
+                    station,
+                    checkpoint: Arc::new(OnceLock::from(checkpoint)),
+                },
+                receiver,
+                false,
+            ));
+            let params = serde_json::json!({"run_id": run_id, "audio_id": audio_id});
+            analysis
+                .start(
+                    AnalysisInputPaths { configuration: &config_db_path, runs: &run_db },
+                    &params,
+                    1,
+                    Arc::clone(&gate),
+                    &resources,
+                    AnalysisMode::Factory,
+                )
+                .unwrap();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let completed = loop {
+                let status = analysis.status_for_run(1, &params["run_id"], &params["audio_id"]).unwrap();
+                if status["phase"] == "succeeded" && analysis.finished() {
+                    break status;
+                }
+                assert!(Instant::now() < deadline, "{status}");
+                thread::sleep(Duration::from_millis(10));
+            };
+            assert_eq!(completed["judgment"], "PASS");
+            let (receipt, received) = mpsc::sync_channel(1);
+            send.send(StationCompletion {
+                run_id: run_id.clone(),
+                audio_id,
+                attempt_id: completed["attempt_id"].as_str().unwrap().into(),
+                causal_revision: completed["causal_revision"].as_str().unwrap().parse().unwrap(),
+                receipt,
+            })
+            .unwrap();
+            io.write_bytes(7, 132, &77.5_f32.to_be_bytes()).unwrap();
+            drain_pending_results(&mut state, &mut io, &stop, &resources, &run_db).unwrap();
+            assert_eq!(received.try_recv().unwrap(), Ok(()));
+            assert_eq!(io.db_bytes[&0] & 0b100000, 0b100000, "PASS sets Result bit high");
+            assert_eq!(io.read_bytes(7, 104, 2).unwrap(), 0_i16.to_be_bytes());
+            assert_eq!(io.read_bytes(7, 132, 4).unwrap(), (-1.0_f32).to_be_bytes(), "legacy res_score_offset gets -1.0");
+            assert_eq!(io.read_bytes(7, 140, 4).unwrap(), (-1.0_f32).to_be_bytes(), "disabled AI gets -1.0");
+        }
+
+        // Scenario (b): Enable AI (score=0.81, passed=true); CH1 steady passes and CH2 steady fails -> SUCCEEDED (FAIL / NG), AI=0.81 OK, PLC NG (error_code=0).
+        {
+            let config_conn = Connection::open(&config_db_path).unwrap();
+            config_conn
+                .execute("INSERT INTO test_config_ai_binding_table VALUES (1, 1, 1, 'plc-ai', 15000)", [])
+                .unwrap();
+            let plans = StationPlanSet::load(
+                &config_conn,
+                &binding_path,
+                &[StationSelection {
+                    config_id: 1,
+                    expected_generation: Some(None),
+                    output_contract: Some(loopback_output_contract()),
+                }],
+            )
+            .unwrap();
+            let plan = Arc::new(plans.into_stations().remove(0));
+            let output = plan.output().unwrap();
+            io.write_bit(7, 0, 2, false).unwrap();
+            io.write_bit(7, 8, 1, false).unwrap();
+            let mut reader = TriggerReader::new(plan.plc().clone(), 2).unwrap();
+            reader.poll_start(&mut io, &audio, &clock).unwrap();
+            io.write_bit(7, 0, 2, true).unwrap();
+            let start = reader.poll_start(&mut io, &audio, &clock).unwrap();
+            let Observation::Detected(trigger) = start.observation else { panic!("expected second Start edge") };
+            reader.tracker_mut().submit(trigger.id, |_| Submission::Submitted).unwrap();
+            let order = read_trigger_workorder(&mut reader, &mut io, &plan, trigger.id).unwrap();
+            let station = Arc::new(plan.with_workorder(&reader, &start, &order, generation).unwrap());
+            let run_id = new_uuid().unwrap();
+            let (mut writer, checkpoint) = plc_capture_fixture_with_samples(
+                &root,
+                &station,
+                run_id.clone(),
+                500_000,
+                |frame, channel| {
+                    let tone = 0.125 * (std::f32::consts::TAU * (frame % 48) as f32 / 48.0).sin();
+                    // CH1 (channel 0) has clean 4-segment pauses; CH2 (channel 1) is continuous and fails segmentation.
+                    if channel == 0 && frame % 96_000 >= 86_400 {
+                        0.0
+                    } else {
+                        tone
+                    }
+                },
+            );
+            reader.tracker_mut().resolve(trigger.id, Resolution::Accepted).unwrap();
+            assert!(acknowledge_trigger(&mut state, &mut io, &mut reader, trigger, &checkpoint, Some(output), &stop).unwrap());
+            let RunWriterSettlement::Saved { audio_id, journal_warning: None } =
+                writer.finish(RunWriterConclusion::Complete).unwrap() else { panic!("capture not saved") };
+            drop(writer);
+            let (send, receiver) = mpsc::sync_channel(1);
+            state.pending.push_back(PendingResult::new(
+                PendingMeta {
+                    plan: Arc::clone(&plan),
+                    station,
+                    checkpoint: Arc::new(OnceLock::from(checkpoint)),
+                },
+                receiver,
+                false,
+            ));
+            let params = serde_json::json!({"run_id": run_id, "audio_id": audio_id});
+            analysis
+                .start(
+                    AnalysisInputPaths { configuration: &config_db_path, runs: &run_db },
+                    &params,
+                    1,
+                    Arc::clone(&gate),
+                    &resources,
+                    AnalysisMode::Factory,
+                )
+                .unwrap();
+            let deadline = Instant::now() + Duration::from_secs(12);
+            let completed = loop {
+                let status = analysis.status_for_run(1, &params["run_id"], &params["audio_id"]).unwrap();
+                if status["phase"] == "succeeded" && analysis.finished() {
+                    break status;
+                }
+                assert!(Instant::now() < deadline, "{status}");
+                thread::sleep(Duration::from_millis(10));
+            };
+            assert_eq!(completed["judgment"], "FAIL");
+            let run_conn = Connection::open(&run_db).unwrap();
+            let (attempt_id, payload): (String, String) = run_conn
+                .query_row(
+                    "SELECT attempt_id, result_payload_json FROM analysis_attempt WHERE run_id=?1",
+                    [&run_id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap();
+            let saved = crate::develop_run_judgment::read_saved_result::<serde_json::Value>(
+                &run_db,
+                &payload,
+                &attempt_id,
+                "FAIL",
+                12 * 1024 * 1024,
+                &|| false,
+            )
+            .unwrap()
+            .result;
+            let summary = &saved["summary_payload"];
+            assert_eq!(summary["steady_segment"]["status"], "failed");
+            assert_eq!(summary["steady_segment_channel_label"], "CH2");
+            let rows = summary["rows"].as_array().unwrap();
+            assert!(rows.iter().all(|row| row["item_key"] != "stft_score"));
+            let ai_row = rows.iter().find(|row| row["item_key"] == "ai").unwrap();
+            assert_eq!(ai_row["actual_value"], 0.81);
+            assert_eq!(ai_row["status"], "OK");
+            let steady_row = rows.iter().find(|row| row["item_key"] == "steady_segment").unwrap();
+            assert_eq!(steady_row["status"], "NG");
+            assert_eq!(steady_row["channel_label"], "CH2");
+
+            let (receipt, received) = mpsc::sync_channel(1);
+            send.send(StationCompletion {
+                run_id,
+                audio_id,
+                attempt_id,
+                causal_revision: completed["causal_revision"].as_str().unwrap().parse().unwrap(),
+                receipt,
+            })
+            .unwrap();
+            io.write_bytes(7, 104, &[0xff; 2]).unwrap();
+            io.write_bit(7, 0, 5, true).unwrap();
+            io.write_bytes(7, 132, &[0; 16]).unwrap();
+            drain_pending_results(&mut state, &mut io, &stop, &resources, &run_db).unwrap();
+            assert_eq!(received.try_recv().unwrap(), Ok(()));
+            assert_eq!(io.db_bytes[&0] & 0b101100, 0, "FAIL writes NG (Result bit low) with Start and Testing low");
+            assert_eq!(io.db_bytes[&8] & 0b10, 0b10, "Finish high");
+            assert_eq!(io.read_bytes(7, 104, 2).unwrap(), 0_i16.to_be_bytes(), "error_code = 0");
+            assert_eq!(io.read_bytes(7, 132, 4).unwrap(), (-1.0_f32).to_be_bytes(), "legacy res_score_offset = -1.0");
+            assert_eq!(io.read_bytes(7, 140, 4).unwrap(), 0.81_f32.to_be_bytes(), "AI score = 0.81");
+            let spl = f32::from_be_bytes(io.read_bytes(7, 136, 4).unwrap().try_into().unwrap());
+            let loudness = f32::from_be_bytes(io.read_bytes(7, 144, 4).unwrap().try_into().unwrap());
+            assert!(spl.is_finite() && spl > 0.0 && loudness.is_finite() && loudness > 0.0);
+        }
+
+        // Next plc.save_profile clears legacy res_score_offset to NULL while keeping res_ai_score_offset.
+        let status = crate::plc_settings::call_develop(
+            "plc.profile_status",
+            &config_db_path,
+            &serde_json::json!({"plc_id": "11"}),
+            Some(&root),
+        )
+        .unwrap();
+        assert!(status["profile"]["offsets"].get("res_score_offset").is_none());
+        crate::plc_settings::call_develop(
+            "plc.save_profile",
+            &config_db_path,
+            &serde_json::json!({
+                "plc_id": "11",
+                "revision": status["revision"],
+                "profile": status["profile"],
+            }),
+            Some(&root),
+        )
+        .unwrap();
+        let config_conn = Connection::open(&config_db_path).unwrap();
+        assert_eq!(
+            config_conn
+                .query_row(
+                    "SELECT res_score_offset, res_ai_score_offset FROM plc_field_offset_table WHERE plc_id=11",
+                    [],
+                    |row| Ok((row.get::<_, Option<String>>(0)?, row.get::<_, String>(1)?)),
+                )
+                .unwrap(),
+            (None, "140.0".into())
+        );
+
+        analysis.shutdown();
+    }
 }

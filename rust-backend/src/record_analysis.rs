@@ -187,8 +187,6 @@ pub struct ChannelAnalysis {
     pub fft: Option<FrequencySeries>,
     pub stft: Option<TimeFrequencySeries>,
     pub stft_score: Option<ScoreTrace>,
-    #[serde(skip)]
-    pub stft_score_enabled: bool,
     pub octave: Option<FrequencySeries>,
     pub spl_leq_db: Option<f64>,
     pub spl_min_db: Option<f64>,
@@ -289,6 +287,10 @@ pub struct FrequencySeries {
     pub golden_mode: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub golden_levels_db: Option<Vec<Option<f64>>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lower_limits_db: Option<Vec<Option<f64>>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub upper_limits_db: Option<Vec<Option<f64>>>,
     /// Retained in the current analysis only. The ordinary IPC result still
     /// carries the chart projection, not the full transform.
     #[serde(skip)]
@@ -2165,9 +2167,7 @@ fn finish_channel(
     });
     check_cancelled(is_cancelled)?;
     let steady_segment = steady_segment_payload(selection, &steady_spl, loudness.as_ref(), &checks);
-    let (loudness, stft_score) = loudness.map_or((None, None), |measured| {
-        (Some(measured.trace), measured.score)
-    });
+    let loudness = loudness.map(|measured| measured.trace);
     Ok((
         ChannelAnalysis {
             source_channel: index,
@@ -2176,9 +2176,7 @@ fn finish_channel(
             waveform,
             fft,
             stft,
-            stft_score,
-            stft_score_enabled: role == ChannelRole::Sound
-                && field("stft_score_enabled").and_then(Value::as_bool) != Some(false),
+            stft_score: None,
             octave,
             spl_leq_db: spl_average.and_then(finite),
             spl_min_db: spl_extrema.and_then(|bounds| finite(bounds[0])),
@@ -2485,7 +2483,8 @@ fn frequency_chart(
     axis_scale: Option<&'static str>,
     plot_points: usize,
 ) -> FrequencySeries {
-    let mut series = frequency_series(
+    let can_project_limits = export.role != ChannelRole::Sound || export.calibrated;
+    let mut series = frequency_series_with_limits(
         &export.measured,
         export.weighting,
         export.calibrated && export.role == ChannelRole::Sound,
@@ -2493,12 +2492,16 @@ fn frequency_chart(
         export.golden.as_ref(),
         export.mode,
         export.overlay,
+        can_project_limits
+            .then_some(export.limits.as_deref())
+            .flatten(),
         plot_points,
     );
     series.export = Some(Box::new(export));
     series
 }
 
+#[cfg(test)]
 fn frequency_series(
     spectrum: &Spectrum,
     weighting: &'static str,
@@ -2509,14 +2512,69 @@ fn frequency_series(
     overlay: bool,
     plot_points: usize,
 ) -> FrequencySeries {
-    let delta = mode == GoldenMode::Delta && golden.is_some();
-    let absolute_decibels = absolute_decibels && !delta;
-    let reference_db = if absolute_decibels {
+    frequency_series_with_limits(
+        spectrum,
+        weighting,
+        absolute_decibels,
+        axis_scale,
+        golden,
+        mode,
+        overlay,
+        None,
+        plot_points,
+    )
+}
+
+fn frequency_series_with_limits(
+    spectrum: &Spectrum,
+    weighting: &'static str,
+    absolute_decibels: bool,
+    axis_scale: Option<&'static str>,
+    golden: Option<&Spectrum>,
+    mode: GoldenMode,
+    overlay: bool,
+    limits: Option<&[limit_judgment::LimitTable]>,
+    plot_points: usize,
+) -> FrequencySeries {
+    let valid_golden = golden.filter(|golden| {
+        golden.frequencies == spectrum.frequencies
+            && golden.levels_db.len() == spectrum.frequencies.len()
+            && golden.levels_db.iter().any(|value| value.is_finite())
+    });
+    let sound_reference_db = if absolute_decibels {
         20.0 * PRESSURE_REFERENCE.log10()
     } else {
         0.0
     };
-    let levels = if let Some(golden) = golden.filter(|_| delta) {
+    let delta = mode == GoldenMode::Delta && valid_golden.is_some();
+    let absolute_decibels = absolute_decibels && !delta;
+    let reference_db = if absolute_decibels {
+        sound_reference_db
+    } else {
+        0.0
+    };
+    let (native_lowers, native_uppers) = match limits.filter(|tables| !tables.is_empty()) {
+        Some(tables) => {
+            let golden_for_limits = valid_golden.filter(|_| mode != GoldenMode::Off);
+            let shifted_golden = golden_for_limits.map(|golden| {
+                golden
+                    .levels_db
+                    .iter()
+                    .map(|level| level - sound_reference_db)
+                    .collect::<Vec<_>>()
+            });
+            let reference = golden_for_limits
+                .zip(shifted_golden.as_deref())
+                .map(|(golden, levels_db)| limit_judgment::ReferenceBins {
+                    frequencies: &golden.frequencies,
+                    levels_db,
+                });
+            limit_judgment::project_bounds(mode, &spectrum.frequencies, reference, tables)
+                .unwrap_or((None, None))
+        }
+        None => (None, None),
+    };
+    let levels = if let Some(golden) = valid_golden.filter(|_| delta) {
         Cow::Owned(
             spectrum
                 .levels_db
@@ -2528,8 +2586,10 @@ fn frequency_series(
     } else {
         Cow::Borrowed(spectrum.levels_db.as_slice())
     };
-    let overlay = golden.filter(|_| overlay && !delta);
+    let overlay = valid_golden.filter(|_| overlay && !delta);
     let mut golden_levels_db = overlay.map(|_| Vec::new());
+    let mut lower_limits_db = native_lowers.as_ref().map(|_| Vec::new());
+    let mut upper_limits_db = native_uppers.as_ref().map(|_| Vec::new());
     let logarithmic = axis_scale == Some("log");
     let start = if logarithmic {
         spectrum
@@ -2560,24 +2620,34 @@ fn frequency_series(
             if let (Some(golden), Some(projected_golden)) = (overlay, &mut golden_levels_db) {
                 projected_golden.push(finite(golden.levels_db[index] - reference_db));
             }
+            if let (Some(lowers), Some(projected_lowers)) = (&native_lowers, &mut lower_limits_db) {
+                projected_lowers.push(lowers[index].and_then(finite));
+            }
+            if let (Some(uppers), Some(projected_uppers)) = (&native_uppers, &mut upper_limits_db) {
+                projected_uppers.push(uppers[index].and_then(finite));
+            }
             (
                 spectrum.frequencies[index],
                 level.and_then(|level| finite(level - reference_db)),
             )
         })
         .unzip();
+    let lower_limits_db = lower_limits_db.filter(|values| values.iter().any(Option::is_some));
+    let upper_limits_db = upper_limits_db.filter(|values| values.iter().any(Option::is_some));
     FrequencySeries {
         frequencies_hz,
         levels_db,
         weighting,
         unit: if absolute_decibels { "dB_SPL" } else { "dB" },
         axis_scale,
-        golden_mode: match (mode, golden.is_some()) {
+        golden_mode: match (mode, valid_golden.is_some()) {
             (GoldenMode::Absolute, true) => Some("absolute"),
             (GoldenMode::Delta, true) => Some("delta"),
             _ => None,
         },
         golden_levels_db,
+        lower_limits_db,
+        upper_limits_db,
         export: None,
     }
 }
@@ -2864,7 +2934,7 @@ mod tests {
         };
         let mut full = run(AnalysisOptions::default());
         assert!(full.channels[0].stft.take().is_some());
-        assert!(full.channels[0].stft_score.is_some());
+        assert!(full.channels[0].stft_score.is_none());
         let without = run(AnalysisOptions {
             include_display_stft: false,
         });
@@ -2907,7 +2977,7 @@ mod tests {
         };
         let (mut full, checks) = run(true);
         assert!(full.stft.take().is_some());
-        assert!(full.stft_score.is_some());
+        assert!(full.stft_score.is_none());
         let deferred = run(false);
         assert!(deferred.0.stft.is_none());
         assert_eq!(
@@ -3508,11 +3578,12 @@ mod tests {
                 assert_eq!((a.spl_pass, b.spl_pass), (Some(true), Some(false)));
                 assert_eq!(result.judgment.status, JudgmentStatus::Ng);
             } else {
-                assert_eq!(result.judgment.status, JudgmentStatus::NotConfigured);
+                assert_eq!(result.judgment.status, JudgmentStatus::Ok);
             }
         }
         config["channels"][0]["steady_segment_config"]["enabled"] = json!(false);
         let disabled = run(&config);
+        assert_eq!(disabled.judgment.status, JudgmentStatus::NotConfigured);
         assert_eq!(
             disabled.channels[0].steady_segment.as_ref().unwrap().status,
             SteadySegmentStatus::Disabled
@@ -4174,5 +4245,124 @@ mod tests {
         assert!(parallel.channels[0].stft.is_some());
         assert!(parallel.channels[0].fft.is_some());
         assert!(parallel.channels[0].octave.is_some());
+    }
+
+    #[test]
+    fn frequency_chart_projects_effective_limit_bounds_even_when_golden_overlay_is_off() {
+        let ref_db = 20.0 * PRESSURE_REFERENCE.log10();
+        let measured = Spectrum {
+            frequencies: vec![100.0, 200.0, 400.0, 800.0],
+            levels_db: vec![50.0 + ref_db, 55.0 + ref_db, 60.0 + ref_db, 52.0 + ref_db],
+        };
+        let golden = Spectrum {
+            frequencies: vec![100.0, 200.0, 400.0, 800.0],
+            levels_db: vec![48.0 + ref_db, 50.0 + ref_db, 54.0 + ref_db, 49.0 + ref_db],
+        };
+        let limits = limit_judgment::parse_json_tables(Some(&json!([
+            {"kind": "lower", "points": [{"freq": 200.0, "limit": -4.0}, {"freq": 400.0, "limit": -6.0}]},
+            {"kind": "upper", "points": [{"freq": 200.0, "limit": 6.0}, {"freq": 400.0, "limit": 8.0}]},
+        ])))
+        .unwrap();
+
+        // Absolute Golden mode with overlay = false: golden_levels_db is None,
+        // yet lower_limits_db and upper_limits_db include limit + golden_reference.
+        let absolute_no_overlay = frequency_chart(
+            spectrum_csv::SpectrumExport {
+                metric: Metric::Octave,
+                source_channel: 0,
+                role: ChannelRole::Sound,
+                calibrated: true,
+                weighting: "A",
+                mode: GoldenMode::Absolute,
+                overlay: false,
+                measured: measured.clone(),
+                golden: Some(golden.clone()),
+                limits: Some(limits.clone()),
+            },
+            None,
+            FFT_POINTS,
+        );
+        assert!(absolute_no_overlay.golden_levels_db.is_none());
+        assert_eq!(
+            absolute_no_overlay.lower_limits_db,
+            Some(vec![None, Some(46.0), Some(48.0), None])
+        );
+        assert_eq!(
+            absolute_no_overlay.upper_limits_db,
+            Some(vec![None, Some(56.0), Some(62.0), None])
+        );
+
+        // Delta mode: effective limits are the delta bounds directly.
+        let delta = frequency_chart(
+            spectrum_csv::SpectrumExport {
+                metric: Metric::Octave,
+                source_channel: 0,
+                role: ChannelRole::Sound,
+                calibrated: true,
+                weighting: "A",
+                mode: GoldenMode::Delta,
+                overlay: false,
+                measured: measured.clone(),
+                golden: Some(golden),
+                limits: Some(limits.clone()),
+            },
+            None,
+            FFT_POINTS,
+        );
+        assert_eq!(
+            delta.lower_limits_db,
+            Some(vec![None, Some(-4.0), Some(-6.0), None])
+        );
+        assert_eq!(
+            delta.upper_limits_db,
+            Some(vec![None, Some(6.0), Some(8.0), None])
+        );
+
+        // Absolute mode WITHOUT golden spectrum: limits must be omitted, never raw relative offsets.
+        let missing_golden = frequency_chart(
+            spectrum_csv::SpectrumExport {
+                metric: Metric::Octave,
+                source_channel: 0,
+                role: ChannelRole::Sound,
+                calibrated: true,
+                weighting: "A",
+                mode: GoldenMode::Absolute,
+                overlay: true,
+                measured: measured.clone(),
+                golden: None,
+                limits: Some(limits),
+            },
+            None,
+            FFT_POINTS,
+        );
+        assert!(missing_golden.lower_limits_db.is_none());
+        assert!(missing_golden.upper_limits_db.is_none());
+
+        // Standalone Off mode: standalone absolute bounds.
+        let standalone_limits = limit_judgment::parse_json_tables(Some(&json!([
+            {"kind": "upper", "points": [{"freq": 100.0, "limit": 70.0}, {"freq": 400.0, "limit": 76.0}]},
+        ])))
+        .unwrap();
+        let standalone = frequency_chart(
+            spectrum_csv::SpectrumExport {
+                metric: Metric::Octave,
+                source_channel: 0,
+                role: ChannelRole::Sound,
+                calibrated: true,
+                weighting: "A",
+                mode: GoldenMode::Off,
+                overlay: false,
+                measured,
+                golden: None,
+                limits: Some(standalone_limits),
+            },
+            None,
+            FFT_POINTS,
+        );
+        assert!(standalone.lower_limits_db.is_none());
+        assert_eq!(
+            standalone.upper_limits_db,
+            Some(vec![Some(70.0), Some(72.0), Some(76.0), None])
+        );
     }
 }

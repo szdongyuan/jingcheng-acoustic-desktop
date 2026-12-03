@@ -11,7 +11,7 @@ use crate::develop_analysis_store::{
 };
 use crate::develop_capture_recovery_rpc::{open_analysis_capture, AnalysisCaptureInput};
 use crate::develop_import_analysis::{self, VerifiedImportInput};
-use crate::develop_run_judgment::develop_uuid;
+use crate::develop_run_judgment::{develop_run_id, develop_uuid};
 use crate::runtime_resources::{BackgroundIo, RuntimeResources, Work};
 use crate::{try_device_write_gate, DeviceWriteGate};
 use jingchen_backend::develop_analysis_inputs::FrozenDevelopAnalysis;
@@ -412,7 +412,7 @@ impl AnalysisJobs {
         resources: &Arc<RuntimeResources>,
         mode: AnalysisMode,
     ) -> Result<Value> {
-        let run_id = identifier(&params["run_id"])?;
+        let run_id = run_identifier(&params["run_id"])?;
         let audio_id = identifier(&params["audio_id"])?;
         if let Some(existing) = self
             .jobs
@@ -555,7 +555,7 @@ impl AnalysisJobs {
         run_id: &Value,
         audio_id: &Value,
     ) -> Result<Value> {
-        let run_id = identifier(run_id)?;
+        let run_id = run_identifier(run_id)?;
         let audio_id = identifier(audio_id)?;
         if let Some(job) = self.jobs.iter().rev().find(|job| {
             job.session == session && job.run_id == run_id && job.audio_id == audio_id
@@ -1076,6 +1076,14 @@ fn settle_unfinished(
     Ok(())
 }
 
+fn run_identifier(value: &Value) -> Result<String> {
+    value
+        .as_str()
+        .filter(|id| develop_run_id(id))
+        .map(str::to_owned)
+        .ok_or(("INVALID_ARGUMENT", "分析的录音、运行或尝试编号无效".into()))
+}
+
 fn identifier(value: &Value) -> Result<String> {
     value
         .as_str()
@@ -1164,7 +1172,9 @@ mod tests {
             assert_eq!(charts.len(), 2);
             assert!(charts.values().all(|chart| chart.get("stft").is_none()));
             let sound = &charts[if captured {"3"} else {"0"}];
-            assert!(sound["stft_score"]["summary_score"].is_number(), "{sound}");
+            assert!(charts.values().all(|chart| chart.get("stft_score").is_none()));
+            assert!(saved["summary_payload"]["rows"].as_array().unwrap().iter()
+                .all(|row| row["item_key"] != "stft_score"));
             assert!(sound["spl"]["leq_db"].is_number());
             assert!(sound["loudness"]["average"].is_number());
             assert_eq!(sound["spl"]["steady_status"], "disabled");
@@ -1335,6 +1345,178 @@ mod tests {
         });
         assert!(require_golden_or_steady_ng(error, &judgment).is_ok());
         assert_eq!(judgment.status, JudgmentStatus::Unavailable);
+    }
+
+    #[test]
+    fn steady_segment_only_without_scalar_limits_or_ai_settles_pass_and_fail() {
+        use crate::develop_analysis_rpc::publication_tests::{steady_samples, RATE};
+        use jingchen_backend::develop_capture_audio::{
+            DevelopAudioSpec, DevelopAudioWriter, ProjectedChunk,
+        };
+        use jingchen_backend::wav_store::WavSpec;
+        use rusqlite::{params, Connection};
+
+        for (segmented, expected_judgment, expected_steady_status, expected_row_status) in [
+            (true, "PASS", "ok", "OK"),
+            (false, "FAIL", "failed", "NG"),
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            let root = std::fs::canonicalize(directory.path()).unwrap();
+            let runs = root.join("run_v2.db");
+            crate::develop_capture_store::ensure_initialized(&runs).unwrap();
+            let run_id = crate::develop_capture_rpc::new_uuid().unwrap();
+            let audio_id = crate::develop_capture_rpc::new_uuid().unwrap();
+            let save_job_id = crate::develop_capture_rpc::new_uuid().unwrap();
+            let samples = steady_samples(segmented);
+            let wav = WavSpec {
+                sample_rate: RATE,
+                channels: 1,
+                expected_frames: samples.len() as u64,
+            };
+            let config = json!({
+                "schema": "analysis-input/v1",
+                "workorder": {},
+                "config": {
+                    "config_id": 1,
+                    "input_hardware_device_id": 1,
+                    "input_device_samplerate": RATE,
+                    "selected_channels": [0],
+                    "channels": [{
+                        "channel_index": 0,
+                        "stft_score_enabled": true,
+                        "steady_segment_config": {"enabled": true}
+                    }],
+                },
+                "channel_mapping": {"schema": "audio-channel-map/v1", "channel_order": [0]},
+                "analysis": {
+                    "window_start_seconds": 0.0,
+                    "window_end_seconds": 8.0,
+                    "algorithm_revision": "legacy-judgment/v1",
+                    "execution_timeout_seconds": 30.0,
+                    "queue_timeout_seconds": null,
+                    "toolchain": null,
+                }
+            });
+            let hardware = json!({"hardware_id": "1", "alias": "Fixture"});
+            let binding = json!({"hardware_id": "1", "binding_revision": "7", "sample_rate_hz": RATE, "channel_count": 1});
+            let calibration = json!({"hardware_id": 1, "calibration_revision": 1, "channels": [[0, true, 1, 94.0]]});
+            let spec = DevelopAudioSpec {
+                run_id: run_id.clone(),
+                audio_id: audio_id.clone(),
+                save_job_id: save_job_id.clone(),
+                source_identity: crate::develop_capture_plan::capture_source_identity(1, 7, &run_id),
+                source_generation: 42,
+                wav,
+                source_channels: vec![0],
+                calibration_trailer: Vec::new(),
+                context: json!({
+                    "config": config,
+                    "hardware": hardware,
+                    "binding": binding,
+                    "calibration": calibration,
+                    "frame_origin": "resident_cursor"
+                }),
+            };
+            let mut writer = DevelopAudioWriter::create(&root, "STEADY.WAV", spec, 512 * 1024).unwrap();
+            let identity = writer.identity().clone();
+            writer.activate(&identity).unwrap();
+            writer
+                .bind_window(100, json!({"mode": "resident_cursor", "trigger_clock_verified": false}))
+                .unwrap();
+            writer
+                .append_projected(
+                    ProjectedChunk {
+                        source_generation: 42,
+                        first_source_frame: 100,
+                        samples: Arc::from(samples),
+                    },
+                    &|| false,
+                )
+                .unwrap();
+            writer.seal_complete().unwrap();
+            drop(writer);
+            let db = Connection::open(&runs).unwrap();
+            db.execute(
+                "INSERT INTO run(run_id,ingress_kind,trigger_source,state,causal_revision,config_id,hardware_id,
+                 config_snapshot_json,hardware_snapshot_json,calibration_snapshot_json,judgment_source,accepted_at,updated_at)
+                 VALUES (?1,'CAPTURED','MANUAL','ACTIVE',0,1,1,?2,?3,?4,'NONE','2026-01-01','2026-01-01')",
+                params![
+                    run_id,
+                    config.to_string(),
+                    json!({"managed_input": hardware, "native_binding": binding, "capture_artifacts": identity}).to_string(),
+                    calibration.to_string()
+                ],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO audio(audio_id,save_job_id,run_id,source_kind,source_identity,content_revision,final_path,
+                 container_format,sample_rate_hz,channel_count,frame_count,duration_ms,byte_size,closed_verified_at,created_at)
+                 VALUES (?1,?2,?3,'CAPTURED_AUDIO',?4,1,?5,'WAV_IEEE_FLOAT',?6,1,?7,8000,?8,'2026-01-01','2026-01-01')",
+                params![
+                    audio_id,
+                    save_job_id,
+                    run_id,
+                    identity.source_identity,
+                    identity.logical_wav_path.to_str().unwrap(),
+                    RATE,
+                    wav.expected_frames,
+                    std::fs::metadata(&identity.logical_wav_path).unwrap().len()
+                ],
+            )
+            .unwrap();
+            drop(db);
+
+            let resources = Arc::new(RuntimeResources::default());
+            let gate = Arc::new(Mutex::new(DeviceWriteGate::new().unwrap()));
+            let mut jobs = AnalysisJobs::default();
+            let request = json!({"run_id": run_id, "audio_id": audio_id});
+            jobs.start(
+                AnalysisInputPaths { configuration: &runs, runs: &runs },
+                &request,
+                0,
+                gate,
+                &resources,
+                AnalysisMode::Manual,
+            )
+            .unwrap();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !jobs.finished() {
+                assert!(Instant::now() < deadline);
+                thread::sleep(Duration::from_millis(10));
+            }
+            let status = jobs.status_for_run(0, &request["run_id"], &request["audio_id"]).unwrap();
+            assert_eq!(status["phase"], "succeeded", "{status}");
+            assert_eq!(status["judgment"], expected_judgment);
+            let db = Connection::open(&runs).unwrap();
+            let (run_state, run_judgment, attempt_id, payload): (String, String, String, String) = db
+                .query_row(
+                    "SELECT r.state, r.judgment, a.attempt_id, a.result_payload_json
+                     FROM run r JOIN analysis_attempt a ON a.run_id=r.run_id WHERE r.run_id=?1",
+                    [&run_id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                )
+                .unwrap();
+            assert_eq!(run_state, "SUCCEEDED");
+            assert_eq!(run_judgment, expected_judgment);
+            let saved = crate::develop_run_judgment::read_saved_result::<Value>(
+                &runs,
+                &payload,
+                &attempt_id,
+                &run_judgment,
+                12 * 1024 * 1024,
+                &|| false,
+            )
+            .unwrap()
+            .result;
+            let summary = &saved["summary_payload"];
+            assert_eq!(summary["steady_segment"]["status"], expected_steady_status);
+            let rows = summary["rows"].as_array().unwrap();
+            assert!(rows.iter().all(|row| row["item_key"] != "stft_score"));
+            let steady_row = rows.iter().find(|row| row["item_key"] == "steady_segment").unwrap();
+            assert_eq!(steady_row["status"], expected_row_status);
+            assert_eq!(steady_row["constrained"], true);
+            jobs.shutdown();
+        }
     }
 
     #[test]

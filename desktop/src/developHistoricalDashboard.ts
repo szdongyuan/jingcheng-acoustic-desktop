@@ -1,5 +1,5 @@
 import type { ComponentProps } from 'react';
-import type { AnalysisHeatmap, AnalysisLines } from './AnalysisCharts';
+import type { AnalysisBarsProps, AnalysisHeatmap, AnalysisLines } from './AnalysisCharts';
 import { axis, dictionary, finite, parseStft, samples } from './analysisData';
 import { parseSteadyHighlight, parseSteadySegment, type ChannelSteadySegmentAnalysis } from './analysisResult';
 import { importedPrimaryAcousticChannel, resolveDefaultPlaybackChannel, verifiedChannelIds, type DevelopPlaybackTarget } from './developPlayback';
@@ -25,7 +25,11 @@ type HeatmapProps = Pick<ComponentProps<typeof AnalysisHeatmap>, 'label' | 'time
 
 export type ChartMetricPill = { text: string; tone?: 'ok' | 'ng' | 'hd'; title?: string };
 
-export type HistoricalDashboardPlot = { kind: 'lines'; props: LineProps } | { kind: 'heatmap'; props: HeatmapProps };
+export type HistoricalDashboardPlot =
+  | { kind: 'lines'; props: LineProps }
+  | { kind: 'bars'; props: AnalysisBarsProps }
+  | { kind: 'heatmap'; props: HeatmapProps };
+export type SavedPlot = HistoricalDashboardPlot;
 export type HistoricalDashboardPanel = {
   panel: DashboardPanel;
   title: string;
@@ -158,14 +162,202 @@ function timePlot(
   return series.length ? { kind: 'lines', props: { label: title, x, series, xUnit: '时间 (s)', yUnit, ...options } } : null;
 }
 
-function acousticPlot(title: string, raw: unknown, metric: 'spl' | 'loudness'): HistoricalDashboardPlot | null {
+type LegacyBandGroup = { frequency: number; first: number; last: number; conservative: number };
+type LegacyNormalizedTable = { kind: 'lower' | 'upper'; points: LegacyBandGroup[] };
+
+function parseLegacyLimitTables(raw: unknown): LegacyNormalizedTable[] | null {
+  if (!Array.isArray(raw) || raw.length === 0 || raw.length > 32) return null;
+  const firstRow = dictionary(raw[0]);
+  if (!firstRow) return null;
+  const isLegacyPair = (row: Record<string, unknown> | null) => Boolean(
+    row && 'freq' in row && 'lower' in row && 'upper' in row && !('kind' in row) && !('points' in row),
+  );
+  const rawTables: { kind: 'lower' | 'upper'; points: { frequency: number; limit: number }[] }[] = [];
+  if (isLegacyPair(firstRow)) {
+    const lowerPts: { frequency: number; limit: number }[] = [];
+    const upperPts: { frequency: number; limit: number }[] = [];
+    for (const item of raw) {
+      const row = dictionary(item);
+      if (!isLegacyPair(row) || !finite(row!.freq) || row!.freq <= 0 || !finite(row!.lower) || !finite(row!.upper)) return null;
+      lowerPts.push({ frequency: row!.freq, limit: row!.lower });
+      upperPts.push({ frequency: row!.freq, limit: row!.upper });
+    }
+    rawTables.push({ kind: 'lower', points: lowerPts }, { kind: 'upper', points: upperPts });
+  } else {
+    for (const item of raw) {
+      const row = dictionary(item);
+      if (!row || (row.kind !== 'lower' && row.kind !== 'upper') || !Array.isArray(row.points)) return null;
+      if (row.points.length === 0) continue;
+      const pts: { frequency: number; limit: number }[] = [];
+      for (const ptItem of row.points) {
+        const pt = dictionary(ptItem);
+        if (!pt || !finite(pt.freq) || pt.freq <= 0 || !finite(pt.limit)) return null;
+        pts.push({ frequency: pt.freq, limit: pt.limit });
+      }
+      rawTables.push({ kind: row.kind, points: pts });
+    }
+  }
+  const normalized: LegacyNormalizedTable[] = [];
+  for (const table of rawTables) {
+    const sorted = table.points.map((pt, idx) => ({ ...pt, idx })).sort((a, b) => a.frequency - b.frequency || a.idx - b.idx);
+    const groups: LegacyBandGroup[] = [];
+    for (const pt of sorted) {
+      const prev = groups.at(-1);
+      if (prev && prev.frequency === pt.frequency) {
+        prev.last = pt.limit;
+        prev.conservative = table.kind === 'lower' ? Math.max(prev.conservative, pt.limit) : Math.min(prev.conservative, pt.limit);
+      } else {
+        groups.push({ frequency: pt.frequency, first: pt.limit, last: pt.limit, conservative: pt.limit });
+      }
+    }
+    if (groups.length < 2) return null;
+    normalized.push({ kind: table.kind, points: groups });
+  }
+  return normalized.length ? normalized : null;
+}
+
+function interpolateLegacyTable(table: LegacyNormalizedTable, frequency: number): number | null {
+  const { points } = table;
+  let lo = 0;
+  let hi = points.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (points[mid].frequency < frequency) lo = mid + 1;
+    else hi = mid;
+  }
+  if (lo < points.length && points[lo].frequency === frequency) return points[lo].conservative;
+  if (lo === 0 || lo === points.length) return null;
+  const left = points[lo - 1];
+  const right = points[lo];
+  const ratio = (frequency - left.frequency) / (right.frequency - left.frequency);
+  const value = left.last + ratio * (right.first - left.last);
+  return Number.isFinite(ratio) && Number.isFinite(value) ? value : null;
+}
+
+function findConfigChannelSettings(
+  displayConfig: Record<string, unknown>, channel: number | null, importDetails: Record<string, unknown> | null,
+): Record<string, unknown> | null {
+  if (channel === null || !Array.isArray(displayConfig.channels)) return null;
+  let targetIndex = channel;
+  const mapping = dictionary(importDetails?.channel_mapping);
+  if (Array.isArray(mapping?.assignments)) {
+    const assigned = mapping.assignments.map(dictionary).find(row => row?.wav_channel_index === channel);
+    if (assigned) {
+      if (assigned.mode !== 'config' || !finite(assigned.channel_index)) return null;
+      targetIndex = assigned.channel_index;
+    }
+  }
+  for (const item of displayConfig.channels) {
+    const settings = dictionary(item);
+    if (settings?.channel_index === targetIndex) return settings;
+  }
+  return null;
+}
+
+function resolveSpectrumLimitBounds(
+  chart: Record<string, unknown>, axis: readonly number[], metric: 'fft' | 'octave',
+  channelSettings: Record<string, unknown> | null,
+): { lower?: (number | null)[]; upper?: (number | null)[] } {
+  const hasAuthoritative = Object.hasOwn(chart, 'lower_limits_db') || Object.hasOwn(chart, 'upper_limits_db');
+  if (hasAuthoritative) {
+    const lower = samples(chart.lower_limits_db, axis.length);
+    const upper = samples(chart.upper_limits_db, axis.length);
+    return {
+      lower: lower?.some(v => v !== null) ? lower : undefined,
+      upper: upper?.some(v => v !== null) ? upper : undefined,
+    };
+  }
+  if (!channelSettings) return {};
+  const prefix = metric === 'octave' ? 'oct' : 'fft';
+  const tables = parseLegacyLimitTables(channelSettings[`${prefix}_band_limits`]);
+  if (!tables) return {};
+  const chartMode = chart.golden_mode === 'absolute' || chart.golden_mode === 'delta' ? chart.golden_mode : 'off';
+  const rawCfgMode = text(channelSettings[`${prefix}_golden_mode`])?.toLowerCase();
+  const cfgMode = rawCfgMode === 'absolute' || rawCfgMode === 'delta' ? rawCfgMode : 'off';
+  if (cfgMode === 'delta' && chartMode !== 'delta') return {};
+  const isAbsolute = chartMode === 'absolute' || cfgMode === 'absolute';
+  const goldenOverlay = isAbsolute ? samples(chart.golden_overlay_levels_db, axis.length) : null;
+  if (isAbsolute && (!goldenOverlay || !goldenOverlay.some(v => v !== null))) {
+    return {};
+  }
+  const lower: (number | null)[] = [];
+  const upper: (number | null)[] = [];
+  for (let i = 0; i < axis.length; i++) {
+    let low: number | null = null;
+    let high: number | null = null;
+    for (const table of tables) {
+      const bound = interpolateLegacyTable(table, axis[i]);
+      if (bound === null) continue;
+      if (table.kind === 'lower') low = low === null ? bound : Math.max(low, bound);
+      else high = high === null ? bound : Math.min(high, bound);
+    }
+    if (low !== null && high !== null && low >= high) return {};
+    if (isAbsolute && goldenOverlay) {
+      const ref = goldenOverlay[i];
+      low = low !== null && ref !== null ? low + ref : null;
+      high = high !== null && ref !== null ? high + ref : null;
+      if ((low !== null && !Number.isFinite(low)) || (high !== null && !Number.isFinite(high))
+        || (low !== null && high !== null && low >= high)) return {};
+    }
+    lower.push(low);
+    upper.push(high);
+  }
+  return {
+    lower: lower.some(v => v !== null) ? lower : undefined,
+    upper: upper.some(v => v !== null) ? upper : undefined,
+  };
+}
+
+function resolveSegmentBadgeValue(
+  chart: Record<string, unknown>, soundPressure: boolean, unit: string, segmentIndex: 3 | 4,
+  lane: string | null, summary: DevelopHistoricalDashboard['summary'], steady: DevelopHistoricalDashboard['steadySegment'],
+  steadyChannelLabel: string | null,
+): string | undefined {
+  const chartField = soundPressure ? `segment${segmentIndex}_leq_db` : `segment${segmentIndex}_average`;
+  const direct = chart[chartField];
+  if (finite(direct)) {
+    return soundPressure ? `${direct.toFixed(1)} dB` : `${direct.toFixed(2)} ${unit}`;
+  }
+  if (lane && steadyChannelLabel === lane && steady?.status === 'ok') {
+    const seg = segmentIndex === 3 ? steady.segment3 : steady.segment4;
+    const segVal = soundPressure ? seg?.spl_leq_db : seg?.loudness_average;
+    if (finite(segVal)) {
+      return soundPressure ? `${segVal.toFixed(1)} dB` : `${segVal.toFixed(2)} ${unit}`;
+    }
+  }
+  if (lane && Array.isArray(summary?.rows)) {
+    const rowKey = `${soundPressure ? 'spl_average' : 'loudness_average'}_segment${segmentIndex}`;
+    const row = summary.rows.map(dictionary).find(item => item?.item_key === rowKey && savedChannelLabel(item.channel_label) === lane);
+    if (finite(row?.actual_value)) {
+      return soundPressure ? `${row.actual_value.toFixed(1)} dB` : `${row.actual_value.toFixed(2)} ${unit}`;
+    }
+  }
+  return undefined;
+}
+
+function acousticPlot(
+  title: string, raw: unknown, metric: 'spl' | 'loudness',
+  lane: string | null, summary: DevelopHistoricalDashboard['summary'],
+  steady: DevelopHistoricalDashboard['steadySegment'], steadyChannelLabel: string | null,
+): HistoricalDashboardPlot | null {
   const chart = dictionary(raw);
   if (!chart) return null;
   const soundPressure = metric === 'spl';
   const unit = soundPressure ? 'dB SPL' : chart.unit === 'sone' || chart.unit === 'phon' ? chart.unit : null;
   if (unit === null) return null;
-  const steadyHighlight = parseSteadyHighlight(chart.steady_segment);
-  if (steadyHighlight === null) return null;
+  const parsedHighlight = parseSteadyHighlight(chart.steady_segment);
+  if (parsedHighlight === null) return null;
+  const steadyHighlight = parsedHighlight && parsedHighlight.status === 'ok'
+    ? {
+      ...parsedHighlight,
+      segments: parsedHighlight.segments.map(band => {
+        const value_label = band.value_label ?? resolveSegmentBadgeValue(
+          chart, soundPressure, unit, band.segment_index, lane, summary, steady, steadyChannelLabel,
+        );
+        return value_label ? { ...band, value_label } : band;
+      }),
+    }
+    : parsedHighlight;
   const lower = chart[soundPressure ? 'lower_limit_db' : 'lower_limit'];
   const upper = chart[soundPressure ? 'upper_limit_db' : 'upper_limit'];
   return timePlot(title, chart.times_sec, [{ label: soundPressure ? '声压级' : '响度', data: chart[soundPressure ? 'values_db' : 'values'] }],
@@ -178,14 +370,18 @@ function acousticPlot(title: string, raw: unknown, metric: 'spl' | 'loudness'): 
 
 function frequencyPlot(
   title: string, raw: unknown, axisField: 'frequencies_hz' | 'center_freqs_hz',
+  kind: 'lines' | 'bars', channelSettings: Record<string, unknown> | null,
 ): HistoricalDashboardPlot | null {
   const chart = dictionary(raw);
   const axis = orderedAxis(chart?.[axisField], true);
   if (!chart || !axis) return null;
-  const logFrequency = chart.x_axis_scale === 'log';
+  const logFrequency = kind === 'bars' || chart.x_axis_scale === 'log';
   const difference = chart.golden_mode === 'delta';
-  const traces = [{ label: difference ? '与黄金样本的差值' : '测量', data: chart.levels_db }];
+  const bounds = resolveSpectrumLimitBounds(chart, axis, kind === 'bars' ? 'octave' : 'fft', channelSettings);
+  const traces: Trace[] = [{ label: difference ? '与黄金样本的差值' : '测量', data: chart.levels_db }];
   if (!difference) traces.push({ label: '黄金样本', data: chart.golden_overlay_levels_db });
+  if (bounds.lower) traces.push({ label: '下限', data: bounds.lower });
+  if (bounds.upper) traces.push({ label: '上限', data: bounds.upper });
   const bins = logFrequency ? axis.flatMap((frequency, index) => frequency > 0 ? [index] : []) : null;
   const x = bins ? bins.map(index => axis[index]) : axis;
   if (!x.length) return null;
@@ -193,12 +389,16 @@ function frequencyPlot(
     const values = bins ? bins.map(index => trace.values[index]) : trace.values;
     return values.some(point => point !== null) ? [{ label: trace.label, values }] : [];
   });
+  if (!series.length) return null;
   const weighting = chart.weighting;
   const yUnit = difference ? 'dB 差值'
     : weighting === 'A' || weighting === 'C' || weighting === 'Z' ? 'dB（' + weighting + ' 计权）' : 'dB';
-  return series.length ? { kind: 'lines', props: {
+  if (kind === 'bars') {
+    return { kind: 'bars', props: { label: title, x, series, xUnit: '频率 (Hz，1/3 倍频程)', yUnit } };
+  }
+  return { kind: 'lines', props: {
     label: title, x, series, xUnit: logFrequency ? '频率 (Hz，对数)' : '频率 (Hz)', yUnit, logFrequency,
-  } } : null;
+  } };
 }
 
 function currentTrace(raw: unknown): HeatmapProps['current'] | undefined {
@@ -232,7 +432,15 @@ function stftPlot(title: string, raw: unknown, { current, timeRangeSec }: Pick<H
 }
 
 function plotFor(
-  panel: DashboardPanel, title: string, charts: Record<string, unknown> | null, stftOptions: Pick<HeatmapProps, 'current' | 'timeRangeSec'>,
+  panel: DashboardPanel, title: string, charts: Record<string, unknown> | null,
+  stftOptions: Pick<HeatmapProps, 'current' | 'timeRangeSec'>,
+  context: {
+    channelSettings: Record<string, unknown> | null;
+    lane: string | null;
+    summary: DevelopHistoricalDashboard['summary'];
+    steadySegment: DevelopHistoricalDashboard['steadySegment'];
+    steadySegmentChannelLabel: string | null;
+  },
 ): HistoricalDashboardPlot | null {
   if (!charts) return null;
   switch (panel.type) {
@@ -242,13 +450,16 @@ function plotFor(
       return stftPlot(title, charts.stft, stftOptions);
     case 'spectrum':
     case 'vibration_spectrum':
-      return frequencyPlot(title, charts.fft, 'frequencies_hz');
+      return frequencyPlot(title, charts.fft, 'frequencies_hz', 'lines', context.channelSettings);
     case 'octave':
     case 'vibration_octave':
-      return frequencyPlot(title, charts.octave, 'center_freqs_hz');
+      return frequencyPlot(title, charts.octave, 'center_freqs_hz', 'bars', context.channelSettings);
     case 'spl':
     case 'loudness':
-      return acousticPlot(title, charts[panel.type], panel.type);
+      return acousticPlot(
+        title, charts[panel.type], panel.type,
+        context.lane, context.summary, context.steadySegment, context.steadySegmentChannelLabel,
+      );
     case 'vibration_frequency_stability': {
       const vibration = dictionary(charts.vibration);
       if (!vibration) return null;
@@ -294,8 +505,9 @@ function acousticMetricPills(
   else if (status === 'disabled') pills.push({ text: '全窗口' });
 
   const spl = metric === 'spl';
+  const digits = spl ? 1 : 2;
   const averageKey = `${metric}_average`;
-  const rowKeys = separate ? [`${averageKey}_segment3`, `${averageKey}_segment4`] : [averageKey, metric];
+  const rowKeys = separate ? [`${averageKey}_segment3`, `${averageKey}_segment4`] : [averageKey];
   const laneRows = Array.isArray(summary?.rows) ? summary.rows.map(dictionary)
     .filter(row => savedChannelLabel(row?.channel_label) === lane) : [];
   const rows = rowKeys.map(key => laneRows.find(row => row?.item_key === key));
@@ -303,30 +515,42 @@ function acousticMetricPills(
   const loudnessUnit = chart?.unit ?? laneSteady?.segment3?.loudness_unit ?? readings.find(reading => reading?.[2])?.[2];
   if (!spl && loudnessUnit !== 'sone' && loudnessUnit !== 'phon') return pills;
   const unit = spl ? 'dB' : loudnessUnit;
-  const fields = separate ? (spl ? ['segment3_leq_db', 'segment4_leq_db'] : ['segment3_average', 'segment4_average'])
-    : (spl ? ['leq_db', 'peak_db'] : ['average', 'peak']);
-  const savedSegment = [laneSteady?.segment3, laneSteady?.segment4];
-  const values = fields.map((field, index) => {
-    if (chart && Object.hasOwn(chart, field)) return chart[field];
-    const segmentValue = separate ? savedSegment[index]?.[spl ? 'spl_leq_db' : 'loudness_average'] : null;
-    const reading = readings[index];
-    const value = rows[index]?.actual_value;
-    if (reading?.[2] && reading[2] !== unit && !(spl && reading[2] === 'dB SPL')) return segmentValue;
-    return segmentValue ?? (finite(value) ? value : reading ? Number(reading[1]) : null);
-  });
-  if (values.some(finite)) {
-    const [first, second] = values.map(value => finite(value) ? value.toFixed(1) : '--');
-    pills.push({ text: separate ? `3段 ${first} / 4段 ${second} ${unit}` : `${spl ? 'Leq' : '均'} ${first} / 峰 ${second} ${unit}` });
+  if (separate) {
+    const fields = spl ? ['segment3_leq_db', 'segment4_leq_db'] : ['segment3_average', 'segment4_average'];
+    const savedSegment = [laneSteady?.segment3, laneSteady?.segment4];
+    const values = fields.map((field, index) => {
+      if (chart && Object.hasOwn(chart, field)) return chart[field];
+      const segmentValue = savedSegment[index]?.[spl ? 'spl_leq_db' : 'loudness_average'];
+      const reading = readings[index];
+      const value = rows[index]?.actual_value;
+      if (reading?.[2] && reading[2] !== unit && !(spl && reading[2] === 'dB SPL')) return segmentValue;
+      return segmentValue ?? (finite(value) ? value : reading ? Number(reading[1]) : null);
+    });
+    if (values.some(finite)) {
+      const [first, second] = values.map(value => finite(value) ? value.toFixed(digits) : '--');
+      pills.push({ text: `3段 ${first} / 4段 ${second} ${unit}` });
+    }
+  } else {
+    const field = spl ? 'leq_db' : 'average';
+    let avgValue: unknown = null;
+    if (chart && Object.hasOwn(chart, field)) {
+      avgValue = chart[field];
+    } else {
+      const reading = readings[0];
+      const value = rows[0]?.actual_value;
+      if (!reading?.[2] || reading[2] === unit || (spl && reading[2] === 'dB SPL')) {
+        avgValue = finite(value) ? value : reading ? Number(reading[1]) : null;
+      }
+    }
+    if (finite(avgValue)) {
+      pills.push({ text: `平均 ${avgValue.toFixed(digits)} ${unit}` });
+    }
   }
   return pills;
 }
 
 function panelMetricPills(panel: DashboardPanel, charts: Record<string, unknown> | null): string[] {
   if (!charts) return [];
-  if (panel.type === 'stft' || panel.type === 'vibration_stft') {
-    const score = dictionary(charts.stft_score)?.summary_score;
-    return finite(score) ? [`评分 ${score.toFixed(1)}`] : [];
-  }
   const vibration = dictionary(charts.vibration);
   if (!vibration) return [];
   if (panel.type === 'vibration_frequency_stability') {
@@ -394,16 +618,20 @@ export function parseDevelopHistoricalDashboard(
     const title = dashboardPanelTitles[panel.type];
     const channel = resolveDashboardChannel(panel, physical) ?? null;
     const channelCharts = channel === null ? null : dictionary(charts?.[String(channel)]);
+    const lane = channel === null ? null : `CH${channel + 1}`;
+    const channelSettings = findConfigChannelSettings(displayConfig, channel, importDetails);
     const stftOptions = panel.type === 'stft' || panel.type === 'vibration_stft' ? {
       current: currentTrace(channelCharts?.current_trace),
       timeRangeSec: analysisWindow ?? timeWindow(dictionary(channelCharts?.spl)?.x_axis_range_sec)
         ?? timeWindow(dictionary(channelCharts?.loudness)?.x_axis_range_sec) ?? undefined,
     } : {};
-    const plot = plotFor(panel, title, channelCharts, stftOptions);
+    const plot = plotFor(panel, title, channelCharts, stftOptions, {
+      channelSettings, lane, summary, steadySegment, steadySegmentChannelLabel,
+    });
     const channelLabel = channel === null ? null : text(labels?.[String(channel)]) ?? '通道 ' + (channel + 1);
     if (plot) plot.props.viewportKey = [expected.runId, expected.successfulAttemptId, panel.id, channel].join('/');
-    const metricPills = (panel.type === 'spl' || panel.type === 'loudness') && channel !== null
-      ? acousticMetricPills(panel.type, dictionary(channelCharts?.[panel.type]), `CH${channel + 1}`, summary, steadySegment, steadySegmentFailures)
+    const metricPills = (panel.type === 'spl' || panel.type === 'loudness') && lane !== null
+      ? acousticMetricPills(panel.type, dictionary(channelCharts?.[panel.type]), lane, summary, steadySegment, steadySegmentFailures)
       : panelMetricPills(panel, channelCharts);
     return { panel, title, channel, channelLabel, plot, ...stftOptions, ...(metricPills.length && { metricPills }) };
   });

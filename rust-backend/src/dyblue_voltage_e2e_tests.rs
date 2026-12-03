@@ -624,14 +624,66 @@ fn closed_loop_matrix() {
                     p["phase"] == "ended"
                         || (frame("end_frame").saturating_sub(frame("source_start_frame"))
                             >= u64::from(RATE)
-                            && view["channels"][0]["spl"]["status"] == "measured")
+                            && view["channels"][0]["spl"]["status"] == "measured"
+                            && p["loudness"][0]["status"] == "measured")
                 },
             );
             let view = &preview["snapshot"];
-            let live_spl = view["channels"][0]["spl"]["level_db"]
+            let live_ch = &view["channels"][0];
+            let live_spl = live_ch["spl"]["level_db"]
                 .as_f64()
                 .unwrap_or_else(|| panic!("{label}: {preview}"));
             close(&format!("{label} live preview"), live_spl, spl, 0.01);
+            let live_spec_freqs = live_ch["spectrum"]["frequencies_hz"]
+                .as_array()
+                .unwrap_or_else(|| panic!("{label} missing live spectrum: {preview}"));
+            let live_spec_levels = live_ch["spectrum"]["levels_db"]
+                .as_array()
+                .unwrap_or_else(|| panic!("{label} missing live spectrum levels: {preview}"));
+            assert!(
+                !live_spec_freqs.is_empty() && live_spec_freqs.len() <= 160,
+                "{label}: invalid spectrum len {}",
+                live_spec_freqs.len()
+            );
+            assert_eq!(live_spec_freqs.len(), live_spec_levels.len());
+            let live_oct_freqs = live_ch["octave"]["frequencies_hz"]
+                .as_array()
+                .unwrap_or_else(|| panic!("{label} missing live octave: {preview}"));
+            let live_oct_levels = live_ch["octave"]["levels_db"]
+                .as_array()
+                .unwrap_or_else(|| panic!("{label} missing live octave levels: {preview}"));
+            assert!(
+                !live_oct_freqs.is_empty() && live_oct_freqs.len() <= 32,
+                "{label}: invalid octave len {}",
+                live_oct_freqs.len()
+            );
+            let oct_1k_idx = live_oct_freqs
+                .iter()
+                .position(|f| (f.as_f64().unwrap_or(0.0) - 1000.0).abs() < 1e-6)
+                .expect("1000 Hz band in live octave");
+            let oct_1k_db = live_oct_levels[oct_1k_idx]
+                .as_f64()
+                .unwrap_or_else(|| panic!("{label} null 1000 Hz octave bar: {preview}"));
+            close(&format!("{label} live 1/3-octave 1 kHz"), oct_1k_db, spl, 0.5);
+            let live_spl_trace = live_ch["spl_trace"]["levels_db"]
+                .as_array()
+                .unwrap_or_else(|| panic!("{label} missing live spl_trace: {preview}"));
+            assert!(!live_spl_trace.is_empty() && live_spl_trace.len() <= 240);
+            let live_loud_trace = live_ch["loudness_trace"]["values"]
+                .as_array()
+                .unwrap_or_else(|| panic!("{label} missing live loudness_trace: {preview}"));
+            assert!(!live_loud_trace.is_empty() && live_loud_trace.len() <= 240);
+            assert_eq!(live_ch["loudness_trace"]["unit"], "phon");
+            let live_vib_times = live_ch["vibration"]["times_sec"]
+                .as_array()
+                .unwrap_or_else(|| panic!("{label} missing live vibration: {preview}"));
+            assert!(!live_vib_times.is_empty() && live_vib_times.len() <= 240);
+            let live_dom_hz = live_ch["vibration"]["dominant_hz"]
+                .as_array()
+                .and_then(|arr| arr.last())
+                .and_then(Value::as_f64)
+                .unwrap_or_else(|| panic!("{label} missing live dominant_hz: {preview}"));
+            close(&format!("{label} live dominant_hz"), live_dom_hz, 1000.0, 2.0);
             if index == 0 {
                 card.assert_stream(range, opens_before);
                 assert_ne!(
@@ -1042,11 +1094,18 @@ fn export_mono(db: &Path, run: &Value, leaf: &str, bits: u16) -> Vec<u8> {
     )
     .unwrap();
     let mut zip = zip::ZipArchive::new(fs::File::open(target).unwrap()).unwrap();
+    let root_manifest: Value =
+        serde_json::from_reader(zip.by_name("manifest.json").unwrap()).unwrap();
+    assert_eq!(root_manifest["schema"], "jingcheng-run-audio-export/v3");
     let mono = zip
         .file_names()
-        .find(|name| name.ends_with("/audio/CH1.wav"))
+        .find(|name| name.starts_with("audio/") && name.ends_with("_CH1.wav"))
         .unwrap()
         .to_owned();
+    assert_eq!(
+        root_manifest["records"][0]["audio"]["channels"][0]["path"].as_str(),
+        Some(mono.as_str())
+    );
     let mut bytes = Vec::new();
     zip.by_name(&mono).unwrap().read_to_end(&mut bytes).unwrap();
     let (info, hash) = validate_wav_and_hash(&mut Cursor::new(&bytes), RATE).unwrap();
@@ -1095,7 +1154,18 @@ fn verify_mixed_archive(db: &Path, runs: &[Value; 2], mono: &[Vec<u8>; 2]) {
             .iter()
             .find(|record| record["run_id"] == id.as_str())
             .unwrap();
-        let name = format!("{}/audio/CH1.wav", record["directory"].as_str().unwrap());
+        let rec_manifest: Value = serde_json::from_reader(
+            zip.by_name(record["manifest"].as_str().unwrap()).unwrap(),
+        )
+        .unwrap();
+        let name = rec_manifest["audio"]["channels"][0]["path"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(
+            name.starts_with("audio/") && name.ends_with("_CH1.wav"),
+            "unexpected audio member path: {name}"
+        );
         let mut bytes = Vec::new();
         zip.by_name(&name).unwrap().read_to_end(&mut bytes).unwrap();
         // Only the dedicated mono export attaches a calibration LIST chunk.

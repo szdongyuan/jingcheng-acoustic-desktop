@@ -715,7 +715,7 @@ mod tests {
                 && check.source_channel == Some(5)));
         let expected_leq = 20.0 * (0.1 / 2.0_f64.sqrt() / 2e-5).log10();
         assert!((result.channels[0].spl_leq_db.unwrap() - expected_leq).abs() < 1e-5);
-        assert!(result.channels[0].fft.is_some() && result.channels[0].stft_score.is_some());
+        assert!(result.channels[0].fft.is_some() && result.channels[0].stft_score.is_none());
         let vibration = result.channels[1].vibration.as_ref().unwrap();
         assert!((vibration.overall_rms - 0.1 / 2.0_f64.sqrt()).abs() < 1e-6);
         assert!(vibration.dominant_frequency_hz.is_some());
@@ -796,7 +796,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!((result.start_frame, result.end_frame), (201, 760));
-        assert!(result.channels[0].calibrated && result.channels[0].stft_score.is_some());
+        assert!(result.channels[0].calibrated && result.channels[0].stft_score.is_none());
         assert_eq!(result.overview.len(), 2);
         assert!(result
             .judgment

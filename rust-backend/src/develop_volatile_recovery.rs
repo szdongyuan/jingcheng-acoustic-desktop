@@ -136,7 +136,7 @@ impl From<PacketCustody> for ObservedCustody {
 
 impl EvidenceMetadata {
     fn from_input(input: &VolatileRunInput<'_>) -> Result<Self> {
-        if !crate::develop_run_judgment::develop_uuid(input.run_id)
+        if !crate::develop_run_judgment::develop_run_id(input.run_id)
             || input.projected.len() > MAX_RAW_BATCH_BLOCKS
             || input
                 .raw_tail
@@ -209,7 +209,7 @@ impl EvidenceMetadata {
     fn sample_count(&self) -> io::Result<u64> {
         if self.version != 1
             || !self.diagnostic_only
-            || !crate::develop_run_judgment::develop_uuid(&self.run_id)
+            || !crate::develop_run_judgment::develop_run_id(&self.run_id)
             || self.sample_rate == 0
             || self.source_channels == 0
             || self.projected_physical_columns.len() > usize::from(u16::MAX)

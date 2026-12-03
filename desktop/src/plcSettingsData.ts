@@ -19,7 +19,7 @@ const result = [
 ] as const;
 const measurements = [
   ['res_spl_offset', '声压级地址', 'real'], ['res_vibrate_data_offset', '振动值地址', 'real'],
-  ['res_score_offset', '评分地址', 'real'], ['res_loudness_offset', '响度地址', 'real'], ['res_ai_score_offset', 'AI 评分地址', 'real'],
+  ['res_loudness_offset', '响度地址', 'real'], ['res_ai_score_offset', 'AI 评分地址', 'real'],
 ] as const;
 const auxiliary = [
   ['current_value_offset', '电流地址', 'real'],

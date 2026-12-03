@@ -203,7 +203,7 @@ test('historical loading is separate from the score, both lanes paint HD, retry 
   await render(savedDashboard(cache, stftCache));
   loading(acoustic());
   loading(vibration());
-  assert.match(acoustic().querySelector('.panel-heading').textContent, /评分 91\.4/);
+  assert.doesNotMatch(acoustic().querySelector('.panel-heading').textContent, /评分/);
   const sibling = document.querySelector(`${panel('spl')} canvas`);
   assert.ok(sibling);
   assert.deepEqual(calls.map(p => p.source_channel), [4]);
@@ -291,14 +291,12 @@ function Legacy({ dashboard } = {}) {
   return h(AnalysisDashboard, { analysis, dashboard, judgment: { label: 'OK', source: 'auto' }, judgmentPending: false });
 }
 
-test('floating an expanded legacy score card keeps the measured, unclamped slot across consecutive drags', async () => mount(async ({ window, document, render }) => {
+test('floating a tall legacy STFT card ignores legacy stft_score and keeps the measured slot across consecutive drags', async () => mount(async ({ window, document, render }) => {
   window.backend = { invoke: async () => legacyReady };
   await render(h(Legacy));
   const card = legacyStftCard(document);
   await until(() => legacyHeatmap(card));
-  const details = card.querySelector('.stft-score details');
-  await click(details.querySelector('summary'));
-  assert.equal(details.open, true);
+  assert.equal(card.querySelector('.stft-score'), null);
   const initial = rect(430, 100, 265, 620);
   card.getBoundingClientRect = () => card.dataset.floating ? rect(430, 100, 330, 230) : initial;
   const slot = () => document.querySelector('.chart-card-placeholder');
@@ -310,7 +308,6 @@ test('floating an expanded legacy score card keeps the measured, unclamped slot 
   }
   await click([...card.querySelectorAll('button')].find(button => button.textContent === '还原'));
   assert.equal(slot(), null);
-  assert.equal(details.open, true);
 }));
 
 test('legacy complete polls without AI and paints quantized STFT while keeping judgment and sibling charts', async () => mount(async ({ window, document, render, raster }) => {
