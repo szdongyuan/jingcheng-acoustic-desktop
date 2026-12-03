@@ -13,7 +13,7 @@ import {
 } from './chartViewport';
 
 export type AnalysisSample = number | null;
-type CanvasView = { plot: PlotArea; visible: ChartViewport; full: ChartViewport };
+type CanvasView = { plot: PlotArea; visible: ChartViewport; full: ChartViewport; hoveredX?: number | null };
 type Drawing = (ctx: CanvasRenderingContext2D, view: CanvasView) => void;
 type ChartSelection = { start: (at: number) => void; move: (at: number) => void; finish: (at: number) => void; cancel: () => void };
 type Gesture = { kind: 'pan' | 'box' | 'selection'; id: number; start: ChartPoint; plot: PlotArea; visible: ChartViewport };
@@ -79,12 +79,13 @@ function AnalysisCanvas({ label, draw, full, colorScale = false, extraRight = 0,
   const [manual, setManual] = useState<{ key: string | undefined; visible: ChartViewport; full: ChartViewport } | null>(null);
   const scopedManual = manual && manual.key === resetKey ? manual : null;
   const visible = scopedManual ? reconcileChartViewport(scopedManual.visible, scopedManual.full, full, minimumX) : full;
-  const drawing = useRef({ draw, full, visible, colorScale, extraRight, minimumX });
   const selection = useRef(drag);
   const gesture = useRef<Gesture | null>(null);
   const [hover, setHover] = useState<{ point: ChartPoint; plot: PlotArea } | null>(null);
   const hoverFraction = hover && chartPointFraction(hover.plot, hover.point);
   const hovered = hoverFraction && hoverReadout?.(chartValue(visible.x, hoverFraction.x), visible, chartValue(visible.y, hoverFraction.y));
+  const hoveredX = hovered ? hovered.x : null;
+  const drawing = useRef({ draw, full, visible, colorScale, extraRight, minimumX, hoveredX });
   const hoverX = hover && hovered ? hover.plot.left + chartFraction(visible.x, hovered.x) * hover.plot.width : 0;
   const hoverY = hover && hovered ? hover.plot.bottom - chartFraction(visible.y, hovered.y) * hover.plot.height : 0;
   const [rubberBand, setRubberBand] = useState<{ start: ChartPoint; end: ChartPoint } | null>(null);
@@ -117,7 +118,9 @@ function AnalysisCanvas({ label, draw, full, colorScale = false, extraRight = 0,
     ctx.clearRect(0, 0, width, height);
     const contents = drawing.current;
     const plot = plotArea(width, height, contents.colorScale, contents.extraRight);
-    if (plot.width > 0 && plot.height > 0) contents.draw(ctx, { plot, visible: contents.visible, full: contents.full });
+    if (plot.width > 0 && plot.height > 0) {
+      contents.draw(ctx, { plot, visible: contents.visible, full: contents.full, hoveredX: contents.hoveredX });
+    }
   }, []);
   const schedulePaint = useCallback(() => {
     if (!window.requestAnimationFrame) { paint(); return; }
@@ -149,7 +152,7 @@ function AnalysisCanvas({ label, draw, full, colorScale = false, extraRight = 0,
     setHover(null);
   }, [resetKey]);
   useLayoutEffect(() => {
-    drawing.current = { draw, full, visible, colorScale, extraRight, minimumX };
+    drawing.current = { draw, full, visible, colorScale, extraRight, minimumX, hoveredX };
     if (scopedManual && visible !== scopedManual.visible) {
       setManual(equalChartViewport(visible, full) ? null : { key: resetKey, visible, full });
     }
@@ -158,7 +161,7 @@ function AnalysisCanvas({ label, draw, full, colorScale = false, extraRight = 0,
       animation.current = null;
     }
     paint();
-  }, [draw, full, visible, colorScale, extraRight, minimumX, scopedManual, resetKey, paint]);
+  }, [draw, full, visible, colorScale, extraRight, minimumX, hoveredX, scopedManual, resetKey, paint]);
   useLayoutEffect(() => {
     if (!drag && gesture.current?.kind === 'selection') {
       const id = gesture.current.id;
@@ -497,7 +500,14 @@ type WindowSelection = { domain: Span; start: number; end: number; onMove?: (sta
 
 const noSteadyBands: readonly SteadyChartBand[] = [];
 const steadyColor = (band: SteadyChartBand) => band.status === 'ng' ? '#dc2626' : band.segment_index === 3 ? palette[0] : '#15803d';
-const steadyDuration = (band: SteadyChartBand) => `第${band.segment_index}段 ${(band.end_sec - band.start_sec).toFixed(2)}s`;
+const steadyBadgeText = (band: SteadyChartBand) =>
+  `第${band.segment_index}段${band.value_label ? ` ${band.value_label}` : ''}${band.status === 'ng' ? ' · NG' : ''}`;
+
+function seriesStyle(label: string, index: number): { color: string; dash?: number[] } {
+  if (label === '上限') return { color: '#dc2626', dash: [5, 3] };
+  if (label === '下限') return { color: '#d97706', dash: [5, 3] };
+  return { color: palette[index % palette.length] };
+}
 
 export function AnalysisLines({ label, x, series, xUnit, yUnit, yBounds, logFrequency = false, selection, figureLabel, caption, viewportKey,
   nativeSpectrum, steadyHighlight, hoverUnit, hoverEndInclusive = true, lowerLimit, upperLimit }: {
@@ -605,10 +615,12 @@ export function AnalysisLines({ label, x, series, xUnit, yUnit, yBounds, logFreq
       ctx.restore();
     }
     for (const [index, line] of series.entries()) {
-      const color = palette[index % palette.length];
+      const { color, dash } = seriesStyle(line.label, index);
+      ctx.save();
       ctx.strokeStyle = color;
       ctx.fillStyle = color;
       ctx.lineWidth = 1.7;
+      if (dash) ctx.setLineDash(dash);
       ctx.beginPath();
       let connected = false;
       for (let i = 0; i < axis.length; i++) {
@@ -622,10 +634,11 @@ export function AnalysisLines({ label, x, series, xUnit, yUnit, yBounds, logFreq
         connected = true;
       }
       ctx.stroke();
+      ctx.restore();
     }
     for (const band of bands) {
       if (band.end_sec <= visible.x.min || band.start_sec >= visible.x.max) continue;
-      const text = `${steadyDuration(band)}${band.status === 'ng' ? ' · NG' : ''}`;
+      const text = steadyBadgeText(band);
       ctx.font = '600 10px system-ui, sans-serif';
       const width = ctx.measureText(text).width + 10;
       const center = (Math.max(plot.left, toX(band.start_sec)) + Math.min(plot.right, toX(band.end_sec))) / 2;
@@ -647,10 +660,9 @@ export function AnalysisLines({ label, x, series, xUnit, yUnit, yBounds, logFreq
   } : { read: visible => chartCsv(x, xUnit, series.map(trace => ({ ...trace, label: `${trace.label} (${yUnit})` })), visible, axis) };
   const showLegend = series.length > 1 || bands.length > 0;
   return <figure className="analysis-figure" aria-label={figureLabel}>
-    {steadyHighlight?.status === 'failed' && <SteadySegmentFailure reason={steadyHighlight.failure_reason} />}
     <AnalysisCanvas resetKey={identity} label={`${label}，横轴${xUnit}，纵轴${yUnit}`} draw={draw} full={full} drag={drag} csv={csv} hoverReadout={hoverReadout} />
     {(showLegend || caption) && <figcaption className={showLegend ? 'analysis-legend' : 'analysis-scale'}>
-      {showLegend && series.map((trace, index) => <span key={trace.label}><i style={{ backgroundColor: palette[index % palette.length] }} />
+      {showLegend && series.map((trace, index) => <span key={trace.label}><i style={{ backgroundColor: seriesStyle(trace.label, index).color }} />
         {bands.length && series.length === 1 ? '完整分析窗口曲线' : trace.label}</span>)}
       {bands.map(band => <span key={band.segment_index}><i className="steady-legend-swatch" style={{ color: steadyColor(band), backgroundColor: `${steadyColor(band)}22` }} />
         第 {band.segment_index} 段平稳区间（{band.start_sec.toFixed(2)}–{band.end_sec.toFixed(2)} s）{band.status === 'ng' && ' · NG'}</span>)}
@@ -659,8 +671,255 @@ export function AnalysisLines({ label, x, series, xUnit, yUnit, yBounds, logFreq
   </figure>;
 }
 
-export function SteadySegmentFailure({ reason }: { reason: string | null }) {
-  return <p className="steady-failure" role="alert">4 段平稳段分段失败：{reason}</p>;
+const isoMajorFrequencies = [16, 25, 31.5, 63, 125, 250, 500, 1000, 2000, 4000, 8000, 16000, 20000];
+const isoAllThirdOctaveFrequencies = [
+  16, 20, 25, 31.5, 40, 50, 63, 80, 100, 125, 160, 200, 250, 315, 400, 500,
+  630, 800, 1000, 1250, 1600, 2000, 2500, 3150, 4000, 5000, 6300, 8000, 10000, 12500, 16000, 20000,
+];
+const defaultThirdOctaveLogStep = Math.log10(2) / 3;
+
+function formatIsoTickLabel(hz: number): string {
+  return hz >= 1000 ? `${Number((hz / 1000).toPrecision(4))}k` : String(hz);
+}
+
+function formatIsoCenterReadout(hz: number): string {
+  if (hz >= 1000) {
+    const khz = Number((hz / 1000).toPrecision(4));
+    return `${khz} kHz (${Math.round(hz)} Hz)`;
+  }
+  return `${Number(hz.toPrecision(4))} Hz`;
+}
+
+function barExtent(series: readonly Series[]): Span {
+  let min = Infinity;
+  let max = -Infinity;
+  for (const trace of series) {
+    for (const value of trace.values) {
+      if (value === null || !Number.isFinite(value)) continue;
+      min = Math.min(min, value);
+      max = Math.max(max, value);
+    }
+  }
+  if (!Number.isFinite(min) || !Number.isFinite(max)) return { min: 0, max: 100 };
+  const span = Math.max(4, max - min);
+  return {
+    min: Math.floor((min - span * 0.12) * 2) / 2,
+    max: Math.ceil((max + span * 0.08) * 2) / 2,
+  };
+}
+
+function drawIsoBarAxes(ctx: CanvasRenderingContext2D, plot: PlotArea, xSpan: Span, xLabel: string, ySpan: Span, yLabel: string) {
+  const minHz = (10 ** xSpan.min) * (1 - 1e-6);
+  const maxHz = (10 ** xSpan.max) * (1 + 1e-6);
+  const pool = xSpan.max - xSpan.min < 0.95 ? isoAllThirdOctaveFrequencies : isoMajorFrequencies;
+  const isoSelected = pool.filter(freq => freq >= minHz && freq <= maxHz);
+  const fallback = isoSelected.length >= 2 ? null : logTicks(xSpan.min, xSpan.max, Math.max(2, Math.min(7, Math.floor(plot.width / 58))));
+  const tickFreqs = fallback ? fallback.values : isoSelected;
+  const xCoords = fallback ? fallback.logPositions : tickFreqs.map(Math.log10);
+  const xPositions = xCoords.map(coord => plot.left + chartFraction(xSpan, coord) * plot.width);
+  const yTarget = Math.max(3, Math.min(7, Math.floor(plot.height / 42)));
+  const yTicks = linearTicks(ySpan.min, ySpan.max, yTarget);
+  const yPosition = (value: number) => plot.bottom - chartFraction(ySpan, value) * plot.height;
+
+  ctx.font = '10px system-ui, sans-serif';
+  ctx.fillStyle = labelColor;
+  ctx.lineWidth = 1;
+  ctx.strokeStyle = gridColor;
+  ctx.beginPath();
+  for (const position of xPositions) {
+    const snapped = Math.round(position) + 0.5;
+    ctx.moveTo(snapped, plot.top); ctx.lineTo(snapped, plot.bottom);
+  }
+  for (const value of yTicks.values) {
+    const snapped = Math.round(yPosition(value)) + 0.5;
+    ctx.moveTo(plot.left, snapped); ctx.lineTo(plot.right, snapped);
+  }
+  ctx.stroke();
+
+  ctx.strokeStyle = axisColor;
+  const leftSpine = Math.round(plot.left) + 0.5;
+  const bottomSpine = Math.round(plot.bottom) + 0.5;
+  ctx.beginPath();
+  ctx.moveTo(leftSpine, plot.top); ctx.lineTo(leftSpine, bottomSpine); ctx.lineTo(plot.right, bottomSpine);
+  ctx.textBaseline = 'top';
+  let previousRight = -Infinity;
+  for (const [index, position] of xPositions.entries()) {
+    const label = fallback ? formatTickLabel(tickFreqs[index], fallback.step) : formatIsoTickLabel(tickFreqs[index]);
+    const width = ctx.measureText(label).width;
+    if (width > plot.width) continue;
+    const centeredLeft = position - width / 2;
+    const clampedLeft = Math.max(plot.left, Math.min(plot.right - width, centeredLeft));
+    const nudgedLeft = Math.max(clampedLeft, previousRight + 2);
+    if (nudgedLeft + width > plot.right || position < nudgedLeft - 6 || position > nudgedLeft + width + 6) continue;
+    ctx.textAlign = 'left';
+    ctx.fillText(label, nudgedLeft, plot.bottom + 6);
+    ctx.moveTo(position, plot.bottom); ctx.lineTo(position, plot.bottom + 4);
+    previousRight = nudgedLeft + width;
+  }
+
+  ctx.textAlign = 'right';
+  ctx.textBaseline = 'middle';
+  let maxTickWidth = 0;
+  forEachVerticalTick(yTicks.values, yPosition, (value, position) => {
+    const label = formatTickLabel(value, yTicks.step);
+    maxTickWidth = Math.max(maxTickWidth, ctx.measureText(label).width);
+    ctx.fillText(label, plot.left - 6, position, Math.max(1, plot.left - 8));
+    ctx.moveTo(plot.left - 4, position); ctx.lineTo(plot.left, position);
+  });
+  ctx.stroke();
+
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'top';
+  ctx.fillText(xLabel, plot.left + plot.width / 2, plot.bottom + 20);
+  if (plot.height >= 160 && plot.left - 9 - maxTickWidth >= 10) {
+    ctx.save();
+    ctx.translate(8, plot.top + plot.height / 2);
+    ctx.rotate(-Math.PI / 2);
+    ctx.textBaseline = 'middle';
+    ctx.fillText(yLabel, 0, 0);
+    ctx.restore();
+  }
+}
+
+export type AnalysisBarsProps = {
+  label: string;
+  x: readonly number[];
+  series: readonly Series[];
+  xUnit?: string;
+  yUnit: string;
+  yBounds?: Span;
+  figureLabel?: string;
+  caption?: ReactNode;
+  viewportKey?: string | number;
+  nativeSpectrum?: NativeSpectrumCsv | null;
+};
+
+export function AnalysisBars({
+  label, x, series, xUnit = '频率 (Hz，1/3 倍频程)', yUnit, yBounds, figureLabel, caption, viewportKey, nativeSpectrum,
+}: AnalysisBarsProps) {
+  const positiveIndices = useMemo(() => x.flatMap((freq, index) => freq > 0 && Number.isFinite(freq) ? [index] : []), [x]);
+  const frequencies = useMemo(() => positiveIndices.map(index => x[index]), [x, positiveIndices]);
+  const axis = useMemo(() => frequencies.map(Math.log10), [frequencies]);
+  const projectedSeries = useMemo(() => series.map(trace => ({
+    label: trace.label,
+    values: positiveIndices.map(index => trace.values[index] ?? null),
+  })), [series, positiveIndices]);
+  const slotSteps = useMemo(() => axis.map((coord, index) => {
+    const left = index > 0 ? coord - axis[index - 1] : null;
+    const right = index + 1 < axis.length ? axis[index + 1] - coord : null;
+    const step = left !== null && right !== null ? Math.min(left, right) : (left ?? right ?? defaultThirdOctaveLogStep);
+    return step > 0 && Number.isFinite(step) ? step : defaultThirdOctaveLogStep;
+  }), [axis]);
+  const full = useMemo(() => {
+    if (!axis.length) return { x: { min: 1, max: 4.3 }, y: yBounds ?? { min: 0, max: 100 } };
+    const leftPad = (slotSteps[0] ?? defaultThirdOctaveLogStep) * 0.5;
+    const rightPad = (slotSteps[slotSteps.length - 1] ?? defaultThirdOctaveLogStep) * 0.5;
+    return {
+      x: { min: axis[0] - leftPad, max: axis[axis.length - 1] + rightPad },
+      y: yBounds ?? barExtent(projectedSeries),
+    };
+  }, [axis, slotSteps, yBounds, projectedSeries]);
+
+  const hoverReadout: HoverReadout = useCallback((at, visible) => {
+    const primary = projectedSeries[0]?.values;
+    if (!primary || !axis.length) return null;
+    let closest: { index: number; value: number; distance: number } | null = null;
+    for (let i = 0; i < axis.length; i++) {
+      const coord = axis[i];
+      const value = primary[i];
+      if (value === null || !Number.isFinite(value) || coord < visible.x.min || coord > visible.x.max) continue;
+      const distance = Math.abs(coord - at);
+      if (distance <= (slotSteps[i] ?? defaultThirdOctaveLogStep) * 1.5 && (!closest || distance < closest.distance)) {
+        closest = { index: i, value, distance };
+      }
+    }
+    if (!closest) return null;
+    const { index, value } = closest;
+    const extras = projectedSeries.slice(1).flatMap(trace => {
+      const point = trace.values[index];
+      return point !== null && Number.isFinite(point) ? [`${trace.label} ${point.toFixed(2)}`] : [];
+    });
+    return {
+      x: axis[index],
+      y: value,
+      text: `${formatIsoCenterReadout(frequencies[index])} · ${value.toFixed(2)} ${yUnit}`,
+      region: extras.length ? `1/3 倍频程 · ${extras.join(' · ')}` : '1/3 倍频程频带',
+    };
+  }, [projectedSeries, axis, slotSteps, frequencies, yUnit]);
+
+  const draw: Drawing = useCallback((ctx, { plot, visible, hoveredX }) => {
+    const toX = (value: number) => plot.left + chartFraction(visible.x, value) * plot.width;
+    const toY = (value: number) => plot.bottom - chartFraction(visible.y, value) * plot.height;
+    drawIsoBarAxes(ctx, plot, visible.x, xUnit, visible.y, yUnit);
+    ctx.save();
+    clipPlot(ctx, plot);
+    const primary = projectedSeries[0];
+    const xSpanWidth = Math.max(1e-9, visible.x.max - visible.x.min);
+    if (primary) {
+      for (let i = 0; i < axis.length; i++) {
+        const value = primary.values[i];
+        if (value === null || !Number.isFinite(value)) continue;
+        const slotPx = ((slotSteps[i] ?? defaultThirdOctaveLogStep) / xSpanWidth) * plot.width;
+        const barWidth = Math.max(3, Math.min(slotPx * 0.68, Math.max(3, slotPx - 1)));
+        const cx = toX(axis[i]);
+        const left = cx - barWidth / 2;
+        if (left > plot.right || left + barWidth < plot.left) continue;
+        const topY = toY(value);
+        const baseY = plot.bottom;
+        const y = Math.min(topY, baseY);
+        const height = Math.max(1.5, Math.abs(baseY - topY));
+        const active = hoveredX !== null && hoveredX !== undefined && Math.abs(hoveredX - axis[i]) < 1e-9;
+        ctx.fillStyle = active ? '#2563eb' : '#1d5fd6';
+        ctx.strokeStyle = active ? '#1e3a8a' : '#174da7';
+        ctx.lineWidth = active ? 1.5 : 1;
+        ctx.fillRect(left, y, barWidth, height);
+        ctx.strokeRect(left, y, barWidth, height);
+      }
+    }
+    for (const [offset, overlay] of projectedSeries.slice(1).entries()) {
+      const { color, dash } = seriesStyle(overlay.label, offset + 1);
+      ctx.save();
+      ctx.strokeStyle = color;
+      ctx.fillStyle = color;
+      ctx.lineWidth = 1.75;
+      if (dash) ctx.setLineDash(dash);
+      ctx.beginPath();
+      let connected = false;
+      for (let i = 0; i < axis.length; i++) {
+        const value = overlay.values[i];
+        if (value === null || !Number.isFinite(value)) { connected = false; continue; }
+        const px = toX(axis[i]);
+        const py = toY(value);
+        if (connected) ctx.lineTo(px, py);
+        else ctx.moveTo(px, py);
+        if (!connected && overlay.values[i + 1] == null) ctx.fillRect(px - 1.5, py - 1.5, 3, 3);
+        connected = true;
+      }
+      ctx.stroke();
+      ctx.restore();
+    }
+    ctx.restore();
+  }, [xUnit, yUnit, projectedSeries, axis, slotSteps]);
+
+  const identity = JSON.stringify([viewportKey, label, xUnit, yUnit, 'bars']);
+  const csv: ChartCsvOutput | undefined = nativeSpectrum === null ? undefined : nativeSpectrum ? {
+    scope: {
+      key: JSON.stringify([nativeSpectrum.source, nativeSpectrum.sourceChannel, nativeSpectrum.metric]),
+      isCurrent: nativeSpectrum.isCurrent,
+    },
+    read: visible => readSpectrumCsv(nativeSpectrum, visible && visibleFrequencyHz(visible, frequencies, axis, true)),
+  } : {
+    read: visible => chartCsv(frequencies, xUnit, projectedSeries.map(trace => ({ ...trace, label: `${trace.label} (${yUnit})` })), visible, axis),
+  };
+  const showLegend = projectedSeries.length > 1;
+  return <figure className="analysis-figure" aria-label={figureLabel}>
+    <AnalysisCanvas resetKey={identity} label={`${label}，横轴${xUnit}，纵轴${yUnit}`} draw={draw} full={full} csv={csv} hoverReadout={hoverReadout} />
+    {(showLegend || caption) && <figcaption className={showLegend ? 'analysis-legend' : 'analysis-scale'}>
+      {showLegend && projectedSeries.map((trace, index) => <span key={trace.label}><i style={{ backgroundColor: seriesStyle(trace.label, index).color }} />
+        {trace.label}</span>)}
+      {caption}
+    </figcaption>}
+  </figure>;
 }
 
 const heatColors = [[20, 39, 67], [26, 91, 146], [34, 169, 174], [244, 220, 100]];

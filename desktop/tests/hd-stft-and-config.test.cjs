@@ -529,16 +529,16 @@ test('authoritative SPL and loudness fields produce their own primary and second
     loudness: { ...secondary, segment3_average: 27, segment4_average: 35.2, unit: 'phon' } } };
   const summary = { steady_segment_failures: [{ channel_label: 'CH2', reason: 'outdated' }], rows: [] };
   let pills = pillMap(charts, summary);
-  assert.deepEqual(pills['spl-0'], [ok('第3/4段平稳'), scalar('Leq 61.0 / 峰 67.3 dB')]);
-  assert.deepEqual(pills['loudness-0'], [ok('第3/4段合并'), scalar('均 1.2 / 峰 3.3 sone')]);
+  assert.deepEqual(pills['spl-0'], [ok('第3/4段平稳'), scalar('平均 61.0 dB')]);
+  assert.deepEqual(pills['loudness-0'], [ok('第3/4段合并'), scalar('平均 1.20 sone')]);
   assert.deepEqual(pills['spl-1'], [ok('第3/4段分判'), scalar('3段 43.1 / 4段 51.5 dB')]);
-  assert.deepEqual(pills['loudness-1'], [ok('第3/4段分判'), scalar('3段 27.0 / 4段 35.2 phon')]);
+  assert.deepEqual(pills['loudness-1'], [ok('第3/4段分判'), scalar('3段 27.00 / 4段 35.20 phon')]);
   Object.assign(charts[4].spl, { steady_status: 'disabled' });
   Object.assign(charts[4].loudness, { steady_status: 'disabled' });
   for (const chart of Object.values(charts[1])) Object.assign(chart, { steady_status: 'failed', failure_reason: '仅检测到两段' });
   pills = pillMap(charts, summary);
-  assert.deepEqual(pills['spl-0'], [scalar('全窗口'), scalar('Leq 61.0 / 峰 67.3 dB')]);
-  assert.deepEqual(pills['loudness-0'], [scalar('全窗口'), scalar('均 1.2 / 峰 3.3 sone')]);
+  assert.deepEqual(pills['spl-0'], [scalar('全窗口'), scalar('平均 61.0 dB')]);
+  assert.deepEqual(pills['loudness-0'], [scalar('全窗口'), scalar('平均 1.20 sone')]);
   assert.deepEqual(pills['spl-1'], [failure('仅检测到两段')]);
   assert.deepEqual(pills['loudness-1'], [failure('仅检测到两段')]);
 });
@@ -563,7 +563,7 @@ test('archived CH2 nested steady scope takes precedence and uses only CH2 segmen
   archived.frozen_config.selected_channels = [0, 1];
   const lane = type => parseDashboard(archived, selection).panels.find(p => p.channel === 1 && p.panel.type === type);
   assert.deepEqual(lane('spl').metricPills, [ok('第3/4段分判'), scalar('3段 48.0 / 4段 51.0 dB')]);
-  assert.deepEqual(lane('loudness').metricPills, [ok('第3/4段分判'), scalar('3段 3.7 / 4段 6.2 sone')]);
+  assert.deepEqual(lane('loudness').metricPills, [ok('第3/4段分判'), scalar('3段 3.70 / 4段 6.20 sone')]);
 
   summary.steady_segment_failures = [{ channel_label: 'CH2', reason: '旧摘要原因' }];
   spl.steady_segment = { ...scope, status: 'failed', failure_reason: 'CH2 仅检测到两段', segments: [] };
@@ -585,14 +585,15 @@ test('archived summaries are used only for the matching CH label; current surviv
     segment3: null, segment4: null };
   const summary = { rows, steady_segment_channel_label: 'CH5', steady_segment: steady };
   let pills = pillMap(charts, summary);
-  assert.deepEqual(pills['spl-0'], [scalar('全窗口'), scalar('Leq 60.0 / 峰 66.0 dB')]);
+  assert.deepEqual(pills['spl-0'], [scalar('全窗口'), scalar('平均 60.0 dB')]);
   assert.deepEqual(pills['loudness-0'], [scalar('全窗口')]);
   assert.deepEqual(pills['spl-1'], []);
-  assert.deepEqual(pills['loudness-1'], [scalar('均 18.0 / 峰 30.0 phon')]);
+  assert.deepEqual(pills['loudness-1'], [scalar('平均 18.00 phon')]);
   const unitlessChart = { ...charts, 1: { ...charts[1], loudness: {} } };
-  assert.deepEqual(pillMap(unitlessChart, { rows: [row('loudness', 'CH2', null, '27.5 dB')] })['loudness-1'], []);
-  assert.deepEqual(pillMap(unitlessChart, { rows: [row('loudness', 'CH2', null, '27.5 phon')] })['loudness-1'],
-    [scalar('均 -- / 峰 27.5 phon')]);
+  assert.deepEqual(pillMap(unitlessChart, { rows: [row('loudness_average', 'CH2', null, '27.5 dB')] })['loudness-1'], []);
+  assert.deepEqual(pillMap(unitlessChart, { rows: [row('loudness', 'CH2', null, '27.5 phon')] })['loudness-1'], []);
+  assert.deepEqual(pillMap(unitlessChart, { rows: [row('loudness_average', 'CH2', null, '27.5 phon')] })['loudness-1'],
+    [scalar('平均 27.50 phon')]);
   const segment = { start_sec: 1.5, end_sec: 2.7, offset_from_onset_sec: 0.5, spl_min_db: 40, spl_max_db: 54, spl_leq_db: 49.5,
     loudness_min: 0, loudness_max: 4, loudness_average: 1.3, loudness_min_sone: 0, loudness_max_sone: 4, loudness_average_sone: 1.3,
     loudness_unit: 'sone', spl_pass: null, spl_average_pass: null, loudness_pass: null, loudness_average_pass: null };
@@ -601,10 +602,10 @@ test('archived summaries are used only for the matching CH label; current surviv
   const archived = { ...summary, steady_segment: success, steady_segment_failures: [{ channel_label: 'CH2', reason: '缺少平稳段' }] };
   pills = pillMap(charts, archived);
   assert.deepEqual(pills['spl-0'], [ok('第3/4段分判'), scalar('3段 49.5 / 4段 50.2 dB')]);
-  assert.deepEqual(pills['loudness-0'], [ok('第3/4段分判'), scalar('3段 1.3 / 4段 2.4 sone')]);
+  assert.deepEqual(pills['loudness-0'], [ok('第3/4段分判'), scalar('3段 1.30 / 4段 2.40 sone')]);
   assert.deepEqual(pills['spl-1'], [failure('缺少平稳段')]);
   assert.deepEqual(pills['loudness-1'], [failure('缺少平稳段')]);
   const panel = parseDashboard(dashboard(charts, summary), selection).panels.find(p => p.panel.id === 'stft-0');
   assert.deepEqual(panel.current, { unit: 'A', points: [{ time: 1.5, value: 1 }, { time: 2, value: 2 }] });
-  assert.deepEqual(panel.metricPills, ['评分 0.7']);
+  assert.equal(panel.metricPills, undefined);
 });

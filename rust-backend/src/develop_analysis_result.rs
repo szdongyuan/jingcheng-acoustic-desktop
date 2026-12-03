@@ -1207,6 +1207,12 @@ fn spectrum_chart(series: &FrequencySeries, frequency_field: &str) -> Value {
     if let Some(overlay) = &series.golden_levels_db {
         result["golden_overlay_levels_db"] = json!(overlay);
     }
+    if let Some(lower) = &series.lower_limits_db {
+        result["lower_limits_db"] = json!(lower);
+    }
+    if let Some(upper) = &series.upper_limits_db {
+        result["upper_limits_db"] = json!(upper);
+    }
     if series.golden_mode == Some("delta") {
         result["show_zero_reference"] = json!(true);
     }
@@ -1939,5 +1945,30 @@ mod tests {
         assert!(project(&analysis, CONFIG_ID, &envelope, DURATION)
             .unwrap()
             .is_none());
+    }
+
+    #[test]
+    fn spectrum_and_octave_charts_serialize_effective_lower_and_upper_limits() {
+        let mut envelope = envelope();
+        envelope["config"]["channels"][0]["fft_band_limits"] = json!([
+            {"kind": "upper", "points": [{"freq": 100.0, "limit": 160.0}, {"freq": 1000.0, "limit": 160.0}]}
+        ]);
+        envelope["config"]["channels"][0]["oct_band_limits"] = json!([
+            {"kind": "lower", "points": [{"freq": 25.0, "limit": -20.0}, {"freq": 2000.0, "limit": -20.0}]},
+            {"kind": "upper", "points": [{"freq": 25.0, "limit": 160.0}, {"freq": 2000.0, "limit": 160.0}]}
+        ]);
+        let analysis = measure(&envelope);
+        let published = project(&analysis, CONFIG_ID, &envelope, DURATION)
+            .unwrap()
+            .unwrap();
+        let ch3 = &published.result["chart_payload"]["3"];
+        assert!(ch3["fft"]["upper_limits_db"].is_array());
+        assert!(ch3["fft"].get("lower_limits_db").is_none());
+        assert!(ch3["octave"]["lower_limits_db"].is_array());
+        assert!(ch3["octave"]["upper_limits_db"].is_array());
+        assert_eq!(
+            ch3["octave"]["upper_limits_db"].as_array().unwrap().len(),
+            ch3["octave"]["center_freqs_hz"].as_array().unwrap().len()
+        );
     }
 }

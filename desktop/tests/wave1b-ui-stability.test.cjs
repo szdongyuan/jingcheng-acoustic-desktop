@@ -432,7 +432,8 @@ test('run cards keep insertion order for three PLC runs while the factory report
     await advance(120);
     assert.deepEqual(runIds(doc), [uuid(4), uuid(3), uuid(2), uuid(1)], 'capture backfills older PLC runs without moving them above a newer start');
     assert.equal(card(doc, uuid(3)), stationCard, 'the station fallback is enriched, not replaced');
-    assert.match(card(doc, uuid(3)).textContent, /PLC-SN.*PLC-M.*7\.00 N·m/);
+    assert.match(card(doc, uuid(3)).textContent, / · PLC-SN · 7\.00 N·m/);
+    assert.doesNotMatch(card(doc, uuid(3)).textContent, /配置：|SN：|型号|PLC-M/);
     assert.match(card(doc, uuid(2)).textContent, /录音中.*50%.*实时声压级72\.40 dB SPL.*实时响度1\.25 sone/);
     assert.match(card(doc, uuid(2)).querySelector('dd').title, /A/);
     capture = captureList(plc(1), plc(2), plc(3, { phase: 'saved', live_metrics: null }), live(4));
@@ -498,8 +499,10 @@ for (const withPending of [false, true]) {
       assert.deepEqual(runIds(doc), [...prefix, b.run_id, a.run_id, earlier.run_id], 'capture insertion order replaces station order');
       assert.equal(card(doc, a.run_id), aCard);
       assert.equal(card(doc, b.run_id), bCard);
-      assert.match(aCard.textContent, /PLC-8.*M-8.*8\.00 N·m/);
-      assert.match(bCard.textContent, /PLC-7.*M-7.*7\.00 N·m/);
+      assert.match(aCard.textContent, / · PLC-8 · 8\.00 N·m/);
+      assert.match(bCard.textContent, / · PLC-7 · 7\.00 N·m/);
+      assert.doesNotMatch(aCard.textContent, /M-8|型号/);
+      assert.doesNotMatch(bCard.textContent, /M-7|型号/);
       await advance(150);
       assert.deepEqual(runIds(doc), [...prefix, b.run_id, a.run_id, earlier.run_id], 'capture-anchored order stays stable');
     });
@@ -566,7 +569,9 @@ test('run cards retain retired saved runs, pin Stop to the exact run, and promot
     assert.match(card(doc, uuid(2)).textContent, /1\.25 sone/, 'keeps live values while history retries and is delayed');
     await resolve(readback, history([settled], cursor));
     assert.equal(runIds(doc).filter(id => id === uuid(2)).length, 1);
-    assert.match(card(doc, uuid(2)).textContent, /平均声压级70\.20 dB SPL.*平均响度2\.50 phon.*峰值声压级80\.10 dB SPL.*峰值响度3\.50 phon/);
+    assert.equal(card(doc, uuid(2)).querySelector('.develop-run-averages'), null);
+    assert.match(card(doc, uuid(2)).textContent, /声压级70\.20 dB SPL.*响度2\.50 phon.*AI 分析.*第3段.*第4段/);
+    assert.doesNotMatch(card(doc, uuid(2)).textContent, /平均声压级|平均响度|峰值声压级|峰值响度|频谱得分/);
     assert.ok(card(doc, uuid(2)).classList.contains('selected'));
     assert.equal(follow(doc).getAttribute('aria-pressed'), 'false');
     assert.equal(historical.at(-1), uuid(2));
@@ -750,7 +755,8 @@ test('run cards read back a completed retry that follows an archived failed atte
     db = history([settled]);
     await resolve(retryReadback, db);
     assert.deepEqual(runIds(doc), [saved.run_id]);
-    assert.match(card(doc, saved.run_id).textContent, /通过.*平均声压级/);
+    assert.match(card(doc, saved.run_id).textContent, /通过.*声压级/);
+    assert.doesNotMatch(card(doc, saved.run_id).textContent, /平均声压级/);
     await advance(500);
     assert.equal(reads, readsBeforeRetry + 1, 'repeated archive entries do not trigger another history read');
     assert.equal(doc.querySelector('.control-panel .status-badge').textContent, '分析已保存');
