@@ -102,7 +102,13 @@ test('the native dialog only accepts trusted, same-login audio export requests',
 
     const cancelled = await window.evaluate(request => window.backend.exportDevelopRunAudio(request), pair);
     expect(cancelled).toEqual({ ok: true, value: { cancelled: true } });
+    const readableCancelled = await window.evaluate(request => window.backend.exportDevelopRunAudio(request), {
+      run_id: 'MD3726120204558_20261203_083015_A3F9K2',
+      audio_id: '00000000-0000-4000-8000-000000000083',
+    });
+    expect(readableCancelled).toEqual({ ok: true, value: { cancelled: true } });
     expect(await app.evaluate(() => globalThis.developAudioTestPicker.calls)).toEqual([
+      expect.objectContaining({ title: '导出运行录音', filters: [{ name: 'ZIP 文件', extensions: ['zip'] }] }),
       expect.objectContaining({ title: '导出运行录音', filters: [{ name: 'ZIP 文件', extensions: ['zip'] }] }),
     ]);
 
@@ -215,39 +221,70 @@ function createOfflinePcm24(file) {
 
 function verifyNativeZip(target, recordings, options) {
   const code = String.raw`
+from datetime import datetime, timedelta, timezone
 import hashlib, json, re, struct, sys, unicodedata, zipfile
 from pathlib import Path
 
 _INVALID_SN_CHARS = frozenset('<>:"/\\|?*')
 _RESERVED_NAMES = frozenset({"CON", "PRN", "AUX", "NUL"} | {f"COM{i}" for i in range(1, 10)} | {f"LPT{i}" for i in range(1, 10)})
+_CANONICAL_RUN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,47}_\d{8}_\d{6}_[A-Z0-9]{6}$")
+_UUID4_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$")
 
-def sanitize_sn_segment(sn):
-    value = "".join("_" if c in _INVALID_SN_CHARS or unicodedata.category(c) == "Cc" else c for c in sn.strip())
-    value = re.sub(r"_+", "_", value).rstrip(" .") or "无SN"
-    if value.split(".", 1)[0].upper() in _RESERVED_NAMES:
-        value = f"_{value}"
-    return value[:48].rstrip(" .") or "无SN"
+def sanitize_path_token(raw, max_chars):
+    trimmed = raw.strip()
+    if not trimmed:
+        return None
+    mapped = []
+    for ch in trimmed:
+        clean = "_" if (unicodedata.category(ch) == "Cc" or ch.isspace() or ch in _INVALID_SN_CHARS) else ch
+        if clean != "_" or not mapped or mapped[-1] != "_":
+            mapped.append(clean)
+    trimmed_edges = "".join(mapped).strip(". _")
+    if not trimmed_edges:
+        return None
+    guarded = f"DEV_{trimmed_edges}" if trimmed_edges.split(".", 1)[0].upper() in _RESERVED_NAMES else trimmed_edges
+    final_tok = guarded[:max_chars].rstrip(". _")
+    if not final_tok:
+        return None
+    if final_tok.split(".", 1)[0].upper() in _RESERVED_NAMES:
+        final_tok = f"DEV_{final_tok}"[:max_chars].rstrip(". _")
+        if not final_tok:
+            return None
+    return final_tok
 
-def record_directory(sequence, sn):
-    return f"records/{sequence:06d}_{sanitize_sn_segment(sn)}"
+def build_export_slug(run_id, sn, accepted_at, judgment, fault_type, used_upper):
+    if _CANONICAL_RUN_ID_RE.match(run_id):
+        sn_token, suffix = run_id[:-23], run_id[-23:]
+        if sn_token == "NOSN" and sn.strip():
+            base_id = f"{sanitize_path_token(sn, 48) or 'NOSN'}{suffix}"
+        else:
+            base_id = run_id
+    elif _UUID4_RE.match(run_id):
+        sn_part = sanitize_path_token(sn, 48) or "NOSN"
+        dt = datetime.fromisoformat(accepted_at.replace("Z", "+00:00")).astimezone(timezone(timedelta(hours=8)))
+        ts_utc8 = dt.strftime("%Y%m%d_%H%M%S")
+        base_id = f"{sn_part}_{ts_utc8}_{run_id[-6:].upper()}"
+    else:
+        raise AssertionError(f"unexpected run_id format: {run_id}")
 
-def validate_declared_members(*, root_manifest, record_manifests, members):
-    root = json.loads(root_manifest)
-    declared = {"export_manifest.json"}
-    if root.get("artifacts", {}).get("excel"):
-        declared.add(root["artifacts"]["excel"])
-    if root.get("artifacts", {}).get("database"):
-        declared.add(root["artifacts"]["database"])
-    for entry in root.get("records", []):
-        mpath = entry["manifest"]
-        assert mpath in record_manifests, mpath
-        declared.add(mpath)
-        rec = json.loads(record_manifests[mpath])
-        for ch in rec.get("audio", {}).get("channels", []):
-            declared.add(ch["path"])
-        if rec.get("current", {}).get("path"):
-            declared.add(rec["current"]["path"])
-    assert declared == members, (declared ^ members)
+    if judgment == "PASS":
+        outcome_tag = "OK"
+    elif judgment == "FAIL":
+        outcome_tag = (sanitize_path_token(fault_type, 24) if fault_type else None) or "NG"
+    else:
+        outcome_tag = "NG"
+
+    base_slug = f"{base_id}_{outcome_tag}"
+    if base_slug.upper() not in used_upper:
+        used_upper.add(base_slug.upper())
+        return base_slug
+    suffix = 2
+    while True:
+        cand = f"{base_slug}_{suffix}"
+        if cand.upper() not in used_upper:
+            used_upper.add(cand.upper())
+            return cand
+        suffix += 1
 
 def verify_wav(raw, container, rate, frames, channels):
     tag, width, header = (1, 2, 44) if container == "WAV_PCM" else (3, 4, 58)
@@ -268,7 +305,7 @@ def verify_wav(raw, container, rate, frames, channels):
 
 target, recordings_json = sys.argv[1:]
 recordings = json.loads(recordings_json)
-members, expected_records, verified = ["export_manifest.json"], [], []
+members, verified, used_upper = ["manifest.json"], [], set()
 for sequence, item in enumerate(recordings, 1):
     receipt, facts = item["receipt"], item["facts"]
     rate, frames, channels = receipt["sample_rate_hz"], receipt["frames"], receipt["channels"]
@@ -276,35 +313,33 @@ for sequence, item in enumerate(recordings, 1):
     assert len(raw) == facts["byte_size"]
     original, _ = verify_wav(raw, facts["container_format"], rate, frames, len(channels))
     assert hashlib.sha256(original).hexdigest() == receipt["pcm16_sha256"]
-    directory = record_directory(sequence, facts["sn"])
-    record_path = directory + "/manifest.json"
-    paths = [f"{directory}/audio/CH{channel+1}.wav" for channel in channels]
-    members.extend([record_path, *paths])
-    expected_records.append({"sequence":sequence,"run_id":receipt["run_id"],"directory":directory,"manifest":record_path})
-    verified.append((receipt, facts, rate, frames, channels, original, record_path, paths))
+    slug = build_export_slug(receipt["run_id"], facts["sn"], facts["accepted_at"], facts["judgment"], facts["fault_type"], used_upper)
+    directory = f"audio/{slug}"
+    paths = [f"{directory}/{slug}_CH{channel+1}.wav" for channel in channels]
+    members.extend(paths)
+    verified.append((sequence, receipt, facts, rate, frames, channels, original, slug, directory, paths))
 count, files = len(verified), sum(len(entry[-1]) for entry in verified)
+assert len({m.upper() for m in members}) == len(members), "case-insensitive collision in expected members"
 with zipfile.ZipFile(target, "r") as archive:
     assert archive.testzip() is None
-    assert archive.namelist() == members
-    root = archive.read("export_manifest.json")
-    docs = {record["manifest"]:archive.read(record["manifest"]) for record in expected_records}
-    validate_declared_members(root_manifest=root, record_manifests=docs, members=set(members))
-    root = json.loads(root)
-    assert root["schema"] == "jingcheng-run-export-package/v2"
-    assert root["options"] == {"excel":False,"audio":True,"database":False,"current_csv":False}
-    assert root["counts"] == {"selected_runs":count,"exported_runs":count,"skipped_runs":0,"audio_runs_emitted":count,
-      "audio_runs_skipped":0,"audio_files_emitted":files,"current_runs_emitted":0,"current_runs_skipped":0}
-    assert root["records"] == expected_records
-    for receipt, facts, rate, frames, channels, original, record_path, paths in verified:
-        record = json.loads(docs[record_path])
-        assert record["schema"] == "jingcheng-run-export-record/v2"
-        assert record["run"] == {"run_id":receipt["run_id"],"accepted_at":facts["accepted_at"],"sn":facts["sn"],"model":facts["model"]}
-        assert record["outcome"] == {"result":{"PASS":"OK","FAIL":"NG"}[facts["judgment"]],"judgment":facts["judgment"],
-          "judgment_source":facts["judgment_source"],"fault_type":facts["fault_type"]}
-        assert record["ai"] == {"score":None,"label":None}
-        assert record["audio"] == {"selected":True,"status":"exported","reason":None,"sample_rate_hz":rate,"frame_count":frames,
-          "channels":[{"position":index,"source_channel":channel,"path":path}
-           for index,(channel,path) in enumerate(zip(channels,paths,strict=True),1)]}
+    assert archive.namelist() == members, (archive.namelist(), members)
+    root = json.loads(archive.read("manifest.json"))
+    assert root["schema"] == "jingcheng-run-audio-export/v3"
+    assert root["counts"] == {"selected_runs": count, "exported_runs": count, "audio_files_emitted": files}
+    assert len(root["records"]) == count
+    declared = {"manifest.json"}
+    for record_entry, (sequence, receipt, facts, rate, frames, channels, original, slug, directory, paths) in zip(root["records"], verified, strict=True):
+        assert record_entry["sequence"] == sequence
+        assert record_entry["export_slug"] == slug
+        assert record_entry["directory"] == directory
+        assert record_entry["run"] == {"run_id": receipt["run_id"], "accepted_at": facts["accepted_at"], "sn": facts["sn"], "model": facts["model"]}
+        assert record_entry["outcome"] == {"result": {"PASS": "OK", "FAIL": "NG"}[facts["judgment"]], "judgment": facts["judgment"],
+          "judgment_source": facts["judgment_source"], "fault_type": facts["fault_type"]}
+        assert record_entry["audio"] == {"selected": True, "status": "exported", "reason": None, "sample_rate_hz": rate, "frame_count": frames,
+          "channels": [{"position": index, "source_channel": channel, "path": path}
+           for index, (channel, path) in enumerate(zip(channels, paths, strict=True), 1)]}
+        for path in paths:
+            declared.add(path)
         for column, name in enumerate(paths):
             member = archive.read(name)
             actual, width = verify_wav(member, facts["container_format"], rate, frames, 1)
@@ -314,6 +349,7 @@ with zipfile.ZipFile(target, "r") as archive:
                 expected[byte::width] = original[width * column + byte::frame_width]
             assert actual == bytes(expected)
             assert hashlib.sha256(actual).digest() == hashlib.sha256(expected).digest()
+    assert declared == set(members)
 `;
   const result = spawnSync('python', ['-X', 'utf8', '-c', code, target, JSON.stringify(recordings)], options);
   expect(result.status, result.stderr || result.error?.message).toBe(0);
@@ -543,4 +579,96 @@ test('data management filters, reviews and exports the exact verified native rec
   expect(processHandle.exitCode).toBe(0);
   console.log('Verified native audio-only ZIP', output);
   if (recordings.length > 1) console.log('Verified native batch audio ZIP', batchOutput);
+});
+
+test('verifyNativeZip validates v3 two-level collision-free audio archives and rejects tampered layouts', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'jingchen-verify-v3-zip-'));
+  try {
+    const buildZipScript = String.raw`
+import hashlib, json, struct, sys, zipfile
+from pathlib import Path
+
+root = Path(sys.argv[1])
+rate, frames = 48000, 4
+samples_f32 = [0.25, -0.25, 0.5, -0.5, 0.75, -0.75, 1.0, -1.0]
+payload = b"".join(struct.pack("<f", s) for s in samples_f32)
+
+def make_float_wav(channels, data_bytes):
+    align = channels * 4
+    fmt = struct.pack("<HHIIHHH", 3, channels, rate, rate * align, align, 32, 0)
+    fact = b"fact" + struct.pack("<II", 4, frames)
+    data = b"data" + struct.pack("<I", len(data_bytes)) + data_bytes
+    body = b"WAVEfmt " + struct.pack("<I", len(fmt)) + fmt + fact + data
+    return b"RIFF" + struct.pack("<I", len(body)) + body
+
+src_wav = make_float_wav(2, payload)
+src_path = root / "source.wav"
+src_path.write_bytes(src_wav)
+sha = hashlib.sha256(payload).hexdigest()
+
+ch0 = make_float_wav(1, b"".join(struct.pack("<f", s) for s in samples_f32[0::2]))
+ch1 = make_float_wav(1, b"".join(struct.pack("<f", s) for s in samples_f32[1::2]))
+
+cases = [
+    ("MD3726120204558_20261203_083015_A3F9K2", "MD3726120204558", "2026-12-03T00:30:15.000000Z", "PASS", "AUTOMATIC", None, "MD3726120204558_20261203_083015_A3F9K2_OK"),
+    ("NOSN_20261203_083016_B4G8M1", "CON", "2026-12-03T00:30:16.000000Z", "FAIL", "MANUAL", "轴伤音", "DEV_CON_20261203_083016_B4G8M1_轴伤音"),
+    ("sn-dup_20261203_083017_C5H7N2", "sn-dup", "2026-12-03T00:30:17.000000Z", "PASS", "AUTOMATIC", None, "sn-dup_20261203_083017_C5H7N2_OK"),
+    ("SN-DUP_20261203_083017_C5H7N2", "SN-DUP", "2026-12-03T00:30:17.000000Z", "PASS", "AUTOMATIC", None, "SN-DUP_20261203_083017_C5H7N2_OK_2"),
+    ("12345678-1234-4321-8234-12345678abcd", "SN-UUID", "2026-01-01T01:02:03.000000Z", "FAIL", "AUTOMATIC", None, "SN-UUID_20260101_090203_78ABCD_NG"),
+]
+
+recordings = []
+manifest_records = []
+good_zip = root / "good.zip"
+with zipfile.ZipFile(good_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+    wav_entries = []
+    for seq, (run_id, sn, accepted_at, judgment, source, fault_type, slug) in enumerate(cases, 1):
+        p1 = f"audio/{slug}/{slug}_CH3.wav"
+        p2 = f"audio/{slug}/{slug}_CH1.wav"
+        wav_entries.append((p1, ch0))
+        wav_entries.append((p2, ch1))
+        manifest_records.append({
+            "sequence": seq,
+            "export_slug": slug,
+            "directory": f"audio/{slug}",
+            "run": {"run_id": run_id, "accepted_at": accepted_at, "sn": sn, "model": "M-1"},
+            "outcome": {"result": "OK" if judgment == "PASS" else "NG", "judgment": judgment, "judgment_source": source, "fault_type": fault_type},
+            "audio": {
+                "selected": True, "status": "exported", "reason": None, "sample_rate_hz": rate, "frame_count": frames,
+                "channels": [
+                    {"position": 1, "source_channel": 2, "path": p1},
+                    {"position": 2, "source_channel": 0, "path": p2},
+                ],
+            },
+        })
+        recordings.append({
+            "source": str(src_path),
+            "receipt": {"run_id": run_id, "sample_rate_hz": rate, "frames": frames, "channels": [2, 0], "pcm16_sha256": sha},
+            "facts": {"byte_size": len(src_wav), "container_format": "WAV_IEEE_FLOAT", "sn": sn, "model": "M-1",
+                      "accepted_at": accepted_at, "judgment": judgment, "judgment_source": source, "fault_type": fault_type},
+        })
+    zf.writestr("manifest.json", json.dumps({
+        "schema": "jingcheng-run-audio-export/v3",
+        "exported_at": "2026-12-03T01:00:00.000000Z",
+        "counts": {"selected_runs": len(cases), "exported_runs": len(cases), "audio_files_emitted": len(wav_entries)},
+        "records": manifest_records,
+    }))
+    for name, content in wav_entries:
+        zf.writestr(name, content)
+
+bad_zip = root / "legacy.zip"
+with zipfile.ZipFile(bad_zip, "w") as zf:
+    zf.writestr("export_manifest.json", "{}")
+
+print(json.dumps({"good_zip": str(good_zip), "bad_zip": str(bad_zip), "recordings": recordings}))
+`;
+    const pyOpts = { encoding: 'utf8', windowsHide: true, timeout: 20_000 };
+    const built = spawnSync('python', ['-X', 'utf8', '-c', buildZipScript, root], pyOpts);
+    expect(built.status, built.stderr || built.error?.message).toBe(0);
+    const { good_zip: goodZip, bad_zip: badZip, recordings } = JSON.parse(built.stdout);
+    verifyNativeZip(goodZip, recordings, pyOpts);
+    expect(() => verifyNativeZip(badZip, recordings, pyOpts)).toThrow();
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 });

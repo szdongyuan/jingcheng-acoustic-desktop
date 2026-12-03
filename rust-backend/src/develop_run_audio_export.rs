@@ -1,9 +1,10 @@
-//! Native runs' audio-only export in the original develop v2 ZIP format.
+//! Native runs' audio-only export in two-level collision-free ZIP format (`v3`).
 //!
-//! The portable format includes a complete mono WAV per source channel. It
-//! retains every original encoded sample without exporting a recovered prefix.
+//! The portable format writes a root `manifest.json` and a complete mono WAV per
+//! source channel at `audio/<ExportSlug>/<ExportSlug>_CH<N>.wav`. It retains every
+//! original encoded sample without exporting a recovered prefix.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -39,11 +40,12 @@ use zip::{write::SimpleFileOptions, CompressionMethod, ZipArchive, ZipWriter};
 
 use crate::develop_analysis_store::AnalysisStore;
 use crate::develop_capture_recovery_rpc::{open_analysis_capture, AnalysisCaptureInput};
+use crate::develop_excel_export::parse_utc_timestamp;
 use crate::develop_run_history::{open_read_only, schema_version};
-use crate::develop_run_judgment::{develop_run_id, develop_uuid};
+use crate::develop_run_judgment::{canonical_readable_run_id, develop_run_id, develop_uuid};
 
 type Result<T> = std::result::Result<T, (&'static str, String)>;
-const ROOT_MANIFEST: &str = "export_manifest.json";
+const ROOT_MANIFEST: &str = "manifest.json";
 const BLOCK_BYTES: usize = 64 * 1024;
 pub(crate) const MAX_BATCH_RECORDS: usize = 100;
 
@@ -162,12 +164,20 @@ pub(crate) fn export_batch_authorized<T>(
     check_cancel(&cancelled)?;
     let target = Destination::open(target_zip)?;
     let store = AnalysisStore::new(db_path);
+    let mut slug_allocator = ExportSlugAllocator::new();
     let mut prepared = Vec::with_capacity(selections.len());
     for (index, selection) in selections.iter().enumerate() {
         check_cancel(&cancelled)?;
         prepared.push(
-            PreparedRun::open(&store, db_path, selection, index + 1, &cancelled)
-                .map_err(|error| selection_error(selections, index, error))?,
+            PreparedRun::open(
+                &store,
+                db_path,
+                selection,
+                index + 1,
+                &mut slug_allocator,
+                &cancelled,
+            )
+            .map_err(|error| selection_error(selections, index, error))?,
         );
     }
 
@@ -259,6 +269,7 @@ impl PreparedRun {
         db_path: &Path,
         selection: &RunAudioExportSelection,
         sequence: usize,
+        slug_allocator: &mut ExportSlugAllocator,
         cancelled: &(impl Fn() -> bool + Clone + Send + 'static),
     ) -> Result<Self> {
         let RunAudioExportSelection { run_id, audio_id } = selection;
@@ -300,6 +311,7 @@ impl PreparedRun {
             &channels,
             mono,
             encoding,
+            slug_allocator,
         )?;
         Ok(Self {
             source,
@@ -582,38 +594,29 @@ fn split_samples(
 fn package_manifest(db_path: &Path, runs: &[PreparedRun]) -> Result<Vec<u8>> {
     let conn = open_read_only(db_path)?.ok_or_else(|| invalid("没有运行数据库"))?;
     let (date, micros) = timestamp_parts(&conn, SystemTime::now(), 0).map_err(failure)?;
-    let records: Vec<_> = runs
-        .iter()
-        .enumerate()
-        .map(|(index, run)| {
-            json!({
-                "sequence":index + 1, "run_id":run.source.registered_audio().run_id,
-                "directory":run.manifest.directory, "manifest":run.manifest.path,
-            })
-        })
-        .collect();
+    let records: Vec<_> = runs.iter().map(|run| run.manifest.record_json.clone()).collect();
     let audio_files: usize = runs.iter().map(|run| run.manifest.channels.len()).sum();
     serde_json::to_vec(&json!({
-        "schema":"jingcheng-run-export-package/v2", "exported_at": format!("{date}.{micros:06}Z"),
-        "options":{"excel":false,"audio":true,"database":false,"current_csv":false},
-        "counts":{"selected_runs":records.len(),"exported_runs":records.len(),"skipped_runs":0,
-            "audio_runs_emitted":records.len(),"audio_runs_skipped":0,"audio_files_emitted":audio_files,
-            "current_runs_emitted":0,"current_runs_skipped":0},
-        "artifacts":{"excel":null,"database":null}, "records":records, "skips":[],
-    })).map_err(failure)
+        "schema": "jingcheng-run-audio-export/v3",
+        "exported_at": format!("{date}.{micros:06}Z"),
+        "counts": {
+            "selected_runs": records.len(),
+            "exported_runs": records.len(),
+            "audio_files_emitted": audio_files,
+        },
+        "records": records,
+    }))
+    .map_err(failure)
 }
 
 struct RecordManifest {
-    directory: String,
-    path: String,
-    contents: Vec<u8>,
+    record_json: Value,
     channels: Vec<RecordChannel>,
     sample_bytes: usize,
     pcm_len: u64,
 }
 
 struct RecordChannel {
-    source_channel: u16,
     path: String,
     header: Vec<u8>,
     trailer: Vec<u8>,
@@ -626,6 +629,7 @@ impl RecordChannel {
 }
 
 impl RecordManifest {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         sequence: usize,
         run_id: &str,
@@ -635,6 +639,7 @@ impl RecordManifest {
         channels: &[u16],
         mono: WavSpec,
         encoding: WavEncoding,
+        slug_allocator: &mut ExportSlugAllocator,
     ) -> Result<Self> {
         let workorder = &frozen["workorder"];
         let text = |keys: [&str; 2]| {
@@ -646,8 +651,16 @@ impl RecordManifest {
         };
         let sn = text(["sn", "sn_code"]);
         let model = text(["model", "product_model"]);
-        let directory = format!("records/{sequence:06}_{}", sn_segment(sn));
-        let path = format!("{directory}/manifest.json");
+        let base_slug = build_export_base_slug(
+            run_id,
+            sn,
+            &facts.accepted_at,
+            facts.judgment.as_deref(),
+            facts.fault_type.as_deref(),
+        )
+        .map_err(|msg| invalid(&msg))?;
+        let export_slug = slug_allocator.allocate(base_slug);
+        let directory = format!("audio/{export_slug}");
         let sample_bytes = match encoding {
             WavEncoding::Pcm => 2,
             WavEncoding::IeeeFloat => 4,
@@ -656,41 +669,51 @@ impl RecordManifest {
             .expected_frames
             .checked_mul(sample_bytes as u64)
             .ok_or_else(|| invalid("单通道 RIFF 样本长度超限"))?;
-        let channels = channels
-            .iter()
-            .map(|&source_channel| {
-                let trailer = build_single_channel_metadata(source_channel, calibration)
-                    .map_err(failure)?
-                    .encode_info_list_chunk()
-                    .map_err(failure)?;
-                Ok(RecordChannel {
-                    source_channel,
-                    path: format!("{directory}/audio/CH{}.wav", u32::from(source_channel) + 1),
-                    header: mono_header(mono, encoding, pcm_len, trailer.len())?,
-                    trailer,
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let entries: Vec<_> = channels
-            .iter()
-            .enumerate()
-            .map(|(index, item)| json!({"position":index+1,"source_channel":item.source_channel,"path":item.path}))
-            .collect();
-        let record = json!({
-            "schema":"jingcheng-run-export-record/v2","sequence":sequence,
-            "run":{"run_id":run_id,"accepted_at":facts.accepted_at,"sn":sn,"model":model},
-            "outcome":{"result":facts.result().ok_or_else(|| invalid("无法确定运行导出的判定"))?,
-                "judgment":facts.judgment,"judgment_source":facts.judgment_source,"fault_type":facts.fault_type},
-            "ai":{"score":null,"label":null},
-            "audio":{"selected":true,"status":"exported","reason":null,"sample_rate_hz":mono.sample_rate,
-                "frame_count":mono.expected_frames,"channels":entries},
-            "current":{"selected":false,"status":"not_selected","reason":null,"path":null},
+        let mut entries = Vec::with_capacity(channels.len());
+        let mut channel_items = Vec::with_capacity(channels.len());
+        for (index, &source_channel) in channels.iter().enumerate() {
+            let trailer = build_single_channel_metadata(source_channel, calibration)
+                .map_err(failure)?
+                .encode_info_list_chunk()
+                .map_err(failure)?;
+            let path = format!(
+                "{directory}/{export_slug}_CH{}.wav",
+                u32::from(source_channel) + 1
+            );
+            entries.push(json!({
+                "position": index + 1,
+                "source_channel": source_channel,
+                "path": path,
+            }));
+            channel_items.push(RecordChannel {
+                path,
+                header: mono_header(mono, encoding, pcm_len, trailer.len())?,
+                trailer,
+            });
+        }
+        let record_json = json!({
+            "sequence": sequence,
+            "export_slug": export_slug,
+            "directory": directory,
+            "run": {"run_id": run_id, "accepted_at": facts.accepted_at, "sn": sn, "model": model},
+            "outcome": {
+                "result": facts.result().ok_or_else(|| invalid("无法确定运行导出的判定"))?,
+                "judgment": facts.judgment,
+                "judgment_source": facts.judgment_source,
+                "fault_type": facts.fault_type,
+            },
+            "audio": {
+                "selected": true,
+                "status": "exported",
+                "reason": null,
+                "sample_rate_hz": mono.sample_rate,
+                "frame_count": mono.expected_frames,
+                "channels": entries,
+            },
         });
         Ok(Self {
-            directory,
-            path,
-            contents: serde_json::to_vec(&record).map_err(failure)?,
-            channels,
+            record_json,
+            channels: channel_items,
             sample_bytes,
             pcm_len,
         })
@@ -703,7 +726,6 @@ impl RecordManifest {
         cancelled: &impl Fn() -> bool,
     ) -> Result<()> {
         check_cancel(cancelled)?;
-        write_manifest(zip, &self.path, &self.contents)?;
         source.seek(SeekFrom::Start(0)).map_err(failure)?;
         for item in &self.channels {
             check_cancel(cancelled)?;
@@ -727,13 +749,12 @@ impl RecordManifest {
         cancelled: &impl Fn() -> bool,
     ) -> Result<()> {
         check_cancel(cancelled)?;
-        verify_manifest(zip, start, &self.path, &self.contents)?;
         if self.channels.len() != hashes.len() {
             return Err(invalid("导出音频的通道摘要数量不符"));
         }
         for (index, (item, hash)) in self.channels.iter().zip(hashes).enumerate() {
             check_cancel(cancelled)?;
-            let mut member = zip.by_index(start + index + 1).map_err(failure)?;
+            let mut member = zip.by_index(start + index).map_err(failure)?;
             if member.name() != item.path || member.size() != item.byte_size(self.pcm_len) {
                 return Err(invalid("压缩包中音频通道身份或长度不符"));
             }
@@ -794,23 +815,45 @@ fn verify_package(
 ) -> Result<()> {
     file.seek(SeekFrom::Start(0)).map_err(failure)?;
     let mut zip = ZipArchive::new(file).map_err(failure)?;
-    if runs.len() != written.len()
-        || zip.len()
-            != 1 + runs
-                .iter()
-                .map(|run| 1 + run.manifest.channels.len())
-                .sum::<usize>()
-    {
+    let expected_audio_files: usize = runs.iter().map(|run| run.manifest.channels.len()).sum();
+    if runs.len() != written.len() || zip.len() != 1 + expected_audio_files {
         return Err(invalid("导出 ZIP 的文件数量不符"));
     }
     check_cancel(cancelled)?;
     verify_manifest(&mut zip, 0, ROOT_MANIFEST, root)?;
+    let parsed_root: Value = serde_json::from_slice(root).map_err(failure)?;
+    if parsed_root["schema"].as_str() != Some("jingcheng-run-audio-export/v3") {
+        return Err(invalid("导出清单 schema 不符"));
+    }
+    let records = parsed_root["records"]
+        .as_array()
+        .filter(|arr| arr.len() == runs.len())
+        .ok_or_else(|| invalid("导出清单记录数量不符"))?;
+    let mut seen_upper = HashSet::with_capacity(1 + expected_audio_files);
+    seen_upper.insert(ROOT_MANIFEST.to_uppercase());
+    for (rec_entry, run) in records.iter().zip(runs) {
+        let channels = rec_entry["audio"]["channels"]
+            .as_array()
+            .filter(|arr| arr.len() == run.manifest.channels.len())
+            .ok_or_else(|| invalid("导出清单通道声明数量不符"))?;
+        for (ch_entry, expected_ch) in channels.iter().zip(&run.manifest.channels) {
+            let declared_path = ch_entry["path"]
+                .as_str()
+                .ok_or_else(|| invalid("导出清单通道路径缺失"))?;
+            if declared_path != expected_ch.path || !valid_two_level_audio_path(declared_path) {
+                return Err(invalid("导出清单通道路径无效"));
+            }
+            if !seen_upper.insert(declared_path.to_uppercase()) {
+                return Err(invalid("导出压缩包存在大小写冲突路径"));
+            }
+        }
+    }
     let mut start = 1;
     for (index, (run, audio)) in runs.iter().zip(written).enumerate() {
         run.manifest
             .verify(&mut zip, start, &audio.channel_digests, cancelled)
             .map_err(|error| selection_error(selections, index, error))?;
-        start += 1 + run.manifest.channels.len();
+        start += run.manifest.channels.len();
     }
     Ok(())
 }
@@ -863,27 +906,179 @@ fn python_whitespace(character: char) -> bool {
     character.is_whitespace() || matches!(character, '\x1c'..='\x1f')
 }
 
-fn sn_segment(sn: &str) -> String {
-    let mut segment = String::new();
-    for mut character in sn.trim_matches(python_whitespace).chars() {
-        if character.is_control() || "<>:\"/\\|?*".contains(character) {
-            character = '_';
+#[derive(Default)]
+pub(crate) struct ExportSlugAllocator {
+    used_upper: HashSet<String>,
+}
+
+impl ExportSlugAllocator {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn allocate(&mut self, base_slug: String) -> String {
+        if self.used_upper.insert(base_slug.to_uppercase()) {
+            return base_slug;
         }
-        if character != '_' || !segment.ends_with('_') {
-            segment.push(character);
+        let mut suffix = 2usize;
+        loop {
+            let candidate = format!("{base_slug}_{suffix}");
+            if self.used_upper.insert(candidate.to_uppercase()) {
+                return candidate;
+            }
+            suffix += 1;
         }
     }
-    let mut segment = segment.trim_end_matches([' ', '.']).to_owned();
-    if reserved_windows(segment.split('.').next().unwrap_or("")) {
-        segment.insert(0, '_');
+}
+
+pub(crate) fn valid_two_level_audio_path(path: &str) -> bool {
+    if path.contains('\\')
+        || path
+            .chars()
+            .any(|ch| ch.is_control() || matches!(ch, '<' | '>' | ':' | '"' | '|' | '?' | '*'))
+    {
+        return false;
     }
-    let segment: String = segment.chars().take(48).collect();
-    let segment = segment.trim_end_matches([' ', '.']);
-    if segment.is_empty() {
-        "无SN".into()
+    let parts: Vec<&str> = path.split('/').collect();
+    if parts.len() != 3 || parts[0] != "audio" {
+        return false;
+    }
+    let slug = parts[1];
+    let file = parts[2];
+    if slug.is_empty()
+        || slug == "."
+        || slug == ".."
+        || slug.ends_with([' ', '.'])
+        || reserved_windows(slug.split('.').next().unwrap_or(""))
+    {
+        return false;
+    }
+    let Some(rest) = file.strip_prefix(slug).and_then(|s| s.strip_prefix("_CH")) else {
+        return false;
+    };
+    let Some(digits) = rest.strip_suffix(".wav") else {
+        return false;
+    };
+    !digits.is_empty() && !digits.starts_with('0') && digits.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn sanitize_path_token(raw: &str, max_chars: usize) -> Option<String> {
+    let trimmed = raw.trim_matches(python_whitespace);
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut mapped = String::with_capacity(trimmed.len());
+    for ch in trimmed.chars() {
+        let clean = if ch.is_control()
+            || python_whitespace(ch)
+            || matches!(ch, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
+        {
+            '_'
+        } else {
+            ch
+        };
+        if clean != '_' || !mapped.ends_with('_') {
+            mapped.push(clean);
+        }
+    }
+    let trimmed_edges = mapped.trim_matches(['.', ' ', '_']);
+    if trimmed_edges.is_empty() {
+        return None;
+    }
+    let guarded = if reserved_windows(trimmed_edges.split('.').next().unwrap_or("")) {
+        format!("DEV_{trimmed_edges}")
     } else {
-        segment.into()
+        trimmed_edges.to_owned()
+    };
+    let truncated: String = guarded.chars().take(max_chars).collect();
+    let final_tok = truncated.trim_end_matches(['.', ' ', '_']);
+    if final_tok.is_empty() {
+        return None;
     }
+    if reserved_windows(final_tok.split('.').next().unwrap_or("")) {
+        let re_guarded: String = format!("DEV_{final_tok}").chars().take(max_chars).collect();
+        let clean = re_guarded.trim_end_matches(['.', ' ', '_']).to_owned();
+        return (!clean.is_empty()).then_some(clean);
+    }
+    Some(final_tok.to_owned())
+}
+
+pub(crate) fn sanitize_export_sn(raw: &str) -> String {
+    sanitize_path_token(raw, 48).unwrap_or_else(|| "NOSN".to_owned())
+}
+
+pub(crate) fn sanitize_fault_tag(raw: &str) -> Option<String> {
+    sanitize_path_token(raw, 24)
+}
+
+fn format_accepted_at_utc8(accepted_at_utc: &str) -> std::result::Result<String, String> {
+    let (year, month, day, hour, minute, second, _micros) =
+        parse_utc_timestamp(accepted_at_utc).map_err(|(_, msg)| msg)?;
+    let y = year - i64::from(month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400) as u32;
+    let doy = (153 * (if month > 2 { month - 3 } else { month + 9 }) + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + i64::from(doe) - 719_468;
+
+    let utc_secs =
+        days * 86_400 + i64::from(hour) * 3_600 + i64::from(minute) * 60 + i64::from(second);
+    let utc8_secs = utc_secs + 8 * 3_600;
+    let local_days = utc8_secs.div_euclid(86_400);
+    let sec_of_day = utc8_secs.rem_euclid(86_400);
+    let lh = sec_of_day / 3_600;
+    let lm = (sec_of_day % 3_600) / 60;
+    let ls = sec_of_day % 60;
+
+    let z = local_days + 719_468;
+    let l_era = z.div_euclid(146_097);
+    let l_doe = z.rem_euclid(146_097);
+    let l_yoe = (l_doe - l_doe / 1460 + l_doe / 36_524 - l_doe / 146_096) / 365;
+    let l_y = l_yoe + l_era * 400;
+    let l_doy = l_doe - (365 * l_yoe + l_yoe / 4 - l_yoe / 100);
+    let l_mp = (5 * l_doy + 2) / 153;
+    let l_day = l_doy - (153 * l_mp + 2) / 5 + 1;
+    let l_month = if l_mp < 10 { l_mp + 3 } else { l_mp - 9 };
+    let l_year = if l_month <= 2 { l_y + 1 } else { l_y };
+    Ok(format!(
+        "{l_year:04}{l_month:02}{l_day:02}_{lh:02}{lm:02}{ls:02}"
+    ))
+}
+
+pub(crate) fn build_export_base_slug(
+    run_id: &str,
+    workorder_sn: &str,
+    accepted_at_utc: &str,
+    judgment: Option<&str>,
+    fault_type: Option<&str>,
+) -> std::result::Result<String, String> {
+    let base_identity = if canonical_readable_run_id(run_id) {
+        let suffix_start = run_id.len() - 23;
+        let sn_token = &run_id[..suffix_start];
+        let suffix = &run_id[suffix_start..];
+        let trimmed_sn = workorder_sn.trim_matches(python_whitespace);
+        if sn_token == "NOSN" && !trimmed_sn.is_empty() {
+            format!("{}{suffix}", sanitize_export_sn(trimmed_sn))
+        } else {
+            run_id.to_owned()
+        }
+    } else if develop_uuid(run_id) {
+        let sn_part = sanitize_export_sn(workorder_sn);
+        let ts_utc8 = format_accepted_at_utc8(accepted_at_utc)?;
+        let code6 = run_id[run_id.len() - 6..].to_ascii_uppercase();
+        format!("{sn_part}_{ts_utc8}_{code6}")
+    } else {
+        return Err(format!("无效的运行编号：{run_id}"));
+    };
+
+    let outcome_tag = match judgment {
+        Some("PASS") => "OK".to_owned(),
+        Some("FAIL") => fault_type
+            .and_then(sanitize_fault_tag)
+            .unwrap_or_else(|| "NG".to_owned()),
+        _ => "NG".to_owned(),
+    };
+    Ok(format!("{base_identity}_{outcome_tag}"))
 }
 
 fn reserved_windows(stem: &str) -> bool {
@@ -1298,6 +1493,7 @@ pub(crate) mod tests {
         assert_eq!(report.source_channels, [3, 0]);
         assert_eq!(report.pcm16_sha256, hex(&Sha256::digest(&source[44..56])));
         let mut zip = ZipArchive::new(File::open(output).unwrap()).unwrap();
+        let slug = "fixture_20260101_090203_783101_OK";
         let factor = expected_calibrated_factor();
         for (column, (physical, v2pa, spl)) in [(3, None, None), (0, Some(factor), Some(114.0))]
             .into_iter()
@@ -1309,7 +1505,7 @@ pub(crate) mod tests {
                 .collect();
             let mut bytes = Vec::new();
             zip.by_name(&format!(
-                "records/000001_fixture/audio/CH{}.wav",
+                "audio/{slug}/{slug}_CH{}.wav",
                 physical + 1
             ))
             .unwrap()
@@ -1332,9 +1528,10 @@ pub(crate) mod tests {
         assert_eq!(&source[58..82], payload);
         assert_eq!(report.pcm16_sha256, hex(&Sha256::digest(payload)));
         let mut zip = ZipArchive::new(File::open(output).unwrap()).unwrap();
+        let slug = "fixture_20260101_090203_783101_OK";
         for (column, physical) in [3, 0].into_iter().enumerate() {
             let mut bytes = Vec::new();
-            zip.by_name(&format!("records/000001_fixture/audio/CH{}.wav", physical + 1)).unwrap().read_to_end(&mut bytes).unwrap();
+            zip.by_name(&format!("audio/{slug}/{slug}_CH{}.wav", physical + 1)).unwrap().read_to_end(&mut bytes).unwrap();
             let mono: Vec<_> = samples.into_iter().skip(column).step_by(2).flat_map(f32::to_le_bytes).collect();
             assert_eq!(&bytes[38..42], b"fact");
             assert_eq!(&bytes[46..50], &3u32.to_le_bytes());
@@ -1366,8 +1563,9 @@ pub(crate) mod tests {
         let source_bytes: Vec<_> = samples.into_iter().flat_map(f32::to_le_bytes).collect();
         assert_eq!(report.pcm16_sha256, hex(&Sha256::digest(source_bytes)));
         let mut zip = ZipArchive::new(File::open(target).unwrap()).unwrap();
+        let slug = "fixture_20260101_090203_783101_OK";
         let mut mono = Vec::new();
-        zip.by_name("records/000001_fixture/audio/CH4.wav").unwrap().read_to_end(&mut mono).unwrap();
+        zip.by_name(&format!("audio/{slug}/{slug}_CH4.wav")).unwrap().read_to_end(&mut mono).unwrap();
         assert_eq!(&mono[58..70], &samples.into_iter().step_by(2).flat_map(f32::to_le_bytes).collect::<Vec<_>>());
     }
 
@@ -1452,8 +1650,15 @@ pub(crate) mod tests {
         let root = fs::canonicalize(temp.path()).unwrap();
         let selection = registered_audio_fixture(&root);
         let path = root.join("run_v2.db");
-        let mut run =
-            PreparedRun::open(&AnalysisStore::new(&path), &path, &selection, 1, &|| false).unwrap();
+        let mut run = PreparedRun::open(
+            &AnalysisStore::new(&path),
+            &path,
+            &selection,
+            1,
+            &mut ExportSlugAllocator::new(),
+            &|| false,
+        )
+        .unwrap();
         let destination = Destination::open(&root.join("record.zip")).unwrap();
         let mut staged = tempfile::tempfile().unwrap();
         let mut zip = ZipWriter::new(&mut staged);
@@ -1472,7 +1677,7 @@ pub(crate) mod tests {
                 (name, bytes)
             })
             .collect();
-        let original = &members[2].1;
+        let original = &members[1].1;
         let field = b"\"physical_input_channel\":0";
         let offset = original
             .windows(field.len())
@@ -1499,7 +1704,7 @@ pub(crate) mod tests {
             let mut zip = ZipWriter::new(&mut file);
             for (index, (name, bytes)) in members.iter().enumerate() {
                 zip.start_file(name, zip_options()).unwrap();
-                zip.write_all(if index == 2 { changed } else { bytes })
+                zip.write_all(if index == 1 { changed } else { bytes })
                     .unwrap();
             }
             zip.finish().unwrap();
@@ -1515,7 +1720,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn complete_registered_run_exports_original_v2_split_audio_without_touching_wav_or_db() {
+    fn complete_registered_run_exports_v3_two_level_audio_without_touching_wav_or_db() {
         let temp = tempfile::tempdir().unwrap();
         let root = fs::canonicalize(temp.path()).unwrap();
         let path = root.join("run_v2.db");
@@ -1552,26 +1757,28 @@ pub(crate) mod tests {
         assert_eq!(exported.source_channels, [3, 0]);
         assert_eq!(exported.pcm16_sha256, hex(&Sha256::digest(&source[44..])));
         let mut archive = ZipArchive::new(File::open(&output).unwrap()).unwrap();
-        assert_eq!(archive.len(), 4);
-        let dir = "records/000001_CON_a";
+        assert_eq!(archive.len(), 3);
+        assert!(archive.by_name("export_manifest.json").is_err());
+        let slug = "CON_a_20260101_090203_783101_OK";
+        let dir = format!("audio/{slug}");
         let manifest: Value =
-            serde_json::from_reader(archive.by_name(ROOT_MANIFEST).unwrap()).unwrap();
-        assert_eq!(manifest["schema"], "jingcheng-run-export-package/v2");
+            serde_json::from_reader(archive.by_name("manifest.json").unwrap()).unwrap();
+        assert_eq!(manifest["schema"], "jingcheng-run-audio-export/v3");
         assert_eq!(
-            manifest["options"],
-            json!({"excel":false,"audio":true,"database":false,"current_csv":false})
+            manifest["counts"],
+            json!({"selected_runs":1,"exported_runs":1,"audio_files_emitted":2})
         );
-        assert_eq!(manifest["records"][0]["directory"], dir);
-        let manifest: Value =
-            serde_json::from_reader(archive.by_name(&format!("{dir}/manifest.json")).unwrap())
-                .unwrap();
-        assert_eq!(manifest["schema"], "jingcheng-run-export-record/v2");
-        assert_eq!(manifest["run"]["sn"], "CON/a.");
-        assert_eq!(manifest["outcome"]["result"], "OK");
+        let rec = &manifest["records"][0];
+        assert_eq!(rec["sequence"], 1);
+        assert_eq!(rec["export_slug"], slug);
+        assert_eq!(rec["directory"], dir);
+        assert_eq!(rec["run"]["run_id"], RUN);
+        assert_eq!(rec["run"]["sn"], "CON/a.");
+        assert_eq!(rec["outcome"]["result"], "OK");
         for (column, channel) in [4, 1].into_iter().enumerate() {
             let mut actual = Vec::new();
             archive
-                .by_name(&format!("{dir}/audio/CH{channel}.wav"))
+                .by_name(&format!("{dir}/{slug}_CH{channel}.wav"))
                 .unwrap()
                 .read_to_end(&mut actual)
                 .unwrap();
@@ -1688,26 +1895,29 @@ pub(crate) mod tests {
         assert_eq!(receipt.path, output);
         assert_eq!(receipt.records.len(), 2);
         let mut archive = ZipArchive::new(File::open(&output).unwrap()).unwrap();
-        assert_eq!(archive.len(), 7);
+        assert_eq!(archive.len(), 5);
         let manifest: Value =
-            serde_json::from_reader(archive.by_name(ROOT_MANIFEST).unwrap()).unwrap();
+            serde_json::from_reader(archive.by_name("manifest.json").unwrap()).unwrap();
+        assert_eq!(manifest["schema"], "jingcheng-run-audio-export/v3");
         assert_eq!(manifest["counts"]["selected_runs"], 2);
         assert_eq!(manifest["counts"]["exported_runs"], 2);
         assert_eq!(manifest["counts"]["audio_files_emitted"], 4);
-        assert_eq!(manifest["skips"], json!([]));
-        for (index, (pair, channels)) in selected.iter().zip([[2u16, 5], [3, 0]]).enumerate() {
+        let expected_slugs = [
+            "CON_a_20260101_090203_783201_OK",
+            "CON_a_20260101_090203_783101_OK",
+        ];
+        for (index, ((pair, channels), slug)) in selected
+            .iter()
+            .zip([[2u16, 5], [3, 0]])
+            .zip(expected_slugs)
+            .enumerate()
+        {
             let sequence = index + 1;
-            let directory = format!("records/{sequence:06}_CON_a");
-            let record_path = format!("{directory}/manifest.json");
-            assert_eq!(
-                manifest["records"][index],
-                json!({
-                    "sequence":sequence, "run_id":pair.run_id, "directory":directory, "manifest":record_path,
-                })
-            );
-            let record: Value =
-                serde_json::from_reader(archive.by_name(&record_path).unwrap()).unwrap();
+            let directory = format!("audio/{slug}");
+            let record = &manifest["records"][index];
             assert_eq!(record["sequence"], sequence);
+            assert_eq!(record["export_slug"], slug);
+            assert_eq!(record["directory"], directory);
             assert_eq!(record["run"]["run_id"], pair.run_id);
             let report = &receipt.records[index];
             assert_eq!(report.run_id, pair.run_id);
@@ -1718,7 +1928,7 @@ pub(crate) mod tests {
                 hex(&Sha256::digest(&wavs[index][44..]))
             );
             for (column, channel) in channels.into_iter().enumerate() {
-                let member_path = format!("{directory}/audio/CH{}.wav", channel + 1);
+                let member_path = format!("{directory}/{slug}_CH{}.wav", channel + 1);
                 let mut mono = Vec::new();
                 archive
                     .by_name(&member_path)
@@ -1794,12 +2004,129 @@ pub(crate) mod tests {
 
     #[test]
     fn member_naming_and_timestamp_validation_match_original_examples() {
-        assert_eq!(sn_segment(" con.ext "), "_con.ext");
-        assert_eq!(sn_segment(" con .ext "), "con .ext");
-        assert_eq!(sn_segment(" \\foo//bar?._ "), "_foo_bar_._");
-        assert_eq!(sn_segment("..."), "无SN");
-        assert_eq!(sn_segment(&"电".repeat(80)).chars().count(), 48);
+        assert_eq!(sanitize_export_sn(" con.ext "), "DEV_con.ext");
+        assert_eq!(sanitize_export_sn(" con .ext "), "con_.ext");
+        assert_eq!(sanitize_export_sn(" \\foo//bar?._ "), "foo_bar");
+        assert_eq!(sanitize_export_sn("..."), "NOSN");
+        assert_eq!(sanitize_export_sn("AUX"), "DEV_AUX");
+        assert_eq!(sanitize_export_sn(&"电".repeat(80)).chars().count(), 48);
+        assert_eq!(sanitize_fault_tag(" 轴伤音 ").as_deref(), Some("轴伤音"));
+        assert_eq!(sanitize_fault_tag(" CON ").as_deref(), Some("DEV_CON"));
+        assert_eq!(sanitize_fault_tag(" lpt9.bad ").as_deref(), Some("DEV_lpt9.bad"));
+        assert_eq!(sanitize_fault_tag(" ../?*.. "), None);
+        assert_eq!(
+            sanitize_fault_tag(&"异响".repeat(20)).unwrap().chars().count(),
+            24
+        );
         assert!(utc("2024-02-29T23:59:59.000000Z"));
         assert!(!utc("2026-02-29T23:59:59.000000Z"));
+    }
+
+    #[test]
+    fn exports_readable_nosn_fault_reserved_and_case_colliding_slugs_cleanly() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap();
+        let path = root.join("run_v2.db");
+        let conn = create_store(&path);
+        conn.execute_batch("PRAGMA user_version=3").unwrap();
+
+        let sel_pass = RunAudioExportSelection {
+            run_id: "MD3726120204558_20261203_083015_A3F9K2".into(),
+            audio_id: "12345678-1234-4321-8234-123456789001".into(),
+        };
+        let sel_fault = RunAudioExportSelection {
+            run_id: "NOSN_20261203_083016_B4G8M1".into(),
+            audio_id: "12345678-1234-4321-8234-123456789002".into(),
+        };
+        let sel_ng = RunAudioExportSelection {
+            run_id: "SN-AUTO_20261203_083017_C5H7N2".into(),
+            audio_id: "12345678-1234-4321-8234-123456789003".into(),
+        };
+        let sel_case_lower = RunAudioExportSelection {
+            run_id: "sn-a_20261203_083018_D6J9P3".into(),
+            audio_id: "12345678-1234-4321-8234-123456789004".into(),
+        };
+        let sel_case_upper = RunAudioExportSelection {
+            run_id: "SN-A_20261203_083018_D6J9P3".into(),
+            audio_id: "12345678-1234-4321-8234-123456789005".into(),
+        };
+        let sel_reserved = RunAudioExportSelection {
+            run_id: "NOSN_20261203_083019_E7K1Q4".into(),
+            audio_id: "12345678-1234-4321-8234-123456789006".into(),
+        };
+
+        let samples = [0.25_f32, -0.25, 0.5, -0.5, 0.75, -0.75];
+        record_audio_fixture(
+            &root, &conn, &sel_pass, "12345678-1234-4321-8234-123456789101",
+            "R1.WAV", "OTHER-SN-IGNORED-WHEN-NON-NOSN", [0, 1], samples, true, true, None,
+        );
+        record_audio_fixture(
+            &root, &conn, &sel_fault, "12345678-1234-4321-8234-123456789102",
+            "R2.WAV", "SN-LATE-99", [0, 1], samples, true, true, None,
+        );
+        conn.execute(
+            "UPDATE run SET judgment='FAIL', judgment_source='MANUAL', manual_judgment_revision=1, fault_type='轴伤音' WHERE run_id=?1",
+            [&sel_fault.run_id],
+        ).unwrap();
+
+        record_audio_fixture(
+            &root, &conn, &sel_ng, "12345678-1234-4321-8234-123456789103",
+            "R3.WAV", "SN-AUTO", [0, 1], samples, true, true, None,
+        );
+        conn.execute(
+            "UPDATE run SET judgment='FAIL', judgment_source='AUTOMATIC', manual_judgment_revision=NULL, fault_type=NULL WHERE run_id=?1",
+            [&sel_ng.run_id],
+        ).unwrap();
+
+        record_audio_fixture(
+            &root, &conn, &sel_case_lower, "12345678-1234-4321-8234-123456789104",
+            "R4.WAV", "sn-a", [0, 1], samples, true, true, None,
+        );
+        record_audio_fixture(
+            &root, &conn, &sel_case_upper, "12345678-1234-4321-8234-123456789105",
+            "R5.WAV", "SN-A", [0, 1], samples, true, true, None,
+        );
+        record_audio_fixture(
+            &root, &conn, &sel_reserved, "12345678-1234-4321-8234-123456789106",
+            "R6.WAV", "CON", [0, 1], samples, true, true, None,
+        );
+        conn.execute(
+            "UPDATE run SET judgment='FAIL', judgment_source='MANUAL', manual_judgment_revision=1, fault_type='AUX' WHERE run_id=?1",
+            [&sel_reserved.run_id],
+        ).unwrap();
+        drop(conn);
+
+        let selections = [
+            sel_pass,
+            sel_fault,
+            sel_ng,
+            sel_case_lower,
+            sel_case_upper,
+            sel_reserved,
+        ];
+        let output = root.join("all-slugs.zip");
+        let (receipt, ()) = export_batch_authorized(&path, &selections, &output, || false, || Ok(())).unwrap();
+        assert_eq!(receipt.records.len(), 6);
+
+        let mut archive = ZipArchive::new(File::open(&output).unwrap()).unwrap();
+        assert_eq!(archive.len(), 1 + 6 * 2);
+        let manifest: Value = serde_json::from_reader(archive.by_name("manifest.json").unwrap()).unwrap();
+        assert_eq!(manifest["schema"], "jingcheng-run-audio-export/v3");
+
+        let expected_slugs = [
+            "MD3726120204558_20261203_083015_A3F9K2_OK",
+            "SN-LATE-99_20261203_083016_B4G8M1_轴伤音",
+            "SN-AUTO_20261203_083017_C5H7N2_NG",
+            "sn-a_20261203_083018_D6J9P3_OK",
+            "SN-A_20261203_083018_D6J9P3_OK_2",
+            "DEV_CON_20261203_083019_E7K1Q4_DEV_AUX",
+        ];
+        for (idx, slug) in expected_slugs.into_iter().enumerate() {
+            assert_eq!(manifest["records"][idx]["export_slug"], slug);
+            for ch in [1, 2] {
+                let wav_path = format!("audio/{slug}/{slug}_CH{ch}.wav");
+                assert!(archive.by_name(&wav_path).is_ok(), "missing {wav_path}");
+            }
+        }
     }
 }

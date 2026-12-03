@@ -1094,11 +1094,18 @@ fn export_mono(db: &Path, run: &Value, leaf: &str, bits: u16) -> Vec<u8> {
     )
     .unwrap();
     let mut zip = zip::ZipArchive::new(fs::File::open(target).unwrap()).unwrap();
+    let root_manifest: Value =
+        serde_json::from_reader(zip.by_name("manifest.json").unwrap()).unwrap();
+    assert_eq!(root_manifest["schema"], "jingcheng-run-audio-export/v3");
     let mono = zip
         .file_names()
-        .find(|name| name.ends_with("/audio/CH1.wav"))
+        .find(|name| name.starts_with("audio/") && name.ends_with("_CH1.wav"))
         .unwrap()
         .to_owned();
+    assert_eq!(
+        root_manifest["records"][0]["audio"]["channels"][0]["path"].as_str(),
+        Some(mono.as_str())
+    );
     let mut bytes = Vec::new();
     zip.by_name(&mono).unwrap().read_to_end(&mut bytes).unwrap();
     let (info, hash) = validate_wav_and_hash(&mut Cursor::new(&bytes), RATE).unwrap();
@@ -1147,7 +1154,18 @@ fn verify_mixed_archive(db: &Path, runs: &[Value; 2], mono: &[Vec<u8>; 2]) {
             .iter()
             .find(|record| record["run_id"] == id.as_str())
             .unwrap();
-        let name = format!("{}/audio/CH1.wav", record["directory"].as_str().unwrap());
+        let rec_manifest: Value = serde_json::from_reader(
+            zip.by_name(record["manifest"].as_str().unwrap()).unwrap(),
+        )
+        .unwrap();
+        let name = rec_manifest["audio"]["channels"][0]["path"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(
+            name.starts_with("audio/") && name.ends_with("_CH1.wav"),
+            "unexpected audio member path: {name}"
+        );
         let mut bytes = Vec::new();
         zip.by_name(&name).unwrap().read_to_end(&mut bytes).unwrap();
         // Only the dedicated mono export attaches a calibration LIST chunk.
