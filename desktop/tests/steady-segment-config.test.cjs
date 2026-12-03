@@ -116,7 +116,8 @@ test('defaults and mode captions retain the channel controls and patch only the 
     assert.match(dialog.textContent, /4 段平稳段计算（声压级 & 响度）/);
     assert.match(dialog.textContent, /直接判 NG/);
     assert.doesNotMatch(dialog.textContent, /Highlight Changes|Change Manifest|Before|After/);
-    for (const region of ['物理通道', 'STFT 参数', 'STFT 评分', 'FFT', '倍频程', '取消']) assert.ok(dialog.textContent.includes(region));
+    for (const region of ['物理通道', 'STFT 参数', 'FFT', '倍频程', '取消']) assert.ok(dialog.textContent.includes(region));
+    assert.doesNotMatch(dialog.textContent, /STFT 评分/);
     assert.equal(field(dialog, enableLabel).checked, true);
     assert.deepEqual([duration, offsetMin, offsetMax].map(label => field(dialog, label).value), ['1.2', '0.4', '0.6']);
     assert.equal(field(dialog, modeLabel).value, 'max_of_segments');

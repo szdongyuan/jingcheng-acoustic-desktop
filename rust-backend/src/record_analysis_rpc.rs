@@ -198,24 +198,7 @@ impl Progress {
                         failed(channel),
                     )
                 }));
-                // The frozen channel order gives the primary acoustic lane.
-                // Use the next scored acoustic lane if that lane has no score.
-                let stft_score = acoustic
-                    .filter_map(|channel| channel.stft_score.as_ref())
-                    .map(|score| score.summary_score)
-                    .find(|value| (0.0..=100.0).contains(value))
-                    .map(StftScore::Measured)
-                    .unwrap_or_else(|| {
-                        if result
-                            .channels
-                            .iter()
-                            .any(|channel| channel.stft_score_enabled)
-                        {
-                            StftScore::Unavailable
-                        } else {
-                            StftScore::Disabled
-                        }
-                    });
+                let stft_score = StftScore::Disabled;
                 let vibration_rms = channels
                     .filter(|channel| channel.role == ChannelRole::Vibration)
                     .filter_map(|channel| channel.vibration.as_ref())
@@ -1368,7 +1351,6 @@ mod tests {
                 fft: None,
                 stft: None,
                 stft_score: None,
-                stft_score_enabled: role == ChannelRole::Sound,
                 octave: None,
                 spl_leq_db: Some(150.0),
                 spl_min_db: None,
@@ -1495,7 +1477,7 @@ mod tests {
             FactoryJudgment::Persisted {
                 label: JudgmentLabel::Ok,
                 metrics: ResultMetrics {
-                    stft_score: StftScore::Measured(73.125),
+                    stft_score: StftScore::Disabled,
                     max_spl_db: AcousticPeak::Measured(89.0),
                     max_loudness_sone: AcousticPeak::Measured(6.0),
                     vibration_rms: Some(0.25),

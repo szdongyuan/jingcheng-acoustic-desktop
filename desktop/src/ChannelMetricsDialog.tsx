@@ -2,7 +2,7 @@ import { useCallback, useEffect, useId, useRef, useState, type FormEvent } from 
 import { dictionary } from './analysisData';
 import { invokeChannelMetrics } from './backend';
 import {
-  confirmsMetricsPatch, copySegment3LimitsToSegment4, defaultSteadyDraft, enabledRuleCount, fftSizes, hasHarmonicScoreSettings,
+  confirmsMetricsPatch, copySegment3LimitsToSegment4, defaultSteadyDraft, enabledRuleCount, fftSizes,
   hasLoudnessSettings, hasStftSettings, loudnessUnits, metricsDraft, metricsPatch, readMetricChannel, readMetricChannels,
   steadyGeometryFields, steadyModeOptions, steadyNumberFields, stftWinLengths, weightingValues,
   type Curve, type CurveKind, type CurvePoint, type FlagField, type LimitDraft, type LimitErrors, type LimitField, type LimitFlag,
@@ -25,11 +25,10 @@ function Choice({ label, name, disabled, value, options, onChange }: {
   </select></label>;
 }
 
-function StftSettings({ draft, editing, advancedScore, hopError, onText, onFlag }: {
-  draft: MetricsDraft; editing: boolean; advancedScore: boolean; hopError?: string;
+function StftSettings({ draft, editing, hopError, onText, onFlag }: {
+  draft: MetricsDraft; editing: boolean; hopError?: string;
   onText: (field: TextField, value: string) => void; onFlag: (field: FlagField, value: boolean) => void;
 }) {
-  const scoreEnabled = draft.flags.stft_score_enabled;
   const winLength = Number(draft.text.stft_win_length);
   const hop = Number(draft.text.stft_hop);
   const numeric = (field: TextField, label: string, disabled = false) => <label>{label}
@@ -53,25 +52,6 @@ function StftSettings({ draft, editing, advancedScore, hopError, onText, onFlag 
         {numeric('stft_color_scale_min_db', 'STFT 色阶下限（dB）')}
         {numeric('stft_color_scale_max_db', 'STFT 色阶上限（dB）')}
       </div>
-    </fieldset>
-    <fieldset className="channel-metric-group" disabled={!editing}><legend>STFT 评分</legend>
-      <label className="checkbox-label"><input type="checkbox" name="stft_score_enabled" checked={scoreEnabled}
-        onChange={event => onFlag('stft_score_enabled', event.target.checked)} />启用 STFT 评分</label>
-      <div className="channel-metrics-grid">
-        <Choice label="STFT 评分汇总方式" name="stft_score_summary_mode" disabled={!scoreEnabled} value={draft.text.stft_score_summary_mode}
-          options={[['min', '最低分'], ['mean', '平均分'], ['percentile', '分位数']]} onChange={value => onText('stft_score_summary_mode', value)} />
-        {numeric('stft_score_percentile', 'STFT 评分分位数（%）', !scoreEnabled || draft.text.stft_score_summary_mode !== 'percentile')}
-      </div>
-      <div className="channel-metrics-grid">
-        {numeric('stft_score_loudness_reference_sone', 'STFT 响度参考值（sone）', !scoreEnabled)}
-        {numeric('stft_score_modulation_reference', 'STFT 响度变化参考值（sone）', !scoreEnabled)}
-      </div>
-      {advancedScore && <div className="channel-metrics-grid">
-        {numeric('stft_score_harmonic_ratio_reference', '谐波能量占比参考值', !scoreEnabled)}
-        {numeric('stft_score_frequency_instability_reference', '频率不稳定参考值', !scoreEnabled)}
-        {numeric('stft_score_harmonic_start_order', '起始谐波阶次', !scoreEnabled)}
-        {numeric('stft_score_harmonic_end_order', '结束谐波阶次', !scoreEnabled)}
-      </div>}
     </fieldset>
   </div>;
 }
@@ -422,7 +402,6 @@ export function ChannelMetricsDialog({ configId, canEdit, initialChannel, onClos
         <AcousticLimits key={channel.channel_index} draft={draft} changes={changes} editing={editing} showLoudness={hasLoudnessSettings(channel.settings)}
           onSteady={changeSteady} onText={changeText} onFlag={changeFlag} />
         {hasStftSettings(channel.settings) && <StftSettings draft={draft} editing={editing} hopError={changes.hopError}
-          advancedScore={hasHarmonicScoreSettings(channel.settings)}
           onText={changeText} onFlag={changeFlag} />}
         <fieldset className="channel-metric-group" disabled={!editing}><legend>FFT</legend>
           <div className="channel-metrics-fft">

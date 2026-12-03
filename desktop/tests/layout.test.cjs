@@ -8684,8 +8684,8 @@ test('STFT editor validates enabled fixed bounds and patches only edited values'
     const save = goldenButton(dialog, '保存');
     const type = (label, value) => setMetricsField(dialog, window, label, value);
     assert.equal(metricsField(dialog, 'STFT 窗长（win_length）').value, '1024');
-    assert.equal(metricsField(dialog, 'STFT 评分分位数（%）').disabled, true);
-    assert.equal(metricsField(dialog, 'STFT 响度变化参考值（sone）').value, '');
+    assert.equal(dialog.querySelector('[name^="stft_score_"]'), null);
+    assert.doesNotMatch(dialog.textContent, /STFT 评分/);
     await type('STFT 窗长（win_length）', '4096');
     await type('STFT 步长（hop）', '4097');
     assert.equal(save.disabled, true);
@@ -8697,14 +8697,10 @@ test('STFT editor validates enabled fixed bounds and patches only edited values'
     assert.equal(save.disabled, true);
     assert.match(dialog.textContent, /下限小于上限/);
     await type('STFT 色阶上限（dB）', '-2');
-    await type('STFT 评分汇总方式', 'percentile');
-    await type('STFT 评分分位数（%）', '25');
-    await type('STFT 响度变化参考值（sone）', '0.2');
     assert.equal(save.disabled, false);
     await React.act(async () => save.click());
     assert.deepEqual(writes, [{ config_id: '7', channel_index: 0, revision: 'metric-channel-0', settings: {
       stft_win_length: 4096, stft_hop: 1024, stft_color_scale_enabled: true, stft_color_scale_max_db: -2,
-      stft_score_summary_mode: 'percentile', stft_score_percentile: 25, stft_score_modulation_reference: 0.2,
     } }]);
   });
 });

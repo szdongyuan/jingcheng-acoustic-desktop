@@ -443,20 +443,6 @@ fn project_result(
         )
         .map(|metric| summary_row(metric, &lanes, &checks))
         .collect::<Vec<_>>();
-    let score_lane = lanes
-        .iter()
-        .find(|lane| lane.judged && lane.measured.role == ChannelRole::Sound);
-    let score = score_lane
-        .and_then(|lane| lane.measured.stft_score.as_ref())
-        .map(|score| score.summary_score)
-        .filter(|value| value.is_finite());
-    rows.push(row(
-        "stft_score",
-        "频谱最低得分",
-        score_lane.map(|lane| lane.measured.source_channel),
-        score.map(|score| (score, "")),
-        None,
-    ));
     let mut published_checks = analysis.judgment.checks.clone();
     let ai_check = if let Some((position, verdict)) = ai_position.zip(ai_verdict) {
         let check = &mut published_checks[position];
@@ -508,7 +494,25 @@ fn project_result(
         },
         "chart_payload": charts,
     });
-    if let Some(lane) = score_lane {
+    let steady_lane = lanes
+        .iter()
+        .find(|lane| {
+            lane.judged
+                && lane.measured.role == ChannelRole::Sound
+                && lane
+                    .measured
+                    .steady_segment
+                    .as_ref()
+                    .is_some_and(|steady| steady.status == SteadySegmentStatus::Failed)
+        })
+        .or_else(|| {
+            lanes.iter().find(|lane| {
+                lane.judged
+                    && lane.measured.role == ChannelRole::Sound
+                    && lane.measured.steady_segment.is_some()
+            })
+        });
+    if let Some(lane) = steady_lane {
         if let Some(steady) = &lane.measured.steady_segment {
             result["summary_payload"]["steady_segment"] = json!(steady);
             result["summary_payload"]["steady_segment_channel_label"] =
@@ -787,7 +791,7 @@ fn required_metrics(
     let separate = steady.is_some_and(|steady| {
         steady.enabled && steady.aggregation_mode == AggregationMode::SeparateSegments
     });
-    if steady.is_some_and(|steady| steady.status == SteadySegmentStatus::Failed) {
+    if steady.is_some_and(|steady| steady.enabled) {
         required.push(JudgmentMetric::SteadySegment);
     }
     for (index, metric) in METRICS.into_iter().enumerate() {
@@ -1179,15 +1183,6 @@ fn chart_payload(lane: &Lane<'_>, measured_window: [f64; 2]) -> Map<String, Valu
             "stft_color_scale_min_db": stft.color_scale_db.map(|limits| limits[0]),
             "stft_color_scale_max_db": stft.color_scale_db.map(|limits| limits[1]),
         }));
-    }
-    if let Some(score) = &channel.stft_score {
-        result.insert(
-            "stft_score".into(),
-            json!({
-                "enabled": true, "times_sec": score.times_sec, "scores": score.scores,
-                "summary_score": score.summary_score,
-            }),
-        );
     }
     if let Some(fft) = &channel.fft {
         result.insert("fft".into(), spectrum_chart(fft, "frequencies_hz"));
@@ -1642,6 +1637,7 @@ mod tests {
         failed_channels: [bool; 2],
         check_failed_channels: bool,
         aggregation_mode: AggregationMode,
+        ai_enabled: bool,
     ) -> (RecordAnalysis, ProjectedResult) {
         let duration = 8;
         let frame_count = u64::from(RATE) * duration;
@@ -1652,12 +1648,15 @@ mod tests {
         envelope["channel_mapping"]["channel_order"] = json!([0, 1]);
         envelope["analysis"]["window_start_seconds"] = json!(0);
         envelope["analysis"]["window_end_seconds"] = json!(duration);
-        envelope["config"]["channels"] = json!(failed_channels.iter().enumerate().map(|(index, failed)| {
+        if ai_enabled {
+            envelope["analysis"]["toolchain"] = json!({});
+        }
+        envelope["config"]["channels"] = json!(failed_channels.iter().enumerate().map(|(index, _)| {
             let mut settings = json!({"channel_index":index,"fft_nfft":128,"stft_nfft":128,
-                "stft_score_enabled":false,"steady_segment_config":{"enabled":true,"aggregation_mode":aggregation_mode}});
+                "stft_score_enabled":true,"steady_segment_config":{"enabled":true,"aggregation_mode":aggregation_mode}});
             let mut limits = Map::new();
             for (metric, upper) in [("spl", 140.0), ("spl_average", 140.0), ("loudness", 1e6), ("loudness_average", 1e6)] {
-                if check_failed_channels || (!failed && metric == "spl") {
+                if check_failed_channels {
                     limits.insert(format!("{metric}_upper_enabled"), json!(true));
                     limits.insert(format!("{metric}_upper_limit"), json!(upper));
                 }
@@ -1677,19 +1676,45 @@ mod tests {
             failed_channels.map(|failed| if failed || burst { tone } else { 0 })
         });
         let analysis = measure_pcm(&envelope, calibration, frame_count, frames);
-        let projected = project(&analysis, CONFIG_ID, &envelope, duration as f64).unwrap().unwrap();
+        let ai = ai_enabled.then(|| (
+            VerifiedAiVerdict { passed: true, score: Some(0.81), channel_index: Some(0) },
+            json!({"status":"success","passed":true,"score":0.81}),
+        ));
+        let projected = project_result(&analysis, CONFIG_ID, &envelope, duration as f64, ai, None, None)
+            .unwrap().expect("steady-only analysis should publish a terminal verdict");
         (analysis, projected)
+    }
+
+    #[test]
+    fn steady_only_success_counts_and_keeps_primary_acoustic_lane() {
+        let (analysis, projected) = project_steady_pair([false, false], false, AggregationMode::MaxOfSegments, false);
+        assert_eq!(projected.judgment, "PASS");
+        assert_eq!(analysis.judgment.checks.len(), 2);
+        assert!(analysis.judgment.checks.iter().all(|check| check.metric == JudgmentMetric::SteadySegment
+            && check.status == CheckStatus::Ok && check.detail.is_none()));
+        let summary = &projected.result["summary_payload"];
+        assert_eq!(summary["steady_segment_channel_label"], "CH1");
+        assert_eq!(summary["steady_segment"]["status"], "ok");
+        let row = unique_item(summary["rows"].as_array(), "item_key", "steady_segment").unwrap();
+        assert_eq!((row["status"].as_str(), row["constrained"].as_bool()), (Some("OK"), Some(true)));
     }
 
     #[test]
     fn steady_segment_summary_attributes_primary_secondary_and_multiple_failures() {
         for failed_channels in [[true, false], [false, true], [true, true]] {
             let (analysis, projected) =
-                project_steady_pair(failed_channels, false, AggregationMode::MaxOfSegments);
+                project_steady_pair(failed_channels, true, AggregationMode::MaxOfSegments, true);
             let summary = &projected.result["summary_payload"];
             assert_eq!(projected.judgment, "FAIL");
-            assert_eq!(summary["steady_segment_channel_label"], "CH1");
-            assert_eq!(summary["steady_segment"]["status"], if failed_channels[0] { "failed" } else { "ok" });
+            let first_failed = failed_channels.iter().position(|failed| *failed).unwrap();
+            let failed_label = format!("CH{}", first_failed + 1);
+            assert_eq!(summary["steady_segment_channel_label"], failed_label);
+            assert_eq!(summary["steady_segment"]["status"], "failed");
+            let row = |key| unique_item(summary["rows"].as_array(), "item_key", key).unwrap();
+            assert_eq!(row("steady_segment")["status"], "NG");
+            assert_eq!(row("steady_segment")["channel_label"], failed_label);
+            assert_eq!(row("ai")["actual_value"], 0.81);
+            assert_eq!(row("ai")["status"], "OK");
             let expected = analysis.channels.iter().zip(failed_channels).filter_map(|(lane, failed)| {
                 let steady = lane.steady_segment.as_ref().unwrap();
                 assert_eq!(steady.status, if failed { SteadySegmentStatus::Failed } else { SteadySegmentStatus::Ok });
@@ -1715,7 +1740,7 @@ mod tests {
             (AggregationMode::SeparateSegments, segment_metrics.as_slice()),
         ] {
             for (failed, healthy) in [(0_usize, 1_usize), (1, 0)] {
-                let (analysis, projected) = project_steady_pair([failed == 0, failed == 1], true, mode);
+                let (analysis, projected) = project_steady_pair([failed == 0, failed == 1], true, mode, false);
                 let summary = &projected.result["summary_payload"];
                 let checks = &projected.result["judgment_payload"]["checks"];
                 for channel in &analysis.channels {

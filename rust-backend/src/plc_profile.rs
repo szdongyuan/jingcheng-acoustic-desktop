@@ -237,9 +237,7 @@ pub(crate) struct ResultMetrics {
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) enum StftScore {
     #[default]
-    Unavailable,
     Disabled,
-    Measured(f64),
 }
 
 /// Provenance for a single PLC acoustic register, before REAL encoding.
@@ -981,10 +979,8 @@ impl PlcProtocol {
         let real_value = |field| {
             match field {
                 Field::Score => match values.metrics.stft_score {
-                    StftScore::Measured(value) => Some(value),
-                    // Deliberately disabled telemetry uses the legacy marker.
+                    // Legacy spectrum score registers always receive the disabled marker.
                     StftScore::Disabled => Some(-1.0),
-                    StftScore::Unavailable => None,
                 },
                 Field::Spl => values.metrics.max_spl_db.register_value(is_ng),
                 Field::Loudness => values.metrics.max_loudness_sone.register_value(is_ng),
@@ -1325,7 +1321,7 @@ mod tests {
     }
 
     #[test]
-    fn measured_stft_score_and_ai_score_use_their_own_real_addresses_before_finish() {
+    fn legacy_score_writes_disabled_sentinel_and_ai_keeps_its_address_before_finish() {
         let conn = fixture();
         conn.execute_batch(
             "ALTER TABLE plc_field_offset_table ADD COLUMN res_score_offset TEXT;
@@ -1339,33 +1335,13 @@ mod tests {
         let protocol = profile.bind(&mut io, || false).unwrap();
         let mut values = ok();
         values.metrics.ai_score = Some(0.92);
-        assert!(protocol
-            .publish(&mut io, &order(), values, || false)
-            .is_err());
-        assert!(io.writes.is_empty());
-
-        let mut values = ok();
-        values.metrics.stft_score = StftScore::Measured(73.125);
-        values.metrics.ai_score = Some(0.92);
-        let result = protocol
-            .publish(&mut io, &order(), values, || false)
-            .unwrap();
-        assert_eq!((result.outcome, result.error_code), ("ok", "0"));
-        assert_eq!(io.bytes[120..124], 73.125_f32.to_be_bytes());
-        assert_eq!(io.bytes[124..128], 0.92_f32.to_be_bytes());
-        assert_eq!(io.writes.last(), Some(&Operation::Bit(0, 1, true)));
-
-        let mut io = Memory::new();
         io.bytes[120..124].copy_from_slice(&73.125_f32.to_be_bytes());
-        let protocol = profile.bind(&mut io, || false).unwrap();
-        let mut values = ok();
-        values.metrics.stft_score = StftScore::Disabled;
-        values.metrics.ai_score = Some(0.92);
         let result = protocol
             .publish(&mut io, &order(), values, || false)
             .unwrap();
         assert_eq!((result.outcome, result.error_code), ("ok", "0"));
         assert_eq!(io.bytes[120..124], (-1.0_f32).to_be_bytes());
+        assert_eq!(io.bytes[124..128], 0.92_f32.to_be_bytes());
         assert_eq!(io.writes.last(), Some(&Operation::Bit(0, 1, true)));
     }
 

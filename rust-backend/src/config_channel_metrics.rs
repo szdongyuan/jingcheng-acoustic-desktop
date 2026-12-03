@@ -34,6 +34,18 @@ const MAX_STATUS_BYTES: usize = 12 * 1024 * 1024;
 const STFT_GEOMETRY_FIELDS: [&str; 4] =
     ["stft_win_length", "stft_hop", "stft_nfft", "stft_overlap"];
 
+const LEGACY_SCORE_FIELDS: &[&str] = &[
+    "stft_score_enabled",
+    "stft_score_summary_mode",
+    "stft_score_percentile",
+    "stft_score_loudness_reference_sone",
+    "stft_score_modulation_reference",
+    "stft_score_harmonic_ratio_reference",
+    "stft_score_frequency_instability_reference",
+    "stft_score_harmonic_start_order",
+    "stft_score_harmonic_end_order",
+];
+
 const FIELDS: &[&str] = &[
     "spl_weighting",
     "spl_time_constant",
@@ -61,15 +73,6 @@ const FIELDS: &[&str] = &[
     "stft_color_scale_enabled",
     "stft_color_scale_min_db",
     "stft_color_scale_max_db",
-    "stft_score_enabled",
-    "stft_score_summary_mode",
-    "stft_score_percentile",
-    "stft_score_loudness_reference_sone",
-    "stft_score_modulation_reference",
-    "stft_score_harmonic_ratio_reference",
-    "stft_score_frequency_instability_reference",
-    "stft_score_harmonic_start_order",
-    "stft_score_harmonic_end_order",
     "fft_nfft",
     "fft_weighting",
     "fft_x_axis_scale",
@@ -172,9 +175,10 @@ fn inspect(conn: &Connection, config_id: i64) -> Result<MetricsStatus> {
 
 /// Parse changed values and check curve topology before taking a storage lease.
 pub(crate) fn prepare_patch(settings: Value) -> Result<MetricsPatch> {
-    let Value::Object(settings) = settings else {
+    let Value::Object(mut settings) = settings else {
         return Err(invalid("声学判定参数格式无效"));
     };
+    settings.retain(|name, _| !LEGACY_SCORE_FIELDS.contains(&name.as_str()));
     for (name, value) in &settings {
         if !FIELDS.contains(&name.as_str()) {
             return Err(invalid(format!("无法编辑通道字段 {name}")));
@@ -217,29 +221,6 @@ pub(crate) fn prepare_patch(settings: Value) -> Result<MetricsPatch> {
             "stft_color_scale_min_db" | "stft_color_scale_max_db" if number(value).is_none() => {
                 return Err(invalid("STFT 色阶限值须为有限数值"));
             }
-            "stft_score_summary_mode"
-                if !matches!(value.as_str(), Some("min" | "mean" | "percentile")) =>
-            {
-                return Err(invalid("STFT 评分汇总方式无效"));
-            }
-            "stft_score_percentile"
-                if !number(value).is_some_and(|value| value > 0.0 && value <= 100.0) =>
-            {
-                return Err(invalid("STFT 评分分位数须大于 0 且小于等于 100"));
-            }
-            "stft_score_loudness_reference_sone"
-            | "stft_score_modulation_reference"
-            | "stft_score_harmonic_ratio_reference"
-            | "stft_score_frequency_instability_reference"
-                if !number(value).is_some_and(|value| value > 0.0) =>
-            {
-                return Err(invalid("STFT 评分参考值须为正的有限数值"));
-            }
-            "stft_score_harmonic_start_order" | "stft_score_harmonic_end_order"
-                if !value.as_i64().is_some_and(|value| value >= 2) =>
-            {
-                return Err(invalid("STFT 评分谐波阶次须为大于等于 2 的整数"));
-            }
             "fft_x_axis_scale" if !matches!(value.as_str(), Some("linear" | "log")) => {
                 return Err(invalid("FFT 横轴须为线性或对数"));
             }
@@ -257,7 +238,7 @@ pub(crate) fn prepare_patch(settings: Value) -> Result<MetricsPatch> {
                     },
                 )?;
             }
-            "stft_color_scale_enabled" | "stft_score_enabled" if !value.is_boolean() => {
+            "stft_color_scale_enabled" if !value.is_boolean() => {
                 return Err(invalid("STFT 启用状态须为布尔值"));
             }
             name if name.ends_with("_enabled") && !value.is_boolean() => {
@@ -304,7 +285,6 @@ pub(crate) fn update(
     }
     validate_scalar_limits(&before.settings, &patch.0)?;
     validate_stft_color_scale(&before.settings, &patch.0)?;
-    validate_harmonic_orders(&before.settings, &patch.0)?;
     let steady = merged_steady_config(&before.settings, &patch.0)?;
     let row = snapshot.rows.get(&channel_index);
     let mut columns = config_channel_write::columns(&tx)?;
@@ -334,6 +314,12 @@ pub(crate) fn update(
     });
     if let Some(value) = write_steady {
         changed.push((CONFIG_COLUMN, config_channel_write::sql_value(value)?));
+    }
+    if columns.contains("stft_score_enabled")
+        && (row.is_some_and(|row| stored_integer(&row["stft_score_enabled"]) != Some(0))
+            || (row.is_none() && !changed.is_empty()))
+    {
+        changed.push(("stft_score_enabled", SqlValue::Integer(0)));
     }
     if changed.is_empty() {
         tx.commit().map_err(db_error)?;
@@ -397,8 +383,16 @@ pub(crate) fn update(
     let channel = after.channel(channel_index)?;
     if changed
         .iter()
-        .filter(|(name, _)| *name != CONFIG_COLUMN && !STFT_GEOMETRY_FIELDS.contains(name))
+        .filter(|(name, _)| {
+            *name != CONFIG_COLUMN
+                && *name != "stft_score_enabled"
+                && !STFT_GEOMETRY_FIELDS.contains(name)
+        })
         .any(|(name, _)| !same_setting(&channel.settings[*name], &patch.0[*name]))
+        || (changed
+            .iter()
+            .any(|(name, _)| *name == "stft_score_enabled")
+            && stored_integer(&after.rows[&channel_index]["stft_score_enabled"]) != Some(0))
         || steady.is_some_and(|value| channel.settings[CONFIG_KEY] != value)
         || (!stft.is_empty() && !channel.stft_params_materialized)
         || stft
@@ -731,14 +725,7 @@ fn editable_stft_value(key: &str, raw: Option<&Value>, normalized: Value) -> Val
     // Expose corrupt stored values as empty inputs. The runtime substitutes
     // defaults for them, which would make saving the correct default a no-op.
     match key {
-        "stft_score_summary_mode" if raw != &normalized => Value::Null,
-        "stft_color_scale_min_db"
-        | "stft_color_scale_max_db"
-        | "stft_score_percentile"
-        | "stft_score_loudness_reference_sone"
-        | "stft_score_modulation_reference"
-        | "stft_score_harmonic_ratio_reference"
-        | "stft_score_frequency_instability_reference"
+        "stft_color_scale_min_db" | "stft_color_scale_max_db"
             if !float_value(raw).ok().flatten().is_some_and(f64::is_finite)
                 && stored_integer(raw).is_none() =>
         {
@@ -769,29 +756,6 @@ fn validate_stft_color_scale(
         Some((minimum, maximum)) if minimum < maximum && (maximum - minimum).is_finite() => Ok(()),
         Some((minimum, maximum)) if minimum >= maximum => Err(invalid("STFT 色阶下限须小于上限")),
         _ => Err(invalid("STFT 色阶限值及其差值须为有限数值")),
-    }
-}
-
-fn validate_harmonic_orders(
-    current: &Map<String, Value>,
-    patch: &Map<String, Value>,
-) -> Result<()> {
-    let start = "stft_score_harmonic_start_order";
-    let end = "stft_score_harmonic_end_order";
-    if !patch.contains_key(start) && !patch.contains_key(end) {
-        return Ok(());
-    }
-    let effective = |key| {
-        patch
-            .get(key)
-            .or_else(|| current.get(key))
-            .and_then(Value::as_i64)
-    };
-    match effective(start).zip(effective(end)) {
-        Some((start, end)) if start >= 2 && end >= start => Ok(()),
-        _ => Err(invalid(
-            "STFT 评分谐波结束阶次须大于等于起始阶次，且起始阶次至少为 2",
-        )),
     }
 }
 
@@ -1194,17 +1158,37 @@ mod tests {
     }
 
     #[test]
+    fn legacy_score_settings_are_ignored_and_disabled_on_channel_save() {
+        let mut db = stft_db();
+        db.execute(
+            "INSERT INTO channel_config_table (channel_config_id, config_id, channel_index, stft_nfft,
+                loudness_unit, spl_weighting, spl_lower_enabled, spl_lower_limit, spl_upper_enabled, spl_upper_limit,
+                spl_time_constant, fft_band_limits, fft_nfft, fft_x_axis_scale, fft_golden_mode)
+             VALUES (7, 1, 3, 512, 'sone', 'A', 0, 40, 0, 85, 0.125, '[]', 4096, 'linear', 'off')",
+            [],
+        )
+        .unwrap();
+        let before = read_channel(&db, 5);
+        let patch = prepare_patch(json!({
+            "stft_score_enabled": true, "stft_score_percentile": "obsolete", "stft_score_summary_mode": "mean"
+        })).unwrap();
+        let saved = update(&mut db, 1, 5, &before.revision, patch).unwrap();
+        assert!(saved.changed);
+        assert!(!saved.channel.settings.keys().any(|key| key.starts_with("stft_score_")));
+        assert_eq!(db.query_row("SELECT stft_score_enabled, stft_score_summary_mode FROM channel_config_table WHERE channel_index=5", [],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))).unwrap(), (0, "percentile".into()));
+        assert_eq!(db.query_row("SELECT stft_score_enabled FROM channel_config_table WHERE channel_index=3", [],
+            |row| row.get::<_, i64>(0)).unwrap(), 1);
+    }
+
+    #[test]
     fn saves_stft_fields_for_exact_physical_channel_with_revision() {
         let mut db = stft_db();
         let before = read_channel(&db, 5);
         let untouched = read_channel(&db, 3);
         let settings = json!({
             "stft_nfft": 4096, "stft_overlap": 0.875,
-            "stft_color_scale_enabled": true, "stft_color_scale_min_db": -301.5, "stft_color_scale_max_db": 12.5,
-            "stft_score_enabled": false, "stft_score_summary_mode": "mean", "stft_score_percentile": 100.0,
-            "stft_score_loudness_reference_sone": 12.5, "stft_score_modulation_reference": 0.45,
-            "stft_score_harmonic_ratio_reference": 0.4, "stft_score_frequency_instability_reference": 0.06,
-            "stft_score_harmonic_end_order": 90
+            "stft_color_scale_enabled": true, "stft_color_scale_min_db": -301.5, "stft_color_scale_max_db": 12.5
         });
         let saved = update(
             &mut db,
@@ -1242,10 +1226,10 @@ mod tests {
             "STALE_CONFIG"
         );
         assert_eq!(read_channel(&db, 5).settings["stft_overlap"], 0.875);
-        assert_eq!(
-            read_channel(&db, 5).settings["stft_score_summary_mode"],
-            "min"
-        );
+        assert!(!read_channel(&db, 5)
+            .settings
+            .keys()
+            .any(|key| key.starts_with("stft_score_")));
     }
 
     #[test]
@@ -1256,16 +1240,6 @@ mod tests {
             json!({"stft_overlap":-0.01}),
             json!({"stft_color_scale_enabled":1}),
             json!({"stft_color_scale_min_db":"-301"}),
-            json!({"stft_score_enabled":"true"}),
-            json!({"stft_score_summary_mode":"max"}),
-            json!({"stft_score_percentile":0}),
-            json!({"stft_score_percentile":101}),
-            json!({"stft_score_loudness_reference_sone":0}),
-            json!({"stft_score_modulation_reference":-0.2}),
-            json!({"stft_score_harmonic_ratio_reference":0}),
-            json!({"stft_score_frequency_instability_reference":-0.1}),
-            json!({"stft_score_harmonic_start_order":1}),
-            json!({"stft_score_harmonic_end_order":2.5}),
         ] {
             assert_eq!(prepare_patch(input).unwrap_err().0, "INVALID_ARGUMENT");
         }
@@ -1278,13 +1252,11 @@ mod tests {
         )
         .unwrap();
         let before = read_channel(&db, 5);
-        assert!(before.settings["stft_score_summary_mode"].is_null());
-        assert!(before.settings["stft_score_percentile"].is_null());
+        assert!(!before
+            .settings
+            .keys()
+            .any(|key| key.starts_with("stft_score_")));
         assert!(before.settings["stft_color_scale_min_db"].is_null());
-        assert_eq!(
-            before.settings["stft_score_loudness_reference_sone"],
-            2000.0
-        );
 
         let unrelated = prepare_patch(json!({"fft_nfft":2048})).unwrap();
         let saved = update(&mut db, 1, 5, &before.revision, unrelated).unwrap();
@@ -1295,7 +1267,6 @@ mod tests {
             json!({"stft_color_scale_enabled":true}),
             json!({"stft_color_scale_enabled":true,"stft_color_scale_min_db":0}),
             json!({"stft_color_scale_enabled":true,"stft_color_scale_min_db":-1e308,"stft_color_scale_max_db":1e308}),
-            json!({"stft_score_harmonic_end_order":6}),
         ] {
             let patch = prepare_patch(input).unwrap();
             assert_eq!(
@@ -1311,11 +1282,11 @@ mod tests {
         let repaired = update(&mut db, 1, 5, revision, repair).unwrap();
         assert!(repaired.changed);
         assert_eq!(repaired.channel.settings["stft_color_scale_min_db"], -120.0);
-        assert_eq!(
-            repaired.channel.settings["stft_score_summary_mode"],
-            "percentile"
-        );
-        assert_eq!(repaired.channel.settings["stft_score_percentile"], 10.0);
+        assert!(!repaired
+            .channel
+            .settings
+            .keys()
+            .any(|key| key.starts_with("stft_score_")));
     }
 
     #[test]
@@ -1417,8 +1388,10 @@ mod tests {
         let mut db = legacy_db();
         let before = read_channel(&db, 5);
         assert_eq!(before.settings["stft_overlap"], 0.5);
-        assert_eq!(before.settings["stft_score_enabled"], true);
-        assert_eq!(before.settings["stft_score_summary_mode"], "percentile");
+        assert!(!before
+            .settings
+            .keys()
+            .any(|key| key.starts_with("stft_score_")));
         let patch = prepare_patch(json!({"stft_nfft":2048,"stft_overlap":0.875})).unwrap();
         let after = update(&mut db, 1, 5, &before.revision, patch)
             .unwrap()

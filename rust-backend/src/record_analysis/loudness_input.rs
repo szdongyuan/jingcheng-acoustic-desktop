@@ -10,8 +10,8 @@ use crate::loudness_units::LoudnessUnit;
 use crate::playback_wav::{WavInfo, WavStream};
 
 use super::{
-    check_cancelled, stft_score, AggregationMode, AnalysisError, ChannelContext, ChannelRole,
-    LoudnessTrace, SegmentSelection,
+    check_cancelled, AggregationMode, AnalysisError, ChannelContext, ChannelRole, LoudnessTrace,
+    SegmentSelection,
 };
 
 const RATE: u64 = LOUDNESS_SAMPLE_RATE as u64;
@@ -43,8 +43,6 @@ pub(super) struct Measurement {
     pub statistics: Option<LoudnessStatistics>,
     pub segments: [Option<LoudnessStatistics>; 2],
     pub trace: LoudnessTrace,
-    pub score: Option<stft_score::ScoreTrace>,
-    pub archive_score_issue: Option<&'static str>,
 }
 
 /// Distinguish planned archive capacity limits from invalid data and errors.
@@ -60,7 +58,6 @@ pub(super) struct ScanBudget {
 struct Projection {
     unit: LoudnessUnit,
     plot_points: usize,
-    score: ScoreProjection,
     scope: StatisticsScope,
 }
 
@@ -87,11 +84,6 @@ impl StatisticsScope {
             _ => Self::FullWindow,
         }
     }
-}
-
-enum ScoreProjection {
-    Configured(Option<stft_score::Plan>),
-    Archive(Result<Option<stft_score::ArchiveMinimum>, &'static str>),
 }
 
 pub(super) struct SlicePlan {
@@ -148,11 +140,6 @@ impl ScanBudget {
         let projection = Projection {
             unit,
             plot_points: (PLOT_POINTS / context.plot_reduction).max(1),
-            score: ScoreProjection::Configured(stft_score::Plan::new(
-                context,
-                window.clone(),
-                stft_score::SummaryPolicy::Configured,
-            )),
             scope: StatisticsScope::new(selection, window.start),
         };
         Ok(Some(SlicePlan {
@@ -207,8 +194,7 @@ impl ScanBudget {
         .map(Some)
     }
 
-    /// Archive measurements always use canonical sones. The time-local score
-    /// requires every observation, independently of chart decimation.
+    /// Archive measurements always use canonical sones.
     pub(super) fn read_archive_sone(
         &mut self,
         wav: &mut WavStream<impl Read + Seek>,
@@ -225,10 +211,6 @@ impl ScanBudget {
         let projection = Projection {
             unit: LoudnessUnit::Sone,
             plot_points: PLOT_POINTS,
-            score: ScoreProjection::Archive(stft_score::ArchiveMinimum::new(
-                context,
-                window.clone(),
-            )),
             scope: StatisticsScope::new(selection, window.start),
         };
         self.measure(wav, column, sensitivity, window, projection, cancelled)
@@ -261,12 +243,10 @@ fn read_prefix(
 ) -> Result<Measurement, AnalysisError> {
     let source_rate = u64::from(wav.info().sample_rate);
     let output_end = window.end;
-    let mut score = projection.score;
     let mut accumulator = Accumulator::new(
         window,
         source_rate,
         projection.plot_points,
-        matches!(&score, ScoreProjection::Configured(Some(_))),
         projection.scope,
     );
     let mut meter = LoudnessMeter::new();
@@ -302,30 +282,14 @@ fn read_prefix(
         if pressure.is_empty() {
             continue;
         }
-        let mut score_status = Ok(());
-        let meter_status = meter.push(pressure, |frame, sone| {
-            if score_status.is_ok() && accumulator.observe(frame, sone) {
-                if let ScoreProjection::Archive(Ok(Some(score))) = &mut score {
-                    score_status = score.observe(frame as f64 / RATE as f64, sone, cancelled);
-                }
-            }
-        });
-        score_status?;
-        meter_status.map_err(|_| AnalysisError::Unavailable("标准响度模型无法计算当前声压"))?;
+        meter
+            .push(pressure, |frame, sone| {
+                accumulator.observe(frame, sone);
+            })
+            .map_err(|_| AnalysisError::Unavailable("标准响度模型无法计算当前声压"))?;
     }
     check_cancelled(cancelled)?;
-    let (score, archive_score_issue) = match (score, accumulator.score_samples.take()) {
-        (ScoreProjection::Configured(Some(plan)), Some(canonical)) => {
-            (plan.compute(&canonical, cancelled)?, None)
-        }
-        (ScoreProjection::Archive(Ok(Some(score))), _) => score.finish(cancelled)?,
-        (ScoreProjection::Archive(Err(issue)), _) => (None, Some(issue)),
-        _ => (None, None),
-    };
-    let mut measurement = accumulator.finish(projection.unit)?;
-    measurement.score = score;
-    measurement.archive_score_issue = archive_score_issue;
-    Ok(measurement)
+    accumulator.finish(projection.unit)
 }
 
 fn measure_raw_slice(
@@ -341,12 +305,10 @@ fn measure_raw_slice(
     if raw_prefix.len() < output_end {
         return Err(AnalysisError::Unavailable("WAV 在响度分析范围内提前结束"));
     }
-    let mut score = projection.score;
     let mut accumulator = Accumulator::new(
         window,
         source_rate,
         projection.plot_points,
-        matches!(&score, ScoreProjection::Configured(Some(_))),
         projection.scope,
     );
     let mut meter = LoudnessMeter::new();
@@ -379,30 +341,14 @@ fn measure_raw_slice(
         if pressure.is_empty() {
             continue;
         }
-        let mut score_status = Ok(());
-        let meter_status = meter.push(pressure, |frame, sone| {
-            if score_status.is_ok() && accumulator.observe(frame, sone) {
-                if let ScoreProjection::Archive(Ok(Some(score))) = &mut score {
-                    score_status = score.observe(frame as f64 / RATE as f64, sone, cancelled);
-                }
-            }
-        });
-        score_status?;
-        meter_status.map_err(|_| AnalysisError::Unavailable("标准响度模型无法计算当前声压"))?;
+        meter
+            .push(pressure, |frame, sone| {
+                accumulator.observe(frame, sone);
+            })
+            .map_err(|_| AnalysisError::Unavailable("标准响度模型无法计算当前声压"))?;
     }
     check_cancelled(cancelled)?;
-    let (score, archive_score_issue) = match (score, accumulator.score_samples.take()) {
-        (ScoreProjection::Configured(Some(plan)), Some(canonical)) => {
-            (plan.compute(&canonical, cancelled)?, None)
-        }
-        (ScoreProjection::Archive(Ok(Some(score))), _) => score.finish(cancelled)?,
-        (ScoreProjection::Archive(Err(issue)), _) => (None, Some(issue)),
-        _ => (None, None),
-    };
-    let mut measurement = accumulator.finish(projection.unit)?;
-    measurement.score = score;
-    measurement.archive_score_issue = archive_score_issue;
-    Ok(measurement)
+    accumulator.finish(projection.unit)
 }
 
 struct Accumulator {
@@ -414,7 +360,6 @@ struct Accumulator {
     full: Statistics,
     segments: [Statistics; 2],
     points: Vec<(u64, f64)>,
-    score_samples: Option<Vec<(f64, f64)>>,
 }
 
 struct Statistics {
@@ -457,7 +402,6 @@ impl Accumulator {
         window: Range<u64>,
         source_rate: u64,
         plot_points: usize,
-        retain_score: bool,
         scope: StatisticsScope,
     ) -> Self {
         let candidates = ((window.end - window.start) * METER_HZ).div_ceil(source_rate);
@@ -475,7 +419,6 @@ impl Accumulator {
             full: Statistics::default(),
             segments: Default::default(),
             points: Vec::with_capacity(plot_points),
-            score_samples: retain_score.then(|| Vec::with_capacity(candidates as usize)),
         }
     }
 
@@ -486,9 +429,6 @@ impl Accumulator {
         }
         if self.observations % self.stride == 0 {
             self.points.push((frame, sone));
-        }
-        if let Some(points) = &mut self.score_samples {
-            points.push((frame as f64 / RATE as f64, sone));
         }
         self.observations += 1;
         match &self.scope {
@@ -541,8 +481,6 @@ impl Accumulator {
             values.push(unit.from_sone(sone).ok_or(INVALID_STATISTICS)?);
         }
         Ok(Measurement {
-            score: None,
-            archive_score_issue: None,
             statistics,
             segments,
             trace: LoudnessTrace {
@@ -715,7 +653,7 @@ mod tests {
 
     #[test]
     fn judgment_statistics_use_every_in_window_observation() {
-        let mut result = Accumulator::new(1..7_040, 48_000, 2, false, StatisticsScope::FullWindow);
+        let mut result = Accumulator::new(1..7_040, 48_000, 2, StatisticsScope::FullWindow);
         result.observe(0, 1_000.0);
         for index in 1..22 {
             result.observe(index * 320, if index == 2 { 43.0 } else { 1.0 });
@@ -741,7 +679,6 @@ mod tests {
             100..1400,
             44_100,
             1,
-            false,
             StatisticsScope::Segments(
                 AggregationMode::CombinedAverage,
                 [294 * RATE..588 * RATE, 588 * RATE..883 * RATE],

@@ -243,11 +243,16 @@ pub(super) fn evaluate_channel(
     };
     use JudgmentMetric::*;
     let unit = selection.loudness_unit(Some(config));
-    let failed = if let SegmentSelection::Enabled(_, Err(reason), _) = selection {
-        push(SteadySegment, Some(Ok(Some(reason.to_string()))));
-        true
-    } else {
-        false
+    let failed = match selection {
+        SegmentSelection::Enabled(_, Ok(_), _) => {
+            push(SteadySegment, Some(Ok(None)));
+            false
+        }
+        SegmentSelection::Enabled(_, Err(reason), _) => {
+            push(SteadySegment, Some(Ok(Some(reason.to_string()))));
+            true
+        }
+        _ => false,
     };
     let mut scalars = |settings: &Value,
                        metrics: [JudgmentMetric; 4],

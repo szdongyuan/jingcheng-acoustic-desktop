@@ -109,6 +109,25 @@ test('STFT controls show exact limits and live geometry, gate Save, and honor re
   assert.deepEqual(confirmed, [true]);
 }));
 
+test('legacy STFT score settings do not render or get saved, but Golden band limits remain editable', async () => mount(async ({ window, document, render }) => {
+  const writes = [];
+  metricsRpc(window, channel({ stft_score_enabled: true, stft_score_summary_mode: 'obsolete',
+    stft_score_percentile: null }, { fft_golden_mode: 'delta', oct_golden_mode: 'absolute',
+    has_golden_sample: true }), writes);
+  await render(h(ChannelMetricsDialog, dialogProps));
+  assert.equal(document.querySelector('[name^="stft_score_"]'), null);
+  assert.doesNotMatch(document.body.textContent, /STFT 评分/);
+  for (const band of ['FFT', '倍频程']) {
+    const limits = document.querySelector(`[aria-label="${band} 频带限值"]`);
+    assert.match(limits.textContent, /限值以黄金样本为参考/);
+    assert.ok(limits.querySelector('button:not(:disabled)'));
+  }
+  await change(window, document.querySelector('[name="stft_hop"]'), '256');
+  await act(async () => button(document, '保存').click());
+  assert.equal(writes.length, 1);
+  assert.deepEqual(writes[0].settings, { stft_win_length: 1024, stft_hop: 256 });
+}));
+
 test('explicit Save materializes an unchanged legacy pair without locking the channel chooser', async () => mount(async ({ window, document, render }) => {
   const writes = [], confirmed = [];
   metricsRpc(window, [channel({ stft_nfft: 2048, stft_overlap: 0.75 }, { stft_params_materialized: false }),

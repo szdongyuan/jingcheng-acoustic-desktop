@@ -2442,6 +2442,19 @@ pub(crate) mod tests {
         run_id: String,
         first_frame: u64,
     ) -> (DevelopRunWriter, PlcCaptureCheckpoint) {
+        // At the fixture's 48 kHz sample rate, this 1 kHz tone exercises SPL.
+        plc_capture_fixture_with_samples(data, station, run_id, first_frame, |frame, _| {
+            0.125 * (std::f32::consts::TAU * (frame % 48) as f32 / 48.0).sin()
+        })
+    }
+
+    pub(crate) fn plc_capture_fixture_with_samples(
+        data: &Path,
+        station: &StationRunPlan,
+        run_id: String,
+        first_frame: u64,
+        sample_at: impl Fn(u64, u16) -> f32,
+    ) -> (DevelopRunWriter, PlcCaptureCheckpoint) {
         let trigger = station.workorder.trigger;
         let generation = trigger.audio_generation.unwrap().get();
         let origin = CaptureOrigin::plc_observed_cursor(station.plc.plc_id, trigger, first_frame)
@@ -2464,12 +2477,12 @@ pub(crate) mod tests {
         let spec = station.capture.spec;
         let halfway = spec.expected_frames / 2;
         let append = |run: &mut DevelopRunWriter, offset, frames| {
-            // At the fixture's 48 kHz sample rate, this 1 kHz tone exercises SPL.
             let channels = u64::from(spec.channels);
             let samples: Vec<_> = (0..frames * channels)
                 .map(|index| {
-                    let frame = index / channels;
-                    0.125 * (std::f32::consts::TAU * (frame % 48) as f32 / 48.0).sin()
+                    let frame = offset + index / channels;
+                    let channel = (index % channels) as u16;
+                    sample_at(frame, channel)
                 })
                 .collect();
             run.writer_mut()

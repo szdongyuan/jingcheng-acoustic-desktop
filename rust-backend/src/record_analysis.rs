@@ -187,8 +187,6 @@ pub struct ChannelAnalysis {
     pub fft: Option<FrequencySeries>,
     pub stft: Option<TimeFrequencySeries>,
     pub stft_score: Option<ScoreTrace>,
-    #[serde(skip)]
-    pub stft_score_enabled: bool,
     pub octave: Option<FrequencySeries>,
     pub spl_leq_db: Option<f64>,
     pub spl_min_db: Option<f64>,
@@ -2165,9 +2163,7 @@ fn finish_channel(
     });
     check_cancelled(is_cancelled)?;
     let steady_segment = steady_segment_payload(selection, &steady_spl, loudness.as_ref(), &checks);
-    let (loudness, stft_score) = loudness.map_or((None, None), |measured| {
-        (Some(measured.trace), measured.score)
-    });
+    let loudness = loudness.map(|measured| measured.trace);
     Ok((
         ChannelAnalysis {
             source_channel: index,
@@ -2176,9 +2172,7 @@ fn finish_channel(
             waveform,
             fft,
             stft,
-            stft_score,
-            stft_score_enabled: role == ChannelRole::Sound
-                && field("stft_score_enabled").and_then(Value::as_bool) != Some(false),
+            stft_score: None,
             octave,
             spl_leq_db: spl_average.and_then(finite),
             spl_min_db: spl_extrema.and_then(|bounds| finite(bounds[0])),
@@ -2864,7 +2858,7 @@ mod tests {
         };
         let mut full = run(AnalysisOptions::default());
         assert!(full.channels[0].stft.take().is_some());
-        assert!(full.channels[0].stft_score.is_some());
+        assert!(full.channels[0].stft_score.is_none());
         let without = run(AnalysisOptions {
             include_display_stft: false,
         });
@@ -2907,7 +2901,7 @@ mod tests {
         };
         let (mut full, checks) = run(true);
         assert!(full.stft.take().is_some());
-        assert!(full.stft_score.is_some());
+        assert!(full.stft_score.is_none());
         let deferred = run(false);
         assert!(deferred.0.stft.is_none());
         assert_eq!(
@@ -3508,11 +3502,12 @@ mod tests {
                 assert_eq!((a.spl_pass, b.spl_pass), (Some(true), Some(false)));
                 assert_eq!(result.judgment.status, JudgmentStatus::Ng);
             } else {
-                assert_eq!(result.judgment.status, JudgmentStatus::NotConfigured);
+                assert_eq!(result.judgment.status, JudgmentStatus::Ok);
             }
         }
         config["channels"][0]["steady_segment_config"]["enabled"] = json!(false);
         let disabled = run(&config);
+        assert_eq!(disabled.judgment.status, JudgmentStatus::NotConfigured);
         assert_eq!(
             disabled.channels[0].steady_segment.as_ref().unwrap().status,
             SteadySegmentStatus::Disabled

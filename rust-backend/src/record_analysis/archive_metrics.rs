@@ -29,7 +29,6 @@ pub enum ArchiveMetric {
     SplAverage,
     LoudnessPeak,
     LoudnessAverage,
-    StftScore,
     VibrationRms,
     VibrationPeak,
     VibrationPeakFactor,
@@ -37,12 +36,11 @@ pub enum ArchiveMetric {
 }
 
 impl ArchiveMetric {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 8] = [
         Self::SplPeak,
         Self::SplAverage,
         Self::LoudnessPeak,
         Self::LoudnessAverage,
-        Self::StftScore,
         Self::VibrationRms,
         Self::VibrationPeak,
         Self::VibrationPeakFactor,
@@ -55,7 +53,6 @@ impl ArchiveMetric {
             Self::SplAverage => ("spl_average_db", "平均声压级", "dB"),
             Self::LoudnessPeak => ("loudness_peak_sone", "响度峰值", "sone"),
             Self::LoudnessAverage => ("loudness_average_sone", "平均响度", "sone"),
-            Self::StftScore => ("stft_score", "频谱最低得分", ""),
             Self::VibrationRms => ("vibration_rms", "振动 RMS", ""),
             Self::VibrationPeak => ("vibration_peak", "振动峰值", ""),
             Self::VibrationPeakFactor => ("vibration_peak_factor", "振动峰值因子", ""),
@@ -343,11 +340,6 @@ fn loudness_metrics(
                     statistics.average_sone,
                 );
             }
-            if let Some(score) = measurement.score {
-                result.observe(context, ArchiveMetric::StftScore, score.summary_score);
-            } else if let Some(reason) = measurement.archive_score_issue {
-                result.issue(context, Some(ArchiveMetric::StftScore), true, reason);
-            }
         }
         Err(AnalysisError::Cancelled) => return Err(AnalysisError::Cancelled),
         Err(error) => {
@@ -355,18 +347,6 @@ fn loudness_metrics(
             let message = format!("响度无法计算：{error}");
             for metric in [ArchiveMetric::LoudnessPeak, ArchiveMetric::LoudnessAverage] {
                 result.issue(context, Some(metric), skipped, &message);
-            }
-            if context
-                .settings
-                .and_then(|settings| settings.get("stft_score_enabled"))
-                != Some(&Value::Bool(false))
-            {
-                result.issue(
-                    context,
-                    Some(ArchiveMetric::StftScore),
-                    true,
-                    "缺少计算评分所需的响度序列",
-                );
             }
         }
         Ok(None) => {}
@@ -799,7 +779,7 @@ mod tests {
     }
 
     #[test]
-    fn steady_segment_archive_failure_preserves_independent_stft_score() {
+    fn steady_segment_archive_failure_omits_acoustic_scalars_and_ignores_legacy_stft_score() {
         let rate = 8_000;
         let samples: Vec<_> = (0..rate)
             .map(|i| (0.04 * (TAU * 1000.0 * f64::from(i) / f64::from(rate)).sin()) as f32)
@@ -827,11 +807,7 @@ mod tests {
             assert!(observation(&legacy, metric).is_some());
             assert!(observation(&failed, metric).is_none(), "{metric:?}");
         }
-        assert!(observation(&legacy, ArchiveMetric::StftScore).is_some());
-        assert_eq!(
-            observation(&failed, ArchiveMetric::StftScore),
-            observation(&legacy, ArchiveMetric::StftScore)
-        );
+        assert!(legacy.issues.is_empty());
         assert!(failed
             .issues
             .iter()

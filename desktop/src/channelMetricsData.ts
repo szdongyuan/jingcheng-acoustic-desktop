@@ -15,20 +15,11 @@ const loudnessFields = [...loudnessNumericFields, ...loudnessFlagFields] as cons
 const stftNumbers = {
   stft_color_scale_min_db: { accepts: Number.isFinite, error: 'STFT 色阶下限须为有限数值。' },
   stft_color_scale_max_db: { accepts: Number.isFinite, error: 'STFT 色阶上限须为有限数值。' },
-  stft_score_percentile: { accepts: (value: number) => value > 0 && value <= 100, error: 'STFT 评分分位数须大于 0 且不超过 100。' },
-  stft_score_loudness_reference_sone: { accepts: (value: number) => value > 0, error: 'STFT 响度参考值须为大于零的有限数值。' },
-  stft_score_modulation_reference: { accepts: (value: number) => value > 0, error: 'STFT 响度变化参考值须为大于零的有限数值。' },
 } as const;
-const harmonicScoreNumbers = {
-  stft_score_harmonic_ratio_reference: { accepts: (value: number) => value > 0, error: '谐波能量占比参考值须大于零。' },
-  stft_score_frequency_instability_reference: { accepts: (value: number) => value > 0, error: '频率不稳定参考值须大于零。' },
-  stft_score_harmonic_start_order: { accepts: (value: number) => Number.isSafeInteger(value) && value >= 2, error: '起始谐波阶次须为大于等于 2 的整数。' },
-  stft_score_harmonic_end_order: { accepts: (value: number) => Number.isSafeInteger(value) && value >= 2, error: '结束谐波阶次须为大于等于 2 的整数。' },
-} as const;
-const stftNumberRules = { ...stftNumbers, ...harmonicScoreNumbers };
+const stftNumberRules = stftNumbers;
 type StftNumberField = keyof typeof stftNumberRules;
 const stftNumericFields = Object.keys(stftNumberRules) as StftNumberField[];
-const stftFlagFields = ['stft_color_scale_enabled', 'stft_score_enabled'] as const;
+const stftFlagFields = ['stft_color_scale_enabled'] as const;
 const numericFields = [...splNumericFields, ...loudnessNumericFields, ...stftNumericFields] as const;
 const flagFields = [...splFlagFields, ...loudnessFlagFields, ...stftFlagFields] as const;
 export const weightingValues = ['A', 'C', 'Z'] as const;
@@ -39,8 +30,7 @@ const acousticChoices = {
   spl_weighting: weightingValues, fft_weighting: weightingValues, oct_weighting: weightingValues,
   fft_nfft: fftSizes, fft_x_axis_scale: ['linear', 'log'],
 } as const;
-const stftChoices = { stft_score_summary_mode: ['min', 'mean', 'percentile'] } as const;
-const choiceFields = { ...acousticChoices, loudness_unit: loudnessUnits, ...stftChoices } as const;
+const choiceFields = { ...acousticChoices, loudness_unit: loudnessUnits } as const;
 const curveFields = ['fft_band_limits', 'oct_band_limits'] as const;
 
 type NumericField = typeof numericFields[number];
@@ -150,11 +140,7 @@ export function hasLoudnessSettings(settings: MetricChannel['settings']): boolea
 }
 
 export function hasStftSettings(settings: MetricChannel['settings']): boolean {
-  return [...Object.keys(stftChoices), ...Object.keys(stftNumbers), ...stftFlagFields].every(name => Object.hasOwn(settings, name));
-}
-
-export function hasHarmonicScoreSettings(settings: MetricChannel['settings']): boolean {
-  return Object.keys(harmonicScoreNumbers).every(name => Object.hasOwn(settings, name));
+  return [...Object.keys(stftNumbers), ...stftFlagFields].every(name => Object.hasOwn(settings, name));
 }
 
 function goldenMode(value: unknown): value is GoldenMode {
@@ -288,14 +274,6 @@ export function metricsDraft(settings: MetricChannel['settings'], nextId: () => 
       stft_win_length: String(winLength), stft_hop: String(hop),
       stft_color_scale_min_db: numericText(settings.stft_color_scale_min_db),
       stft_color_scale_max_db: numericText(settings.stft_color_scale_max_db),
-      stft_score_summary_mode: choiceText('stft_score_summary_mode', settings.stft_score_summary_mode),
-      stft_score_percentile: numericText(settings.stft_score_percentile),
-      stft_score_loudness_reference_sone: numericText(settings.stft_score_loudness_reference_sone),
-      stft_score_modulation_reference: numericText(settings.stft_score_modulation_reference),
-      stft_score_harmonic_ratio_reference: numericText(settings.stft_score_harmonic_ratio_reference),
-      stft_score_frequency_instability_reference: numericText(settings.stft_score_frequency_instability_reference),
-      stft_score_harmonic_start_order: numericText(settings.stft_score_harmonic_start_order),
-      stft_score_harmonic_end_order: numericText(settings.stft_score_harmonic_end_order),
     },
     flags: {
       spl_lower_enabled: settings.spl_lower_enabled === true, spl_upper_enabled: settings.spl_upper_enabled === true,
@@ -304,7 +282,6 @@ export function metricsDraft(settings: MetricChannel['settings'], nextId: () => 
       loudness_lower_enabled: settings.loudness_lower_enabled === true, loudness_upper_enabled: settings.loudness_upper_enabled === true,
       loudness_average_lower_enabled: settings.loudness_average_lower_enabled === true, loudness_average_upper_enabled: settings.loudness_average_upper_enabled === true,
       stft_color_scale_enabled: settings.stft_color_scale_enabled === true,
-      stft_score_enabled: settings.stft_score_enabled === true,
     },
     curves: {
       fft_band_limits: draftCurves(settings.fft_band_limits, nextId),
@@ -448,8 +425,7 @@ export function metricsPatch(settings: MetricChannel['settings'], draft: Metrics
     const value = draft.text[name];
     if (value === choiceText(name, settings[name])) continue;
     if (!(choiceFields[name] as readonly string[]).includes(value)) {
-      error ||= name === 'loudness_unit' ? '请选择响度单位。' : name.startsWith('stft_')
-        ? '请选择有效的 STFT 评分汇总方式。' : '请选择有效的计权、FFT 点数和横轴。';
+      error ||= name === 'loudness_unit' ? '请选择响度单位。' : '请选择有效的计权、FFT 点数和横轴。';
       continue;
     }
     patch[name] = name === 'fft_nfft' ? Number(value) : value;
@@ -464,11 +440,6 @@ export function metricsPatch(settings: MetricChannel['settings'], draft: Metrics
     if (lower === null || upper === null || !Number.isFinite(upper - lower) || lower >= upper) {
       error ||= '固定色阶须使用有限数值，且下限小于上限。';
     }
-  }
-  if (Object.hasOwn(patch, 'stft_score_harmonic_start_order') || Object.hasOwn(patch, 'stft_score_harmonic_end_order')) {
-    const start = parseNumber(draft.text.stft_score_harmonic_start_order);
-    const end = parseNumber(draft.text.stft_score_harmonic_end_order);
-    if (start === null || end === null || start > end) error ||= '起始谐波阶次须小于或等于结束阶次。';
   }
   const boundErrors = validateBounds(draft, unit, name => Object.hasOwn(patch, name)
     || Object.hasOwn(numericLimitErrors, name) || (patch.loudness_unit !== undefined && name.startsWith('loudness')));

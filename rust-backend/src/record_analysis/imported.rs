@@ -1080,9 +1080,7 @@ mod tests {
         let original = analyze(clean, &request);
         assert!(original.channels[0].loudness.is_none());
         assert!(original.channels[2].loudness.is_none());
-        assert!(original.channels[0].stft_score.is_none());
-        assert!(original.channels[2].stft_score.is_none());
-        let original_score = original.channels[1].stft_score.as_ref().unwrap();
+        assert!(original.channels.iter().all(|channel| channel.stft_score.is_none()));
         let measured = original.channels[1].loudness.as_ref().unwrap();
         assert!((measured.average_sone.unwrap() - 4.018).abs() < 0.3);
         assert!(measured
@@ -1097,9 +1095,7 @@ mod tests {
         assert_eq!(remeasured.values, measured.values);
         assert_eq!(remeasured.average_sone, measured.average_sone);
         assert_eq!(remeasured.max_sone, measured.max_sone);
-        let modified_score = modified.channels[1].stft_score.as_ref().unwrap();
-        assert_eq!(modified_score.times_sec, original_score.times_sec);
-        assert_eq!(modified_score.scores, original_score.scores);
+        assert!(modified.channels[1].stft_score.is_none());
 
         request.use_calibration = false;
         let disabled = analyze(changed, &request);
@@ -1254,7 +1250,7 @@ mod tests {
         };
         let mut full = run(AnalysisOptions::default());
         assert!(full.channels[0].stft.take().is_some());
-        assert!(full.channels[0].stft_score.is_some());
+        assert!(full.channels[0].stft_score.is_none());
         assert!(!full.overview.is_empty());
         full.overview.clear();
         let deferred = run(AnalysisOptions {
@@ -1269,33 +1265,26 @@ mod tests {
     }
 
     #[test]
-    fn selected_score_uses_full_canonical_sones_even_when_stft_plot_is_too_large() {
-        use super::super::stft_score::{Plan, SummaryPolicy};
-        use crate::loudness::LoudnessMeter;
-
+    fn oversized_stft_plot_preserves_loudness_and_overview_while_omitting_legacy_score() {
         let rate = 48_000;
         let window = 3_451..42_010;
         let mut source = pcm_wav(rate, 44_000, &[1000.0]);
-        let pressure: Vec<_> = source[44..]
-            .chunks_exact_mut(2)
-            .enumerate()
-            .map(|(index, bytes)| {
-                let mut sample = i16::from_le_bytes((&*bytes).try_into().unwrap());
-                if !(7_000..14_000).contains(&index) {
-                    sample /= 25;
-                }
-                bytes.copy_from_slice(&sample.to_le_bytes());
-                f64::from(sample) / 32_768.0
-            })
-            .collect();
+        for (index, bytes) in source[44..].chunks_exact_mut(2).enumerate() {
+            let mut sample = i16::from_le_bytes((&*bytes).try_into().unwrap());
+            if !(7_000..14_000).contains(&index) {
+                sample /= 25;
+            }
+            bytes.copy_from_slice(&sample.to_le_bytes());
+        }
         let settings = json!({
             "channel_index":5, "fft_nfft":128, "stft_win_length":4096,
             "stft_hop":64, "loudness_unit":"phon",
-            "stft_score_summary_mode":"mean", "stft_score_loudness_reference_sone":40.0,
+            "stft_score_enabled":true, "stft_score_summary_mode":"mean",
+            "stft_score_loudness_reference_sone":40.0,
             "stft_color_scale_enabled":true, "stft_color_scale_min_db":-90,
             "stft_color_scale_max_db":-6
         });
-        let config = json!({"selected_channels":[5], "channels":[settings.clone()]});
+        let config = json!({"selected_channels":[5], "channels":[settings]});
         let calibration = json!({"In6":{"deviation_value":1.0}});
         let request = ImportRequest {
             start_seconds: 0.0,
@@ -1326,38 +1315,9 @@ mod tests {
         .unwrap();
         let channel = &result.channels[0];
         assert!(channel.stft.is_none());
+        assert!(channel.stft_score.is_none());
         assert_eq!(channel.loudness.as_ref().unwrap().unit, "phon");
         assert_eq!(result.judgment.status, JudgmentStatus::NotConfigured);
-        let observed = channel.stft_score.as_ref().unwrap();
-        assert!(observed.summary_score < 100.0 && observed.scores.len() <= 512);
-
-        let context = ChannelContext {
-            index: 0,
-            sample_rate: rate,
-            role: ChannelRole::Sound,
-            settings: Some(&settings),
-            sensitivity: Some(1.0),
-            warn_missing_calibration: true,
-            plot_reduction: 1,
-        };
-        let mut canonical = Vec::new();
-        LoudnessMeter::new()
-            .push(&pressure[..window.end as usize], |frame, sone| {
-                if window.contains(&frame) {
-                    canonical.push((frame as f64 / f64::from(rate), sone));
-                }
-            })
-            .unwrap();
-        assert!(canonical.len() > channel.loudness.as_ref().unwrap().times_sec.len());
-        let expected = Plan::new(&context, window, SummaryPolicy::Configured)
-            .unwrap()
-            .compute(&canonical, &|| false)
-            .unwrap()
-            .unwrap();
-        assert_eq!(observed.summary_mode, "mean");
-        assert_eq!(observed.summary_score, expected.summary_score);
-        assert_eq!(observed.times_sec, expected.times_sec);
-        assert_eq!(observed.scores, expected.scores);
         let lanes = overview_lanes(wav.info(), &result, &config, &calibration, &request);
         assert_eq!(lanes[0].color_scale_db, Some([-90.0, -6.0]));
     }
