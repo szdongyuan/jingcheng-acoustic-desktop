@@ -392,15 +392,17 @@ test('develop 两配置故障字典和终态人工判定经 UI 保存及重启�
       const selector = page.getByRole('button', { name: `选择运行 ${runId}`, exact: true });
       const card = history.locator('.develop-run-card').filter({ has: selector });
       await expect(selector).toHaveAttribute('aria-pressed', 'true');
-      await expect(card).toContainText(`SN：DEV-JUDGMENT-${config.id}`);
+      await expect(card).toContainText(`${config.name} · DEV-JUDGMENT-${config.id}`);
+      await expect(card).not.toContainText('SN：');
+      await expect(card).not.toContainText('型号');
       await expect(card).toContainText('64.50 dB SPL');
       await expect(card).toContainText('3.20 sone');
       const table = card.getByRole('table', { name: '检测结果明细' });
       await expect(table.getByRole('columnheader')).toHaveText(['项目', '实测值', '电流', '结果']);
-      await expect(table.getByRole('rowheader')).toHaveText(['峰值声压级', '峰值响度', '频谱得分', 'AI 分析']);
-      await expect(table.getByRole('row').filter({ hasText: '峰值声压级' }).getByRole('cell'))
-        .toHaveText([config.id === 101 ? '71.25 dB SPL' : '81.25 dB SPL', '1.40 A', '通过']);
-      await expect(table.getByRole('row').filter({ hasText: '峰值响度' }).getByRole('cell')).toHaveText(['4.50', '-', 'OK']);
+      await expect(table.getByRole('rowheader')).toHaveText(['声压级', '响度', 'AI 分析', '第3段', '第4段']);
+      await expect(table.getByRole('row').filter({ hasText: '声压级' }).getByRole('cell'))
+        .toHaveText(['64.50 dB SPL', '-', '-']);
+      await expect(table.getByRole('row').filter({ hasText: '响度' }).getByRole('cell')).toHaveText(['3.20 sone', '-', '-']);
       await expect(table.getByRole('row').filter({ hasText: 'AI 分析' })).toContainText('待复核 · 合成样例');
       await expect(card.getByRole('button', { name: '导出录音 ZIP' })).toHaveCount(0);
       await expect(dashboard.getByRole('heading', { name: /历史分析/ })).toHaveCount(0);
@@ -526,8 +528,8 @@ test('develop 两配置故障字典和终态人工判定经 UI 保存及重启�
     }
     await first.click();
     await expect(card).toContainText(`不通过：${faults[9]}`);
-    await expect(card.getByRole('table', { name: '检测结果明细' }).getByRole('row').filter({ hasText: '峰值声压级' }))
-      .toContainText('71.25 dB SPL');
+    await expect(card.getByRole('table', { name: '检测结果明细' }).getByRole('row').filter({ hasText: '声压级' }))
+      .toContainText('64.50 dB SPL');
     await expect(dashboard.locator('.configured-dashboard-grid canvas')).toHaveCount(5);
     await expect(page.locator('.develop-default-dashboard-grid > section')).toHaveCount(5);
     // A real loopback disconnect must invalidate B's connected observation;

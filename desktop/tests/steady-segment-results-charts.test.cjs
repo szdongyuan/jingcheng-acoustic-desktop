@@ -6,14 +6,14 @@ const { JSDOM } = require('jsdom');
 const { act, createElement: h } = require(realpathSync.native(require.resolve('react')));
 const savedFixture = require('./fixtures/develop-historical-dashboard.json');
 
-let server, AnalysisDashboard, HistoricalAnalysisDashboard, AnalysisLines, AnalysisBars, DevelopRunHistory;
+let server, AnalysisDashboard, HistoricalAnalysisDashboard, AnalysisLines, AnalysisBars, DevelopRunHistory, LiveRunStatusPanel;
 let parseAnalysisResult, parseDevelopHistoricalDashboard, HistoricalAnalysisCache;
 before(async () => {
   const { createServer } = await import('vite');
   server = await createServer({ root: path.resolve(__dirname, '..'), server: { middlewareMode: true }, appType: 'custom', logLevel: 'silent' });
   ({ AnalysisDashboard, HistoricalAnalysisDashboard } = await server.ssrLoadModule('/src/AnalysisDashboard.tsx'));
   ({ AnalysisLines, AnalysisBars } = await server.ssrLoadModule('/src/AnalysisCharts.tsx'));
-  ({ DevelopRunHistory } = await server.ssrLoadModule('/src/DevelopRunHistory.tsx'));
+  ({ DevelopRunHistory, LiveRunStatusPanel } = await server.ssrLoadModule('/src/DevelopRunHistory.tsx'));
   ({ parseAnalysisResult } = await server.ssrLoadModule('/src/analysisResult.ts'));
   ({ parseDevelopHistoricalDashboard } = await server.ssrLoadModule('/src/developHistoricalDashboard.ts'));
   ({ HistoricalAnalysisCache } = await server.ssrLoadModule('/src/historicalAnalysisCache.ts'));
@@ -629,4 +629,27 @@ test('AnalysisBars renders 1/3-octave bars, skips null bands, draws ISO ticks & 
   assert.equal(spectrumCalls.length, 1);
   assert.equal(spectrumCalls[0].params.metric, 'octave');
   assert.equal(written.length, 1);
+}));
+
+test('LiveRunStatusPanel renders single-line 配置名 · SN码 without 型号 or SN： prefix', async () => mount(async ({ render, document }) => {
+  await render(h('div', null,
+    h(LiveRunStatusPanel, {
+      configName: '工位2',
+      run: {
+        captureId: 'cap-1', runId: 'MD3726120204558_20261203_120000_ABC123', configId: '2',
+        stage: 'preparing', label: '准备录音', workorder: { sn: 'MD3726120204558', model: 'EVOLA N60AS RRMD37' },
+        torque: 1.25,
+      },
+    }),
+    h(LiveRunStatusPanel, {
+      configName: '工位3',
+      run: {
+        captureId: 'cap-2', runId: 'NOSN_20261203_120001_DEF456', configId: '3',
+        stage: 'preparing', label: '准备录音', workorder: { sn: '', model: 'SHOULD-NOT-SHOW' },
+      },
+    }),
+  ));
+  const headers = [...document.querySelectorAll('.develop-live-status .develop-run-config')].map(el => el.textContent);
+  assert.deepEqual(headers, ['工位2 · MD3726120204558 · 1.25 N·m', '工位3 · —']);
+  assert.doesNotMatch(document.body.textContent, /型号|EVOLA|SHOULD-NOT-SHOW|SN：|配置：/);
 }));

@@ -151,7 +151,7 @@ def create(paths: dict[str, Path]) -> None:
                 descriptor_device_name="Fixture input", descriptor_hostapi_name="Windows WASAPI",
                 descriptor_sample_rate_hz=48000, descriptor_input_channels=2,
                 calibration_json=json.dumps({
-                    "version": 1,
+                    "version": 2,
                     "channels": [
                         {"channel_index": index, "trusted": False,
                          "channel_calibration_revision": 0, "correction_db": None}

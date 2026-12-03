@@ -139,14 +139,12 @@ def verify_plc(effects, cycle, result, score, recovery):
     writes = {operation["field"]: operation for operation in json.loads(completion["request_payload"])[-1]}
     sonic_channels = result["judgment_payload"]["channel_results"]
     chart = result["chart_payload"]
-    summary = next((row["actual_value"] for row in result["summary_payload"]["rows"] if row["item_key"] == "stft_score"), None)
-    if summary is None:
-        summary = next(lane["stft_score"]["summary_score"] for lane in chart.values()
-                       if lane.get("stft_score", {}).get("summary_score") is not None)
-    metrics = {"score": summary, "spl": max(channel["spl_max_db"] for channel in sonic_channels),
+    metrics = {"spl": max(channel["spl_max_db"] for channel in sonic_channels),
                "loudness": max(channel["loudness_max_sone"] for channel in sonic_channels),
                "vibration": max(lane["vibration"]["overall_rms"] for lane in chart.values() if "vibration" in lane),
                "ai_score": score}
+    if "score" in writes:
+        metrics["score"] = -1.0
     for name, value in metrics.items():
         assert bytes(writes[name]["big_endian"]) == struct.pack(">f", value) == struct.pack(">f", feedback["metrics"][name]), name
     assert writes["result"]["value"] == feedback["pass"]

@@ -190,14 +190,10 @@ function LiveMeasurements({ metrics }: { metrics?: LiveMetrics | null }) {
   </dl>;
 }
 
-function workorderText(sn: string | null | undefined, model: string | null | undefined, torque?: number | null) {
-  return `SN：${sn || '—'}${model ? ` · 型号：${model}` : ''}${torque != null ? ` · 扭矩：${torque.toFixed(2)} N·m` : ''}`;
-}
-
-export function LiveRunStatusPanel({ run }: { run: LiveRun }) {
+export function LiveRunStatusPanel({ run, configName }: { run: LiveRun; configName?: string }) {
   return <section className="panel legacy-card develop-live-status">
     <div className="panel-heading"><h2>实时运行状态</h2><span className="status-badge" role="status">{run.label}</span></div>
-    <p>{workorderText(run.workorder?.sn, run.workorder?.model, run.torque)}</p>
+    <p><strong className="develop-run-config">{cardHeaderText(configName || `ID ${run.configId}`, run.workorder?.sn, run.torque)}</strong></p>
     <LiveMeasurements metrics={run.lastLiveMetrics} />
   </section>;
 }

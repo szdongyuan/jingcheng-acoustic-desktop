@@ -1514,7 +1514,7 @@ function TestPageContent({ status, selectedConfigs: configs, setSelectedConfigs,
     {activeDevelopLive && (!shownHistory || historyFollowsLatest) ? <LiveRecordingDashboard key={activeDevelopLive.captureId} jobId={activeDevelopLive.captureId}
       configId={activeDevelopLive.configId}
       dashboard={liveDashboard.dashboard} layoutStatus={liveDashboard.status} develop />
-    : targetLive && (historyFollowsLatest || !shownHistory) ? <LiveRunStatusPanel run={targetLive} />
+    : targetLive && (historyFollowsLatest || !shownHistory) ? <LiveRunStatusPanel run={targetLive} configName={configNames?.get(targetLive.configId)} />
     : shownHistory ? <HistoricalAnalysisDashboard selection={shownHistory} cache={historyCache}
       fallbackLayout={resolveStationDashboard(shownHistory.configId).dashboard?.layout}
       available={controlsEnabled && status?.database?.ready === true}

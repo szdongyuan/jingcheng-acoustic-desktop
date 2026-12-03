@@ -220,18 +220,16 @@ test('floating a legacy STFT card with its score curve open preserves the intrin
     } } } };
   await withElectron(async (_app, page) => {
     const grid = page.locator('.legacy-dashboard > .legacy-dashboard-grid');
-    const card = grid.locator('section').filter({ has: page.getByTestId('stft-score-summary') });
-    const score = card.locator('.stft-score details');
+    await expect(page.getByTestId('stft-score-summary')).toHaveCount(0);
+    const card = grid.locator('section').filter({ has: page.getByRole('img', { name: /^时频图/ }) });
+    await expect(card.locator('.stft-score')).toHaveCount(0);
     await expect(card.getByRole('img', { name: /^时频图/ })).toBeVisible();
-    const closed = await box(card);
-    await score.locator('summary').click();
-    await expect(score).toHaveJSProperty('open', true);
     const handle = card.locator('[data-edge="n"]');
     await handle.scrollIntoViewIfNeeded();
     const originalSlot = await box(card);
-    expect(originalSlot.height).toBeGreaterThan(closed.height);
-    const siblingGeometry = () => grid.locator(':scope > section:not(:has(.stft-score))').evaluateAll(
-      siblings => siblings.map(el => el.getBoundingClientRect().toJSON()));
+    const siblingGeometry = () => grid.locator(':scope > section').filter({
+      hasNot: page.getByRole('img', { name: /^时频图/ }),
+    }).evaluateAll(siblings => siblings.map(el => el.getBoundingClientRect().toJSON()));
     const originalSiblings = await siblingGeometry();
     const hit = await box(handle);
     const x = hit.left + hit.width / 2, y = hit.top + hit.height / 2;
@@ -244,7 +242,6 @@ test('floating a legacy STFT card with its score curve open preserves the intrin
     expect(await siblingGeometry()).toEqual(originalSiblings);
     expect(await box(grid.locator('.chart-card-placeholder'))).toEqual(originalSlot);
     await card.getByRole('button', { name: '还原', exact: true }).click();
-    await expect(score).toHaveJSProperty('open', true);
     expect(await siblingGeometry()).toEqual(originalSiblings);
   }, { classicAnalysis });
 });
