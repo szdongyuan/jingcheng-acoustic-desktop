@@ -394,6 +394,14 @@ function mappingSummary(row: SampleRow): string {
   return (base || "—") + (row.channel_mapping.strategy === "ordinal_fallback" ? " (顺序)" : "");
 }
 
+function mappingSummaryHtml(row: SampleRow): string {
+  const parts = row.channel_mapping.mapped_channels.map(
+    (ch) => `<span class="nowrap">CH${ch.source_channel_number}→AI[${ch.ai_channel_index}]</span>`,
+  );
+  const base = parts.length ? parts.join(", ") : "—";
+  return base + (row.channel_mapping.strategy === "ordinal_fallback" ? ' <span class="nowrap">(顺序)</span>' : "");
+}
+
 function sortedRowsBySeverity(rows: readonly SampleRow[], threshold: number): Array<{ row: SampleRow; pred: Prediction; outcome: Outcome }> {
   return rows
     .map((row) => {
@@ -413,23 +421,25 @@ function sortedRowsBySeverity(rows: readonly SampleRow[], threshold: number): Ar
 
 function renderHistogramSvg(bins: readonly HistogramBin[], threshold: number, showNotlabel: boolean): string {
   const width = 660;
-  const height = 190;
+  const height = 196;
   const left = 40;
   const right = 642;
-  const top = 14;
-  const bottom = 158;
+  const top = 26;
+  const bottom = 166;
   const plotW = right - left;
   const plotH = bottom - top;
-  const maxVal = Math.max(1, ...bins.map((b) => Math.max(b.ok, b.ng, showNotlabel ? b.notlabel : 0)));
+  const rawMax = Math.max(1, ...bins.map((b) => Math.max(b.ok, b.ng, showNotlabel ? b.notlabel : 0)));
+  const ySteps = rawMax <= 3 ? rawMax : 4;
+  const axisMax = rawMax <= 3 ? rawMax : Math.ceil(rawMax / 4) * 4;
   const binW = plotW / bins.length;
   const seriesCount = showNotlabel ? 3 : 2;
   const barW = Math.max(2, (binW - 4) / seriesCount);
   const colors = ["#15803d", "#dc2626", "#64748b"];
 
   const gridLines: string[] = [];
-  for (let i = 0; i <= 4; i++) {
-    const y = Number((bottom - (plotH * i) / 4).toFixed(1));
-    const label = Math.round((maxVal * i) / 4);
+  for (let i = 0; i <= ySteps; i++) {
+    const y = Number((bottom - (plotH * i) / ySteps).toFixed(1));
+    const label = Math.round((axisMax * i) / ySteps);
     gridLines.push(
       `<line x1="${left}" y1="${y}" x2="${right}" y2="${y}" stroke="#e2e8f0" stroke-width="1" />` +
         `<text x="${left - 6}" y="${y + 3.5}" text-anchor="end" fill="#475569" font-size="10">${label}</text>`,
@@ -441,7 +451,7 @@ function renderHistogramSvg(bins: readonly HistogramBin[], threshold: number, sh
     const values = showNotlabel ? [bin.ok, bin.ng, bin.notlabel] : [bin.ok, bin.ng];
     values.forEach((val, s) => {
       if (val <= 0) return;
-      const h = Number(((val * plotH) / maxVal).toFixed(1));
+      const h = Number(((val * plotH) / axisMax).toFixed(1));
       const x = Number((left + idx * binW + 2 + s * barW).toFixed(1));
       const y = Number((bottom - h).toFixed(1));
       bars.push(`<rect x="${x}" y="${y}" width="${Math.max(1.5, Number((barW - 0.8).toFixed(1)))}" height="${h}" fill="${colors[s]}" rx="1" />`);
@@ -455,12 +465,15 @@ function renderHistogramSvg(bins: readonly HistogramBin[], threshold: number, sh
   }
 
   const thX = Number((left + Math.max(0, Math.min(1, threshold)) * plotW).toFixed(1));
-  return `<svg viewBox="0 0 ${width} ${height}" width="100%" height="190" role="img" aria-label="AI 合格分数分布直方图">
+  const pillW = 74;
+  const pillX = Number(Math.min(right - pillW, Math.max(left, thX - pillW / 2)).toFixed(1));
+  return `<svg viewBox="0 0 ${width} ${height}" width="100%" height="196" role="img" aria-label="AI 合格分数分布直方图">
     ${gridLines.join("\n    ")}
     ${bars.join("\n    ")}
     <line x1="${left}" y1="${bottom}" x2="${right}" y2="${bottom}" stroke="#94a3b8" stroke-width="1" />
-    <line x1="${thX}" y1="${top}" x2="${thX}" y2="${bottom}" stroke="#1d5fd6" stroke-width="2" stroke-dasharray="5,3" />
-    <text x="${Math.min(right - 46, Math.max(left + 4, thX + 5))}" y="${top + 11}" fill="#1d5fd6" font-size="10" font-weight="700">阈值 ${fmtThreshold(threshold)}</text>
+    <line x1="${thX}" y1="${top - 5}" x2="${thX}" y2="${bottom}" stroke="#1d5fd6" stroke-width="2" stroke-dasharray="5,3" />
+    <rect x="${pillX}" y="3" width="${pillW}" height="17" rx="4" fill="#eff6ff" stroke="#93c5fd" stroke-width="1" />
+    <text x="${Number((pillX + pillW / 2).toFixed(1))}" y="14.5" text-anchor="middle" fill="#1d4ed8" font-size="10" font-weight="700">阈值 ${fmtThreshold(threshold)}</text>
     ${xTicks.join("\n    ")}
   </svg>`;
 }
@@ -472,25 +485,34 @@ const REPORT_CSS = `
   header.report-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: flex-end; gap: 12px; border-bottom: 2px solid #1d5fd6; padding-bottom: 12px; margin-bottom: 18px; }
   header.report-head h1 { margin: 0; font-size: 20px; color: #0f172a; }
   header.report-head .sub { color: #526075; font-size: 12px; margin-top: 4px; }
-  .meta-badge { display: inline-block; padding: 3px 9px; border-radius: 4px; background: #e8f0fe; color: #174da7; font-weight: 600; font-size: 11px; }
+  .meta-badge { display: inline-block; padding: 3px 9px; border-radius: 4px; background: #e8f0fe; color: #174da7; font-weight: 600; font-size: 11px; white-space: nowrap; }
   h2 { margin: 20px 0 8px; font-size: 14px; color: #0f172a; border-left: 3px solid #1d5fd6; padding-left: 8px; }
   .kpi-grid { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 10px; margin: 12px 0 16px; }
-  .kpi-card { border: 1px solid #d4dce6; border-radius: 6px; padding: 10px 12px; background: #fbfdff; }
-  .kpi-card span { display: block; color: #526075; font-size: 11px; }
-  .kpi-card strong { display: block; font-size: 20px; margin: 4px 0 2px; font-variant-numeric: tabular-nums; }
-  .kpi-card small { color: #64748b; font-size: 11px; }
+  .kpi-card { border: 1px solid #d4dce6; border-radius: 6px; padding: 10px 12px; background: #fbfdff; display: flex; flex-direction: column; justify-content: space-between; }
+  .kpi-card > span { display: block; color: #526075; font-size: 11px; white-space: nowrap; }
+  .kpi-card strong { display: block; font-size: 19px; line-height: 1.25; margin: 4px 0 3px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .kpi-card strong.kpi-dual { font-size: 15px; line-height: 1.5; }
+  .kpi-card small { color: #64748b; font-size: 11px; line-height: 1.4; }
   .kpi-ok strong { color: #15803d; }
   .kpi-ng strong { color: #dc2626; }
   .kpi-warn strong { color: #b45309; }
-  .two-col { display: grid; grid-template-columns: minmax(280px, 1fr) minmax(360px, 1.45fr); gap: 14px; align-items: start; }
+  .nowrap { white-space: nowrap; }
+  .two-col { display: grid; grid-template-columns: minmax(275px, 1fr) minmax(360px, 1.48fr); gap: 14px; align-items: stretch; }
   .box { border: 1px solid #d4dce6; border-radius: 6px; padding: 12px 14px; background: #ffffff; }
   .box h3 { margin: 0 0 8px; font-size: 13px; color: #1e293b; }
   table { width: 100%; border-collapse: collapse; font-size: 11.5px; font-variant-numeric: tabular-nums; }
-  th, td { border: 1px solid #dce4ee; padding: 6px 8px; text-align: left; vertical-align: top; }
+  table.fixed-table { table-layout: fixed; }
+  table.detail-table { font-size: 11px; }
+  table.detail-table th, table.detail-table td { padding: 5px 5px; }
+  thead { display: table-header-group; }
+  th, td { border: 1px solid #dce4ee; padding: 6px 7px; text-align: left; vertical-align: top; }
   th { background: #f1f5f9; color: #334155; font-weight: 700; white-space: nowrap; }
   tbody tr:nth-child(even) td { background: #fafbfd; }
-  .meta-table th { width: 140px; }
+  .meta-table th { width: 126px; }
   .matrix th, .matrix td { text-align: center; padding: 8px; }
+  .col-nowrap { white-space: nowrap; }
+  .col-num { text-align: right; white-space: nowrap; }
+  .cell-break { word-break: break-all; }
   .tone-ok { color: #15803d; font-weight: 700; }
   .tone-ng { color: #dc2626; font-weight: 700; }
   .tone-warn { color: #b45309; font-weight: 700; }
@@ -498,7 +520,7 @@ const REPORT_CSS = `
   .row-highlight td { background: #eff6ff !important; font-weight: 600; }
   .legend { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 6px; color: #475569; font-size: 11px; }
   .swatch { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 4px; vertical-align: -1px; }
-  .path-note { display: block; color: #64748b; font-size: 10.5px; word-break: break-all; margin-top: 2px; }
+  .path-note { display: block; color: #64748b; font-size: 10.5px; word-break: break-all; margin-top: 2px; font-weight: 400; }
   @media print {
     body { background: #ffffff; padding: 0; }
     main { border: 0; padding: 0; max-width: none; }
@@ -520,21 +542,31 @@ export function renderDatasetEvalHtml(model: DatasetEvalReportModel): string {
     focusRows.length > 0
       ? `<section>
       <h2>重点排查清单：漏检 / 误杀 / 推理失败 (${focusRows.length} 条)</h2>
-      <table>
+      <table class="fixed-table">
+        <colgroup>
+          <col style="width: 38px">
+          <col style="width: 22%">
+          <col style="width: 64px">
+          <col style="width: 66px">
+          <col style="width: 62px">
+          <col style="width: 96px">
+          <col style="width: 17%">
+          <col>
+        </colgroup>
         <thead><tr><th>#</th><th>样本名称</th><th>真实标签</th><th>合格分数</th><th>AI 判定</th><th>分类结果</th><th>通道映射</th><th>原始文件 / 诊断</th></tr></thead>
         <tbody>
           ${focusRows
             .map(({ row, pred, outcome }) => {
               const cls = outcome === "NG_to_OK" || outcome === "FAILED" ? "tone-ng" : "tone-warn";
               return `<tr>
-              <td>${row.sample_id}</td>
-              <td><strong>${escapeHtml(row.name)}</strong></td>
-              <td>${escapeHtml(row.true_label)}</td>
-              <td>${row.score === null ? "—" : fmtThreshold(row.score)}</td>
-              <td class="${pred === "OK" ? "tone-ok" : "tone-ng"}">${escapeHtml(pred)}</td>
-              <td class="${cls}">${escapeHtml(outcomeLabels[outcome])}</td>
-              <td>${escapeHtml(mappingSummary(row))}</td>
-              <td>${escapeHtml(row.source_files[0] ?? "—")}${row.source_file_count > 1 ? ` (+${row.source_file_count - 1})` : ""}${row.message ? `<span class="path-note">${escapeHtml(row.message)}</span>` : ""}</td>
+              <td class="col-nowrap">${row.sample_id}</td>
+              <td class="cell-break"><strong>${escapeHtml(row.name)}</strong></td>
+              <td class="col-nowrap">${escapeHtml(row.true_label)}</td>
+              <td class="col-nowrap">${row.score === null ? "—" : fmtThreshold(row.score)}</td>
+              <td class="col-nowrap ${pred === "OK" ? "tone-ok" : "tone-ng"}">${escapeHtml(pred)}</td>
+              <td class="col-nowrap ${cls}">${escapeHtml(outcomeLabels[outcome])}</td>
+              <td>${mappingSummaryHtml(row)}</td>
+              <td class="cell-break">${escapeHtml(row.source_files[0] ?? "—")}${row.source_file_count > 1 ? ` <span class="nowrap">(+${row.source_file_count - 1})</span>` : ""}${row.message ? `<span class="path-note">${escapeHtml(row.message)}</span>` : ""}</td>
             </tr>`;
             })
             .join("\n          ")}
@@ -562,11 +594,11 @@ export function renderDatasetEvalHtml(model: DatasetEvalReportModel): string {
     </header>
 
     <section class="kpi-grid" aria-label="核心评估指标">
-      <div class="kpi-card kpi-ok"><span>总体准确率 (Accuracy)</span><strong>${fmtPct(m.accuracy)}</strong><small>${m.okOk + m.ngNg} / ${labeledTotal} 有标签样本正确</small></div>
-      <div class="kpi-card kpi-ng"><span>漏检 NG→OK</span><strong>${m.ngOk}</strong><small>漏检率 ${fmtPct(m.missRate)}（共 ${m.ngOk + m.ngNg} NG）</small></div>
-      <div class="kpi-card kpi-warn"><span>误杀 OK→NG</span><strong>${m.okNg}</strong><small>误杀率 ${fmtPct(m.falsePositiveRate)}（共 ${m.okOk + m.okNg} OK）</small></div>
-      <div class="kpi-card"><span>NG 召回率 / 精确率</span><strong>${fmtPct(m.ngRecall)} / ${fmtPct(m.ngPrecision)}</strong><small>NG F1-Score：${m.ngF1 === null ? "—" : m.ngF1.toFixed(4)}</small></div>
-      <div class="kpi-card"><span>总样本 / 耗时</span><strong>${model.rows.length}</strong><small>耗时 ${fmtDuration(job.elapsed_ms)} · 失败 ${m.failedCount} · 未标注 ${m.nlOk + m.nlNg}</small></div>
+      <div class="kpi-card kpi-ok"><span>总体准确率 (Accuracy)</span><strong>${fmtPct(m.accuracy)}</strong><small><span class="nowrap">${m.okOk + m.ngNg} / ${labeledTotal}</span> <span class="nowrap">有标签正确</span></small></div>
+      <div class="kpi-card kpi-ng"><span>漏检 NG→OK</span><strong>${m.ngOk}</strong><small><span class="nowrap">漏检率 ${fmtPct(m.missRate)}</span> <span class="nowrap">（共 ${m.ngOk + m.ngNg} NG）</span></small></div>
+      <div class="kpi-card kpi-warn"><span>误杀 OK→NG</span><strong>${m.okNg}</strong><small><span class="nowrap">误杀率 ${fmtPct(m.falsePositiveRate)}</span> <span class="nowrap">（共 ${m.okOk + m.okNg} OK）</span></small></div>
+      <div class="kpi-card"><span>NG 召回率 / 精确率</span><strong class="kpi-dual">${fmtPct(m.ngRecall)} / ${fmtPct(m.ngPrecision)}</strong><small><span class="nowrap">NG F1：${m.ngF1 === null ? "—" : m.ngF1.toFixed(4)}</span></small></div>
+      <div class="kpi-card"><span>总样本 / 耗时</span><strong>${model.rows.length}</strong><small><span class="nowrap">耗时 ${fmtDuration(job.elapsed_ms)}</span> · <span class="nowrap">失败 ${m.failedCount}</span> · <span class="nowrap">未标注 ${m.nlOk + m.nlNg}</span></small></div>
     </section>
 
     <section>
@@ -574,8 +606,8 @@ export function renderDatasetEvalHtml(model: DatasetEvalReportModel): string {
       <table class="meta-table">
         <tbody>
           <tr><th>AI 工具链</th><td>${escapeHtml(toolchainName)}（ID: <code>${escapeHtml(scan.toolchain.toolchain_id)}</code> · ${modeLabel}）</td><th>复用检测配置</th><td>${escapeHtml(configName)}（ID: ${escapeHtml(scan.config.config_id)}）</td></tr>
-          <tr><th>分析窗口与通道</th><td>起点 ${scan.config.analysis_window_offset_ms} ms · 时长 ${scan.config.analysis_duration} s · 配置通道 ${escapeHtml(channelsLabel)}${scan.first_channel_only ? "（仅送第 1 通道）" : ""}</td><th>判定阈值</th><td>当前采用 <strong>${fmtThreshold(threshold)}</strong> · 模型默认 ${fmtThreshold(job.default_threshold)} · 不完整分析：${scan.config.allow_incomplete_recording_analysis ? "允许" : "拒绝"}</td></tr>
-          <tr><th>测试集根目录</th><td colspan="3">${escapeHtml(scan.dataset_dir)}</td></tr>
+          <tr><th>分析窗口与通道</th><td>起点 ${scan.config.analysis_window_offset_ms} ms · 时长 ${scan.config.analysis_duration} s · 配置通道 ${escapeHtml(channelsLabel)}${scan.first_channel_only ? "（仅送第 1 通道）" : ""}</td><th>判定阈值</th><td>当前采用 <strong>${fmtThreshold(threshold)}</strong> · 模型默认 ${fmtThreshold(job.default_threshold)} · <span class="nowrap">不完整分析：${scan.config.allow_incomplete_recording_analysis ? "允许" : "拒绝"}</span></td></tr>
+          <tr><th>测试集根目录</th><td colspan="3" class="cell-break">${escapeHtml(scan.dataset_dir)}</td></tr>
           <tr><th>扫描样本构成</th><td colspan="3">总计 ${scan.summary?.total_samples ?? model.rows.length} 样本（OK ${scan.summary?.ok_samples ?? m.okOk + m.okNg} · NG ${scan.summary?.ng_samples ?? m.ngOk + m.ngNg} · NOTLABEL ${scan.summary?.notlabel_samples ?? m.nlOk + m.nlNg}${scan.exclude_notlabel ? "，本次已排除 NOTLABEL" : ""}） · 拆分通道 ${scan.summary?.split_channels_samples ?? 0} / 多声道 ${scan.summary?.multi_channel_samples ?? 0} / 单声道 ${scan.summary?.single_channel_samples ?? 0} · 扫描警告 ${scan.warning_count} 条</td></tr>
         </tbody>
       </table>
@@ -615,16 +647,16 @@ export function renderDatasetEvalHtml(model: DatasetEvalReportModel): string {
             .map(({ threshold: th, tag, metrics: sm }) => {
               const active = Math.abs(th - threshold) < 1e-6;
               return `<tr${active ? ' class="row-highlight"' : ""}>
-              <td>${fmtThreshold(th)}</td>
-              <td>${escapeHtml(tag || "—")}</td>
-              <td>${fmtPct(sm.accuracy)}</td>
-              <td class="${sm.ngOk > 0 ? "tone-ng" : ""}">${sm.ngOk}</td>
-              <td>${fmtPct(sm.missRate)}</td>
-              <td class="${sm.okNg > 0 ? "tone-warn" : ""}">${sm.okNg}</td>
-              <td>${fmtPct(sm.falsePositiveRate)}</td>
-              <td>${fmtPct(sm.ngRecall)}</td>
-              <td>${fmtPct(sm.ngPrecision)}</td>
-              <td>${sm.ngF1 === null ? "—" : sm.ngF1.toFixed(4)}</td>
+              <td class="col-nowrap">${fmtThreshold(th)}</td>
+              <td class="col-nowrap">${escapeHtml(tag || "—")}</td>
+              <td class="col-nowrap">${fmtPct(sm.accuracy)}</td>
+              <td class="col-nowrap ${sm.ngOk > 0 ? "tone-ng" : ""}">${sm.ngOk}</td>
+              <td class="col-nowrap">${fmtPct(sm.missRate)}</td>
+              <td class="col-nowrap ${sm.okNg > 0 ? "tone-warn" : ""}">${sm.okNg}</td>
+              <td class="col-nowrap">${fmtPct(sm.falsePositiveRate)}</td>
+              <td class="col-nowrap">${fmtPct(sm.ngRecall)}</td>
+              <td class="col-nowrap">${fmtPct(sm.ngPrecision)}</td>
+              <td class="col-nowrap">${sm.ngF1 === null ? "—" : sm.ngF1.toFixed(4)}</td>
             </tr>`;
             })
             .join("\n          ")}
@@ -636,8 +668,20 @@ export function renderDatasetEvalHtml(model: DatasetEvalReportModel): string {
 
     <section>
       <h2>全部样本推理明细 (${allSorted.length} 条)</h2>
-      <table>
-        <thead><tr><th>#</th><th>样本名称</th><th>形态</th><th>真实标签</th><th>合格分数</th><th>AI 判定</th><th>分类结果</th><th>采样率 / 分析窗</th><th>耗时</th><th>通道映射</th></tr></thead>
+      <table class="fixed-table detail-table">
+        <colgroup>
+          <col style="width: 4%">
+          <col style="width: 27%">
+          <col style="width: 9.5%">
+          <col style="width: 8%">
+          <col style="width: 6%">
+          <col style="width: 6.5%">
+          <col style="width: 12.5%">
+          <col style="width: 10.5%">
+          <col style="width: 5.5%">
+          <col style="width: 10.5%">
+        </colgroup>
+        <thead><tr><th>#</th><th>样本名称 / 路径</th><th>形态</th><th>标签</th><th>分数</th><th>判定</th><th>分类结果</th><th>采样 / 分析窗</th><th>耗时</th><th>通道映射</th></tr></thead>
         <tbody>
           ${allSorted
             .map(({ row, pred, outcome }) => {
@@ -653,16 +697,16 @@ export function renderDatasetEvalHtml(model: DatasetEvalReportModel): string {
                 ? `${row.window.window_start_sec.toFixed(2)}–${row.window.window_end_sec.toFixed(2)}s`
                 : "—";
               return `<tr>
-              <td>${row.sample_id}</td>
-              <td><strong>${escapeHtml(row.name)}</strong><span class="path-note">${escapeHtml(row.source_files[0] ?? "")}${row.source_file_count > 1 ? ` (+${row.source_file_count - 1})` : ""}</span></td>
-              <td>${escapeHtml(morphologyLabels[row.morphology] ?? row.morphology)}</td>
-              <td>${escapeHtml(row.true_label)}</td>
-              <td>${row.score === null ? "—" : fmtThreshold(row.score)}</td>
-              <td>${escapeHtml(pred)}</td>
-              <td class="${cls}">${escapeHtml(outcomeLabels[outcome])}${row.message ? `<span class="path-note">${escapeHtml(row.message)}</span>` : ""}</td>
-              <td>${row.sample_rate_hz} Hz · ${winText}</td>
-              <td>${row.duration_ms === null ? "—" : `${row.duration_ms} ms`}</td>
-              <td>${escapeHtml(mappingSummary(row))}</td>
+              <td class="col-nowrap">${row.sample_id}</td>
+              <td class="cell-break"><strong>${escapeHtml(row.name)}</strong><span class="path-note">${escapeHtml(row.source_files[0] ?? "")}${row.source_file_count > 1 ? ` (+${row.source_file_count - 1})` : ""}</span></td>
+              <td class="col-nowrap">${escapeHtml(morphologyLabels[row.morphology] ?? row.morphology)}</td>
+              <td class="col-nowrap">${escapeHtml(row.true_label)}</td>
+              <td class="col-nowrap">${row.score === null ? "—" : fmtThreshold(row.score)}</td>
+              <td class="col-nowrap">${escapeHtml(pred)}</td>
+              <td class="${cls}"><span class="nowrap">${escapeHtml(outcomeLabels[outcome])}</span>${row.message ? `<span class="path-note">${escapeHtml(row.message)}</span>` : ""}</td>
+              <td><span class="nowrap">${row.sample_rate_hz} Hz</span><span class="path-note nowrap">${winText === "—" ? "分析窗 —" : `窗 ${winText}`}</span></td>
+              <td class="col-nowrap">${row.duration_ms === null ? "—" : `${row.duration_ms} ms`}</td>
+              <td>${mappingSummaryHtml(row)}</td>
             </tr>`;
             })
             .join("\n          ")}
@@ -678,7 +722,13 @@ export function renderDatasetEvalHtml(model: DatasetEvalReportModel): string {
 // --- Zero-dependency Office Open XML (.xlsx) builder ---
 
 type CellValue = string | number | null | undefined;
-type WorksheetSpec = { name: string; colWidths: number[]; rows: CellValue[][] };
+type WorksheetSpec = {
+  name: string;
+  colWidths: number[];
+  rows: CellValue[][];
+  rowStyles?: ReadonlyMap<number, number>;
+  freezeHeaderRow?: boolean;
+};
 
 function needsFormulaGuard(text: string): boolean {
   const trimmed = text.replace(/^[\t\r\n ]+/, "");
@@ -708,18 +758,23 @@ function columnLetters(colIndexZeroBased: number): string {
 }
 
 function buildWorksheetXml(sheet: WorksheetSpec): string {
+  const viewsXml = sheet.freezeHeaderRow
+    ? `<sheetViews><sheetView workbookViewId="0"><pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews>`
+    : "";
   const colsXml = `<cols>${sheet.colWidths
     .map((w, i) => `<col min="${i + 1}" max="${i + 1}" width="${w}" customWidth="1"/>`)
     .join("")}</cols>`;
   const rowsXml = sheet.rows
     .map((row, rIdx) => {
       const rNum = rIdx + 1;
-      const isHeader = rIdx === 0;
+      const styleId = sheet.rowStyles?.get(rIdx) ?? (rIdx === 0 ? 1 : 0);
+      const styleAttr = styleId > 0 ? ` s="${styleId}"` : "";
       const cells = row
         .map((cell, cIdx) => {
-          if (cell === null || cell === undefined || cell === "") return "";
           const ref = `${columnLetters(cIdx)}${rNum}`;
-          const styleAttr = isHeader ? ' s="1"' : "";
+          if (cell === null || cell === undefined || cell === "") {
+            return styleId > 0 ? `<c r="${ref}"${styleAttr}/>` : "";
+          }
           if (typeof cell === "number" && Number.isFinite(cell)) {
             return `<c r="${ref}"${styleAttr}><v>${cell}</v></c>`;
           }
@@ -732,8 +787,10 @@ function buildWorksheetXml(sheet: WorksheetSpec): string {
       return `<row r="${rNum}">${cells}</row>`;
     })
     .join("");
-  return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
-    `<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">${colsXml}<sheetData>${rowsXml}</sheetData></worksheet>`;
+  return (
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
+    `<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">${viewsXml}${colsXml}<sheetData>${rowsXml}</sheetData></worksheet>`
+  );
 }
 
 const crcTable = (() => {
@@ -823,44 +880,61 @@ export function buildDatasetEvalXlsx(model: DatasetEvalReportModel): Buffer {
   const modeLabel = scan.toolchain.execution_mode === "resident_process" ? "常驻进程" : "单次进程";
   const channelsLabel = scan.config.selected_channels.map((ch) => `CH${ch + 1}`).join(", ");
 
-  const overviewRows: CellValue[][] = [
-    ["项目", "内容", "补充说明", "", "", "", "", ""],
-    ["报告生成时间", model.generatedAt, `任务状态: ${job.phase}`, "", "", "", "", ""],
-    ["AI 工具链", toolchainName, `ID: ${scan.toolchain.toolchain_id} (${modeLabel})`, "", "", "", "", ""],
-    ["复用检测配置", configName, `ID: ${scan.config.config_id} · 通道: ${channelsLabel}${scan.first_channel_only ? " (仅第1通道)" : ""}`, "", "", "", "", ""],
-    ["分析窗口", `起点 ${scan.config.analysis_window_offset_ms} ms / 时长 ${scan.config.analysis_duration} s`, `不完整录音分析: ${scan.config.allow_incomplete_recording_analysis ? "允许" : "拒绝"}`, "", "", "", "", ""],
-    ["测试集目录", scan.dataset_dir, scan.exclude_notlabel ? "已排除 NOTLABEL 样本" : "包含 NOTLABEL 样本", "", "", "", "", ""],
-    ["采用合格阈值", threshold, `模型默认阈值: ${fmtThreshold(job.default_threshold)}`, "", "", "", "", ""],
-    ["推理总耗时", fmtDuration(job.elapsed_ms), `总样本 ${model.rows.length} · 成功 ${job.succeeded_samples} · 失败 ${job.failed_samples}`, "", "", "", "", ""],
-    [],
-    ["核心评估指标", "数值", "样本计数说明", "", "", "", "", ""],
-    ["总体准确率 (Accuracy)", fmtPct(m.accuracy), `${m.okOk + m.ngNg} / ${m.okOk + m.okNg + m.ngOk + m.ngNg}`, "", "", "", "", ""],
-    ["漏检数 / 漏检率 (NG→OK)", m.ngOk, `漏检率 ${fmtPct(m.missRate)}（真实 NG 共 ${m.ngOk + m.ngNg}）`, "", "", "", "", ""],
-    ["误杀数 / 误杀率 (OK→NG)", m.okNg, `误杀率 ${fmtPct(m.falsePositiveRate)}（真实 OK 共 ${m.okOk + m.okNg}）`, "", "", "", "", ""],
-    ["NG 检出召回率 (Recall)", fmtPct(m.ngRecall), `正确拦截 NG: ${m.ngNg}`, "", "", "", "", ""],
-    ["NG 检出精确率 (Precision)", fmtPct(m.ngPrecision), `预测 NG 总数: ${m.okNg + m.ngNg}`, "", "", "", "", ""],
-    ["NG F1-Score", m.ngF1 === null ? "—" : Number(m.ngF1.toFixed(4)), `未标注: OK ${m.nlOk} / NG ${m.nlNg} · 失败 ${m.failedCount}`, "", "", "", "", ""],
-    [],
-    ["2×2 混淆矩阵", "预测 OK", "预测 NG", "合计", "", "", "", ""],
-    ["真实 OK", m.okOk, m.okNg, m.okOk + m.okNg, "", "", "", ""],
-    ["真实 NG", m.ngOk, m.ngNg, m.ngOk + m.ngNg, "", "", "", ""],
-    ["合计", m.okOk + m.ngOk, m.okNg + m.ngNg, m.okOk + m.okNg + m.ngOk + m.ngNg, "", "", "", ""],
-    [],
-    ["多阈值敏感度对比", "标记", "总体准确率", "漏检数 (NG→OK)", "漏检率", "误杀数 (OK→NG)", "误杀率", "NG F1-Score"],
-    ...model.thresholdSweep.map(({ threshold: th, tag, metrics: sm }) => [
-      th,
-      tag || "—",
-      fmtPct(sm.accuracy),
-      sm.ngOk,
-      fmtPct(sm.missRate),
-      sm.okNg,
-      fmtPct(sm.falsePositiveRate),
-      sm.ngF1 === null ? "—" : Number(sm.ngF1.toFixed(4)),
-    ]),
-    [],
-    ["分数区间分布", "真实 OK 数", "真实 NG 数", "NOTLABEL 数", "", "", "", ""],
-    ...model.histogram.map((bin) => [`${bin.start.toFixed(2)}–${bin.end.toFixed(2)}`, bin.ok, bin.ng, bin.notlabel, "", "", "", ""]),
-  ];
+  const overviewRows: CellValue[][] = [];
+  const overviewStyles = new Map<number, number>();
+  const pushOverview = (row: CellValue[], styleId = 0) => {
+    if (styleId > 0) overviewStyles.set(overviewRows.length, styleId);
+    overviewRows.push(row);
+  };
+
+  pushOverview(["项目", "内容", "补充说明"], 1);
+  pushOverview(["报告生成时间", model.generatedAt, `任务状态: ${job.phase}`]);
+  pushOverview(["AI 工具链", toolchainName, `ID: ${scan.toolchain.toolchain_id} (${modeLabel})`]);
+  pushOverview(["复用检测配置", configName, `ID: ${scan.config.config_id} · 通道: ${channelsLabel}${scan.first_channel_only ? " (仅第1通道)" : ""}`]);
+  pushOverview(["分析窗口", `起点 ${scan.config.analysis_window_offset_ms} ms / 时长 ${scan.config.analysis_duration} s`, `不完整录音分析: ${scan.config.allow_incomplete_recording_analysis ? "允许" : "拒绝"}`]);
+  pushOverview(["测试集目录", scan.dataset_dir, scan.exclude_notlabel ? "已排除 NOTLABEL 样本" : "包含 NOTLABEL 样本"]);
+  pushOverview(["采用合格阈值", threshold, `模型默认阈值: ${fmtThreshold(job.default_threshold)}`]);
+  pushOverview(["推理总耗时", fmtDuration(job.elapsed_ms), `总样本 ${model.rows.length} · 成功 ${job.succeeded_samples} · 失败 ${job.failed_samples}`]);
+  pushOverview([]);
+
+  pushOverview(["核心评估指标", "数值", "样本计数说明"], 1);
+  pushOverview(["总体准确率 (Accuracy)", fmtPct(m.accuracy), `${m.okOk + m.ngNg} / ${m.okOk + m.okNg + m.ngOk + m.ngNg}`]);
+  pushOverview(["漏检数 / 漏检率 (NG→OK)", m.ngOk, `漏检率 ${fmtPct(m.missRate)}（真实 NG 共 ${m.ngOk + m.ngNg}）`], m.ngOk > 0 ? 3 : 0);
+  pushOverview(["误杀数 / 误杀率 (OK→NG)", m.okNg, `误杀率 ${fmtPct(m.falsePositiveRate)}（真实 OK 共 ${m.okOk + m.okNg}）`], m.okNg > 0 ? 4 : 0);
+  pushOverview(["NG 检出召回率 (Recall)", fmtPct(m.ngRecall), `正确拦截 NG: ${m.ngNg}`]);
+  pushOverview(["NG 检出精确率 (Precision)", fmtPct(m.ngPrecision), `预测 NG 总数: ${m.okNg + m.ngNg}`]);
+  pushOverview(["NG F1-Score", m.ngF1 === null ? "—" : Number(m.ngF1.toFixed(4)), `未标注: OK ${m.nlOk} / NG ${m.nlNg} · 失败 ${m.failedCount}`]);
+  pushOverview([]);
+
+  pushOverview(["2×2 混淆矩阵", "预测 OK", "预测 NG", "合计"], 1);
+  pushOverview(["真实 OK", m.okOk, m.okNg, m.okOk + m.okNg]);
+  pushOverview(["真实 NG", m.ngOk, m.ngNg, m.ngOk + m.ngNg]);
+  pushOverview(["合计", m.okOk + m.ngOk, m.okNg + m.ngNg, m.okOk + m.okNg + m.ngOk + m.ngNg]);
+  pushOverview([]);
+
+  pushOverview(["多阈值敏感度对比", "标记", "总体准确率", "漏检数 (NG→OK)", "漏检率", "误杀数 (OK→NG)", "误杀率", "NG F1-Score"], 1);
+  for (const { threshold: th, tag, metrics: sm } of model.thresholdSweep) {
+    const active = Math.abs(th - threshold) < 1e-6;
+    pushOverview(
+      [
+        th,
+        tag || "—",
+        fmtPct(sm.accuracy),
+        sm.ngOk,
+        fmtPct(sm.missRate),
+        sm.okNg,
+        fmtPct(sm.falsePositiveRate),
+        sm.ngF1 === null ? "—" : Number(sm.ngF1.toFixed(4)),
+      ],
+      active ? 2 : 0,
+    );
+  }
+  pushOverview([]);
+
+  pushOverview(["分数区间分布", "真实 OK 数", "真实 NG 数", "NOTLABEL 数"], 1);
+  for (const bin of model.histogram) {
+    pushOverview([`${bin.start.toFixed(2)}–${bin.end.toFixed(2)}`, bin.ok, bin.ng, bin.notlabel]);
+  }
 
   const toDetailRow = ({ row, pred, outcome }: { row: SampleRow; pred: Prediction; outcome: Outcome }): CellValue[] => [
     row.sample_id,
@@ -880,6 +954,15 @@ export function buildDatasetEvalXlsx(model: DatasetEvalReportModel): Buffer {
     row.message ?? "",
   ];
 
+  const buildDetailStyles = (items: Array<{ outcome: Outcome }>): Map<number, number> => {
+    const map = new Map<number, number>([[0, 1]]);
+    items.forEach(({ outcome }, idx) => {
+      if (outcome === "NG_to_OK" || outcome === "FAILED") map.set(idx + 1, 3);
+      else if (outcome === "OK_to_NG") map.set(idx + 1, 4);
+    });
+    return map;
+  };
+
   const detailHeader: CellValue[] = [
     "样本序号",
     "样本名称",
@@ -897,16 +980,24 @@ export function buildDatasetEvalXlsx(model: DatasetEvalReportModel): Buffer {
     "原始文件路径",
     "诊断信息",
   ];
-  const detailColWidths = [10, 28, 14, 11, 12, 11, 11, 16, 12, 14, 14, 13, 22, 48, 28];
+  const detailColWidths = [10, 28, 14, 11, 12, 11, 11, 16, 12, 14, 14, 13, 24, 52, 32];
 
   const sheets: WorksheetSpec[] = [
-    { name: "评估总览", colWidths: [24, 28, 36, 15, 14, 15, 14, 14], rows: overviewRows },
+    { name: "评估总览", colWidths: [24, 30, 38, 16, 14, 16, 14, 14], rows: overviewRows, rowStyles: overviewStyles },
     {
       name: "错判与异常样本",
       colWidths: detailColWidths,
       rows: [detailHeader, ...(focusRows.length > 0 ? focusRows.map(toDetailRow) : [["—", "当前阈值下无漏检、误杀或失败样本"]])],
+      rowStyles: buildDetailStyles(focusRows),
+      freezeHeaderRow: true,
     },
-    { name: "全部样本明细", colWidths: detailColWidths, rows: [detailHeader, ...allSorted.map(toDetailRow)] },
+    {
+      name: "全部样本明细",
+      colWidths: detailColWidths,
+      rows: [detailHeader, ...allSorted.map(toDetailRow)],
+      rowStyles: buildDetailStyles(allSorted),
+      freezeHeaderRow: true,
+    },
   ];
 
   const contentTypes =
@@ -952,11 +1043,33 @@ export function buildDatasetEvalXlsx(model: DatasetEvalReportModel): Buffer {
   const stylesXml =
     `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
     `<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">` +
-    `<fonts count="2"><font><sz val="11"/><name val="Microsoft YaHei"/></font><font><b/><sz val="11"/><color rgb="FF1E293B"/><name val="Microsoft YaHei"/></font></fonts>` +
-    `<fills count="3"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill><fill><patternFill patternType="solid"><fgColor rgb="FFE8F0FE"/></patternFill></fill></fills>` +
-    `<borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders>` +
+    `<fonts count="5">` +
+    `<font><sz val="11"/><color rgb="FF152033"/><name val="Microsoft YaHei"/></font>` +
+    `<font><b/><sz val="11"/><color rgb="FF1E293B"/><name val="Microsoft YaHei"/></font>` +
+    `<font><b/><sz val="11"/><color rgb="FF1D4ED8"/><name val="Microsoft YaHei"/></font>` +
+    `<font><sz val="11"/><color rgb="FFB91C1C"/><name val="Microsoft YaHei"/></font>` +
+    `<font><sz val="11"/><color rgb="FF92400E"/><name val="Microsoft YaHei"/></font>` +
+    `</fonts>` +
+    `<fills count="6">` +
+    `<fill><patternFill patternType="none"/></fill>` +
+    `<fill><patternFill patternType="gray125"/></fill>` +
+    `<fill><patternFill patternType="solid"><fgColor rgb="FFE8F0FE"/></patternFill></fill>` +
+    `<fill><patternFill patternType="solid"><fgColor rgb="FFDBEAFE"/></patternFill></fill>` +
+    `<fill><patternFill patternType="solid"><fgColor rgb="FFFEE2E2"/></patternFill></fill>` +
+    `<fill><patternFill patternType="solid"><fgColor rgb="FFFEF3C7"/></patternFill></fill>` +
+    `</fills>` +
+    `<borders count="2">` +
+    `<border><left/><right/><top/><bottom/><diagonal/></border>` +
+    `<border><left style="thin"><color rgb="FFCBD5E1"/></left><right style="thin"><color rgb="FFCBD5E1"/></right><top style="thin"><color rgb="FFCBD5E1"/></top><bottom style="thin"><color rgb="FFCBD5E1"/></bottom><diagonal/></border>` +
+    `</borders>` +
     `<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>` +
-    `<cellXfs count="2"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/><xf numFmtId="0" fontId="1" fillId="2" borderId="0" xfId="0" applyFont="1" applyFill="1"/></cellXfs>` +
+    `<cellXfs count="5">` +
+    `<xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>` +
+    `<xf numFmtId="0" fontId="1" fillId="2" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1"/>` +
+    `<xf numFmtId="0" fontId="2" fillId="3" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1"/>` +
+    `<xf numFmtId="0" fontId="3" fillId="4" borderId="0" xfId="0" applyFont="1" applyFill="1"/>` +
+    `<xf numFmtId="0" fontId="4" fillId="5" borderId="0" xfId="0" applyFont="1" applyFill="1"/>` +
+    `</cellXfs>` +
     `</styleSheet>`;
 
   return zipEntries([
