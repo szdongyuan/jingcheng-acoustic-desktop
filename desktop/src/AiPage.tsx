@@ -4,6 +4,7 @@ import { AiDatasetEvalTab, datasetEvalTransport } from './AiDatasetEvalTab';
 import { useDatasetExportSession, type DatasetExportSession } from './AiDatasetExportView';
 import { newToolchainDraft, readToolchainStatus, toolchainRecipe, type ToolchainDraft, type ToolchainStatus } from './aiRegistryData';
 import { errorMessage, invoke, invokeAiRegistry } from './backend';
+import { isWaitingForPlcFinish, type DevelopFactory } from './developFactory';
 import './DevelopManagementPages.css';
 
 type Toolchain = {
@@ -22,13 +23,54 @@ function display(value: unknown): string {
   return typeof value === 'object' ? JSON.stringify(value) : String(value);
 }
 
+function AiFactoryLockBanner({ factory, controlsEnabled, onOpenPlcHardware }: {
+  factory?: DevelopFactory; controlsEnabled: boolean; onOpenPlcHardware?: () => void;
+}) {
+  const view = factory?.view;
+  const snapshot = view?.snapshot;
+  let message = '当前 PLC 自动检测已开启，AI 工具链已锁定为只读；请在 PLC硬件 中断开连接后编辑。';
+  let action: 'disarm' | 'recheck' | undefined;
+  let canDisarm = false;
+  if (view?.command || snapshot?.phase === 'preparing' || snapshot?.phase === 'disarming') {
+    message = '当前 PLC 连接状态正在切换，AI 工具链已暂时锁定。';
+    if (snapshot?.armId != null) action = 'disarm';
+  } else if (view && !view.confirmed) {
+    message = '当前 PLC 检测状态待核对，AI 工具链已暂时锁定。';
+    action = 'recheck';
+  } else if (snapshot?.armId != null) {
+    action = 'disarm';
+    canDisarm = snapshot.canDisarm;
+    const connectionLabel = factory?.label ? `（${factory.label}）` : '';
+    message = canDisarm ? `当前 PLC 自动检测已开启${connectionLabel}，AI 工具链已锁定为只读；断开连接后可编辑。`
+      : isWaitingForPlcFinish(snapshot.stations) ? '当前工位正在等待 PLC 复位完成位，AI 工具链已锁定；完成回传后可断开连接。'
+        : '当前工位正在执行录音、分析或结果回传，AI 工具链已锁定；结束后可断开连接。';
+  }
+  return <div className="develop-config-lock-banner develop-lock-banner" data-testid="ai-factory-lock-banner" role="status">
+    <p>{message}</p>
+    {(action || onOpenPlcHardware) && <div className="develop-management-actions">
+      {action === 'disarm' && <button type="button" className="secondary compact" data-testid="ai-factory-disarm"
+        disabled={!controlsEnabled || !canDisarm} onClick={factory?.disarm}>断开连接</button>}
+      {action === 'recheck' && <button type="button" className="secondary compact" disabled={!controlsEnabled}
+        onClick={() => void factory?.refresh()}>核对 PLC 状态</button>}
+      {onOpenPlcHardware && <button type="button" className="secondary compact" data-testid="ai-goto-plc"
+        disabled={!controlsEnabled} onClick={onOpenPlcHardware}>前往 PLC硬件</button>}
+    </div>}
+    {view?.commandError && <p className="statistics-error" role="alert">{view.commandError}</p>}
+  </div>;
+}
+
 export function AiPage({ canManage = false, canWrite = false, datasetEvalSupported = false, canDatasetEval = false, captureActive = false,
+  factoryLocked = false, developFactory, controlsEnabled = true, onOpenPlcHardware,
   exportSession, leaveGuard, onDialogChange, onUncertain }: {
   canManage?: boolean;
   canWrite?: boolean;
   datasetEvalSupported?: boolean;
   canDatasetEval?: boolean;
   captureActive?: boolean;
+  factoryLocked?: boolean;
+  developFactory?: DevelopFactory;
+  controlsEnabled?: boolean;
+  onOpenPlcHardware?: () => void;
   exportSession?: DatasetExportSession;
   leaveGuard?: MutableRefObject<((proceed: () => void) => void) | null>;
   onDialogChange?: (open: boolean) => void;
@@ -267,9 +309,8 @@ export function AiPage({ canManage = false, canWrite = false, datasetEvalSupport
 
   const current = rows.find(row => row.toolchain_id === selectedId);
   const fields: [string, unknown][] = current ? [
-    ['工具链 ID', current.toolchain_id], ['显示名称', current.display_name], ['版本', current.version],
-    ['默认超时（ms）', current.default_timeout_ms], ['启用状态', current.enabled],
-    ['执行模式', current.execution_mode], ['协议版本', current.protocol_version],
+    ['启用状态', current.enabled], ['工具链 ID', current.toolchain_id], ['显示名称', current.display_name], ['版本', current.version],
+    ['默认超时（ms）', current.default_timeout_ms], ['执行模式', current.execution_mode], ['协议版本', current.protocol_version],
   ] : [];
   const draft = editor?.draft;
   const lockSelection = loading || busy || confirmation !== null || verification !== null;
@@ -302,6 +343,8 @@ export function AiPage({ canManage = false, canWrite = false, datasetEvalSupport
           {notice && <span className="success-banner inline-banner" role="status">{notice}</span>}
         </div>}
       </div>
+      {!showDataset && factoryLocked && <AiFactoryLockBanner factory={developFactory} controlsEnabled={controlsEnabled}
+        onOpenPlcHardware={onOpenPlcHardware} />}
       {showDataset ? <AiDatasetEvalTab canDatasetEval={canDatasetEval} captureActive={captureActive} exportSession={exportSession ?? localExportSession} /> : <div className="develop-ai-layout">
       <div className="develop-ai-sidebar">
         <div className="develop-management-actions">
@@ -332,6 +375,8 @@ export function AiPage({ canManage = false, canWrite = false, datasetEvalSupport
         {canManage && !draft && detailError && <p className="error-banner" role="alert">{detailError}</p>}
         {canManage && draft ? <form onSubmit={save} data-testid="ai-toolchain-editor" className="develop-ai-editor" data-busy={detailLoading ? 'true' : undefined}>
           <fieldset className="develop-ai-form" disabled={disabled}>
+            <span>状态</span>
+            <label className="develop-ai-enabled"><input name="enabled" type="checkbox" checked={draft.enabled} onChange={event => editField('enabled', event.target.checked)} />启用</label>
             <label>显示名称<input name="display_name" required value={draft.display_name} onChange={event => editField('display_name', event.target.value)} /></label>
             <label>版本<input name="version" value={draft.version} onChange={event => editField('version', event.target.value)} /></label>
             <label>入口命令<textarea name="entrypoint" rows={2} required value={draft.entrypoint} onChange={event => editField('entrypoint', event.target.value)} /></label>
@@ -345,8 +390,6 @@ export function AiPage({ canManage = false, canWrite = false, datasetEvalSupport
               <input id="toolchain-timeout" name="default_timeout_ms" type="number" min="1" max="2147483647" required value={draft.default_timeout_ms} onChange={event => editField('default_timeout_ms', event.target.value)} />
               <span>ms</span>
             </div>
-            <span>状态</span>
-            <label className="develop-ai-enabled"><input name="enabled" type="checkbox" checked={draft.enabled} onChange={event => editField('enabled', event.target.checked)} />启用</label>
             <label>执行模式<select name="execution_mode" value={draft.execution_mode} onChange={event => editField('execution_mode', event.target.value)}>
               {!['oneshot_process', 'resident_process'].includes(draft.execution_mode) && <option value={draft.execution_mode}>请选择</option>}
               <option value="resident_process">常驻进程</option><option value="oneshot_process">单次进程</option>

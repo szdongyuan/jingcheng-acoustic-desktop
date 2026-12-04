@@ -127,7 +127,7 @@ function matchesSelection(snapshot: Snapshot, expected: readonly Selection[] | n
   if (!expected || !snapshot.armId) return true;
   if (snapshot.phase === 'armed' && snapshot.stations.length !== expected.length) return false;
   return snapshot.stations.every(station => expected.some(selection => selection.config_id === station.configId
-    && (selection.config_generation ?? null) === station.configGeneration
+    && (selection.config_generation === undefined || selection.config_generation === station.configGeneration)
     && (selection.plc_id === undefined || selection.plc_id === station.plcId)));
 }
 

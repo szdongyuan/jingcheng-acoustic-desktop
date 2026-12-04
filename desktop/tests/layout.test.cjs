@@ -9983,3 +9983,98 @@ test('develop App preserves 3-panel layout, live preview, history cache and auto
     assert.equal(document.querySelector('.develop-run-card.selected button')?.getAttribute('aria-label'), '选择运行 run-2');
   });
 });
+
+test('develop App clears stale resources_busy after capture/login, offers direct PLC disarm on AiPage, and puts enabled checkbox first', async () => {
+  let resourcesBusy = true;
+  let factoryStatus = {
+    phase: 'armed',
+    arm_id: 'arm-ai-1',
+    can_disarm: true,
+    can_local_capture: true,
+    detail: null,
+    stations: [{ config_id: '42', config_generation: '0123456789abcdef0123456789abcdef', plc_id: '1', phase: 'connecting', run_id: null, run_phase: null, detail: 'PLC 连接中断', workorder: null }],
+    pending_receipts: [],
+  };
+  const toolchain = {
+    toolchain_id: 'ai-demo',
+    display_name: '测试 AI',
+    version: '1.0.0',
+    entrypoint: 'runner.exe',
+    package_dir: 'C:\\ai',
+    protocol_version: 1,
+    execution_mode: 'resident_process',
+    default_timeout_ms: 10000,
+    params_json: '{}',
+    enabled: true,
+    description: '',
+  };
+  const backend = async (method, params) => {
+    if (method === 'system.status') {
+      return {
+        database: { path: 'D:\\data\\jingchen.db', ready: true, schema: 'develop' },
+        recording: { phase: 'unavailable', resources_busy: resourcesBusy },
+        capabilities: {
+          config_read: true,
+          ai_registry_edit: true,
+          develop_manual_recording: true,
+          develop_record_analysis: true,
+          develop_factory: true,
+          develop_run_history: true,
+          develop_historical_dashboard: true,
+        },
+      };
+    }
+    if (method === 'auth.login') {
+      // Simulate recording finishing right as user logs in.
+      resourcesBusy = false;
+      return { username: params.username, role: params.role };
+    }
+    if (method === 'test.restore_config_selection') return { choices: [{ config_id: '42', config_name: '一号工位' }], missing: [] };
+    if (method === 'test.today_statistics') return { available: true, total: 0, ok: 0, ng: 0 };
+    if (method === 'develop.capture_status') return { phase: 'idle', runs: [] };
+    if (method === 'develop.analysis_status') return { phase: 'idle' };
+    if (method === 'develop.factory_status') return factoryStatus;
+    if (method === 'develop.factory_disarm') {
+      assert.deepEqual(params, { arm_id: 'arm-ai-1' });
+      factoryStatus = { phase: 'idle', arm_id: null, can_disarm: false, can_local_capture: false, detail: null, stations: [], pending_receipts: [] };
+      return factoryStatus;
+    }
+    if (method === 'runs.history') return { available: true, entries: [], next_cursor: null };
+    if (method === 'ai.list_toolchains') return { toolchains: [toolchain], total: 1, page: 1, page_size: 50 };
+    throw new Error(`unexpected RPC: ${method}`);
+  };
+  backend.invokeAiRegistry = async (method, params) => {
+    assert.equal(method, 'ai.toolchain_status');
+    assert.equal(params.toolchain_id, 'ai-demo');
+    return { ok: true, value: { toolchain_id: 'ai-demo', revision: 'rev-1', linked_count: 0, toolchain } };
+  };
+  backend.invokeDashboardLayout = async () => ({
+    ok: true,
+    value: { config_id: '42', revision: 'r1', uses_default: true, layout: { version: 2, columns: 3, rows: 2, panels: [] } },
+  });
+
+  await withMountedPage(React.createElement(pages.default), backend, async (document, window) => {
+    await loginDesktop(document, window, 'admin', '管理员');
+    const navBtn = label => [...document.querySelectorAll('nav[aria-label="主导航"] button')].find(b => b.textContent.trim() === label);
+    await React.act(async () => navBtn('AI管理').click());
+    await React.act(async () => { await new Promise(resolve => setTimeout(resolve, 100)); });
+
+    const editor = document.querySelector('[data-testid="ai-toolchain-editor"]');
+    assert.ok(editor, 'AI toolchain editor must render');
+    const firstControl = editor.querySelector('fieldset.develop-ai-form input, fieldset.develop-ai-form select, fieldset.develop-ai-form textarea');
+    assert.equal(firstControl?.getAttribute('name'), 'enabled', 'enabled checkbox must be the very first field in AI toolchain editor');
+
+    // While PLC auto-monitoring is still armed, AiPage shows an actionable lock banner with a working 断开连接 button.
+    const lockBanner = document.querySelector('[data-testid="ai-factory-lock-banner"]');
+    assert.ok(lockBanner, 'AiPage must show actionable PLC lock banner when factoryLocked');
+    const disarmBtn = [...lockBanner.querySelectorAll('button')].find(b => b.textContent === '断开连接');
+    assert.ok(disarmBtn && !disarmBtn.disabled, 'AiPage lock banner must offer enabled 断开连接 button');
+
+    await React.act(async () => disarmBtn.click());
+    await React.act(async () => { await new Promise(resolve => setTimeout(resolve, 100)); });
+
+    assert.equal(document.querySelector('[data-testid="ai-factory-lock-banner"]'), null);
+    assert.equal(editor.querySelector('fieldset.develop-ai-form').disabled, false, 'AI toolchain editor must be unlocked once recording is idle and PLC is disarmed');
+    assert.doesNotMatch(editor.textContent, /录音或 PLC 监听期间，编辑暂不可用/);
+  });
+});

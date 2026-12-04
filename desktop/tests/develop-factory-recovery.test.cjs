@@ -157,3 +157,77 @@ test('pending PLC routes become visible on status after disarm', async () => {
     for (const row of pending) assert.ok(text().includes(`PLC ${row.plc_id} (${row.route})`));
   });
 });
+
+test('arming with ungenerated TestConfigChoice accepts backend station config_generation so disarm and unlock never deadlock', async () => {
+  let status = { ...idle, pending_receipts: [] };
+  const observation = {
+    key: '[{"config_id":"1"}]',
+    observation: 'current',
+    bindingValidated: true,
+    error: '',
+    rows: [{ config_id: '1', plc_id: '1', station: '右侧', phase: 'connected', connect_on_startup: true }],
+  };
+  const dom = new JSDOM('<div id="root"></div>', { url: 'http://localhost/' });
+  const globals = { window: dom.window, document: dom.window.document, IS_REACT_ACT_ENVIRONMENT: true };
+  const previous = Object.keys(globals).map(name => [name, Object.getOwnPropertyDescriptor(globalThis, name)]);
+  for (const [name, value] of Object.entries(globals)) Object.defineProperty(globalThis, name, { value, configurable: true });
+  dom.window.backend = {
+    invoke: async (method, params) => {
+      if (method === 'develop.factory_status') return status;
+      if (method === 'develop.factory_arm') {
+        assert.deepEqual(params, { selections: [{ config_id: '1', plc_id: '1' }] });
+        status = { phase: 'preparing', arm_id: 'arm-gen-1', can_disarm: true, detail: null, stations: [] };
+        return status;
+      }
+      if (method === 'develop.factory_disarm') {
+        assert.deepEqual(params, { arm_id: 'arm-gen-1' });
+        status = { ...idle, pending_receipts: [] };
+        return status;
+      }
+      throw new Error(`unexpected RPC: ${method}`);
+    },
+  };
+  const container = dom.window.document.getElementById('root');
+  const root = createRoot(container);
+  const owner = {};
+  let factory;
+  function Probe() {
+    factory = useDevelopFactory(owner, true);
+    return React.createElement(Controls, {
+      factory,
+      configs: [{ config_id: '1', config_name: '董源 6CH 默认测试配置' }],
+      observation,
+      canConnect: true,
+      canDisconnect: true,
+    });
+  }
+  try {
+    await React.act(async () => root.render(React.createElement(Probe)));
+    const connect = [...container.querySelectorAll('button')].find(btn => btn.textContent === '连接 PLC');
+    assert.ok(connect && !connect.disabled);
+    await React.act(async () => connect.click());
+    // Backend activates station and reports its derived 32-hex config_generation.
+    status = {
+      phase: 'armed',
+      arm_id: 'arm-gen-1',
+      can_disarm: true,
+      can_local_capture: true,
+      detail: null,
+      stations: [{ config_id: '1', config_generation: '0123456789abcdef0123456789abcdef', plc_id: '1', phase: 'ready', run_id: null, run_phase: null, detail: null, workorder: null }],
+      pending_receipts: [],
+    };
+    await React.act(async () => factory.refresh());
+    assert.equal(factory.view.confirmed, true, 'armed snapshot with backend config_generation must stay confirmed');
+    assert.equal(factory.view.statusError, '');
+    const disarm = [...container.querySelectorAll('button')].find(btn => btn.textContent === '断开连接');
+    assert.ok(disarm && !disarm.disabled, 'disconnect button must stay enabled');
+    await React.act(async () => disarm.click());
+    assert.equal(factory.locked, false, 'factory must unlock cleanly after disarm');
+  } finally {
+    await React.act(async () => root.unmount());
+    dom.window.close();
+    for (const [name, descriptor] of previous) {
+      if (descriptor) Object.defineProperty(globalThis, name, descriptor); else delete globalThis[name];
+    }
+  }
+});

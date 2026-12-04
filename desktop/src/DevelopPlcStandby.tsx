@@ -109,7 +109,7 @@ export function DevelopPlcStandby({ selected, supported, available, observation,
     <div className="develop-plc-stations">{selected.slice(0, 16).map((config, index) => {
       const row = current?.rows[index];
       const active = activeStations.find(item => item.configId === config.config_id
-        && item.configGeneration === (config.config_generation ?? null));
+        && (config.config_generation === undefined || item.configGeneration === config.config_generation));
       const phase = row && current?.observation === 'current' ? row.phase : 'unchecked';
       const activeState = active && activeLabels[active.phase];
       const station = row?.station ?? (active ? `PLC ${active.plcId}` : row?.plc_id ? `PLC ${row.plc_id}`

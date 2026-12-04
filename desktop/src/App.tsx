@@ -416,6 +416,20 @@ function App() {
     onTerminalObservation: handleDevelopTerminal,
     onPhaseChange: setDevelopPhase,
   });
+  const developRecordingBusy = develop && (developPlcCaptureActive || developCaptureSession.anyActive);
+  const wasDevelopBusy = useRef(false);
+  useEffect(() => {
+    const busyNow = developRecordingBusy || factoryLocked;
+    if (user && wasDevelopBusy.current && !busyNow) {
+      refreshStatus();
+    }
+    wasDevelopBusy.current = busyNow;
+  }, [user, developRecordingBusy, factoryLocked, refreshStatus]);
+  useEffect(() => {
+    if (!user || !develop || status?.recording?.resources_busy !== true) return;
+    const timer = window.setInterval(refreshStatus, 500);
+    return () => window.clearInterval(timer);
+  }, [user, develop, status?.recording?.resources_busy, refreshStatus]);
   const canConnectPlc = canReadSelection && !selectionPersistence.restoring && !exportActive && !bindingActive && !configDialogActive && !userDialog && !developCaptureSession.anyActive;
   const appHistoryConfigIds = useMemo(() => selectedConfigs.map(config => config.config_id), [selectedConfigs]);
   const appShownHistory = developHistoricalDashboard && historicalSelection && appHistoryConfigIds.includes(historicalSelection.configId)
@@ -536,7 +550,7 @@ function App() {
     else if (page === 'ai' && aiLeaveGuard.current) aiLeaveGuard.current(action);
     else action();
   }
-  if (!user) return <Login status={status} statusError={statusError} exportWarnings={exportWarnings} clearExportWarning={clearExportWarning} configurationOutcomeWarnings={configurationOutcomeWarnings} refreshStatus={refreshStatus} onLogin={value => { beginSession(); setUser(value); }} />;
+  if (!user) return <Login status={status} statusError={statusError} exportWarnings={exportWarnings} clearExportWarning={clearExportWarning} configurationOutcomeWarnings={configurationOutcomeWarnings} refreshStatus={refreshStatus} onLogin={value => { beginSession(); setUser(value); refreshStatus(); }} />;
   return <div className={`app-shell${develop ? ' develop-app-shell' : ''}${developTestPage ? ' develop-test-shell' : ''}${developConfigPage ? ' develop-config-shell' : ''}`}>
     <div className="workspace">
       <LegacyTopbar user={user} page={page} status={status} factory={factory} developFactory={developFactorySupported ? developFactory : undefined}
@@ -615,7 +629,12 @@ function App() {
             canSyncLimits={maintenanceRole && status?.capabilities?.plc_limit_sync === true} observation={standbyView} />}
           onBindingDialogChange={onBindingDialogChange} onCalibrationSettled={refreshStatus} processPlc={processPlc} />}
         {page === 'ai' && <AiPage canManage={maintenanceRole && !loggingOut && status?.database?.ready === true && status?.capabilities?.ai_registry_edit === true}
-          canWrite={recordingIdle(operationalStatus) && !factoryLocked} leaveGuard={aiLeaveGuard} onDialogChange={onConfigDialogChange} onUncertain={warnAboutAiRegistry}
+          canWrite={recordingIdle(operationalStatus) && !developRecordingBusy && !factoryLocked}
+          factoryLocked={factoryLocked}
+          developFactory={developFactorySupported ? developFactory : undefined}
+          controlsEnabled={!loggingOut}
+          onOpenPlcHardware={develop && maintenanceRole ? () => leaveCurrentPage(() => setPage('plc')) : undefined}
+          leaveGuard={aiLeaveGuard} onDialogChange={onConfigDialogChange} onUncertain={warnAboutAiRegistry}
           datasetEvalSupported={datasetEvalSupported} canDatasetEval={canDatasetEval} exportSession={datasetExportSession}
           captureActive={developPlcCaptureActive || developCaptureSession.anyActive || !recordingIdle(operationalStatus) || factoryLocked} />}
       </main></HistoricalStftSession.Provider>
