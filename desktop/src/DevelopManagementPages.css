@@ -362,8 +362,8 @@
 .ai-eval-card.ai-eval-warning { background: var(--ai-eval-warn-bg); border-color: var(--ai-eval-warn-border); }
 .ai-eval-card strong { font-size: 17px; font-variant-numeric: tabular-nums; }
 button.ai-eval-card:hover { border-color: var(--ind-accent); }
-.ai-eval-threshold { display: flex; align-items: center; justify-content: space-between; flex-wrap: nowrap; gap: 10px; }
-.ai-eval-threshold-values { display: flex; align-items: center; flex-wrap: nowrap; gap: 8px; flex: 1 1 auto; min-width: 0; }
+.ai-eval-threshold { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px; }
+.ai-eval-threshold-values { display: flex; align-items: center; flex-wrap: nowrap; gap: 8px; flex: 1 1 520px; min-width: 0; }
 .ai-eval-threshold-label { display: inline; white-space: nowrap; flex-shrink: 0; color: var(--ind-ink); font-weight: 700; }
 .ai-eval-threshold-values input[type='range'] { flex: 1 1 100px; min-width: 72px; max-width: 240px; }
 .ai-eval-threshold-values input[type='number'] { width: 74px; flex-shrink: 0; }

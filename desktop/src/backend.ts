@@ -41,7 +41,7 @@ export type DashboardLayoutMethod = 'test.dashboard_layout' | 'config.dashboard_
 export type AiBindingMethod = 'config.ai_status' | 'config.update_ai';
 export type AiRegistryMethod = 'ai.toolchain_status' | 'ai.save_toolchain' | 'ai.delete_toolchain' | 'ai.pick_package_dir';
 export type AiDatasetEvalMethod = `ai.dataset_eval_${
-  | 'pick_dataset_dir' | 'pick_export_dir' | 'save_csv'
+  | 'pick_dataset_dir' | 'pick_export_dir' | 'save_csv' | 'export_report'
   | 'scan' | 'scan_status' | 'scan_rows' | 'start' | 'status' | 'results' | 'cancel'
   | 'stft_start' | 'stft_status' | 'export_errors' | 'export_status' | 'export_error_rows'
   | 'play_sample' | 'stop_playback' | 'playback_status'

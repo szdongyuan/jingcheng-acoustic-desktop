@@ -43,7 +43,7 @@ const dashboardLayoutMethods = new Set(["test.dashboard_layout", "config.dashboa
 const aiBindingMethods = new Set(["config.ai_status", "config.update_ai"]);
 const aiRegistryMethods = new Set(["ai.toolchain_status", "ai.save_toolchain", "ai.delete_toolchain", "ai.pick_package_dir"]);
 const aiDatasetEvalMethods = new Set([
-  "ai.dataset_eval_pick_dataset_dir", "ai.dataset_eval_pick_export_dir", "ai.dataset_eval_save_csv",
+  "ai.dataset_eval_pick_dataset_dir", "ai.dataset_eval_pick_export_dir", "ai.dataset_eval_save_csv", "ai.dataset_eval_export_report",
   "ai.dataset_eval_scan", "ai.dataset_eval_scan_status", "ai.dataset_eval_scan_rows",
   "ai.dataset_eval_start", "ai.dataset_eval_status", "ai.dataset_eval_results", "ai.dataset_eval_cancel",
   "ai.dataset_eval_stft_start", "ai.dataset_eval_stft_status",

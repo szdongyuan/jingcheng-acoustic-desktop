@@ -1943,3 +1943,31 @@ test('App disables dataset Start and Play for an armed but idle PLC and unlocks 
     return fallback(method);
   } });
 });
+
+test('EvalDashboard exports evaluation report with active trial threshold and model/config names even when default_threshold is null', async () => {
+  await mount(async ({ doc, open, click, button, field, input, calls, waitFor }) => {
+    await open();
+    await waitFor(() => doc.querySelector('#evalPopulated'));
+    assert.equal(button('⬇ 导出评估报告').disabled, false);
+    assert.equal(button('⬇ 导出明细 CSV').disabled, false);
+    await input(field('试算合格阈值数值'), '0.72');
+    await click('⬇ 导出评估报告');
+    const reportCall = calls.find(([m]) => m === 'export_report');
+    assert.ok(reportCall, 'expected export_report RPC call');
+    assert.deepEqual(reportCall[1], {
+      job_id: 'job-1',
+      threshold: 0.72,
+      toolchain_name: '电机模型',
+      config_name: '双通道配置',
+    });
+    await waitFor(() => doc.body.textContent.includes('已导出评估报告：D:\\export\\AI测试集评估报告.pdf'));
+  }, {
+    job: status({ default_threshold: null }),
+    rpc(method, params, fallback) {
+      if (method === 'export_report') {
+        return { canceled: false, target_path: 'D:\\export\\AI测试集评估报告.pdf', format: 'pdf' };
+      }
+      return fallback(method, params);
+    },
+  });
+});

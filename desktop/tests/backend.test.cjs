@@ -175,7 +175,7 @@ test("dataset pickers fence the native selection and CSV writes use only the hos
   await Promise.resolve();
   const invoke = handlers.get("backend:ai-dataset-eval");
   const generic = handlers.get("backend:invoke");
-  for (const method of ["scan", "save_csv", "picker_scope", "export_csv_file", "csv_status"]) {
+  for (const method of ["scan", "save_csv", "export_report", "picker_scope", "export_csv_file", "csv_status"]) {
     assert.equal((await generic(event, `ai.dataset_eval_${method}`, {})).error.code, "FORBIDDEN");
   }
   assert.equal((await invoke({}, "ai.dataset_eval_scan")).error.code, "FORBIDDEN");
@@ -846,4 +846,324 @@ test("packaged dist-electron/main.js path is preserved and electron/src runId va
     async () => ({ ticket: "ticket-2", output_kind: "xlsx" }),
   );
   assert.deepEqual(dataCancelled, { cancelled: true });
+});
+
+test("ai.dataset_eval_export_report generates HTML, XLSX, and PDF reports with session fencing and dataset-dir protection", async (t) => {
+  const zlib = require("node:zlib");
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "jc-eval-report-test-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const datasetDir = path.join(root, "dataset");
+  const exportDir = path.join(root, "exports");
+  fs.mkdirSync(datasetDir, { recursive: true });
+  fs.mkdirSync(exportDir, { recursive: true });
+
+  // Verify preload permits ai.dataset_eval_export_report
+  let preloadExposed;
+  const preloadCalls = [];
+  const preloadSource = fs.readFileSync(path.join(__dirname, "../dist-electron/preload.js"), "utf8");
+  vm.runInNewContext(preloadSource, {
+    exports: {},
+    require(name) {
+      assert.equal(name, "electron");
+      return {
+        contextBridge: { exposeInMainWorld(_n, val) { preloadExposed = val; } },
+        ipcRenderer: {
+          async invoke(...args) { preloadCalls.push(args); return { ok: true, value: { canceled: true } }; },
+          on() {},
+          removeListener() {},
+        },
+      };
+    },
+  });
+  const preloadReply = await preloadExposed.invokeAiDatasetEval("ai.dataset_eval_export_report", { job_id: "job-1", threshold: 0.65 });
+  assert.equal(preloadReply.ok, true);
+  assert.deepEqual(preloadCalls[0], ["backend:ai-dataset-eval", "ai.dataset_eval_export_report", { job_id: "job-1", threshold: 0.65 }]);
+
+  // Verify main.js IPC handler across HTML, XLSX, PDF, and security checks
+  const handlers = new Map();
+  const frame = { url: "app://desktop/index.html" };
+  const sender = { mainFrame: frame, setWindowOpenHandler() {}, on() {} };
+  const event = { sender, senderFrame: frame };
+  let sessionToken = "sess-1";
+  let cancelDialog = false;
+  let targetPath = path.join(exportDir, "report.html");
+  const pdfChecks = [];
+
+  class MockBrowserWindow {
+    constructor(opts) {
+      this._opts = opts;
+      this._destroyed = false;
+      if (!this._isPdfWindow()) {
+        this.webContents = sender;
+      } else {
+        pdfChecks.push(opts);
+        this.webContents = {
+          async printToPDF(pdfOpts) {
+            assert.equal(pdfOpts.pageSize, "A4");
+            return Buffer.from("%PDF-1.7\n1 0 obj\n<<>>\nendobj\n%%EOF\n", "utf8");
+          },
+        };
+      }
+    }
+    _isPdfWindow() {
+      return Boolean(this._opts?.webPreferences && this._opts.webPreferences.javascript === false);
+    }
+    isDestroyed() { return this._destroyed; }
+    destroy() { this._destroyed = true; }
+    removeMenu() {}
+    once() {}
+    on() {}
+    async loadURL() {}
+    async loadFile(htmlPath) {
+      const content = fs.readFileSync(htmlPath, "utf8");
+      assert.match(content, /AI 模型测试集推理评估报告/);
+    }
+  }
+
+  const electron = {
+    app: {
+      isPackaged: false,
+      enableSandbox() {},
+      requestSingleInstanceLock: () => true,
+      on() {},
+      whenReady: () => Promise.resolve(),
+      getAppPath: () => __dirname,
+      setAppUserModelId() {},
+    },
+    session: {
+      defaultSession: {
+        webRequest: { onHeadersReceived() {} },
+        setPermissionRequestHandler() {},
+        setPermissionCheckHandler() {},
+      },
+      fromPartition(partition, opts) {
+        assert.match(partition, /^temp-ai-eval-pdf-/);
+        assert.equal(opts?.cache, false);
+        return {
+          webRequest: {
+            onBeforeRequest(fn) {
+              let blockedExternal = false;
+              fn({ url: "https://example.com/leak.png" }, (res) => { blockedExternal = Boolean(res.cancel); });
+              assert.equal(blockedExternal, true);
+            },
+          },
+        };
+      },
+    },
+    protocol: { registerSchemesAsPrivileged() {}, handle() {} },
+    Menu: { setApplicationMenu() {} },
+    ipcMain: { handle(name, fn) { handlers.set(name, fn); } },
+    BrowserWindow: MockBrowserWindow,
+    dialog: {
+      async showSaveDialog(_owner, options) {
+        assert.equal(options.title, "导出 AI 测试集评估报告");
+        assert.deepEqual([...options.filters].map((f) => f.extensions[0]), ["html", "pdf", "xlsx"]);
+        return cancelDialog ? { canceled: true } : { canceled: false, filePath: targetPath };
+      },
+    },
+  };
+
+  const sampleRows = [
+    {
+      sample_id: 1,
+      name: "ok_sample_<1>.wav",
+      true_label: "OK",
+      morphology: "single_channel_wav",
+      source_files: [path.join(datasetDir, "OK", "ok_sample_1.wav")],
+      source_file_count: 1,
+      sample_rate_hz: 48000,
+      audio_frames: 96000,
+      channel_mapping: { strategy: "matched_ch", mapped_channels: [{ source_channel_index: 0, source_channel_number: 1, config_channel: 0, ai_channel_index: 0 }] },
+      status: "ok",
+      score: 0.42,
+      raw_passed: false,
+      window: { window_start_sec: 0.5, window_end_sec: 2.0, effective_window_duration_ms: 1500 },
+      duration_ms: 35,
+      message: null,
+    },
+    {
+      sample_id: 2,
+      name: "=SUM(1,2)_ng_miss.wav",
+      true_label: "NG",
+      morphology: "split_channels",
+      source_files: [path.join(datasetDir, "NG", "ng_miss_CH1.wav"), path.join(datasetDir, "NG", "ng_miss_CH2.wav")],
+      source_file_count: 2,
+      sample_rate_hz: 48000,
+      audio_frames: 96000,
+      channel_mapping: { strategy: "ordinal_fallback", mapped_channels: [{ source_channel_index: 0, source_channel_number: 1, config_channel: 0, ai_channel_index: 0 }] },
+      status: "ok",
+      score: 0.88,
+      raw_passed: true,
+      window: { window_start_sec: 0.5, window_end_sec: 2.0, effective_window_duration_ms: 1500 },
+      duration_ms: 41,
+      message: null,
+    },
+    {
+      sample_id: 3,
+      name: "ng_caught.wav",
+      true_label: "NG",
+      morphology: "multi_channel_wav",
+      source_files: [path.join(datasetDir, "NG", "ng_caught.wav")],
+      source_file_count: 1,
+      sample_rate_hz: 48000,
+      audio_frames: 96000,
+      channel_mapping: { strategy: "matched_ch", mapped_channels: [{ source_channel_index: 0, source_channel_number: 2, config_channel: 1, ai_channel_index: 0 }] },
+      status: "ok",
+      score: 0.15,
+      raw_passed: false,
+      window: null,
+      duration_ms: 28,
+      message: null,
+    },
+  ];
+
+  const mainSource = fs.readFileSync(path.join(__dirname, "../dist-electron/main.js"), "utf8");
+  const requireMain = require("node:module").createRequire(path.join(__dirname, "../dist-electron/main.js"));
+  vm.runInNewContext(mainSource, {
+    exports: {},
+    __dirname,
+    process: { ...process, env: {} },
+    URL,
+    setTimeout,
+    require(name) {
+      if (name === "electron") return electron;
+      if (name === "./data-directory") return { sidecarEnvironment: () => ({}) };
+      if (name === "./backend") {
+        return {
+          BackendError,
+          RustBackend: class {
+            async invoke(method, params) {
+              if (method === "ai.dataset_eval_picker_scope") return { session: sessionToken };
+              if (method === "ai.dataset_eval_status") {
+                return {
+                  job_id: params.job_id,
+                  scan_id: "scan-r1",
+                  phase: "completed",
+                  default_threshold: 0.6,
+                  total_samples: sampleRows.length,
+                  completed_samples: sampleRows.length,
+                  succeeded_samples: sampleRows.length,
+                  failed_samples: 0,
+                  pending_samples: 0,
+                  elapsed_ms: 3200,
+                };
+              }
+              if (method === "ai.dataset_eval_scan_status") {
+                return {
+                  scan_id: "scan-r1",
+                  phase: "ready",
+                  dataset_dir: datasetDir,
+                  first_channel_only: false,
+                  exclude_notlabel: false,
+                  toolchain: { toolchain_id: "tc-motor", execution_mode: "resident_process" },
+                  config: {
+                    config_id: "12",
+                    selected_channels: [0, 1],
+                    analysis_window_offset_ms: 500,
+                    analysis_duration: 1.5,
+                    allow_incomplete_recording_analysis: false,
+                  },
+                  summary: {
+                    total_samples: 3,
+                    ok_samples: 1,
+                    ng_samples: 2,
+                    notlabel_samples: 0,
+                    split_channels_samples: 1,
+                    multi_channel_samples: 1,
+                    single_channel_samples: 1,
+                    excluded_notlabel_samples: 0,
+                    ignored_files: 0,
+                    corrupt_files: 0,
+                  },
+                  warning_count: 0,
+                };
+              }
+              if (method === "ai.dataset_eval_results") {
+                return {
+                  items: sampleRows,
+                  total: sampleRows.length,
+                  offset: 0,
+                  next_offset: sampleRows.length,
+                  has_more: false,
+                };
+              }
+              throw new Error(`unexpected RPC: ${method}`);
+            }
+          },
+        };
+      }
+      return requireMain(name);
+    },
+  });
+  await Promise.resolve();
+  const invoke = handlers.get("backend:ai-dataset-eval");
+  const req = { job_id: "job-r1", threshold: 0.65, toolchain_name: "声学CNN模型", config_name: "产线工位1" };
+
+  // Parameter validation
+  assert.equal((await invoke(event, "ai.dataset_eval_export_report", { job_id: "", threshold: 0.5 })).error.code, "INVALID_REQUEST");
+  assert.equal((await invoke(event, "ai.dataset_eval_export_report", { job_id: "job-r1", threshold: 1.5 })).error.code, "INVALID_REQUEST");
+
+  // Cancel
+  cancelDialog = true;
+  assert.deepEqual({ ...(await invoke(event, "ai.dataset_eval_export_report", req)).value }, { canceled: true });
+  cancelDialog = false;
+
+  // Unsupported extension
+  targetPath = path.join(exportDir, "report.docx");
+  assert.equal((await invoke(event, "ai.dataset_eval_export_report", req)).error.code, "INVALID_TARGET");
+
+  // Conflict with dataset dir
+  targetPath = path.join(datasetDir, "report.html");
+  assert.equal((await invoke(event, "ai.dataset_eval_export_report", req)).error.code, "EXPORT_DIR_CONFLICT");
+
+  // 1) HTML export
+  targetPath = path.join(exportDir, "report.html");
+  const htmlReply = await invoke(event, "ai.dataset_eval_export_report", req);
+  assert.equal(htmlReply.ok, true);
+  assert.equal(htmlReply.value.format, "html");
+  const htmlText = fs.readFileSync(targetPath, "utf8");
+  assert.match(htmlText, /声学CNN模型/);
+  assert.match(htmlText, /产线工位1/);
+  assert.match(htmlText, /<svg viewBox=/);
+  assert.match(htmlText, /ok_sample_&lt;1&gt;\.wav/);
+  assert.match(htmlText, /漏检 NG→OK/);
+
+  // 2) XLSX export + ZIP/XML + formula-injection check
+  targetPath = path.join(exportDir, "report.xlsx");
+  const xlsxReply = await invoke(event, "ai.dataset_eval_export_report", req);
+  assert.equal(xlsxReply.ok, true);
+  assert.equal(xlsxReply.value.format, "xlsx");
+  const xlsxBuf = fs.readFileSync(targetPath);
+  assert.equal(xlsxBuf.readUInt32LE(0), 0x04034b50);
+  // Extract all local zip entries and verify XML contents
+  const entries = new Map();
+  let cursor = 0;
+  while (cursor + 30 <= xlsxBuf.length && xlsxBuf.readUInt32LE(cursor) === 0x04034b50) {
+    const compSize = xlsxBuf.readUInt32LE(cursor + 18);
+    const nameLen = xlsxBuf.readUInt16LE(cursor + 26);
+    const extraLen = xlsxBuf.readUInt16LE(cursor + 28);
+    const entryName = xlsxBuf.subarray(cursor + 30, cursor + 30 + nameLen).toString("utf8");
+    const dataStart = cursor + 30 + nameLen + extraLen;
+    const inflated = zlib.inflateRawSync(xlsxBuf.subarray(dataStart, dataStart + compSize)).toString("utf8");
+    entries.set(entryName, inflated);
+    cursor = dataStart + compSize;
+  }
+  assert.ok(entries.has("[Content_Types].xml"));
+  assert.match(entries.get("xl/workbook.xml"), /评估总览/);
+  assert.match(entries.get("xl/workbook.xml"), /错判与异常样本/);
+  assert.match(entries.get("xl/workbook.xml"), /全部样本明细/);
+  assert.match(entries.get("xl/worksheets/sheet1.xml"), /声学CNN模型/);
+  // Formula-injection guard: '=SUM(1,2)_ng_miss.wav' starts with leading apostrophe (&apos;=SUM...)
+  assert.match(entries.get("xl/worksheets/sheet2.xml"), /&apos;=SUM\(1,2\)_ng_miss\.wav/);
+
+  // 3) PDF export
+  targetPath = path.join(exportDir, "report.pdf");
+  const pdfReply = await invoke(event, "ai.dataset_eval_export_report", req);
+  assert.equal(pdfReply.ok, true);
+  assert.equal(pdfReply.value.format, "pdf");
+  assert.equal(pdfChecks.length, 1);
+  assert.equal(pdfChecks[0].webPreferences.sandbox, true);
+  assert.equal(pdfChecks[0].webPreferences.javascript, false);
+  const pdfBytes = fs.readFileSync(targetPath, "utf8");
+  assert.match(pdfBytes, /^%PDF-1\.7/);
 });

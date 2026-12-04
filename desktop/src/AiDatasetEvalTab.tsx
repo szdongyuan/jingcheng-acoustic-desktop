@@ -509,12 +509,29 @@ export function AiDatasetEvalTab({ canDatasetEval, captureActive, exportSession 
   }
 
   function saveCsv() {
-    if (!job || jobScan?.scan_id !== job.scan_id || defaultThreshold === null) return;
+    if (!job || jobScan?.scan_id !== job.scan_id) return;
     void perform('csv', async active => {
       const reply = record(await rpc('ai.dataset_eval_save_csv', { job_id: job.job_id, threshold, exclude_notlabel: jobScan.exclude_notlabel }));
       if (!active() || reply?.canceled === true) return;
       if (reply?.canceled !== false || !isId(reply.target_path)) throw invalidReply();
       setNotice(`已导出明细 CSV：${reply.target_path}`);
+    });
+  }
+
+  function saveReport() {
+    if (!job || jobScan?.scan_id !== job.scan_id) return;
+    const toolchainName = catalog?.tools.find(tool => tool.id === jobScan.toolchain.toolchain_id)?.name ?? jobScan.toolchain.toolchain_id;
+    const configName = catalog?.configs.find(option => option.id === jobScan.config.config_id)?.name ?? `配置 ${jobScan.config.config_id}`;
+    void perform('report', async active => {
+      const reply = record(await rpc('ai.dataset_eval_export_report', {
+        job_id: job.job_id,
+        threshold,
+        toolchain_name: toolchainName,
+        config_name: configName,
+      }));
+      if (!active() || reply?.canceled === true) return;
+      if (reply?.canceled !== false || !isId(reply.target_path)) throw invalidReply();
+      setNotice(`已导出评估报告：${reply.target_path}`);
     });
   }
 
@@ -631,7 +648,7 @@ export function AiDatasetEvalTab({ canDatasetEval, captureActive, exportSession 
     </div> : showResults ? <>
       {subTab === 'eval' && <EvalDashboard key={job.job_id} results={results} metrics={metrics} threshold={threshold} defaultThreshold={defaultThreshold}
         setOverride={setOverride} filter={filter} setFilter={setFilter} errors={errors} notlabel={jobScan?.summary?.notlabel_samples ?? metrics.nlOk + metrics.nlNg}
-        csvDisabled={!canDatasetEval || !!operation || jobScan?.scan_id !== job.scan_id || defaultThreshold === null} saveCsv={saveCsv}
+        csvDisabled={!canDatasetEval || !!operation || jobScan?.scan_id !== job.scan_id} saveCsv={saveCsv} saveReport={saveReport}
         canDatasetEval={canDatasetEval} selectedSampleIds={selectedSampleIds} selectSamples={selectSamples} clearSampleSelection={clearSampleSelection}
         openExport={openCategoryExport} openSelectedExport={openSelectedExport} exportSingleSample={exportSingleSample} openStft={row => {
           const outcome = sampleOutcome(row, threshold);
@@ -730,11 +747,11 @@ const filterOptions: [EvalFilter, string][] = [['misclassified', '全部错判']
   ['notlabel', 'NOTLABEL'], ['failed', '推理失败'], ['tp_ok', '正确放行'], ['tn_ng', '正确拦截'], ['all', '全部样本']];
 const tablePageSize = 50;
 
-function EvalDashboard({ results, metrics, threshold, defaultThreshold, setOverride, filter, setFilter, errors, notlabel, csvDisabled, saveCsv,
+function EvalDashboard({ results, metrics, threshold, defaultThreshold, setOverride, filter, setFilter, errors, notlabel, csvDisabled, saveCsv, saveReport,
   canDatasetEval, selectedSampleIds, selectSamples, clearSampleSelection, openExport, openSelectedExport, exportSingleSample, openStft, renderPlay }: {
   results: EvalSampleResult[]; metrics: ReturnType<typeof computeEvalMetrics>; threshold: number; defaultThreshold: number | null;
   setOverride: (threshold: number | null) => void; filter: EvalFilter; setFilter: (filter: EvalFilter) => void;
-  errors: number; notlabel: number; csvDisabled: boolean; saveCsv: () => void;
+  errors: number; notlabel: number; csvDisabled: boolean; saveCsv: () => void; saveReport: () => void;
   canDatasetEval: boolean; selectedSampleIds: ReadonlySet<number>; selectSamples: (rows: readonly EvalSampleResult[], checked: boolean) => void; clearSampleSelection: () => void;
   openExport: () => void; openSelectedExport: () => void; exportSingleSample: (sampleId: number) => void;
   openStft: (row: EvalSampleResult) => void; renderPlay: (row: EvalSampleResult) => ReactNode;
@@ -774,6 +791,7 @@ function EvalDashboard({ results, metrics, threshold, defaultThreshold, setOverr
           : threshold === defaultThreshold ? '= 默认阈值' : `较默认 ${threshold > defaultThreshold ? '+' : '−'}${Math.abs(threshold - defaultThreshold).toFixed(3)}`}</span>
       </div>
       <div className="ai-eval-threshold-actions">
+        <button type="button" className="secondary compact" disabled={csvDisabled} onClick={saveReport} title="支持导出 HTML、PDF 或 Excel (.xlsx) 格式评估报告">⬇ 导出评估报告</button>
         <button type="button" className="secondary compact" disabled={csvDisabled} onClick={saveCsv}>⬇ 导出明细 CSV</button>
         <button type="button" className="primary compact" onClick={openExport}>导出错误音频 ({errors}) →</button>
       </div>
