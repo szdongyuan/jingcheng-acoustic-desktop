@@ -386,8 +386,9 @@ td input[type=checkbox], th input[type=checkbox] { accent-color: var(--ind-accen
   flex: 1;
   display: flex;
   min-width: 0;
+  min-height: 0;
   flex-direction: column;
-  margin: 6px 0 0;
+  margin: 2px 0 0;
 }
 .analysis-plot {
   position: relative;

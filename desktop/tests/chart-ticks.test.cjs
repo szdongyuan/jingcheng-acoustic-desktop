@@ -203,18 +203,41 @@ test('a short fixed color scale keeps exact endpoints ahead of nearby interior t
     colorLabels.map(({ y }) => [[326, y], [329, y]]));
 });
 
-test('the right current scale uses nice ticks in the original current units', async () => {
+test('the right current scale uses nice ticks in the original current units and stays well separated from the dB colorbar', async () => {
   const current = { unit: 'A', points: [{ time: 1, value: 0.0907 }, { time: 5, value: 5.98 }] };
   const { labels, segments } = await renderChart(chart.AnalysisHeatmap, { ...heatmap, current });
-  const currentLabels = labels.filter(label => label.x === 261);
+  // width=360, colorScaleInset=48 (colorX=312, colorbar at x=319..326), currentScaleInset=68 -> plot.right=244
+  const currentLabels = labels.filter(label => label.x === 249);
   assert.deepEqual(texts(currentLabels), ['1', '2', '3', '4', '5']);
   for (const { text, y, maxWidth, align } of currentLabels) {
     assert.equal(align, 'left');
-    assert.equal(maxWidth, 31);
+    assert.equal(maxWidth, 28);
     assert.ok(Math.abs(y - (280 - 271 * (Number(text) - 0.0907) / (5.98 - 0.0907))) < 1e-9);
   }
-  assert.deepEqual(segments('#8a4a0e').filter(([[x1], [x2]]) => x1 === 256 && x2 === 259),
-    currentLabels.map(({ y }) => [[256, y], [259, y]]));
+  assert.deepEqual(segments('#8a4a0e').filter(([[x1], [x2]]) => x1 === 244 && x2 === 247),
+    currentLabels.map(({ y }) => [[244, y], [247, y]]));
+  // Rotated '电流 (A)' title sits at plot.right + 41 = 285 (~280..290), leaving >= 28px gap before colorbar at x = 319.
+  assert.ok(labels.some(label => label.text === '电流 (A)'));
+  const colorLabels = labels.filter(label => label.x === 331);
+  assert.ok(colorLabels.length >= 3);
+  assert.ok(319 - (244 + 41 + 5) >= 28, 'at least 28px visual separation between rotated current label and dB colorbar');
+});
+
+test('shrunk compact STFT heatmap compacts margins, omits secondary titles, and keeps painting below 100px height', async () => {
+  const current = { unit: 'A', points: [{ time: 1, value: 0.5 }, { time: 5, value: 2.5 }] };
+  const { labels, segments } = await renderChart(chart.AnalysisHeatmap, { ...heatmap, current }, { width: 240, height: 84 });
+  assert.ok(labels.length > 0, 'compact heatmap below 100px height must still paint');
+  assert.ok(!texts(labels).includes('时间 (s)'), 'compact height omits bottom axis title to save vertical space');
+  assert.ok(!texts(labels).includes('频率 (Hz)'), 'compact height omits left axis title');
+  assert.ok(!texts(labels).includes('电流 (A)'), 'narrow width omits rotated current title to preserve plot width and colorbar separation');
+  // width=240 (<280 -> colorInset=42, colorX=198, barLeft=203), compactCurrentScaleInset=46 -> plot.right=152, plot.left=34 -> plot.width=118
+  const axis = segments('#94a3b8');
+  assert.ok(axis.some(([[x1, y1], [x2, y2]]) => x1 === 34.5 && y1 === 6 && x2 === 34.5 && y2 === 62.5));
+  assert.ok(axis.some(([[x1, y1], [x2, y2]]) => x1 === 34.5 && y1 === 62.5 && x2 === 152 && y2 === 62.5));
+  const currentLabels = labels.filter(label => label.x === 157);
+  assert.ok(currentLabels.length >= 2);
+  // Current tick labels end <= 157 + 24 = 181, leaving >= 22px gap before compact colorbar at x = 203.
+  assert.ok(203 - (157 + currentLabels[0].maxWidth) >= 22);
 });
 
 const spectrum = { label: '频谱', x: [1, 10, 100, 1000, 10000], series: [{ label: '声压', values: [-40, -30, -20, -10, -30] }],

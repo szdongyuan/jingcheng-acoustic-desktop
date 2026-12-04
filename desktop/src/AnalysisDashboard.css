@@ -41,6 +41,15 @@
   border: 0;
   box-shadow: inset 0 0 0 2px var(--ind-accent);
 }
+.analysis-card[data-floating="true"] .analysis-card-heading {
+  flex-wrap: nowrap;
+  min-height: 20px;
+  margin-bottom: 2px;
+}
+.analysis-card[data-floating="true"] .analysis-figure,
+.analysis-card[data-floating="true"] .analysis-plot {
+  min-height: 0;
+}
 .chart-restore { flex: none; margin-inline-start: auto; }
 .chart-card-placeholder {
   min-width: 0;

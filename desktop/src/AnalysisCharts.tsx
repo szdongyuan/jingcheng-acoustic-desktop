@@ -13,7 +13,8 @@ import {
 } from './chartViewport';
 
 export type AnalysisSample = number | null;
-type CanvasView = { plot: PlotArea; visible: ChartViewport; full: ChartViewport; hoveredX?: number | null };
+type PlotInsets = { left: number; right: number; top: number; bottom: number };
+type CanvasView = { plot: PlotArea; canvasWidth: number; canvasHeight: number; visible: ChartViewport; full: ChartViewport; hoveredX?: number | null };
 type Drawing = (ctx: CanvasRenderingContext2D, view: CanvasView) => void;
 type ChartSelection = { start: (at: number) => void; move: (at: number) => void; finish: (at: number) => void; cancel: () => void };
 type Gesture = { kind: 'pan' | 'box' | 'selection'; id: number; start: ChartPoint; plot: PlotArea; visible: ChartViewport };
@@ -71,21 +72,24 @@ function ChartContextMenu({ point, actions, close }: { point: ChartPoint; action
   </div>, document.body);
 }
 
-function AnalysisCanvas({ label, draw, full, colorScale = false, extraRight = 0, minimumX = 0, drag, overlay, csv, resetKey, hoverReadout }: {
-  label: string; draw: Drawing; full: ChartViewport; colorScale?: boolean; extraRight?: number; minimumX?: number;
-  drag?: ChartSelection; overlay?: (visible: ChartViewport) => ReactNode; csv?: ChartCsvOutput; resetKey?: string; hoverReadout?: HoverReadout;
+function AnalysisCanvas({ label, draw, full, colorScale = false, extraRight = 0, minimumX = 0, clampToFull = false, drag, overlay, csv, resetKey, hoverReadout }: {
+  label: string; draw: Drawing; full: ChartViewport; colorScale?: boolean; extraRight?: number; minimumX?: number; clampToFull?: boolean;
+  drag?: ChartSelection; overlay?: (visible: ChartViewport, insets: PlotInsets) => ReactNode; csv?: ChartCsvOutput; resetKey?: string; hoverReadout?: HoverReadout;
 }) {
   const ref = useRef<HTMLCanvasElement>(null);
   const [manual, setManual] = useState<{ key: string | undefined; visible: ChartViewport; full: ChartViewport } | null>(null);
+  const [canvasSize, setCanvasSize] = useState({ width: 400, height: 240 });
+  const hasOverlay = useRef(Boolean(overlay));
+  hasOverlay.current = Boolean(overlay);
   const scopedManual = manual && manual.key === resetKey ? manual : null;
-  const visible = scopedManual ? reconcileChartViewport(scopedManual.visible, scopedManual.full, full, minimumX) : full;
+  const visible = scopedManual ? reconcileChartViewport(scopedManual.visible, scopedManual.full, full, minimumX, clampToFull) : full;
   const selection = useRef(drag);
   const gesture = useRef<Gesture | null>(null);
   const [hover, setHover] = useState<{ point: ChartPoint; plot: PlotArea } | null>(null);
   const hoverFraction = hover && chartPointFraction(hover.plot, hover.point);
   const hovered = hoverFraction && hoverReadout?.(chartValue(visible.x, hoverFraction.x), visible, chartValue(visible.y, hoverFraction.y));
   const hoveredX = hovered ? hovered.x : null;
-  const drawing = useRef({ draw, full, visible, colorScale, extraRight, minimumX, hoveredX });
+  const drawing = useRef({ draw, full, visible, colorScale, extraRight, minimumX, clampToFull, hoveredX });
   const hoverX = hover && hovered ? hover.plot.left + chartFraction(visible.x, hovered.x) * hover.plot.width : 0;
   const hoverY = hover && hovered ? hover.plot.bottom - chartFraction(visible.y, hovered.y) * hover.plot.height : 0;
   const [rubberBand, setRubberBand] = useState<{ start: ChartPoint; end: ChartPoint } | null>(null);
@@ -106,7 +110,10 @@ function AnalysisCanvas({ label, draw, full, colorScale = false, extraRight = 0,
     const canvas = ref.current;
     if (!canvas) return;
     const { width, height } = canvas.getBoundingClientRect();
-    if (width < 100 || height < 100) return;
+    if (width < 60 || height < 48) return;
+    if (hasOverlay.current) {
+      setCanvasSize(prev => (prev.width === width && prev.height === height ? prev : { width, height }));
+    }
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
     const scale = Math.min(window.devicePixelRatio || 1, 2);
@@ -119,7 +126,7 @@ function AnalysisCanvas({ label, draw, full, colorScale = false, extraRight = 0,
     const contents = drawing.current;
     const plot = plotArea(width, height, contents.colorScale, contents.extraRight);
     if (plot.width > 0 && plot.height > 0) {
-      contents.draw(ctx, { plot, visible: contents.visible, full: contents.full, hoveredX: contents.hoveredX });
+      contents.draw(ctx, { plot, canvasWidth: width, canvasHeight: height, visible: contents.visible, full: contents.full, hoveredX: contents.hoveredX });
     }
   }, []);
   const schedulePaint = useCallback(() => {
@@ -131,10 +138,12 @@ function AnalysisCanvas({ label, draw, full, colorScale = false, extraRight = 0,
   resetKeyRef.current = resetKey;
   const moveView = useCallback((next: ChartViewport | null) => {
     const current = drawing.current;
-    if (next && equalChartViewport(next, current.visible)) return;
+    const resolved = next && equalChartViewport(next, current.full) ? null : next;
+    if (!resolved && equalChartViewport(current.visible, current.full)) return;
+    if (resolved && equalChartViewport(resolved, current.visible)) return;
     setHover(null);
-    drawing.current = { ...current, visible: next ?? current.full };
-    setManual(next ? { key: resetKeyRef.current, visible: next, full: current.full } : null);
+    drawing.current = { ...current, visible: resolved ?? current.full };
+    setManual(resolved ? { key: resetKeyRef.current, visible: resolved, full: current.full } : null);
   }, []);
 
   useLayoutEffect(() => {
@@ -152,7 +161,7 @@ function AnalysisCanvas({ label, draw, full, colorScale = false, extraRight = 0,
     setHover(null);
   }, [resetKey]);
   useLayoutEffect(() => {
-    drawing.current = { draw, full, visible, colorScale, extraRight, minimumX, hoveredX };
+    drawing.current = { draw, full, visible, colorScale, extraRight, minimumX, clampToFull, hoveredX };
     if (scopedManual && visible !== scopedManual.visible) {
       setManual(equalChartViewport(visible, full) ? null : { key: resetKey, visible, full });
     }
@@ -161,7 +170,7 @@ function AnalysisCanvas({ label, draw, full, colorScale = false, extraRight = 0,
       animation.current = null;
     }
     paint();
-  }, [draw, full, visible, colorScale, extraRight, minimumX, hoveredX, scopedManual, resetKey, paint]);
+  }, [draw, full, visible, colorScale, extraRight, minimumX, clampToFull, hoveredX, scopedManual, resetKey, paint]);
   useLayoutEffect(() => {
     if (!drag && gesture.current?.kind === 'selection') {
       const id = gesture.current.id;
@@ -193,7 +202,7 @@ function AnalysisCanvas({ label, draw, full, colorScale = false, extraRight = 0,
       event.preventDefault();
       if (gesture.current) return;
       const scale = chartWheelScale(event.deltaY, event.deltaMode, plot.height);
-      if (scale !== 1) moveView(zoomChartViewport(current.visible, current.full, chartPointFraction(plot, point), scale, current.minimumX));
+      if (scale !== 1) moveView(zoomChartViewport(current.visible, current.full, chartPointFraction(plot, point), scale, current.minimumX, current.clampToFull));
     }
     canvas.addEventListener('wheel', wheel, { passive: false });
     const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(schedulePaint);
@@ -217,7 +226,7 @@ function AnalysisCanvas({ label, draw, full, colorScale = false, extraRight = 0,
   function pan(active: Gesture, point: ChartPoint) {
     const current = drawing.current;
     moveView(panChartViewport(active.visible, current.full, active.plot,
-      { x: point.x - active.start.x, y: point.y - active.start.y }, current.minimumX));
+      { x: point.x - active.start.x, y: point.y - active.start.y }, current.minimumX, current.clampToFull));
   }
 
   function clearGesture(event: PointerEvent<HTMLCanvasElement>, finished: boolean) {
@@ -231,7 +240,7 @@ function AnalysisCanvas({ label, draw, full, colorScale = false, extraRight = 0,
       setRubberBand(null);
       if (canCommit) {
         const current = drawing.current;
-        const boxed = boxChartViewport(active.visible, current.full, active.plot, active.start, end, current.minimumX);
+        const boxed = boxChartViewport(active.visible, current.full, active.plot, active.start, end, current.minimumX, current.clampToFull);
         if (boxed) moveView(boxed);
       }
     } else if (active.kind === 'pan') {
@@ -347,10 +356,11 @@ function AnalysisCanvas({ label, draw, full, colorScale = false, extraRight = 0,
         if (event.key !== 'ContextMenu' && !(event.key === 'F10' && event.shiftKey)) return;
         event.preventDefault();
         const bounds = event.currentTarget.getBoundingClientRect();
+        const insets = plotInsets(bounds.width, bounds.height, colorScale, extraRight);
         setHover(null);
-        setMenu({ x: bounds.left + plotInset.left, y: bounds.top + plotInset.top });
+        setMenu({ x: bounds.left + insets.left, y: bounds.top + insets.top });
       }} />
-    {overlay?.(visible)}
+    {overlay?.(visible, plotInsets(canvasSize.width, canvasSize.height, colorScale, extraRight))}
     {hover && hovered && <div className="analysis-hover">
       <div className="analysis-hover-crosshair" style={{ left: hoverX, top: hover.plot.top, height: hover.plot.height }} />
       {hoverY >= hover.plot.top && hoverY <= hover.plot.bottom && <div className="analysis-hover-dot" style={{ left: hoverX, top: hoverY }} />}
@@ -393,12 +403,29 @@ function paddedExtent(min: number, max: number): Span {
 
 const plotInset = { left: 45, top: 9, bottom: 40 };
 const colorScaleInset = 48;
-const currentScaleInset = 56;
+const compactColorScaleInset = 42;
+const currentScaleInset = 68;
+const compactCurrentScaleInset = 46;
+
+function colorScaleWidth(width: number) {
+  return width < 280 ? compactColorScaleInset : colorScaleInset;
+}
+
+function plotInsets(width: number, height: number, colorScale: boolean, extraRight = 0): PlotInsets {
+  const compactHeight = height < 180;
+  const compactWidth = colorScale && width < 320;
+  const left = colorScale && (compactHeight || compactWidth) ? 34 : plotInset.left;
+  const top = compactHeight ? 6 : plotInset.top;
+  const bottom = compactHeight ? 22 : plotInset.bottom;
+  const colorInset = colorScale ? colorScaleWidth(width) : 12;
+  const rightExtra = extraRight > 0 && compactWidth ? compactCurrentScaleInset : extraRight;
+  return { left, right: colorInset + rightExtra, top, bottom };
+}
 
 function plotArea(width: number, height: number, colorScale: boolean, extraRight = 0): PlotArea {
-  const { left, top } = plotInset;
-  const right = width - (colorScale ? colorScaleInset : 12) - extraRight;
-  const bottom = height - plotInset.bottom;
+  const { left, right: rightInset, top, bottom: bottomInset } = plotInsets(width, height, colorScale, extraRight);
+  const right = width - rightInset;
+  const bottom = height - bottomInset;
   return { left, right, top, bottom, width: right - left, height: bottom - top };
 }
 
@@ -421,7 +448,7 @@ function forEachVerticalTick(values: readonly number[], positionOf: (value: numb
   }
 }
 
-function drawAxes(ctx: CanvasRenderingContext2D, plot: PlotArea, x: Axis, y: Axis, grid: boolean) {
+function drawAxes(ctx: CanvasRenderingContext2D, plot: PlotArea, x: Axis, y: Axis, grid: boolean, canvasHeight?: number) {
   const xTarget = Math.max(2, Math.min(7, Math.floor(plot.width / 58)));
   const xScale = x.scale ?? 1;
   const xTicks = x.log ? logTicks(x.span.min, x.span.max, xTarget)
@@ -481,9 +508,11 @@ function drawAxes(ctx: CanvasRenderingContext2D, plot: PlotArea, x: Axis, y: Axi
   });
   ctx.stroke();
 
-  ctx.textAlign = 'center';
-  ctx.textBaseline = 'top';
-  ctx.fillText(x.label, plot.left + plot.width / 2, plot.bottom + 20);
+  if (canvasHeight === undefined || canvasHeight - plot.bottom >= 30) {
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'top';
+    ctx.fillText(x.label, plot.left + plot.width / 2, plot.bottom + 20);
+  }
   if (plot.height >= 160 && plot.left - 9 - maxTickWidth >= 10) {
     ctx.save();
     ctx.translate(8, plot.top + plot.height / 2);
@@ -981,7 +1010,9 @@ type HeatmapSelection = {
 type CurrentOverlay = { unit: CurrentTrace['unit']; points: readonly CurrentPoint[] };
 const currentTraceColor = '#ffaf45';
 
-function drawCurrentOverlay(ctx: CanvasRenderingContext2D, plot: PlotArea, time: Span, trace: CurrentOverlay, timeScale: number) {
+function drawCurrentOverlay(
+  ctx: CanvasRenderingContext2D, plot: PlotArea, time: Span, trace: CurrentOverlay, timeScale: number, gutterWidth = currentScaleInset,
+) {
   const values = trace.points.map(point => point.value);
   const magnitude = values.reduce<number>((largest, value) => Math.max(largest, Math.abs(value ?? 0)), 0) || 1;
   const scaled = values.map(value => value === null ? null : value / magnitude);
@@ -1010,6 +1041,8 @@ function drawCurrentOverlay(ctx: CanvasRenderingContext2D, plot: PlotArea, time:
   ctx.strokeStyle = currentTraceColor; ctx.lineWidth = 0.9; ctx.stroke();
   ctx.restore();
 
+  const showTitle = gutterWidth >= 60 && plot.height >= 96;
+  const tickMaxWidth = showTitle ? 28 : Math.max(18, gutterWidth - 22);
   ctx.save();
   ctx.strokeStyle = '#8a4a0e'; ctx.fillStyle = '#8a4a0e'; ctx.lineWidth = 1;
   ctx.font = '10px system-ui, sans-serif'; ctx.textAlign = 'left'; ctx.textBaseline = 'middle';
@@ -1018,12 +1051,14 @@ function drawCurrentOverlay(ctx: CanvasRenderingContext2D, plot: PlotArea, time:
   const { values: ticks, step } = linearTicks(current.min * magnitude, current.max * magnitude, target);
   forEachVerticalTick(ticks, value => yAt(value / magnitude), (value, y) => {
     ctx.moveTo(plot.right, y); ctx.lineTo(plot.right + 3, y);
-    ctx.fillText(formatTickLabel(value, step), plot.right + 5, y, 31);
+    ctx.fillText(formatTickLabel(value, step), plot.right + 5, y, tickMaxWidth);
   });
   ctx.stroke();
-  ctx.translate(plot.right + 43, plot.top + plot.height / 2);
-  ctx.rotate(-Math.PI / 2); ctx.textAlign = 'center';
-  ctx.fillText(currentAxisLabel(trace.unit), 0, 0);
+  if (showTitle) {
+    ctx.translate(plot.right + 41, plot.top + plot.height / 2);
+    ctx.rotate(-Math.PI / 2); ctx.textAlign = 'center';
+    ctx.fillText(currentAxisLabel(trace.unit), 0, 0);
+  }
   ctx.restore();
 }
 
@@ -1170,7 +1205,7 @@ export function AnalysisHeatmap({ times, frequencies, levels = emptyLevels, quan
       text: `${Number(time.toPrecision(6))} s · ${Number(frequency.toPrecision(6))} Hz · ${Number(quantizedDb(quantized, level).toFixed(1))} ${levelUnit}`,
       region: '时频幅值' };
   } : undefined;
-  const draw: Drawing = useCallback((ctx, { plot, visible }) => {
+  const draw: Drawing = useCallback((ctx, { plot, canvasWidth, canvasHeight, visible }) => {
     ctx.fillStyle = '#f0f6f7';
     ctx.fillRect(plot.left, plot.top, plot.width, plot.height);
     if (raster) {
@@ -1217,13 +1252,21 @@ export function AnalysisHeatmap({ times, frequencies, levels = emptyLevels, quan
       }
       ctx.restore();
     }
-    drawAxes(ctx, plot, { span: visible.x, label: '时间 (s)', scale: timeScale }, { span: visible.y, label: '频率 (Hz)' }, false);
-    if (overlay) drawCurrentOverlay(ctx, plot, visible.x, overlay, timeScale);
-    const colorX = plot.right + extraRight;
+    drawAxes(ctx, plot, { span: visible.x, label: '时间 (s)', scale: timeScale }, { span: visible.y, label: '频率 (Hz)' }, false, canvasHeight);
+    const colorInset = colorScaleWidth(canvasWidth);
+    const colorX = canvasWidth - colorInset;
+    if (overlay) drawCurrentOverlay(ctx, plot, visible.x, overlay, timeScale, colorX - plot.right);
+    const compactScale = colorInset < colorScaleInset;
+    const barLeft = colorX + (compactScale ? 5 : 7);
+    const barWidth = compactScale ? 6 : 7;
+    const tickStart = barLeft + barWidth;
+    const tickEnd = tickStart + 3;
+    const labelStart = tickEnd + 2;
+    const labelMaxWidth = Math.max(16, colorInset - (labelStart - colorX) - 1);
     const bar = ctx.createLinearGradient(0, plot.bottom, 0, plot.top);
     heatColors.forEach((color, index) => bar.addColorStop(index / (heatColors.length - 1), `rgb(${color.join(' ')})`));
     ctx.fillStyle = bar;
-    ctx.fillRect(colorX + 7, plot.top, 7, plot.height);
+    ctx.fillRect(barLeft, plot.top, barWidth, plot.height);
     ctx.fillStyle = labelColor;
     ctx.textAlign = 'left';
     ctx.textBaseline = 'middle';
@@ -1239,26 +1282,29 @@ export function AnalysisHeatmap({ times, frequencies, levels = emptyLevels, quan
     ctx.beginPath();
     forEachVerticalTick(ticks, yAt, (level, y) => {
       const fixedEndpoint = colorScaleDb && (level === levelSpan.min || level === levelSpan.max);
-      ctx.moveTo(colorX + 14, y); ctx.lineTo(colorX + 17, y);
-      ctx.fillText(fixedEndpoint ? String(level) : formatTickLabel(level, step), colorX + 19, y, 28);
+      ctx.moveTo(tickStart, y); ctx.lineTo(tickEnd, y);
+      ctx.fillText(fixedEndpoint ? String(level) : formatTickLabel(level, step), labelStart, y, labelMaxWidth);
     });
     ctx.stroke();
-  }, [raster, rows, cols, quantized, paletteIndices, levels, colorScaleDb, xBins, yBins, levelSpan, timeScale, extraRight, overlay]);
+  }, [raster, rows, cols, quantized, paletteIndices, levels, colorScaleDb, xBins, yBins, levelSpan, timeScale, overlay]);
   const chartLabel = `${label}，横轴时间 (s)，纵轴频率 (Hz)，颜色表示${levelUnit}${overlay ? `，右轴${currentAxisLabel(overlay.unit)}` : ''}`;
   const identity = JSON.stringify([viewportKey, label, levelUnit, frameCount, timeScale]);
+  const showLatestReading = Boolean(latestReading && latestReading.value !== null);
   return <figure className="analysis-figure" aria-label={overlay ? '电流趋势' : undefined}>
-    <AnalysisCanvas resetKey={identity} label={chartLabel} draw={draw} full={full} colorScale extraRight={extraRight} hoverReadout={hoverReadout}
-      minimumX={frameCount === null ? 0 : 1} drag={drag} overlay={selection && selected ? visible =>
-        <div className="analysis-heatmap-overlay" style={{ ...plotInset, right: colorScaleInset + extraRight }} aria-hidden="true">
+    <AnalysisCanvas resetKey={identity} label={chartLabel} draw={draw} full={full} colorScale extraRight={extraRight} clampToFull hoverReadout={hoverReadout}
+      minimumX={frameCount === null ? 0 : 1} drag={drag} overlay={selection && selected ? (visible, insets) =>
+        <div className="analysis-heatmap-overlay" style={insets} aria-hidden="true">
           {(selection.analyzed.startFrame !== selected.startFrame || selection.analyzed.endFrame !== selected.endFrame) &&
             <HeatmapRange range={selection.analyzed} visible={visible.x} analyzed />}
           <HeatmapRange range={selected} visible={visible.x} />
         </div> : undefined} />
-    <figcaption className="analysis-scale">幅值 {levelUnit}{caption && <> · {caption}</>}
-      {latestReading && latestReading.value !== null && <> · <span aria-label="最近电流读数">
-        最近电流 {Number(latestReading.value.toPrecision(8))}{current?.unit && ` ${current.unit}`}
-        {` · ${Number(latestReading.time.toPrecision(8))} s（时频窗口外）`}
-      </span></>}
-    </figcaption>
+    {(caption || showLatestReading) && <figcaption className="analysis-scale">
+      {caption}
+      {caption && showLatestReading && ' · '}
+      {showLatestReading && <span aria-label="最近电流读数">
+        最近电流 {Number(latestReading!.value!.toPrecision(8))}{current?.unit && ` ${current.unit}`}
+        {` · ${Number(latestReading!.time.toPrecision(8))} s（时频窗口外）`}
+      </span>}
+    </figcaption>}
   </figure>;
 }

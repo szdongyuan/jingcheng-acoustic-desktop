@@ -382,7 +382,7 @@ test('chart viewport supports anchored wheel, middle pan, box reset and changes 
   });
 });
 
-test('zoomed heatmap keeps current axis and the distinct exact frame brushes', async () => {
+test('zoomed heatmap keeps current axis, clamps zoom-out/pan to full STFT bounds without empty margins, and keeps exact frame brushes', async () => {
   await withMountedChart(async ({ canvas, render, labels, xLabels, document, dispatch, resize }) => {
     const selections = [];
     const settings = { times: [1, 3, 6, 9], frequencies: [0, 50], levels: [[1, 2, 3, 4], [4, 3, 2, 1]], levelUnit: 'dB',
@@ -390,27 +390,39 @@ test('zoomed heatmap keeps current axis and the distinct exact frame brushes', a
       selection: { frameCount: 1000, sampleRate: 100, selected: { startFrame: 200, endFrame: 400 }, analyzed: { startFrame: 100, endFrame: 500 },
         onSelect: range => selections.push(range) } };
     await render('AnalysisHeatmap', settings);
+    assert.equal(document.querySelector('figcaption.analysis-scale'), null, 'STFT omits redundant bottom 幅值 dB caption when no status/outlying reading exists');
     assert.ok(labels.includes('电流 (A)'));
-    await dispatch(canvas(), 'wheel', { clientX: 296, clientY: 100, deltaY: -120 });
+    const initialFullTicks = [...xLabels];
+    assert.deepEqual(initialFullTicks, ['0', '5', '10']);
+    // Zooming out from full STFT view stays clamped at full [0..10s] without adding blank whitespace margins.
+    await dispatch(canvas(), 'wheel', { clientX: 160, clientY: 100, deltaY: 360 });
+    assert.deepEqual(xLabels, initialFullTicks);
+    // width=400, colorScaleInset=48, currentScaleInset=68 -> plot.left=45, plot.right=284, plot.width=239
+    await dispatch(canvas(), 'wheel', { clientX: 284, clientY: 100, deltaY: -120 });
     assert.deepEqual(xLabels, ['2', '4', '6', '8', '10']);
     assert.ok(labels.includes('电流 (A)'));
     assert.ok(Math.abs(parseFloat(document.querySelector('.analysis-heatmap-selected').style.left) - 50 / 850 * 100) < 0.001);
 
     await dispatch(canvas(), 'pointerdown', { shiftKey: true, clientX: 95, clientY: 40 });
-    await dispatch(canvas(), 'pointermove', { shiftKey: true, clientX: 296, clientY: 170 });
-    await dispatch(canvas(), 'pointerup', { shiftKey: true, clientX: 296, clientY: 170 });
+    await dispatch(canvas(), 'pointermove', { shiftKey: true, clientX: 284, clientY: 170 });
+    await dispatch(canvas(), 'pointerup', { shiftKey: true, clientX: 284, clientY: 170 });
     assert.deepEqual(selections, []);
     assert.equal(document.querySelector('.analysis-heatmap-selected').style.left, '0%');
-    const zoomedStart = 150 + 850 * (95 - 45) / 251;
+    const zoomedStart = 150 + 850 * (95 - 45) / 239;
     await dispatch(canvas(), 'pointerdown', { clientX: 170, clientY: 100 });
     await dispatch(canvas(), 'pointermove', { clientX: 340, clientY: 100 });
     await dispatch(canvas(), 'pointerup', { clientX: 340, clientY: 100 });
-    assert.deepEqual(selections, [{ startFrame: Math.round(zoomedStart + (1000 - zoomedStart) * (170 - 45) / 251), endFrame: 1000 }]);
+    assert.deepEqual(selections, [{ startFrame: Math.round(zoomedStart + (1000 - zoomedStart) * (170 - 45) / 239), endFrame: 1000 }]);
 
     await dispatch(canvas(), 'pointerdown', { clientX: 170, clientY: 100 });
     resize(420);
     await dispatch(canvas(), 'pointerup', { clientX: 290, clientY: 100 });
     assert.equal(selections.length, 1);
+
+    // Zooming all the way back out restores exact [0..10s] bounds without surrounding whitespace.
+    await dispatch(canvas(), 'wheel', { clientX: 160, clientY: 100, deltaY: 360 });
+    await dispatch(canvas(), 'wheel', { clientX: 160, clientY: 100, deltaY: 360 });
+    assert.deepEqual(xLabels, initialFullTicks);
   });
 });
 

@@ -6207,7 +6207,7 @@ test('live current trace uses the STFT time axis, a second scale and explicit ga
     overlay.getContext = () => context;
     window.dispatchEvent(new window.Event('resize'));
     assert.deepEqual(strokes[0].map(([kind, x]) => [kind, x]), [
-      ['move', 45], ['line', 103.5], ['move', 220.5], ['line', 279], ['move', 396],
+      ['move', 45], ['line', 101.5], ['move', 214.5], ['line', 271], ['move', 384],
     ]);
     assert.ok(text.includes('电流 (mA)'));
     assert.ok(text.includes('3'));

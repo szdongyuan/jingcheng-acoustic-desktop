@@ -208,7 +208,11 @@ function AnalysisCard({ title, children, action, panel, laneLabel, emptyLabel = 
   return <>
     {floating && <div className="chart-card-placeholder" style={{ ...position, minHeight: floating.slotHeight }} aria-hidden="true" />}
     <section ref={cardRef} className="panel legacy-card analysis-card" data-floating={floating ? 'true' : undefined}
-      style={rect ? { ...rect, paddingInline: Math.min(12, rect.width / 2), paddingBlock: Math.min(10, rect.height / 2) } : position}
+      style={rect ? {
+        ...rect,
+        paddingInline: Math.round(Math.min(10, Math.max(6, rect.width * 0.035))),
+        paddingBlock: Math.round(Math.min(8, Math.max(5, rect.height * 0.035))),
+      } : position}
       data-dashboard-panel={panel?.id} data-dashboard-type={panel?.type}>
       <div className="panel-heading analysis-card-heading">
         <div className="analysis-card-title-group">
