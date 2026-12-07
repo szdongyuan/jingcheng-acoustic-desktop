@@ -292,6 +292,8 @@ enum Accumulator {
         filter: Conditioner,
         square_sum: f64,
         compensation: f64,
+        raw_active_first: Option<f32>,
+        raw_active_varied: bool,
     },
 }
 
@@ -326,6 +328,8 @@ impl Accumulator {
                 filter,
                 square_sum,
                 compensation,
+                raw_active_first,
+                raw_active_varied,
             } => {
                 let hpf = highpass.process_sample(raw);
                 let volts = f64::from(hpf);
@@ -334,6 +338,9 @@ impl Accumulator {
                     Conditioner::Level(weighting) => weighting.push(volts),
                 };
                 if active_count.is_some() {
+                    if !*raw_active_varied {
+                        *raw_active_varied = raw != *raw_active_first.get_or_insert(raw);
+                    }
                     let increment = sample * sample - *compensation;
                     let next = *square_sum + increment;
                     *compensation = (next - *square_sum) - increment;
@@ -426,6 +433,8 @@ impl Window {
                 filter,
                 square_sum: 0.0,
                 compensation: 0.0,
+                raw_active_first: None,
+                raw_active_varied: false,
             }
         };
         let rate = u64::from(sample_rate);
@@ -517,6 +526,9 @@ impl Window {
     ) -> Result<(), MeasureError> {
         // Capture rounds the sample to f32 volts, so compare at the same precision.
         let rail = f64::from(clip_threshold_v as f32);
+        if !rail.is_finite() || rail <= 0.0 {
+            return Err(MeasureError::Capture("校准满刻度阈值无效".into()));
+        }
         self.push_samples(sample_start, data, -rail, rail, on_hpf)
     }
 
@@ -593,8 +605,14 @@ impl Window {
         {
             return Err(MeasureError::Capture("校准录音未收到完整帧范围".into()));
         }
+        // Ringing from the settling prefix can contribute energy even when
+        // the raw input is constant throughout the active window.
+        let conditioned_dc = matches!(
+            self.accumulator,
+            Accumulator::Conditioned { raw_active_varied: false, .. }
+        );
         let rms = self.rms();
-        if !rms.is_finite() || rms <= 0.0 {
+        if conditioned_dc || !rms.is_finite() || rms <= 0.0 {
             return Err(MeasureError::Signal(
                 "校准窗内无有效交流信号，请检查校准声源".into(),
             ));
@@ -773,6 +791,45 @@ mod tests {
     }
 
     #[test]
+    fn conditioned_window_rejects_dc_active_samples_despite_settling_ringing() {
+        let rate = 48_000;
+        let mut settling = vec![0.0; rate as usize];
+        settling[47_520..].fill(0.25); // Step at 0.990 s, before the active window.
+        let active_block = vec![0.25; rate as usize];
+        for mode in [
+            ConditioningMode::CalibrationTone { center_hz: 1000.0 },
+            ConditioningMode::TestLevel {
+                weighting: CalibrationWeighting::Z,
+            },
+        ] {
+            let mut window = Window::mono_conditioned(rate, 2, mode).unwrap();
+            window.push_volts(0, &settling, 1.0).unwrap();
+            for offset in [u64::from(rate), 2 * u64::from(rate)] {
+                window.push_volts(offset, &active_block, 1.0).unwrap();
+            }
+            assert_eq!(
+                window.finish(Reference::Db94),
+                Err(MeasureError::Signal("校准窗内无有效交流信号，请检查校准声源".into())),
+                "{mode:?}",
+            );
+        }
+    }
+
+    #[test]
+    fn conditioned_window_accepts_raw_variation_between_active_blocks() {
+        let mode = ConditioningMode::TestLevel {
+            weighting: CalibrationWeighting::Z,
+        };
+        let mut window = Window::mono_conditioned(4000, 2, mode).unwrap();
+        window.push_volts(0, &[0.0; 8000], 1.0).unwrap();
+        window.push_volts(8000, &[0.25; 4000], 1.0).unwrap();
+        let live = window.live_rms().unwrap();
+        let measured = window.finish(Reference::Db94).unwrap();
+        assert!(live > 0.0);
+        assert_eq!(measured.rms.to_bits(), live.to_bits());
+    }
+
+    #[test]
     fn conditioned_window_validates_raw_signal_before_filters() {
         let rate = 4000;
         let mode = ConditioningMode::CalibrationTone { center_hz: 1000.0 };
@@ -834,6 +891,27 @@ mod tests {
                 Err(MeasureError::Capture(_))
             ));
         }
+    }
+
+    #[test]
+    fn voltage_push_rejects_invalid_rounded_rails_before_consuming_samples() {
+        let mode = ConditioningMode::CalibrationTone { center_hz: 1000.0 };
+        let mut window = Window::mono_conditioned(4000, 2, mode).unwrap();
+        window.push_volts(0, &[0.25], 1.0).unwrap();
+        let expected = Err(MeasureError::Capture("校准满刻度阈值无效".into()));
+        for rail in [f64::NAN, 0.0, -1.0, f64::INFINITY, f64::MAX, f64::MIN_POSITIVE] {
+            let mut emitted = 0;
+            let result = window.push_volts_with_hpf(1, &[0.125], rail, |_, _| emitted += 1);
+            assert_eq!(result, expected, "rail {rail:?}");
+            assert_eq!(emitted, 0);
+            assert_eq!(window.progress(Phase::Capturing).received_frames, 1);
+            assert_eq!(
+                window.push_volts(1, &[0.125], rail), expected, "rail {rail:?}"
+            );
+            assert_eq!(window.progress(Phase::Capturing).received_frames, 1);
+        }
+        window.push_volts(1, &[0.125], 1.0).unwrap();
+        assert_eq!(window.progress(Phase::Capturing).received_frames, 2);
     }
 
     #[test]
