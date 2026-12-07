@@ -3380,7 +3380,7 @@ function inputConfigFixture(operations, onList) {
 
 const originalInput = {
   hardware_id: '23', selected_channels: [2, 0], vibration_view_channel_index: 2, monitor_channel_index: 0, monitor_gain_db: 0,
-  capture_highpass_20hz_enabled: true,
+  capture_highpass_20hz_enabled: true, capture_highpass_cutoff_hz: 20,
 };
 const alternateInputId = '9007199254740993';
 
@@ -3405,35 +3405,46 @@ async function changeInputSelect(dialog, window, name, value) {
   await React.act(async () => { select.value = value; select.dispatchEvent(new window.Event('change', { bubbles: true })); });
 }
 
-const captureHighpassLabel = '启动音频通道20Hz高通滤波';
+const captureHighpassLabel = '启用音频通道高通滤波';
+const captureHighpassCutoffLabel = '高通截止频率（Hz）';
 
 function assertCaptureHighpassControl(scope, vibrationOptions) {
-  const label = inputControl(scope, '监听增益（dB）').closest('label').nextElementSibling;
+  const row = inputControl(scope, '监听增益（dB）').closest('label').nextElementSibling;
+  assert.ok(row?.matches('.config-input-grid'));
+  const [label, cutoffLabel] = [...row.querySelectorAll('label')];
   assert.equal(label?.textContent, captureHighpassLabel);
   assert.ok(label.matches('label.checkbox-label'));
   const checkbox = label.querySelector('input[type="checkbox"]');
   assert.ok(checkbox);
   assert.deepEqual([...label.children], [checkbox]);
-  assert.doesNotMatch(scope.textContent.replace(captureHighpassLabel, ''), /20\s*Hz|高通滤波/i);
+  assert.equal(cutoffLabel?.firstChild?.textContent, captureHighpassCutoffLabel);
+  const cutoffInput = cutoffLabel.querySelector('input[type="number"]');
+  assert.ok(cutoffInput);
+  assert.equal(cutoffInput.min, '5');
+  assert.equal(cutoffInput.max, '2000');
   assert.equal(scope.querySelector('.hpf-hint, .status-pill'), null);
   assert.deepEqual([...inputControl(scope, '振动视图通道').options].map(option => option.textContent), vibrationOptions);
   return checkbox;
 }
 
-test('capture high-pass status defaults to ON when omitted and round-trips booleans', async () => {
+test('capture high-pass status defaults to ON and 20 Hz when omitted and round-trips booleans and cutoffs', async () => {
   const { readInputStatus } = await server.ssrLoadModule('/src/ConfigInputDialog.tsx');
-  const { capture_highpass_20hz_enabled, ...legacyCurrent } = originalInput;
+  const { capture_highpass_20hz_enabled, capture_highpass_cutoff_hz, ...legacyCurrent } = originalInput;
   const read = current => readInputStatus(inputConfigStatus({ current }), '7', false);
   assert.equal(read(legacyCurrent)?.current.capture_highpass_20hz_enabled, true);
+  assert.equal(read(legacyCurrent)?.current.capture_highpass_cutoff_hz, 20);
   for (const enabled of [false, true]) {
     assert.equal(read({ ...legacyCurrent, capture_highpass_20hz_enabled: enabled })?.current.capture_highpass_20hz_enabled, enabled);
+  }
+  for (const cutoff of [5, 20, 120.5, 2000]) {
+    assert.equal(read({ ...legacyCurrent, capture_highpass_cutoff_hz: cutoff })?.current.capture_highpass_cutoff_hz, cutoff);
   }
 });
 
 test('capture high-pass status rejects an explicitly undefined key', async () => {
   const { readInputStatus } = await server.ssrLoadModule('/src/ConfigInputDialog.tsx');
-  const current = { ...originalInput, capture_highpass_20hz_enabled: undefined };
-  assert.equal(readInputStatus(inputConfigStatus({ current }), '7', false), null);
+  assert.equal(readInputStatus(inputConfigStatus({ current: { ...originalInput, capture_highpass_20hz_enabled: undefined } }), '7', false), null);
+  assert.equal(readInputStatus(inputConfigStatus({ current: { ...originalInput, capture_highpass_cutoff_hz: undefined } }), '7', false), null);
 });
 
 test('capture high-pass status rejects malformed explicit values', async () => {
@@ -3442,26 +3453,37 @@ test('capture high-pass status rejects malformed explicit values', async () => {
     const current = { ...originalInput, capture_highpass_20hz_enabled: value };
     assert.equal(readInputStatus(inputConfigStatus({ current }), '7', false), null);
   }
+  for (const cutoff of [null, '20', 0, 4.99, 2000.01, Number.NaN, Number.POSITIVE_INFINITY]) {
+    const current = { ...originalInput, capture_highpass_cutoff_hz: cutoff };
+    assert.equal(readInputStatus(inputConfigStatus({ current }), '7', false), null);
+  }
 });
 
-test('capture high-pass bypass requires a toggle and identical parsed input settings without golden clearance', async () => {
+test('capture high-pass bypass requires a toggle or cutoff change and identical parsed input settings without golden clearance', async () => {
   const { readInputStatus, inputDraftFrom, prepareConfigInputEdit } = await server.ssrLoadModule('/src/ConfigInputDialog.tsx');
   const status = inputConfigStatus();
   status.devices[0].incompatible_golden = 1;
   const snapshot = readInputStatus(status, '7', false);
   const draft = inputDraftFrom(snapshot.current, false);
   const toggled = { ...draft, capture_highpass_20hz_enabled: false, monitor_gain_db: '0.00' };
+  const retuned = { ...draft, capture_highpass_cutoff_hz: '120', monitor_gain_db: '0.00' };
   const prepare = edit => prepareConfigInputEdit(snapshot, edit, false);
   assert.equal(prepare(toggled)?.input.clear_incompatible_golden, false);
+  assert.equal(prepare(retuned)?.input.clear_incompatible_golden, false);
+  assert.equal(prepare(retuned)?.input.capture_highpass_cutoff_hz, 120);
+  for (const badCutoff of ['', '4', '2001']) {
+    assert.equal(prepare({ ...draft, capture_highpass_cutoff_hz: badCutoff }), null);
+  }
   assert.equal(prepare(draft), null, 'a no-op does not bypass golden confirmation');
   for (const change of [{ monitor_gain_db: '-3' }, { monitor_channel_index: null }, { vibration_view_channel_index: null }]) {
     assert.equal(prepare({ ...toggled, ...change }), null, `must confirm golden clearance for ${JSON.stringify(change)}`);
+    assert.equal(prepare({ ...retuned, ...change }), null, `must confirm golden clearance for ${JSON.stringify(change)}`);
   }
   assert.equal(prepare({ ...toggled, clear_incompatible_golden: true })?.input.clear_incompatible_golden, true);
 });
 
-test('legacy capture high-pass saves OFF and ON with unchanged channels after the catalog shrinks from four to two', async () => {
-  const { capture_highpass_20hz_enabled, ...legacyCurrent } = originalInput;
+test('legacy capture high-pass saves OFF, ON, and custom cutoff with unchanged channels after the catalog shrinks from four to two', async () => {
+  const { capture_highpass_20hz_enabled, capture_highpass_cutoff_hz, ...legacyCurrent } = originalInput;
   const current = { ...legacyCurrent, selected_channels: [3, 0], vibration_view_channel_index: 3, monitor_channel_index: 3 };
   const [device, alternate] = inputConfigStatus().devices;
   const devices = [{ ...device, channel_count: 2, channels: device.channels.slice(0, 2) }, alternate];
@@ -3474,7 +3496,7 @@ test('legacy capture high-pass saves OFF and ON with unchanged channels after th
     saved = params.input;
     return { ok: true, value: { config_id: '7', changed: true, warnings: [] } };
   });
-  await withMountedPage(inputConfigPage(), backend, async (document, _window, root) => {
+  await withMountedPage(inputConfigPage(), backend, async (document, window, root) => {
     const click = (scope, name) => React.act(async () => goldenButton(scope, name).click());
     const open = async () => {
       await click(document, '录音输入');
@@ -3482,11 +3504,15 @@ test('legacy capture high-pass saves OFF and ON with unchanged channels after th
     };
     let dialog = await open();
     let checkbox = assertCaptureHighpassControl(dialog, ['未指定', '通道 4', '通道 1']);
+    let cutoffField = inputControl(dialog, captureHighpassCutoffLabel);
     assert.equal(checkbox.checked, true);
     assert.equal(checkbox.disabled, false);
+    assert.equal(cutoffField.value, '20');
+    assert.equal(cutoffField.disabled, false);
     assert.equal(goldenButton(dialog, '保存').disabled, true);
     await React.act(async () => checkbox.click());
     assert.equal(checkbox.checked, false);
+    assert.equal(cutoffField.disabled, true);
     await click(dialog, '交换通道顺序');
     assert.equal(goldenButton(dialog, '保存').disabled, true, 'a real input edit still validates the stale channels');
     await click(dialog, '交换通道顺序');
@@ -3495,7 +3521,9 @@ test('legacy capture high-pass saves OFF and ON with unchanged channels after th
 
     dialog = await open();
     checkbox = inputControl(dialog, captureHighpassLabel);
+    cutoffField = inputControl(dialog, captureHighpassCutoffLabel);
     assert.equal(checkbox.checked, false);
+    assert.equal(cutoffField.disabled, true);
     await React.act(async () => root.render(inputConfigPage({ phase: 'idle', resources_busy: true })));
     assert.equal(checkbox.disabled, true);
     await React.act(async () => checkbox.click());
@@ -3504,11 +3532,17 @@ test('legacy capture high-pass saves OFF and ON with unchanged channels after th
     assert.equal(checkbox.disabled, false);
     await React.act(async () => checkbox.click());
     assert.equal(checkbox.checked, true);
+    assert.equal(cutoffField.disabled, false);
+    await React.act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
+      setter.call(cutoffField, '100'); cutoffField.dispatchEvent(new window.Event('input', { bubbles: true }));
+    });
     await click(dialog, '保存');
 
-    assert.deepEqual(writes, [false, true].map((enabled, index) => ({ config_id: '7', revision: `rev-${index}`, input: {
-      ...current, capture_highpass_20hz_enabled: enabled, clear_incompatible_golden: false,
-    } })));
+    assert.deepEqual(writes, [
+      { config_id: '7', revision: 'rev-0', input: { ...current, capture_highpass_20hz_enabled: false, capture_highpass_cutoff_hz: 20, clear_incompatible_golden: false } },
+      { config_id: '7', revision: 'rev-1', input: { ...current, capture_highpass_20hz_enabled: true, capture_highpass_cutoff_hz: 100, clear_incompatible_golden: false } },
+    ]);
     assert.equal(document.querySelector('.config-input-modal'), null);
   });
 });
@@ -3612,7 +3646,7 @@ test('recording input saves physical channel order, preserves the follow-first m
     await React.act(async () => { goldenButton(dialog, '保存').click(); });
     const expected = { config_id: '7', revision: 'input-rev-1', input: {
       hardware_id: alternateInputId, selected_channels: [0, 1], vibration_view_channel_index: 1,
-      monitor_channel_index: null, monitor_gain_db: -5.5, capture_highpass_20hz_enabled: true, clear_incompatible_golden: true,
+      monitor_channel_index: null, monitor_gain_db: -5.5, capture_highpass_20hz_enabled: true, capture_highpass_cutoff_hz: 20, clear_incompatible_golden: true,
     } };
     assert.deepEqual(writes, [expected, expected]);
     assert.equal(document.querySelector('[role=dialog]'), null);
@@ -3650,7 +3684,7 @@ test('recording input requires a fresh snapshot after a stale save and can expli
     assert.equal(writes[0].input.monitor_channel_index, 0);
     assert.deepEqual(writes[1], { config_id: '7', revision: 'input-rev-2', input: {
       hardware_id: null, selected_channels: [], vibration_view_channel_index: null,
-      monitor_channel_index: null, monitor_gain_db: -3, capture_highpass_20hz_enabled: true, clear_incompatible_golden: false,
+      monitor_channel_index: null, monitor_gain_db: -3, capture_highpass_20hz_enabled: true, capture_highpass_cutoff_hz: 20, clear_incompatible_golden: false,
     } });
     assert.equal(document.querySelector('[role=dialog]'), null);
   });
@@ -3780,7 +3814,7 @@ test('develop capture high-pass saves OFF and ON despite an existing incompatibl
     await click(save());
     assert.deepEqual(writes()[2], ['config.update_develop_global', { config_id: id, input: { revision: input.revision, input: {
       hardware_id: alternateInputId, expected_hardware_revision: '4', selected_channels: [0], vibration_view_channel_index: null,
-      monitor_channel_index: null, monitor_gain_db: 0, capture_highpass_20hz_enabled: false, clear_incompatible_golden: true,
+      monitor_channel_index: null, monitor_gain_db: 0, capture_highpass_20hz_enabled: false, capture_highpass_cutoff_hz: 20, clear_incompatible_golden: true,
     } } }]);
   });
 });
@@ -3825,7 +3859,7 @@ test('develop configuration saves timing, physical channel order, and exact PLC 
       timing: { config_name: '新版配置', expected: initial, timing: { record_seconds: '5', analysis_seconds: '2',
         analysis_window_offset_ms: 200, allow_incomplete_recording_analysis: false } },
       input: { revision: input.revision, input: { hardware_id: '23', expected_hardware_revision: '3', selected_channels: [0, 1],
-        vibration_view_channel_index: 1, monitor_channel_index: 0, monitor_gain_db: 0, capture_highpass_20hz_enabled: true,
+        vibration_view_channel_index: 1, monitor_channel_index: 0, monitor_gain_db: 0, capture_highpass_20hz_enabled: true, capture_highpass_cutoff_hz: 20,
         clear_incompatible_golden: false } },
       plc: { revision: plc.revision, plc_id: plc.profiles[1].plc_id },
     }]]);

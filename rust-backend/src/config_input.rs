@@ -7,7 +7,11 @@
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use jingchen_backend::{
     config_read, dashboard_layout,
-    legacy_config::{self, capture_highpass_20hz_enabled, CAPTURE_HIGHPASS_20HZ_COLUMN},
+    legacy_config::{
+        self, capture_highpass_20hz_enabled, capture_highpass_cutoff_hz,
+        valid_capture_highpass_cutoff_hz, CAPTURE_HIGHPASS_20HZ_COLUMN,
+        CAPTURE_HIGHPASS_CUTOFF_HZ_COLUMN, DEFAULT_CAPTURE_HIGHPASS_CUTOFF_HZ,
+    },
 };
 use rusqlite::{params, types::ValueRef, Connection, Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
@@ -51,6 +55,7 @@ struct Selection {
     monitor_channel_index: Option<u16>,
     monitor_gain_db: f64,
     pub capture_highpass_20hz_enabled: bool,
+    pub capture_highpass_cutoff_hz: f64,
 }
 
 #[derive(Debug, Serialize)]
@@ -87,10 +92,16 @@ pub(crate) struct InputEdit {
     clear_incompatible_golden: bool,
     #[serde(default = "default_true")]
     pub capture_highpass_20hz_enabled: bool,
+    #[serde(default = "default_highpass_cutoff_hz")]
+    pub capture_highpass_cutoff_hz: f64,
 }
 
 pub(crate) fn default_true() -> bool {
     true
+}
+
+pub(crate) fn default_highpass_cutoff_hz() -> f64 {
+    DEFAULT_CAPTURE_HIGHPASS_CUTOFF_HZ
 }
 
 /// Add the optional toggle when an edit or import requires an explicit value.
@@ -99,6 +110,13 @@ pub(crate) fn add_capture_highpass_column(tx: &Transaction<'_>) -> rusqlite::Res
     tx.execute_batch(&format!(
         "ALTER TABLE main.test_config_table ADD COLUMN
         {CAPTURE_HIGHPASS_20HZ_COLUMN} INTEGER NOT NULL DEFAULT 1"
+    ))
+}
+
+pub(crate) fn add_capture_highpass_cutoff_column(tx: &Transaction<'_>) -> rusqlite::Result<()> {
+    tx.execute_batch(&format!(
+        "ALTER TABLE main.test_config_table ADD COLUMN
+        {CAPTURE_HIGHPASS_CUTOFF_HZ_COLUMN} REAL NOT NULL DEFAULT 20.0"
     ))
 }
 
@@ -136,6 +154,9 @@ pub(crate) fn update(
     if !(-60.0..=35.0).contains(&edit.monitor_gain_db) {
         return Err(invalid("监听增益须为 -60 至 35 dB"));
     }
+    if !valid_capture_highpass_cutoff_hz(edit.capture_highpass_cutoff_hz) {
+        return Err(invalid("高通截止频率须为 5 至 2000 Hz"));
+    }
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(db_error)?;
@@ -148,9 +169,12 @@ pub(crate) fn update(
     }
     let config = &snapshot.raw["config"];
     let current = &snapshot.status.current;
-    let highpass_changed =
+    let enabled_changed =
         current.capture_highpass_20hz_enabled != edit.capture_highpass_20hz_enabled;
-    // A toggle alone must not resync stale descriptors or validate saved
+    let cutoff_changed =
+        (current.capture_highpass_cutoff_hz - edit.capture_highpass_cutoff_hz).abs() > 1e-9;
+    let highpass_changed = enabled_changed || cutoff_changed;
+    // A filter-only edit must not resync stale descriptors or validate saved
     // channels and golden samples against a changed catalog.
     if highpass_changed
         && !edit.clear_incompatible_golden
@@ -160,14 +184,24 @@ pub(crate) fn update(
         && edit.monitor_channel_index == current.monitor_channel_index
         && edit.monitor_gain_db == current.monitor_gain_db
     {
+        let mut updates = Vec::new();
+        if enabled_changed {
+            updates.push((
+                CAPTURE_HIGHPASS_20HZ_COLUMN,
+                i64::from(edit.capture_highpass_20hz_enabled).into(),
+            ));
+        }
+        if cutoff_changed {
+            updates.push((
+                CAPTURE_HIGHPASS_CUTOFF_HZ_COLUMN,
+                edit.capture_highpass_cutoff_hz.into(),
+            ));
+        }
         crate::develop_config_input::update_config(
             &tx,
             config_id,
             config.as_object().expect("stored configuration row"),
-            &[(
-                CAPTURE_HIGHPASS_20HZ_COLUMN,
-                i64::from(edit.capture_highpass_20hz_enabled).into(),
-            )],
+            &updates,
         )?;
         return complete(tx, config_id, true, Vec::new());
     }
@@ -230,17 +264,25 @@ pub(crate) fn update(
         || !incompatible.is_empty();
     if changed {
         let selected = serde_json::to_string(&edit.selected_channels).map_err(db_error)?;
-        let highpass_assignment = if highpass_changed {
+        let mut highpass_assignment = String::new();
+        if enabled_changed {
             if config.get(CAPTURE_HIGHPASS_20HZ_COLUMN).is_none() {
                 add_capture_highpass_column(&tx).map_err(db_error)?;
             }
-            format!(
+            highpass_assignment.push_str(&format!(
                 "{CAPTURE_HIGHPASS_20HZ_COLUMN}={},",
                 i64::from(edit.capture_highpass_20hz_enabled)
-            )
-        } else {
-            String::new()
-        };
+            ));
+        }
+        if cutoff_changed {
+            if config.get(CAPTURE_HIGHPASS_CUTOFF_HZ_COLUMN).is_none() {
+                add_capture_highpass_cutoff_column(&tx).map_err(db_error)?;
+            }
+            highpass_assignment.push_str(&format!(
+                "{CAPTURE_HIGHPASS_CUTOFF_HZ_COLUMN}={:?},",
+                edit.capture_highpass_cutoff_hz
+            ));
+        }
         let previous = tx.total_changes();
         let updated = tx
             .execute(
@@ -537,6 +579,7 @@ fn current_selection(raw: &Value, devices: &[Device], warnings: &mut Vec<String>
         monitor_channel_index,
         monitor_gain_db: normalized["monitor_gain_db"].as_f64().unwrap_or(0.0),
         capture_highpass_20hz_enabled: capture_highpass_20hz_enabled(config),
+        capture_highpass_cutoff_hz: capture_highpass_cutoff_hz(config),
     }
 }
 
@@ -811,6 +854,7 @@ mod tests {
             monitor_gain_db: 0.0,
             clear_incompatible_golden: false,
             capture_highpass_20hz_enabled: true,
+            capture_highpass_cutoff_hz: DEFAULT_CAPTURE_HIGHPASS_CUTOFF_HZ,
         }
     }
 
@@ -862,8 +906,25 @@ mod tests {
             assert_eq!(saved, expected);
         }
         assert_eq!(config_read::get_config(&db, 2).unwrap()["config"][key], 1);
+        let cutoff_key = legacy_config::CAPTURE_HIGHPASS_CUTOFF_HZ_COLUMN;
+        let custom_cutoff = InputEdit {
+            capture_highpass_cutoff_hz: 120.0,
+            ..choose("1", &[0, 3])
+        };
+        assert!(save(&mut db, custom_cutoff).unwrap().changed);
+        let status = serde_json::to_value(inspect(&db, 1, MACHINE).unwrap()).unwrap();
+        assert_eq!(status["current"][cutoff_key], 120.0);
+        assert_eq!(config_read::get_config(&db, 1).unwrap()["config"][cutoff_key], 120.0);
+        for bad_cutoff in [3.0, 2500.0, f64::NAN] {
+            let bad = InputEdit {
+                capture_highpass_cutoff_hz: bad_cutoff,
+                ..choose("1", &[0, 3])
+            };
+            assert_eq!(save(&mut db, bad).unwrap_err().0, "INVALID_ARGUMENT");
+        }
         let invalid = InputEdit {
             monitor_gain_db: 2.0,
+            capture_highpass_cutoff_hz: 120.0,
             ..choose("1", &[0, 3])
         };
         assert_eq!(save(&mut db, invalid).unwrap_err().0, "INVALID_ARGUMENT");

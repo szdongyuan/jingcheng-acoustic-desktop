@@ -12,12 +12,34 @@ use crate::legacy_channel::{
 use serde_json::{json, Map, Value};
 
 pub const CAPTURE_HIGHPASS_20HZ_COLUMN: &str = "capture_highpass_20hz_enabled";
+pub const CAPTURE_HIGHPASS_CUTOFF_HZ_COLUMN: &str = "capture_highpass_cutoff_hz";
+pub const DEFAULT_CAPTURE_HIGHPASS_CUTOFF_HZ: f64 = 20.0;
+pub const MIN_CAPTURE_HIGHPASS_CUTOFF_HZ: f64 = 5.0;
+pub const MAX_CAPTURE_HIGHPASS_CUTOFF_HZ: f64 = 2000.0;
 
 /// Read the capture toggle from a saved row or normalized configuration.
 pub fn capture_highpass_20hz_enabled(config: &Value) -> bool {
     config
         .get(CAPTURE_HIGHPASS_20HZ_COLUMN)
         .is_none_or(capture_highpass_value)
+}
+
+/// Read the capture high-pass cutoff (Hz) from a saved row or normalized configuration.
+pub fn capture_highpass_cutoff_hz(config: &Value) -> f64 {
+    config
+        .get(CAPTURE_HIGHPASS_CUTOFF_HZ_COLUMN)
+        .and_then(|value| float_value(value).ok().flatten())
+        .filter(|value| {
+            value.is_finite()
+                && (MIN_CAPTURE_HIGHPASS_CUTOFF_HZ..=MAX_CAPTURE_HIGHPASS_CUTOFF_HZ)
+                    .contains(value)
+        })
+        .unwrap_or(DEFAULT_CAPTURE_HIGHPASS_CUTOFF_HZ)
+}
+
+pub fn valid_capture_highpass_cutoff_hz(value: f64) -> bool {
+    value.is_finite()
+        && (MIN_CAPTURE_HIGHPASS_CUTOFF_HZ..=MAX_CAPTURE_HIGHPASS_CUTOFF_HZ).contains(&value)
 }
 
 fn capture_highpass_value(value: &Value) -> bool {
@@ -251,6 +273,14 @@ fn normalize_config_impl(
             CAPTURE_HIGHPASS_20HZ_COLUMN.into(),
             json!(capture_highpass_value(value)),
         );
+    }
+    if let Some(value) = row.get(CAPTURE_HIGHPASS_CUTOFF_HZ_COLUMN) {
+        if !value.is_null() {
+            let cutoff = float_value(value)?
+                .filter(|v| valid_capture_highpass_cutoff_hz(*v))
+                .ok_or("invalid capture high-pass cutoff")?;
+            output.insert(CAPTURE_HIGHPASS_CUTOFF_HZ_COLUMN.into(), json!(cutoff));
+        }
     }
     // Older databases have neither column. Preserve their v1 projection;
     // develop rows carry canonical JSON and a separately stored visibility

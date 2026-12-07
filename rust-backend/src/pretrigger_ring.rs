@@ -1511,6 +1511,32 @@ impl PretriggerRing {
         self.copy_projected_samples(pin, channels, policy, output)
     }
 
+    pub fn warm_channel_filter(
+        &self,
+        channel: usize,
+        until_frame: u64,
+        max_warmup_frames: u64,
+        filter: &mut crate::dsp::CaptureHighPassFilter,
+    ) {
+        if channel >= self.channels {
+            return;
+        }
+        let Some(oldest) = self.oldest else {
+            return;
+        };
+        let end = until_frame.min(self.newest);
+        if end <= oldest {
+            return;
+        }
+        let start = oldest.max(end.saturating_sub(max_warmup_frames));
+        let start_slot = (start % self.capacity_frames as u64) as usize;
+        let count = (end - start) as usize;
+        for frame_index in 0..count {
+            let slot = ((start_slot + frame_index) % self.capacity_frames) * self.channels;
+            let _ = filter.process_sample(self.samples[slot + channel]);
+        }
+    }
+
     fn copy_projected_samples(
         &mut self,
         pin: Pin,
@@ -1529,6 +1555,7 @@ impl PretriggerRing {
             return Err(RingError::InvalidOutput);
         }
         self.channel_marks.fill(0);
+        let custom_cutoff = policy.uses_custom_cutoff();
         for &channel in channels {
             let mark = self
                 .channel_marks
@@ -1538,12 +1565,41 @@ impl PretriggerRing {
                 return Err(RingError::InvalidOutput);
             }
             let uses_filter = policy.filters_channel(channel as u16);
-            if uses_filter && self.filtered.is_none() {
+            if uses_filter && !custom_cutoff && self.filtered.is_none() {
                 return Err(RingError::InvalidOutput);
             }
             *mark = if uses_filter { 2 } else { 1 };
         }
         let start_slot = (pin.start % self.capacity_frames as u64) as usize;
+        if custom_cutoff {
+            let cutoff_hz = policy.cutoff_hz();
+            let rate = f64::from(self.sample_rate);
+            let mut custom_filters: Vec<Option<crate::dsp::CaptureHighPassFilter>> =
+                Vec::with_capacity(channels.len());
+            for &channel in channels {
+                if self.channel_marks[channel] == 2 {
+                    let mut filter = crate::dsp::CaptureHighPassFilter::new(cutoff_hz, rate)
+                        .map_err(|_| RingError::InvalidOutput)?;
+                    self.warm_channel_filter(channel, pin.start, u64::from(self.sample_rate), &mut filter);
+                    custom_filters.push(Some(filter));
+                } else {
+                    custom_filters.push(None);
+                }
+            }
+            for (frame_index, target) in output.chunks_exact_mut(channels.len()).enumerate() {
+                let start = ((start_slot + frame_index) % self.capacity_frames) * self.channels;
+                for ((value, &channel), filter) in
+                    target.iter_mut().zip(channels).zip(custom_filters.iter_mut())
+                {
+                    let raw = self.samples[start + channel];
+                    *value = match filter {
+                        Some(filter) => filter.process_sample(raw),
+                        None => raw,
+                    };
+                }
+            }
+            return Ok(());
+        }
         // If no filtered plane exists, no validated channel can select it.
         let filtered = self.filtered.as_deref().unwrap_or(&self.samples);
         for (frame_index, target) in output.chunks_exact_mut(channels.len()).enumerate() {
@@ -1869,7 +1925,7 @@ mod tests {
 
     #[test]
     fn dual_planes_share_wrapping_pin_eviction_and_acknowledgement() {
-        let policy = CaptureFilterPolicy { highpass_20hz_enabled: true, vibration_channel: Some(1) };
+        let policy = CaptureFilterPolicy { highpass_20hz_enabled: true, vibration_channel: Some(1), cutoff_milli_hz: 0 };
         let mut ring = PretriggerRing::new_dual(7, 48_000, 2, 3, 4, 1, 4096).unwrap();
         ring.push_dual(7, 2, &[1., 2., 3., 4.], &[11., 12., 13., 14.], None).unwrap();
         let pin = ring.pin(7, 2..4).unwrap();

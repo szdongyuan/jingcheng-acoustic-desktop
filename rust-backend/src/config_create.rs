@@ -5,7 +5,10 @@
 //! not create channel rows, AI bindings, files, or hardware resources.
 use crate::config_id_history::next_config_id;
 use crate::dashboard_layout::{default_develop_layout, default_layout};
-use crate::legacy_config::CAPTURE_HIGHPASS_20HZ_COLUMN;
+use crate::legacy_config::{
+    CAPTURE_HIGHPASS_20HZ_COLUMN, CAPTURE_HIGHPASS_CUTOFF_HZ_COLUMN,
+    DEFAULT_CAPTURE_HIGHPASS_CUTOFF_HZ,
+};
 use rusqlite::{
     params, params_from_iter, types::Value, Connection, OptionalExtension, Transaction,
     TransactionBehavior,
@@ -106,6 +109,7 @@ pub fn create_config(conn: &mut Connection, name: &str) -> Result<i64> {
         ("allow_incomplete_recording_analysis", 0.into()),
         ("scan_triggers_test", 0.into()),
         (CAPTURE_HIGHPASS_20HZ_COLUMN, 1.into()),
+        (CAPTURE_HIGHPASS_CUTOFF_HZ_COLUMN, DEFAULT_CAPTURE_HIGHPASS_CUTOFF_HZ.into()),
         ("selected_channels", Value::Text("[]".into())),
         (
             "result_dashboard_layout",

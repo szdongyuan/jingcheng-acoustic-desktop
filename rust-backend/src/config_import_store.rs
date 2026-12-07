@@ -17,7 +17,10 @@ use jingchen_backend::golden_assets::GoldenBinding;
 use jingchen_backend::legacy_channel::{
     derive_stft_win_hop, normalize_channel, DEFAULT_SPL_TIME_CONSTANT,
 };
-use jingchen_backend::legacy_config::{normalize_config, CAPTURE_HIGHPASS_20HZ_COLUMN};
+use jingchen_backend::legacy_config::{
+    normalize_config, valid_capture_highpass_cutoff_hz, CAPTURE_HIGHPASS_20HZ_COLUMN,
+    CAPTURE_HIGHPASS_CUTOFF_HZ_COLUMN, DEFAULT_CAPTURE_HIGHPASS_CUTOFF_HZ,
+};
 use jingchen_backend::record_analysis::golden_frame_options;
 use rusqlite::{
     params, params_from_iter,
@@ -332,6 +335,21 @@ pub(crate) fn apply<P>(
         (true, false) => {
             crate::config_input::add_capture_highpass_column(&tx).map_err(db_error)?;
             config_table.columns.insert(highpass.into());
+        }
+    }
+    let cutoff_col = CAPTURE_HIGHPASS_CUTOFF_HZ_COLUMN;
+    match (
+        config_fields.contains_key(cutoff_col),
+        config_table.columns.contains(cutoff_col),
+    ) {
+        (false, true) => {
+            config_fields.insert(cutoff_col.into(), json!(DEFAULT_CAPTURE_HIGHPASS_CUTOFF_HZ));
+        }
+        (false, false) => {}
+        (true, true) => {}
+        (true, false) => {
+            crate::config_input::add_capture_highpass_cutoff_column(&tx).map_err(db_error)?;
+            config_table.columns.insert(cutoff_col.into());
         }
     }
     let defaults = default_config_fields()?;
@@ -681,6 +699,14 @@ fn prepare(config: &Value, ai_binding: &Value) -> Result<PreparedConfig> {
     ] {
         if raw.get(key).is_some_and(|value| !value.is_boolean()) {
             return Err(invalid(format!("导入字段 {key} 必须为布尔值")));
+        }
+    }
+    if let Some(value) = raw.get(CAPTURE_HIGHPASS_CUTOFF_HZ_COLUMN) {
+        if !value
+            .as_f64()
+            .is_some_and(valid_capture_highpass_cutoff_hz)
+        {
+            return Err(invalid("导入字段 capture_highpass_cutoff_hz 必须为 5 至 2000 Hz 的数值"));
         }
     }
     let monitor = raw

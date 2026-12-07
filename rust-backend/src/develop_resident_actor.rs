@@ -14,7 +14,8 @@ use jingchen_backend::develop_resident_input::{
     ResidentMemory, ResidentTicketAdmission, ResidentTicketError, ResidentTriggerTicket,
     ResidentUnprocessedTail,
 };
-use jingchen_backend::pretrigger_ring::{PinId, TransferAcknowledgement};
+use jingchen_backend::dsp::CaptureHighPassFilter;
+use jingchen_backend::pretrigger_ring::{PinId, PretriggerRing, TransferAcknowledgement};
 use std::sync::{
     atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError, TrySendError},
@@ -164,10 +165,110 @@ struct Admission {
     reply: SyncSender<Result<u64>>,
 }
 
+struct CustomMonitorFilter {
+    filter: CaptureHighPassFilter,
+    source_channel: usize,
+    scratch: Vec<f32>,
+}
+
+struct CustomWindowFilter {
+    columns: Vec<Option<CaptureHighPassFilter>>,
+    monitor: Option<CustomMonitorFilter>,
+}
+
+impl CustomWindowFilter {
+    fn build(
+        input: &InputConfig,
+        columns: &[u16],
+        policy: CaptureFilterPolicy,
+        monitor: Option<&WindowMonitor>,
+    ) -> std::result::Result<Option<Self>, String> {
+        if !policy.uses_custom_cutoff() {
+            return Ok(None);
+        }
+        let cutoff_hz = policy.cutoff_hz();
+        let rate = f64::from(input.sample_rate);
+        let mut col_filters = Vec::with_capacity(columns.len());
+        for &col in columns {
+            if policy.filters_channel(col) {
+                let filter = CaptureHighPassFilter::new(cutoff_hz, rate)
+                    .map_err(|error| format!("无法创建窗口高通滤波器 ({error:?})"))?;
+                col_filters.push(Some(filter));
+            } else {
+                col_filters.push(None);
+            }
+        }
+        let mon_filter = match monitor {
+            Some(mon) if policy.filters_channel(mon.source_channel) => {
+                let filter = CaptureHighPassFilter::new(cutoff_hz, rate)
+                    .map_err(|error| format!("无法创建监听高通滤波器 ({error:?})"))?;
+                let cap = input
+                    .max_callback_frames
+                    .saturating_mul(usize::from(input.channels));
+                let mut scratch = Vec::new();
+                scratch
+                    .try_reserve_exact(cap)
+                    .map_err(|error| error.to_string())?;
+                scratch.resize(cap, 0.0);
+                Some(CustomMonitorFilter {
+                    filter,
+                    source_channel: usize::from(mon.source_channel),
+                    scratch,
+                })
+            }
+            _ => None,
+        };
+        Ok(Some(Self {
+            columns: col_filters,
+            monitor: mon_filter,
+        }))
+    }
+
+    fn warm_columns(
+        &mut self,
+        ring: &PretriggerRing,
+        columns: &[u16],
+        until_frame: u64,
+        max_warmup_frames: u64,
+    ) {
+        for (&col, filter) in columns.iter().zip(self.columns.iter_mut()) {
+            if let Some(filter) = filter {
+                ring.warm_channel_filter(usize::from(col), until_frame, max_warmup_frames, filter);
+            }
+        }
+    }
+
+    fn warm_monitor(&mut self, ring: &PretriggerRing, until_frame: u64, max_warmup_frames: u64) {
+        if let Some(mon) = self.monitor.as_mut() {
+            ring.warm_channel_filter(
+                mon.source_channel,
+                until_frame,
+                max_warmup_frames,
+                &mut mon.filter,
+            );
+        }
+    }
+
+    fn process_projected(&mut self, samples: &mut [f32]) {
+        let width = self.columns.len();
+        if width == 0 {
+            return;
+        }
+        for frame in samples.chunks_exact_mut(width) {
+            for (sample, filter) in frame.iter_mut().zip(self.columns.iter_mut()) {
+                if let Some(filter) = filter {
+                    *sample = filter.process_sample(*sample);
+                }
+            }
+        }
+    }
+}
+
 struct LiveWindow {
     bounds: DevelopCursorWindow,
     columns: Vec<u16>,
     filter_policy: CaptureFilterPolicy,
+    custom_filter: Option<CustomWindowFilter>,
     feed: Arc<Feed>,
     monitor: Option<WindowMonitor>,
     stop: Option<WindowStop>,
@@ -969,6 +1070,21 @@ fn admit(
             return Ok(AdmissionResult::Refused);
         }
     };
+    let mut custom_filter = match CustomWindowFilter::build(
+        input,
+        &command.columns,
+        command.filter_policy,
+        command.monitor.as_ref(),
+    ) {
+        Ok(filter) => filter,
+        Err(detail) => {
+            let _ = command
+                .reply
+                .send(Err(("CAPTURE_WINDOW_REFUSED", detail)));
+            return Ok(AdmissionResult::Refused);
+        }
+    };
+    let max_warm = u64::from(input.sample_rate);
     let (bounds, history) = if let Some(range) = plan.history_range {
         let channels: Box<[usize]> = command
             .columns
@@ -1004,7 +1120,18 @@ fn admit(
                 return Ok(AdmissionResult::Refused);
             }
         };
-        let accepted = match stage_seed(source, &command, pin, channels.clone(), seed) {
+        if let Some(cf) = custom_filter.as_mut() {
+            cf.warm_columns(source.history(), &command.columns, range.start, max_warm);
+            cf.warm_monitor(source.history(), range.end, max_warm);
+        }
+        let accepted = match stage_seed(
+            source,
+            &command,
+            pin,
+            channels.clone(),
+            seed,
+            custom_filter.as_mut(),
+        ) {
             Ok(accepted) => accepted,
             Err((detail, mut samples)) => {
                 // The source still owns the pin if the queue or native
@@ -1049,8 +1176,8 @@ fn admit(
             Some(accepted),
         )
     } else {
-        match source.prepare_observed(&command.ticket, command.frames, None) {
-            Ok(ResidentTicketAdmission::Live { window, .. }) => (window, None),
+        let window = match source.prepare_observed(&command.ticket, command.frames, None) {
+            Ok(ResidentTicketAdmission::Live { window, .. }) => window,
             Ok(ResidentTicketAdmission::History(_)) => {
                 let _ = command
                     .reply
@@ -1061,7 +1188,17 @@ fn admit(
                 let _ = command.reply.send(Err(worker_error(error)));
                 return Ok(AdmissionResult::Refused);
             }
+        };
+        if let Some(cf) = custom_filter.as_mut() {
+            cf.warm_columns(
+                source.history(),
+                &command.columns,
+                window.source_start,
+                max_warm,
+            );
+            cf.warm_monitor(source.history(), window.source_start, max_warm);
         }
+        (window, None)
     };
     if command.reply.send(Ok(bounds.source_start)).is_err() {
         command.feed.abandoned.store(true, Ordering::Release);
@@ -1070,6 +1207,7 @@ fn admit(
         bounds,
         columns: command.columns,
         filter_policy: command.filter_policy,
+        custom_filter,
         feed: command.feed,
         monitor: command.monitor,
         stop: None,
@@ -1084,6 +1222,7 @@ fn stage_seed(
     pin: PinId,
     channels: Box<[usize]>,
     samples: Arc<[f32]>,
+    custom_filter: Option<&mut CustomWindowFilter>,
 ) -> std::result::Result<AcceptedResidentTicket, (String, Arc<[f32]>)> {
     let handoff = match source.prepare_observed(&command.ticket, command.frames, Some(pin)) {
         Ok(ResidentTicketAdmission::History(handoff)) => handoff,
@@ -1092,9 +1231,19 @@ fn stage_seed(
         }
         Err(error) => return Err((format!("历史录音窗口未接纳 ({error:?})"), samples)),
     };
-    let ready = handoff
-        .prepare_seed_with_policy(channels, command.filter_policy, samples)
+    let seed_policy = if custom_filter.is_some() {
+        CaptureFilterPolicy::disabled()
+    } else {
+        command.filter_policy
+    };
+    let mut ready = handoff
+        .prepare_seed_with_policy(channels, seed_policy, samples)
         .map_err(|(_, _, samples, error)| (format!("历史录音复制失败 ({error:?})"), samples))?;
+    if let Some(cf) = custom_filter {
+        if !ready.filter_unique_samples(|buf| cf.process_projected(buf)) {
+            return Err(("历史录音缓冲非独占".into(), Arc::clone(ready.samples())));
+        }
+    }
     ready
         .try_handoff(|info, _, samples| {
             push_projected(
@@ -1156,45 +1305,90 @@ fn fanout(
         samples
             .try_reserve_exact(sample_count)
             .map_err(|error| error.to_string())?;
-        let filtered = if window.filter_policy.highpass_20hz_enabled {
-            block.filtered.ok_or("窗口缺少高通采样")?
-        } else {
-            block.data
-        };
         let raw_len = frame_count * input_channels;
-        for (raw, filtered) in block.data[..raw_len].chunks_exact(input_channels)
-            .zip(filtered.chunks_exact(input_channels))
-        {
-            samples.extend(window.columns.iter().map(|&col| {
-                let frame = if window.filter_policy.filters_channel(col) { filtered } else { raw };
-                frame[usize::from(col)]
-            }));
-        }
-        let monitor_samples = window.monitor.as_ref().map(|monitor| {
-            let source = if window.filter_policy.filters_channel(monitor.source_channel) {
-                filtered
+        let monitor_samples = if window.custom_filter.is_some() {
+            for raw in block.data[..raw_len].chunks_exact(input_channels) {
+                samples.extend(window.columns.iter().map(|&col| raw[usize::from(col)]));
+            }
+            window.monitor.as_ref().map(|_| &block.data[..raw_len])
+        } else {
+            let filtered = if window.filter_policy.highpass_20hz_enabled {
+                block.filtered.ok_or("窗口缺少高通采样")?
             } else {
                 block.data
             };
-            &source[..raw_len]
-        });
+            for (raw, filtered) in block.data[..raw_len]
+                .chunks_exact(input_channels)
+                .zip(filtered.chunks_exact(input_channels))
+            {
+                samples.extend(window.columns.iter().map(|&col| {
+                    let frame = if window.filter_policy.filters_channel(col) {
+                        filtered
+                    } else {
+                        raw
+                    };
+                    frame[usize::from(col)]
+                }));
+            }
+            window.monitor.as_ref().map(|monitor| {
+                let source = if window.filter_policy.filters_channel(monitor.source_channel) {
+                    filtered
+                } else {
+                    block.data
+                };
+                &source[..raw_len]
+            })
+        };
         staged.push((
             window_idx,
+            input_channels,
             monitor_samples,
-            ProjectedBlock {
-                start_frame: block_start,
-                frames,
-                samples: Arc::from(samples),
-            },
+            block_start,
+            frames,
+            samples,
         ));
     }
     let observed_at = Instant::now();
-    for (window_idx, monitor_samples, block) in staged {
-        let window = &mut windows[window_idx];
-        let start_frame = block.start_frame;
-        push_projected(&window.feed, block)?;
-        if let Some((monitor, samples)) = window.monitor.as_mut().zip(monitor_samples) {
-            monitor.sender.publish(start_frame, observed_at, samples);
+    for (window_idx, input_channels, monitor_samples, start_frame, frames, mut samples) in staged {
+        let LiveWindow {
+            feed,
+            monitor,
+            custom_filter,
+            ..
+        } = &mut windows[window_idx];
+        if let Some(cf) = custom_filter.as_mut() {
+            cf.process_projected(&mut samples);
+        }
+        push_projected(
+            feed,
+            ProjectedBlock {
+                start_frame,
+                frames,
+                samples: Arc::from(samples),
+            },
+        )?;
+        if let Some((monitor, raw_or_filtered)) = monitor.as_mut().zip(monitor_samples) {
+            if let Some(mon_filter) = custom_filter.as_mut().and_then(|cf| cf.monitor.as_mut()) {
+                if mon_filter.scratch.len() < raw_or_filtered.len() {
+                    mon_filter.scratch.resize(raw_or_filtered.len(), 0.0);
+                }
+                let ch = mon_filter.source_channel;
+                for (dst_frame, src_frame) in mon_filter.scratch[..raw_or_filtered.len()]
+                    .chunks_exact_mut(input_channels)
+                    .zip(raw_or_filtered.chunks_exact(input_channels))
+                {
+                    dst_frame[ch] = mon_filter.filter.process_sample(src_frame[ch]);
+                }
+                monitor.sender.publish(
+                    start_frame,
+                    observed_at,
+                    &mon_filter.scratch[..raw_or_filtered.len()],
+                );
+            } else {
+                monitor
+                    .sender
+                    .publish(start_frame, observed_at, raw_or_filtered);
+            }
         }
     }
     Ok(true)
@@ -1408,6 +1602,7 @@ mod tests {
             },
             columns,
             filter_policy: CaptureFilterPolicy::disabled(),
+            custom_filter: None,
             feed: single_slot_feed(),
             monitor: None,
             stop: None,
@@ -1566,6 +1761,7 @@ mod tests {
         let policy = CaptureFilterPolicy {
             highpass_20hz_enabled: true,
             vibration_channel: Some(1),
+            cutoff_milli_hz: 0,
         };
         // The first block evolves the filter before the trigger. Starting a
         // new filter at the seed boundary would disagree with this reference.
@@ -1680,7 +1876,7 @@ mod tests {
     fn shared_packet_allows_independent_window_policies_and_physical_monitor_channels() {
         use jingchen_backend::capture_worker::live_monitor_channel_with_options;
         let mut windows = [window(1, 0, vec![0, 1]), window(2, 0, vec![0, 1]), window(3, 0, vec![1])];
-        let policy = CaptureFilterPolicy { highpass_20hz_enabled: true, vibration_channel: Some(1) };
+        let policy = CaptureFilterPolicy { highpass_20hz_enabled: true, vibration_channel: Some(1), cutoff_milli_hz: 0 };
         windows[0].filter_policy = policy;
         windows[2].filter_policy = policy;
         let mut receivers: Vec<_> = windows.iter_mut().zip([1, 0, 0]).map(|(window, ch)| {
@@ -1707,6 +1903,91 @@ mod tests {
             assert_eq!(receiver.fill(&mut actual, 1), 2);
             assert_eq!(actual, expected);
         }
+    }
+
+    #[test]
+    fn shared_packet_supports_custom_cutoff_with_queue_retry_and_monitor_filtering() {
+        use jingchen_backend::capture_worker::live_monitor_channel_with_options;
+        use jingchen_backend::cpal_input::HostKind;
+        use jingchen_backend::dsp::ChannelHighPassBank;
+        const RATE: u32 = 8000;
+        let input = InputConfig {
+            host: HostKind::Wasapi,
+            device_id: "synthetic".into(),
+            sample_rate: RATE,
+            channels: 2,
+            channel_scales_v: vec![1.0; 2],
+            max_callback_frames: 128,
+            queue_capacity: 8,
+            dyblue: None,
+        };
+        let custom_policy = CaptureFilterPolicy {
+            highpass_20hz_enabled: true,
+            vibration_channel: Some(1),
+            cutoff_milli_hz: 250_000,
+        };
+        let mut windows = [window(1, 0, vec![0, 1]), window(2, 0, vec![0, 1])];
+        windows[0].filter_policy = custom_policy;
+        let (sender, mut receiver, _) =
+            live_monitor_channel_with_options(RATE, 2, 0, 0.0, 100, 10, 0).unwrap();
+        receiver.set_output_rate(RATE);
+        windows[0].monitor = Some(WindowMonitor {
+            sender,
+            source_channel: 0,
+        });
+        windows[0].custom_filter = CustomWindowFilter::build(
+            &input,
+            &windows[0].columns,
+            custom_policy,
+            windows[0].monitor.as_ref(),
+        )
+        .unwrap();
+
+        let raw: Vec<f32> = (0..80)
+            .flat_map(|i| {
+                let t = std::f64::consts::TAU * i as f64 / f64::from(RATE);
+                let s = (0.4 * (t * 40.0).sin() + 0.3 * (t * 1200.0).sin()) as f32;
+                [s, -0.25 + 0.01 * i as f32]
+            })
+            .collect();
+        let mut expected_custom = vec![0.0_f32; raw.len()];
+        ChannelHighPassBank::new(2, 250.0, f64::from(RATE))
+            .unwrap()
+            .process_interleaved_masked_into(&raw, &mut expected_custom, Some(1))
+            .unwrap();
+
+        let blocks = [1, 2].map(|capture_id| RetainedBlock {
+            capture_id,
+            sample_start: 0,
+            sample_end: 80,
+            data: &raw,
+            filtered: Some(&raw),
+        });
+        // Block window 2 first: fanout must return Ok(false) WITHOUT advancing window 1's filter!
+        push_projected(
+            &windows[1].feed,
+            ProjectedBlock {
+                start_frame: 0,
+                frames: 1,
+                samples: Arc::from([0.0]),
+            },
+        )
+        .unwrap();
+        assert_eq!(fanout(&blocks, &mut windows), Ok(false));
+        assert!(windows[0].feed.blocks.is_empty());
+        let _ = windows[1].feed.blocks.pop().unwrap();
+
+        // Retry now succeeds and must match a fresh single-pass 250 Hz bank bit-for-bit.
+        assert_eq!(fanout(&blocks, &mut windows), Ok(true));
+        let custom_out = windows[0].feed.blocks.pop().unwrap();
+        assert_eq!(custom_out.samples.as_ref(), expected_custom.as_slice());
+        let raw_out = windows[1].feed.blocks.pop().unwrap();
+        assert_eq!(raw_out.samples.as_ref(), raw.as_slice());
+
+        let mut monitored = [0.0_f32; 64];
+        assert_eq!(receiver.fill(&mut monitored, 1), 64);
+        let expected_mon: Vec<f32> = expected_custom.chunks_exact(2).take(64).map(|f| f[0]).collect();
+        assert_eq!(&monitored[..], expected_mon.as_slice());
     }
 
     #[test]

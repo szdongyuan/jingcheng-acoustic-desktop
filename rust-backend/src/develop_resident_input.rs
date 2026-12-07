@@ -355,6 +355,9 @@ impl<'a> ResidentTicketReady<'a> {
     pub fn samples(&self) -> &Arc<[f32]> {
         self.history.samples()
     }
+    pub fn filter_unique_samples(&mut self, filter: impl FnOnce(&mut [f32])) -> bool {
+        self.history.filter_unique_samples(filter)
+    }
     /// `Err` must mean no part was accepted. A panic leaves the ticket and
     /// source in an unknown state and the original pin remains protected.
     pub fn try_handoff<E>(
@@ -1632,7 +1635,7 @@ mod tests {
         let mut filtered = vec![0.; raw.len()];
         ChannelHighPassBank::new(2, CAPTURE_HIGHPASS_CUTOFF_HZ, f64::from(RATE)).unwrap()
             .process_interleaved_masked_into(&raw, &mut filtered, Some(1)).unwrap();
-        let policy = CaptureFilterPolicy { highpass_20hz_enabled: true, vibration_channel: Some(1) };
+        let policy = CaptureFilterPolicy { highpass_20hz_enabled: true, vibration_channel: Some(1), cutoff_milli_hz: 0 };
         let start = 1000;
         for packet in raw[..2 * start].chunks(2000) {
             source.input.synthetic_push(packet, None);

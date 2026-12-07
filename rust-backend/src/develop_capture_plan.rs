@@ -671,11 +671,23 @@ mod tests {
         let (mut raw, hardware) = inputs();
         raw["config"]["vibration_view_channel_index"] = json!(2);
         let on = CapturePlan::freeze(raw.clone(), 1, hardware.clone(), &Value::Null, None).unwrap();
-        raw["config"]["capture_highpass_20hz_enabled"] = json!(false);
-        let off = CapturePlan::freeze(raw, 1, hardware, &Value::Null, None).unwrap();
         assert!(on.filter_policy.filters_channel(0));
         assert!(!on.filter_policy.filters_channel(2));
-        assert_eq!(off.filter_policy, CaptureFilterPolicy { highpass_20hz_enabled: false, vibration_channel: Some(2) });
+        assert_eq!(on.filter_policy.cutoff_hz(), 20.0);
+        raw["config"]["capture_highpass_cutoff_hz"] = json!(150.0);
+        let custom = CapturePlan::freeze(raw.clone(), 1, hardware.clone(), &Value::Null, None).unwrap();
+        assert!(custom.filter_policy.uses_custom_cutoff());
+        assert_eq!(custom.filter_policy.cutoff_hz(), 150.0);
+        raw["config"]["capture_highpass_20hz_enabled"] = json!(false);
+        let off = CapturePlan::freeze(raw, 1, hardware, &Value::Null, None).unwrap();
+        assert_eq!(
+            off.filter_policy,
+            CaptureFilterPolicy {
+                highpass_20hz_enabled: false,
+                vibration_channel: Some(2),
+                cutoff_milli_hz: 150_000,
+            }
+        );
     }
 
     #[test]

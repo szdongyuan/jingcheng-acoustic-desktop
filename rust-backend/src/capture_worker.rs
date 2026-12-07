@@ -4351,7 +4351,7 @@ impl CpalCaptureWorker {
         config.validate_buffers()?;
         let input_filter = if filter_policy.highpass_20hz_enabled {
             let highpass = crate::dsp::ChannelHighPassBank::new(
-                channels, crate::dsp::CAPTURE_HIGHPASS_CUTOFF_HZ, f64::from(config.sample_rate),
+                channels, filter_policy.cutoff_hz(), f64::from(config.sample_rate),
             ).map_err(|error| format!("cannot configure capture high-pass filter: {error:?}"))?;
             let samples = config.max_callback_frames * channels; // Checked by validate_buffers.
             let mut scratch = Vec::new();
@@ -9466,7 +9466,7 @@ mod tests {
         const DRAIN: usize = 8_000;
         let config = InputConfig { host: HostKind::Wasapi, device_id: "synthetic".into(), sample_rate: RATE,
             channels: 2, channel_scales_v: vec![1.0; 2], max_callback_frames: 4096, queue_capacity: 8, dyblue: None };
-        let policy = CaptureFilterPolicy { highpass_20hz_enabled: true, vibration_channel: Some(1) };
+        let policy = CaptureFilterPolicy { highpass_20hz_enabled: true, vibration_channel: Some(1), cutoff_milli_hz: 0 };
         let mut worker = CpalCaptureWorker::open_with_policy(&config, 128, policy, InputStream::synthetic_unstarted).unwrap();
         worker.set_stream_generation(7).unwrap();
         worker.keep_stream_open = true;
@@ -9557,7 +9557,7 @@ mod tests {
     fn capture_highpass_queue_full_keeps_filtered_writer_and_bit_exact_raw_recovery() {
         use crate::audio::CaptureFilterPolicy;
         use crate::dsp::{ChannelHighPassBank, CAPTURE_HIGHPASS_CUTOFF_HZ};
-        let policy = CaptureFilterPolicy { highpass_20hz_enabled: true, vibration_channel: None };
+        let policy = CaptureFilterPolicy { highpass_20hz_enabled: true, vibration_channel: None, cutoff_milli_hz: 0 };
         let mut worker = synthetic_pretrigger_worker_with_policy(64, policy);
         let temp = tempfile::tempdir().unwrap();
         let directory = std::fs::canonicalize(temp.path()).unwrap();

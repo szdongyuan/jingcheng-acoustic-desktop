@@ -83,25 +83,56 @@ pub struct CaptureRequestSpec {
     pub target_frames: u64,
 }
 
-/// Frozen selection of physical channels that use the 20 Hz high-pass view.
+/// Frozen selection of physical channels and cutoff frequency for capture high-pass filtering.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct CaptureFilterPolicy {
     pub highpass_20hz_enabled: bool,
     pub vibration_channel: Option<u16>,
+    /// Cutoff in milli-Hz (`0` canonically represents the default `20_000` mHz = `20.0` Hz).
+    pub cutoff_milli_hz: u32,
 }
 
 impl CaptureFilterPolicy {
+    pub const DEFAULT_CUTOFF_MILLI_HZ: u32 = 20_000;
+
     pub fn disabled() -> Self {
         Self::default()
     }
 
     pub fn from_config(config: &serde_json::Value) -> Self {
+        let cutoff_hz = crate::legacy_config::capture_highpass_cutoff_hz(config);
+        let milli = (cutoff_hz * 1000.0).round();
+        let cutoff_milli_hz = if milli.is_finite() && milli > 0.0 && milli <= f64::from(u32::MAX) {
+            let quantized = milli as u32;
+            if quantized == Self::DEFAULT_CUTOFF_MILLI_HZ {
+                0
+            } else {
+                quantized
+            }
+        } else {
+            0
+        };
         Self {
             highpass_20hz_enabled: crate::legacy_config::capture_highpass_20hz_enabled(config),
             vibration_channel: config["vibration_view_channel_index"]
                 .as_u64()
                 .and_then(|channel| u16::try_from(channel).ok()),
+            cutoff_milli_hz,
         }
+    }
+
+    pub fn cutoff_hz(&self) -> f64 {
+        if self.cutoff_milli_hz == 0 {
+            crate::legacy_config::DEFAULT_CAPTURE_HIGHPASS_CUTOFF_HZ
+        } else {
+            f64::from(self.cutoff_milli_hz) / 1000.0
+        }
+    }
+
+    pub fn uses_custom_cutoff(&self) -> bool {
+        self.highpass_20hz_enabled
+            && self.cutoff_milli_hz != 0
+            && self.cutoff_milli_hz != Self::DEFAULT_CUTOFF_MILLI_HZ
     }
 
     pub fn filters_channel(&self, ch: u16) -> bool {
@@ -115,7 +146,17 @@ fn capture_filter_policy_defaults_on_and_exempts_the_physical_vibration_channel(
     let policy = CaptureFilterPolicy::from_config(&serde_json::json!({"vibration_view_channel_index": 1}));
     assert!(policy.filters_channel(0));
     assert!(!policy.filters_channel(1));
-    assert!(!CaptureFilterPolicy::from_config(&serde_json::json!({"capture_highpass_20hz_enabled": false})).filters_channel(0));
+    assert_eq!(policy.cutoff_hz(), 20.0);
+    assert!(!policy.uses_custom_cutoff());
+    let custom = CaptureFilterPolicy::from_config(&serde_json::json!({
+        "vibration_view_channel_index": 1,
+        "capture_highpass_cutoff_hz": 120.5
+    }));
+    assert!(custom.filters_channel(0));
+    assert!(!custom.filters_channel(1));
+    assert_eq!(custom.cutoff_hz(), 120.5);
+    assert!(custom.uses_custom_cutoff());
+    assert!(!CaptureFilterPolicy::from_config(&serde_json::json!({"capture_highpass_20hz_enabled": false, "capture_highpass_cutoff_hz": 120.0})).filters_channel(0));
     assert!(!CaptureFilterPolicy::disabled().filters_channel(0));
 }
 
@@ -1234,6 +1275,13 @@ impl<'a> DevelopHistoryReady<'a> {
     }
     pub fn samples(&self) -> &Arc<[f32]> {
         &self.samples
+    }
+    pub fn filter_unique_samples(&mut self, filter: impl FnOnce(&mut [f32])) -> bool {
+        let Some(samples) = Arc::get_mut(&mut self.samples) else {
+            return false;
+        };
+        filter(samples);
+        true
     }
 
     /// The closure must atomically admit this whole exact Arc and channel

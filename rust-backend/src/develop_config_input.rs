@@ -12,7 +12,11 @@ use jingchen_backend::{
     config_id_history::ConfigIdHistory,
     config_read, dashboard_layout,
     legacy_channel::{float_value, normalize_channel},
-    legacy_config::{capture_highpass_20hz_enabled, CAPTURE_HIGHPASS_20HZ_COLUMN},
+    legacy_config::{
+        capture_highpass_20hz_enabled, capture_highpass_cutoff_hz,
+        valid_capture_highpass_cutoff_hz, CAPTURE_HIGHPASS_20HZ_COLUMN,
+        CAPTURE_HIGHPASS_CUTOFF_HZ_COLUMN,
+    },
     record_analysis::golden_frame_options,
 };
 use rusqlite::{
@@ -22,7 +26,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 
-use crate::config_input::{add_capture_highpass_column, default_true};
+use crate::config_input::{
+    add_capture_highpass_column, add_capture_highpass_cutoff_column, default_highpass_cutoff_hz,
+    default_true,
+};
 use crate::develop_managed_inputs::{read_inventory, ManagedInputAsset};
 use crate::develop_native_binding::NativeBindingStore;
 
@@ -61,6 +68,7 @@ struct Selection {
     monitor_channel_index: Option<u16>,
     monitor_gain_db: f64,
     pub capture_highpass_20hz_enabled: bool,
+    pub capture_highpass_cutoff_hz: f64,
 }
 
 #[derive(Debug, Serialize)]
@@ -101,6 +109,8 @@ pub(crate) struct InputEdit {
     clear_incompatible_golden: bool,
     #[serde(default = "default_true")]
     pub capture_highpass_20hz_enabled: bool,
+    #[serde(default = "default_highpass_cutoff_hz")]
+    pub capture_highpass_cutoff_hz: f64,
 }
 
 #[derive(Debug, Serialize)]
@@ -307,27 +317,36 @@ fn write(
     if !(-60.0..=35.0).contains(&edit.monitor_gain_db) {
         return Err(invalid("监听增益须为 -60 至 35 dB"));
     }
+    if !valid_capture_highpass_cutoff_hz(edit.capture_highpass_cutoff_hz) {
+        return Err(invalid("高通截止频率须为 5 至 2000 Hz"));
+    }
     let config = snapshot.config();
     let rows = snapshot.rows();
     let current = read_current(&snapshot, &mut Vec::new());
-    let highpass_field =
-        (current.capture_highpass_20hz_enabled != edit.capture_highpass_20hz_enabled).then(|| {
-            (
-                CAPTURE_HIGHPASS_20HZ_COLUMN,
-                i64::from(edit.capture_highpass_20hz_enabled).into(),
-            )
-        });
+    let mut highpass_fields: Vec<(&str, SqlValue)> = Vec::new();
+    if current.capture_highpass_20hz_enabled != edit.capture_highpass_20hz_enabled {
+        highpass_fields.push((
+            CAPTURE_HIGHPASS_20HZ_COLUMN,
+            i64::from(edit.capture_highpass_20hz_enabled).into(),
+        ));
+    }
+    if (current.capture_highpass_cutoff_hz - edit.capture_highpass_cutoff_hz).abs() > 1e-9 {
+        highpass_fields.push((
+            CAPTURE_HIGHPASS_CUTOFF_HZ_COLUMN,
+            edit.capture_highpass_cutoff_hz.into(),
+        ));
+    }
     // The saved channels can outlive a change to the catalog descriptor.
-    // Only validate them against the catalog when editing more than the toggle.
-    if let Some(field) = highpass_field.as_ref().filter(|_| {
-        !edit.clear_incompatible_golden
-            && edit.hardware_id == current.hardware_id
-            && edit.selected_channels == current.selected_channels
-            && edit.vibration_view_channel_index == current.vibration_view_channel_index
-            && edit.monitor_channel_index == current.monitor_channel_index
-            && edit.monitor_gain_db == current.monitor_gain_db
-    }) {
-        update_config(tx, config_id, config, std::slice::from_ref(field))?;
+    // Only validate them against the catalog when editing more than the filter.
+    if !highpass_fields.is_empty()
+        && !edit.clear_incompatible_golden
+        && edit.hardware_id == current.hardware_id
+        && edit.selected_channels == current.selected_channels
+        && edit.vibration_view_channel_index == current.vibration_view_channel_index
+        && edit.monitor_channel_index == current.monitor_channel_index
+        && edit.monitor_gain_db == current.monitor_gain_db
+    {
+        update_config(tx, config_id, config, &highpass_fields)?;
         return Ok(InputUpdate {
             config_id: config_id.to_string(),
             changed: true,
@@ -387,7 +406,7 @@ fn write(
         )
     });
     let mut fields = saved_fields(config, asset, rate, &edit, layout)?;
-    fields.extend(highpass_field);
+    fields.extend(highpass_fields);
     let changed = !fields.is_empty() || !missing.is_empty() || !incompatible.is_empty();
     if changed {
         update_config(tx, config_id, config, &fields)?;
@@ -456,6 +475,7 @@ fn read_current(snapshot: &Snapshot, warnings: &mut Vec<String>) -> Selection {
         monitor_channel_index: row_index(config.get("monitor_channel_index")),
         monitor_gain_db: number(config.get("monitor_gain_db")).unwrap_or(0.0),
         capture_highpass_20hz_enabled: capture_highpass_20hz_enabled(&snapshot.raw["config"]),
+        capture_highpass_cutoff_hz: capture_highpass_cutoff_hz(&snapshot.raw["config"]),
     }
 }
 
@@ -655,6 +675,13 @@ pub(crate) fn update_config(
     {
         add_capture_highpass_column(tx).map_err(db_error)?;
     }
+    if !config.contains_key(CAPTURE_HIGHPASS_CUTOFF_HZ_COLUMN)
+        && fields
+            .iter()
+            .any(|(field, _)| *field == CAPTURE_HIGHPASS_CUTOFF_HZ_COLUMN)
+    {
+        add_capture_highpass_cutoff_column(tx).map_err(db_error)?;
+    }
     let mut assignments = fields
         .iter()
         .map(|(field, _)| format!("\"{field}\"=?"))
@@ -831,6 +858,7 @@ mod tests {
     use super::*;
     use crate::develop_managed_inputs::{encode_calibration_json, CalibrationChannel};
     use jingchen_backend::config_id_history::record_deletion;
+    use jingchen_backend::legacy_config::DEFAULT_CAPTURE_HIGHPASS_CUTOFF_HZ;
     use rusqlite::params;
 
     fn fixture() -> (tempfile::TempDir, Connection) {
@@ -897,6 +925,7 @@ mod tests {
             monitor_gain_db: -12.0,
             clear_incompatible_golden: false,
             capture_highpass_20hz_enabled: true,
+            capture_highpass_cutoff_hz: DEFAULT_CAPTURE_HIGHPASS_CUTOFF_HZ,
         }
     }
 

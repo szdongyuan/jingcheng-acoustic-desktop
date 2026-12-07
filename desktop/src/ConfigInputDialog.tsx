@@ -9,6 +9,7 @@ type InputFields = {
   monitor_channel_index: number | null;
   monitor_gain_db: number;
   capture_highpass_20hz_enabled: boolean;
+  capture_highpass_cutoff_hz: number;
 };
 
 type InputChannel = { index: number; calibration_valid: boolean };
@@ -25,7 +26,11 @@ type InputDevice = {
   incompatible_golden_channels?: number[];
 };
 export type InputStatus = { revision: string; current: InputFields; devices: InputDevice[]; warnings: string[] };
-export type InputDraft = Omit<InputFields, 'monitor_gain_db'> & { monitor_gain_db: string; clear_incompatible_golden: boolean };
+export type InputDraft = Omit<InputFields, 'monitor_gain_db' | 'capture_highpass_cutoff_hz'> & {
+  monitor_gain_db: string;
+  capture_highpass_cutoff_hz: string;
+  clear_incompatible_golden: boolean;
+};
 type Operation = 'read' | 'save';
 export type InputUpdate = { changed: boolean; warnings: string[] };
 
@@ -80,6 +85,10 @@ export function readInputStatus(value: unknown, configId: string, develop: boole
   const capture_highpass_20hz_enabled = Object.hasOwn(current, 'capture_highpass_20hz_enabled')
     ? current.capture_highpass_20hz_enabled : true;
   if (typeof capture_highpass_20hz_enabled !== 'boolean') return null;
+  const capture_highpass_cutoff_hz = Object.hasOwn(current, 'capture_highpass_cutoff_hz')
+    ? current.capture_highpass_cutoff_hz : 20;
+  if (typeof capture_highpass_cutoff_hz !== 'number' || !Number.isFinite(capture_highpass_cutoff_hz)
+    || capture_highpass_cutoff_hz < 5 || capture_highpass_cutoff_hz > 2000) return null;
   const devices: InputDevice[] = [];
   for (const value of data.devices) {
     const device = readDevice(value, develop);
@@ -90,7 +99,7 @@ export function readInputStatus(value: unknown, configId: string, develop: boole
   return {
     revision: data.revision, devices, warnings: data.warnings,
     current: { hardware_id, selected_channels, vibration_view_channel_index, monitor_channel_index, monitor_gain_db,
-      capture_highpass_20hz_enabled },
+      capture_highpass_20hz_enabled, capture_highpass_cutoff_hz },
   };
 }
 
@@ -99,6 +108,7 @@ export function inputDraftFrom(fields: InputFields, develop: boolean): InputDraf
     ...fields,
     selected_channels: develop || fields.hardware_id !== null ? fields.selected_channels : [],
     monitor_gain_db: String(fields.monitor_gain_db),
+    capture_highpass_cutoff_hz: String(fields.capture_highpass_cutoff_hz),
     clear_incompatible_golden: false,
   };
 }
@@ -126,9 +136,15 @@ export function prepareConfigInputEdit(snapshot: InputStatus, draft: InputDraft,
   if (!Number.isFinite(gain) || gain < -60 || gain > 35) return null;
 
   const { current } = snapshot;
+  const rawCutoff = draft.capture_highpass_cutoff_hz.trim() ? Number(draft.capture_highpass_cutoff_hz) : NaN;
+  const validCutoff = Number.isFinite(rawCutoff) && rawCutoff >= 5 && rawCutoff <= 2000;
+  if (draft.capture_highpass_20hz_enabled && !validCutoff) return null;
+  const cutoff = validCutoff ? rawCutoff : current.capture_highpass_cutoff_hz;
+  const highpassChanged = draft.capture_highpass_20hz_enabled !== current.capture_highpass_20hz_enabled
+    || cutoff !== current.capture_highpass_cutoff_hz;
   // A filter-only edit preserves the saved input, even if it no longer matches the catalog.
   const highpassOnly = !draft.clear_incompatible_golden
-    && draft.capture_highpass_20hz_enabled !== current.capture_highpass_20hz_enabled
+    && highpassChanged
     && draft.hardware_id === current.hardware_id
     && draft.vibration_view_channel_index === current.vibration_view_channel_index
     && draft.monitor_channel_index === current.monitor_channel_index
@@ -154,6 +170,7 @@ export function prepareConfigInputEdit(snapshot: InputStatus, draft: InputDraft,
     monitor_channel_index: keepSelection ? draft.monitor_channel_index : null,
     monitor_gain_db: gain,
     capture_highpass_20hz_enabled: draft.capture_highpass_20hz_enabled,
+    capture_highpass_cutoff_hz: cutoff,
     clear_incompatible_golden: incompatible > 0 && draft.clear_incompatible_golden,
     ...(develop ? { expected_hardware_revision: device?.hardware_revision ?? null } : {}),
   } };
@@ -277,8 +294,13 @@ export function ConfigInputFields({ snapshot, draft, develop, editing, onDraft, 
     </>}
     <label>监听增益（dB）<input type="number" required={!inline} min={-60} max={35} step="any" value={draft.monitor_gain_db} disabled={!editing}
       onChange={event => onDraft({ ...draft, monitor_gain_db: event.target.value })} /></label>
-    <label className="checkbox-label"><input type="checkbox" checked={draft.capture_highpass_20hz_enabled} disabled={!editing}
-      onChange={event => onDraft({ ...draft, capture_highpass_20hz_enabled: event.target.checked })} />启动音频通道20Hz高通滤波</label>
+    <div className="config-input-grid">
+      <label className="checkbox-label"><input type="checkbox" checked={draft.capture_highpass_20hz_enabled} disabled={!editing}
+        onChange={event => onDraft({ ...draft, capture_highpass_20hz_enabled: event.target.checked })} />启用音频通道高通滤波</label>
+      <label>高通截止频率（Hz）<input type="number" required={!inline && draft.capture_highpass_20hz_enabled} min={5} max={2000} step="any"
+        value={draft.capture_highpass_cutoff_hz} disabled={!editing || !draft.capture_highpass_20hz_enabled}
+        onChange={event => onDraft({ ...draft, capture_highpass_cutoff_hz: event.target.value })} /></label>
+    </div>
     {incompatible > 0 && <>
       <p className="hardware-warning">有 {incompatible} 个黄金样本绑定与所选输入不兼容。清除绑定后，依赖黄金样本的判定项将保持待判定，直到重新绑定匹配的样本。</p>
       <label className="checkbox-label"><input type="checkbox" checked={draft.clear_incompatible_golden} disabled={!editing}

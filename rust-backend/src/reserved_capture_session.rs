@@ -1121,7 +1121,7 @@ mod tests {
     #[test]
     fn reservation_passes_frozen_filter_to_the_common_source_open() {
         use crate::audio::CaptureFilterPolicy;
-        let policy = CaptureFilterPolicy { highpass_20hz_enabled: true, vibration_channel: Some(1) };
+        let policy = CaptureFilterPolicy { highpass_20hz_enabled: true, vibration_channel: Some(1), cutoff_milli_hz: 0 };
         for (host, diagnostic) in [(HostKind::Wasapi, false), (HostKind::Asio, false), (HostKind::Wasapi, true)] {
             let mut request = request();
             request.input.host = host;
@@ -1146,7 +1146,7 @@ mod tests {
             let mut request = request();
             request.input.host = host;
             request.input.sample_rate = 40;
-            request.filter_policy = CaptureFilterPolicy { highpass_20hz_enabled: true, vibration_channel: Some(1) };
+            request.filter_policy = CaptureFilterPolicy { highpass_20hz_enabled: true, vibration_channel: Some(1), cutoff_milli_hz: 0 };
             let mut manifest: CaptureManifest = serde_json::from_slice(&request.manifest_json).unwrap();
             manifest.sample_rate = 40;
             manifest.expected_frames = 1;
