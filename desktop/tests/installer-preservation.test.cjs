@@ -9,7 +9,7 @@ const { test } = require('node:test');
 const { getMakeNsisPath, getNsisPluginsPath } = require('app-builder-lib/out/toolsets/windows');
 const writeUninstallFiles = require('../installer/uninstall-files.cjs');
 
-const product = '精诚电机声学检测系统';
+const product = '精成电机声学检测系统';
 const uninstallFilename = 'Uninstall fixture.exe';
 const payload = [
   `${product}.exe`, 'resources/app.asar', 'resources/backend/jingchen-backend.exe',
@@ -279,7 +279,7 @@ test('NSIS leaves running processes and recording data intact', { skip: process.
   }
 
   for (const [name, status] of [
-    [`${product}.exe`, 2], ['JINGCHEN-BACKEND.EXE', 2], ['精成电机.exe', 2], ['精成电机-copy.exe', 0],
+    [`${product}.exe`, 2], ['精诚电机声学检测系统.exe', 2], ['JINGCHEN-BACKEND.EXE', 2], ['精成电机.exe', 2], ['精成电机-copy.exe', 0],
   ]) {
     const mock = path.join(root, name);
     fs.copyFileSync(path.join(process.env.SystemRoot, 'System32', 'ping.exe'), mock);

@@ -1,7 +1,7 @@
 {
   "name": "jingcheng-acoustic-desktop",
   "version": "0.1.0",
-  "description": "精诚电机声学检测系统桌面应用",
+  "description": "精成电机声学检测系统桌面应用",
   "main": "dist-electron/main.js",
   "private": true,
   "scripts": {
@@ -40,7 +40,7 @@
   },
   "build": {
     "appId": "com.jingcheng.acoustic",
-    "productName": "精诚电机声学检测系统",
+    "productName": "精成电机声学检测系统",
     "publish": null,
     "directories": {
       "output": "release"

@@ -100,6 +100,13 @@
     StrCmp $5 1 +2
     StrCmp $5 3 +1 jc_guard_refuse
 
+    StrCpy $7 "精诚电机声学检测系统.exe"
+    StrCpy $5 0
+    System::Call 'kernel32::CompareStringOrdinal(w r3,i -1,w r7,i -1,i 1)i.r5'
+    StrCmp $5 2 jc_guard_busy
+    StrCmp $5 1 +2
+    StrCmp $5 3 +1 jc_guard_refuse
+
   jc_guard_next:
     ; The System plugin's ?e captures GetLastError immediately after the call.
     StrCpy $2 0

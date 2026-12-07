@@ -693,7 +693,7 @@ function createWindow(): void {
     minHeight: 680,
     show: false,
     autoHideMenuBar: true,
-    title: "精诚电机声学检测系统",
+    title: "精成电机声学检测系统",
     icon: resolveWindowIconPath({
       isPackaged: app.isPackaged,
       resourcesPath: process.resourcesPath,

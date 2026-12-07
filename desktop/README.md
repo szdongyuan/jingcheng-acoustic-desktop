@@ -33,7 +33,7 @@ python .\desktop\tests\develop_fault_fixture.py create $smokeRoot
 
 ## 安装与打包验收
 
-如已运行 `npm run dist`，可在上述隔离环境中关闭开发窗口，运行 `$env:JINGCHEN_BACKEND_PATH = $null`，再从仓库根目录执行 `& '.\desktop\release\win-unpacked\精诚电机声学检测系统.exe' "--user-data-dir=$smokeRoot\profile"`，使用包内侧车查看相同夹具。
+如已运行 `npm run dist`，可在上述隔离环境中关闭开发窗口，运行 `$env:JINGCHEN_BACKEND_PATH = $null`，再从仓库根目录执行 `& '.\desktop\release\win-unpacked\精成电机声学检测系统.exe' "--user-data-dir=$smokeRoot\profile"`，使用包内侧车查看相同夹具。
 
 录音和数据库由运行应用的账户写入数据根。全用户安装到受保护目录时，将 `JINGCHEN_BASE_DIR` 指向可写数据根。更新和卸载前，从应用完成安全退出。安装器在解包和调用旧卸载器前检查录音程序与侧车的进程快照。卸载按安装包的文件清单逐项清理，保留业务数据及其他文件。升级时核对旧卸载器的登记命令和文件摘要。未通过核对时，须先把业务数据迁移到独立目录再处理旧安装。
 

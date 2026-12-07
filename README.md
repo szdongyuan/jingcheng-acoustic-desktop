@@ -1,4 +1,4 @@
-# 精诚电机 - 声学检测系统
+# 精成电机 - 声学检测系统
 
 基于 **Electron 39 + React 19 + TypeScript + Rust (`jingchen-backend` / CPAL)** 的电机声学与振动工业检测桌面应用（已完成从原版 PyQt6 架构的全量重构）。
 
