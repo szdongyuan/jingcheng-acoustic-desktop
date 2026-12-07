@@ -22,14 +22,19 @@ export function CalibrationWaveform({
     const draw = () => {
       const width = node.clientWidth || 640;
       const height = 140;
-      const plotLeft = 58;
-      const plotWidth = Math.max(40, width - 70);
       const dpr = window.devicePixelRatio || 1;
       node.width = width * dpr;
       node.height = height * dpr;
       const ctx = node.getContext('2d');
       if (!ctx) return;
       ctx.scale(dpr, dpr);
+      const positiveTick = `+${scaleLabel}`;
+      const negativeTick = `−${scaleLabel}`;
+      ctx.font = '11px sans-serif';
+      const measuredLabelWidth = typeof ctx.measureText === 'function'
+        ? Math.max(ctx.measureText(positiveTick).width, ctx.measureText(negativeTick).width) : 0;
+      const plotLeft = Math.max(58, Math.ceil(measuredLabelWidth) + 12);
+      const plotWidth = Math.max(40, width - plotLeft - 12);
       ctx.fillStyle = '#f7fafb';
       ctx.fillRect(0, 0, width, height);
       ctx.strokeStyle = '#dce5ea';
@@ -42,10 +47,9 @@ export function CalibrationWaveform({
         ctx.stroke();
       }
       ctx.fillStyle = '#637583';
-      ctx.font = '11px sans-serif';
-      ctx.fillText(`+${scaleLabel}`, 4, 12);
+      ctx.fillText(positiveTick, 4, 12);
       ctx.fillText('0', 8, 74);
-      ctx.fillText(`−${scaleLabel}`, 4, 121);
+      ctx.fillText(negativeTick, 4, 121);
       ctx.fillText('0 s', plotLeft, 138);
       ctx.fillText(`${duration.toFixed(2)} s`, width - 54, 138);
       const points = envelope.slice(0, 512);

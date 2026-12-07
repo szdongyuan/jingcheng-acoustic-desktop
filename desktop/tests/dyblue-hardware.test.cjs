@@ -737,6 +737,50 @@ for (const [origin, weighting] of [['explicit', 'C'], ['dirty start', 'Z'], ['di
   });
 }
 
+test('an uncalibrated channel can apply weighting and dirty-start acoustic calibration with blank sensitivity', async () => {
+  const s = store({ disk: workbench([row('主麦', '5', { sensitivity_mv_pa: null, calibration_source: 'manual' })]) });
+  s.overrides[rpc.calibration_start] = p => ok(captureSnapshot(p, 'measured', { correction_db: 120 }));
+  await mount(s, async doc => {
+    assert.equal(tableBadge(doc).textContent, '未标定');
+    const box = await settings(doc);
+    assert.equal(field(box, '灵敏度').value, '');
+    await click(button(box, '应用参数'));
+    const alert = doc.querySelector('[role="alertdialog"]');
+    assert.match(alert.textContent, /灵敏度必须为大于 0 的有限数字/);
+    await click(button(alert, '确定'));
+
+    await edit(field(box, '计权方式'), 'C');
+    await click(button(box, '应用参数'));
+    assert.equal(doc.querySelector('[role="alertdialog"] [role="alert"]')?.textContent, undefined,
+      'capture-only Apply accepts the unchanged blank');
+    assert.equal(button(box, '撤销编辑').disabled, true);
+    assert.match(box.querySelector('.calibration-context').textContent, /C 计权$/);
+    await edit(field(box, '计权方式'), 'Z');
+    await click(button(box, '返回'));
+    assert.ok(!actionTexts(doc).includes('测试录制'));
+    await click(button(box, '开始校准'));
+    assert.equal(doc.querySelector('[role="alertdialog"] [role="alert"]')?.textContent, undefined);
+    assert.deepEqual(s.params(rpc.calibration_start).map(p => [p.purpose, p.weighting]), [['calibration', 'Z']]);
+    assert.match(field(box, '候选灵敏度').textContent, /50\.000 mV\/Pa/);
+    assert.equal(s.count(rpc.save_managed_calibration), 0);
+    assert.equal(s.count(rpc.channel_workbench_save), 0);
+  });
+});
+
+test('test recording rejects a cleared sensitivity draft before starting or saving', async () => {
+  const s = halfVoltStore();
+  await mount(s, async doc => {
+    const box = await settings(doc);
+    await edit(field(box, '灵敏度'), '');
+    await edit(field(box, '计权方式'), 'C');
+    await click(button(box, '返回'));
+    await click(button(box, '测试录制'));
+    assert.match(doc.querySelector('[role="alertdialog"]').textContent, /灵敏度必须为大于 0 的有限数字/);
+    assert.equal(s.count(rpc.calibration_start), 0);
+    assert.equal(s.count(rpc.save_managed_calibration), 0);
+  });
+});
+
 test('calibration rejects an invalid weighting selection before starting or saving', async () => {
   const s = store({ disk: workbench([row('主麦', '5', { sensitivity_mv_pa: 50, calibration_source: 'default' })]) });
   await mount(s, async doc => {
@@ -774,7 +818,7 @@ test('an unassigned calibration row saves a range edit only to the workbench and
   });
 });
 
-test('applied weighting survives switching calibration channels and applying a measured candidate', async () => {
+test('applying a measured candidate keeps capture drafts undoable against the applied settings', async () => {
   const s = store({ inputs: [asset({ channels: [channel(0, 10, 50), channel(1, 10, 50)] })],
     disk: workbench([row('主麦', '5', { sensitivity_mv_pa: 50 }), row('副麦', '5', { physical_channel: 2, sensitivity_mv_pa: 50 })]) });
   s.overrides[rpc.calibration_start] = p => ok(captureSnapshot(p, 'measured', { correction_db: correction(75) }));
@@ -797,11 +841,24 @@ test('applied weighting survives switching calibration channels and applying a m
     await click(button(box, '返回'));
     await click(button(box, '重新校准'));
     assert.deepEqual(s.params(rpc.calibration_start).map(p => [p.channel_index, p.weighting]), [[1, 'Z']]);
+    await click(button(box, '校准设置…'));
+    const captureEdits = [
+      ['计权方式', 'C', 'Z'], ['校准器级别', '114', '94'], ['频率', '900', '1000'],
+      ['级别修正', '2', '0'], ['有效录制时长', '8', '5'],
+    ];
+    for (const [label, draft] of captureEdits) await edit(field(box, label), draft);
+    await edit(field(box, '灵敏度'), '90');
+    await edit(field(box, '采集卡量程'), '2.5');
+    await click(button(box, '返回'));
     await click(button(box, '应用校准'));
     assert.equal(s.disk.rows[1].calibration_source, 'acoustic_capture');
     await click(button(box, '校准设置…'));
     assert.equal(field(box, '灵敏度').value, '75');
-    assert.equal(field(box, '计权方式').value, 'Z');
+    assert.equal(field(box, '采集卡量程').value, '10');
+    for (const [label, draft] of captureEdits) assert.equal(field(box, label).value, draft);
+    await click(button(box, '撤销编辑'));
+    for (const [label, , applied] of captureEdits) assert.equal(field(box, label).value, applied);
+    assert.equal(field(box, '灵敏度').value, '75');
     assert.equal(button(box, '撤销编辑').disabled, true);
   });
 });
@@ -836,13 +893,17 @@ test('a failed restart does not relabel a retained legacy test recording', async
   });
 });
 
-function waveformDraws(doc) {
+function waveformDraws(doc, measure) {
   let draw;
   doc.defaultView.HTMLCanvasElement.prototype.getContext = type => {
     assert.equal(type, '2d');
     let points;
     return {
       scale: noop,
+      ...(measure && { measureText(label) {
+        assert.equal(this.font, '11px sans-serif');
+        return { width: measure(label) };
+      } }),
       fillRect() { draw = { texts: [], strokes: [] }; },
       fillText(...args) { draw.texts.push(args); },
       beginPath() { points = []; },
@@ -851,16 +912,17 @@ function waveformDraws(doc) {
       stroke() { draw.strokes.push(points); },
     };
   };
-  return (tick, duration, samples = []) => {
+  return (tick, duration, samples = [], plotLeft = 58) => {
     const box = modal(doc);
     const canvas = box.querySelector('canvas');
     assert.equal(canvas.getAttribute('aria-label'), `波形 ±${tick} V · ${duration} 秒`);
     const labels = draw.texts.map(([label]) => label);
     assert.ok(labels.includes(`+${tick} V`));
     assert.ok(labels.includes(`−${tick} V`));
-    assert.deepEqual(draw.texts.find(([label]) => label === '0 s'), ['0 s', 58, 138]);
-    assert.deepEqual(draw.strokes, [[58], [58], [58], [58], [58], samples]);
+    assert.deepEqual(draw.texts.find(([label]) => label === '0 s'), ['0 s', plotLeft, 138]);
+    assert.deepEqual(draw.strokes, [...Array.from({ length: 5 }, () => [plotLeft]), samples]);
     assert.equal(labels.includes('尚无采样'), samples.length === 0);
+    return draw;
   };
 }
 
@@ -885,6 +947,85 @@ for (const vPeak of [0.5, undefined]) test(`waveform clears the retained envelop
     checkDraw('10.0', 6);
     assert.equal(field(box, '当前电平').textContent, '—');
     assert.equal(box.querySelector('[role="status"]').textContent, '待录制');
+  });
+});
+
+test('a partial range repair invalidates a retained legacy waveform even though saving reports an error', async () => {
+  const s = halfVoltStore();
+  s.overrides[rpc.calibration_start] = p => ok(captureSnapshot(p, 'measured', {
+    rms: 0.05, target_frames: 307200, envelope: [{ min: -0.25, max: 0.5 }],
+  }));
+  s.overrides[rpc.channel_workbench_save] = () => {
+    s.disk.rows[0].full_scale_v_peak = 10;
+    return timeout();
+  };
+  await mount(s, async doc => {
+    const checkDraw = waveformDraws(doc);
+    await click(field(doc, '主麦校准'));
+    const box = modal(doc);
+    await click(button(box, '测试录制'));
+    checkDraw('0.500', 6, [58]);
+    await click(button(box, '校准设置…'));
+    await edit(field(box, '采集卡量程'), 10);
+    await edit(field(box, '灵敏度'), 75);
+    await click(button(box, '应用参数'));
+    const alert = doc.querySelector('[role="alertdialog"]');
+    assert.match(alert.textContent, new RegExp(repairOnly));
+    assert.equal(field(doc, '主麦量程').value, '10');
+    assert.equal(field(doc, '主麦灵敏度').value, '50');
+    await click(button(alert, '确定'));
+    await click(button(box, '返回'));
+    checkDraw('10.0', 6);
+    assert.equal(field(box, '当前电平').textContent, '—');
+  });
+});
+
+test('a legacy waveform uses the range committed by a dirty start, not the prior row range', async () => {
+  const s = halfVoltStore();
+  s.overrides[rpc.calibration_start] = p => ok(captureSnapshot(p, 'measured', {
+    rms: 0.05, target_frames: 307200, envelope: [{ min: -0.25, max: 0.5 }],
+  }));
+  await mount(s, async doc => {
+    const checkDraw = waveformDraws(doc);
+    const box = await settings(doc);
+    await edit(field(box, '采集卡量程'), 10);
+    await click(button(box, '返回'));
+    await click(button(box, '测试录制'));
+    assert.equal(field(doc, '主麦量程').value, '10');
+    assert.equal(s.count(rpc.calibration_start), 1);
+    checkDraw('10.0', 6, [58]);
+  });
+});
+
+test('tiny WASAPI voltage ticks expand the measured left margin beyond 58 pixels', async () => {
+  const host = 'Wasapi';
+  const s = store({ inputs: [asset({ host, channels: [channel(0, 0.000001, 50), channel(1)] })],
+    disk: workbench([row('主麦', '5', { protocol: host, device_id: device(host).id, device_name: device(host).name,
+      full_scale_v_peak: 0.000001, sensitivity_mv_pa: 50 })]) });
+  s.overrides[rpc.calibration_start] = p => ok(captureSnapshot(p, 'measured', {
+    rms: 0.05, target_frames: 307200, envelope: [{ min: -0.25, max: 0.5 }, { min: -0.5, max: 0.25 }],
+  }));
+  const widths = new Map([['+0.00000100 V', 68.25], ['−0.00000100 V', 73.25], ['+0.500 V', 42], ['−0.500 V', 44]]);
+  await mount(s, async doc => {
+    const measured = new Set();
+    const checkDraw = waveformDraws(doc, label => {
+      measured.add(label);
+      return widths.get(label);
+    });
+    await click(field(doc, '主麦校准'));
+    const box = modal(doc);
+    await click(button(box, '测试录制'));
+    const draw = checkDraw('0.00000100', 6, [86, 628], 86);
+    assert.ok(draw.strokes[0][0] > 58);
+    for (const [label, x] of draw.texts.filter(([label]) => /^[+−]/.test(label))) {
+      assert.ok(measured.has(label));
+      assert.ok(x + widths.get(label) < draw.strokes[0][0], `${label} must end before the grid`);
+    }
+    await click(button(box, '校准设置…'));
+    await edit(field(box, '采集卡量程'), 0.5);
+    await click(button(box, '应用参数'));
+    await click(button(box, '返回'));
+    checkDraw('0.500', 6);
   });
 });
 

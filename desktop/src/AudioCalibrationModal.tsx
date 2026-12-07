@@ -215,7 +215,7 @@ export function AudioCalibrationModal({
   });
   const [baseline, setBaseline] = useState<CalibrationSettingsDraft>(settings);
   const [job, setJob] = useState<CaptureJobSnapshot | null>(null);
-  const [jobWeighting, setJobWeighting] = useState<{ jobId: string; weighting: Weighting } | null>(null);
+  const [jobFallback, setJobFallback] = useState<{ jobId: string; weighting: Weighting; vPeak: number } | null>(null);
   const [jobPurpose, setJobPurpose] = useState<Purpose>('calibration');
   const [jobDurationS, setJobDurationS] = useState(5);
   const [appliedJobId, setAppliedJobId] = useState<string | null>(null);
@@ -255,7 +255,7 @@ export function AudioCalibrationModal({
   const discardJob = useCallback(() => {
     activeJobIdRef.current = null;
     setJob(null);
-    setJobWeighting(null);
+    setJobFallback(null);
   }, []);
 
   const stopActiveCapture = useCallback(async () => {
@@ -354,22 +354,25 @@ export function AudioCalibrationModal({
     return { levelDb: levelDb as 94 | 114, frequencyHz, levelCorrectionDb, durationS, weighting };
   };
 
-  const applyParams = async (origin: 'explicit' | 'startCapture' = 'explicit'):
-    Promise<{ asset: ManagedInput; binding: NativeBinding | null } | null> => {
+  const applyParams = async (origin: 'explicit' | Purpose = 'explicit'):
+    Promise<{ asset: ManagedInput; binding: NativeBinding | null; vPeak: number } | null> => {
     if (!row) return null;
     try {
       const vPeak = isFinitePositive(settings.voltage, '采集卡量程');
-      const sMvPa = isFinitePositive(settings.sensitivity, '灵敏度');
-      validateCaptureParams(settings);
       // The displayed baseline may have fewer digits than the saved value.
       const rangeChanged = vPeak !== Number(baseline.voltage) && vPeak !== row.full_scale_v_peak;
-      const sensitivityChanged = sMvPa !== Number(baseline.sensitivity) && sMvPa !== row.sensitivity_mv_pa;
-      const physicalChanged = rangeChanged || sensitivityChanged;
       const captureDirty = settings.level !== baseline.level || settings.frequency !== baseline.frequency
         || settings.correction !== baseline.correction || settings.duration !== baseline.duration || settings.weighting !== baseline.weighting;
-      if (!physicalChanged && (captureDirty || origin === 'startCapture')) {
+      const skipSaveIfUnchanged = captureDirty || origin !== 'explicit';
+      const allowBlankSensitivity = !rangeChanged && skipSaveIfUnchanged && origin !== 'test'
+        && row.sensitivity_mv_pa === null && baseline.sensitivity === '' && settings.sensitivity.trim() === '';
+      const sMvPa = allowBlankSensitivity ? undefined : isFinitePositive(settings.sensitivity, '灵敏度');
+      const sensitivityChanged = sMvPa !== undefined && sMvPa !== Number(baseline.sensitivity) && sMvPa !== row.sensitivity_mv_pa;
+      const physicalChanged = rangeChanged || sensitivityChanged;
+      validateCaptureParams(settings);
+      if (!physicalChanged && skipSaveIfUnchanged) {
         setBaseline(settings);
-        return asset ? { asset, binding: activeBinding } : null;
+        return asset ? { asset, binding: activeBinding, vPeak: rowRangeV } : null;
       }
 
       setCommand('saveParams');
@@ -383,7 +386,7 @@ export function AudioCalibrationModal({
       }
       if (nextRange !== rowRangeV && job && !captureActive) discardJob();
       setBaseline(settings);
-      return result.kind === 'managed' ? { asset: result.asset, binding: result.binding } : null;
+      return result.kind === 'managed' ? { asset: result.asset, binding: result.binding, vPeak: nextRange } : null;
     } catch (error) {
       if (mountedRef.current) setPopupError(sanitizeDeviceText(errorMessage(error)));
       return null;
@@ -424,10 +427,11 @@ export function AudioCalibrationModal({
   const matchingJob = !!job && !!asset && !!activeBinding
     && job.hardwareId === asset.hardware_id
     && job.channelIndex === row.physical_channel - 1;
-  const compatibleJob = matchingJob && (captureActive || job?.vPeak == null || Math.abs(job.vPeak - rowRangeV) <= 1e-9);
-  const activeWeighting: Weighting = (compatibleJob && job?.weighting) ? job.weighting
-    : (compatibleJob && jobWeighting && jobWeighting.jobId === job?.jobId ? jobWeighting.weighting : baseline.weighting);
-  const waveformScaleV = (compatibleJob && captureActive && job?.vPeak != null && job.vPeak > 0) ? job.vPeak : rowRangeV;
+  const matchingFallback = jobFallback?.jobId === job?.jobId ? jobFallback : null;
+  const effectiveJobVPeak = job?.vPeak ?? matchingFallback?.vPeak ?? null;
+  const compatibleJob = matchingJob && (captureActive || effectiveJobVPeak === null || Math.abs(effectiveJobVPeak - rowRangeV) <= 1e-9);
+  const activeWeighting: Weighting = (compatibleJob ? job?.weighting ?? matchingFallback?.weighting : null) ?? baseline.weighting;
+  const waveformScaleV = (compatibleJob && captureActive ? effectiveJobVPeak : null) ?? rowRangeV;
 
   const startCapture = async (purpose: Purpose) => {
     if (!captureEnabled || blocked || command !== null || captureActive) return;
@@ -436,7 +440,7 @@ export function AudioCalibrationModal({
         throw new Error('请先在表格中选择系统设备并确认通道已启用');
       }
       const captureParams = validateCaptureParams(settings);
-      const target = dirty ? await applyParams('startCapture') : { asset, binding: activeBinding };
+      const target = dirty ? await applyParams(purpose) : { asset, binding: activeBinding, vPeak: rowRangeV };
       if (!target || !mountedRef.current) return;
       if (!target.binding) throw new Error('请重新确认设备绑定后再开始录制');
       if (purpose === 'test' && !dirty && validSensitivity === null) {
@@ -476,7 +480,7 @@ export function AudioCalibrationModal({
         setAppliedJobId(null);
         setJobPurpose(purpose);
         setJobDurationS(captureParams.durationS);
-        setJobWeighting({ jobId: snap.jobId, weighting: captureParams.weighting });
+        setJobFallback({ jobId: snap.jobId, weighting: captureParams.weighting, vPeak: snap.vPeak ?? target.vPeak });
         setJob(snap);
       } else {
         discardJob();
@@ -511,9 +515,9 @@ export function AudioCalibrationModal({
         setAppliedJobId(snap.jobId);
         await onAppliedCapture(row.id, candidateMvPa, snap.managedInput);
         if (mountedRef.current) {
-          const next = settingsFromRow({ ...row, sensitivity_mv_pa: candidateMvPa }, settings);
-          setSettings(next);
-          setBaseline(next);
+          const nextBaseline = settingsFromRow({ ...row, sensitivity_mv_pa: candidateMvPa }, baseline);
+          setBaseline(nextBaseline);
+          setSettings(prev => ({ ...prev, voltage: nextBaseline.voltage, sensitivity: nextBaseline.sensitivity }));
         }
       } else if (snap?.error) {
         setPopupError(snap.error);
