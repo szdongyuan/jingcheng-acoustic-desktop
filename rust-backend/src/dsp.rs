@@ -1069,6 +1069,16 @@ impl CaptureHighPassFilter {
         })
     }
 
+    pub(crate) fn magnitude_at(&self, freq_hz: f64, rate: f64) -> f64 {
+        let z_inv = Complex::from_polar(1.0, -2.0 * PI * freq_hz / rate);
+        let z_inv_sq = z_inv * z_inv;
+        self.sections.iter().map(|section| {
+            let [b0, b1, b2] = section.b;
+            let [a1, a2] = section.a;
+            ((z_inv * b1 + z_inv_sq * b2 + b0) / (z_inv * a1 + z_inv_sq * a2 + 1.0)).norm()
+        }).product()
+    }
+
     /// Replace non-finite samples with silence without advancing the filter.
     pub fn process_sample(&mut self, x: f32) -> f32 {
         if !x.is_finite() {
@@ -1687,6 +1697,15 @@ mod capture_highpass_tests {
                     }
                 }
                 let db = 10.0 * (output_power / input_power).log10();
+                let magnitude = filter.magnitude_at(hz, rate);
+                if hz == 0.0 {
+                    assert_eq!(magnitude, 0.0);
+                } else {
+                    assert!(
+                        (20.0 * magnitude.log10() - db).abs() < 1e-5,
+                        "{hz} Hz @ {rate} Hz"
+                    );
+                }
                 assert!(
                     (min_db..=max_db).contains(&db),
                     "{rate} Hz @ {hz} Hz: {db} dB"

@@ -102,6 +102,8 @@ struct State {
     outcome: Option<Outcome>,
     #[cfg(feature = "production-audio")]
     display: develop::CalibrationDisplay,
+    #[cfg(feature = "production-audio")]
+    v_peak: Option<f64>,
 }
 
 enum Outcome {
@@ -499,6 +501,8 @@ impl State {
             snapshot["expected_binding_revision"] = json!(revisions.binding.to_string());
             snapshot["correction_db"] = json!(correction.map(|value| value.correction_db));
             snapshot["measured_dbfs"] = json!(correction.map(|value| value.measured_dbfs));
+            snapshot["weighting"] = json!(revisions.weighting.as_str());
+            snapshot["v_peak"] = json!(self.v_peak);
             let envelope: Vec<Value> = self
                 .display
                 .envelope
@@ -648,6 +652,8 @@ mod tests {
             if status["phase"] == "failed" {
                 assert_eq!(status["error"]["code"], "DATABASE_ERROR");
                 assert_eq!(status["deviation_pa_per_v"], Value::Null);
+                assert!(status.get("weighting").is_none());
+                assert!(status.get("v_peak").is_none());
                 break;
             }
             assert!(Instant::now() < deadline);

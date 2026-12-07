@@ -1611,11 +1611,13 @@ test('acquisition hardware table supports one-click rebind, inline range/sensiti
       channel_index: 1, range_only: false, full_scale_v_peak: 2, trusted: true, correction_db: 100 });
     assert.doesNotMatch(document.body.textContent, /待确认|绑定已过期/);
 
-    // Open calibration modal -> waveform, live SPL area, settings sub-view with card range & sensitivity
+    // Open calibration modal -> physical waveform, live SPL area and capture settings.
+    window.HTMLCanvasElement.prototype.getContext = () => null;
     await React.act(async () => document.querySelector('button[aria-label="董源 6CH 声卡 CH2校准"]').click());
     const dialog = document.querySelector('[role="dialog"][aria-labelledby="audio-calibration-title"]');
     assert.ok(dialog);
-    assert.ok(dialog.querySelector('canvas.calibration-waveform'));
+    assert.equal(dialog.querySelector('canvas.calibration-waveform').getAttribute('aria-label'), '波形 ±2.00 V · 6 秒');
+    assert.match(dialog.querySelector('.calibration-context').textContent, /校准器 94 dB · A 计权$/);
     assert.ok(dialog.querySelector('select[aria-label="校准通道"]'));
     assert.ok(dialog.querySelector('p[aria-label="当前灵敏度"]'));
     assert.ok(dialog.querySelector('p[aria-label="采集链量程"]'));
@@ -1629,6 +1631,12 @@ test('acquisition hardware table supports one-click rebind, inline range/sensiti
     assert.ok(dialog.querySelector('input[aria-label="频率"]'));
     assert.ok(dialog.querySelector('input[aria-label="级别修正"]'));
     assert.ok(dialog.querySelector('input[aria-label="有效录制时长"]'));
+    const weighting = dialog.querySelector('.calibration-fields select[aria-label="计权方式"]');
+    assert.ok(weighting);
+    assert.equal(weighting.value, 'A');
+    assert.deepEqual([...weighting.options].map(option => [option.value, option.textContent]), [
+      ['A', 'A 计权 (dB(A))'], ['C', 'C 计权 (dB(C))'], ['Z', 'Z 计权 (dB(Z))'],
+    ]);
     await React.act(async () => goldenButton(dialog, '应用参数').click());
     assert.equal(calCalls.length, 2, 'applying unchanged settings must not rewrite saved calibration');
     assert.equal(document.querySelector('[role="dialog"][aria-labelledby="audio-calibration-title"]').querySelector('button[aria-label="关闭对话框"]') !== null, true);

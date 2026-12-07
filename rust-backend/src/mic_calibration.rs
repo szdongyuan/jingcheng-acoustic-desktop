@@ -2,6 +2,7 @@
 //! The CPAL callback and its queue are shared with capture. All measurement
 //! work runs on the caller's worker, outside that callback.
 
+use std::f64::consts::{PI, TAU};
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
@@ -9,6 +10,9 @@ use std::time::{Duration, Instant};
 
 use crate::audio::AudioBlock;
 use crate::cpal_input::{InputConfig, InputStream};
+use crate::dsp::{CaptureHighPassFilter, CAPTURE_HIGHPASS_CUTOFF_HZ};
+use crate::live_spl::{WeightingFilter, MIN_WEIGHTED_RATE};
+use rustfft::num_complex::Complex;
 
 const FRAME_TIMEOUT: Duration = Duration::from_secs(2);
 const CAPTURE_TIMEOUT: Duration = Duration::from_secs(8);
@@ -47,7 +51,8 @@ pub struct Progress {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Measurement {
-    /// AC RMS of the selected, normalized PCM, before applying calibration.
+    /// RMS in the input units (normalized PCM or physical volts), before
+    /// applying calibration.
     pub rms: f64,
     pub deviation_pa_per_v: f64,
     pub received_frames: u64,
@@ -192,8 +197,163 @@ fn check_cancelled(stopping: &AtomicBool) -> Result<(), MeasureError> {
     Ok(())
 }
 
-/// Frame accumulator for a finite five-second capture. A resident input
-/// worker can feed an already projected physical channel as one-channel PCM.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CalibrationWeighting {
+    A,
+    C,
+    Z,
+}
+
+impl CalibrationWeighting {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::A => "A",
+            Self::C => "C",
+            Self::Z => "Z",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ConditioningMode {
+    Raw,
+    CalibrationTone { center_hz: f64 },
+    TestLevel { weighting: CalibrationWeighting },
+}
+
+struct BandpassFilter {
+    denominators: [[f64; 2]; 3],
+    gain: f64,
+    delays: [[f64; 2]; 3],
+}
+
+impl BandpassFilter {
+    fn new(center_hz: f64, rate: f64, highpass: &CaptureHighPassFilter) -> Self {
+        // Pre-warp the digital center and lower edge. Reflect the edge in
+        // the analog bandpass transform, not around the digital center.
+        let warp = |hz: f64| 2.0 * (PI * hz / rate).tan();
+        let center = warp(center_hz);
+        let bandwidth = 2.0 * (center - warp(center_hz * 2.0_f64.powf(-0.25)));
+        let roots = |pole: Complex<f64>| {
+            let half = pole * (bandwidth / 2.0);
+            let discriminant = (half * half - center * center).sqrt();
+            [half + discriminant, half - discriminant].map(|s| (s + 2.0) / (-s + 2.0))
+        };
+        // The real prototype pole yields a real second-order denominator.
+        // Each root from the positive-imaginary prototype pole is paired
+        // with its conjugate from the negative-imaginary prototype pole.
+        let [z0, z1] = roots(Complex::new(-1.0, 0.0));
+        let [z2, z3] = roots(Complex::new(-0.5, 3.0_f64.sqrt() / 2.0));
+        let denominators = [
+            [-(z0 + z1).re, (z0 * z1).re],
+            [-2.0 * z2.re, z2.norm_sqr()],
+            [-2.0 * z3.re, z3.norm_sqr()],
+        ];
+        let z_inv = Complex::from_polar(1.0, -TAU * center_hz / rate);
+        let z_inv_sq = z_inv * z_inv;
+        let magnitude = denominators.iter().fold(
+            highpass.magnitude_at(center_hz, rate),
+            |combined, &[a1, a2]| {
+                combined * ((-z_inv_sq + 1.0) / (z_inv * a1 + z_inv_sq * a2 + 1.0)).norm()
+            },
+        );
+        Self {
+            denominators,
+            gain: magnitude.cbrt().recip(),
+            delays: [[0.0; 2]; 3],
+        }
+    }
+
+    fn push(&mut self, mut sample: f64) -> f64 {
+        for (&[a1, a2], delays) in self.denominators.iter().zip(&mut self.delays) {
+            // Direct form II transposed; zeros at DC and Nyquist.
+            let feed = self.gain * sample;
+            let output = feed + delays[0];
+            *delays = [delays[1] - a1 * output, -feed - a2 * output]
+                .map(|delay| if delay.is_subnormal() { 0.0 } else { delay });
+            sample = output;
+        }
+        sample
+    }
+}
+
+enum Conditioner {
+    Tone(BandpassFilter),
+    Level(WeightingFilter),
+}
+
+enum Accumulator {
+    Raw {
+        mean: f64,
+        squared_deviation: f64,
+    },
+    Conditioned {
+        highpass: CaptureHighPassFilter,
+        filter: Conditioner,
+        square_sum: f64,
+        compensation: f64,
+        raw_active_first: Option<f32>,
+        raw_active_varied: bool,
+    },
+}
+
+impl Accumulator {
+    fn raw() -> Self {
+        Self::Raw {
+            mean: 0.0,
+            squared_deviation: 0.0,
+        }
+    }
+
+    /// Return the high-passed volts (or unfiltered PCM in legacy mode), even
+    /// during settling. Only frames in the active window carry a sample count.
+    fn push(&mut self, raw: f32, active_count: Option<u64>) -> f32 {
+        match self {
+            Self::Raw {
+                mean,
+                squared_deviation,
+            } => {
+                if let Some(count) = active_count {
+                    // Welford AC variance avoids cancellation for quiet AC
+                    // signals superimposed on a large DC offset.
+                    let sample = f64::from(raw);
+                    let delta = sample - *mean;
+                    *mean += delta / count as f64;
+                    *squared_deviation += delta * (sample - *mean);
+                }
+                raw
+            }
+            Self::Conditioned {
+                highpass,
+                filter,
+                square_sum,
+                compensation,
+                raw_active_first,
+                raw_active_varied,
+            } => {
+                let hpf = highpass.process_sample(raw);
+                let volts = f64::from(hpf);
+                let sample = match filter {
+                    Conditioner::Tone(bandpass) => bandpass.push(volts),
+                    Conditioner::Level(weighting) => weighting.push(volts),
+                };
+                if active_count.is_some() {
+                    if !*raw_active_varied {
+                        *raw_active_varied = raw != *raw_active_first.get_or_insert(raw);
+                    }
+                    let increment = sample * sample - *compensation;
+                    let next = *square_sum + increment;
+                    *compensation = (next - *square_sum) - increment;
+                    *square_sum = next;
+                }
+                hpf
+            }
+        }
+    }
+}
+
+/// Accumulate a finite capture. A resident input can feed an already
+/// projected physical channel as one-channel PCM in volts.
 pub struct Window {
     channels: usize,
     physical_index: usize,
@@ -202,8 +362,8 @@ pub struct Window {
     start_frame: u64,
     end_frame: u64,
     samples: u64,
-    mean: f64,
-    squared_deviation: f64,
+    min_live_frames: u64,
+    accumulator: Accumulator,
 }
 
 impl Window {
@@ -215,27 +375,80 @@ impl Window {
         Self::with_channels(sample_rate, 1, 0)
     }
 
-    /// 1-second settling prefix followed by `duration_seconds` (2..=30) active measurement window.
-    pub fn mono_with_duration(
+    /// Raw mono capture with a one-second settling prefix and 2..=30 active seconds.
+    pub fn mono_with_duration(sample_rate: u32, duration_seconds: u8) -> Result<Self, MeasureError> {
+        Self::mono_conditioned(sample_rate, duration_seconds, ConditioningMode::Raw)
+    }
+
+    /// One second of settling followed by `duration_seconds` (2..=30) active seconds.
+    pub fn mono_conditioned(
         sample_rate: u32,
         duration_seconds: u8,
+        mode: ConditioningMode,
     ) -> Result<Self, MeasureError> {
+        let rate_hz = f64::from(sample_rate);
+        if mode != ConditioningMode::Raw && rate_hz <= 2.0 * CAPTURE_HIGHPASS_CUTOFF_HZ {
+            return Err(MeasureError::Signal(
+                "校准采样率过低，无法启用 20 Hz 高通滤波".into(),
+            ));
+        }
+        match mode {
+            ConditioningMode::TestLevel {
+                weighting: CalibrationWeighting::A | CalibrationWeighting::C,
+            } if sample_rate < MIN_WEIGHTED_RATE => {
+                return Err(MeasureError::Signal(
+                    "当前采样率过低，不支持 A/C 计权（需不低于 3000 Hz）".into(),
+                ));
+            }
+            ConditioningMode::CalibrationTone { center_hz } if center_hz >= 0.4 * rate_hz => {
+                return Err(MeasureError::Signal("校准频率须小于采样率的 0.4 倍".into()));
+            }
+            ConditioningMode::CalibrationTone { center_hz }
+                if !(100.0..=10_000.0).contains(&center_hz) =>
+            {
+                return Err(MeasureError::Signal("校准频率须在 100 至 10000 Hz 内".into()));
+            }
+            _ => {}
+        }
         if sample_rate == 0 || !(2..=30).contains(&duration_seconds) {
             return Err(MeasureError::Capture("校准采样率或有效录制时长无效".into()));
         }
+        let accumulator = if mode == ConditioningMode::Raw {
+            Accumulator::raw()
+        } else {
+            let highpass = CaptureHighPassFilter::new(CAPTURE_HIGHPASS_CUTOFF_HZ, rate_hz)
+                .expect("validated high-pass sample rate");
+            let filter = match mode {
+                ConditioningMode::CalibrationTone { center_hz } => {
+                    Conditioner::Tone(BandpassFilter::new(center_hz, rate_hz, &highpass))
+                }
+                ConditioningMode::TestLevel { weighting } => Conditioner::Level(
+                    WeightingFilter::for_weighting(sample_rate, weighting.as_str())
+                        .map_err(|error| MeasureError::Signal(format!("无法启用校准计权滤波：{error}")))?,
+                ),
+                ConditioningMode::Raw => unreachable!("raw mode does not use filters"),
+            };
+            Accumulator::Conditioned {
+                highpass,
+                filter,
+                square_sum: 0.0,
+                compensation: 0.0,
+                raw_active_first: None,
+                raw_active_varied: false,
+            }
+        };
         let rate = u64::from(sample_rate);
-        let start_frame = rate;
         let end_frame = (1 + u64::from(duration_seconds)) * rate;
         Ok(Self {
             channels: 1,
             physical_index: 0,
             target_frames: end_frame,
             received_frames: 0,
-            start_frame,
+            start_frame: rate,
             end_frame,
             samples: 0,
-            mean: 0.0,
-            squared_deviation: 0.0,
+            min_live_frames: rate.div_ceil(20),
+            accumulator,
         })
     }
 
@@ -260,8 +473,8 @@ impl Window {
             start_frame,
             end_frame: start_frame + rate,
             samples: 0,
-            mean: 0.0,
-            squared_deviation: 0.0,
+            min_live_frames: rate.div_ceil(20),
+            accumulator: Accumulator::raw(),
         })
     }
 
@@ -290,7 +503,7 @@ impl Window {
         data: &[f32],
         positive_full_scale: f32,
     ) -> Result<(), MeasureError> {
-        self.push_samples(sample_start, data, -1.0, f64::from(positive_full_scale))
+        self.push_samples(sample_start, data, -1.0, f64::from(positive_full_scale), |_, _| {})
     }
 
     /// Accumulate physical volts against a symmetric voltage clip threshold.
@@ -300,10 +513,23 @@ impl Window {
         data: &[f32],
         clip_threshold_v: f64,
     ) -> Result<(), MeasureError> {
-        // Capture rounds the sample to f32 volts, so the rails must use the
-        // same precision as the sample before comparison in the accumulator.
+        self.push_volts_with_hpf(sample_start, data, clip_threshold_v, |_, _| {})
+    }
+
+    /// As `push_volts`, emitting the HPF-only volts for each consumed frame.
+    pub fn push_volts_with_hpf(
+        &mut self,
+        sample_start: u64,
+        data: &[f32],
+        clip_threshold_v: f64,
+        on_hpf: impl FnMut(u64, f32),
+    ) -> Result<(), MeasureError> {
+        // Capture rounds the sample to f32 volts, so compare at the same precision.
         let rail = f64::from(clip_threshold_v as f32);
-        self.push_samples(sample_start, data, -rail, rail)
+        if !rail.is_finite() || rail <= 0.0 {
+            return Err(MeasureError::Capture("校准满刻度阈值无效".into()));
+        }
+        self.push_samples(sample_start, data, -rail, rail, on_hpf)
     }
 
     fn push_samples(
@@ -312,6 +538,7 @@ impl Window {
         data: &[f32],
         min: f64,
         max: f64,
+        mut on_hpf: impl FnMut(u64, f32),
     ) -> Result<(), MeasureError> {
         if sample_start != self.received_frames {
             return Err(MeasureError::Capture("校准录音帧不连续或输入溢出".into()));
@@ -319,39 +546,57 @@ impl Window {
         if data.is_empty() || data.len() % self.channels != 0 {
             return Err(MeasureError::Capture("校准录音的通道数据不完整".into()));
         }
-        let start = sample_start;
-        let end = start
-            .checked_add((data.len() / self.channels) as u64)
+        let frames = data.len() / self.channels;
+        let end = sample_start
+            .checked_add(frames as u64)
             .ok_or_else(|| MeasureError::Capture("校准录音帧序号溢出".into()))?
             .min(self.target_frames);
-        let selected = data[self.physical_index..]
-            .iter()
-            .step_by(self.channels)
-            .take((end - start) as usize);
-        if selected.clone().any(|sample| !sample.is_finite()) {
+        let consumed = (end - sample_start) as usize;
+        let selected = data[self.physical_index..].iter().step_by(self.channels);
+        let checked_frames = match self.accumulator {
+            Accumulator::Raw { .. } => consumed, // Legacy may overshoot the capture in its last packet.
+            Accumulator::Conditioned { .. } => frames,
+        };
+        if selected
+            .clone()
+            .take(checked_frames)
+            .any(|raw| !raw.is_finite())
+        {
             return Err(MeasureError::Signal("校准通道含无效采样值".into()));
         }
-        let window_start = self.start_frame.max(start);
-        let window_end = self.end_frame.min(end);
-        let central = selected
-            .skip((window_start - start) as usize)
-            .take(window_end.saturating_sub(window_start) as usize);
-        for &sample in central {
-            let sample = f64::from(sample);
-            if sample <= min || sample >= max {
-                return Err(MeasureError::Signal(
-                    "校准信号达到满刻度，请降低输入增益后重试".into(),
-                ));
-            }
-            // Accumulate variance directly. A sum of squares minus the square
-            // of a large DC offset would lose precision for quiet AC signals.
-            self.samples += 1;
-            let delta = sample - self.mean;
-            self.mean += delta / self.samples as f64;
-            self.squared_deviation += delta * (sample - self.mean);
+        for (index, &raw) in selected.take(consumed).enumerate() {
+            let frame = sample_start + index as u64;
+            let active_count = if (self.start_frame..self.end_frame).contains(&frame) {
+                let volts = f64::from(raw);
+                if volts <= min || volts >= max {
+                    return Err(MeasureError::Signal(
+                        "校准信号达到满刻度，请降低输入增益后重试".into(),
+                    ));
+                }
+                self.samples += 1;
+                Some(self.samples)
+            } else {
+                None
+            };
+            on_hpf(frame, self.accumulator.push(raw, active_count));
         }
         self.received_frames = end;
         Ok(())
+    }
+
+    /// Cumulative active-window RMS after at least 50 ms of usable samples.
+    pub fn live_rms(&self) -> Option<f64> {
+        (self.samples >= self.min_live_frames)
+            .then(|| self.rms())
+            .filter(|rms| rms.is_finite() && *rms >= 0.0)
+    }
+
+    fn rms(&self) -> f64 {
+        let energy = match self.accumulator {
+            Accumulator::Raw { squared_deviation, .. } => squared_deviation,
+            Accumulator::Conditioned { square_sum, .. } => square_sum,
+        };
+        (energy / self.samples as f64).sqrt()
     }
 
     pub fn finish(self, reference: Reference) -> Result<Measurement, MeasureError> {
@@ -360,8 +605,14 @@ impl Window {
         {
             return Err(MeasureError::Capture("校准录音未收到完整帧范围".into()));
         }
-        let rms = (self.squared_deviation / self.samples as f64).sqrt();
-        if !rms.is_finite() || rms <= 0.0 {
+        // Ringing from the settling prefix can contribute energy even when
+        // the raw input is constant throughout the active window.
+        let conditioned_dc = matches!(
+            self.accumulator,
+            Accumulator::Conditioned { raw_active_varied: false, .. }
+        );
+        let rms = self.rms();
+        if conditioned_dc || !rms.is_finite() || rms <= 0.0 {
             return Err(MeasureError::Signal(
                 "校准窗内无有效交流信号，请检查校准声源".into(),
             ));
@@ -385,7 +636,283 @@ impl Window {
 mod tests {
     use super::*;
     use crate::cpal_input::HostKind;
+    use crate::dsp::REF_PRESSURE;
+    use crate::live_spl::LiveSpl;
+    use std::f64::consts::SQRT_2;
     use std::sync::mpsc;
+
+    const TONE_RMS_V: f64 = 0.05;
+
+    fn sine(t: f64, hz: f64, rms: f64) -> f64 {
+        rms * SQRT_2 * (TAU * hz * t).sin()
+    }
+
+    fn tone_rms(rate: u32, mode: ConditioningMode, hz: f64) -> f64 {
+        let mut window = Window::mono_conditioned(rate, 2, mode).unwrap();
+        let samples: Vec<_> = (0..3 * rate)
+            .map(|i| sine(f64::from(i) / f64::from(rate), hz, TONE_RMS_V) as f32)
+            .collect();
+        window.push_volts(0, &samples, 1.0).unwrap();
+        window.finish(Reference::Db94).unwrap().rms
+    }
+
+    #[test]
+    fn digitally_centered_calibration_tone_preserves_frequency_tolerance() {
+        for (rate, center_hz) in [
+            (48_000, 100.0),
+            (48_000, 250.0),
+            (48_000, 1000.0),
+            (48_000, 4000.0),
+            (25_000, 9750.0),
+            (4000, 1560.0),
+            (3000, 1000.0),
+            (25_001, 10_000.0),
+        ] {
+            let mode = ConditioningMode::CalibrationTone { center_hz };
+            for (ratio, tolerance_db) in [(1.0, 0.001), (0.98, 0.005), (1.02, 0.005)] {
+                let hz = center_hz * ratio;
+                let gain_db = 20.0 * (tone_rms(rate, mode, hz) / TONE_RMS_V).log10();
+                assert!(
+                    gain_db.abs() < tolerance_db,
+                    "{hz} Hz (center {center_hz}, rate {rate}): {gain_db} dB"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn calibration_tone_rejects_100_hz_stopband_even_at_low_rates() {
+        for (rate, center_hz) in [
+            (48_000, 1000.0), (25_000, 9750.0), (4000, 1560.0), (3000, 1000.0),
+        ] {
+            let mode = ConditioningMode::CalibrationTone { center_hz };
+            let gain_db = 20.0 * (tone_rms(rate, mode, 100.0) / TONE_RMS_V).log10();
+            assert!(
+                gain_db < -50.0,
+                "100 Hz (center {center_hz}, rate {rate}): {gain_db} dB"
+            );
+        }
+    }
+
+    #[test]
+    fn test_level_matches_live_spl_on_high_passed_tones() {
+        let rate = 48_000;
+        let nominal_spl = 20.0 * (1.0 / REF_PRESSURE).log10();
+        for weighting in [
+            CalibrationWeighting::A,
+            CalibrationWeighting::C,
+            CalibrationWeighting::Z,
+        ] {
+            for (hz, tolerance_db) in [(50.0, 0.3), (100.0, 0.3), (1000.0, 0.05)] {
+                let rms = tone_rms(rate, ConditioningMode::TestLevel { weighting }, hz);
+                let spl = 20.0 * (rms / TONE_RMS_V / REF_PRESSURE).log10();
+                let mut preview =
+                    LiveSpl::new(rate, weighting.as_str(), 0.125, 1.0 / TONE_RMS_V).unwrap();
+                let mut hpf =
+                    CaptureHighPassFilter::new(CAPTURE_HIGHPASS_CUTOFF_HZ, f64::from(rate)).unwrap();
+                let mut power = 0.0;
+                for i in 0..3 * rate {
+                    let raw = sine(f64::from(i) / f64::from(rate), hz, TONE_RMS_V) as f32;
+                    preview.push(hpf.process_sample(raw));
+                    if i >= rate {
+                        power += 10.0_f64.powf(preview.level_db().unwrap() / 10.0);
+                    }
+                }
+                let preview_spl = 10.0 * (power / f64::from(2 * rate)).log10();
+                assert!(
+                    (spl - preview_spl).abs() < tolerance_db,
+                    "{weighting:?} at {hz} Hz: {spl} vs {preview_spl} dB"
+                );
+                let expected_gain = match (weighting, hz) {
+                    (_, 1000.0) => Some(0.0),
+                    (CalibrationWeighting::A, 50.0) => Some(-30.2),
+                    (CalibrationWeighting::A, 100.0) => Some(-19.1),
+                    _ => None,
+                };
+                if let Some(gain) = expected_gain {
+                    assert!(
+                        (spl - nominal_spl - gain).abs() < tolerance_db,
+                        "{weighting:?} at {hz} Hz: {spl} dB"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn conditioned_window_emits_continuous_hpf_and_uses_cumulative_active_power() {
+        let rate = 4001_u32;
+        let active = rate as usize;
+        let first_live = active + rate.div_ceil(20) as usize;
+        let raw: Vec<_> = (0..3 * rate)
+            .map(|i| {
+                let t = f64::from(i) / f64::from(rate);
+                let rms = if i < rate + 350 { 0.05 } else { 0.0001 };
+                (0.4 * (-3.0 * t).exp() + sine(t, 123.0, rms)) as f32
+            })
+            .collect();
+        let mut hpf =
+            CaptureHighPassFilter::new(CAPTURE_HIGHPASS_CUTOFF_HZ, f64::from(rate)).unwrap();
+        let expected_hpf: Vec<_> = raw.iter().map(|&v| hpf.process_sample(v)).collect();
+        let rms_at = |end| {
+            let (mut sum, mut correction) = (0.0, 0.0);
+            for &volts in &expected_hpf[active..end] {
+                let square = f64::from(volts).powi(2) - correction;
+                let updated = sum + square;
+                correction = (updated - sum) - square;
+                sum = updated;
+            }
+            (sum / (end - active) as f64).sqrt()
+        };
+        let mode = ConditioningMode::TestLevel {
+            weighting: CalibrationWeighting::Z,
+        };
+        let mut window = Window::mono_conditioned(rate, 2, mode).unwrap();
+        assert_eq!(window.live_rms(), None);
+        let mut start = 0;
+        for end in [active, first_live - 1, first_live, active + 500, raw.len()] {
+            let mut observed = 0;
+            window
+                .push_volts_with_hpf(start as u64, &raw[start..end], 1.0, |frame, volts| {
+                    assert_eq!(frame as usize, start + observed);
+                    assert_eq!(volts.to_bits(), expected_hpf[frame as usize].to_bits());
+                    observed += 1;
+                })
+                .unwrap();
+            assert_eq!(observed, end - start);
+            assert_eq!(window.live_rms(), (end >= first_live).then(|| rms_at(end)));
+            start = end;
+        }
+        let final_live = window.live_rms().unwrap();
+        assert_eq!(
+            final_live.to_bits(),
+            window.finish(Reference::Db94).unwrap().rms.to_bits()
+        );
+    }
+
+    #[test]
+    fn conditioned_window_rejects_dc_active_samples_despite_settling_ringing() {
+        let rate = 48_000;
+        let mut settling = vec![0.0; rate as usize];
+        settling[47_520..].fill(0.25); // Step at 0.990 s, before the active window.
+        let active_block = vec![0.25; rate as usize];
+        for mode in [
+            ConditioningMode::CalibrationTone { center_hz: 1000.0 },
+            ConditioningMode::TestLevel {
+                weighting: CalibrationWeighting::Z,
+            },
+        ] {
+            let mut window = Window::mono_conditioned(rate, 2, mode).unwrap();
+            window.push_volts(0, &settling, 1.0).unwrap();
+            for offset in [u64::from(rate), 2 * u64::from(rate)] {
+                window.push_volts(offset, &active_block, 1.0).unwrap();
+            }
+            assert_eq!(
+                window.finish(Reference::Db94),
+                Err(MeasureError::Signal("校准窗内无有效交流信号，请检查校准声源".into())),
+                "{mode:?}",
+            );
+        }
+    }
+
+    #[test]
+    fn conditioned_window_accepts_raw_variation_between_active_blocks() {
+        let mode = ConditioningMode::TestLevel {
+            weighting: CalibrationWeighting::Z,
+        };
+        let mut window = Window::mono_conditioned(4000, 2, mode).unwrap();
+        window.push_volts(0, &[0.0; 8000], 1.0).unwrap();
+        window.push_volts(8000, &[0.25; 4000], 1.0).unwrap();
+        let live = window.live_rms().unwrap();
+        let measured = window.finish(Reference::Db94).unwrap();
+        assert!(live > 0.0);
+        assert_eq!(measured.rms.to_bits(), live.to_bits());
+    }
+
+    #[test]
+    fn conditioned_window_validates_raw_signal_before_filters() {
+        let rate = 4000;
+        let mode = ConditioningMode::CalibrationTone { center_hz: 1000.0 };
+        for polarity in [-1.0, 1.0] {
+            let rail = 0.5;
+            let mut raw: Vec<_> = (0..=rate)
+                .map(|i| {
+                    let phase = TAU * 10.0 * f64::from(i) / f64::from(rate);
+                    polarity * (0.48 + 0.02 * phase.cos()) as f32
+                })
+                .collect();
+            let mut window = Window::mono_conditioned(rate, 2, mode).unwrap();
+            let mut hpf =
+                CaptureHighPassFilter::new(CAPTURE_HIGHPASS_CUTOFF_HZ, f64::from(rate)).unwrap();
+            let filtered = raw.iter().map(|&v| hpf.process_sample(v)).last().unwrap();
+            assert!(filtered.abs() < 0.1 * rail as f32);
+            // Rail hit at frame zero must not fail the settling prefix.
+            window.push_volts(0, &raw[..rate as usize], rail).unwrap();
+            assert_eq!(
+                window.push_volts(u64::from(rate), &raw[rate as usize..], rail),
+                Err(MeasureError::Signal("校准信号达到满刻度，请降低输入增益后重试".into())),
+            );
+            raw[0] = f32::NAN;
+            let mut window = Window::mono_conditioned(rate, 2, mode).unwrap();
+            assert_eq!(
+                window.push_volts(0, &raw[..rate as usize], rail),
+                Err(MeasureError::Signal("校准通道含无效采样值".into())),
+            );
+        }
+    }
+
+    #[test]
+    fn conditioned_window_checks_rate_and_tone_bounds() {
+        let tone = |center_hz| ConditioningMode::CalibrationTone { center_hz };
+        let error = |rate, mode| Window::mono_conditioned(rate, 2, mode).err().unwrap().to_string();
+        let highpass_error = "校准采样率过低，无法启用 20 Hz 高通滤波";
+        assert_eq!(error(40, tone(1000.0)), highpass_error);
+        for weighting in [CalibrationWeighting::A, CalibrationWeighting::C] {
+            let mode = ConditioningMode::TestLevel { weighting };
+            assert_eq!(error(40, mode), highpass_error);
+            assert_eq!(
+                error(2999, mode),
+                "当前采样率过低，不支持 A/C 计权（需不低于 3000 Hz）"
+            );
+            assert!(Window::mono_conditioned(3000, 2, mode).is_ok());
+        }
+        let flat = ConditioningMode::TestLevel {
+            weighting: CalibrationWeighting::Z,
+        };
+        assert!(Window::mono_conditioned(41, 2, flat).is_ok());
+        assert!(Window::mono_conditioned(8, 2, ConditioningMode::Raw).is_ok());
+        assert_eq!(error(2500, tone(1000.0)), "校准频率须小于采样率的 0.4 倍");
+        for hz in [f64::NAN, 99.0, 10_001.0, -1.0] {
+            assert_eq!(error(48_000, tone(hz)), "校准频率须在 100 至 10000 Hz 内");
+        }
+        for duration in [1, 31] {
+            assert!(matches!(
+                Window::mono_conditioned(48_000, duration, flat),
+                Err(MeasureError::Capture(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn voltage_push_rejects_invalid_rounded_rails_before_consuming_samples() {
+        let mode = ConditioningMode::CalibrationTone { center_hz: 1000.0 };
+        let mut window = Window::mono_conditioned(4000, 2, mode).unwrap();
+        window.push_volts(0, &[0.25], 1.0).unwrap();
+        let expected = Err(MeasureError::Capture("校准满刻度阈值无效".into()));
+        for rail in [f64::NAN, 0.0, -1.0, f64::INFINITY, f64::MAX, f64::MIN_POSITIVE] {
+            let mut emitted = 0;
+            let result = window.push_volts_with_hpf(1, &[0.125], rail, |_, _| emitted += 1);
+            assert_eq!(result, expected, "rail {rail:?}");
+            assert_eq!(emitted, 0);
+            assert_eq!(window.progress(Phase::Capturing).received_frames, 1);
+            assert_eq!(
+                window.push_volts(1, &[0.125], rail), expected, "rail {rail:?}"
+            );
+            assert_eq!(window.progress(Phase::Capturing).received_frames, 1);
+        }
+        window.push_volts(1, &[0.125], 1.0).unwrap();
+        assert_eq!(window.progress(Phase::Capturing).received_frames, 2);
+    }
 
     #[test]
     fn mic_calibration_window_clips_at_the_rounded_float32_rails() {
