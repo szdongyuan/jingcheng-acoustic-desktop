@@ -6,7 +6,7 @@ use std::f64::consts::TAU;
 use crate::dsp::{a_weighting, c_weighting, DspError, REF_PRESSURE};
 
 const REFERENCE_HZ: f64 = 1000.0;
-const MIN_WEIGHTED_RATE: u32 = 3000;
+pub(crate) const MIN_WEIGHTED_RATE: u32 = 3000;
 const A_CORNERS_HZ: [f64; 6] = [20.6, 20.6, 107.7, 737.9, 12_194.0, 12_194.0];
 const C_CORNERS_HZ: [f64; 4] = [20.6, 20.6, 12_194.0, 12_194.0];
 
@@ -43,12 +43,7 @@ impl LiveSpl {
         if !sensitivity_pa_per_v.is_finite() || sensitivity_pa_per_v == 0.0 {
             return Err(DspError::InvalidSensitivity);
         }
-        let filter = match weighting {
-            "A" => WeightingFilter::matched_z(sample_rate, &A_CORNERS_HZ, a_weighting)?,
-            "C" => WeightingFilter::matched_z(sample_rate, &C_CORNERS_HZ, c_weighting)?,
-            "Z" => WeightingFilter::default(),
-            _ => return Err(DspError::InvalidWeighting),
-        };
+        let filter = WeightingFilter::for_weighting(sample_rate, weighting)?;
         let step = (-1.0 / f64::from(sample_rate)) / time_constant;
         Ok(Self {
             filter,
@@ -108,7 +103,7 @@ impl LiveSpl {
 }
 
 #[derive(Debug, Default)]
-struct WeightingFilter {
+pub(crate) struct WeightingFilter {
     sections: [FirstOrder; 6],
     len: usize,
 }
@@ -122,6 +117,16 @@ struct FirstOrder {
 }
 
 impl WeightingFilter {
+    pub(crate) fn for_weighting(sample_rate: u32, weighting: &str) -> Result<Self, DspError> {
+        match weighting {
+            "A" => Self::matched_z(sample_rate, &A_CORNERS_HZ, a_weighting),
+            "C" => Self::matched_z(sample_rate, &C_CORNERS_HZ, c_weighting),
+            "Z" if sample_rate > 0 => Ok(Self::default()),
+            "Z" => Err(DspError::InvalidSampleRate),
+            _ => Err(DspError::InvalidWeighting),
+        }
+    }
+
     fn matched_z(
         sample_rate: u32,
         corners_hz: &[f64],
@@ -178,7 +183,7 @@ impl WeightingFilter {
         Ok(filter)
     }
 
-    fn push(&mut self, mut sample: f64) -> f64 {
+    pub(crate) fn push(&mut self, mut sample: f64) -> f64 {
         for section in &mut self.sections[..self.len] {
             let output = section.b0 * sample + section.delay;
             let delay = section.b1 * sample + section.pole * output;
@@ -202,6 +207,26 @@ mod tests {
         assert!(
             (actual - expected).abs() <= tolerance,
             "expected {expected:.8} dB, got {actual:.8} dB (tolerance {tolerance})"
+        );
+    }
+
+    #[test]
+    fn shared_weighting_constructor_validates_rates_and_names() {
+        for (rate, weighting) in [(0, "Z"), (2999, "A"), (2999, "C")] {
+            assert_eq!(
+                WeightingFilter::for_weighting(rate, weighting).unwrap_err(),
+                DspError::InvalidSampleRate
+            );
+        }
+        assert_eq!(
+            WeightingFilter::for_weighting(48_000, "a").unwrap_err(),
+            DspError::InvalidWeighting
+        );
+        assert!(WeightingFilter::for_weighting(3000, "A").is_ok());
+        assert!(WeightingFilter::for_weighting(3000, "C").is_ok());
+        assert_eq!(
+            WeightingFilter::for_weighting(41, "Z").unwrap().push(-0.25),
+            -0.25
         );
     }
 

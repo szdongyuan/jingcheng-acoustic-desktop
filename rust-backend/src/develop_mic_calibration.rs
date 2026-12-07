@@ -11,7 +11,9 @@ use std::time::{Duration, Instant};
 
 use jingchen_backend::cpal_input::InputConfig;
 use jingchen_backend::develop_capture_source::{ProjectedBlock, SourceOutcome};
-use jingchen_backend::mic_calibration::{MeasureError, Measurement, Phase, Reference, Window};
+use jingchen_backend::mic_calibration::{
+    CalibrationWeighting, ConditioningMode, MeasureError, Measurement, Phase, Reference, Window,
+};
 use serde_json::Value;
 
 use super::{
@@ -23,7 +25,7 @@ use crate::develop_capture_rpc::{input_config, new_uuid};
 use crate::develop_managed_input_write::{self, SaveCalibration};
 use crate::develop_managed_inputs::read_by_hardware_id;
 use crate::develop_native_binding::NativeBinding;
-use crate::develop_resident_actor::{ResidentEnd, ResidentFleet, ResidentWindow};
+use crate::develop_resident_actor::{ResidentEnd, ResidentFleet};
 
 const READ_POLL: Duration = Duration::from_millis(100);
 const FRAME_TIMEOUT: Duration = Duration::from_secs(2);
@@ -46,46 +48,20 @@ struct DisplayTracker {
 impl DisplayTracker {
     fn new(target_frames: u64) -> Self {
         Self {
-            target_frames: target_frames.max(1),
+            target_frames,
             bins: vec![(f32::INFINITY, f32::NEG_INFINITY); ENVELOPE_BINS],
             has_samples: false,
             live_rms: None,
         }
     }
 
-    fn record(&mut self, offset: u64, samples: &[f32], v_peak: f64) {
-        let mut count = 0_u64;
-        let mut mean = 0.0_f64;
-        let mut m2 = 0.0_f64;
-        for (idx, &raw) in samples.iter().enumerate() {
-            if !raw.is_finite() {
-                continue;
-            }
-            let normalized = (f64::from(raw) / v_peak).clamp(-1.0, 1.0) as f32;
-            let frame = offset.saturating_add(idx as u64);
-            let bin = (((u128::from(frame) * ENVELOPE_BINS as u128)
-                / u128::from(self.target_frames)) as usize)
-                .min(ENVELOPE_BINS - 1);
-            let slot = &mut self.bins[bin];
-            if normalized < slot.0 {
-                slot.0 = normalized;
-            }
-            if normalized > slot.1 {
-                slot.1 = normalized;
-            }
-            self.has_samples = true;
-            let sample = f64::from(raw);
-            count += 1;
-            let delta = sample - mean;
-            mean += delta / count as f64;
-            m2 += delta * (sample - mean);
-        }
-        if count >= 2 {
-            let rms = (m2 / count as f64).sqrt();
-            if rms.is_finite() {
-                self.live_rms = Some(rms);
-            }
-        }
+    fn record_hpf(&mut self, frame: u64, hpf_volts: f32, v_peak: f64) {
+        let normalized = (f64::from(hpf_volts) / v_peak).clamp(-1.0, 1.0) as f32;
+        let bin = (u128::from(frame) * ENVELOPE_BINS as u128 / u128::from(self.target_frames)) as usize;
+        let (min, max) = &mut self.bins[bin];
+        *min = min.min(normalized);
+        *max = max.max(normalized);
+        self.has_samples = true;
     }
 
     fn snapshot(&self) -> CalibrationDisplay {
@@ -115,6 +91,7 @@ pub(super) struct Revisions {
     pub(super) level_correction_db_bits: u64,
     pub(super) frequency_hz_bits: Option<u64>,
     pub(super) test_only: bool,
+    pub(super) weighting: CalibrationWeighting,
 }
 
 impl Revisions {
@@ -168,6 +145,15 @@ pub(super) fn parse(params: &Value) -> Result<Request, RpcError> {
             _ => return Err(("INVALID_ARGUMENT", "校准模式无效".into())),
         },
     };
+    let weighting = match params.get("weighting") {
+        None | Some(Value::Null) => CalibrationWeighting::A,
+        Some(value) => match value.as_str() {
+            Some("A") => CalibrationWeighting::A,
+            Some("C") => CalibrationWeighting::C,
+            Some("Z") => CalibrationWeighting::Z,
+            _ => return Err(("INVALID_ARGUMENT", "计权方式须为 A、C 或 Z".into())),
+        },
+    };
     let revisions = Revisions {
         hardware: decimal(
             &params["expected_hardware_revision"],
@@ -188,6 +174,7 @@ pub(super) fn parse(params: &Value) -> Result<Request, RpcError> {
         level_correction_db_bits: level_correction_db.to_bits(),
         frequency_hz_bits: frequency_hz.map(f64::to_bits),
         test_only,
+        weighting,
     };
     Request::parse_target(params, hardware as i64, RequestTarget::Managed(revisions))
 }
@@ -279,6 +266,7 @@ pub(super) fn measure(job: &Job, path: &Path, data: &Path, fleet: &ResidentFleet
         Ok(target) => target,
         Err(error) => return Outcome::Failed(error),
     };
+    job.lock().v_peak = Some(target.v_peak);
     let measured = measure_resident(job, fleet, &target, options).and_then(|measurement| {
         let value = Correction::from_rms(
             measurement.rms,
@@ -366,17 +354,25 @@ fn measure_resident(
     options: &Revisions,
 ) -> Result<Measurement, MeasureError> {
     let binding = &target.binding;
-    if let Some(freq) = options.frequency_hz() {
-        if freq >= f64::from(binding.sample_rate_hz) * 0.4 {
-            return Err(MeasureError::Signal(
-                "校准频率须小于采样率的 0.4 倍".into(),
-            ));
+    let duration_secs = options.duration_s.unwrap_or(5);
+    let frequency_hz = options.frequency_hz();
+    let mode = if options.test_only {
+        ConditioningMode::TestLevel {
+            weighting: options.weighting,
         }
-    }
-    let mut measure = match options.duration_s {
-        Some(secs) => Window::mono_with_duration(binding.sample_rate_hz, secs)?,
-        None => Window::mono(binding.sample_rate_hz)?,
+    } else {
+        ConditioningMode::CalibrationTone {
+            center_hz: frequency_hz.unwrap_or(1000.0),
+        }
     };
+    let mut measure = Window::mono_conditioned(binding.sample_rate_hz, duration_secs, mode)?;
+    // Test mode does not use the tone frequency, but an explicit frequency
+    // still has to fit the sample rate, after the HPF and weighting checks.
+    if options.test_only
+        && frequency_hz.is_some_and(|hz| hz >= 0.4 * f64::from(binding.sample_rate_hz))
+    {
+        return Err(MeasureError::Signal("校准频率须小于采样率的 0.4 倍".into()));
+    }
     let window_timeout = options
         .duration_s
         .map_or(WINDOW_TIMEOUT, |secs| Duration::from_secs(u64::from(secs) + 6));
@@ -429,7 +425,17 @@ fn measure_resident(
         )
         .map_err(source_error)?;
     let collected = if resident.source_start == first_frame {
-        collect(job, &resident, &mut measure, &mut tracker, target.v_peak, clip_ratio, window_timeout)
+        collect(
+            job,
+            &mut measure,
+            &mut tracker,
+            first_frame,
+            target.v_peak,
+            clip_ratio,
+            window_timeout,
+            || resident.receive(Some(READ_POLL)),
+            Instant::now,
+        )
     } else {
         Err(MeasureError::Capture("校准采样起点与驻留源不一致".into()))
     };
@@ -461,43 +467,54 @@ fn measure_resident(
 
 fn collect(
     job: &Job,
-    resident: &ResidentWindow,
     measure: &mut Window,
     tracker: &mut DisplayTracker,
+    source_start: u64,
     v_peak: f64,
     clip_ratio: f32,
     window_timeout: Duration,
+    mut receive: impl FnMut() -> Result<ProjectedBlock, RecvTimeoutError>,
+    now: impl Fn() -> Instant,
 ) -> Result<(), MeasureError> {
-    let started = Instant::now();
+    let started = now();
     let mut last_packet = started;
     let mut last_progress = started;
+    let mut published_live = false;
+    let clip_threshold_v = v_peak * f64::from(clip_ratio);
     job.lock().progress = Some(measure.progress(Phase::Capturing));
     loop {
         if job.cancel.load(Ordering::Acquire) {
             return Err(MeasureError::Cancelled);
         }
-        if started.elapsed() >= window_timeout || last_packet.elapsed() >= FRAME_TIMEOUT {
+        let current = now();
+        if current - started >= window_timeout || current - last_packet >= FRAME_TIMEOUT {
             return Err(MeasureError::Capture(
                 "未及时收到已确认的完整校准采样，请检查输入设备".into(),
             ));
         }
-        match resident.receive(Some(READ_POLL)) {
+        match receive() {
             Ok(block) => {
-                push(measure, resident.source_start, v_peak * f64::from(clip_ratio), &block)?;
-                if let Some(offset) = block.start_frame.checked_sub(resident.source_start) {
-                    tracker.record(offset, &block.samples, v_peak);
-                }
-                last_packet = Instant::now();
-                let progress = measure.progress(Phase::Capturing);
-                if progress.received_frames == progress.target_frames {
-                    let mut state = job.lock();
-                    state.progress = Some(measure.progress(Phase::Closing));
-                    state.display = tracker.snapshot();
-                } else if last_progress.elapsed() >= READ_POLL {
+                push(
+                    measure,
+                    source_start,
+                    clip_threshold_v,
+                    &block,
+                    |frame, volts| tracker.record_hpf(frame, volts, v_peak),
+                )?;
+                tracker.live_rms = measure.live_rms();
+                last_packet = now();
+                let mut progress = measure.progress(Phase::Capturing);
+                let complete = progress.received_frames == progress.target_frames;
+                let first_live = !published_live && tracker.live_rms.is_some();
+                if complete || first_live || last_packet - last_progress >= READ_POLL {
+                    if complete {
+                        progress.phase = Phase::Closing;
+                    }
                     let mut state = job.lock();
                     state.progress = Some(progress);
                     state.display = tracker.snapshot();
-                    last_progress = Instant::now();
+                    published_live |= first_live;
+                    last_progress = now();
                 }
             }
             Err(RecvTimeoutError::Timeout) => {}
@@ -511,6 +528,7 @@ fn push(
     first_frame: u64,
     clip_threshold_v: f64,
     block: &ProjectedBlock,
+    on_hpf: impl FnMut(u64, f32),
 ) -> Result<(), MeasureError> {
     let offset = block
         .start_frame
@@ -522,7 +540,7 @@ fn push(
             "校准采样的帧数或通道数据不匹配".into(),
         ));
     }
-    measure.push_volts(offset, &block.samples, clip_threshold_v)
+    measure.push_volts_with_hpf(offset, &block.samples, clip_threshold_v, on_hpf)
 }
 
 fn finish(
@@ -587,6 +605,7 @@ mod tests {
                 101,
                 1.0,
                 &block(101 + index as u64 * 7, samples),
+                |_, _| {},
             )?;
         }
         Ok(window)
@@ -598,12 +617,19 @@ mod tests {
         let samples: Vec<_> = (0..24).map(|i| if i % 2 == 0 { vrms } else { -vrms }).collect();
         for v_peak in [0.1, 0.5, 1.0, 10.0] {
             let mut window = Window::mono_with_duration(8, 2).unwrap();
-            push(&mut window, 101, v_peak, &block(101, &samples)).unwrap();
+            let mut display = DisplayTracker::new(24);
+            push(
+                &mut window,
+                101,
+                v_peak,
+                &block(101, &samples),
+                |frame, volts| display.record_hpf(frame, volts, v_peak),
+            )
+            .unwrap();
+            display.live_rms = window.live_rms();
             let measurement = finish(window, Some(terminal(24)), 24, Reference::Db94).unwrap();
             let result = Correction::from_rms(measurement.rms, 94, 0.0).unwrap();
             assert!((result.correction_db - 120.0).abs() < 1e-6);
-            let mut display = DisplayTracker::new(24);
-            display.record(0, &samples, v_peak);
             let snapshot = display.snapshot();
             let normalized = (f64::from(vrms) / v_peak) as f32;
             assert_eq!(snapshot.envelope[0], Some([normalized; 2]));
@@ -650,7 +676,7 @@ mod tests {
         }
         let mut partial = Window::mono(8).unwrap();
         assert!(matches!(
-            push(&mut partial, 101, 1.0, &block(102, &[0.25])),
+            push(&mut partial, 101, 1.0, &block(102, &[0.25]), |_, _| {}),
             Err(MeasureError::Capture(_))
         ));
         let two_lanes = ProjectedBlock {
@@ -658,7 +684,7 @@ mod tests {
             ..block(101, &[0.25, 0.5])
         };
         assert!(matches!(
-            push(&mut partial, 101, 1.0, &two_lanes),
+            push(&mut partial, 101, 1.0, &two_lanes, |_, _| {}),
             Err(MeasureError::Capture(_))
         ));
         assert!(matches!(
@@ -690,17 +716,23 @@ mod tests {
         }
     }
 
-    #[test]
-    fn measured_save_persists_the_reference_for_each_supported_calibrator() {
+    fn managed_params(reference_db: u16) -> Value {
+        json!({
+            "job_id": "9e13ad98c420446f9210a0af1b2a6307", "hardware_id": "1", "channel_index": 0,
+            "expected_hardware_revision": "1", "expected_calibration_revision": "0",
+            "expected_binding_revision": "1", "reference_db": reference_db,
+        })
+    }
+
+    fn binding_fixture(sample_rate: u32) -> (tempfile::TempDir, PathBuf) {
         use crate::develop_native_binding::{BindNativeInput, NativeBindingStore};
         use jingchen_backend::cpal_input::{HostKind, InputDevice, InputFormat};
         use rusqlite::Connection;
 
-        for reference_db in [94, 114] {
-            let temp = tempfile::tempdir().unwrap();
-            let path = temp.path().join("config.db");
-            let conn = Connection::open(&path).unwrap();
-            conn.execute_batch(r#"
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("config.db");
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(r#"
                 CREATE TABLE managed_audio_input_table(
                     hardware_id INTEGER PRIMARY KEY, alias TEXT, hardware_revision INTEGER,
                     stable_backend_uid TEXT, descriptor_device_name TEXT, descriptor_hostapi_name TEXT,
@@ -708,39 +740,42 @@ mod tests {
                     calibration_revision INTEGER, calibration_json TEXT, updated_time TEXT
                 );
                 CREATE TABLE test_config_table(input_hardware_device_id INTEGER);
-                INSERT INTO managed_audio_input_table VALUES(1, 'Mic', 1, NULL, 'USB', 'Windows WASAPI',
-                    48000, 1, 0, '{"version":1,"channels":[{"channel_index":0,"trusted":false,"channel_calibration_revision":0,"correction_db":null}]}', NULL);
-            "#).unwrap();
-            let binding_path = temp.path().join("develop_cpal_bindings.db");
-            NativeBindingStore::new(&binding_path)
-                .bind(
-                    &conn,
-                    &BindNativeInput {
-                        hardware_id: 1,
-                        expected_hardware_revision: 1,
-                        expected_binding_revision: None,
-                        host: HostKind::Wasapi,
-                        device_id: "synthetic".into(),
-                    },
-                    &[InputDevice {
-                        host: HostKind::Wasapi,
-                        id: "synthetic".into(),
-                        name: "USB".into(),
-                        formats: vec![InputFormat {
-                            channels: 1,
-                            min_sample_rate: 48_000,
-                            max_sample_rate: 48_000,
-                            sample_format: "F32".into(),
-                        }],
+        "#).unwrap();
+        conn.execute(r#"INSERT INTO managed_audio_input_table VALUES(1, 'Mic', 1, NULL, 'USB', 'Windows WASAPI',
+                ?1, 1, 0, '{"version":1,"channels":[{"channel_index":0,"trusted":false,"channel_calibration_revision":0,"correction_db":null}]}', NULL)"#,
+            [sample_rate]).unwrap();
+        let binding_path = temp.path().join("develop_cpal_bindings.db");
+        NativeBindingStore::new(&binding_path)
+            .bind(
+                &conn,
+                &BindNativeInput {
+                    hardware_id: 1,
+                    expected_hardware_revision: 1,
+                    expected_binding_revision: None,
+                    host: HostKind::Wasapi,
+                    device_id: "synthetic".into(),
+                },
+                &[InputDevice {
+                    host: HostKind::Wasapi,
+                    id: "synthetic".into(),
+                    name: "USB".into(),
+                    formats: vec![InputFormat {
+                        channels: 1,
+                        min_sample_rate: sample_rate,
+                        max_sample_rate: sample_rate,
+                        sample_format: "F32".into(),
                     }],
-                )
-                .unwrap();
-            drop(conn);
-            let request = parse(&json!({
-                "job_id": "9e13ad98c420446f9210a0af1b2a6307", "hardware_id": "1", "channel_index": 0,
-                "expected_hardware_revision": "1", "expected_calibration_revision": "0",
-                "expected_binding_revision": "1", "reference_db": reference_db,
-            })).unwrap();
+                }],
+            )
+            .unwrap();
+        (temp, path)
+    }
+
+    #[test]
+    fn measured_save_persists_the_reference_for_each_supported_calibrator() {
+        for reference_db in [94, 114] {
+            let (temp, path) = binding_fixture(48_000);
+            let request = parse(&managed_params(reference_db)).unwrap();
             let target = prepare(&path, temp.path(), &request).unwrap();
             let saved = target.save(101.0).unwrap();
             let asset = crate::develop_managed_inputs::get(&path, 1).unwrap().unwrap();
@@ -752,6 +787,227 @@ mod tests {
                 f64::from(reference_db),
             );
         }
+    }
+
+    #[test]
+    fn calibration_rejects_interference_and_settling_drift_in_the_correction() {
+        use std::f64::consts::{SQRT_2, TAU};
+
+        let mode = ConditioningMode::CalibrationTone { center_hz: 1000.0 };
+        let mut window = Window::mono_conditioned(48_000, 2, mode).unwrap();
+        let samples: Vec<_> = (0..144_000)
+            .map(|i| {
+                let t = f64::from(i) / 48_000.0;
+                let tone = |hz: f64, rms: f64| SQRT_2 * rms * (TAU * hz * t).sin();
+                let drift = 0.2 + 0.25 * (-6.0 * t).exp();
+                (drift + tone(1000.0, 0.05) + tone(50.0, 0.02) + tone(10.0, 0.05)) as f32
+            })
+            .collect();
+        window.push_volts(0, &samples, 1.0).unwrap();
+        let measured = window.finish(Reference::Db94).unwrap();
+        let result = Correction::from_rms(measured.rms, 94, 0.0).unwrap();
+        assert!(
+            (result.correction_db - 120.0).abs() < 0.05,
+            "{} dB",
+            result.correction_db
+        );
+    }
+
+    #[test]
+    fn managed_weighting_is_strict_optional_and_exposed_in_preparing_snapshot() {
+        let mut params = managed_params(94);
+        let snapshot = |params: &Value| {
+            super::super::State::default().snapshot(&parse(params).unwrap(), false)
+        };
+        assert_eq!(snapshot(&params)["weighting"], "A");
+        assert_eq!(snapshot(&params).get("v_peak"), Some(&Value::Null));
+        for (value, expected) in [
+            (Value::Null, "A"), (json!("A"), "A"), (json!("C"), "C"), (json!("Z"), "Z"),
+        ] {
+            params["weighting"] = value;
+            assert_eq!(snapshot(&params)["weighting"], expected);
+        }
+        for invalid in [json!("X"), json!("a"), json!(""), json!(3), json!(false), json!([])] {
+            params["weighting"] = invalid;
+            assert_eq!(
+                parse(&params).err().unwrap(),
+                ("INVALID_ARGUMENT", "计权方式须为 A、C 或 Z".into())
+            );
+        }
+    }
+
+    fn managed_job(params: &Value) -> Job {
+        Job {
+            epoch: 1,
+            request: parse(params).unwrap(),
+            cancel: Arc::new(AtomicBool::new(false)),
+            state: Default::default(),
+        }
+    }
+
+    #[test]
+    fn managed_rate_validation_precedes_frequency_and_retains_the_prepared_range() {
+        for (rate, purpose, weighting, hz, detail) in [
+            (40, "calibration", "A", 1000, "校准采样率过低，无法启用 20 Hz 高通滤波"),
+            (40, "test", "A", 1000, "校准采样率过低，无法启用 20 Hz 高通滤波"),
+            (2000, "test", "A", 1000, "当前采样率过低，不支持 A/C 计权（需不低于 3000 Hz）"),
+            (2000, "test", "Z", 800, "校准频率须小于采样率的 0.4 倍"),
+            (2500, "calibration", "C", 1000, "校准频率须小于采样率的 0.4 倍"),
+        ] {
+            let (temp, path) = binding_fixture(rate);
+            let mut params = managed_params(94);
+            params["duration_s"] = json!(2);
+            params["purpose"] = json!(purpose);
+            params["weighting"] = json!(weighting);
+            params["frequency_hz"] = json!(hz);
+            let job = managed_job(&params);
+            let outcome = measure(&job, &path, temp.path(), &ResidentFleet::default());
+            job.lock().outcome = Some(outcome);
+            let failed = job.snapshot();
+            assert_eq!(failed["phase"], "failed", "{failed}");
+            assert_eq!(
+                failed["error"],
+                json!({"code": "CALIBRATION_SIGNAL_INVALID", "message": detail})
+            );
+            assert_eq!(failed["v_peak"], 1.0);
+            assert_eq!(failed["weighting"], weighting);
+            assert!(failed["live_rms"].is_null());
+        }
+    }
+
+    #[test]
+    fn managed_flat_weighting_accepts_low_rates_with_valid_or_omitted_frequency() {
+        let (temp, path) = binding_fixture(2000);
+        // Stop deterministically at the external source boundary without opening native audio.
+        std::fs::create_dir(temp.path().join("develop_stream_generations.db")).unwrap();
+        for frequency in [json!(799), Value::Null] {
+            let mut params = managed_params(94);
+            params["purpose"] = json!("test");
+            params["weighting"] = json!("Z");
+            params["frequency_hz"] = frequency;
+            let job = managed_job(&params);
+            let outcome = measure(&job, &path, temp.path(), &ResidentFleet::default());
+            job.lock().outcome = Some(outcome);
+            let snapshot = job.snapshot();
+            assert_eq!(snapshot["target_frames"], 12_000); // Default 5 s plus settling.
+            assert_eq!(snapshot["v_peak"], 1.0);
+            assert_eq!(snapshot["error"]["code"], "CALIBRATION_CAPTURE_FAILED");
+            assert!(snapshot["error"]["message"]
+                .as_str().unwrap().contains("输入流发号库不是普通文件"));
+        }
+    }
+
+    #[test]
+    fn managed_live_rms_publishes_on_first_eligible_block_with_no_completion_jump() {
+        use std::cell::Cell;
+        use std::f64::consts::{SQRT_2, TAU};
+
+        let rate = 48_000_u32;
+        let (temp, path) = binding_fixture(rate);
+        let mut params = managed_params(94);
+        params["purpose"] = json!("test");
+        params["weighting"] = json!("C");
+        let job = managed_job(&params);
+        let before_prepare = job.snapshot();
+        let target = prepare(&path, temp.path(), &job.request).unwrap();
+        job.lock().v_peak = Some(target.v_peak);
+        let prepared = job.snapshot();
+        let mode = ConditioningMode::TestLevel {
+            weighting: CalibrationWeighting::C,
+        };
+        let mut window = Window::mono_conditioned(rate, 2, mode).unwrap();
+        let mut tracker = DisplayTracker::new(u64::from(3 * rate));
+        let samples: Vec<_> = (0..3 * rate)
+            .map(|i| {
+                let t = f64::from(i) / f64::from(rate);
+                let impulse = if i == 0 { 0.25 } else { 0.0 };
+                (0.25 + 0.2 * (-6.0 * t).exp() + impulse + 0.05 * SQRT_2 * (TAU * 1000.0 * t).sin()) as f32
+            })
+            .collect();
+        let first_live = rate + rate.div_ceil(20);
+        // Poll the real collector's snapshots between blocks. The first live
+        // block is only 50 ms after the prior periodic publish, and must reset it.
+        let mut script = [
+            (rate / 2, 500),
+            (rate, 1000),
+            (first_live - 1, 1049),
+            (first_live, 1050),
+            (first_live + 2400, 1100),
+            (rate * 2, 2000),
+            (rate * 3, 3000),
+        ].into_iter();
+        let mut snapshots = Vec::new();
+        let mut from = 0;
+        let started = Instant::now();
+        let clock = Cell::new(started);
+        let source_start = 1234;
+        collect(
+            &job,
+            &mut window,
+            &mut tracker,
+            source_start,
+            target.v_peak,
+            1.0,
+            WINDOW_TIMEOUT,
+            || {
+                snapshots.push(job.snapshot());
+                let Some((end, millis)) = script.next() else {
+                    return Err(RecvTimeoutError::Disconnected);
+                };
+                clock.set(started + Duration::from_millis(millis));
+                let packet = block(
+                    source_start + u64::from(from),
+                    &samples[from as usize..end as usize],
+                );
+                from = end;
+                Ok(packet)
+            },
+            || clock.get(),
+        )
+        .unwrap();
+        assert_eq!(
+            snapshots[4]["captured_frames"], first_live, "first eligible block must publish"
+        );
+        assert_eq!(before_prepare.get("v_peak"), Some(&Value::Null));
+        assert_eq!(prepared["phase"], "preparing");
+        assert_eq!(prepared["v_peak"], target.v_peak);
+        let expected_frames = [0, rate / 2, rate, rate, first_live, first_live, rate * 2, rate * 3];
+        assert_eq!(snapshots.len(), expected_frames.len());
+        for (snapshot, captured) in snapshots.iter().zip(expected_frames) {
+            let phase = if captured == rate * 3 { "closing" } else { "recording" };
+            assert_eq!(snapshot["phase"], phase);
+            assert_eq!(snapshot["v_peak"], target.v_peak);
+            assert_eq!(snapshot["weighting"], "C");
+            assert_eq!(snapshot["captured_frames"], captured);
+            if captured < first_live {
+                assert!(snapshot["live_rms"].is_null());
+            } else {
+                let level = snapshot["live_rms"].as_f64().unwrap();
+                assert!((level - 0.05).abs() < 1e-5, "live RMS: {level}");
+            }
+        }
+        // Bin 128 is entirely within steady capture and not pinned near the
+        // +0.25 V DC offset. The envelope uses HPF-only volts divided by Vpeak.
+        let bin = &snapshots[6]["envelope"][128];
+        let peak = 0.05 * SQRT_2 / target.v_peak;
+        assert!((bin["min"].as_f64().unwrap() + peak).abs() < 1e-4);
+        assert!((bin["max"].as_f64().unwrap() - peak).abs() < 1e-4);
+        let last_live = snapshots[7]["live_rms"].as_f64().unwrap();
+        let frames = u64::from(3 * rate);
+        let measurement = finish(window, Some(terminal(frames)), frames, job.request.reference)
+            .unwrap();
+        let v_peak = target.v_peak;
+        let correction = Correction::from_rms(measurement.rms, 94, 0.0).unwrap();
+        job.lock().outcome = Some(Outcome::Measured(
+            Reading { measurement, value: ReadingValue::Correction(correction) },
+            Box::new(super::super::SaveTarget::Managed(target)),
+        ));
+        let measured = job.snapshot();
+        assert_eq!(measured["phase"], "measured");
+        assert_eq!(measured["live_rms"].as_f64().unwrap().to_bits(), last_live.to_bits());
+        assert_eq!(measured["rms"].as_f64().unwrap().to_bits(), last_live.to_bits());
+        assert_eq!(measured["v_peak"], v_peak);
+        assert_eq!(measured["weighting"], "C");
     }
 
     #[test]
