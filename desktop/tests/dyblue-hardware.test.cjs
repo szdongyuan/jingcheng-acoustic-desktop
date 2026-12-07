@@ -589,15 +589,18 @@ for (const [host, source, sensitivity, label] of [
 test('new row binds with default parameters, then manual and measured calibration change the source', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const s = store({ inputs: [], disk: workbench([], []) });
-  let started;
-  s.overrides[rpc.calibration_start] = (p) => {
+  let started, polls = 0;
+  s.overrides[rpc.calibration_start] = p => {
     started = p;
-    return p.purpose === 'test' ? ok(captureSnapshot(p, 'recording', { live_rms: 0.0001 }))
+    return p.purpose === 'test'
+      ? ok(captureSnapshot(p, 'recording', { live_rms: null, captured_frames: 24000, target_frames: 288000 }))
       : ok(captureSnapshot(p, 'measured', { correction_db: 120 }));
   };
   s.overrides[rpc.calibration_status] = p => {
     assert.deepEqual(p, { job_id: started.job_id });
-    return ok(captureSnapshot(started, 'measured', { rms: 0.05 }));
+    return ++polls === 1
+      ? ok(captureSnapshot(started, 'recording', { live_rms: 0.0001, captured_frames: 60000, target_frames: 288000 }))
+      : ok(captureSnapshot(started, 'measured', { rms: 0.05, captured_frames: 288000, target_frames: 288000 }));
   };
   s.overrides[rpc.calibration_apply] = () => {
     const a = s.assets.get(started.hardware_id);
@@ -627,12 +630,16 @@ test('new row binds with default parameters, then manual and measured calibratio
     assert.deepEqual(actionTexts(doc), ['测试录制', '重新校准', '校准设置…']);
     assert.equal(modal(doc).querySelector('.calibration-tools'), null);
     await click(button(modal(doc), '测试录制'));
-    assert.equal(field(modal(doc), '当前电平').textContent, '40.00 dB SPL');
-    assert.equal(modal(doc).querySelector('[role="status"]').textContent, '录制中');
+    assert.equal(started.weighting, 'A');
+    assert.equal(field(modal(doc), '当前电平').textContent, '—');
+    assert.equal(modal(doc).querySelector('[role="status"]').textContent, '稳定 1 秒');
     assert.ok(modal(doc).querySelector('progress'));
     assert.deepEqual(actionTexts(doc), ['停止']);
     await act(async () => t.mock.timers.tick(100));
-    assert.equal(field(modal(doc), '当前电平').textContent, '93.98 dB SPL');
+    assert.equal(field(modal(doc), '当前电平').textContent, '40.00 dB(A)');
+    assert.equal(modal(doc).querySelector('[role="status"]').textContent, '录制中');
+    await act(async () => t.mock.timers.tick(100));
+    assert.equal(field(modal(doc), '当前电平').textContent, '93.98 dB(A)');
     assert.equal(modal(doc).querySelector('[role="status"]').textContent, '测试完成');
     await click(button(modal(doc), '关闭'));
     await number(field(doc, `${name}灵敏度`), 75);
@@ -693,6 +700,240 @@ test('modal initializes an untrusted default, while an inline range edit does no
     assert.equal(s.params(rpc.save_managed_calibration)[1].correction_db, 120);
     assert.equal(s.disk.rows[0].calibration_source, 'default');
     assert.equal(s.disk.rows[0].last_calibrated_at_ms, null);
+  });
+});
+
+for (const [origin, weighting] of [['explicit', 'C'], ['dirty start', 'Z'], ['dirty start', 'A']]) {
+  test(`${origin} with ${weighting} weighting and formatting-only sensitivity does not calibrate an untrusted channel`, async () => {
+    const s = store({ disk: workbench([row('主麦', '5', { sensitivity_mv_pa: 50, calibration_source: 'default' })]) });
+    s.overrides[rpc.calibration_start] = p => ok(captureSnapshot(p, 'measured', { rms: 0.05, v_peak: 10 }));
+    await mount(s, async doc => {
+      assert.equal(tableBadge(doc).textContent, '需复核');
+      const box = await settings(doc);
+      const draft = field(box, '计权方式');
+      assert.equal(draft.value, 'A');
+      if (weighting !== 'A') {
+        await edit(draft, weighting);
+        await click(button(box, '撤销编辑'));
+        assert.equal(draft.value, 'A');
+      }
+      await edit(field(box, '灵敏度'), '50.0');
+      assert.equal(button(box, '撤销编辑').disabled, false, 'string-only edit remains undoable');
+      if (weighting !== 'A') await edit(draft, weighting);
+      if (origin === 'explicit') {
+        await click(button(box, '应用参数'));
+        assert.equal(s.count(rpc.save_managed_calibration), 0);
+        assert.equal(button(box, '撤销编辑').disabled, true);
+      }
+      await click(button(box, '返回'));
+      await click(button(box, '测试录制'));
+      assert.deepEqual(s.params(rpc.calibration_start).map(p => p.weighting), [weighting]);
+      assert.equal(s.count(rpc.save_managed_calibration), 0);
+      assert.equal(s.count(rpc.channel_workbench_save), 0);
+      assert.equal(s.assets.get('5').calibration.channels[0].trusted, false);
+      assert.match(box.querySelector('.calibration-context').textContent, new RegExp(`校准器 94 dB · ${weighting} 计权$`));
+      assert.equal(field(box, '当前电平').textContent, `93.98 dB(${weighting})`);
+    });
+  });
+}
+
+test('calibration rejects an invalid weighting selection before starting or saving', async () => {
+  const s = store({ disk: workbench([row('主麦', '5', { sensitivity_mv_pa: 50, calibration_source: 'default' })]) });
+  await mount(s, async doc => {
+    const box = await settings(doc);
+    const select = field(box, '计权方式');
+    const invalid = doc.createElement('option');
+    invalid.value = 'X';
+    select.append(invalid);
+    await edit(select, 'X');
+    await click(button(box, '返回'));
+    await click(button(box, '测试录制'));
+    assert.match(doc.querySelector('[role="alertdialog"] [role="alert"]')?.textContent ?? '', /计权方式须为 A、C 或 Z/);
+    assert.equal(s.count(rpc.calibration_start), 0);
+    assert.equal(s.count(rpc.save_managed_calibration), 0);
+  });
+});
+
+test('an unassigned calibration row saves a range edit only to the workbench and retains its applied weighting', async () => {
+  const unassigned = row('主麦', null, { full_scale_v_peak: null });
+  const s = store({ inputs: [], disk: workbench([unassigned], []) });
+  await mount(s, async doc => {
+    const box = await settings(doc);
+    assert.equal(s.disk.rows[0].full_scale_v_peak, null);
+    assert.equal(field(box, '采集卡量程').value, '10');
+    await edit(field(box, '采集卡量程'), 0.5);
+    await edit(field(box, '计权方式'), 'C');
+    await click(button(box, '应用参数'));
+    assert.deepEqual(s.params(rpc.channel_workbench_save), [workbench([{ ...unassigned, full_scale_v_peak: 0.5 }], [])]);
+    assert.equal(s.count(rpc.save_managed_calibration), 0);
+    assert.equal(button(box, '撤销编辑').disabled, true);
+    assert.match(box.querySelector('.calibration-context').textContent, /C 计权$/);
+    await edit(field(box, '计权方式'), 'Z');
+    await click(button(box, '撤销编辑'));
+    assert.equal(field(box, '计权方式').value, 'C');
+  });
+});
+
+test('applied weighting survives switching calibration channels and applying a measured candidate', async () => {
+  const s = store({ inputs: [asset({ channels: [channel(0, 10, 50), channel(1, 10, 50)] })],
+    disk: workbench([row('主麦', '5', { sensitivity_mv_pa: 50 }), row('副麦', '5', { physical_channel: 2, sensitivity_mv_pa: 50 })]) });
+  s.overrides[rpc.calibration_start] = p => ok(captureSnapshot(p, 'measured', { correction_db: correction(75) }));
+  s.overrides[rpc.calibration_apply] = ({ job_id }) => {
+    const started = s.params(rpc.calibration_start).at(-1);
+    assert.equal(job_id, started.job_id);
+    const a = s.assets.get('5');
+    Object.assign(a.calibration.channels[1], { correction_db: correction(75), standard_spl: 94 });
+    a.calibration_revision = bump(a.calibration_revision);
+    a.hardware_revision = bump(a.hardware_revision);
+    s.bindings.set('5', binding(a, '8'));
+    return ok(captureSnapshot(started, 'saved', { managed_input: a }));
+  };
+  await mount(s, async doc => {
+    const box = await settings(doc);
+    await edit(field(box, '计权方式'), 'Z');
+    await click(button(box, '应用参数'));
+    await edit(field(box, '校准通道'), '副麦');
+    assert.equal(field(box, '计权方式').value, 'Z');
+    await click(button(box, '返回'));
+    await click(button(box, '重新校准'));
+    assert.deepEqual(s.params(rpc.calibration_start).map(p => [p.channel_index, p.weighting]), [[1, 'Z']]);
+    await click(button(box, '应用校准'));
+    assert.equal(s.disk.rows[1].calibration_source, 'acoustic_capture');
+    await click(button(box, '校准设置…'));
+    assert.equal(field(box, '灵敏度').value, '75');
+    assert.equal(field(box, '计权方式').value, 'Z');
+    assert.equal(button(box, '撤销编辑').disabled, true);
+  });
+});
+
+const halfVoltStore = () => store({ inputs: [asset({ channels: [channel(0, 0.5, 50), channel(1)] })],
+  disk: workbench([row('主麦', '5', { full_scale_v_peak: 0.5, sensitivity_mv_pa: 50 })]) });
+
+test('a failed restart does not relabel a retained legacy test recording', async () => {
+  const s = halfVoltStore();
+  s.overrides[rpc.calibration_start] = ({ weighting, ...p }) => weighting === 'C'
+    ? reject('CALIBRATION_BUSY') : ok(captureSnapshot(p, 'measured', { rms: 0.05, target_frames: 0 }));
+  await mount(s, async doc => {
+    await click(field(doc, '主麦校准'));
+    const box = modal(doc);
+    await click(button(box, '测试录制'));
+    assert.equal(field(box, '当前电平').textContent, '93.98 dB(A)');
+    assert.equal(box.querySelector('canvas').getAttribute('aria-label'), '波形 ±0.500 V · 6 秒');
+    await click(button(box, '校准设置…'));
+    await edit(field(box, '计权方式'), 'C');
+    await edit(field(box, '有效录制时长'), '8');
+    await click(button(box, '返回'));
+    await click(button(box, '测试录制'));
+    assert.deepEqual(s.params(rpc.calibration_start).map(p => [p.weighting, p.duration_s]), [['A', 5], ['C', 8]]);
+    const alert = doc.querySelector('[role="alertdialog"]');
+    assert.match(alert.textContent, /CALIBRATION_BUSY/);
+    await click(button(alert, '确定'));
+    assert.equal(field(box, '当前电平').textContent, '93.98 dB(A)');
+    assert.match(box.querySelector('.calibration-context').textContent, /A 计权$/);
+    assert.equal(box.querySelector('canvas').getAttribute('aria-label'), '波形 ±0.500 V · 6 秒');
+    await click(button(box, '校准设置…'));
+    assert.equal(field(box, '计权方式').value, 'C', 'applied draft is distinct from the retained job');
+  });
+});
+
+function waveformDraws(doc) {
+  let draw;
+  doc.defaultView.HTMLCanvasElement.prototype.getContext = type => {
+    assert.equal(type, '2d');
+    let points;
+    return {
+      scale: noop,
+      fillRect() { draw = { texts: [], strokes: [] }; },
+      fillText(...args) { draw.texts.push(args); },
+      beginPath() { points = []; },
+      moveTo(x) { points.push(x); },
+      lineTo: noop,
+      stroke() { draw.strokes.push(points); },
+    };
+  };
+  return (tick, duration, samples = []) => {
+    const box = modal(doc);
+    const canvas = box.querySelector('canvas');
+    assert.equal(canvas.getAttribute('aria-label'), `波形 ±${tick} V · ${duration} 秒`);
+    const labels = draw.texts.map(([label]) => label);
+    assert.ok(labels.includes(`+${tick} V`));
+    assert.ok(labels.includes(`−${tick} V`));
+    assert.deepEqual(draw.texts.find(([label]) => label === '0 s'), ['0 s', 58, 138]);
+    assert.deepEqual(draw.strokes, [[58], [58], [58], [58], [58], samples]);
+    assert.equal(labels.includes('尚无采样'), samples.length === 0);
+  };
+}
+
+for (const vPeak of [0.5, undefined]) test(`waveform clears the retained envelope when applying a new voltage range (${vPeak ?? 'legacy'} snapshot)`, async () => {
+  const s = halfVoltStore();
+  s.overrides[rpc.calibration_start] = p => ok(captureSnapshot(p, 'measured', {
+    ...(vPeak !== undefined && { v_peak: vPeak }), target_frames: 307200, rms: 0.05,
+    envelope: [{ min: -0.25, max: 0.5 }, { min: -0.5, max: 0.25 }],
+  }));
+  await mount(s, async doc => {
+    const checkDraw = waveformDraws(doc);
+    await click(field(doc, '主麦校准'));
+    const box = modal(doc);
+    checkDraw('0.500', 6);
+    await click(button(box, '测试录制'));
+    checkDraw('0.500', 6, [58, 628]);
+    await click(button(box, '校准设置…'));
+    await edit(field(box, '采集卡量程'), 10);
+    await click(button(box, '应用参数'));
+    assert.equal(s.disk.rows[0].full_scale_v_peak, 10);
+    await click(button(box, '返回'));
+    checkDraw('10.0', 6);
+    assert.equal(field(box, '当前电平').textContent, '—');
+    assert.equal(box.querySelector('[role="status"]').textContent, '待录制');
+  });
+});
+
+test('waveform uses the frozen range during capture and hides an incompatible finished envelope', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const s = halfVoltStore();
+  let started;
+  const values = { target_frames: 307200, envelope: [{ min: -0.25, max: 0.5 }], weighting: 'C', v_peak: 0.02 };
+  s.overrides[rpc.calibration_start] = p => {
+    started = p;
+    return ok(captureSnapshot(p, 'recording', { ...values, live_rms: 0.05 }));
+  };
+  s.overrides[rpc.calibration_status] = () => ok(captureSnapshot(started, 'measured', { ...values, rms: 0.05 }));
+  await mount(s, async doc => {
+    const checkDraw = waveformDraws(doc);
+    await click(field(doc, '主麦校准'));
+    const box = modal(doc);
+    await click(button(box, '测试录制'));
+    checkDraw('0.0200', 6, [58]);
+    assert.equal(field(box, '当前电平').textContent, '93.98 dB(C)', 'valid snapshot weighting takes precedence');
+    await act(async () => t.mock.timers.tick(100));
+    checkDraw('0.500', 6);
+    assert.match(box.querySelector('.calibration-context').textContent, /A 计权$/);
+    assert.equal(field(box, '当前电平').textContent, '—', 'an incompatible recording must not be relabeled');
+  });
+});
+
+test('invalid and null optional snapshot fields fall back to the accepted weighting and row range', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const s = halfVoltStore();
+  let started;
+  s.overrides[rpc.calibration_start] = p => {
+    started = p;
+    return ok(captureSnapshot(p, 'recording', { weighting: 'X', v_peak: -1, live_rms: 0.05, target_frames: 307200 }));
+  };
+  s.overrides[rpc.calibration_status] = () => ok(captureSnapshot(started, 'measured', {
+    weighting: null, v_peak: null, rms: 0.05, target_frames: 307200,
+  }));
+  await mount(s, async doc => {
+    const checkDraw = waveformDraws(doc);
+    const box = await settings(doc);
+    await edit(field(box, '计权方式'), 'Z');
+    await click(button(box, '返回'));
+    await click(button(box, '测试录制'));
+    checkDraw('0.500', 6);
+    assert.equal(field(box, '当前电平').textContent, '93.98 dB(Z)');
+    await act(async () => t.mock.timers.tick(100));
+    checkDraw('0.500', 6);
+    assert.equal(field(box, '当前电平').textContent, '93.98 dB(Z)');
   });
 });
 
