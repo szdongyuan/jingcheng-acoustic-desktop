@@ -165,6 +165,8 @@ impl Drop for Card {
 
 fn serve_card(socket: TcpStream, state: &Mutex<Firmware>, rms_bits: &AtomicU64) -> io::Result<()> {
     const MASK: &str = "00000203"; // two analog lanes + DIN1
+    const INPUT_TYPE_READ: u8 = 1 << 4;
+    const ALL_READBACKS: u8 = 0b1_1111;
     socket.set_nonblocking(false)?;
     socket.set_nodelay(true)?;
     socket.set_read_timeout(Some(DEADLINE))?;
@@ -193,22 +195,25 @@ fn serve_card(socket: TcpStream, state: &Mutex<Firmware>, rms_bits: &AtomicU64) 
                     ["DeviceStatus"] => Some("Available".into()),
                     ["SamplingFrequency"] => Some(RATE.to_string()),
                     ["INPUT", name, attr] => channel(name).and_then(|ch| {
-                        if configuring && stage[ch] != 3 {
-                            registers
-                                .violations
-                                .push(format!("read {name} {attr} before range latch"));
+                        let expected_stage = if attr == "InputType" { 1 } else { 3 };
+                        if configuring && stage[ch] != expected_stage {
+                            registers.violations.push(format!(
+                                "read {name} {attr} at stage {}, expected {expected_stage}",
+                                stage[ch]
+                            ));
                         }
                         let reg = &registers.channels[ch];
                         let (bit, value) = match attr {
+                            "InputType" => (INPUT_TYPE_READ, "IEPE".into()),
                             "InputRange" => (1, reg.range.clone()),
                             "AccelSensitivity" => (2, reg.sensitivity.to_string()),
                             "ScaleMultiplier" => (4, "1".into()),
                             "ScaleDivisor" => (8, reg.divisor.to_string()),
                             _ => return None,
                         };
-                        if configuring && readbacks != [15, 15] {
+                        if configuring && readbacks != [ALL_READBACKS; 2] {
                             readbacks[ch] |= bit;
-                            if readbacks == [15, 15] && stage == [3, 3] {
+                            if readbacks == [ALL_READBACKS; 2] && stage == [3, 3] {
                                 registers.verified_setups += 1;
                             }
                         }
@@ -260,7 +265,8 @@ fn serve_card(socket: TcpStream, state: &Mutex<Firmware>, rms_bits: &AtomicU64) 
                         };
                         if !configuring
                             || stage[ch] != expected
-                            || (expected != 0 && reg.sensitivity != 1.0)
+                            || (expected != 0
+                                && (readbacks[ch] & INPUT_TYPE_READ == 0 || reg.sensitivity != 1.0))
                         {
                             registers
                                 .violations

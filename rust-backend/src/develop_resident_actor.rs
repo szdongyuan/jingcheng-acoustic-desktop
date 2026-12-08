@@ -376,8 +376,11 @@ impl ResidentFleet {
                         && config.channels == entry.config.channels
                         && config.channel_scales_v == entry.config.channel_scales_v
                         && match (&config.dyblue, &entry.config.dyblue) {
-                            (Some(new), Some(old)) => new.channel_ranges_v == old.channel_ranges_v
-                                && new.endpoints == old.endpoints,
+                            (Some(new), Some(old)) => {
+                                new.channel_ranges_v == old.channel_ranges_v
+                                    && new.channel_input_types == old.channel_input_types
+                                    && new.endpoints == old.endpoints
+                            }
                             (None, None) => true,
                             _ => false,
                         }
@@ -394,7 +397,7 @@ impl ResidentFleet {
                         return Err((
                             "CAPTURE_SOURCE_FORMAT",
                             if config.dyblue.is_some() {
-                                "同一网口设备的驻留采样格式、量程或地址已改变".into()
+                                "同一网口设备的驻留采样格式、量程、输入模式或地址已改变".into()
                             } else {
                                 "同一输入设备的驻留采样格式或量程已改变".into()
                             },
@@ -1469,8 +1472,8 @@ fn sample_bytes(samples: usize) -> usize {
 mod tests {
     use super::*;
     use jingchen_backend::dyblue_protocol::{
-        DYBLUE_OPEN_RESOLVE_BUDGET, DYBLUE_SETUP_TIMEOUT, DYBLUE_START_TIMEOUT,
-        DYBLUE_STREAM_STALL_TIMEOUT,
+        DyblueInputType, DYBLUE_DEFAULT_INPUT_TYPE, DYBLUE_OPEN_RESOLVE_BUDGET,
+        DYBLUE_SETUP_TIMEOUT, DYBLUE_START_TIMEOUT, DYBLUE_STREAM_STALL_TIMEOUT,
     };
     use jingchen_backend::qpc_alignment::QpcClock;
 
@@ -1610,12 +1613,44 @@ mod tests {
         }
     }
 
+    fn resident_fixture_input(
+        listener: &std::net::TcpListener,
+        rate: u32,
+        block: usize,
+    ) -> InputConfig {
+        use jingchen_backend::{
+            cpal_input::{DyblueOpenConfig, HostKind},
+            dyblue_protocol::DyblueEndpoint,
+        };
+
+        InputConfig {
+            host: HostKind::Dyblue,
+            device_id: "dyblue:actor-hpf".into(),
+            sample_rate: rate,
+            channels: 2,
+            channel_scales_v: vec![1.0; 2],
+            max_callback_frames: block,
+            queue_capacity: 8,
+            dyblue: Some(DyblueOpenConfig {
+                channels: 2,
+                sample_rate: rate,
+                channel_ranges_v: vec![1.0; 2],
+                channel_input_types: vec![DYBLUE_DEFAULT_INPUT_TYPE; 2],
+                endpoints: vec![DyblueEndpoint {
+                    ip: "127.0.0.1".into(),
+                    port: listener.local_addr().unwrap().port(),
+                }],
+            }),
+        }
+    }
+
     // Fake only the device boundary: the real source still opens, decodes,
     // filters, publishes its cursor, and writes both resident history planes.
     fn serve_resident_fixture(
-        listener: std::net::TcpListener,
-        packets: Receiver<Vec<u8>>,
+        listener: &std::net::TcpListener,
+        packets: &Receiver<Vec<u8>>,
         rate: u32,
+        modes: [&str; 2],
     ) -> std::io::Result<()> {
         use std::io::{BufRead, BufReader, Read, Write};
         use std::net::TcpStream;
@@ -1628,6 +1663,18 @@ mod tests {
         fn attribute(socket: &mut BufReader<TcpStream>, value: &str) -> std::io::Result<()> {
             write!(socket.get_mut(), "{}\n{value}\n", value.len())
         }
+        let write_setting = |socket: &mut BufReader<TcpStream>, name: &str, value: &str| {
+            let count = value.len();
+            assert_eq!(command(socket)?, format!("WRITE iio:device0 {name} {count}"));
+            let mut payload = vec![0; count];
+            socket.read_exact(&mut payload)?;
+            assert_eq!(payload, value.as_bytes());
+            writeln!(socket.get_mut(), "{count}")
+        };
+        let read_setting = |socket: &mut BufReader<TcpStream>, name: &str, value: &str| {
+            assert_eq!(command(socket)?, format!("READ iio:device0 {name}"));
+            attribute(socket, value)
+        };
         let accept = || -> std::io::Result<_> {
             let deadline = Instant::now() + Duration::from_secs(5);
             loop {
@@ -1665,31 +1712,35 @@ mod tests {
         writeln!(probe.get_mut(), "-2")?;
 
         let mut control = accept()?;
-        // Five device writes, then three writes and four readbacks per lane.
-        for _ in 0..(5 + 2 * 7) {
-            let line = command(&mut control)?;
-            let mut words = line.split_ascii_whitespace();
-            let verb = words.next().unwrap();
-            let argument = words.last().unwrap();
-            if verb == "WRITE" {
-                let count = argument.parse::<usize>().unwrap();
-                control.read_exact(&mut [0; 32][..count])?;
-                writeln!(control.get_mut(), "{count}")?;
-            } else {
-                assert_eq!(verb, "READ");
-                let value = match argument {
-                    "InputRange" | "AccelSensitivity" | "ScaleMultiplier" => "1.0",
-                    "ScaleDivisor" => "1024",
-                    _ => panic!("unexpected fixture control request: {line}"),
-                };
-                attribute(&mut control, value)?;
+        let rate = rate.to_string();
+        for (name, value) in [
+            ("DeviceMode", "Master"),
+            ("TransferMode", "Online"),
+            ("TriggerMode", "Default"),
+            ("SamplingSize", "4294967295"),
+            ("SamplingFrequency", &rate),
+        ] {
+            write_setting(&mut control, name, value)?;
+        }
+        for (index, mode) in modes.into_iter().enumerate() {
+            let name = |attr| format!("INPUT voltage{index} {attr}");
+            write_setting(&mut control, &name("InputType"), mode)?;
+            read_setting(&mut control, &name("InputType"), mode)?;
+            if mode == "IEPE" {
+                write_setting(&mut control, &name("AccelSensitivity"), "1.0")?;
             }
+            write_setting(&mut control, &name("InputRange"), "1")?;
+            read_setting(&mut control, &name("InputRange"), "1.0")?;
+            if mode == "IEPE" {
+                read_setting(&mut control, &name("AccelSensitivity"), "1.0")?;
+            }
+            read_setting(&mut control, &name("ScaleMultiplier"), "1.0")?;
+            read_setting(&mut control, &name("ScaleDivisor"), "1024")?;
         }
         let mut data = accept()?;
         assert_eq!(command(&mut data)?, "OPEN2 iio:device0 1 00000203 CYCLIC");
         writeln!(data.get_mut(), "0")?;
-        assert_eq!(command(&mut control)?, "READ iio:device0 SamplingFrequency");
-        attribute(&mut control, &rate.to_string())?;
+        read_setting(&mut control, "SamplingFrequency", &rate)?;
         loop {
             let line = command(&mut data)?;
             if line == "CLOSE iio:device0" {
@@ -1713,11 +1764,54 @@ mod tests {
     }
 
     #[test]
+    fn dyblue_input_type_change_rejects_active_and_reopens_idle_resident_source() {
+        use std::net::TcpListener;
+
+        const RATE: u32 = 8000;
+        let data = tempfile::tempdir().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let input = resident_fixture_input(&listener, RATE, 32);
+        let (send, packets) = mpsc::channel();
+        let device = thread::spawn(move || {
+            serve_resident_fixture(&listener, &packets, RATE, ["IEPE", "IEPE"])?;
+            serve_resident_fixture(&listener, &packets, RATE, ["IEPE", "SingleEnded"])
+        });
+        let mut changed = input.clone();
+        changed.dyblue.as_mut().unwrap().channel_input_types[1] = DyblueInputType::SingleEnded;
+        let fleet = ResidentFleet::default();
+        let canceled = AtomicBool::new(false);
+        let open = |config, request_id| {
+            fleet.source(data.path(), config, &["F32".into()], request_id, &canceled)
+        };
+        let initial = open(&input, "initial").unwrap();
+        send.send(vec![0; 32 * 12]).unwrap();
+        let initial_generation = initial.wait_ready(&canceled).unwrap();
+        let active_error = open(&changed, "active").err();
+        drop(initial);
+
+        let replacement = open(&changed, "idle").unwrap();
+        send.send(vec![0; 32 * 12]).unwrap();
+        let replacement_generation = replacement.wait_ready(&canceled).unwrap();
+        drop(replacement);
+        fleet.join();
+        assert_eq!(
+            (active_error, replacement_generation != initial_generation),
+            (
+                Some((
+                    "CAPTURE_SOURCE_FORMAT",
+                    "同一网口设备的驻留采样格式、量程、输入模式或地址已改变".into()
+                )),
+                true
+            ),
+            "an active user must block a mode change; an idle source must be replaced",
+        );
+        device.join().unwrap().unwrap(); // both sessions must complete their own OPEN2/CLOSE
+    }
+
+    #[test]
     fn actor_admission_joins_filtered_seeds_to_live_pcm_and_recovers_a_refused_seed() {
-        use jingchen_backend::cpal_input::{DyblueOpenConfig, HostKind};
         use jingchen_backend::develop_resident_input::ResidentTicketStatus;
         use jingchen_backend::dsp::{ChannelHighPassBank, CAPTURE_HIGHPASS_CUTOFF_HZ};
-        use jingchen_backend::dyblue_protocol::DyblueEndpoint;
         use jingchen_backend::pretrigger_ring::RingError;
         use std::net::TcpListener;
 
@@ -1725,27 +1819,11 @@ mod tests {
         const BLOCK: usize = 32;
         const END: usize = 3 * BLOCK - 7;
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let endpoint = DyblueEndpoint {
-            ip: "127.0.0.1".into(),
-            port: listener.local_addr().unwrap().port(),
-        };
+        let input = resident_fixture_input(&listener, RATE, BLOCK);
         let (send_packet, packets) = mpsc::channel();
-        let device = thread::spawn(move || serve_resident_fixture(listener, packets, RATE));
-        let input = InputConfig {
-            host: HostKind::Dyblue,
-            device_id: "dyblue:actor-hpf".into(),
-            sample_rate: RATE,
-            channels: 2,
-            channel_scales_v: vec![1.0; 2],
-            max_callback_frames: BLOCK,
-            queue_capacity: 8,
-            dyblue: Some(DyblueOpenConfig {
-                channels: 2,
-                sample_rate: RATE,
-                channel_ranges_v: vec![1.0; 2],
-                endpoints: vec![endpoint],
-            }),
-        };
+        let device = thread::spawn(move || {
+            serve_resident_fixture(&listener, &packets, RATE, ["IEPE", "IEPE"])
+        });
         let memory = ResidentMemory::new(2 * 1024 * 1024);
         let mut source = DevelopResidentInput::open(
             &input,

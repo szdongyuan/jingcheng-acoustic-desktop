@@ -2338,13 +2338,23 @@ fn read_plan(
 }
 
 pub(crate) fn input_config(data: &Path, binding: &NativeBinding, channel_ranges_v: Option<Vec<f64>>) -> Result<InputConfig> {
-    use jingchen_backend::{cpal_input::{DyblueOpenConfig, HostKind}, dyblue_protocol::load_endpoints};
+    use jingchen_backend::{
+        cpal_input::{DyblueOpenConfig, HostKind},
+        dyblue_protocol::{load_endpoints, DYBLUE_DEFAULT_INPUT_TYPE},
+    };
     let unity = || vec![1.0; usize::from(binding.channel_count)];
     let (dyblue, channel_scales_v) = if binding.host == HostKind::Dyblue {
         let channel_ranges_v = channel_ranges_v.filter(|ranges| ranges.len() == usize::from(binding.channel_count))
             .ok_or(("DYBLUE_RANGE_MISMATCH", "缺少已核对的网口设备硬件量程".into()))?;
         let endpoints = load_endpoints(data).map_err(|e| ("STORAGE_ERROR", format!("无法读取网口设备配置：{e}")))?.endpoints;
-        (Some(DyblueOpenConfig { channels: binding.channel_count, sample_rate: binding.sample_rate_hz, channel_ranges_v, endpoints }), unity())
+        let channel_input_types = vec![DYBLUE_DEFAULT_INPUT_TYPE; usize::from(binding.channel_count)];
+        (Some(DyblueOpenConfig {
+            channels: binding.channel_count,
+            sample_rate: binding.sample_rate_hz,
+            channel_ranges_v,
+            channel_input_types,
+            endpoints,
+        }), unity())
     } else { (None, channel_ranges_v.unwrap_or_else(unity)) };
     let limits = test_run_plan::DEFAULT_CAPTURE_BUFFER_LIMITS;
     let config = InputConfig {
@@ -2883,7 +2893,7 @@ pub(crate) mod tests {
         use crate::current_meter_io::MeterPlan;
         use jingchen_backend::{
             cpal_input::{DyblueOpenConfig, HostKind},
-            dyblue_protocol::{DyblueEndpoint, DYBLUE_MAX_CHANNELS},
+            dyblue_protocol::{DyblueEndpoint, DYBLUE_DEFAULT_INPUT_TYPE, DYBLUE_MAX_CHANNELS},
         };
         use std::collections::HashMap;
         use std::io::{self, BufRead, BufReader, Read, Write};
@@ -2924,6 +2934,7 @@ pub(crate) mod tests {
                                             ("MachineId", _) => "current-history".into(),
                                             ("Model", _) => "VE3668N".into(),
                                             ("DeviceStatus", _) => "Available".into(),
+                                            ("InputType", Some(_)) => "IEPE".into(),
                                             ("InputRange", Some((current_range, _))) => current_range.clone(),
                                             ("SamplingFrequency", _) => "48000".into(),
                                             ("ScaleMultiplier", Some(_)) => "1".into(),
@@ -3007,7 +3018,9 @@ pub(crate) mod tests {
             max_callback_frames: 4096, queue_capacity: 16,
             dyblue: Some(DyblueOpenConfig {
                 channels: binding.channel_count, sample_rate: binding.sample_rate_hz,
-                channel_ranges_v: vec![10.0; usize::from(binding.channel_count)], endpoints: vec![endpoint],
+                channel_ranges_v: vec![10.0; usize::from(binding.channel_count)],
+                channel_input_types: vec![DYBLUE_DEFAULT_INPUT_TYPE; usize::from(binding.channel_count)],
+                endpoints: vec![endpoint],
             }),
         }, &binding.sample_formats, &run_id, &control.canceled).unwrap());
         const BLOCK: u64 = 1024;

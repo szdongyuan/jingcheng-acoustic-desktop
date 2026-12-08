@@ -25,7 +25,37 @@ pub const DYBLUE_DEFAULT_SAMPLE_RATE: u32 = 51_200;
 pub const DYBLUE_MAX_CHANNELS: u16 = 8;
 pub const DYBLUE_RANGE_LIMITS_V: [f64; 7] = [10.0, 5.0, 2.5, 1.0, 0.5, 0.1, 0.02];
 pub const DYBLUE_DEFAULT_RANGE_V: f64 = 10.0;
+pub const DYBLUE_DEFAULT_INPUT_TYPE: DyblueInputType = DyblueInputType::Iepe;
 pub const DYBLUE_MAX_ENDPOINTS: usize = 16;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DyblueInputType {
+    #[serde(rename = "IEPE")]
+    Iepe,
+    #[serde(rename = "SingleEnded")]
+    SingleEnded,
+    #[serde(rename = "Differential")]
+    Differential,
+}
+
+impl DyblueInputType {
+    pub const fn as_wire(self) -> &'static str {
+        match self {
+            Self::Iepe => "IEPE",
+            Self::SingleEnded => "SingleEnded",
+            Self::Differential => "Differential",
+        }
+    }
+
+    pub fn from_wire(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "IEPE" => Some(Self::Iepe),
+            "SingleEnded" => Some(Self::SingleEnded),
+            "Differential" => Some(Self::Differential),
+            _ => None,
+        }
+    }
+}
 
 const ENDPOINTS_FILE: &str = "develop_dyblue_endpoints.json";
 const MAX_ATTRIBUTE_BYTES: usize = 128;
@@ -670,16 +700,28 @@ impl BufferedDeadlineSocket {
         value: &str,
         deadline: Instant,
     ) -> io::Result<()> {
+        if self.write_attribute_checked(attribute, value, deadline)? {
+            Ok(())
+        } else {
+            Err(invalid_data(format!("网口设备拒绝设置 {attribute}")))
+        }
+    }
+
+    /// A complete, parsed but nonmatching rc is a synchronized rejection.
+    #[cfg(any(windows, test))]
+    pub(crate) fn write_attribute_checked(
+        &mut self,
+        attribute: &str,
+        value: &str,
+        deadline: Instant,
+    ) -> io::Result<bool> {
         let budget = IoBudget::phase(deadline);
         let length = value.len();
         self.write_all(
             format!("WRITE iio:device0 {attribute} {length}\r\n{value}").as_bytes(),
             budget,
         )?;
-        if self.read_rc(budget)? != length as i64 {
-            return Err(invalid_data(format!("网口设备拒绝设置 {attribute}")));
-        }
-        Ok(())
+        Ok(self.read_rc(budget)? == length as i64)
     }
 
     #[cfg(windows)]
@@ -803,6 +845,16 @@ pub(crate) mod tests {
         status: Option<&str>,
         geometry_delay: Duration,
     ) {
+        serve_probe_geometry(listener, model, status, geometry_delay, 1);
+    }
+
+    pub(crate) fn serve_probe_geometry(
+        listener: &TcpListener,
+        model: &str,
+        status: Option<&str>,
+        geometry_delay: Duration,
+        channels: u16,
+    ) {
         let mut reader = serve_identity(listener, model);
         match status {
             Some(value) => reply_attribute(reader.get_mut(), value),
@@ -811,20 +863,83 @@ pub(crate) mod tests {
         if status.is_some_and(|value| value.eq_ignore_ascii_case("Unavailable")) {
             return;
         }
-        assert_eq!(
-            read_command(&mut reader),
-            "READ iio:device0 INPUT voltage0 InputRange"
-        );
-        thread::sleep(geometry_delay);
-        if !geometry_delay.is_zero() {
-            return;
+        for index in 0..=channels {
+            assert_eq!(
+                read_command(&mut reader),
+                format!("READ iio:device0 INPUT voltage{index} InputRange")
+            );
+            if !geometry_delay.is_zero() {
+                thread::sleep(geometry_delay);
+                return;
+            }
+            if index == channels {
+                reader.get_mut().write_all(b"-2\n").unwrap();
+            } else {
+                reply_attribute(reader.get_mut(), "10");
+            }
         }
-        reply_attribute(reader.get_mut(), "10");
-        assert_eq!(
-            read_command(&mut reader),
-            "READ iio:device0 INPUT voltage1 InputRange"
+    }
+
+    #[test]
+    fn dyblue_input_type_roundtrips_canonical_wire_and_serde() {
+        assert_eq!(DYBLUE_DEFAULT_INPUT_TYPE, DyblueInputType::Iepe);
+        for (mode, wire) in [
+            (DyblueInputType::Iepe, "IEPE"),
+            (DyblueInputType::SingleEnded, "SingleEnded"),
+            (DyblueInputType::Differential, "Differential"),
+        ] {
+            let json = format!("\"{wire}\"");
+            assert_eq!(serde_json::to_string(&mode).unwrap(), json);
+            assert_eq!(serde_json::from_str::<DyblueInputType>(&json).unwrap(), mode);
+            assert_eq!(mode.as_wire(), wire);
+            assert_eq!(DyblueInputType::from_wire(wire), Some(mode));
+            assert_eq!(
+                DyblueInputType::from_wire(&format!(" \t{wire}\r\n")),
+                Some(mode)
+            );
+        }
+    }
+
+    #[test]
+    fn dyblue_input_type_rejects_noncanonical_modes() {
+        for wire in ["Current", "iepe", "", "singleended"] {
+            assert_eq!(DyblueInputType::from_wire(wire), None);
+            assert!(serde_json::from_value::<DyblueInputType>(serde_json::json!(wire)).is_err());
+        }
+    }
+
+    #[test]
+    fn dyblue_checked_write_distinguishes_rejection_from_invalid_reply() {
+        let (listener, _) = local_listener();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let mut stream = BufReader::new(stream);
+            for rc in ["12\n", "-22\n", "1\n", "malformed\n"] {
+                assert_eq!(
+                    read_command(&mut stream),
+                    "WRITE iio:device0 INPUT voltage0 InputType 12"
+                );
+                let mut payload = [0; 12];
+                stream.read_exact(&mut payload).unwrap();
+                assert_eq!(&payload, b"Differential");
+                stream.get_mut().write_all(rc.as_bytes()).unwrap();
+            }
+        });
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut socket = BufferedDeadlineSocket::connect(address, deadline).unwrap();
+        let mut write = || {
+            socket.write_attribute_checked("INPUT voltage0 InputType", "Differential", deadline)
+        };
+        assert!(
+            write().unwrap(),
+            "a matching rc must acknowledge the complete write"
         );
-        reader.get_mut().write_all(b"-2\n").unwrap();
+        assert!(!write().unwrap(), "negative rc is a synchronized rejection");
+        assert!(!write().unwrap(), "a short count is also a synchronized rejection");
+        assert_eq!(write().unwrap_err().kind(), io::ErrorKind::InvalidData);
+        server.join().unwrap();
     }
 
     #[test]

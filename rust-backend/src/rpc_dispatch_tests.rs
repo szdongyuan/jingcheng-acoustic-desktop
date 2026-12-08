@@ -989,6 +989,7 @@ fn serve_card(
                     ("MachineId", _) => machine_id.to_owned(),
                     ("Model", _) => "VE3668N".into(),
                     ("DeviceStatus", _) => "Available".into(),
+                    ("InputType", Some(_)) => "IEPE".into(),
                     ("InputRange", Some((current_range, _))) => {
                         thread::sleep(geometry_delay); // The loopback has only voltage0.
                         current_range.clone()
@@ -2263,7 +2264,7 @@ fn dyblue_two_live_residents_share_wasapi_monitor_admission_and_exclude_asio() {
     use jingchen_backend::{
         audio_process_lease::AudioLeaseError,
         cpal_input::{DyblueOpenConfig, HostKind, InputConfig},
-        dyblue_protocol::DyblueEndpoint,
+        dyblue_protocol::{DyblueEndpoint, DYBLUE_DEFAULT_INPUT_TYPE},
     };
     let data = tempfile::tempdir().unwrap();
     let cards = [
@@ -2291,6 +2292,7 @@ fn dyblue_two_live_residents_share_wasapi_monitor_admission_and_exclude_asio() {
                     channels: 1,
                     sample_rate: 8000,
                     channel_ranges_v: vec![range],
+                    channel_input_types: vec![DYBLUE_DEFAULT_INPUT_TYPE],
                     endpoints: endpoints.clone(),
                 }),
             },
