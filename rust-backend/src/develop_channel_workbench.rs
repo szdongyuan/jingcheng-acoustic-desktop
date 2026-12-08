@@ -708,6 +708,19 @@ impl RangeState {
         Ok(Some(modes))
     }
 
+    /// Read the authoritative mode for a validated asset and channel after reconciliation.
+    pub(crate) fn channel_input_type(
+        &self,
+        asset: &ManagedInputAsset,
+        channel_index: u16,
+    ) -> Option<DyblueInputType> {
+        if !asset.is_dyblue() {
+            return None;
+        }
+        self.ranges.assets[&asset.hardware_id].channels[usize::from(channel_index)]
+            .effective_input_type(true)
+    }
+
     pub(crate) fn legacy_import_correction(&self, hardware_id: u64, channel: u16) -> Option<f64> {
         self.ranges.assets.get(&hardware_id)?.channels[usize::from(channel)]
             .legacy_import_correction_db

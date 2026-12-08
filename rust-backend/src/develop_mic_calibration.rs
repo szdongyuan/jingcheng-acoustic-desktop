@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use jingchen_backend::cpal_input::InputConfig;
 use jingchen_backend::develop_capture_source::{ProjectedBlock, SourceOutcome};
+use jingchen_backend::dyblue_protocol::DyblueInputType;
 use jingchen_backend::mic_calibration::{
     CalibrationWeighting, ConditioningMode, MeasureError, Measurement, Phase, Reference, Window,
 };
@@ -195,6 +196,7 @@ pub(super) struct SaveTarget {
     path: PathBuf,
     data: PathBuf,
     input: InputConfig,
+    expected_input_type: Option<DyblueInputType>,
     v_peak: f64,
     _database: File,
     hardware_id: i64,
@@ -226,7 +228,13 @@ impl SaveTarget {
             full_scale_v_peak: None,
             range_only: false,
         };
-        develop_managed_input_write::save_measured_calibration(&self.path, &self.data, &request, &self.binding)
+        develop_managed_input_write::save_measured_calibration(
+            &self.path,
+            &self.data,
+            &request,
+            &self.binding,
+            self.expected_input_type,
+        )
     }
 }
 
@@ -332,11 +340,15 @@ fn prepare(path: &Path, data: &Path, request: &Request) -> Result<SaveTarget, Rp
             "NATIVE_BINDING_STALE",
             "请先刷新并确认输入设备绑定后再开始校准".into(),
         ))?;
-    let v_peak = ranges.as_ref().expect("managed asset ranges")[usize::from(request.channel_index)];
+    let index = usize::from(request.channel_index);
+    let v_peak = ranges.as_ref().expect("managed asset ranges")[index];
+    let input = input_config(data, &binding, ranges, input_types)?;
+    let expected_input_type = input.dyblue.as_ref().map(|dyblue| dyblue.channel_input_types[index]);
     Ok(SaveTarget {
         path,
         data: data.to_owned(),
-        input: input_config(data, &binding, ranges, input_types)?,
+        input,
+        expected_input_type,
         v_peak,
         _database: database,
         hardware_id: request.hardware_id,

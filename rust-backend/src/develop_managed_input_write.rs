@@ -412,6 +412,7 @@ fn save_requested_calibration(
         request,
         correction_limit_db,
         &store,
+        None,
         |_| Ok(()),
         |(), asset| store.preserve_after_calibration(asset, request.expected_hardware_revision),
     )
@@ -423,6 +424,7 @@ pub(crate) fn save_measured_calibration(
     data: &Path,
     request: &SaveCalibration,
     expected: &NativeBinding,
+    expected_input_type: Option<DyblueInputType>,
 ) -> Result<Value> {
     let binding_path = data.join("develop_cpal_bindings.db");
     let store = NativeBindingStore::new(&binding_path);
@@ -434,6 +436,7 @@ pub(crate) fn save_measured_calibration(
         request,
         NEW_CALIBRATION_LIMIT_DB,
         &store,
+        Some(expected_input_type),
         |tx| store.hold_current(tx, request.hardware_id, expected),
         |held, asset| {
             store
@@ -449,6 +452,8 @@ fn save_calibration_with_binding<Hold>(
     request: &SaveCalibration,
     correction_limit_db: f64,
     store: &NativeBindingStore<'_>,
+    // None skips the measurement check; Some(None) is a measured non-Dyblue channel.
+    measured_input_type: Option<Option<DyblueInputType>>,
     hold: impl FnOnce(&Transaction<'_>) -> Result<Hold>,
     sync: impl FnOnce(Hold, &ManagedInputAsset) -> Result<PreserveBindingOutcome>,
 ) -> Result<Value> {
@@ -458,6 +463,14 @@ fn save_calibration_with_binding<Hold>(
     let result = save_calibration_inner(path, request, correction_limit_db, |tx, previous, target, range| {
         let in_use = managed_input_in_use(tx, previous.hardware_id)?;
         let mut state = files.reconcile(&read_inventory(tx)?)?;
+        if measured_input_type.is_some_and(|expected| {
+            state.channel_input_type(previous, request.channel_index) != expected
+        }) {
+            return Err((
+                "STALE_CALIBRATION_TARGET",
+                "受管输入通道输入模式已变化，请重新测量".into(),
+            ));
+        }
         let prior = match store.current(tx, request.hardware_id) {
             Ok(binding) => binding,
             Err(("NATIVE_BINDING_STALE", _)) => None, // stays stale; never adopt implicitly

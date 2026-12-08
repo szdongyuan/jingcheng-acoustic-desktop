@@ -1,6 +1,6 @@
 //! Wire protocol and endpoint discovery for Vkinging Ethernet acquisition cards.
 
-use serde::{Deserialize, Serialize};
+use serde::{de, Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
@@ -28,7 +28,7 @@ pub const DYBLUE_DEFAULT_RANGE_V: f64 = 10.0;
 pub const DYBLUE_DEFAULT_INPUT_TYPE: DyblueInputType = DyblueInputType::Iepe;
 pub const DYBLUE_MAX_ENDPOINTS: usize = 16;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub enum DyblueInputType {
     #[serde(rename = "IEPE")]
     Iepe,
@@ -54,6 +54,27 @@ impl DyblueInputType {
             "Differential" => Some(Self::Differential),
             _ => None,
         }
+    }
+}
+
+impl<'de> Deserialize<'de> for DyblueInputType {
+    fn deserialize<D: de::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct InputTypeVisitor;
+        impl<'de> de::Visitor<'de> for InputTypeVisitor {
+            type Value = DyblueInputType;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("\"IEPE\", \"SingleEnded\", or \"Differential\"")
+            }
+
+            fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                // TCP readback allows whitespace; persisted and RPC values must be canonical.
+                DyblueInputType::from_wire(value)
+                    .filter(|mode| mode.as_wire() == value)
+                    .ok_or_else(|| E::invalid_value(de::Unexpected::Str(value), &self))
+            }
+        }
+        deserializer.deserialize_str(InputTypeVisitor)
     }
 }
 
@@ -905,6 +926,22 @@ pub(crate) mod tests {
         for wire in ["Current", "iepe", "", "singleended"] {
             assert_eq!(DyblueInputType::from_wire(wire), None);
             assert!(serde_json::from_value::<DyblueInputType>(serde_json::json!(wire)).is_err());
+        }
+    }
+
+    #[test]
+    fn dyblue_input_type_serde_requires_a_canonical_string() {
+        for raw in [
+            r#"{"SingleEnded":null}"#,
+            r#"["SingleEnded"]"#,
+            "42",
+            "true",
+            "null",
+            r#"" IEPE ""#,
+        ] {
+            assert!(serde_json::from_str::<DyblueInputType>(raw).is_err(), "{raw}");
+            let value: serde_json::Value = serde_json::from_str(raw).unwrap();
+            assert!(DyblueInputType::deserialize(&value).is_err(), "{raw}");
         }
     }
 

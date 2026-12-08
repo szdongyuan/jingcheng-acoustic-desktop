@@ -1122,6 +1122,46 @@ fn dyblue_input_type_fixture(fixture: &Fixture) -> (Value, Value) {
 }
 
 #[test]
+fn dyblue_input_type_object_is_invalid_in_calibration_rpc() {
+    let fixture = Fixture::new(true);
+    let (_, mut request) = dyblue_input_type_fixture(&fixture);
+    let mut rpc = fixture.rpc();
+    let paths = [RANGE_FILE, "develop_channel_workbench.json"].map(|file| fixture.data_dir.join(file));
+    let before = paths.each_ref().map(|path| std::fs::read(path).unwrap());
+    request["dyblue_input_type"] = json!({"SingleEnded":null});
+    rpc.error("devices.save_managed_calibration", request, "INVALID_ARGUMENT");
+    assert_eq!(paths.each_ref().map(|path| std::fs::read(path).unwrap()), before);
+}
+
+#[test]
+fn dyblue_input_type_object_is_invalid_in_workbench_rpc_and_disk() {
+    let fixture = Fixture::new(true);
+    let (mut candidate, _) = dyblue_input_type_fixture(&fixture);
+    let mut rpc = fixture.rpc();
+    let path = fixture.data_dir.join("develop_channel_workbench.json");
+    let before = std::fs::read(&path).unwrap();
+    candidate["rows"][0]["input_type"] = json!({"SingleEnded":null});
+    rpc.error("devices.channel_workbench_save", candidate.clone(), "INVALID_ARGUMENT");
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    std::fs::write(&path, candidate.to_string()).unwrap();
+    rpc.error("devices.channel_workbench_get", json!({}), "INVALID_ARGUMENT");
+}
+
+#[test]
+fn dyblue_input_type_object_is_invalid_in_range_sidecar() {
+    let fixture = Fixture::new(true);
+    dyblue_input_type_fixture(&fixture);
+    let mut rpc = fixture.rpc();
+    let path = fixture.data_dir.join(RANGE_FILE);
+    let mut doc = range_doc(&fixture);
+    doc["assets"]["1"]["channels"][0]["input_type"] = json!({"SingleEnded":null});
+    let malformed = serde_json::to_vec(&doc).unwrap();
+    std::fs::write(&path, &malformed).unwrap();
+    rpc.error("devices.managed_inputs", json!({}), "DYBLUE_RANGE_MISMATCH");
+    assert_eq!(std::fs::read(&path).unwrap(), malformed);
+}
+
+#[test]
 fn dyblue_input_type_legacy_defaults_and_workbench_conflicts() {
     use jingchen_backend::dyblue_protocol::DyblueInputType;
     let fixture = Fixture::new(true);
@@ -1943,6 +1983,42 @@ fn calibration_run(rpc: &mut RpcHarness, asset: &Value, binding: &Value, job_id:
         || rpc.ok("devices.calibration_status", json!({"job_id":job_id})),
         |s| matches!(s["phase"].as_str(), Some("measured" | "failed")),
     )
+}
+
+#[cfg(feature = "production-audio")]
+#[test]
+fn dyblue_rpc_apply_rejects_measured_calibration_after_mode_change() {
+    let fixture = Fixture::new(true);
+    let card = LoopbackCard::new("loopback", Duration::ZERO);
+    let mut rpc = fixture.rpc();
+    rpc.ok("devices.dyblue_endpoints_save", json!({"endpoints":[card.endpoint]}));
+    let asset = register_card(&mut rpc, "Dyblue", "measured", "dyblue:loopback");
+    assert_eq!(asset["channel_ranges"][0]["input_type"], "IEPE");
+    bind_card(&mut rpc, &asset, Value::Null);
+    let id = &asset["hardware_id"];
+    let binding = rpc.ok("devices.native_binding", json!({"hardware_id":id}));
+    rpc.ok("devices.channel_workbench_save", workbench(&asset, &[10.0]));
+
+    let job = "10000000000000000000000000000001";
+    let measured = calibration_run(&mut rpc, &asset, &binding, job);
+    assert_eq!(measured["phase"], "measured", "{measured}");
+    let changed = rpc.ok("devices.save_managed_calibration", json!({"hardware_id":id,
+        "expected_hardware_revision":asset["hardware_revision"], "expected_calibration_revision":asset["calibration_revision"],
+        "channel_index":0, "range_only":true, "dyblue_input_type":"SingleEnded"}))["managed_input"].clone();
+    assert_eq!(changed["channel_ranges"][0]["input_type"], "SingleEnded");
+    for key in ["calibration", "hardware_revision", "calibration_revision"] {
+        assert_eq!(changed[key], asset[key], "{key} changed on mode-only save");
+    }
+    let paths = [RANGE_FILE, "develop_channel_workbench.json"].map(|file| fixture.data_dir.join(file));
+    let before_apply = paths.each_ref().map(|path| std::fs::read(path).unwrap());
+
+    let applied = rpc.ok("devices.calibration_apply", json!({"job_id":job}));
+    assert_eq!(applied["phase"], "failed");
+    assert_eq!(applied["error"]["code"], "STALE_CALIBRATION_TARGET");
+    assert_eq!(applied["error"]["message"], "受管输入通道输入模式已变化，请重新测量");
+    assert_eq!(paths.each_ref().map(|path| std::fs::read(path).unwrap()), before_apply);
+    assert_eq!(rpc.ok("devices.managed_inputs", json!({}))["inputs"][0], changed);
+    assert_eq!(rpc.ok("devices.native_binding", json!({"hardware_id":id})), binding);
 }
 
 #[cfg(feature = "production-audio")]
