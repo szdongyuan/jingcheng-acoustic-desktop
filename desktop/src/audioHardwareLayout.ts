@@ -7,6 +7,7 @@ export type AudioColumnId =
   | 'chain-range'
   | 'sensitivity'
   | 'card-range'
+  | 'input-mode'
   | 'calibration'
   | 'enabled'
   | 'protocol'
@@ -33,6 +34,7 @@ export const audioInputColumns: AudioColumn[] = [
   { id: 'chain-range', label: '链路量程', width: 132, min: 110, visible: true },
   { id: 'sensitivity', label: '灵敏度', width: 126, min: 108, visible: true },
   { id: 'card-range', label: '采集卡量程', width: 118, min: 100, visible: true },
+  { id: 'input-mode', label: '输入模式', width: 112, min: 96, visible: true },
   { id: 'calibration', label: '校准', width: 128, min: 108, mandatory: true, visible: true },
   { id: 'enabled', label: '启用', width: 46, min: 40, visible: false },
   { id: 'protocol', label: '协议', width: 88, min: 72, visible: true },
@@ -59,6 +61,11 @@ export function normalizeAudioLayout(saved?: unknown): AudioLayout {
   const known = (id: unknown): id is AudioColumnId => ids.includes(id as AudioColumnId);
   const savedOrder = Array.isArray(value.order) ? value.order.filter(known) : [];
   const order = [...new Set([...savedOrder, ...ids])];
+  if (savedOrder.length > 0 && !savedOrder.includes('input-mode')) {
+    const index = savedOrder.includes('card-range') ? order.indexOf('card-range') + 1 : ids.indexOf('input-mode');
+    order.splice(order.indexOf('input-mode'), 1);
+    order.splice(index, 0, 'input-mode');
+  }
   const shown = Array.isArray(value.visible) ? value.visible.filter(known) : null;
   const widths = asObject(value.widths);
   return {

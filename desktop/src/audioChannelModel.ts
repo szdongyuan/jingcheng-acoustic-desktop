@@ -8,12 +8,14 @@ import {
 } from './audioReadings';
 
 export type InputHost = 'Wasapi' | 'Asio' | 'Dyblue';
+export type DyblueInputType = 'IEPE' | 'SingleEnded' | 'Differential';
 export type InputFormat = { channels: number; min_sample_rate: number; max_sample_rate: number; sample_format: string };
 export type InputDevice = { host: InputHost; id: string; name: string; formats: InputFormat[] };
 export type ManagedChannel = { channel_index: number; trusted: boolean; correction_db: number | null; standard_spl?: number | null };
 export type ManagedChannelRange = ManagedChannel & {
   full_scale_v_peak: number;
   channel_calibration_revision: number;
+  input_type?: DyblueInputType;
   workbench_conflict?: boolean;
 };
 export type ManagedInputAsset = {
@@ -60,6 +62,7 @@ export type ChannelRow = {
   physical_channel: number;
   sample_rate: number | null;
   full_scale_v_peak: number | null;
+  input_type?: DyblueInputType | null;
   sensitivity_mv_pa: number | null;
   calibration_source: CalibrationSource;
   last_calibrated_at_ms: number | null;
@@ -78,6 +81,8 @@ export const STANDARD_SAMPLE_RATES = [
 ];
 export const DYBLUE_RANGE_OPTIONS_V = [10, 5, 2.5, 1, 0.5, 0.1, 0.02] as const;
 export const DYBLUE_DEFAULT_RANGE_V = 10;
+export const DYBLUE_INPUT_TYPE_OPTIONS = ['IEPE', 'SingleEnded', 'Differential'] as const;
+export const DYBLUE_DEFAULT_INPUT_TYPE: DyblueInputType = 'IEPE';
 export const DYBLUE_DEFAULT_SAMPLE_RATE = 51200;
 export const DYBLUE_SAMPLE_RATES = [8000, 12800, 16000, 20480, 25600, 32000, 44100, 48000, 51200, 96000, 102400] as const;
 export const WORKBENCH_STORAGE_KEY = 'jc-develop-channel-workbench:v1';
@@ -103,6 +108,22 @@ export function protocolLabel(host: InputHost): string {
 
 export function dyblueRangeLabel(volts: number): string {
   return volts >= 1 ? `±${volts} V` : `±${volts * 1000} mV`;
+}
+
+export function isDyblueInputType(value: unknown): value is DyblueInputType {
+  return DYBLUE_INPUT_TYPE_OPTIONS.some(mode => mode === value);
+}
+
+export function dyblueInputTypeLabel(mode: DyblueInputType): string {
+  return { IEPE: 'IEPE', SingleEnded: '单端电压', Differential: '差分电压' }[mode];
+}
+
+export function authoritativeInputTypeForAssetChannel(
+  asset: ManagedInput, channelIndex: number, fallback?: DyblueInputType | null,
+): DyblueInputType | null {
+  if (savedHost(asset.descriptor.hostapi_name) !== 'Dyblue') return null;
+  const ranges = asset.channel_ranges ?? asset.dyblue_channel_ranges;
+  return ranges?.find(ch => ch.channel_index === channelIndex)?.input_type ?? fallback ?? DYBLUE_DEFAULT_INPUT_TYPE;
 }
 
 export function authoritativeRangeVForAssetChannel(asset: ManagedInput, channelIndex: number, fallback?: number): number {
@@ -209,6 +230,9 @@ export function parseWorkbenchDocument(raw: unknown): WorkbenchDocument {
       sample_rate: typeof row.sample_rate === 'number' && Number.isFinite(row.sample_rate) && row.sample_rate > 0
         ? row.sample_rate : null,
       full_scale_v_peak: fullScale,
+      ...(row.input_type !== undefined && {
+        input_type: protocol === 'Dyblue' && isDyblueInputType(row.input_type) ? row.input_type : null,
+      }),
       sensitivity_mv_pa: sensitivity,
       calibration_source: source,
       last_calibrated_at_ms: typeof row.last_calibrated_at_ms === 'number' && Number.isFinite(row.last_calibrated_at_ms)
@@ -270,15 +294,15 @@ export function reconcileWorkbench(
   let changed = false;
   const knownSet = new Set(doc.known_hardware_ids);
   const nextRows: ChannelRow[] = doc.rows.map(row => {
-    if (!row.hardware_id) return row;
-    const asset = byHardwareId.get(row.hardware_id);
+    const asset = row.hardware_id ? byHardwareId.get(row.hardware_id) : undefined;
     if (!asset) {
+      const clearMode = row.protocol !== 'Dyblue' && row.input_type != null;
+      if (!row.hardware_id && !clearMode) return row;
       changed = true;
       return {
         ...row,
-        hardware_id: null,
-        device_id: null,
-        device_name: null,
+        ...(row.hardware_id && { hardware_id: null, device_id: null, device_name: null }),
+        ...(clearMode && { input_type: null }),
       };
     }
     const status = bindings[asset.hardware_id];
@@ -290,11 +314,14 @@ export function reconcileWorkbench(
     if ((asset.channel_ranges ?? asset.dyblue_channel_ranges)?.some(ch => ch.workbench_conflict
       && (ch.channel_index === row.physical_channel - 1 || ch.channel_index === nextChannel - 1))) return row;
     const vPeak = authoritativeRangeVForAssetChannel(asset, nextChannel - 1, row.full_scale_v_peak ?? undefined);
+    const inputType = authoritativeInputTypeForAssetChannel(asset, nextChannel - 1)
+      ?? (row.input_type === undefined ? undefined : null);
     const sensitivity = channelSensitivityForRow(row, channelData);
     const nextDeviceId = binding?.device_id ?? row.device_id;
     const nextDeviceName = binding?.device_name ?? asset.descriptor.device_name;
     if (
       vPeak !== row.full_scale_v_peak
+      || inputType !== row.input_type
       || sensitivity.sensitivity_mv_pa !== row.sensitivity_mv_pa
       || sensitivity.calibration_source !== row.calibration_source
       || nextProtocol !== row.protocol
@@ -313,6 +340,7 @@ export function reconcileWorkbench(
       physical_channel: nextChannel,
       sample_rate: asset.descriptor.sample_rate_hz,
       full_scale_v_peak: vPeak,
+      ...(inputType !== undefined && { input_type: inputType }),
       ...sensitivity,
     };
   });
@@ -347,6 +375,7 @@ export function reconcileWorkbench(
         physical_channel: ch.channel_index + 1,
         sample_rate: asset.descriptor.sample_rate_hz,
         full_scale_v_peak: vPeak,
+        input_type: authoritativeInputTypeForAssetChannel(asset, ch.channel_index),
         ...sensitivity,
         last_calibrated_at_ms: null,
         sensor_notes: '',
@@ -377,6 +406,7 @@ export function newChannelRow(existing: ChannelRow[]): ChannelRow {
     physical_channel: 1,
     sample_rate: null,
     full_scale_v_peak: DEFAULT_CARD_V_PEAK,
+    input_type: null,
     sensitivity_mv_pa: DEFAULT_SENSITIVITY_MV_PA,
     calibration_source: 'default',
     last_calibrated_at_ms: null,

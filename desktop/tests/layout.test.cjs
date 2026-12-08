@@ -8,6 +8,7 @@ const { JSDOM } = require('jsdom');
 
 let server;
 let pages;
+let audioLayout;
 let stylesheet;
 
 before(async () => {
@@ -15,6 +16,7 @@ before(async () => {
   const root = path.resolve(__dirname, '..');
   server = await createServer({ root, server: { middlewareMode: true }, appType: 'custom', logLevel: 'silent' });
   pages = await server.ssrLoadModule('/src/App.tsx');
+  audioLayout = await server.ssrLoadModule('/src/audioHardwareLayout.ts');
   stylesheet = fs.readFileSync(path.join(root, 'src', 'styles.css'), 'utf8');
 });
 
@@ -1463,7 +1465,7 @@ test('develop hardware splits Acquisition Hardware table from dedicated PLC Hard
     const table = document.querySelector('table[aria-label="采集输入硬件"]');
     assert.ok(table);
     assert.deepEqual([...table.querySelectorAll('th')].map(cell => cell.textContent),
-      ['名称', '设备', '通道', '链路量程', '灵敏度', '采集卡量程', '校准', '协议', '采样率', '状态', '操作']);
+      ['名称', '设备', '通道', '链路量程', '灵敏度', '采集卡量程', '输入模式', '校准', '协议', '采样率', '状态', '操作']);
     assert.doesNotMatch(document.body.textContent, /回环|输出通道|PLC设置|CPAL/i);
     assert.equal(document.querySelector('input[aria-label="参考输入 CH1名称"]').value, '参考输入 CH1');
     assert.equal(document.querySelector('input[aria-label="参考输入 CH1灵敏度"]').value, '50');
@@ -1480,6 +1482,35 @@ test('develop hardware splits Acquisition Hardware table from dedicated PLC Hard
     assert.equal(document.querySelector('table[aria-label="采集输入硬件"]'), null);
     assert.doesNotMatch(document.body.textContent, /参考输入/);
   });
+});
+
+test('input mode follows card range on default and first legacy layout loads, then keeps user preferences', () => {
+  const { normalizeAudioLayout, visibleAudioColumns } = audioLayout;
+  const defaults = normalizeAudioLayout();
+  const defaultColumns = visibleAudioColumns(defaults);
+  const inputMode = defaultColumns[defaultColumns.findIndex(column => column.id === 'card-range') + 1];
+  assert.deepEqual(inputMode, { id: 'input-mode', label: '输入模式', width: 112, min: 96, visible: true });
+  assert.equal(defaults.widths['input-mode'], 112);
+
+  const legacyOrder = ['status', 'name', 'card-range', 'device', 'protocol', 'calibration', 'rate',
+    'sensitivity', 'channel', 'chain-range', 'enabled', 'actions'];
+  const legacy = { order: legacyOrder, visible: legacyOrder.filter(id => id !== 'enabled' && id !== 'card-range'),
+    widths: { 'card-range': 160, status: 104 } };
+  const upgraded = normalizeAudioLayout(legacy);
+  assert.deepEqual(upgraded.order, [...legacyOrder.slice(0, 3), 'input-mode', ...legacyOrder.slice(3)]);
+  assert.ok(upgraded.visible.includes('input-mode'));
+  assert.ok(!upgraded.visible.includes('card-range'));
+  assert.equal(upgraded.widths['card-range'], 160);
+
+  const withoutRange = normalizeAudioLayout({ ...legacy, order: legacyOrder.filter(id => id !== 'card-range') });
+  assert.equal(withoutRange.order.indexOf('input-mode'), defaults.order.indexOf('input-mode'));
+
+  const customized = { order: ['input-mode', ...legacyOrder], visible: legacy.visible,
+    widths: { ...upgraded.widths, 'input-mode': 147 } };
+  const reloaded = normalizeAudioLayout(JSON.parse(JSON.stringify(customized)));
+  assert.deepEqual(reloaded.order, customized.order);
+  assert.ok(!visibleAudioColumns(reloaded).some(column => column.id === 'input-mode'));
+  assert.equal(reloaded.widths['input-mode'], 147);
 });
 
 test('acquisition hardware table supports one-click rebind, inline range/sensitivity calibration preserving binding, modal calibration, notes, blank-row add, and column menu', async () => {
