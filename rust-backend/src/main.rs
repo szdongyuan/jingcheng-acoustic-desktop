@@ -3831,9 +3831,11 @@ fn serve(
                         None | Some(Value::Null) => None,
                         Some(value) => Some(value.as_f64().ok_or(("INVALID_ARGUMENT", "请输入标准声压级".into()))?),
                     };
+                    let dyblue_input_type = serde::Deserialize::deserialize(&params["dyblue_input_type"])
+                        .map_err(|_| ("INVALID_ARGUMENT", "请选择有效的网口输入模式".into()))?;
                     let request = develop_managed_input_write::SaveCalibration {
                         hardware_id, expected_hardware_revision, expected_calibration_revision, channel_index,
-                        trusted, correction_db, standard_spl, range_only,
+                        trusted, correction_db, standard_spl, range_only, dyblue_input_type,
                         full_scale_v_peak: range("full_scale_v_peak")?,
                         dyblue_full_scale_v_peak: range("dyblue_full_scale_v_peak")?,
                     };

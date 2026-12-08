@@ -13,6 +13,7 @@ use std::time::Instant;
 
 use jingchen_backend::config_id_history::is_generation;
 use jingchen_backend::cpal_input::HostKind;
+use jingchen_backend::dyblue_protocol::DyblueInputType;
 use jingchen_backend::plc_trigger::Observation;
 use rusqlite::{Connection, Transaction};
 use serde_json::{Map, Value};
@@ -58,6 +59,7 @@ pub(crate) struct StationPlan {
     capture: CapturePlan,
     binding: NativeBinding,
     channel_ranges_v: Option<Vec<f64>>,
+    channel_input_types: Option<Vec<DyblueInputType>>,
     output: Option<StationOutput>,
 }
 
@@ -109,20 +111,19 @@ impl StationPlanSet {
         }
         let mut by_hardware = BTreeMap::new();
         let mut plans = Self::load_with(config, selection, |tx, hardware_id| {
-            let (binding, ranges) = files.binding_and_ranges(tx, hardware_id)?;
-            by_hardware.insert(hardware_id as u64, ranges);
+            let (binding, ranges, input_types) = files.binding_and_ranges(tx, hardware_id)?;
+            by_hardware.insert(hardware_id as u64, (ranges, input_types));
             Ok(binding)
         })?;
-        let mut source_ranges = BTreeMap::new();
+        let mut source_settings = BTreeMap::new();
         for station in &mut plans.stations {
-            station.channel_ranges_v = by_hardware[&station.binding.hardware_id].clone();
-            if let Some(ranges) = &station.channel_ranges_v {
-                if let Some(prior) = source_ranges.insert(station.binding.device_id.clone(), ranges.clone()) {
-                    if prior != *ranges {
-                        return Err(("WORKBENCH_RANGE_CONFLICT", "同一输入设备的工位量程不一致".into()));
-                    }
-                }
+            let settings = &by_hardware[&station.binding.hardware_id];
+            if source_settings.insert(&station.binding.device_id, settings)
+                .is_some_and(|prior| prior != settings)
+            {
+                return Err(("WORKBENCH_RANGE_CONFLICT", "同一输入设备的工位量程或输入模式不一致".into()));
             }
+            (station.channel_ranges_v, station.channel_input_types) = settings.clone();
         }
         Ok(plans)
     }
@@ -202,6 +203,7 @@ impl StationPlanSet {
                 capture,
                 binding,
                 channel_ranges_v: None,
+                channel_input_types: None,
                 output,
             });
         }
@@ -235,6 +237,9 @@ impl StationPlan {
     }
     pub(crate) fn channel_ranges_v(&self) -> Option<Vec<f64>> {
         self.channel_ranges_v.clone()
+    }
+    pub(crate) fn channel_input_types(&self) -> Option<Vec<DyblueInputType>> {
+        self.channel_input_types.clone()
     }
     pub(crate) fn output(&self) -> Option<&StationOutput> {
         self.output.as_ref()
@@ -805,7 +810,7 @@ mod tests {
     }
 
     #[test]
-    fn dyblue_load_resolves_persisted_station_range_and_rejects_mismatch() {
+    fn dyblue_load_resolves_persisted_station_settings_and_rejects_mismatches() {
         use crate::develop_native_binding::{BindNativeInput, NativeBindingStore};
         use jingchen_backend::cpal_input::{InputDevice, InputFormat};
         use std::fs;
@@ -820,8 +825,13 @@ mod tests {
         )
         .unwrap();
         conn.execute_batch(
-            "UPDATE test_config_table SET selected_channels='[0]' WHERE config_id=1;
-             DELETE FROM channel_config_table WHERE config_id=1 AND channel_index=1;",
+            "UPDATE test_config_table SET selected_channels='[0]';
+             DELETE FROM channel_config_table WHERE channel_index=1;
+             INSERT INTO managed_audio_input_table SELECT 32,'另一工位',hardware_revision,
+                 stable_backend_uid,descriptor_device_name,descriptor_hostapi_name,
+                 descriptor_sample_rate_hz,descriptor_input_channels,calibration_revision,
+                 calibration_json,created_time,updated_time FROM managed_audio_input_table WHERE hardware_id=31;
+             UPDATE test_config_table SET input_hardware_device_id=32 WHERE config_id=2;",
         )
         .unwrap();
 
@@ -845,26 +855,26 @@ mod tests {
             device_id: endpoint.id.clone(),
         };
         let saved_binding = NativeBindingStore::new(&binding_path)
-            .bind(&conn, &request, &[endpoint])
+            .bind(&conn, &request, std::slice::from_ref(&endpoint))
+            .unwrap();
+        NativeBindingStore::new(&binding_path)
+            .bind(&conn, &BindNativeInput { hardware_id: 32, ..request }, &[endpoint])
             .unwrap();
         let schema_version = Connection::open(&binding_path)
             .unwrap()
             .pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))
             .unwrap();
         assert_eq!(schema_version, 2);
-        fs::write(
-            data.path().join("develop_dyblue_channel_ranges.json"),
-            json!({"version":1,"assets":{"31":{"channels":[{
-                "channel_index":0,"full_scale_v_peak":2.5,"trusted":true,
-                "correction_db":0.0,"channel_calibration_revision":1,"pending_update":null
-            }]}}}).to_string(),
-        )
-        .unwrap();
+        let entry = json!({"channels":[{"channel_index":0,"full_scale_v_peak":2.5,"trusted":true,
+            "correction_db":0.0,"channel_calibration_revision":1,"pending_update":null,"input_type":"SingleEnded"}]});
+        let ranges = json!({"version":1,"assets":{"31":entry,"32":entry}});
+        let range_path = data.path().join("develop_dyblue_channel_ranges.json");
+        fs::write(&range_path, ranges.to_string()).unwrap();
         let write_workbench = |range| {
             fs::write(
                 data.path().join("develop_channel_workbench.json"),
                 json!({"version":1,"known_hardware_ids":["31"],"rows":[{
-                    "hardware_id":"31","physical_channel":1,"full_scale_v_peak":range
+                    "hardware_id":"31","physical_channel":1,"full_scale_v_peak":range,"input_type":"SingleEnded"
                 }]}).to_string(),
             )
             .unwrap();
@@ -885,6 +895,21 @@ mod tests {
             panic!("station preflight admitted a stale workbench range");
         };
         assert_eq!(code, "DYBLUE_RANGE_MISMATCH");
+
+        write_workbench(2.5);
+        let selection = selections(&[1, 2]);
+        let plans = StationPlanSet::load(&conn, &binding_path, &selection).unwrap();
+        for station in plans.stations() {
+            assert_eq!(station.channel_input_types(), Some(vec![DyblueInputType::SingleEnded]));
+        }
+        // Keep ranges and native formats identical; only the verified modes differ.
+        let mut ranges: Value = serde_json::from_slice(&fs::read(&range_path).unwrap()).unwrap();
+        ranges["assets"]["32"]["channels"][0]["input_type"] = json!("Differential");
+        fs::write(&range_path, ranges.to_string()).unwrap();
+        let Err((code, _)) = StationPlanSet::load(&conn, &binding_path, &selection) else {
+            panic!("station preflight admitted different modes on the same source");
+        };
+        assert_eq!(code, "WORKBENCH_RANGE_CONFLICT");
     }
 
     #[test]

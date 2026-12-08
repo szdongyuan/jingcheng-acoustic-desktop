@@ -168,7 +168,7 @@ impl PreparedArm {
             if canceled.load(Ordering::Acquire) {
                 return Err(("FACTORY_CANCELED", "工位准备已取消".into()));
             }
-            let input = input_config(data, station.binding(), station.channel_ranges_v())?;
+            let input = input_config(data, station.binding(), station.channel_ranges_v(), station.channel_input_types())?;
             let feedback = if let Some(output) = station.output() {
                 let snapshot = &station.capture().config_snapshot;
                 if check_initial_analysis_input(snapshot)? {

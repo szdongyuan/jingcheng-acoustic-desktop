@@ -222,6 +222,7 @@ impl SaveTarget {
             correction_db: Some(correction_db),
             standard_spl: Some(f64::from(self.reference_db)),
             dyblue_full_scale_v_peak: None,
+            dyblue_input_type: None,
             full_scale_v_peak: None,
             range_only: false,
         };
@@ -325,7 +326,7 @@ fn prepare(path: &Path, data: &Path, request: &Request) -> Result<SaveTarget, Rp
             "受管输入校准版本已达上限".into(),
         ));
     }
-    let (binding, ranges) = files.binding_and_ranges(&transaction, request.hardware_id)?;
+    let (binding, ranges, input_types) = files.binding_and_ranges(&transaction, request.hardware_id)?;
     let binding = binding.filter(|binding| binding.binding_revision == revisions.binding)
         .ok_or((
             "NATIVE_BINDING_STALE",
@@ -335,7 +336,7 @@ fn prepare(path: &Path, data: &Path, request: &Request) -> Result<SaveTarget, Rp
     Ok(SaveTarget {
         path,
         data: data.to_owned(),
-        input: input_config(data, &binding, ranges)?,
+        input: input_config(data, &binding, ranges, input_types)?,
         v_peak,
         _database: database,
         hardware_id: request.hardware_id,

@@ -5,7 +5,7 @@
 
 use std::{fmt, path::Path};
 
-use jingchen_backend::cpal_input::{HostKind, InputDevice};
+use jingchen_backend::{cpal_input::{HostKind, InputDevice}, dyblue_protocol::DyblueInputType};
 use rusqlite::{ffi, params, Transaction, TransactionBehavior};
 use serde_json::Value;
 use windows_sys::Win32::Globalization::{NormalizationC, NormalizeString};
@@ -45,6 +45,7 @@ pub(crate) struct SaveCalibration {
     pub(crate) correction_db: Option<f64>,
     pub(crate) standard_spl: Option<f64>,
     pub(crate) dyblue_full_scale_v_peak: Option<f64>,
+    pub(crate) dyblue_input_type: Option<DyblueInputType>,
     pub(crate) full_scale_v_peak: Option<f64>,
     pub(crate) range_only: bool,
 }
@@ -393,13 +394,12 @@ fn save_requested_calibration(
         return write(path, |tx| {
             let asset = load(tx, request.hardware_id)?;
             let (channel, range) = validate_calibration_target(&asset, request)?;
-            let range = range.expect("validated range-only request");
             let assets = read_inventory(tx)?;
             let mut state = files.reconcile(&assets)?;
             let in_use = managed_input_in_use(tx, asset.hardware_id)?;
-            state.stage(&files, &asset, channel, Some(range), None)?;
+            state.stage(&files, &asset, channel, range, request.dyblue_input_type, None)?;
             let repaired = files.reconcile(&assets).map_err(|(code, detail)| {
-                (code, format!("量程变更已记录，通道工作台同步将自动重试：{detail}"))
+                (code, format!("硬件设置变更已记录，通道工作台同步将自动重试：{detail}"))
             })?;
             enrich_managed_asset(&repaired, &asset, in_use)
         });
@@ -468,7 +468,7 @@ fn save_calibration_with_binding<Hold>(
             target_hardware_revision: previous.hardware_revision + 1,
             hardware_signature: binding.hardware_signature,
         });
-        staged = state.stage(files, previous, target, range, expected_binding.clone())?;
+        staged = state.stage(files, previous, target, range, request.dyblue_input_type, expected_binding.clone())?;
         ranges = Some(state);
         Ok((in_use, hold(tx)?))
     });
@@ -508,7 +508,14 @@ fn save_calibration_with_binding<Hold>(
         }
     }
     let mut ranges = ranges.expect("staging initialized the range state before COMMIT");
-    if staged {
+    if staged && request.dyblue_input_type.is_some() {
+        // Complete both sidecar replacements before reporting a mode change.
+        let repair = || {
+            let conn = database::open_device_settings(path, true).map_err(db_error)?;
+            files.reconcile(&read_inventory(&conn)?)
+        };
+        ranges = repair().map_err(|(_, detail)| uncertain(detail))?;
+    } else if staged {
         ranges
             .promote(
                 files,
@@ -536,6 +543,9 @@ fn validate_calibration_target<'a>(
     {
         return Err(stale());
     }
+    if request.dyblue_input_type.is_some() && !asset.is_dyblue() {
+        return Err(invalid("只有网口输入设备支持设置输入模式"));
+    }
     let range = request
         .full_scale_v_peak
         .or(request.dyblue_full_scale_v_peak);
@@ -544,7 +554,7 @@ fn validate_calibration_target<'a>(
         .is_some_and(|legacy| !asset.is_dyblue() || Some(legacy) != range)
         || range
             .is_some_and(|range| !develop_channel_workbench::valid_range(asset.is_dyblue(), range))
-        || (request.range_only && range.is_none())
+        || (request.range_only && range.is_none() && request.dyblue_input_type.is_none())
     {
         return Err(invalid("请选择有效的输入设备硬件量程"));
     }
@@ -891,6 +901,7 @@ mod tests {
             full_scale_v_peak: None,
             range_only: false,
             dyblue_full_scale_v_peak: None,
+            dyblue_input_type: None,
         };
         let changed = save_calibration(&path, &calibration).unwrap();
         assert_eq!(
@@ -964,6 +975,7 @@ mod tests {
             full_scale_v_peak: None,
             range_only: false,
             dyblue_full_scale_v_peak: None,
+            dyblue_input_type: None,
         };
         for invalid in [0.0, -94.0, f64::INFINITY, f64::NAN] {
             calibration.standard_spl = Some(invalid);
@@ -1073,6 +1085,7 @@ mod tests {
                 full_scale_v_peak: None,
                 range_only: false,
                 dyblue_full_scale_v_peak: None,
+                dyblue_input_type: None,
             },
         )
         .unwrap();

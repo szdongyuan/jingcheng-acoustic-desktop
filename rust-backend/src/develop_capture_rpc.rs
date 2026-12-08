@@ -29,6 +29,7 @@ use jingchen_backend::develop_capture_audio::{
 };
 use jingchen_backend::develop_capture_source::{ProjectedBlock, SourceOutcome};
 use jingchen_backend::develop_resident_input::{ResidentTicketObservation, ResidentTriggerTicket, ResidentUnprocessedTail};
+use jingchen_backend::dyblue_protocol::DyblueInputType;
 use jingchen_backend::plc_trigger::DetectedTrigger;
 use jingchen_backend::wav_store::DurablePayloadDigest;
 use jingchen_backend::wav_validation::WavEncoding;
@@ -1202,8 +1203,8 @@ fn capture(
     let run_path = data.join("run_v2.db");
     let store = CaptureStore::new(&run_path);
     store.check_encoding(WavEncoding::IeeeFloat)?;
-    let (plan, binding, channel_ranges) = read_plan(&config_path, &data, config_id, &workorder, scanner.as_ref())?;
-    let input = input_config(&data, &binding, channel_ranges)?;
+    let (plan, binding, channel_ranges, channel_input_types) = read_plan(&config_path, &data, config_id, &workorder, scanner.as_ref())?;
+    let input = input_config(&data, &binding, channel_ranges, channel_input_types)?;
     if control.canceled.load(Ordering::Acquire) {
         control.update(|status| status.phase = "canceled");
         return Ok(());
@@ -2299,7 +2300,7 @@ fn read_plan(
     config_id: i64,
     workorder: &Value,
     scanner: Option<&ScannerRequest>,
-) -> Result<(CapturePlan, NativeBinding, Option<Vec<f64>>)> {
+) -> Result<(CapturePlan, NativeBinding, Option<Vec<f64>>, Option<Vec<DyblueInputType>>)> {
     let files = crate::develop_channel_workbench::lock(data)?;
     files.ensure_v2_migrated(config_path)?;
     let mut config = database::open_configuration(config_path, true)
@@ -2328,26 +2329,32 @@ fn read_plan(
             "schema":crate::develop_analysis_store::MANUAL_INGRESS_SCHEMA,
         });
     }
-    let (binding, ranges) = files.binding_and_ranges(&tx, i64::try_from(plan.hardware.hardware_id).map_err(internal)?)?;
+    let (binding, ranges, input_types) = files.binding_and_ranges(&tx, i64::try_from(plan.hardware.hardware_id).map_err(internal)?)?;
     let binding = binding.ok_or((
         "NATIVE_BINDING_REQUIRED",
         "请先在采集硬件中确认此输入设备对应的系统设备".into(),
     ))?;
     tx.commit().map_err(internal)?;
-    Ok((plan, binding, ranges))
+    Ok((plan, binding, ranges, input_types))
 }
 
-pub(crate) fn input_config(data: &Path, binding: &NativeBinding, channel_ranges_v: Option<Vec<f64>>) -> Result<InputConfig> {
+pub(crate) fn input_config(
+    data: &Path,
+    binding: &NativeBinding,
+    channel_ranges_v: Option<Vec<f64>>,
+    channel_input_types: Option<Vec<DyblueInputType>>,
+) -> Result<InputConfig> {
     use jingchen_backend::{
         cpal_input::{DyblueOpenConfig, HostKind},
-        dyblue_protocol::{load_endpoints, DYBLUE_DEFAULT_INPUT_TYPE},
+        dyblue_protocol::load_endpoints,
     };
     let unity = || vec![1.0; usize::from(binding.channel_count)];
     let (dyblue, channel_scales_v) = if binding.host == HostKind::Dyblue {
         let channel_ranges_v = channel_ranges_v.filter(|ranges| ranges.len() == usize::from(binding.channel_count))
             .ok_or(("DYBLUE_RANGE_MISMATCH", "缺少已核对的网口设备硬件量程".into()))?;
+        let channel_input_types = channel_input_types.filter(|modes| modes.len() == usize::from(binding.channel_count))
+            .ok_or(("DYBLUE_RANGE_MISMATCH", "缺少已核对的网口设备输入模式".into()))?;
         let endpoints = load_endpoints(data).map_err(|e| ("STORAGE_ERROR", format!("无法读取网口设备配置：{e}")))?.endpoints;
-        let channel_input_types = vec![DYBLUE_DEFAULT_INPUT_TYPE; usize::from(binding.channel_count)];
         (Some(DyblueOpenConfig {
             channels: binding.channel_count,
             sample_rate: binding.sample_rate_hz,
