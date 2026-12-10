@@ -59,6 +59,7 @@ export function readImportedChannelMapping(channelMapping: unknown, expectedChan
 
   const wavChannels = new Set<number>();
   const configToWav = new Map<number, number>();
+  const chartColumns: number[] = [];
   let chartChannel: number | undefined;
   for (const raw of mapping.assignments) {
     const assignment = dictionary(raw);
@@ -70,12 +71,15 @@ export function readImportedChannelMapping(channelMapping: unknown, expectedChan
       if (!validChannelIndex(target) || configToWav.has(target)) return null;
       configToWav.set(target, wav);
     } else if ((mode === 'chart' || mode === 'ignore') && target === null) {
-      if (mode === 'chart') chartChannel = Math.min(chartChannel ?? wav, wav);
+      if (mode === 'chart') {
+        chartColumns.push(wav);
+        chartChannel = Math.min(chartChannel ?? wav, wav);
+      }
     } else {
       return null;
     }
   }
-  return { configToWav, chartChannel };
+  return { configToWav, chartColumns, chartChannel };
 }
 
 export function importedPrimaryAcousticChannel(

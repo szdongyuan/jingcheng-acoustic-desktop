@@ -380,6 +380,60 @@ test('develop historical import resolves exact physical slots and reads the matc
   });
 });
 
+test('Python import archives use saved physical IDs even when their keys overlap WAV columns', async () => {
+  const { parseDevelopHistoricalDashboard } = await server.ssrLoadModule('/src/developHistoricalDashboard.ts');
+  const fixture = structuredClone(require('./fixtures/develop-historical-dashboard.json'));
+  const selection = { runId: fixture.run_id, configId: fixture.config_id, causalRevision: fixture.causal_revision,
+    manualRevision: fixture.manual_judgment_revision, successfulAttemptId: fixture.latest_successful_attempt_id };
+  fixture.ingress_kind = 'IMPORTED';
+  fixture.audio = { audio_id: 'wav', channel_count: 8, container_format: 'WAV_PCM' };
+  fixture.frozen_config = { ...fixture.frozen_config, selected_channels: [7, 2, 6], vibration_view_channel_index: null,
+    result_dashboard_layout: { version: 2, rows: 2, columns: 3, panels: [panel('ch8', 'spectrum', 'selected_1', 0, 0),
+      panel('ch3', 'spectrum', 'selected_2', 0, 1), panel('omitted', 'spectrum', 'selected_3', 0, 2),
+      panel('primary', 'spectrum', 'primary_acoustic', 1, 0)] } };
+  // Legacy Python shapes the saved display config to the assignments and publishes labels keyed by its display IDs.
+  fixture.frozen_channel_mapping = { schema: 'audio-import-map/v2', source_channel_count: 8, assignments: [
+    { wav_channel_index: 2, mode: 'config', channel_index: 7 }, { wav_channel_index: 3, mode: 'chart', channel_index: null },
+    { wav_channel_index: 7, mode: 'config', channel_index: 2 },
+  ] };
+  const labels = { '7': 'CH8 / WAV 3', '2': 'CH3 / WAV 8', '9': '仅图表 / WAV 4' };
+  fixture.review.config_payload = { ...fixture.frozen_config, selected_channels: [7, 9, 2] };
+  fixture.review.review = { import: { channel_mapping: fixture.frozen_channel_mapping, display_channel_labels: labels, current_available: false } };
+  fixture.review.chart_payload = Object.fromEntries([7, 2, 9].map(key => [key, { fft: { ...bands, levels_db: [key, -key] } }]));
+  const parse = raw => parseDevelopHistoricalDashboard(raw, selection).panels;
+  const plots = panels => panels.map(p => p.plot?.props.series[0].values);
+  const legacy = parse(fixture);
+  assert.deepEqual(plots(legacy), [[7, -7], [2, -2], undefined, [7, -7]]);
+  assert.deepEqual(legacy.map(p => p.channel), [7, 2, null, 7]);
+  assert.deepEqual(legacy.map(p => p.chartChannel), [2, 7, null, 2], 'HD addresses the original WAV columns');
+  assert.deepEqual(legacy.map(p => p.channelLabel), [labels['7'], labels['2'], null, labels['7']]);
+
+  const rust = structuredClone(fixture);
+  rust.review.config_payload = { ...rust.frozen_config }; // The Rust writer saves the unchanged frozen config.
+  delete rust.review.review.import.display_channel_labels;
+  rust.review.chart_payload['3'] = rust.review.chart_payload['9'];
+  delete rust.review.chart_payload['9'];
+  assert.deepEqual(plots(parse(rust)), [[2, -2], [7, -7], undefined, [2, -2]]);
+
+  const unlabeled = structuredClone(fixture);
+  const [ch8, , ch3] = unlabeled.frozen_channel_mapping.assignments;
+  unlabeled.frozen_channel_mapping.assignments = [{ ...ch3, wav_channel_index: 0 }, ch8];
+  unlabeled.review.config_payload.selected_channels = [2, 7];
+  delete unlabeled.review.review.import.display_channel_labels;
+  delete unlabeled.review.chart_payload['9'];
+  assert.deepEqual(plots(parse(unlabeled)), [[7, -7], [2, -2], undefined, [7, -7]],
+    'the shaped physical IDs and a saved key outside the active WAV columns disambiguate an unlabeled result');
+
+  const chartOnly = structuredClone(fixture);
+  chartOnly.frozen_channel_mapping.assignments = [fixture.frozen_channel_mapping.assignments[1]];
+  chartOnly.review.config_payload.selected_channels = [9];
+  chartOnly.review.review.import.display_channel_labels = { '9': labels['9'] };
+  chartOnly.review.chart_payload = { '9': fixture.review.chart_payload['9'] };
+  assert.deepEqual(plots(parse(chartOnly)), [undefined, undefined, undefined, [9, -9]]);
+  assert.equal(parse(chartOnly)[3].chartChannel, 3);
+  assert.equal(parse(chartOnly)[3].channelLabel, labels['9']);
+});
+
 test('layout dialog previews six-slot roles, warns for acoustic vibration binding and validates mutation readback', async () => {
   const { DashboardLayoutDialog } = await server.ssrLoadModule('/src/DashboardLayoutDialog.tsx');
   const raw = { config_id: '7', revision: 'layout-rev', uses_default: false, selected_channels: [0, 1, 2, 3],

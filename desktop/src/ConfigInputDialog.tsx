@@ -214,6 +214,8 @@ export function ConfigInputFields({ snapshot, draft, develop, editing, onDraft, 
 
   function changeChannels(selected_channels: number[], roles = vibration) {
     const vibration_channel_indices = selected_channels.filter(index => roles.includes(index));
+    // Removing the only acoustic lane promotes the first remaining slot, as in the channel editor mockup.
+    if (vibration_channel_indices.length === selected_channels.length) vibration_channel_indices.shift();
     const primary = draft.vibration_view_channel_index;
     onDraft({ ...draft, selected_channels, vibration_channel_indices,
       vibration_view_channel_index: primary !== null && vibration_channel_indices.includes(primary) ? primary : vibration_channel_indices[0] ?? null,

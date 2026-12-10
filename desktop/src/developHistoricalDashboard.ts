@@ -586,11 +586,12 @@ export function parseDevelopHistoricalDashboard(
   const channelCount = dictionary(data.audio)?.channel_count;
   const mapping = readImportedChannelMapping(rawMapping, typeof channelCount === 'number' ? channelCount : undefined);
   const frozenOrder = selectedChannels(frozen);
+  const savedConfig = dictionary(review?.config_payload);
+  const savedOrder = savedConfig ? selectedChannels(savedConfig) : [];
   // Older results with no mapping used the display configuration's chart IDs directly.
-  const legacyDisplay = imported && !hasMapping ? dictionary(review?.config_payload) : null;
+  const legacyDisplay = imported && !hasMapping ? savedConfig : null;
   const displayConfig = legacyDisplay ?? frozen;
-  const displayed = selectedChannels(displayConfig);
-  const channels = legacyDisplay ? [...new Set([...frozenOrder.filter(channel => displayed.includes(channel)), ...displayed])] : frozenOrder;
+  const channels = legacyDisplay ? [...new Set([...frozenOrder.filter(channel => savedOrder.includes(channel)), ...savedOrder])] : frozenOrder;
   const primary = displayConfig.vibration_view_channel_index;
   const explicitRoles = displayConfig.vibration_channel_indices;
   const vibration = readFrozenVibrationChannels(explicitRoles, primary);
@@ -606,6 +607,25 @@ export function parseDevelopHistoricalDashboard(
   const layout = parseDevelopDashboardLayout(rawLayout, channels.length) ?? parseDashboardLayout(rawLayout, channels.length);
   const labels = dictionary(importDetails?.display_channel_labels);
   const charts = data.charts_state === 'saved' ? dictionary(review?.chart_payload) : null;
+  // Python saved a display config in WAV order using physical IDs and generated IDs, and labeled those IDs.
+  // Rust saves the original config but keys charts and summaries by WAV column. Never guess per panel:
+  // an overlapping numeric key can contain a different lane's chart.
+  const physicalByColumn = new Map(Array.from(mapping?.configToWav ?? [], ([id, column]) => [column, id] as const));
+  const activeColumns = [...physicalByColumn.keys(), ...(mapping?.chartColumns ?? [])].sort((a, b) => a - b);
+  const shapedOrder = savedOrder.length === activeColumns.length && activeColumns.every((column, index) => {
+    const physicalId = physicalByColumn.get(column);
+    return physicalId === undefined ? !frozenOrder.includes(savedOrder[index]) : savedOrder[index] === physicalId;
+  });
+  const chartKeys = Object.keys(charts ?? {});
+  const savedIds = new Set(savedOrder.map(String));
+  const wavIds = new Set(activeColumns.map(String));
+  const usesLegacyKeys = !!mapping && (savedOrder.some(id => text(labels?.[String(id)]) !== null)
+    || (shapedOrder && chartKeys.every(key => savedIds.has(key)) && chartKeys.some(key => !wavIds.has(key))));
+  const savedLaneKey = (lane: DashboardPhysicalChannel) => usesLegacyKeys ? lane.source_channel : lane.chart_channel ?? lane.source_channel;
+  const chartOnlyColumn = mapping?.configToWav.size === 0 ? mapping.chartChannel : undefined;
+  const chartOnlyKey = usesLegacyKeys && chartOnlyColumn !== undefined
+    ? (shapedOrder ? savedOrder[activeColumns.indexOf(chartOnlyColumn)] : undefined) : chartOnlyColumn;
+  const channelSettingsConfig = usesLegacyKeys ? savedConfig ?? displayConfig : displayConfig;
   const analysisWindow = timeWindow(review?.analysis_window);
   const summary = dictionary(review?.summary_payload);
   const steadySegment = parseSteadySegment(summary?.steady_segment);
@@ -613,19 +633,19 @@ export function parseDevelopHistoricalDashboard(
   const primaryAcoustic = physical.find(channel => channel.kind === 'acoustic' && channel.chart_channel !== null);
   const steadySegmentChannelLabel = steadySegment ? savedChannelLabel(summary?.steady_segment_channel_label)
     ?? readSavedSummaryRows(summary?.rows).find(row => row.key === 'stft_score')?.channelLabel
-    ?? (primaryAcoustic ? `CH${(primaryAcoustic.chart_channel ?? primaryAcoustic.source_channel) + 1}` : null) : null;
+    ?? (primaryAcoustic ? `CH${savedLaneKey(primaryAcoustic) + 1}` : null) : null;
   const steadySegmentFailures = readSavedSteadySegmentFailures(summary);
   const panels: HistoricalDashboardPanel[] = (layout?.panels ?? []).map(panel => {
     const title = dashboardPanelTitles[panel.type];
     const physicalLane = resolveDashboardLane(panel, physical);
-    const chartOnly = panel.channel === 'primary_acoustic' && mapping?.configToWav.size === 0 ? mapping.chartChannel : undefined;
-    const chartSource = physicalLane?.chart_channel ?? physicalLane?.source_channel ?? chartOnly;
-    const channel = physicalLane?.source_channel ?? chartOnly ?? null;
-    const channelCharts = chartSource === undefined ? null : dictionary(charts?.[String(chartSource)]);
+    const chartOnly = panel.channel === 'primary_acoustic';
+    const chartChannel = physicalLane?.chart_channel ?? physicalLane?.source_channel ?? (chartOnly ? chartOnlyColumn : undefined);
+    const savedKey = physicalLane ? savedLaneKey(physicalLane) : chartOnly ? chartOnlyKey : undefined;
+    const channel = physicalLane?.source_channel ?? savedKey ?? chartChannel ?? null;
+    const channelCharts = savedKey === undefined ? null : dictionary(charts?.[String(savedKey)]);
     const physicalLabel = physicalLane ? `CH${physicalLane.source_channel + 1}` : null;
-    // Saved import summaries use the same WAV column keys as the charts.
-    const lane = chartSource === undefined ? null : `CH${chartSource + 1}`;
-    const channelSettings = findConfigChannelSettings(displayConfig, physicalLane?.source_channel ?? null);
+    const lane = savedKey === undefined ? null : `CH${savedKey + 1}`;
+    const channelSettings = findConfigChannelSettings(channelSettingsConfig, physicalLane?.source_channel ?? null);
     const stftOptions = panel.type === 'stft' || panel.type === 'vibration_stft' ? {
       current: currentTrace(channelCharts?.current_trace),
       timeRangeSec: analysisWindow ?? timeWindow(dictionary(channelCharts?.spl)?.x_axis_range_sec)
@@ -634,13 +654,14 @@ export function parseDevelopHistoricalDashboard(
     const plot = plotFor(panel, title, channelCharts, stftOptions, {
       channelSettings, lane, summary, steadySegment, steadySegmentChannelLabel,
     });
-    const channelLabel = chartSource === undefined ? null : text(labels?.[String(chartSource)])
-      ?? (hasMapping ? `${physicalLabel ?? '仅图表'} / WAV ${chartSource + 1}` : `通道 ${chartSource + 1}`);
+    const savedLabel = savedKey === undefined ? null : text(labels?.[String(savedKey)]);
+    const channelLabel = savedLabel ?? (chartChannel === undefined ? null
+      : hasMapping ? `${physicalLabel ?? '仅图表'} / WAV ${chartChannel + 1}` : `通道 ${chartChannel + 1}`);
     if (plot) plot.props.viewportKey = [expected.runId, expected.successfulAttemptId, panel.id, channel].join('/');
     const metricPills = (panel.type === 'spl' || panel.type === 'loudness') && lane !== null
       ? acousticMetricPills(panel.type, dictionary(channelCharts?.[panel.type]), lane, summary, steadySegment, steadySegmentFailures)
       : panelMetricPills(panel, channelCharts);
-    return { panel, title, channel, chartChannel: chartSource ?? null, channelLabel, plot, ...stftOptions, ...(metricPills.length && { metricPills }) };
+    return { panel, title, channel, chartChannel: chartChannel ?? null, channelLabel, plot, ...stftOptions, ...(metricPills.length && { metricPills }) };
   });
   return {
     runId: expected.runId, configId: expected.configId, causalRevision: expected.causalRevision,

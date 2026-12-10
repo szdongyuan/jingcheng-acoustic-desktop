@@ -190,7 +190,8 @@ export function ConfigsPage({ status = null, role, factoryLocked = false, develo
   const configResourcesAvailable = canWrite && status?.recording?.resources_busy !== true;
   const canEditGolden = goldenAvailable && configResourcesAvailable && !factoryLocked;
   const inputAvailable = status?.capabilities?.config_input_edit === true;
-  const canEditInput = inputAvailable && configResourcesAvailable && !factoryLocked;
+  const canReadInput = inputAvailable && configResourcesAvailable;
+  const canEditInput = canReadInput && !factoryLocked;
   const outputAvailable = status?.capabilities?.config_output_edit === true;
   const canEditOutput = outputAvailable && configResourcesAvailable && !factoryLocked;
   const scanAvailable = status?.capabilities?.config_scan_edit === true;
@@ -210,7 +211,7 @@ export function ConfigsPage({ status = null, role, factoryLocked = false, develo
   const dashboardLayoutAvailable = status?.capabilities?.config_dashboard_layout_edit === true;
   const canEditDashboardLayout = dashboardLayoutAvailable && configResourcesAvailable && !factoryLocked;
   const deletionAvailable = status?.capabilities?.config_delete === true;
-  const canDelete = deletionAvailable && configResourcesAvailable && !factoryLocked;
+  const canDelete = deletionAvailable && configResourcesAvailable && !factoryLocked && !readbackRequired;
   const importAvailable = status?.capabilities?.config_package_import === true;
   const goldenExportAvailable = status?.capabilities?.config_package_golden_export === true;
   const aiPackageAvailable = status?.capabilities?.config_package_ai === true;
@@ -300,7 +301,7 @@ export function ConfigsPage({ status = null, role, factoryLocked = false, develo
   const fields = draft?.fields ?? (globalSnapshot && globalFields(globalSnapshot));
   const timingDirty = !!draft && JSON.stringify(draft.fields) !== JSON.stringify(globalFields(draft.expected));
   const canEditGlobal = configResourcesAvailable && !factoryLocked && !busy && !detailBusy && detailMatchesSelection;
-  const { input, plc } = useDevelopConfigSections(develop ? selected : null, revision, canEditInput, canEditPlc,
+  const { input, plc } = useDevelopConfigSections(develop ? selected : null, revision, canReadInput, canEditPlc,
     readbackRequired, inputAvailable && maintenanceRole);
   const readbackDetailInvalid = readbackRequired && detailReadRevision === revision && detailMatchesSelection && !globalSnapshot;
   const detailProblem = detailError || (readbackDetailInvalid ? '配置全局参数不可读取。' : '');
@@ -803,7 +804,7 @@ export function ConfigsPage({ status = null, role, factoryLocked = false, develo
   ].filter(item => item !== false);
   const inputFields = inputAvailable ? <>
     {input.error && <><ErrorBanner message={input.error} /><button type="button" className="secondary"
-      disabled={editingDisabled || !canEditInput} onClick={input.retry}>重新读取录音输入</button></>}
+      disabled={!canReadInput || input.reading || readbackRequired || saving} onClick={input.retry}>重新读取录音输入</button></>}
     {input.reading && <p role="status">正在读取录音输入…</p>}
     {input.ready && <ConfigInputFields snapshot={input.ready.snapshot} draft={input.ready.draft} develop inline
       editing={!editingDisabled && canEditInput} onDraft={next => { input.edit(next); setGlobalError(''); setNotice(null); }} />}
@@ -944,7 +945,8 @@ export function ConfigsPage({ status = null, role, factoryLocked = false, develo
     </section></div>}
     {dialog?.kind === 'golden' && <GoldenSampleDialog key={`${dialog.id}:${dialog.initialChannel ?? 'default'}`} configId={dialog.id} canEdit={canEditGolden}
       initialChannel={dialog.initialChannel} onClose={checkResult => closeGolden(false, checkResult)} onSaved={() => closeGolden(true)} />}
-    {dialog?.kind === 'package-import' && <ConfigPackageImportDialog canEdit={canImport} aiPackageAvailable={aiPackageAvailable} onClose={closeImport} onImported={onImported} />}
+    {dialog?.kind === 'package-import' && <ConfigPackageImportDialog canEdit={canImport} aiPackageAvailable={aiPackageAvailable}
+      isOverwriteBlocked={id => Object.hasOwn(readbacks, id)} onClose={closeImport} onImported={onImported} />}
     {dialog?.kind === 'input' && <ConfigInputDialog key={dialog.id} configId={dialog.id} canEdit={canEditInput} develop={status?.database?.schema === 'develop'}
       onClose={closeInput} onSaved={onInputSaved} />}
     {dialog?.kind === 'output' && <ConfigOutputDialog key={dialog.id} configId={dialog.id} canEdit={canEditOutput}

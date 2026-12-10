@@ -3551,6 +3551,53 @@ test('arming PLC keeps the loaded channel editor visible but locks its controls 
   });
 });
 
+test('cold-mounting configuration while PLC is armed loads all six channels in read-only mode', async () => {
+  const fixture = developConfigEditorFixture(() => assert.fail('armed PLC must not write'));
+  sixChannelInput(fixture.input, { vibration_channel_indices: [2, 3], vibration_view_channel_index: 3 });
+  await withMountedPage(fixture.page(true), fixture.backend, async document => {
+    assert.deepEqual(fixture.calls, [['config.input_status', { config_id: fixture.id }]]);
+    assert.match(document.querySelector('[data-testid="config-factory-lock-banner"]').textContent, /PLC 自动检测已开启/);
+    assert.deepEqual(inputOrder(document), ['CH1', 'CH2', 'CH3', 'CH4', 'CH7', 'CH8']);
+    const boxes = [...document.querySelectorAll('.develop-config-channel-choices input')];
+    assert.deepEqual(boxes.map(box => box.checked), [true, true, true, true, false, false, true, true]);
+    assert.ok(boxes.every(box => box.disabled));
+    assert.equal(document.querySelectorAll('.develop-config-channel-row .role-pill-vibration').length, 2);
+    assert.equal(inputControl(document, primaryInput).value, '3');
+    for (const control of [orderAction(document, 4, '声学'), orderAction(document, 4, '上移'), orderAction(document, 4, '移除'),
+      inputControl(document, primaryInput), inputControl(document, '监听通道'), goldenButton(document, '保存配置')]) assert.equal(control.disabled, true);
+  });
+});
+
+for (const method of ['checkbox', 'remove button']) {
+  test(`removing the last acoustic channel by ${method} promotes the first remaining channel`, async () => {
+    const fixture = developConfigEditorFixture(({ input }) => {
+      fixture.input.current = input.input;
+      return goldenSuccess({ config_id_exact: fixture.id, changed: true, warnings: [] });
+    });
+    fixture.input.current = { ...originalInput, selected_channels: [0, 2, 1], vibration_channel_indices: [2, 1], vibration_view_channel_index: 2 };
+    await withMountedPage(fixture.page(), fixture.backend, async document => {
+      await inputClick(method === 'checkbox' ? channelBox(document, 1) : orderAction(document, 1, '移除'));
+      assert.deepEqual(inputOrder(document), ['CH3', 'CH2']);
+      assert.equal(orderAction(document, 3, '声学').getAttribute('aria-pressed'), 'true');
+      assert.equal(orderAction(document, 2, '振动').getAttribute('aria-pressed'), 'true');
+      assert.equal(inputControl(document, primaryInput).value, '1');
+      await inputClick(goldenButton(document, '保存配置'));
+      assert.deepEqual(fixture.calls.filter(([method]) => method === 'config.update_develop_global'), [
+        ['config.update_develop_global', { config_id: fixture.id, input: { revision: fixture.input.revision, input: { ...originalInput,
+          selected_channels: [2, 1], vibration_channel_indices: [1], vibration_view_channel_index: 1,
+          clear_incompatible_golden: false, expected_hardware_revision: '3' } } }],
+      ]);
+      await inputClick(orderAction(document, 3, '移除'));
+      assert.equal(orderAction(document, 2, '声学').getAttribute('aria-pressed'), 'true');
+      assert.equal(inputControl(document, primaryInput).value, '');
+      await inputClick(channelBox(document, 2));
+      assert.deepEqual(inputOrder(document), []);
+      assert.equal(inputControl(document, primaryInput).disabled, true);
+      assert.equal(goldenButton(document, '保存配置').disabled, true);
+    });
+  });
+}
+
 test('develop channel editor validates the last acoustic lane and reconciles primary selection on changes', async () => {
   const fixture = developConfigEditorFixture(() => assert.fail('invalid edit must not write'));
   sixChannelInput(fixture.input, { selected_channels: [2, 3, 5], vibration_channel_indices: [2, 3], vibration_view_channel_index: 3 });
@@ -3900,16 +3947,19 @@ test('develop readback keeps same-config edits and sub-dialog writes locked thro
     error: { code: 'COMMIT_UNCERTAIN', message: '配置写入待核对', requestMayHaveBeenSent: true } }));
   let detail = null;
   let plcRead = null;
+  const deletionCalls = [];
   const bridge = async (method, params) => method === 'config.get' && detail ? detail.promise : fixture.backend(method, params);
   Object.assign(bridge, fixture.backend, {
     invokePlcSettings: (...args) => plcRead ? plcRead.promise : fixture.backend.invokePlcSettings(...args),
     invokeDashboardLayout: () => assert.fail('readback must block opening the layout'),
+    invokeConfigDeletion: (method, params) => { deletionCalls.push([method, params]); return { ok: false, error: { code: 'TEST', message: 'test' } }; },
   });
   const view = React.cloneElement(fixture.page(), { status: { ...fixture.page().props.status,
-    capabilities: { ...fixture.page().props.status.capabilities, config_dashboard_layout_edit: true } } });
+    capabilities: { ...fixture.page().props.status.capabilities, config_dashboard_layout_edit: true, config_delete: true } } });
   await withMountedPage(view, bridge, async document => {
     const writes = () => fixture.calls.filter(([method]) => method === 'config.update_develop_global');
     const layout = () => document.querySelector('[data-testid="dashboard-layout-open"]');
+    const remove = () => document.querySelector('[data-testid="config-delete-open"]');
     await inputClick(orderAction(document, 3, '下移'));
     await inputClick(layout());
     assert.match(document.body.textContent, /配置写入待核对/);
@@ -3918,20 +3968,89 @@ test('develop readback keeps same-config edits and sub-dialog writes locked thro
     await inputClick(goldenButton(document, '重新读取配置'));
     assert.equal(layout().disabled, true);
     assert.equal(channelBox(document, 1).disabled, true);
+    assert.equal(remove().disabled, true, 'delete must stay locked during readback');
+    await inputClick(remove());
     await inputClick(layout());
     await React.act(async () => detail.reject(new Error('暂时无法读取账本')));
     assert.match(document.body.textContent, /暂时无法读取账本/);
     assert.ok(goldenButton(document, '重新读取配置'));
+    assert.equal(remove().disabled, true, 'failed readback must not unlock deletion');
+    await inputClick(remove());
+    assert.deepEqual(deletionCalls, []);
     detail = Promise.withResolvers();
     plcRead = Promise.withResolvers();
     await inputClick(goldenButton(document, '重新读取配置'));
     await React.act(async () => detail.resolve(await fixture.backend('config.get', { config_id: fixture.id })));
     assert.equal(channelBox(document, 1).disabled, true, 'wait for both input and PLC snapshots');
     assert.equal(layout().disabled, true);
+    assert.equal(remove().disabled, true);
     await React.act(async () => plcRead.resolve({ ok: true, value: fixture.plc }));
     assert.equal(channelBox(document, 1).disabled, false);
     assert.equal(layout().disabled, false);
+    assert.equal(remove().disabled, false);
+    assert.deepEqual(deletionCalls, []);
     assert.equal(writes().length, 1);
+  });
+});
+
+test('package import preview blocks overwriting only the config locked after failed readback', async () => {
+  const fixture = developConfigEditorFixture(() => ({ ok: false,
+    error: { code: 'STALE_CONFIG', message: '配置已变化', requestMayHaveBeenSent: false } }));
+  let failReadback = false;
+  let target = fixture.id;
+  const applyCalls = [];
+  const otherId = '43';
+  const bridge = async (method, params) => {
+    if (method === 'config.list') {
+      const value = await fixture.backend(method, params);
+      return packageList([...value.configs, { ...fixture.config, config_id: 43, config_id_exact: otherId, config_name: '其它配置' }]);
+    }
+    if (method === 'config.get' && params.config_id === otherId) return packageDetail({ ...fixture.config, config_id: 43, config_id_exact: otherId });
+    if (method === 'config.get' && failReadback) throw new Error('配置详情临时不可读');
+    return fixture.backend(method, params);
+  };
+  Object.assign(bridge, fixture.backend, {
+    invokeConfigInput: (method, params) => params.config_id === otherId
+      ? goldenSuccess({ ...fixture.input, config_id: otherId }) : fixture.backend.invokeConfigInput(method, params),
+    invokePlcSettings: (method, params) => params.config_id === otherId
+      ? goldenSuccess({ ...fixture.plc, config_id: otherId }) : fixture.backend.invokePlcSettings(method, params),
+    invokeConfigPackage: (method, params) => {
+      if (method === 'config.package_pick_import') return goldenSuccess({ canceled: false, package: packagePreview({ config_id: target }) });
+      if (method === 'config.package_release') return goldenSuccess({ released: true });
+      assert.equal(method, 'config.package_apply');
+      applyCalls.push(params);
+      return { ok: false, error: { code: 'STORAGE_BUSY', message: '存储繁忙', requestMayHaveBeenSent: false } };
+    },
+  });
+  const view = React.cloneElement(fixture.page(), { status: { ...fixture.page().props.status,
+    capabilities: { ...fixture.page().props.status.capabilities, config_package_import: true } } });
+  await withMountedPage(view, bridge, async (document, window) => {
+    await inputClick(orderAction(document, 3, '下移'));
+    await inputClick(goldenButton(document, '保存配置'));
+    failReadback = true;
+    await inputClick(goldenButton(document, '重新读取配置'));
+    assert.match(document.body.textContent, /配置详情临时不可读/);
+    await inputClick(goldenButton(document, '其它配置'));
+    assert.equal(document.querySelector('[aria-label="已保存配置"] [aria-pressed="true"]').textContent, '其它配置');
+    await inputClick(goldenButton(document, '导入'));
+    const dialog = packageDialog(document);
+    const pick = () => inputClick(goldenButton(dialog, '选择 .dy 文件'));
+    const apply = () => goldenButton(dialog, '确认导入');
+    const overwrite = () => inputControl(dialog, '覆盖已有配置');
+    await pick();
+    assert.equal(overwrite().disabled, true, 'matching a locked config is blocked even while a different config is selected');
+    assert.match(dialog.textContent, /重新读取配置/);
+    await inputClick(overwrite());
+    await React.act(async () => dialog.querySelector('form').dispatchEvent(new window.Event('submit', { bubbles: true, cancelable: true })));
+    assert.deepEqual(applyCalls, []);
+    await inputClick(inputControl(dialog, '保留已有配置'));
+    assert.equal(apply().disabled, false, 'keeping the original is not a mutation');
+    target = otherId;
+    await pick();
+    assert.equal(overwrite().disabled, false);
+    await inputClick(overwrite());
+    await inputClick(apply());
+    assert.deepEqual(applyCalls, [{ token: 'package-token', revision: 'rev-1', action: 'overwrite', ai_action: 'reuse' }]);
   });
 });
 
@@ -4126,9 +4245,10 @@ test('develop configuration guards inline drafts and re-reads an uncertain save 
     const field = () => document.querySelector('[aria-labelledby="develop-config-plc"] select');
     const writes = () => calls.filter(([method]) => method === 'config.update_develop_global');
     const click = (label, within = document) => React.act(async () => goldenButton(within, label).click());
-    assert.deepEqual(calls, []);
+    const armedRead = [['config.input_status', { config_id: id }]];
+    assert.deepEqual(calls, armedRead);
     await React.act(async () => root.render(page(false, '操作员')));
-    assert.deepEqual(calls, []);
+    assert.deepEqual(calls, armedRead, 'no extra reads or writes as operator');
     await React.act(async () => root.render(page()));
     await changeImportedField(window, field(), plc.profiles[1].plc_id);
     let navigated = false;

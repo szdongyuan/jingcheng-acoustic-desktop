@@ -89,9 +89,10 @@ function release(token: string | null) {
   if (token !== null) void invokeConfigPackage('config.package_release', { token });
 }
 
-export function ConfigPackageImportDialog({ canEdit, aiPackageAvailable, onClose, onImported }: {
+export function ConfigPackageImportDialog({ canEdit, aiPackageAvailable, isOverwriteBlocked, onClose, onImported }: {
   canEdit: boolean;
   aiPackageAvailable: boolean;
+  isOverwriteBlocked: (configId: string) => boolean;
   onClose: (checkResult: boolean) => void;
   onImported: (result: ImportedPackage) => void;
 }) {
@@ -186,7 +187,9 @@ export function ConfigPackageImportDialog({ canEdit, aiPackageAvailable, onClose
   const requiresAiChoice = preview?.aiToolchainId != null && (configAction === 'create' || configAction === 'overwrite');
   const canInstall = aiPackageAvailable && preview?.installableAi === true;
   const requestedAi = requiresAiChoice ? aiAction : 'clear';
-  const canApply = editing && preview !== null && configAction !== null && requestedAi !== null && (requestedAi !== 'install' || canInstall);
+  const overwriteBlocked = preview?.configId != null && isOverwriteBlocked(preview.configId);
+  const canApply = editing && preview !== null && configAction !== null && requestedAi !== null
+    && (requestedAi !== 'install' || canInstall) && !(configAction === 'overwrite' && overwriteBlocked);
 
   function submit(event: FormEvent) {
     event.preventDefault();
@@ -244,8 +247,10 @@ export function ConfigPackageImportDialog({ canEdit, aiPackageAvailable, onClose
         {preview.configId !== null && <fieldset className="config-package-choices" disabled={!editing}>
           <legend>已有同名配置</legend>
           <label className="checkbox-label"><input type="radio" name="config-action" checked={configAction === 'keep'} onChange={() => setConfigAction('keep')} />保留已有配置</label>
-          <label className="checkbox-label"><input type="radio" name="config-action" checked={configAction === 'overwrite'} onChange={() => setConfigAction('overwrite')} />覆盖已有配置</label>
+          <label className="checkbox-label"><input type="radio" name="config-action" checked={configAction === 'overwrite'} disabled={overwriteBlocked}
+            onChange={() => { if (!overwriteBlocked) setConfigAction('overwrite'); }} />覆盖已有配置</label>
         </fieldset>}
+        {overwriteBlocked && <p className="hardware-warning" role="status">目标配置的保存结果待核对，请先重新读取配置再覆盖。</p>}
         {configAction === 'overwrite' && <p className="confirm-copy">覆盖后，同名配置的设置和样本绑定将以配置包为准。</p>}
         {requiresAiChoice && <fieldset className="config-package-choices" disabled={!editing}>
           <legend>AI 绑定</legend>
