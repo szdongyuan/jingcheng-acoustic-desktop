@@ -194,7 +194,7 @@ impl CapturePlan {
         if spec.container().map_err(invalid)? != WavContainer::Riff {
             return Err(capacity());
         }
-        let filter_policy = CaptureFilterPolicy::from_config(&config);
+        let filter_policy = CaptureFilterPolicy::try_from_config(&config).map_err(invalid)?;
         let mut config_snapshot = json!({
             "schema": "analysis-input/v1",
             "config": config,
@@ -684,6 +684,34 @@ mod tests {
             off.filter_policy,
             CaptureFilterPolicy::new(false, &[2], 150_000)
         );
+    }
+
+    #[test]
+    fn capture_plan_rejects_oversized_persisted_vibration_list_without_panicking() {
+        let (mut raw, mut hardware) = inputs();
+        hardware.descriptor.input_channels = 8;
+        let trusted = hardware.calibration.channels[0].clone();
+        hardware.calibration.channels.extend((3..8).map(|channel_index| {
+            crate::develop_managed_inputs::CalibrationChannel {
+                channel_index,
+                ..trusted.clone()
+            }
+        }));
+        raw["config"]["selected_channels"] = json!("[0,7]");
+        raw["channels"] = json!([{"channel_index":0}, {"channel_index":7}]);
+        assert_eq!(
+            CapturePlan::freeze(raw.clone(), 1, hardware.clone(), &Value::Null, None)
+                .unwrap()
+                .physical_columns,
+            [0, 7]
+        );
+
+        raw["config"]["vibration_channel_indices"] = json!("[0,1,2,3,4,5,6]");
+        raw["config"]["vibration_view_channel_index"] = json!(0);
+        let error = CapturePlan::freeze(raw, 1, hardware, &Value::Null, None)
+            .err()
+            .expect("the oversized vibration list must be rejected");
+        assert_eq!(error, ("CONFIG_ERROR", "至少保留 1 路声学通道".into()));
     }
 
     #[test]

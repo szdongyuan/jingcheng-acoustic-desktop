@@ -24,6 +24,7 @@ pub const VIBRATION_CHANNEL_INDICES_COLUMN: &str = "vibration_channel_indices";
 const INVALID_SELECTED_CHANNELS: &str = "请选择 1 至 6 个不重复的输入通道";
 const INVALID_VIBRATION_CHANNELS: &str = "振动通道必须是不重复的有效通道编号";
 const INVALID_PRIMARY_VIBRATION: &str = "主振动通道必须属于振动通道列表，无振动通道时必须为空";
+const ACOUSTIC_CHANNEL_REQUIRED: &str = "至少保留 1 路声学通道";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChannelRoles {
@@ -87,6 +88,9 @@ pub fn parse_config_channel_roles(config: &Value) -> Result<ChannelRoles, &'stat
         .filter(|value| !value.is_null());
     let vibration_channels = if let Some(raw) = explicit {
         let vibration = decode_channel_array(raw, INVALID_VIBRATION_CHANNELS)?;
+        if vibration.len() >= MAX_SELECTED_CHANNELS {
+            return Err(ACOUSTIC_CHANNEL_REQUIRED);
+        }
         validate_primary(&vibration, primary_vibration)?;
         vibration
     } else {
@@ -158,7 +162,7 @@ fn validate_role_membership(
     }
     validate_primary(vibration, primary)?;
     if require_acoustic && acoustic.is_empty() {
-        return Err("至少保留 1 路声学通道");
+        return Err(ACOUSTIC_CHANNEL_REQUIRED);
     }
     Ok(())
 }
@@ -566,6 +570,21 @@ mod tests {
                 explicit_list: true,
             })
         );
+    }
+
+    #[test]
+    fn explicit_vibration_roles_reject_six_or_seven_distinct_channels() {
+        for vibration in [json!([0, 1, 2, 3, 4, 5]), json!([0, 1, 2, 3, 4, 5, 6])] {
+            let config = json!({
+                "vibration_channel_indices": vibration,
+                "vibration_view_channel_index": 0,
+            });
+            assert_eq!(
+                parse_config_channel_roles(&config),
+                Err("至少保留 1 路声学通道"),
+                "{config}"
+            );
+        }
     }
 
     #[test]

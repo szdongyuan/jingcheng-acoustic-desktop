@@ -97,9 +97,20 @@ pub struct CaptureFilterPolicy {
 impl CaptureFilterPolicy {
     pub const DEFAULT_CUTOFF_MILLI_HZ: u32 = 20_000;
 
-    /// Build a policy from physical channel IDs, ignoring duplicate exemptions.
-    /// Panics if more than `MAX_SELECTED_CHANNELS` distinct IDs are supplied.
+    /// Build from trusted physical channel IDs, ignoring duplicate exemptions.
+    /// Panics if more than `MAX_SELECTED_CHANNELS` distinct IDs are supplied;
+    /// use [`Self::try_new`] for unvalidated IDs.
     pub fn new(highpass_20hz_enabled: bool, exempt: &[u16], cutoff_milli_hz: u32) -> Self {
+        Self::try_new(highpass_20hz_enabled, exempt, cutoff_milli_hz)
+            .expect("valid capture filter exemptions")
+    }
+
+    /// Build a policy or reject more distinct exemptions than it can hold.
+    pub fn try_new(
+        highpass_20hz_enabled: bool,
+        exempt: &[u16],
+        cutoff_milli_hz: u32,
+    ) -> Result<Self, &'static str> {
         let mut policy = Self {
             highpass_20hz_enabled,
             cutoff_milli_hz,
@@ -108,7 +119,9 @@ impl CaptureFilterPolicy {
         for &channel in exempt {
             if let Err(position) = policy.exempt_channels().binary_search(&channel) {
                 let len = usize::from(policy.exempt_len);
-                assert!(len < MAX_SELECTED_CHANNELS, "too many capture filter exemptions");
+                if len == MAX_SELECTED_CHANNELS {
+                    return Err("too many capture filter exemptions");
+                }
                 policy
                     .exempt_channels
                     .copy_within(position..len, position + 1);
@@ -116,7 +129,7 @@ impl CaptureFilterPolicy {
                 policy.exempt_len += 1;
             }
         }
-        policy
+        Ok(policy)
     }
 
     pub fn exempt_channels(&self) -> &[u16] {
@@ -133,7 +146,15 @@ impl CaptureFilterPolicy {
     }
 
     /// Build from a configuration whose channel roles have been validated.
+    /// Panics on invalid roles; use [`Self::try_from_config`] at input boundaries.
     pub fn from_config(config: &serde_json::Value) -> Self {
+        Self::try_from_config(config).expect("validated channel roles")
+    }
+
+    /// Decode channel roles without panicking. The caller is still responsible
+    /// for validating role membership against its selected channels.
+    pub fn try_from_config(config: &serde_json::Value) -> Result<Self, &'static str> {
+        let roles = legacy_config::parse_config_channel_roles(config)?;
         let cutoff_hz = legacy_config::capture_highpass_cutoff_hz(config);
         let milli = (cutoff_hz * 1000.0).round();
         let cutoff_milli_hz = if milli.is_finite() && milli > 0.0 && milli <= f64::from(u32::MAX) {
@@ -146,9 +167,9 @@ impl CaptureFilterPolicy {
         } else {
             0
         };
-        Self::new(
+        Self::try_new(
             legacy_config::capture_highpass_20hz_enabled(config),
-            &legacy_config::effective_vibration_channels(config),
+            &roles.vibration_channels,
             cutoff_milli_hz,
         )
     }
@@ -237,6 +258,31 @@ fn capture_filter_policy_has_a_canonical_copyable_exemption_set() {
     assert!(!disabled.uses_custom_cutoff());
     assert!(CaptureFilterPolicy::default().exempt_channels().is_empty());
     assert_eq!(CaptureFilterPolicy::default().first_exempt_channel(), None);
+}
+
+#[cfg(test)]
+#[test]
+fn fallible_capture_filter_policy_checks_distinct_exemption_capacity() {
+    let exempt = [7, 0, 7, 2, 6, 5, 3];
+    let policy = CaptureFilterPolicy::try_new(true, &exempt, 0).unwrap();
+    assert_eq!(policy.exempt_channels(), &[0, 2, 3, 5, 6, 7]);
+    assert!(CaptureFilterPolicy::try_new(true, &[7, 0, 1, 2, 6, 5, 3], 0).is_err());
+}
+
+#[cfg(test)]
+#[test]
+fn fallible_capture_filter_policy_reports_invalid_roles_without_panicking() {
+    for list in [
+        serde_json::json!("[0,"),
+        serde_json::json!([0, 1, 2, 3, 4, 5]),
+        serde_json::json!([0, 1, 2, 3, 4, 5, 6]),
+    ] {
+        let config = serde_json::json!({
+            "vibration_channel_indices": list,
+            "vibration_view_channel_index": 0,
+        });
+        assert!(CaptureFilterPolicy::try_from_config(&config).is_err(), "{config}");
+    }
 }
 
 /// A view into the input block; the caller must copy or write it before the
