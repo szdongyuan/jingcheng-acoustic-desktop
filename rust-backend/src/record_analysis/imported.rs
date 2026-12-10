@@ -624,7 +624,7 @@ fn analyze_stream(
         );
     }
 
-    let mut loudness_budget = ScanBudget::new();
+    let mut loudness_budget = ScanBudget::for_import();
     let mut dsp = DspEngine::new();
     let mut channels = Vec::with_capacity(assignments.len());
     let mut checks = Vec::new();
@@ -761,21 +761,16 @@ fn analyze_stream(
         checks.extend(unavailable);
     }
     check_cancelled(is_cancelled)?;
-    let mut dashboard_channels: Vec<_> = selected.into_iter().map(|index| {
-        let column = assignments.iter().find_map(|&assignment| {
-            (assignment.config_channel() == Some(index)).then(|| assignment.wav_channel())
-        });
-        DashboardChannelMeta::configured(index, &roles, Some(column))
-    }).collect();
-    dashboard_channels.extend(assignments.iter().filter_map(|assignment| match *assignment {
-        ChannelAssignment::Chart { wav_channel } => Some(DashboardChannelMeta {
-            source_channel: wav_channel,
-            kind: "acoustic",
-            primary_vibration: false,
-            chart_channel: Some(Some(wav_channel)),
-        }),
-        _ => None,
-    }));
+    // Slots use physical IDs; chart-only columns stay in assignments and channels.
+    let dashboard_channels = selected
+        .into_iter()
+        .map(|index| {
+            let column = assignments.iter().find_map(|&assignment| {
+                (assignment.config_channel() == Some(index)).then(|| assignment.wav_channel())
+            });
+            DashboardChannelMeta::configured(index, &roles, Some(column))
+        })
+        .collect();
     Ok(ImportAnalysis {
         sample_rate: info.sample_rate,
         start_frame,
@@ -1033,7 +1028,7 @@ mod tests {
     }
 
     #[test]
-    fn task4_import_keeps_omitted_slots_and_routes_all_vibration_charts() {
+    fn review_round1_import_keeps_frozen_slots_without_chart_only_id_collisions() {
         let order = [7, 3, 6, 2, 1, 0];
         let config = json!({"selected_channels":order,"vibration_channel_indices":[6,2],
             "vibration_view_channel_index":2,"channels":order.map(|id| json!({"channel_index":id,
@@ -1043,28 +1038,33 @@ mod tests {
         request.duration_seconds = 0.25;
         request.assignments = vec![
             ChannelAssignment::Config { wav_channel: 7, config_channel: 0 },
-            ChannelAssignment::Config { wav_channel: 6, config_channel: 6 },
+            ChannelAssignment::Config { wav_channel: 5, config_channel: 6 },
             ChannelAssignment::Config { wav_channel: 2, config_channel: 2 },
             ChannelAssignment::Config { wav_channel: 0, config_channel: 3 },
-            ChannelAssignment::Chart { wav_channel: 4 },
+            ChannelAssignment::Chart { wav_channel: 6 },
         ];
         let wav = pcm_wav(8000, 2000, &[1500.0; 8]);
         let analyze = |request: &ImportRequest| analyze_wav(Cursor::new(&wav), &config,
             &json!({"In4":{"deviation_value":1.0},"In1":{"deviation_value":1.0}}), request, None, || false).unwrap();
         let result = analyze(&request);
+        assert!(result.assignments.contains(&ChannelAssignment::Chart { wav_channel: 6 }));
+        assert!(result.channels.iter().any(|lane| lane.source_channel == 6 && lane.role == ChannelRole::Sound));
+        let wire = serde_json::to_value(&result).unwrap();
+        let slots = wire["dashboard_channels"].as_array().unwrap();
+        let ids: BTreeSet<_> = slots.iter().map(|slot| slot["source_channel"].as_u64().unwrap()).collect();
+        assert_eq!(ids.len(), slots.len(), "physical channel and chart-only WAV column 6 must not collide");
         let meta = json!([
             {"source_channel":7,"kind":"acoustic","primary_vibration":false,"chart_channel":null},
             {"source_channel":3,"kind":"acoustic","primary_vibration":false,"chart_channel":0},
-            {"source_channel":6,"kind":"vibration","primary_vibration":false,"chart_channel":6},
+            {"source_channel":6,"kind":"vibration","primary_vibration":false,"chart_channel":5},
             {"source_channel":2,"kind":"vibration","primary_vibration":true,"chart_channel":2},
             {"source_channel":1,"kind":"acoustic","primary_vibration":false,"chart_channel":null},
-            {"source_channel":0,"kind":"acoustic","primary_vibration":false,"chart_channel":7},
-            {"source_channel":4,"kind":"acoustic","primary_vibration":false,"chart_channel":4}
+            {"source_channel":0,"kind":"acoustic","primary_vibration":false,"chart_channel":7}
         ]);
-        assert_eq!(serde_json::to_value(&result).unwrap()["dashboard_channels"], meta);
+        assert_eq!(wire["dashboard_channels"], meta);
         assert_eq!(result.judgment.checks.iter().filter_map(|check| check.source_channel).collect::<Vec<_>>(), [0,7]);
         for lane in &result.channels {
-            if [2,6].contains(&lane.source_channel) {
+            if [2,5].contains(&lane.source_channel) {
                 assert_eq!(lane.role, ChannelRole::Vibration);
                 assert!(lane.vibration.as_ref().unwrap().overall_rms > 0.0);
             }

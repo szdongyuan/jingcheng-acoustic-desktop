@@ -4,7 +4,10 @@ use std::collections::BTreeSet;
 
 use jingchen_backend::{
     legacy_channel::normalize_channel,
-    legacy_config::{normalize_config, parse_config_channel_roles, validate_frozen_channel_roles, VIBRATION_CHANNEL_INDICES_COLUMN},
+    legacy_config::{
+        parse_config_channel_roles, parse_raw_selected_channels, validate_channel_roles,
+        validate_frozen_channel_roles, VIBRATION_CHANNEL_INDICES_COLUMN,
+    },
     loudness_units::LoudnessUnit,
     steady_segment::{self, AggregationMode, SegmentLimitSet, CONFIG_COLUMN},
 };
@@ -183,27 +186,15 @@ fn read_config(conn: &Connection, config_id: i64) -> Result<Option<Config>, Stri
             }
             _ => return Err("配置的选中通道列表无效".into()),
         };
-        let normalized = normalize_config(
-            &json!({"config":{"selected_channels":selection},"channels":[]}),
-            Some(0),
-        )
-        .map_err(read_error)?;
-        let selection = normalized["selected_channels"]
-            .as_array()
-            .ok_or("配置的选中通道列表无效")?
-            .iter()
-            .map(|value| {
-                value
-                    .as_u64()
-                    .and_then(|index| u16::try_from(index).ok())
-                    .ok_or("配置的选中物理通道编号无效")
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+        let selection = parse_raw_selected_channels(Some(&selection))?.unwrap_or_default();
         let roles = parse_config_channel_roles(&json!({
             "vibration_view_channel_index": row.get::<_, Option<u16>>(3).map_err(read_error)?,
             VIBRATION_CHANNEL_INDICES_COLUMN: scalar(row, 5, VIBRATION_CHANNEL_INDICES_COLUMN)?,
         }))?;
-        if roles.explicit_list && !selection.is_empty() {
+        if selection.is_empty() {
+            // The legacy dormant-row fallback is only valid without vibration roles.
+            validate_channel_roles(&selection, &roles.vibration_channels, roles.primary_vibration, None)?;
+        } else if roles.explicit_list {
             validate_frozen_channel_roles(&selection, &roles)?;
         }
         Some(Config {
@@ -420,6 +411,39 @@ mod tests {
         for malformed in ["bad", "[]", "[3,8]"] {
             db.execute("UPDATE test_config_table SET vibration_channel_indices=?1 WHERE config_id=?2", (malformed, CONFIG_ID)).unwrap();
             assert!(load(&db, CONFIG_ID).is_err(), "{malformed}");
+        }
+    }
+
+    #[test]
+    fn review_round1_plc_limit_values_never_plan_writes_for_vibration_on_empty_selection() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("limits.db");
+        let legacy = config_fixture();
+        legacy.execute_batch("CREATE TABLE plc_table (id INTEGER PRIMARY KEY, plc_ip TEXT,
+                plc_rack INTEGER, plc_slot INTEGER, plc_db_number INTEGER);
+            CREATE TABLE plc_field_offset_table (plc_id INTEGER PRIMARY KEY, res_spl_limit_up_offset TEXT);
+            INSERT INTO plc_table VALUES (31, '127.0.0.1:102', 0, 1, 7);
+            INSERT INTO plc_field_offset_table VALUES (31, '34.0');
+            ALTER TABLE test_config_table ADD COLUMN vibration_channel_indices TEXT;
+            UPDATE test_config_table SET selected_channels='[]', vibration_view_channel_index=NULL
+                WHERE config_id=9007199254740993;").unwrap();
+        legacy.execute("VACUUM INTO ?1", [path.to_str().unwrap()]).unwrap();
+        let db = Connection::open(&path).unwrap();
+        let prepare = || crate::plc_limit_sync::prepare(&std::sync::Arc::default(), &path, CONFIG_ID, None, None);
+        assert!(prepare().unwrap().unwrap().has_writable_fields(), "valid legacy fallback uses the dormant acoustic row");
+        for (selection, vibration, primary, reason) in [
+            ("[]", Some("[3]"), Some(3), "振动通道必须是不重复的已选输入通道"),
+            ("[]", None, Some(3), "振动通道必须是不重复的已选输入通道"),
+            ("[]", Some("bad"), Some(3), "振动通道必须是不重复的有效通道编号"),
+            ("[0,0]", None, None, "请选择 1 至 6 个不重复的输入通道"),
+        ] {
+            db.execute("UPDATE test_config_table SET selected_channels=?1,
+                vibration_channel_indices=?2, vibration_view_channel_index=?3 WHERE config_id=?4",
+                (selection, vibration, primary, CONFIG_ID)).unwrap();
+            match prepare() {
+                Err(error) => assert_eq!(error, ("PLC_LIMIT_CONFIG", reason.into())),
+                Ok(_) => panic!("invalid stored roles prepared a limit write plan: {selection}, {vibration:?}"),
+            }
         }
     }
 
