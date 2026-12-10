@@ -4,11 +4,11 @@ use std::collections::BTreeSet;
 
 use jingchen_backend::{
     legacy_channel::normalize_channel,
-    legacy_config::normalize_config,
+    legacy_config::{normalize_config, parse_config_channel_roles, validate_frozen_channel_roles, VIBRATION_CHANNEL_INDICES_COLUMN},
     loudness_units::LoudnessUnit,
     steady_segment::{self, AggregationMode, SegmentLimitSet, CONFIG_COLUMN},
 };
-use rusqlite::{types::ValueRef, Connection, OptionalExtension, Row};
+use rusqlite::{types::ValueRef, Connection, Row};
 use serde_json::{json, Map, Number, Value};
 
 const DISABLED: f32 = -1.0;
@@ -46,14 +46,14 @@ struct Config {
     plc_id: i64,
     model: String,
     selection: Vec<u16>,
-    vibration: Option<u16>,
+    vibration_channels: Vec<u16>,
 }
 
 pub(crate) fn load(conn: &Connection, config_id: i64) -> Result<Option<LimitValues>, String> {
     let Some(config) = read_config(conn, config_id)? else {
         return Ok(None);
     };
-    let channel = read_acoustic_lane(conn, config_id, config.selection, config.vibration)?;
+    let channel = read_acoustic_lane(conn, config_id, config.selection, &config.vibration_channels)?;
     let mut reals = [
         (BOUNDS[0].0, DISABLED),
         (BOUNDS[1].0, DISABLED),
@@ -151,10 +151,11 @@ fn read_config(conn: &Connection, config_id: i64) -> Result<Option<Config>, Stri
     let columns = table_columns(conn, "test_config_table")?;
     let stored_selection = column_or_null(&columns, "selected_channels");
     let stored_vibration = column_or_null(&columns, "vibration_view_channel_index");
+    let stored_vibration_channels = column_or_null(&columns, VIBRATION_CHANNEL_INDICES_COLUMN);
     let stored_model = column_or_null(&columns, "product_model");
     let mut statement = conn
         .prepare(&format!(
-            "SELECT plc_id,config_name,{stored_selection},{stored_vibration},{stored_model}
+            "SELECT plc_id,config_name,{stored_selection},{stored_vibration},{stored_model},{stored_vibration_channels}
              FROM main.test_config_table WHERE config_id=?1 LIMIT 2"
         ))
         .map_err(read_error)?;
@@ -198,12 +199,18 @@ fn read_config(conn: &Connection, config_id: i64) -> Result<Option<Config>, Stri
                     .ok_or("配置的选中物理通道编号无效")
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let vibration = row.get::<_, Option<u16>>(3).map_err(read_error)?;
+        let roles = parse_config_channel_roles(&json!({
+            "vibration_view_channel_index": row.get::<_, Option<u16>>(3).map_err(read_error)?,
+            VIBRATION_CHANNEL_INDICES_COLUMN: scalar(row, 5, VIBRATION_CHANNEL_INDICES_COLUMN)?,
+        }))?;
+        if roles.explicit_list && !selection.is_empty() {
+            validate_frozen_channel_roles(&selection, &roles)?;
+        }
         Some(Config {
             plc_id,
             model,
             selection,
-            vibration,
+            vibration_channels: roles.vibration_channels,
         })
     } else {
         None
@@ -218,21 +225,22 @@ fn read_acoustic_lane(
     conn: &Connection,
     config_id: i64,
     mut selection: Vec<u16>,
-    vibration: Option<u16>,
+    vibration: &[u16],
 ) -> Result<Option<Value>, String> {
     if selection.is_empty() {
         // Empty legacy selection inherits physical order from the channel rows.
-        let first: Option<u16> = conn
-            .query_row(
-                "SELECT channel_index FROM main.channel_config_table
-                 WHERE config_id=?1 AND channel_index IS NOT ?2
-                 ORDER BY channel_index LIMIT 1",
-                (config_id, vibration),
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(read_error)?;
-        selection.extend(first);
+        let mut statement = conn.prepare(
+            "SELECT channel_index FROM main.channel_config_table
+             WHERE config_id=?1 AND channel_index IS NOT NULL ORDER BY channel_index",
+        ).map_err(read_error)?;
+        let mut rows = statement.query([config_id]).map_err(read_error)?;
+        while let Some(row) = rows.next().map_err(read_error)? {
+            let index = row.get(0).map_err(read_error)?;
+            if !vibration.contains(&index) {
+                selection.push(index);
+                break;
+            }
+        }
     }
     let columns = table_columns(conn, "channel_config_table")?;
     let fields = BOUNDS
@@ -250,7 +258,7 @@ fn read_acoustic_lane(
         .map_err(read_error)?;
     for index in selection
         .into_iter()
-        .filter(|&index| Some(index) != vibration)
+        .filter(|index| !vibration.contains(index))
     {
         let mut rows = statement.query((config_id, index)).map_err(read_error)?;
         let Some(row) = rows.next().map_err(read_error)? else {
@@ -399,6 +407,20 @@ mod tests {
         )
         .unwrap();
         conn
+    }
+
+    #[test]
+    fn task4_plc_limit_values_skip_primary_and_secondary_vibration_in_saved_order() {
+        let db = config_fixture();
+        db.execute_batch("ALTER TABLE test_config_table ADD COLUMN vibration_channel_indices TEXT;
+            UPDATE test_config_table SET selected_channels='[5,3,0,7,2,1]',
+                vibration_view_channel_index=3, vibration_channel_indices='[5,3]'
+                WHERE config_id=9007199254740993;").unwrap();
+        assert_eq!(load(&db, CONFIG_ID).unwrap().unwrap().reals[0].1, 70.0);
+        for malformed in ["bad", "[]", "[3,8]"] {
+            db.execute("UPDATE test_config_table SET vibration_channel_indices=?1 WHERE config_id=?2", (malformed, CONFIG_ID)).unwrap();
+            assert!(load(&db, CONFIG_ID).is_err(), "{malformed}");
+        }
     }
 
     #[test]

@@ -13,7 +13,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use jingchen_backend::record_analysis::SteadySegmentStatus;
+use jingchen_backend::{
+    legacy_config::{parse_config_channel_roles, validate_frozen_channel_roles, ChannelRoles},
+    record_analysis::SteadySegmentStatus,
+};
 use rusqlite::{params, OptionalExtension};
 use serde::{
     de::{Error as _, MapAccess, SeqAccess, Visitor},
@@ -493,12 +496,10 @@ const DISABLED_METRIC: f64 = -1.0;
 
 fn apply_disabled_metric_sentinels(
     values: &mut OutputValues,
-    _frozen: &Value,
-    _selected: &[u16],
-    vibration: Option<u64>,
+    primary_vibration: Option<u16>,
     ai_disabled: bool,
 ) {
-    if vibration.is_none() {
+    if primary_vibration.is_none() {
         values.vibration.get_or_insert(DISABLED_METRIC);
     }
     if ai_disabled {
@@ -521,6 +522,8 @@ fn project_metrics(
         Verdict::Error(_) => return Err(invalid("原分析没有异常输出结论")),
     };
     let frozen = &station.capture.config_snapshot;
+    let roles = parse_config_channel_roles(&frozen["config"]).map_err(invalid)?;
+    validate_frozen_channel_roles(&station.capture.physical_columns, &roles).map_err(invalid)?;
     let analysis = &frozen["analysis"];
     let duration = audio.frame_count as f64 / f64::from(audio.sample_rate_hz);
     let start = analysis["window_start_seconds"]
@@ -559,21 +562,14 @@ fn project_metrics(
     .map_err(invalid)?;
     validate_result_ai(result, ai, expected_pass)?;
     let ai_disabled = ai.is_none();
-    let vibration = frozen["config"]["vibration_view_channel_index"].as_u64();
     let mut values = extract_metrics(
         result,
         &station.capture.physical_columns,
-        vibration,
+        &roles,
         station.workorder.sn.clone(),
         ai,
     )?;
-    apply_disabled_metric_sentinels(
-        &mut values,
-        frozen,
-        &station.capture.physical_columns,
-        vibration,
-        ai_disabled,
-    );
+    apply_disabled_metric_sentinels(&mut values, roles.primary_vibration, ai_disabled);
     Ok(values)
 }
 
@@ -624,7 +620,7 @@ fn validate_result_ai(
 fn extract_metrics(
     result: &NativeResult,
     selected: &[u16],
-    vibration: Option<u64>,
+    roles: &ChannelRoles,
     sn: Option<String>,
     ai: Option<VerifiedAiVerdict>,
 ) -> Result<OutputValues> {
@@ -669,7 +665,7 @@ fn extract_metrics(
     let mut expected_sound = selected
         .iter()
         .copied()
-        .filter(|index| vibration != Some(u64::from(*index)))
+        .filter(|index| !roles.vibration_channels.contains(index))
         .collect::<BTreeSet<_>>();
     let channels = &result.judgment_payload.channel_results.0;
     for channel in channels {
@@ -725,15 +721,10 @@ fn extract_metrics(
                 return Err(invalid("频谱评分无效"));
             }
         }
-        if let Some(value) = lane
-            .vibration
-            .as_ref()
-            .and_then(|vibration| vibration.overall_rms)
-        {
-            if !value.is_finite() {
-                return Err(invalid("振动指标无效"));
-            }
-            vibration_rms = Some(vibration_rms.map_or(value, |old| old.max(value)));
+        if Some(*index) == roles.primary_vibration {
+            vibration_rms = lane.vibration.as_ref()
+                .and_then(|vibration| vibration.overall_rms)
+                .filter(|value| value.is_finite());
         }
     }
     Ok(OutputValues {
@@ -837,6 +828,10 @@ fn check_cancelled(cancelled: &impl Fn() -> bool) -> Result<()> {
 mod tests {
     use super::*;
 
+    fn legacy_vibration() -> ChannelRoles {
+        parse_config_channel_roles(&json!({"vibration_view_channel_index":2})).unwrap()
+    }
+
     fn result_json() -> Value {
         json!({
             "displayed_config_id": 1, "config_payload": {}, "captured_duration_sec": 1.0,
@@ -857,7 +852,7 @@ mod tests {
     fn metrics_reduce_acoustic_peaks_and_ignore_historical_spectrum_scores() {
         let result: NativeResult = serde_json::from_value(result_json()).unwrap();
         let values =
-            extract_metrics(&result, &[0, 1, 2], Some(2), Some("SN-1".into()), None).unwrap();
+            extract_metrics(&result, &[0, 1, 2], &legacy_vibration(), Some("SN-1".into()), None).unwrap();
         assert_eq!(values.sn.as_deref(), Some("SN-1"));
         assert_eq!(values.score, Some(-1.0));
         assert_eq!(values.spl, AcousticPeak::Measured(75.0));
@@ -877,7 +872,7 @@ mod tests {
         }
         missing["chart_payload"]["2"]["vibration"]["overall_rms"] = Value::Null;
         let missing: NativeResult = serde_json::from_value(missing).unwrap();
-        let values = extract_metrics(&missing, &[0, 1, 2], Some(2), None, None).unwrap();
+        let values = extract_metrics(&missing, &[0, 1, 2], &legacy_vibration(), None, None).unwrap();
         assert_eq!(values.score, Some(-1.0));
         assert_eq!(values.spl, AcousticPeak::Unavailable);
         assert_eq!(values.loudness, AcousticPeak::Unavailable);
@@ -898,7 +893,7 @@ mod tests {
             .unwrap()
             .remove("1");
         let single: NativeResult = serde_json::from_value(only_failed).unwrap();
-        let values = extract_metrics(&single, &[0, 2], Some(2), None, None).unwrap();
+        let values = extract_metrics(&single, &[0, 2], &legacy_vibration(), None, None).unwrap();
         assert_eq!(
             (values.spl, values.loudness),
             (
@@ -911,7 +906,7 @@ mod tests {
         artifact["chart_payload"]["1"]["loudness"] = json!({"values":[90.0]});
         let mixed = |artifact: &Value| {
             let result: NativeResult = serde_json::from_value(artifact.clone()).unwrap();
-            extract_metrics(&result, &[0, 1, 2], Some(2), None, None).unwrap()
+            extract_metrics(&result, &[0, 1, 2], &legacy_vibration(), None, None).unwrap()
         };
         let measured = mixed(&artifact);
         assert_eq!(
@@ -937,7 +932,7 @@ mod tests {
         let mut wrong = result_json();
         wrong["judgment_payload"]["channel_results"][1]["channel_index"] = json!(0);
         let wrong: NativeResult = serde_json::from_value(wrong).unwrap();
-        assert!(extract_metrics(&wrong, &[0, 1, 2], Some(2), None, None).is_err());
+        assert!(extract_metrics(&wrong, &[0, 1, 2], &legacy_vibration(), None, None).is_err());
         let mut oversized = result_json();
         oversized["summary_payload"]["rows"] = json!((0..=MAX_SUMMARY_ROWS)
             .map(|id| json!({"item_key":format!("metric-{id}"),"actual_value":null}))
@@ -969,12 +964,12 @@ mod tests {
         validate_result_ai(&result, ai, false).unwrap();
         assert!(validate_result_ai(&result, ai, true).is_err());
         assert!(validate_result_ai(&result, None, true).is_err());
-        let metrics = extract_metrics(&result, &[0, 1, 2], Some(2), None, ai).unwrap();
+        let metrics = extract_metrics(&result, &[0, 1, 2], &legacy_vibration(), None, ai).unwrap();
         assert_eq!(metrics.ai_score, Some(0.25));
-        assert!(extract_metrics(&result, &[0, 1, 2], Some(2), None, None).is_err());
+        assert!(extract_metrics(&result, &[0, 1, 2], &legacy_vibration(), None, None).is_err());
         combined["summary_payload"]["rows"][1]["channel_index"] = json!(0);
         let altered: NativeResult = serde_json::from_value(combined).unwrap();
-        assert!(extract_metrics(&altered, &[0, 1, 2], Some(2), None, ai).is_err());
+        assert!(extract_metrics(&altered, &[0, 1, 2], &legacy_vibration(), None, ai).is_err());
     }
 
     #[test]
@@ -1023,6 +1018,96 @@ mod tests {
     }
 
     #[test]
+    fn task4_plc_projects_only_designated_vibration_and_rejects_missing_primary_at_completion() {
+        use std::num::NonZeroU64;
+        use jingchen_backend::{plc_trigger::{DetectedTrigger, TriggerId}, qpc_alignment::TriggerQpc};
+        use crate::{
+            develop_plc_contracts::tests::protocol_fixture,
+            develop_plc_output_plan::{DeclaredOutputContract, ErrorEncoding, Field},
+            develop_plc_trigger_input::ObservedWorkorder,
+            develop_run_audio_export::tests::registered_audio_fixture,
+            develop_station_plan::{StationPlanSet, StationSelection, VersionedOutputContract},
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let db = protocol_fixture(root, &[(32,11,7)]);
+        db.execute("UPDATE plc_field_offset_table SET res_vibrate_data_offset='136.0'", []).unwrap();
+        let selected = StationSelection { config_id:32, expected_generation:None,
+            output_contract: Some(VersionedOutputContract { revision: NonZeroU64::new(1).unwrap(),
+                declared:DeclaredOutputContract { error_encoding:ErrorEncoding::Int16,
+                    input_sn_capacity:Some(15),input_model_capacity:Some(36),output_sn_capacity:Some(15),output_model_capacity:None } }) };
+        let stations = StationPlanSet::load(&db, &root.join("develop_cpal_bindings.db"), &[selected]).unwrap();
+        let plan = &stations.stations()[0];
+        let mut station = StationRunPlan { plc: plan.plc().clone(), capture: plan.capture().clone(),
+            binding:plan.binding().clone(), output:plan.output().cloned(), observed_at: Instant::now(),
+            workorder:ObservedWorkorder { trigger:DetectedTrigger { id:TriggerId { generation:1,sequence:1 },
+                observed:TriggerQpc::new(1,10_000_000).unwrap(),audio_generation:None }, config_id:32,plc_id:11,
+                sn:Some("SN-1".into()),model:None,rotation_speed:None,torque:None,torque_source:None,torque_status:None } };
+        let selection = registered_audio_fixture(root);
+        let audio = AnalysisStore::new(&root.join("run_v2.db")).registered_audio(&selection.run_id, &selection.audio_id).unwrap();
+        let duration = audio.frame_count as f64 / f64::from(audio.sample_rate_hz);
+        station.capture.config_snapshot = json!({"config":{"config_id":32},"workorder":{"sn":"SN-1"},
+            "analysis":{"window_start_seconds":0.0,"window_end_seconds":duration,
+                "algorithm_revision":"legacy-judgment/v1","toolchain":null}});
+        let order = [7,3,6,2,1,0];
+        let set_roles = |station: &mut StationRunPlan, selected: &[u16], list: Option<Value>, primary: Option<u16>| {
+            station.capture.physical_columns = selected.to_vec();
+            let config = &mut station.capture.config_snapshot["config"];
+            config["selected_channels"] = json!(selected);
+            config["vibration_view_channel_index"] = json!(primary);
+            if let Some(list) = list { config["vibration_channel_indices"] = list; }
+            else { config.as_object_mut().unwrap().remove("vibration_channel_indices"); }
+        };
+        let native = |station: &StationRunPlan, sound: &[u16], charts: Value| -> NativeResult {
+            let mut artifact = result_json();
+            artifact["displayed_config_id"] = json!(32);
+            artifact["config_payload"] = station.capture.config_snapshot["config"].clone();
+            artifact["review"]["workorder"] = station.capture.config_snapshot["workorder"].clone();
+            artifact["captured_duration_sec"] = json!(duration);
+            artifact["analysis_window"] = json!([0.0,duration]);
+            artifact["judgment_payload"]["channel_results"] = json!(sound.iter()
+                .map(|id| json!({"channel_index":id,"spl_max_db":61.0,"loudness_max_sone":2.5})).collect::<Vec<_>>());
+            artifact["chart_payload"] = charts;
+            serde_json::from_value(artifact).unwrap()
+        };
+        let project = |station: &StationRunPlan, native: &NativeResult| project_metrics(native, station, &audio, "attempt", &[0;32], Verdict::Pass);
+        let output = station.output.clone().unwrap();
+        let assert_write = |values: &OutputValues, rms: f32| {
+            let writes = output.plan().completion(Verdict::Pass, values).unwrap();
+            assert!(writes.contains(&S7Write::Real32 { field:Field::Vibration, db:7, byte:136, big_endian:rms.to_be_bytes() }));
+        };
+        set_roles(&mut station, &order, Some(json!([2,3])), Some(2));
+        let charts = json!({"3":{"vibration":{"overall_rms":0.90}},"2":{"vibration":{"overall_rms":0.25}}});
+        let sound = [7,6,1,0];
+        let values = project(&station, &native(&station, &sound, charts.clone())).unwrap();
+        assert_eq!(values.spl, AcousticPeak::Measured(61.0));
+        assert_eq!(values.vibration, Some(0.25));
+        assert_write(&values, 0.25);
+        for missing in [json!(null), json!({}), json!({"overall_rms":null})] {
+            let mut incomplete = charts.clone();
+            incomplete["2"]["vibration"] = missing;
+            let values = project(&station, &native(&station, &sound, incomplete)).unwrap();
+            assert_eq!(values.vibration, None);
+            assert_eq!(output.plan().completion(Verdict::Pass, &values).unwrap_err(), "PLC Vibration 已配置但本次指标不可用");
+        }
+        let mut nonfinite = native(&station, &sound, charts.clone());
+        nonfinite.chart_payload.0[1].1.vibration.as_mut().unwrap().overall_rms = Some(f64::NAN);
+        let values = project(&station, &nonfinite).unwrap();
+        assert_eq!(values.vibration, None);
+        assert_eq!(output.plan().completion(Verdict::Pass, &values).unwrap_err(), "PLC Vibration 已配置但本次指标不可用");
+        set_roles(&mut station, &order, Some(json!([])), None);
+        assert_write(&project(&station, &native(&station, &order, json!({}))).unwrap(), -1.0);
+        set_roles(&mut station, &[0,2], None, Some(2));
+        assert_write(&project(&station, &native(&station, &[0], json!({"2":charts["2"]}))).unwrap(), 0.25);
+        set_roles(&mut station, &[0], None, Some(0));
+        assert_write(&project(&station, &native(&station, &[], json!({"0":charts["2"]}))).unwrap(), 0.25);
+        for (list, primary, sound) in [(json!("bad"),0,&[1][..]), (json!([]),0,&[1]), (json!([7]),7,&[0,1]), (json!([0,1]),0,&[1])] {
+            set_roles(&mut station, &[0,1], Some(list), Some(primary));
+            assert!(project(&station, &native(&station, sound, json!({}))).is_err());
+        }
+    }
+
+    #[test]
     fn disabled_config_metrics_use_legacy_sentinel_while_enabled_missing_metrics_fail() {
         let mut values = OutputValues {
             sn: Some("SN-1".into()),
@@ -1032,15 +1117,7 @@ mod tests {
             vibration: None,
             ai_score: None,
         };
-        let disabled_frozen = json!({
-            "config": {
-                "channels": [
-                    {"channel_index": 0, "stft_score_enabled": false},
-                    {"channel_index": 2, "stft_score_enabled": false}
-                ]
-            }
-        });
-        apply_disabled_metric_sentinels(&mut values, &disabled_frozen, &[0, 2], None, true);
+        apply_disabled_metric_sentinels(&mut values, None, true);
         assert_eq!(values.score, Some(-1.0));
         assert_eq!(values.vibration, Some(-1.0));
         assert_eq!(values.ai_score, Some(-1.0));
@@ -1055,15 +1132,7 @@ mod tests {
             vibration: None,
             ai_score: None,
         };
-        let enabled_frozen = json!({
-            "config": {
-                "channels": [
-                    {"channel_index": 0, "stft_score_enabled": true},
-                    {"channel_index": 2, "stft_score_enabled": false}
-                ]
-            }
-        });
-        apply_disabled_metric_sentinels(&mut enabled_missing, &enabled_frozen, &[0, 2], Some(2), false);
+        apply_disabled_metric_sentinels(&mut enabled_missing, Some(2), false);
         assert_eq!(enabled_missing.score, Some(-1.0));
         assert_eq!(enabled_missing.vibration, None);
         assert_eq!(enabled_missing.ai_score, None);

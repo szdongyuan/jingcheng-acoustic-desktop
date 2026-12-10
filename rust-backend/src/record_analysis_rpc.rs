@@ -1414,6 +1414,7 @@ mod tests {
             start_frame: 0,
             end_frame: 1024,
             dashboard_layout: Value::Null,
+            dashboard_channels: Vec::new(),
             channels: vec![
                 primary,
                 channel(

@@ -22,6 +22,10 @@ use crate::legacy_channel::VALID_STFT_WIN_LENGTHS;
 use crate::legacy_channel::{
     float_value, resolve_stft_win_hop, DEFAULT_SPL_TIME_CONSTANT, DEFAULT_STFT_WIN_LENGTH,
 };
+use crate::legacy_config::{
+    parse_config_channel_roles, parse_raw_selected_channels, validate_frozen_channel_roles,
+    ChannelRoles, MAX_SELECTED_CHANNELS,
+};
 use crate::limit_judgment::{self, GoldenMode, Metric};
 use crate::loudness_units::LoudnessUnit;
 use crate::offline_dsp::{Lane as OfflineLane, Source as OfflineSource};
@@ -175,7 +179,34 @@ pub struct RecordAnalysis {
     pub end_frame: u64,
     pub channels: Vec<ChannelAnalysis>,
     pub dashboard_layout: Value,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dashboard_channels: Vec<DashboardChannelMeta>,
     pub judgment: RecordJudgment,
+}
+
+#[derive(Debug, Serialize)]
+pub struct DashboardChannelMeta {
+    pub source_channel: u16,
+    pub kind: &'static str,
+    pub primary_vibration: bool,
+    /// Captured charts use the physical ID (omit this field). Imported charts
+    /// use WAV columns; a null column reserves the slot without a chart.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chart_channel: Option<Option<u16>>,
+}
+
+impl DashboardChannelMeta {
+    fn configured(channel: u16, roles: &ChannelRoles, chart_channel: Option<Option<u16>>) -> Self {
+        Self {
+            source_channel: channel,
+            kind: match configured_role(roles, channel) {
+                ChannelRole::Sound => "acoustic",
+                ChannelRole::Vibration => "vibration",
+            },
+            primary_vibration: roles.primary_vibration == Some(channel),
+            chart_channel,
+        }
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -902,8 +933,7 @@ fn open_acoustic_window<R: Read + Seek>(
     let channel_count = manifest.source_channels.len();
     let wav = WavStream::open(source)?;
     let info = wav.info();
-    if !(1..=2).contains(&channel_count)
-        || usize::from(info.channels) != channel_count
+    if usize::from(info.channels) != channel_count
         || info.sample_rate != sample_rate
         || info.frames != manifest.durable_frames
     {
@@ -911,24 +941,26 @@ fn open_acoustic_window<R: Read + Seek>(
             "WAV 与录音清单的帧数或通道不一致",
         ));
     }
-    let config = &manifest.config_snapshot;
-    let selected = config.get("selected_channels").and_then(Value::as_array);
-    if !selected.is_some_and(|selected| {
-        selected.len() == channel_count
-            && selected.iter().map(Value::as_u64).eq(manifest
-                .source_channels
-                .iter()
-                .map(|&index| Some(u64::from(index))))
-    }) {
-        return Err(AnalysisError::Unavailable(
-            "冻结配置的物理通道与 WAV 列不一致",
-        ));
-    }
-    let window = analysis_window_frames(config, sample_rate, info.frames)?;
+    verify_manifest_channels(manifest)?;
+    let window = analysis_window_frames(&manifest.config_snapshot, sample_rate, info.frames)?;
     if window.is_empty() {
         return Err(acoustic_capacity_error());
     }
     Ok((wav, window))
+}
+
+fn verify_manifest_channels(manifest: &CaptureManifest) -> Result<(), AnalysisError> {
+    let channels = &manifest.source_channels;
+    if !(1..=MAX_SELECTED_CHANNELS).contains(&channels.len())
+        || !manifest.config_snapshot["selected_channels"].as_array().is_some_and(|selected| {
+            selected.iter().map(Value::as_u64)
+                .eq(channels.iter().map(|&index| Some(u64::from(index))))
+        })
+    {
+        return Err(AnalysisError::Unavailable("冻结配置的物理通道与 WAV 列不一致"));
+    }
+    frozen_roles(&manifest.config_snapshot, channels)?;
+    Ok(())
 }
 
 fn supports_configured_window(window: &Range<u64>, sample_rate: u32) -> bool {
@@ -1154,6 +1186,17 @@ fn analyze_acoustic_facts_inner(
         calibration,
     } = facts;
     let channel_count = source_channels.len();
+    let invalid_selection = AnalysisError::Unavailable("冻结配置的物理通道与 WAV 列不一致");
+    let selected = parse_raw_selected_channels(config.get("selected_channels"))
+        .map_err(AnalysisError::Unavailable)?
+        .ok_or(invalid_selection)?;
+    if !(1..=MAX_SELECTED_CHANNELS).contains(&channel_count)
+        || selected.len() != channel_count
+        || !source_channels.iter().all(|channel| selected.contains(channel))
+    {
+        return Err(AnalysisError::Unavailable("冻结配置的物理通道与 WAV 列不一致"));
+    }
+    let roles = frozen_roles(config, source_channels)?;
     let frames = window.end - window.start;
     let offline = offline.for_window(frames);
     let is_cancelled = || is_cancelled() || offline.is_some_and(OfflineSource::interrupted);
@@ -1179,7 +1222,7 @@ fn analyze_acoustic_facts_inner(
             let context = ChannelContext {
                 index,
                 sample_rate,
-                role: configured_role(config, index),
+                role: configured_role(&roles, index),
                 settings: configured_channel(config, index),
                 sensitivity: mic_sensitivity(calibration, index),
                 warn_missing_calibration: true,
@@ -1295,7 +1338,7 @@ fn analyze_acoustic_facts_inner(
             let context = ChannelContext {
                 index,
                 sample_rate,
-                role: configured_role(config, index),
+                role: configured_role(&roles, index),
                 settings: configured_channel(config, index),
                 sensitivity: mic_sensitivity(calibration, index),
                 warn_missing_calibration: true,
@@ -1359,6 +1402,9 @@ fn analyze_acoustic_facts_inner(
         dashboard_layout: crate::dashboard_layout::layout_for_presentation(
             &config["result_dashboard_layout"],
         ),
+        dashboard_channels: selected.into_iter()
+            .map(|index| DashboardChannelMeta::configured(index, &roles, None))
+            .collect(),
         judgment: RecordJudgment::finish(checks, ai_required),
     })
 }
@@ -1605,6 +1651,7 @@ impl SegmentSelection {
 /// Candidate only: this never grants verdict authority or bypasses WAV verification.
 #[cfg(windows)]
 pub fn has_steady_segment_candidate(config: &Value) -> bool {
+    let Ok(roles) = parse_config_channel_roles(config) else { return false; };
     config["selected_channels"]
         .as_array()
         .is_some_and(|channels| {
@@ -1613,7 +1660,7 @@ pub fn has_steady_segment_candidate(config: &Value) -> bool {
                     .as_u64()
                     .and_then(|index| u16::try_from(index).ok())
                     .is_some_and(|index| {
-                        configured_role(config, index) == ChannelRole::Sound
+                        configured_role(&roles, index) == ChannelRole::Sound
                             && configured_channel(config, index).is_some_and(|settings| {
                                 matches!(
                                     steady_segment::resolve_mode(settings),
@@ -1680,8 +1727,14 @@ struct MeasuredPressureTrace {
     plot: LevelTrace,
 }
 
-fn configured_role(config: &Value, index: u16) -> ChannelRole {
-    if config["vibration_view_channel_index"].as_u64() == Some(u64::from(index)) {
+fn frozen_roles(config: &Value, selected: &[u16]) -> Result<ChannelRoles, AnalysisError> {
+    let roles = parse_config_channel_roles(config).map_err(AnalysisError::Unavailable)?;
+    validate_frozen_channel_roles(selected, &roles).map_err(AnalysisError::Unavailable)?;
+    Ok(roles)
+}
+
+fn configured_role(roles: &ChannelRoles, index: u16) -> ChannelRole {
+    if roles.vibration_channels.contains(&index) {
         ChannelRole::Vibration
     } else {
         ChannelRole::Sound

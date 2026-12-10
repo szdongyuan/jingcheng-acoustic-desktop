@@ -1243,6 +1243,56 @@ mod tests {
     }
 
     #[test]
+    fn task4_import_eight_wav_columns_round_trip_to_six_configured_slots() {
+        use jingchen_backend::wav_store::{FinishMode, WavSpec, WavStore};
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap();
+        let (config, db) = databases(&root, 3);
+        config.execute_batch("ALTER TABLE test_config_table ADD COLUMN vibration_channel_indices TEXT;
+            ALTER TABLE test_config_table ADD COLUMN vibration_view_channel_index INTEGER;
+            UPDATE test_config_table SET selected_channels='[7,3,6,2,1,0]',
+                vibration_channel_indices='[6,2]',vibration_view_channel_index=2;
+            INSERT INTO channel_config_table VALUES(2,1,3),(3,1,6),(4,1,2),(5,1,1),(6,1,0);").unwrap();
+        let path = root.join("original.wav");
+        let spec = WavSpec { channels:8, sample_rate:8000, expected_frames:2000 };
+        let mut wav = WavStore::create_new(&path, spec).unwrap();
+        let samples = [0.1,0.2,0.3,0.4,0.5,0.6,0.7,0.8].repeat(spec.expected_frames as usize);
+        wav.append(&samples).unwrap();
+        assert_eq!(wav.finish(FinishMode::Complete).durable_frames, spec.expected_frames);
+        drop(wav);
+        let mut original = ImportedSource::open(&path).unwrap();
+        let mut request = request();
+        request.frame_range = Some(ImportFrameRange { start_frame:0, end_frame:spec.expected_frames });
+        request.assignments = vec![
+            ChannelAssignment::Config { wav_channel:7, config_channel:0 },
+            ChannelAssignment::Config { wav_channel:4, config_channel:2 },
+            ChannelAssignment::Config { wav_channel:3, config_channel:1 },
+            ChannelAssignment::Config { wav_channel:1, config_channel:6 },
+            ChannelAssignment::Config { wav_channel:0, config_channel:3 },
+            ChannelAssignment::Chart { wav_channel:6 },
+            ChannelAssignment::Ignore { wav_channel:5 },
+        ];
+        let tx = config.unchecked_transaction().unwrap();
+        let frozen = freeze(&tx, &root, 1, None, original.info(), &request, &Ok(None), &|| false).unwrap();
+        assert_eq!(frozen.config["config"]["selected_channels"], json!([7,3,6,2,1,0]));
+        tx.commit().unwrap();
+        let ids = ids();
+        let prepared = prepare(&db, ids.clone(), &mut original, frozen, &|| false).unwrap();
+        let (receipt, _) = prepared.commit(&|| false, || Ok(())).unwrap();
+        assert_eq!(receipt.channel_count, 8);
+        assert_eq!(fs::read(receipt.final_path).unwrap(), fs::read(path).unwrap());
+        drop(prepared);
+        let mut input = crate::develop_import_analysis::open(&db, &ids.run_id, &ids.audio_id, &|| false).unwrap();
+        let result = serde_json::to_value(input.analyze(&|| false).unwrap().analysis).unwrap();
+        let slots = result["dashboard_channels"].as_array().unwrap();
+        assert_eq!(slots.iter().map(|slot| slot["chart_channel"].clone()).collect::<Vec<_>>(),
+            [json!(null),json!(0),json!(1),json!(4),json!(3),json!(7),json!(6)]);
+        assert_eq!(slots[2]["kind"], "vibration");
+        assert_eq!(slots[2]["primary_vibration"], false);
+        assert_eq!(slots[3]["primary_vibration"], true);
+    }
+
+    #[test]
     fn complete_pcm_registration_is_atomic_and_restart_recovers_exact_published_bytes() {
         let temp = tempfile::tempdir().unwrap();
         let root = fs::canonicalize(temp.path()).unwrap();

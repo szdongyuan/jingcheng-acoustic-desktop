@@ -10,7 +10,8 @@ use serde_json::Value;
 use super::pressure::{Energy, SplBlocks};
 use super::{
     acoustic_weighting, analysis_window_frames, check_cancelled, configured_channel,
-    configured_role, finite, long_window, loudness_input, mic_sensitivity, spl_time_constant,
+    configured_role, finite, frozen_roles, long_window, loudness_input, mic_sensitivity, spl_time_constant,
+    MAX_SELECTED_CHANNELS,
     weighted_leq, AnalysisError, ChannelContext, ChannelRole, SegmentSelection, SteadySpl,
     WavStream,
 };
@@ -242,7 +243,7 @@ fn measure_decoded_archive(
 ) -> Result<ArchiveMeasurements, AnalysisError> {
     check_cancelled(&cancelled)?;
     let info = wav.info();
-    if source_channels.is_empty()
+    if !(1..=MAX_SELECTED_CHANNELS).contains(&source_channels.len())
         || usize::from(info.channels) != source_channels.len()
         || info.sample_rate != sample_rate
     {
@@ -250,6 +251,7 @@ fn measure_decoded_archive(
             "WAV 的采样率或通道数量与入库信息不一致",
         ));
     }
+    let roles = frozen_roles(config, source_channels)?;
     let window = analysis_window_frames(config, sample_rate, info.frames)?;
     let frames = window
         .end
@@ -265,7 +267,7 @@ fn measure_decoded_archive(
         let context = ChannelContext {
             index,
             sample_rate,
-            role: configured_role(config, index),
+            role: configured_role(&roles, index),
             settings: configured_channel(config, index),
             sensitivity: mic_sensitivity(calibration, index),
             warn_missing_calibration: true,
@@ -734,6 +736,30 @@ mod tests {
             .iter()
             .find(|entry| entry.metric == metric)
             .map(|entry| entry.value)
+    }
+
+    #[test]
+    fn task4_archive_measures_all_five_vibration_lanes_without_acoustic_calibration() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("six.wav");
+        let rate = 8000;
+        let spec = WavSpec { sample_rate: rate, channels: 6, expected_frames: 2000 };
+        let mut wav = WavStore::create_new(&path, spec).unwrap();
+        let order = [7,3,6,2,1,0];
+        let samples: Vec<_> = (0..spec.expected_frames).flat_map(|frame| {
+            order.map(|id| f32::from(id + 1u8) * (TAU * frame as f64 / 32.0).sin() as f32 / 100.0)
+        }).collect();
+        wav.append(&samples).unwrap();
+        assert_eq!(wav.finish(FinishMode::Complete).durable_frames, spec.expected_frames);
+        drop(wav);
+        let measured = measure_archive(File::open(path).unwrap(), rate, &[7,3,6,2,1,0],
+            &json!({"selected_channels":order,"analysis_duration":0.25,
+                "vibration_view_channel_index":3,"vibration_channel_indices":[3,6,2,1,0]}),
+            &json!({"In8":{"deviation_value":1.0}}), || false).unwrap();
+        assert_eq!(measured.observations.iter().filter(|row| row.metric == ArchiveMetric::VibrationRms)
+            .map(|row| row.source_channel).collect::<Vec<_>>(), [3,6,2,1,0]);
+        assert_eq!(measured.observations.iter().filter(|row| row.metric == ArchiveMetric::SplPeak)
+            .map(|row| row.source_channel).collect::<Vec<_>>(), [7]);
     }
 
     #[test]

@@ -25,8 +25,8 @@ const MAX_SOURCE_RATE: u64 = 384_000;
 // mono decoder still reads every source column's bytes, so allow two full
 // passes over the largest supported two-channel, float32 native recording.
 const MAX_PREFIX_SECONDS: u64 = 3_600;
-const MAX_SCAN_FRAMES: u64 = 2 * MAX_PREFIX_SECONDS * RATE;
-const MAX_SCAN_BYTES: u64 = 2 * MAX_PREFIX_SECONDS * MAX_SOURCE_RATE * 2 * 4;
+const MAX_SCAN_FRAMES: u64 = 6 * MAX_PREFIX_SECONDS * RATE;
+const MAX_SCAN_BYTES: u64 = 6 * MAX_PREFIX_SECONDS * MAX_SOURCE_RATE * 6 * 4;
 const CAPACITY_REASON: &str = "响度所需的 WAV 前缀超过单通道 1 小时或本次扫描容量";
 const UNSUPPORTED_RATE: &str = "当前 WAV 采样率无法计算响度";
 const CAPACITY: AnalysisError = AnalysisError::Unavailable(CAPACITY_REASON);
@@ -608,14 +608,15 @@ mod tests {
     }
 
     #[test]
-    fn two_lane_native_prefix_budget_covers_a_late_window_up_to_one_hour() {
+    fn task4_six_lane_native_prefix_budget_covers_a_late_window_up_to_one_hour() {
         for sample_rate in [44_100, 48_000, 384_000] {
             for seconds in [62, 3_600] {
                 let end = u64::from(sample_rate) * seconds;
-                let file = wav_info(sample_rate, 2, end, Container::Rf64);
+                let file = wav_info(sample_rate, 6, end, Container::Rf64);
                 let mut budget = ScanBudget::new();
-                budget.reserve(file, end).unwrap();
-                budget.reserve(file, end).unwrap();
+                for _ in 0..6 {
+                    budget.reserve(file, end).unwrap();
+                }
                 if seconds == 3_600 {
                     assert!(matches!(
                         budget.reserve(file, 1),

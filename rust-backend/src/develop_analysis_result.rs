@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use jingchen_backend::develop_analysis_inputs::seconds_to_frame;
 use jingchen_backend::legacy_channel::float_value;
+use jingchen_backend::legacy_config::{parse_config_channel_roles, validate_frozen_channel_roles, MAX_SELECTED_CHANNELS};
 use jingchen_backend::limit_judgment::parse_json_tables;
 use jingchen_backend::record_analysis::{
     ChannelAnalysis, ChannelRole, CheckStatus, FrequencySeries, JudgmentCheck, JudgmentMetric,
@@ -251,7 +252,7 @@ pub(crate) fn project_imported_with_ai(
         audio_data_id:attempt.audio.audio_id.clone(), sample_rate:imported.sample_rate,
         start_frame:imported.start_frame, end_frame:imported.end_frame,
         channels:imported.channels, dashboard_layout:imported.dashboard_layout,
-        judgment:imported.judgment,
+        dashboard_channels:imported.dashboard_channels, judgment:imported.judgment,
     };
     let projection = ImportProjection {
         assignments:&assignments, channel_count:attempt.audio.channel_count,
@@ -494,6 +495,9 @@ fn project_result(
         },
         "chart_payload": charts,
     });
+    if !analysis.dashboard_channels.is_empty() {
+        result["dashboard_channels"] = json!(analysis.dashboard_channels);
+    }
     let steady_lane = lanes
         .iter()
         .find(|lane| {
@@ -668,12 +672,12 @@ fn validate_import_lanes<'a>(
         || rows.len() > usize::from(imported.channel_count)
     { return Err(invalid); }
     let mut selected_ids = Vec::new();
-    let mut seen_selected = BTreeSet::new();
+    if selected.len() > MAX_SELECTED_CHANNELS { return Err(invalid); }
     for value in selected {
-        let id = value.as_u64().and_then(|id| u16::try_from(id).ok()).ok_or(invalid)?;
-        if !seen_selected.insert(id) { return Err(invalid); }
-        selected_ids.push(id);
+        selected_ids.push(value.as_u64().and_then(|id| u16::try_from(id).ok()).ok_or(invalid)?);
     }
+    let roles = parse_config_channel_roles(config)?;
+    validate_frozen_channel_roles(&selected_ids, &roles)?;
     let mut seen_columns = BTreeSet::new();
     let mut seen_targets = BTreeSet::new();
     let mut expected = Vec::new();
@@ -685,7 +689,7 @@ fn validate_import_lanes<'a>(
         match row["mode"].as_str() {
             Some("config") => {
                 let target = row["channel_index"].as_u64().and_then(|id| u16::try_from(id).ok()).ok_or(invalid)?;
-                if !seen_selected.contains(&target) || !seen_targets.insert(target) { return Err(invalid); }
+                if !selected_ids.contains(&target) || !seen_targets.insert(target) { return Err(invalid); }
                 expected.push(ChannelAssignment::Config { wav_channel:wav, config_channel:target });
             }
             Some("chart") if row["channel_index"].is_null() => expected.push(ChannelAssignment::Chart { wav_channel:wav }),
@@ -699,14 +703,15 @@ fn validate_import_lanes<'a>(
     }
     let mut judged = BTreeMap::new();
     let mut chart_only = Vec::new();
-    let vibration = config["vibration_view_channel_index"].as_u64();
     for (assignment, channel) in expected.iter().zip(&analysis.channels) {
         if assignment.wav_channel() != channel.source_channel { return Err(invalid); }
         match assignment {
             ChannelAssignment::Config { config_channel, .. } => {
                 let mut settings = configured.iter().filter(|settings| settings["channel_index"].as_u64() == Some(u64::from(*config_channel)));
                 let setting = settings.next().ok_or(invalid)?;
-                if settings.next().is_some() || (channel.role == ChannelRole::Vibration) != (vibration == Some(u64::from(*config_channel))) {
+                if settings.next().is_some()
+                    || (channel.role == ChannelRole::Vibration) != roles.vibration_channels.contains(config_channel)
+                {
                     return Err(invalid);
                 }
                 judged.insert(*config_channel, Lane { measured:channel, settings:setting, judged:true, config_channel:Some(*config_channel) });
@@ -735,20 +740,20 @@ fn validate_lanes<'a>(
     let selected = config["selected_channels"].as_array().ok_or(invalid)?;
     let configured = config["channels"].as_array().ok_or(invalid)?;
     if mapping["schema"].as_str() != Some("audio-channel-map/v1")
-        || order.is_empty()
+        || !(1..=MAX_SELECTED_CHANNELS).contains(&order.len())
         || order.len() != analysis.channels.len()
         || selected.len() != order.len()
     {
         return Err(invalid);
     }
-    let mut seen = BTreeSet::new();
+    let roles = parse_config_channel_roles(config)?;
+    let physical: Vec<u16> = analysis.channels.iter().map(|channel| channel.source_channel).collect();
+    validate_frozen_channel_roles(&physical, &roles)?;
     let mut lanes = BTreeMap::new();
-    let vibration = config["vibration_view_channel_index"].as_u64();
     for (channel, expected) in analysis.channels.iter().zip(order) {
         let index = u64::from(channel.source_channel);
         if expected.as_u64() != Some(index)
-            || !seen.insert(index)
-            || (channel.role == ChannelRole::Vibration) != (vibration == Some(index))
+            || (channel.role == ChannelRole::Vibration) != roles.vibration_channels.contains(&channel.source_channel)
         {
             return Err(invalid);
         }
@@ -1285,42 +1290,94 @@ mod tests {
         }))
     }
 
-    fn measure_pcm(
+    fn measure_pcm<const N: usize>(
         envelope: &Value,
         calibration: &str,
         frame_count: u64,
-        frames: impl Iterator<Item = [i16; 2]>,
+        frames: impl Iterator<Item = [i16; N]>,
     ) -> RecordAnalysis {
         let facts = RegisteredPcmFacts {
             audio_id: "c00d1400-7c99-42d6-8cf3-7ee579d9377e",
             config_id: CONFIG_ID,
             hardware_id: 7,
             sample_rate: RATE,
-            channel_count: 2,
+            channel_count: N as u16,
             frame_count,
         };
         let frozen =
             FrozenDevelopAnalysis::decode(facts, &envelope.to_string(), calibration).unwrap();
-        let bytes = frame_count as u32 * 4;
+        let stride = (N * 2) as u16;
+        let bytes = frame_count as u32 * u32::from(stride);
         let mut wav = b"RIFF".to_vec();
         wav.extend((36 + bytes).to_le_bytes());
         wav.extend(b"WAVEfmt ");
         wav.extend(16_u32.to_le_bytes());
         wav.extend(1_u16.to_le_bytes());
-        wav.extend(2_u16.to_le_bytes());
+        wav.extend((N as u16).to_le_bytes());
         wav.extend(RATE.to_le_bytes());
-        wav.extend((4 * RATE).to_le_bytes());
-        wav.extend(4_u16.to_le_bytes());
+        wav.extend((u32::from(stride) * RATE).to_le_bytes());
+        wav.extend(stride.to_le_bytes());
         wav.extend(16_u16.to_le_bytes());
         wav.extend(b"data");
         wav.extend(bytes.to_le_bytes());
-        for [vibration, sound] in frames {
-            wav.extend(vibration.to_le_bytes());
-            wav.extend(sound.to_le_bytes());
+        for frame in frames {
+            for sample in frame { wav.extend(sample.to_le_bytes()); }
         }
         frozen
             .analyze_verified_pcm(Cursor::new(wav), || false)
             .unwrap()
+    }
+
+    #[test]
+    fn task4_six_lane_analysis_and_projection_keep_all_roles_and_frozen_slots() {
+        let order = [7, 3, 6, 2, 1, 0];
+        for (vibration, primary) in [(&[2, 3][..], 3), (&[3, 6, 2, 1, 0][..], 2)] {
+            let mut snapshot = envelope();
+            snapshot["config"]["selected_channels"] = json!(order);
+            snapshot["channel_mapping"]["channel_order"] = json!(order);
+            snapshot["config"]["channels"] = json!(order.map(|id| json!({
+                "channel_index":id, "fft_nfft":64, "stft_nfft":128, "spl_weighting":"Z",
+                "spl_average_lower_enabled":true, "spl_average_lower_limit":0.0
+            })));
+            snapshot["config"]["vibration_channel_indices"] = json!(vibration);
+            snapshot["config"]["vibration_view_channel_index"] = json!(primary);
+            let calibration = json!({"hardware_id":7,"calibration_revision":1,
+                "channels":order.map(|id| (id,true,1,94.0))});
+            let measured = measure_pcm(&snapshot, &calibration.to_string(), FRAMES, (0..FRAMES).map(|i| {
+                order.map(|id| ((TAU * (i % 64) as f64 / 64.0).sin() * (1000.0 + f64::from(id) * 500.0)) as i16)
+            }));
+            let acoustic: Vec<_> = order.into_iter().filter(|id| !vibration.contains(id)).collect();
+            assert_eq!(measured.judgment.checks.iter().filter_map(|check| check.source_channel).collect::<Vec<_>>(), acoustic);
+            let projected = project_result(&measured, CONFIG_ID, &snapshot, DURATION, None, None, None).unwrap().unwrap();
+            assert_eq!(projected.result["channel_results"].as_array().unwrap().iter()
+                .map(|row| row["channel_index"].as_u64().unwrap() as u16).collect::<Vec<_>>(), acoustic);
+            let expected_meta = order.map(|id| json!({"source_channel":id,
+                "kind":if vibration.contains(&id) {"vibration"} else {"acoustic"}, "primary_vibration": id == primary}));
+            assert_eq!(serde_json::to_value(&measured).unwrap()["dashboard_channels"], json!(expected_meta));
+            assert_eq!(projected.result["dashboard_channels"], json!(expected_meta));
+            for (lane, id) in measured.channels.iter().zip(order) {
+                assert_eq!(lane.source_channel, id);
+                assert_eq!(lane.spl_leq_db.is_some(), acoustic.contains(&id));
+                if vibration.contains(&id) {
+                    assert!(lane.vibration.as_ref().unwrap().overall_rms > 0.0);
+                    assert!(lane.stft.is_some());
+                    assert!(projected.result["chart_payload"][id.to_string()]["vibration"]["overall_rms"].as_f64().unwrap() > 0.0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn task4_legacy_mono_vibration_still_analyzes() {
+        let mut snapshot = envelope();
+        snapshot["config"]["selected_channels"] = json!([0]);
+        snapshot["config"]["channels"] = json!([{"channel_index":0,"fft_nfft":64,"stft_nfft":128}]);
+        snapshot["config"]["vibration_view_channel_index"] = json!(0);
+        snapshot["channel_mapping"]["channel_order"] = json!([0]);
+        let measured = measure_pcm(&snapshot, CALIBRATION, FRAMES, (0..FRAMES).map(|i| [(i % 64) as i16 * 40]));
+        assert_eq!(measured.channels[0].role, ChannelRole::Vibration);
+        assert!(measured.channels[0].vibration.as_ref().unwrap().overall_rms > 0.0);
+        assert!(measured.judgment.checks.is_empty());
     }
 
     #[test]

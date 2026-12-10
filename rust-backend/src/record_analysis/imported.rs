@@ -15,6 +15,10 @@ use crate::{
     anchored_wav::{AnchoredWavStamp, AudioOpenError},
     dsp::QuantizedStftGrid,
 };
+use crate::legacy_config::{
+    parse_config_channel_roles, parse_raw_selected_channels, validate_channel_roles,
+    validate_frozen_channel_roles, MAX_SELECTED_CHANNELS,
+};
 use crate::limit_judgment::{parse_json_tables, validate_tables, LimitKind};
 use crate::offline_dsp::Source as OfflineSource;
 use crate::playback_wav::{WavInfo, WavStream};
@@ -27,8 +31,8 @@ use super::overview::{self, OverviewLane};
 use super::{
     analyze_channel, check_cancelled, configured_channel, configured_role, mic_sensitivity,
     stft_color_scale, stft_parameters, supports_configured_window, value_number, AnalysisError,
-    AnalysisOptions, ChannelAnalysis, ChannelContext, ChannelRole, CheckStatus, JudgmentCheck,
-    JudgmentMetric, RecordJudgment, SegmentSelection, MAX_ANALYSIS_SAMPLES,
+    AnalysisOptions, ChannelAnalysis, ChannelContext, ChannelRole, CheckStatus, DashboardChannelMeta,
+    JudgmentCheck, JudgmentMetric, RecordJudgment, SegmentSelection, MAX_ANALYSIS_SAMPLES,
 };
 
 #[cfg(windows)]
@@ -38,9 +42,9 @@ pub use recorded::{RecordedReview, RecordedReviewParts};
 
 const READ_SAMPLES: usize = 8192;
 const MAX_INTERLEAVED_WINDOW_SAMPLES: usize = 64 * 1024 * 1024;
-// A native two-column 384 kHz recording at the one-hour format limit can
-// use one bounded scan per lane. Wider imported sources share that budget.
-const MAX_IMPORTED_LANE_SCAN_SAMPLES: u128 = 384_000 * 3_600 * 2 * 2;
+// Allow six active lanes to each scan an eight-column one-hour WAV at
+// 384 kHz. Wider or chart-only sources share the same aggregate budget.
+const MAX_IMPORTED_LANE_SCAN_SAMPLES: u128 = 384_000 * 3_600 * 8 * 6;
 // Each channel normally projects a heatmap, a waveform and two spectra. A
 // shared budget keeps a many-channel WAV within the native response limit.
 const FULL_DETAIL_CHANNELS: usize = 16;
@@ -112,6 +116,8 @@ pub struct ImportAnalysis {
     pub end_frame: u64,
     pub channels: Vec<ChannelAnalysis>,
     pub dashboard_layout: Value,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dashboard_channels: Vec<DashboardChannelMeta>,
     pub overview: Vec<ImportedOverview>,
     pub judgment: RecordJudgment,
     pub warnings: Vec<ImportWarning>,
@@ -256,7 +262,7 @@ impl ImportedSource {
             return Err(AnalysisError::Unavailable("需要单独选择要导入的原始 WAV"));
         }
         let info = self.wav.info();
-        let assignment = active_assignments(request, info.channels, config)?
+        let assignment = active_assignments(request, info.channels, &selected_channels(config))?
             .into_iter()
             .find(|assignment| assignment.wav_channel() == source_channel)
             .ok_or(AnalysisError::Unavailable("原 WAV 没有所选分析通道"))?;
@@ -572,7 +578,22 @@ fn analyze_stream(
 ) -> Result<ImportAnalysis, AnalysisError> {
     check_cancelled(is_cancelled)?;
     let info = wav.info();
-    let assignments = active_assignments(request, info.channels, config)?;
+    let empty_config = Value::Object(Default::default());
+    let config = if config.is_null() { &empty_config } else { config };
+    let selected = parse_raw_selected_channels(config.get("selected_channels"))
+        .map_err(AnalysisError::Unavailable)?
+        .unwrap_or_default();
+    let roles = parse_config_channel_roles(config).map_err(AnalysisError::Unavailable)?;
+    if selected.is_empty() {
+        // A chart-only import can have no configured lanes at all.
+        validate_channel_roles(&selected, &roles.vibration_channels, roles.primary_vibration, None)
+    } else if selected.len() > MAX_SELECTED_CHANNELS {
+        Err("请选择 1 至 6 个不重复的输入通道")
+    } else {
+        validate_frozen_channel_roles(&selected, &roles)
+    }
+    .map_err(AnalysisError::Unavailable)?;
+    let assignments = active_assignments(request, info.channels, &selected)?;
     let plot_reduction = assignments.len().div_ceil(FULL_DETAIL_CHANNELS);
     let mut warnings = Vec::new();
     let (start_frame, end_frame) = window_frames(info, request, &mut warnings)?;
@@ -612,7 +633,7 @@ fn analyze_stream(
         let wav_channel = assignment.wav_channel();
         let mapped = assignment.config_channel();
         let original_settings = mapped.and_then(|index| configured_channel(config, index));
-        let role = mapped.map_or(ChannelRole::Sound, |index| configured_role(config, index));
+        let role = mapped.map_or(ChannelRole::Sound, |index| configured_role(&roles, index));
         let sensitivity = imported_sensitivity(calibration, request.use_calibration, mapped);
         let mut filtered_settings = original_settings.cloned();
         let mut unavailable = Vec::new();
@@ -740,6 +761,21 @@ fn analyze_stream(
         checks.extend(unavailable);
     }
     check_cancelled(is_cancelled)?;
+    let mut dashboard_channels: Vec<_> = selected.into_iter().map(|index| {
+        let column = assignments.iter().find_map(|&assignment| {
+            (assignment.config_channel() == Some(index)).then(|| assignment.wav_channel())
+        });
+        DashboardChannelMeta::configured(index, &roles, Some(column))
+    }).collect();
+    dashboard_channels.extend(assignments.iter().filter_map(|assignment| match *assignment {
+        ChannelAssignment::Chart { wav_channel } => Some(DashboardChannelMeta {
+            source_channel: wav_channel,
+            kind: "acoustic",
+            primary_vibration: false,
+            chart_channel: Some(Some(wav_channel)),
+        }),
+        _ => None,
+    }));
     Ok(ImportAnalysis {
         sample_rate: info.sample_rate,
         start_frame,
@@ -748,6 +784,7 @@ fn analyze_stream(
         dashboard_layout: crate::dashboard_layout::layout_for_presentation(
             &config["result_dashboard_layout"],
         ),
+        dashboard_channels,
         overview: Vec::new(),
         judgment: RecordJudgment::finish(checks, ai_required),
         warnings,
@@ -759,9 +796,8 @@ fn analyze_stream(
 fn active_assignments(
     request: &ImportRequest,
     channel_count: u16,
-    config: &Value,
+    selected: &[u16],
 ) -> Result<Vec<ChannelAssignment>, AnalysisError> {
-    let allowed: BTreeSet<_> = selected_channels(config).into_iter().collect();
     let mut wav_channels = BTreeSet::new();
     let mut destinations = BTreeSet::new();
     let mut active = Vec::new();
@@ -772,7 +808,7 @@ fn active_assignments(
         }
         match assignment {
             ChannelAssignment::Config { config_channel, .. } => {
-                if !allowed.contains(&config_channel) || !destinations.insert(config_channel) {
+                if !selected.contains(&config_channel) || !destinations.insert(config_channel) {
                     return Err(AnalysisError::Unavailable(
                         "配置通道映射重复或未在配置中选中",
                     ));
@@ -994,6 +1030,56 @@ mod tests {
                 },
             ],
         }
+    }
+
+    #[test]
+    fn task4_import_keeps_omitted_slots_and_routes_all_vibration_charts() {
+        let order = [7, 3, 6, 2, 1, 0];
+        let config = json!({"selected_channels":order,"vibration_channel_indices":[6,2],
+            "vibration_view_channel_index":2,"channels":order.map(|id| json!({"channel_index":id,
+                "fft_nfft":64,"stft_nfft":128,"spl_average_lower_enabled":true,"spl_average_lower_limit":0.0}))});
+        let mut request = mapping_request();
+        request.start_seconds = 0.0;
+        request.duration_seconds = 0.25;
+        request.assignments = vec![
+            ChannelAssignment::Config { wav_channel: 7, config_channel: 0 },
+            ChannelAssignment::Config { wav_channel: 6, config_channel: 6 },
+            ChannelAssignment::Config { wav_channel: 2, config_channel: 2 },
+            ChannelAssignment::Config { wav_channel: 0, config_channel: 3 },
+            ChannelAssignment::Chart { wav_channel: 4 },
+        ];
+        let wav = pcm_wav(8000, 2000, &[1500.0; 8]);
+        let analyze = |request: &ImportRequest| analyze_wav(Cursor::new(&wav), &config,
+            &json!({"In4":{"deviation_value":1.0},"In1":{"deviation_value":1.0}}), request, None, || false).unwrap();
+        let result = analyze(&request);
+        let meta = json!([
+            {"source_channel":7,"kind":"acoustic","primary_vibration":false,"chart_channel":null},
+            {"source_channel":3,"kind":"acoustic","primary_vibration":false,"chart_channel":0},
+            {"source_channel":6,"kind":"vibration","primary_vibration":false,"chart_channel":6},
+            {"source_channel":2,"kind":"vibration","primary_vibration":true,"chart_channel":2},
+            {"source_channel":1,"kind":"acoustic","primary_vibration":false,"chart_channel":null},
+            {"source_channel":0,"kind":"acoustic","primary_vibration":false,"chart_channel":7},
+            {"source_channel":4,"kind":"acoustic","primary_vibration":false,"chart_channel":4}
+        ]);
+        assert_eq!(serde_json::to_value(&result).unwrap()["dashboard_channels"], meta);
+        assert_eq!(result.judgment.checks.iter().filter_map(|check| check.source_channel).collect::<Vec<_>>(), [0,7]);
+        for lane in &result.channels {
+            if [2,6].contains(&lane.source_channel) {
+                assert_eq!(lane.role, ChannelRole::Vibration);
+                assert!(lane.vibration.as_ref().unwrap().overall_rms > 0.0);
+            }
+        }
+        request.assignments.retain(|assignment| assignment.wav_channel() != 2);
+        let omitted = serde_json::to_value(analyze(&request)).unwrap();
+        assert_eq!(omitted["dashboard_channels"][3]["primary_vibration"], true);
+        assert!(omitted["dashboard_channels"][3].get("chart_channel").unwrap().is_null());
+    }
+
+    #[test]
+    fn task4_import_scan_budget_covers_eight_wav_columns_and_six_lanes() {
+        let maximum = 384_000u128 * 3_600;
+        assert!(125_000_000u128 * 8 * 6 <= MAX_IMPORTED_LANE_SCAN_SAMPLES);
+        assert_eq!(MAX_IMPORTED_LANE_SCAN_SAMPLES / (8 * 6), maximum);
     }
 
     #[test]
@@ -1483,25 +1569,25 @@ mod tests {
 
     #[test]
     fn mapping_validation_rejects_ambiguous_destinations_and_no_active_columns() {
-        let config = json!({"selected_channels":[5]});
+        let selected = [5];
         let mut request = mapping_request();
         request.assignments.push(ChannelAssignment::Config {
             wav_channel: 3,
             config_channel: 5,
         });
-        assert!(active_assignments(&request, 4, &config).is_err());
+        assert!(active_assignments(&request, 4, &selected).is_err());
         request.assignments = vec![ChannelAssignment::Config {
             wav_channel: 0,
             config_channel: 6,
         }];
-        assert!(active_assignments(&request, 3, &config).is_err());
+        assert!(active_assignments(&request, 3, &selected).is_err());
         request.assignments = vec![ChannelAssignment::Ignore { wav_channel: 1 }];
-        assert!(active_assignments(&request, 3, &config).is_err());
+        assert!(active_assignments(&request, 3, &selected).is_err());
         request.assignments = vec![
             ChannelAssignment::Chart { wav_channel: 1 },
             ChannelAssignment::Ignore { wav_channel: 1 },
         ];
-        assert!(active_assignments(&request, 3, &config).is_err());
+        assert!(active_assignments(&request, 3, &selected).is_err());
         assert!(serde_json::from_value::<ChannelAssignment>(
             json!({"kind":"chart","wav_channel":1,"config_channel":5})
         )

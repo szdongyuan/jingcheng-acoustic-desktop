@@ -1306,23 +1306,23 @@ pub(crate) mod tests {
         connection
     }
 
-    fn record_audio_fixture(
+    fn record_audio_fixture<const N: usize, const S: usize>(
         root: &Path,
         connection: &Connection,
         selection: &RunAudioExportSelection,
         save_id: &str,
         filename: &str,
         sn: &str,
-        channel_order: [u16; 2],
-        samples: [f32; 6],
+        channel_order: [u16; N],
+        samples: [f32; S],
         with_trailer: bool,
         float: bool,
         toolchain: Option<Value>,
     ) -> DevelopArtifactIdentity {
         let RunAudioExportSelection { run_id, audio_id } = selection;
         let mut config = json!({
-            "schema":"analysis-input/v1","config":{"config_id":32,"config_name":"配置","selected_channels":channel_order},
-            "channel_mapping":{"schema":"audio-channel-map/v1","channel_order":channel_order},
+            "schema":"analysis-input/v1","config":{"config_id":32,"config_name":"配置","selected_channels":channel_order.as_slice()},
+            "channel_mapping":{"schema":"audio-channel-map/v1","channel_order":channel_order.as_slice()},
             "workorder":{"sn":sn,"model":"型号"},
             "analysis":{"window_start_seconds":0.0,"window_end_seconds":0.00004}
         });
@@ -1332,9 +1332,13 @@ pub(crate) mod tests {
             config["analysis"]["toolchain"] = toolchain;
         }
         let managed = json!({"hardware_id":"42","alias":"device"});
-        let binding = json!({"hardware_id":"42","binding_revision":"7","sample_rate_hz":48000,"channel_count":6});
+        let binding = json!({"hardware_id":"42","binding_revision":"7","sample_rate_hz":48000,
+            "channel_count":if N == 6 {8} else {6}});
         let mut calibration = json!({"hardware_id":42,"calibration_revision":1,
-            "channels":[[channel_order[0],false,1,null],[channel_order[1],true,1,94.0]]});
+            "channels":channel_order.iter().enumerate().map(|(column, &id)| {
+                let trusted = N == 6 || column != 0;
+                (id, trusted, 1, trusted.then_some(94.0))
+            }).collect::<Vec<_>>()});
         let calibration_trailer = if with_trailer {
             calibration["channel_standard_spls"] = json!([[channel_order[1], 114.0]]);
             build_capture_metadata(&channel_order, &calibration)
@@ -1352,7 +1356,7 @@ pub(crate) mod tests {
             source_generation: 42,
             wav: WavSpec {
                 sample_rate: 48_000,
-                channels: 2,
+                channels: N as u16,
                 expected_frames: 3,
             },
             source_channels: channel_order.to_vec(),
@@ -1390,9 +1394,9 @@ pub(crate) mod tests {
             )
             .unwrap();
         let size = fs::metadata(&identity.logical_wav_path).unwrap().len();
-        connection.execute("INSERT INTO audio VALUES (?1,?2,?3,'CAPTURED_AUDIO',?4,1,?5,?6,48000,2,3,1,?7,?8,?8)",
+        connection.execute("INSERT INTO audio VALUES (?1,?2,?3,'CAPTURED_AUDIO',?4,1,?5,?6,48000,?9,3,1,?7,?8,?8)",
             params![audio_id,save_id,run_id,identity.source_identity,identity.logical_wav_path.to_str().unwrap(),
-                if float { "WAV_IEEE_FLOAT" } else { "WAV_PCM" },size,FINISHED]).unwrap();
+                if float { "WAV_IEEE_FLOAT" } else { "WAV_PCM" },size,FINISHED,N]).unwrap();
         identity
     }
 
@@ -1823,6 +1827,37 @@ pub(crate) mod tests {
         )
         .is_err());
         assert!(!corrupt.exists());
+    }
+
+    #[test]
+    fn task4_split_export_writes_six_calibrated_mono_wavs_in_frozen_order() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap();
+        let path = root.join("run_v2.db");
+        let output = root.join("six.zip");
+        let connection = create_store(&path);
+        let order = [7,3,6,2,1,0];
+        let selection = RunAudioExportSelection { run_id:RUN.into(), audio_id:AUDIO.into() };
+        let identity = record_audio_fixture(&root, &connection, &selection, SAVE, "SIX.WAV", "six",
+            order, std::array::from_fn::<_,18,_>(|i| (i as f32 - 9.0) / 16.0), false, false, None);
+        let source = fs::read(&identity.logical_wav_path).unwrap();
+        let exported = export(&path, RUN, AUDIO, &output, Arc::new(AtomicBool::new(false))).unwrap();
+        assert_eq!(exported.source_channels, order);
+        let mut zip = ZipArchive::new(File::open(output).unwrap()).unwrap();
+        assert_eq!(zip.len(), 7);
+        let manifest: Value = serde_json::from_reader(zip.by_name("manifest.json").unwrap()).unwrap();
+        assert_eq!(manifest["counts"]["audio_files_emitted"], 6);
+        let slug = manifest["records"][0]["export_slug"].as_str().unwrap();
+        let dir = manifest["records"][0]["directory"].as_str().unwrap();
+        for (column, id) in order.into_iter().enumerate() {
+            let mut member = zip.by_index(column + 1).unwrap();
+            assert_eq!(member.name(), format!("{dir}/{slug}_CH{}.wav", id + 1));
+            let mut actual = Vec::new();
+            member.read_to_end(&mut actual).unwrap();
+            let expected: Vec<_> = source[44..].chunks_exact(12)
+                .flat_map(|frame| frame[column * 2..column * 2 + 2].iter().copied()).collect();
+            assert_mono_wav(&actual, &expected, id, Some(expected_calibrated_factor()), None);
+        }
     }
 
     #[test]
