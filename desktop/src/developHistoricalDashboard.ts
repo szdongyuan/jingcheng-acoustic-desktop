@@ -591,7 +591,8 @@ export function parseDevelopHistoricalDashboard(
     && (channelCount === undefined || legacyOrder.length === channelCount)
     && frozenOrder.every((id, slot) => id <= 65_535 && id === legacyOrder[slot]);
   const needsWavMapping = rawMapping != null && !legacyImport;
-  const mapping = needsWavMapping ? readImportedChannelMapping(rawMapping, typeof channelCount === 'number' ? channelCount : undefined) : null;
+  const decodedMapping = needsWavMapping ? readImportedChannelMapping(rawMapping, typeof channelCount === 'number' ? channelCount : undefined) : null;
+  const mapping = decodedMapping && [...decodedMapping.configToWav.keys()].every(target => frozenOrder.includes(target)) ? decodedMapping : null;
   const savedConfig = dictionary(review?.config_payload);
   const savedOrder = savedConfig ? selectedChannels(savedConfig) : [];
   // Older results with no mapping used the display configuration's chart IDs directly.

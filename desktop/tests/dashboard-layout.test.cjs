@@ -473,6 +473,28 @@ test('Python import archives use saved physical IDs even when their keys overlap
   assert.equal(mixedPanels[3].channelLabel, labels['9']);
 });
 
+test('historical import rejects the entire v2 map when a config assignment targets an unselected channel', async () => {
+  const { parseDevelopHistoricalDashboard } = await server.ssrLoadModule('/src/developHistoricalDashboard.ts');
+  const fixture = structuredClone(require('./fixtures/develop-historical-dashboard.json'));
+  const selection = { runId: fixture.run_id, configId: fixture.config_id, causalRevision: fixture.causal_revision,
+    manualRevision: fixture.manual_judgment_revision, successfulAttemptId: fixture.latest_successful_attempt_id };
+  fixture.ingress_kind = 'IMPORTED';
+  fixture.audio = { audio_id: 'wav', channel_count: 2, container_format: 'WAV_PCM' };
+  fixture.frozen_config = { ...fixture.frozen_config, selected_channels: [4, 7],
+    result_dashboard_layout: { version: 2, rows: 1, columns: 3, panels: [
+      panel('primary', 'spectrum', 'primary_acoustic', 0, 0), panel('first', 'spectrum', 'selected_1', 0, 1),
+      panel('second', 'vibration_spectrum', 'selected_2', 0, 2),
+    ] } };
+  fixture.frozen_channel_mapping = { schema: 'audio-import-map/v2', source_channel_count: 2, assignments: [
+    { wav_channel_index: 0, mode: 'config', channel_index: 6 }, { wav_channel_index: 1, mode: 'chart', channel_index: null },
+  ] };
+  fixture.review.config_payload = { ...fixture.frozen_config };
+  fixture.review.chart_payload = { '0': { fft: bands }, '1': { fft: bands } };
+  const { panels } = parseDevelopHistoricalDashboard(fixture, selection);
+  assert.deepEqual(panels.map(p => p.plot), [null, null, null]);
+  assert.deepEqual(panels.map(p => p.chartChannel), [null, null, null]);
+});
+
 test('layout dialog previews six-slot roles, warns for acoustic vibration binding and validates mutation readback', async () => {
   const { DashboardLayoutDialog } = await server.ssrLoadModule('/src/DashboardLayoutDialog.tsx');
   const raw = { config_id: '7', revision: 'layout-rev', uses_default: false, selected_channels: [0, 1, 2, 3],
