@@ -25,7 +25,7 @@ type ConfigRow = { config_id: number | string; config_name: string; [key: string
 type ConfigResult = { configs: ConfigRow[]; total: number; page: number; page_size: number };
 type ConfigDetail = { config: Record<string, unknown>; channels: Record<string, unknown>[]; ai_binding: Record<string, unknown> | null };
 type Status = {
-  database?: { schema?: string };
+  database?: { schema?: string; path?: string };
   recording?: { phase?: string; resources_busy?: boolean };
   capabilities?: { golden_config?: boolean; config_package_import?: boolean; config_package_golden_export?: boolean; config_package_ai?: boolean; config_input_edit?: boolean; config_output_edit?: boolean; config_scan_edit?: boolean; config_channel_metrics_edit?: boolean; config_plc_edit?: boolean; plc_limit_sync?: boolean; config_current_meter_edit?: boolean; config_ai_edit?: boolean; config_dashboard_layout_edit?: boolean; config_delete?: boolean; fault_type_config?: boolean };
 };
@@ -38,6 +38,10 @@ type Dialog = BasicDialog
 type Notice = { message: string; warnings?: string[]; checkResult?: boolean };
 type GlobalDraft = { id: string; expected: TimingSnapshot; fields: GlobalFields };
 export type ConfigLeaveGuard = RefObject<((proceed: () => void) => void) | null>;
+
+// Keep unresolved locks across tab unmounts, but not across login sessions.
+const sessionReadbacks = new WeakMap<object, Set<string>>();
+const serverReadbackSession = {};
 
 const labels: Record<string, string> = { record_duration: '录音时长', analysis_duration: '分析时长', sample_rate: '采样率', plc_id: 'PLC', input_hardware_device_id: '输入硬件 ID', created_time: '创建时间', updated_time: '更新时间', description: '描述' };
 function formatValue(value: unknown) { if (value === null || value === undefined || value === '') return '—'; if (typeof value === 'object') return JSON.stringify(value); return String(value); }
@@ -174,9 +178,14 @@ export function ConfigsPage({ status = null, role, factoryLocked = false, develo
   const [notice, setNotice] = useState<Notice | null>(null);
   const [globalDraft, setGlobalDraft] = useState<GlobalDraft | null>(null);
   const [globalError, setGlobalError] = useState('');
-  // A null entry is locked until the user requests a refresh; a number is its earliest acceptable revision.
-  const [readbacks, setReadbacks] = useState<Record<string, number | null>>({});
-  const readbackRevision = selected === null ? undefined : readbacks[selected];
+  // App already supplies a new PLC receipts map on each login; standalone pages use their renderer session.
+  const readbackSession = plcLimitReceipts ?? (typeof window === 'undefined' ? serverReadbackSession : window);
+  const readbacks = sessionReadbacks.get(readbackSession);
+  const readbackKeyFor = (id: string) => JSON.stringify([status?.database?.path ?? '', id]);
+  const readbackKey = selected === null ? null : readbackKeyFor(selected);
+  // A refresh revision is meaningful only within this mount, not after returning to the tab.
+  const [readbackRequests, setReadbackRequests] = useState<Record<string, number | null>>({});
+  const readbackRevision = readbackKey !== null && readbacks?.has(readbackKey) ? readbackRequests[readbackKey] ?? null : undefined;
   const readbackRequired = readbackRevision !== undefined;
   const [pendingNavigation, setPendingNavigation] = useState<(() => void) | null>(null);
   const [localPlcLimitReceipts] = useState(() => new Map<string, string>());
@@ -306,15 +315,16 @@ export function ConfigsPage({ status = null, role, factoryLocked = false, develo
   const readbackDetailInvalid = readbackRequired && detailReadRevision === revision && detailMatchesSelection && !globalSnapshot;
   const detailProblem = detailError || (readbackDetailInvalid ? '配置全局参数不可读取。' : '');
   useEffect(() => {
-    if (selected === null || readbackRevision == null || revision < readbackRevision || detailReadRevision !== revision
+    if (readbackKey === null || readbackRevision == null || revision < readbackRevision || detailReadRevision !== revision
       || detailProblem || !globalSnapshot || (inputAvailable && !input.fresh) || (plcAvailable && !plc.fresh)) return;
-    setReadbacks(current => {
+    readbacks?.delete(readbackKey);
+    setReadbackRequests(current => {
       const next = { ...current };
-      delete next[selected];
+      delete next[readbackKey];
       return next;
     });
     setGlobalError('');
-  }, [selected, readbackRevision, revision, detailReadRevision, detailProblem, globalSnapshot, inputAvailable, input.fresh, plcAvailable, plc.fresh]);
+  }, [readbacks, readbackKey, readbackRevision, revision, detailReadRevision, detailProblem, globalSnapshot, inputAvailable, input.fresh, plcAvailable, plc.fresh]);
   const globalDirty = timingDirty || input.dirty || plc.dirty;
   const inputChange = input.dirty && input.ready && prepareConfigInputEdit(input.ready.snapshot, input.ready.draft, true);
   const plcChange = plc.dirty && plc.ready && canBindPlc(plc.ready.snapshot, plc.ready.draft)
@@ -343,13 +353,21 @@ export function ConfigsPage({ status = null, role, factoryLocked = false, develo
     setGlobalError('');
   }
 
+  function requireReadback(configId: string, requestedRevision: number | null = null) {
+    const key = readbackKeyFor(configId);
+    const locked = sessionReadbacks.get(readbackSession) ?? new Set<string>();
+    locked.add(key);
+    sessionReadbacks.set(readbackSession, locked);
+    setReadbackRequests(current => ({ ...current, [key]: requestedRevision }));
+  }
+
   function readGlobal() {
     if (inFlight.current || selected === null) return;
     const nextRevision = revision + 1;
     discardGlobal();
     input.syncSaved();
     plc.syncSaved();
-    setReadbacks(current => ({ ...current, [selected]: nextRevision }));
+    requireReadback(selected, nextRevision);
     setRevision(nextRevision);
   }
 
@@ -386,7 +404,7 @@ export function ConfigsPage({ status = null, role, factoryLocked = false, develo
       if (attempt !== lifetime.current) return;
       if (!saved.ok) {
         if (saved.error.code === 'STALE_CONFIG' || saved.error.code === 'COMMIT_UNCERTAIN' || saved.error.requestMayHaveBeenSent) {
-          setReadbacks(current => ({ ...current, [selected]: null }));
+          requireReadback(selected);
         }
         setGlobalError(saved.error.message);
         return;
@@ -394,7 +412,7 @@ export function ConfigsPage({ status = null, role, factoryLocked = false, develo
       const reply = dictionary(saved.value);
       if (reply?.config_id_exact !== selected || typeof reply.changed !== 'boolean'
         || !Array.isArray(reply.warnings) || !reply.warnings.every(warning => typeof warning === 'string')) {
-        setReadbacks(current => ({ ...current, [selected]: null }));
+        requireReadback(selected);
         setGlobalError('配置保存回执待核对，请重新读取。');
         return;
       }
@@ -435,7 +453,7 @@ export function ConfigsPage({ status = null, role, factoryLocked = false, develo
       if (attempt !== lifetime.current) return false;
       if (!saved.ok) {
         if (saved.error.code === 'STALE_CONFIG' || saved.error.code === 'COMMIT_UNCERTAIN' || saved.error.requestMayHaveBeenSent) {
-          setReadbacks(current => ({ ...current, [selected]: null }));
+          requireReadback(selected);
         }
         setGlobalError(saved.error.message);
         return false;
@@ -443,7 +461,7 @@ export function ConfigsPage({ status = null, role, factoryLocked = false, develo
       const reply = dictionary(saved.value);
       if (reply?.config_id_exact !== selected || typeof reply.changed !== 'boolean'
         || !Array.isArray(reply.warnings) || !reply.warnings.every(warning => typeof warning === 'string')) {
-        setReadbacks(current => ({ ...current, [selected]: null }));
+        requireReadback(selected);
         setGlobalError('配置保存回执待核对，请重新读取。');
         return false;
       }
@@ -946,7 +964,7 @@ export function ConfigsPage({ status = null, role, factoryLocked = false, develo
     {dialog?.kind === 'golden' && <GoldenSampleDialog key={`${dialog.id}:${dialog.initialChannel ?? 'default'}`} configId={dialog.id} canEdit={canEditGolden}
       initialChannel={dialog.initialChannel} onClose={checkResult => closeGolden(false, checkResult)} onSaved={() => closeGolden(true)} />}
     {dialog?.kind === 'package-import' && <ConfigPackageImportDialog canEdit={canImport} aiPackageAvailable={aiPackageAvailable}
-      isOverwriteBlocked={id => Object.hasOwn(readbacks, id)} onClose={closeImport} onImported={onImported} />}
+      isOverwriteBlocked={id => readbacks?.has(readbackKeyFor(id)) === true} onClose={closeImport} onImported={onImported} />}
     {dialog?.kind === 'input' && <ConfigInputDialog key={dialog.id} configId={dialog.id} canEdit={canEditInput} develop={status?.database?.schema === 'develop'}
       onClose={closeInput} onSaved={onInputSaved} />}
     {dialog?.kind === 'output' && <ConfigOutputDialog key={dialog.id} configId={dialog.id} canEdit={canEditOutput}

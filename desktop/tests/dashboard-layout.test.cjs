@@ -380,6 +380,32 @@ test('develop historical import resolves exact physical slots and reads the matc
   });
 });
 
+test('legacy v1 imported history renders saved physical charts in frozen order, unlike an invalid v2 map', async () => {
+  const { parseDevelopHistoricalDashboard } = await server.ssrLoadModule('/src/developHistoricalDashboard.ts');
+  const fixture = structuredClone(require('./fixtures/develop-historical-dashboard.json'));
+  const selection = { runId: fixture.run_id, configId: fixture.config_id, causalRevision: fixture.causal_revision,
+    manualRevision: fixture.manual_judgment_revision, successfulAttemptId: fixture.latest_successful_attempt_id };
+  fixture.ingress_kind = 'IMPORTED';
+  fixture.audio = { audio_id: 'wav', channel_count: 2, container_format: 'WAV_PCM' };
+  fixture.frozen_config = { ...fixture.frozen_config, selected_channels: [7, 2], vibration_view_channel_index: 2,
+    result_dashboard_layout: { version: 2, rows: 1, columns: 2, panels: [
+      panel('first', 'spectrum', 'selected_1', 0, 0), panel('second', 'vibration_spectrum', 'selected_2', 0, 1),
+    ] } };
+  fixture.frozen_channel_mapping = { schema: 'audio-channel-map/v1', channel_order: [7, 2] };
+  fixture.review.config_payload = { ...fixture.frozen_config, selected_channels: [2, 7] };
+  fixture.review.review = { import: { display_channel_labels: { '7': '声学传感器 · CH8', '2': '振动传感器 · CH3' } } };
+  fixture.review.chart_payload = { '7': { fft: { ...bands, levels_db: [-71, -72] } }, '2': { fft: { ...bands, levels_db: [21, 22] } } };
+  const restored = parseDevelopHistoricalDashboard(fixture, selection).panels;
+  assert.deepEqual(restored.map(p => p.channel), [7, 2]);
+  assert.deepEqual(restored.map(p => p.channelLabel), ['声学传感器 · CH8', '振动传感器 · CH3']);
+  assert.deepEqual(restored.map(p => p.plot?.props.series[0].values), [[-71, -72], [21, 22]]);
+  assert.deepEqual(restored.map(p => p.chartChannel), [null, null], 'v1 imports only replay saved plots, without v2-only HD requests');
+  for (const invalid of [{ schema: 'audio-import-map/v2', channel_order: [7, 2] },
+    { schema: 'audio-channel-map/v1', channel_order: [2, 7] }]) {
+    assert.ok(parseDevelopHistoricalDashboard({ ...fixture, frozen_channel_mapping: invalid }, selection).panels.every(p => p.plot === null));
+  }
+});
+
 test('Python import archives use saved physical IDs even when their keys overlap WAV columns', async () => {
   const { parseDevelopHistoricalDashboard } = await server.ssrLoadModule('/src/developHistoricalDashboard.ts');
   const fixture = structuredClone(require('./fixtures/develop-historical-dashboard.json'));
@@ -432,6 +458,19 @@ test('Python import archives use saved physical IDs even when their keys overlap
   assert.deepEqual(plots(parse(chartOnly)), [undefined, undefined, undefined, [9, -9]]);
   assert.equal(parse(chartOnly)[3].chartChannel, 3);
   assert.equal(parse(chartOnly)[3].channelLabel, labels['9']);
+
+  const mixed = structuredClone(fixture);
+  mixed.frozen_config.vibration_view_channel_index = 2;
+  mixed.frozen_config.result_dashboard_layout.panels[1].type = 'vibration_spectrum';
+  mixed.frozen_channel_mapping.assignments = fixture.frozen_channel_mapping.assignments.slice(1);
+  mixed.review.config_payload = { ...mixed.frozen_config, selected_channels: [9, 2] };
+  mixed.review.review.import.display_channel_labels = { '2': labels['2'], '9': labels['9'] };
+  mixed.review.chart_payload = { '2': fixture.review.chart_payload['2'], '9': fixture.review.chart_payload['9'] };
+  const mixedPanels = parse(mixed);
+  assert.deepEqual(plots(mixedPanels), [undefined, [2, -2], undefined, [9, -9]],
+    'mapped vibration does not stop the chart-only acoustic fallback or fill a fixed slot');
+  assert.deepEqual(mixedPanels.map(p => p.chartChannel), [null, 7, null, 3]);
+  assert.equal(mixedPanels[3].channelLabel, labels['9']);
 });
 
 test('layout dialog previews six-slot roles, warns for acoustic vibration binding and validates mutation readback', async () => {

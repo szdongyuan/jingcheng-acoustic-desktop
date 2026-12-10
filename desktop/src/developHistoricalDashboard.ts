@@ -582,14 +582,20 @@ export function parseDevelopHistoricalDashboard(
   const imported = data.ingress_kind === 'IMPORTED';
   const importDetails = imported ? dictionary(dictionary(review?.review)?.import) : null;
   const rawMapping = imported ? data.frozen_channel_mapping ?? importDetails?.channel_mapping : null;
-  const hasMapping = rawMapping != null;
+  const mappingRecord = dictionary(rawMapping);
   const channelCount = dictionary(data.audio)?.channel_count;
-  const mapping = readImportedChannelMapping(rawMapping, typeof channelCount === 'number' ? channelCount : undefined);
   const frozenOrder = selectedChannels(frozen);
+  const legacyOrder = mappingRecord?.channel_order;
+  const legacyImport = mappingRecord?.schema === 'audio-channel-map/v1' && Array.isArray(legacyOrder)
+    && legacyOrder.length > 0 && legacyOrder.length === frozenOrder.length
+    && (channelCount === undefined || legacyOrder.length === channelCount)
+    && frozenOrder.every((id, slot) => id <= 65_535 && id === legacyOrder[slot]);
+  const needsWavMapping = rawMapping != null && !legacyImport;
+  const mapping = needsWavMapping ? readImportedChannelMapping(rawMapping, typeof channelCount === 'number' ? channelCount : undefined) : null;
   const savedConfig = dictionary(review?.config_payload);
   const savedOrder = savedConfig ? selectedChannels(savedConfig) : [];
   // Older results with no mapping used the display configuration's chart IDs directly.
-  const legacyDisplay = imported && !hasMapping ? savedConfig : null;
+  const legacyDisplay = imported && rawMapping == null ? savedConfig : null;
   const displayConfig = legacyDisplay ?? frozen;
   const channels = legacyDisplay ? [...new Set([...frozenOrder.filter(channel => savedOrder.includes(channel)), ...savedOrder])] : frozenOrder;
   const primary = displayConfig.vibration_view_channel_index;
@@ -601,9 +607,9 @@ export function parseDevelopHistoricalDashboard(
     // Keep invalid legacy lane IDs visible so the chart can report its own scoped error.
     source_channel, kind: vibration.includes(source_channel) || (explicitRoles == null && source_channel === primary) ? 'vibration' : 'acoustic',
     primary_vibration: source_channel === primary,
-    ...(hasMapping && { chart_channel: mapping?.configToWav.get(source_channel) ?? null }),
+    ...(needsWavMapping && { chart_channel: mapping?.configToWav.get(source_channel) ?? null }),
   }));
-  const rawLayout = displayConfig.result_dashboard_layout ?? null;
+  const rawLayout = displayConfig.result_dashboard_layout ?? (legacyImport ? savedConfig?.result_dashboard_layout : null) ?? null;
   const layout = parseDevelopDashboardLayout(rawLayout, channels.length) ?? parseDashboardLayout(rawLayout, channels.length);
   const labels = dictionary(importDetails?.display_channel_labels);
   const charts = data.charts_state === 'saved' ? dictionary(review?.chart_payload) : null;
@@ -622,10 +628,10 @@ export function parseDevelopHistoricalDashboard(
   const usesLegacyKeys = !!mapping && (savedOrder.some(id => text(labels?.[String(id)]) !== null)
     || (shapedOrder && chartKeys.every(key => savedIds.has(key)) && chartKeys.some(key => !wavIds.has(key))));
   const savedLaneKey = (lane: DashboardPhysicalChannel) => usesLegacyKeys ? lane.source_channel : lane.chart_channel ?? lane.source_channel;
-  const chartOnlyColumn = mapping?.configToWav.size === 0 ? mapping.chartChannel : undefined;
+  const chartOnlyColumn = mapping?.chartChannel;
   const chartOnlyKey = usesLegacyKeys && chartOnlyColumn !== undefined
     ? (shapedOrder ? savedOrder[activeColumns.indexOf(chartOnlyColumn)] : undefined) : chartOnlyColumn;
-  const channelSettingsConfig = usesLegacyKeys ? savedConfig ?? displayConfig : displayConfig;
+  const channelSettingsConfig = usesLegacyKeys || legacyImport ? savedConfig ?? displayConfig : displayConfig;
   const analysisWindow = timeWindow(review?.analysis_window);
   const summary = dictionary(review?.summary_payload);
   const steadySegment = parseSteadySegment(summary?.steady_segment);
@@ -638,9 +644,9 @@ export function parseDevelopHistoricalDashboard(
   const panels: HistoricalDashboardPanel[] = (layout?.panels ?? []).map(panel => {
     const title = dashboardPanelTitles[panel.type];
     const physicalLane = resolveDashboardLane(panel, physical);
-    const chartOnly = panel.channel === 'primary_acoustic';
-    const chartChannel = physicalLane?.chart_channel ?? physicalLane?.source_channel ?? (chartOnly ? chartOnlyColumn : undefined);
-    const savedKey = physicalLane ? savedLaneKey(physicalLane) : chartOnly ? chartOnlyKey : undefined;
+    const allowChartOnly = panel.channel === 'primary_acoustic';
+    const chartChannel = physicalLane?.chart_channel ?? physicalLane?.source_channel ?? (allowChartOnly ? chartOnlyColumn : undefined);
+    const savedKey = physicalLane ? savedLaneKey(physicalLane) : allowChartOnly ? chartOnlyKey : undefined;
     const channel = physicalLane?.source_channel ?? savedKey ?? chartChannel ?? null;
     const channelCharts = savedKey === undefined ? null : dictionary(charts?.[String(savedKey)]);
     const physicalLabel = physicalLane ? `CH${physicalLane.source_channel + 1}` : null;
@@ -656,12 +662,14 @@ export function parseDevelopHistoricalDashboard(
     });
     const savedLabel = savedKey === undefined ? null : text(labels?.[String(savedKey)]);
     const channelLabel = savedLabel ?? (chartChannel === undefined ? null
-      : hasMapping ? `${physicalLabel ?? '仅图表'} / WAV ${chartChannel + 1}` : `通道 ${chartChannel + 1}`);
+      : needsWavMapping ? `${physicalLabel ?? '仅图表'} / WAV ${chartChannel + 1}` : `通道 ${chartChannel + 1}`);
     if (plot) plot.props.viewportKey = [expected.runId, expected.successfulAttemptId, panel.id, channel].join('/');
     const metricPills = (panel.type === 'spl' || panel.type === 'loudness') && lane !== null
       ? acousticMetricPills(panel.type, dictionary(channelCharts?.[panel.type]), lane, summary, steadySegment, steadySegmentFailures)
       : panelMetricPills(panel, channelCharts);
-    return { panel, title, channel, chartChannel: chartChannel ?? null, channelLabel, plot, ...stftOptions, ...(metricPills.length && { metricPills }) };
+    // The imported HD endpoint accepts v2 mappings only. V1 can always replay its saved charts.
+    return { panel, title, channel, chartChannel: legacyImport ? null : chartChannel ?? null,
+      channelLabel, plot, ...stftOptions, ...(metricPills.length && { metricPills }) };
   });
   return {
     runId: expected.runId, configId: expected.configId, causalRevision: expected.causalRevision,

@@ -3993,6 +3993,73 @@ test('develop readback keeps same-config edits and sub-dialog writes locked thro
   });
 });
 
+test('readback lock survives leaving and remounting the Config page within the same session', async () => {
+  const fixture = developConfigEditorFixture(() => ({ ok: false,
+    error: { code: 'COMMIT_UNCERTAIN', message: '配置写入待核对', requestMayHaveBeenSent: true } }));
+  const deletionCalls = [];
+  const packageWrites = [];
+  let failDetail = false;
+  let plcRead = null;
+  const bridge = async (method, params) => {
+    if (method === 'config.get' && failDetail) throw new Error('配置详情临时不可读');
+    return fixture.backend(method, params);
+  };
+  Object.assign(bridge, fixture.backend, {
+    invokePlcSettings: (...args) => plcRead ? plcRead.promise : fixture.backend.invokePlcSettings(...args),
+    invokeConfigDeletion: (method, params) => { deletionCalls.push([method, params]); return { ok: false, error: { code: 'TEST', message: 'test' } }; },
+    invokeConfigPackage: (method, params) => {
+      if (method === 'config.package_pick_import') return goldenSuccess({ canceled: false, package: packagePreview({ config_id: fixture.id }) });
+      if (method === 'config.package_release') return goldenSuccess({ released: true });
+      packageWrites.push([method, params]);
+      return { ok: false, error: { code: 'TEST', message: 'test' } };
+    },
+  });
+  const view = React.cloneElement(fixture.page(), { plcLimitReceipts: new Map(), status: { ...fixture.page().props.status,
+    capabilities: { ...fixture.page().props.status.capabilities, config_delete: true, config_package_import: true } } });
+  await withMountedPage(view, bridge, async (document, window, root) => {
+    const button = label => goldenButton(document, label);
+    const remove = () => document.querySelector('[data-testid="config-delete-open"]');
+    const render = page => React.act(async () => root.render(page));
+    const remount = async page => { await render(null); await render(page); };
+    await inputClick(orderAction(document, 3, '下移'));
+    await inputClick(button('保存配置'));
+    assert.match(document.body.textContent, /配置写入待核对/);
+    failDetail = true;
+    await inputClick(button('重新读取配置'));
+    assert.match(document.body.textContent, /配置详情临时不可读/);
+
+    failDetail = false;
+    await remount(view);
+    assert.equal(remove().disabled, true, 'ordinary mount reads do not clear a failed readback');
+    assert.equal(channelBox(document, 1).disabled, true);
+    await inputClick(remove());
+    await inputClick(button('导入'));
+    await inputClick(button('选择 .dy 文件'));
+    assert.equal(inputControl(packageDialog(document), '覆盖已有配置').disabled, true);
+    await React.act(async () => packageDialog(document).querySelector('form').dispatchEvent(new window.Event('submit', { bubbles: true, cancelable: true })));
+    await inputClick(button('取消'));
+
+    await remount(React.cloneElement(view, { plcLimitReceipts: new Map() }));
+    assert.equal(remove().disabled, false, 'a new authenticated session has independent locks');
+    await remount(view);
+    assert.equal(remove().disabled, true);
+    plcRead = Promise.withResolvers();
+    await inputClick(button('重新读取配置'));
+    assert.equal(remove().disabled, true, 'config and input readback are insufficient without PLC confirmation');
+    await React.act(async () => plcRead.resolve(goldenSuccess(fixture.plc)));
+    assert.equal(remove().disabled, false);
+    assert.equal(channelBox(document, 1).disabled, false);
+    await remount(view);
+    assert.equal(remove().disabled, false, 'confirmed revision clears the session lock');
+    await inputClick(button('导入'));
+    await inputClick(button('选择 .dy 文件'));
+    assert.equal(inputControl(packageDialog(document), '覆盖已有配置').disabled, false);
+    assert.deepEqual(deletionCalls, []);
+    assert.deepEqual(packageWrites, []);
+    assert.equal(fixture.calls.filter(([method]) => method === 'config.update_develop_global').length, 1);
+  });
+});
+
 test('package import preview blocks overwriting only the config locked after failed readback', async () => {
   const fixture = developConfigEditorFixture(() => ({ ok: false,
     error: { code: 'STALE_CONFIG', message: '配置已变化', requestMayHaveBeenSent: false } }));
