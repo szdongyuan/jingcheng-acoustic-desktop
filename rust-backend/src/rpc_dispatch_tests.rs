@@ -989,6 +989,7 @@ fn serve_card(
                     ("MachineId", _) => machine_id.to_owned(),
                     ("Model", _) => "VE3668N".into(),
                     ("DeviceStatus", _) => "Available".into(),
+                    ("InputType", Some(_)) => "IEPE".into(),
                     ("InputRange", Some((current_range, _))) => {
                         thread::sleep(geometry_delay); // The loopback has only voltage0.
                         current_range.clone()
@@ -1101,6 +1102,299 @@ fn fault_once(path: &Path, stage: &'static str) {
         stage,
         Box::new(|| Err(io::Error::from(io::ErrorKind::PermissionDenied))),
     );
+}
+
+fn dyblue_input_type_fixture(fixture: &Fixture) -> (Value, Value) {
+    let conn = Connection::open(&fixture.db_path).unwrap();
+    let calibration = r#"{"version":2,"channels":[{"channel_index":0,"trusted":true,"channel_calibration_revision":3,"correction_db":120.0}]}"#;
+    conn.execute("INSERT INTO managed_audio_input_table VALUES (1,'Input',4,NULL,'Card','dyblue',48000,1,3,?1,'now','now')", [calibration]).unwrap();
+    let mut rows = workbench(&json!({"hardware_id":"1"}), &[10.0, 10.0, 10.0]);
+    rows["rows"][1]["input_type"] = Value::Null;
+    rows["rows"][2]["input_type"] = json!("IEPE");
+    std::fs::write(fixture.data_dir.join("develop_channel_workbench.json"), rows.to_string()).unwrap();
+    std::fs::write(fixture.data_dir.join(RANGE_FILE), json!({"version":1,"assets":{"1":{"channels":[{
+        "channel_index":0,"full_scale_v_peak":10.0,"trusted":true,"correction_db":120.0,
+        "calibration_version":2,"channel_calibration_revision":3,"pending_update":null
+    }]}}}).to_string()).unwrap();
+    let request = json!({"hardware_id":"1","expected_hardware_revision":"4",
+        "expected_calibration_revision":"3","channel_index":0,"range_only":true});
+    (rows, request)
+}
+
+#[test]
+fn dyblue_input_type_object_is_invalid_in_calibration_rpc() {
+    let fixture = Fixture::new(true);
+    let (_, mut request) = dyblue_input_type_fixture(&fixture);
+    let mut rpc = fixture.rpc();
+    let paths = [RANGE_FILE, "develop_channel_workbench.json"].map(|file| fixture.data_dir.join(file));
+    let before = paths.each_ref().map(|path| std::fs::read(path).unwrap());
+    request["dyblue_input_type"] = json!({"SingleEnded":null});
+    rpc.error("devices.save_managed_calibration", request, "INVALID_ARGUMENT");
+    assert_eq!(paths.each_ref().map(|path| std::fs::read(path).unwrap()), before);
+}
+
+#[test]
+fn dyblue_input_type_object_is_invalid_in_workbench_rpc_and_disk() {
+    let fixture = Fixture::new(true);
+    let (mut candidate, _) = dyblue_input_type_fixture(&fixture);
+    let mut rpc = fixture.rpc();
+    let path = fixture.data_dir.join("develop_channel_workbench.json");
+    let before = std::fs::read(&path).unwrap();
+    candidate["rows"][0]["input_type"] = json!({"SingleEnded":null});
+    rpc.error("devices.channel_workbench_save", candidate.clone(), "INVALID_ARGUMENT");
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    std::fs::write(&path, candidate.to_string()).unwrap();
+    rpc.error("devices.channel_workbench_get", json!({}), "INVALID_ARGUMENT");
+}
+
+#[test]
+fn dyblue_input_type_object_is_invalid_in_range_sidecar() {
+    let fixture = Fixture::new(true);
+    dyblue_input_type_fixture(&fixture);
+    let mut rpc = fixture.rpc();
+    let path = fixture.data_dir.join(RANGE_FILE);
+    let mut doc = range_doc(&fixture);
+    doc["assets"]["1"]["channels"][0]["input_type"] = json!({"SingleEnded":null});
+    let malformed = serde_json::to_vec(&doc).unwrap();
+    std::fs::write(&path, &malformed).unwrap();
+    rpc.error("devices.managed_inputs", json!({}), "DYBLUE_RANGE_MISMATCH");
+    assert_eq!(std::fs::read(&path).unwrap(), malformed);
+}
+
+#[test]
+fn dyblue_input_type_legacy_defaults_and_workbench_conflicts() {
+    use jingchen_backend::dyblue_protocol::DyblueInputType;
+    let fixture = Fixture::new(true);
+    let (legacy, mut request) = dyblue_input_type_fixture(&fixture);
+    let mut rpc = fixture.rpc();
+    let get = |rpc: &mut RpcHarness| rpc.ok("devices.managed_inputs", json!({}))["inputs"][0].clone();
+    let assert_mode = |rpc: &mut RpcHarness, mode| {
+        let asset = get(rpc);
+        assert_eq!(asset["channel_ranges"], asset["dyblue_channel_ranges"]);
+        let channel = &asset["channel_ranges"][0];
+        assert_eq!(channel["input_type"], mode);
+        assert!(channel.get("workbench_conflict").is_none(), "{channel}");
+    };
+    assert_mode(&mut rpc, "IEPE");
+    assert_eq!(rpc.ok("devices.channel_workbench_get", json!({})), legacy);
+    rpc.ok("devices.channel_workbench_save", legacy.clone());
+
+    let resolve = || {
+        let conn = Connection::open(&fixture.db_path).unwrap();
+        let assets = crate::develop_managed_inputs::read_inventory(&conn).unwrap();
+        let files = develop_channel_workbench::lock(&fixture.data_dir).unwrap();
+        files.reconcile(&assets).unwrap().resolve_channel_input_types(&assets[0])
+    };
+    assert_eq!(resolve().unwrap(), Some(vec![DyblueInputType::Iepe]));
+    let before = range_doc(&fixture);
+    for bad in [json!("Current"), json!("iepe"), json!(" IEPE "), json!(9), json!({})] {
+        request["dyblue_input_type"] = bad.clone();
+        rpc.error("devices.save_managed_calibration", request.clone(), "INVALID_ARGUMENT");
+        let mut candidate = legacy.clone();
+        candidate["rows"][0]["input_type"] = bad;
+        rpc.error("devices.channel_workbench_save", candidate, "INVALID_ARGUMENT");
+    }
+    request["dyblue_input_type"] = Value::Null;
+    rpc.error("devices.save_managed_calibration", request.clone(), "INVALID_ARGUMENT");
+    let mut conflict = legacy.clone();
+    conflict["rows"][0]["input_type"] = json!("Differential");
+    rpc.error("devices.channel_workbench_save", conflict, "WORKBENCH_RANGE_CONFLICT");
+    assert_eq!(range_doc(&fixture), before);
+    assert_eq!(rpc.ok("devices.channel_workbench_get", json!({})), legacy);
+
+    request["dyblue_input_type"] = json!("SingleEnded");
+    rpc.ok("devices.save_managed_calibration", request);
+    assert_mode(&mut rpc, "SingleEnded");
+    let updated = rpc.ok("devices.channel_workbench_get", json!({}));
+    for mode in [None, Some(Value::Null), Some(json!("IEPE")), Some(json!("Differential"))] {
+        let mut candidate = updated.clone();
+        match mode {
+            Some(value) => candidate["rows"][0]["input_type"] = value,
+            None => { candidate["rows"][0].as_object_mut().unwrap().remove("input_type"); }
+        }
+        rpc.error("devices.channel_workbench_save", candidate, "WORKBENCH_RANGE_CONFLICT");
+    }
+    // Simulate an out-of-band edit to the persisted workbench.
+    let mut broken = updated;
+    broken["rows"][0]["input_type"] = Value::Null;
+    std::fs::write(fixture.data_dir.join("develop_channel_workbench.json"), broken.to_string()).unwrap();
+    assert_eq!(get(&mut rpc)["channel_ranges"][0]["workbench_conflict"], true);
+    assert_eq!(resolve().unwrap_err().0, "WORKBENCH_RANGE_CONFLICT");
+    let before = range_doc(&fixture);
+    let before_asset = get(&mut rpc);
+    for range_only in [true, false] {
+        rpc.error("devices.save_managed_calibration", json!({"hardware_id":"1",
+            "expected_hardware_revision":"4","expected_calibration_revision":"3","channel_index":0,
+            "range_only":range_only,"correction_db":125.0,"dyblue_input_type":"Differential"}),
+            "WORKBENCH_RANGE_CONFLICT");
+    }
+    assert_eq!(range_doc(&fixture), before);
+    assert_eq!(get(&mut rpc), before_asset);
+}
+
+#[test]
+fn dyblue_input_type_only_and_with_range_replay_without_recalibration() {
+    for range in [None, Some(2.5)] {
+        for fault in [None, Some("workbench_repair"), Some("range_clear")] {
+            let fixture = Fixture::new(true);
+            let (before_rows, mut request) = dyblue_input_type_fixture(&fixture);
+            let mut rpc = fixture.rpc();
+            let get = |rpc: &mut RpcHarness| rpc.ok("devices.managed_inputs", json!({}))["inputs"][0].clone();
+            let before = get(&mut rpc);
+            request["dyblue_input_type"] = json!("SingleEnded");
+            if let Some(range) = range {
+                request["full_scale_v_peak"] = json!(range);
+            }
+            let target = range.unwrap_or(10.0);
+            let mut expected = before_rows.clone();
+            for row in expected["rows"].as_array_mut().unwrap() {
+                row["full_scale_v_peak"] = json!(target);
+                row["input_type"] = json!("SingleEnded");
+            }
+            let channel = || range_doc(&fixture)["assets"]["1"]["channels"][0].clone();
+            let asset = if let Some(fault) = fault {
+                fault_once(&fixture.data_dir, fault);
+                rpc.error("devices.save_managed_calibration", request, "STORAGE_ERROR");
+                assert_eq!(channel()["input_type"], "SingleEnded");
+                assert_eq!(channel()["pending_update"]["expected_source_input_type"], "IEPE");
+                assert_eq!(channel()["pending_update"]["input_type"], "SingleEnded");
+                assert_eq!(rpc.ok("devices.channel_workbench_get", json!({})),
+                    if fault == "workbench_repair" { before_rows } else { expected.clone() });
+                get(&mut rpc)
+            } else {
+                rpc.ok("devices.save_managed_calibration", request)["managed_input"].clone()
+            };
+            assert_eq!(rpc.ok("devices.channel_workbench_get", json!({})), expected);
+            let active = channel();
+            assert!(active["pending_update"].is_null());
+            assert_eq!(active["input_type"], "SingleEnded");
+            assert_eq!(active["full_scale_v_peak"], target);
+            assert_eq!(active["channel_calibration_revision"], 3);
+            assert_eq!(asset["channel_ranges"], asset["dyblue_channel_ranges"]);
+            assert_eq!(asset["channel_ranges"][0]["input_type"], "SingleEnded");
+            assert_eq!(asset["channel_ranges"][0]["full_scale_v_peak"], target);
+            assert!(asset["channel_ranges"][0].get("workbench_conflict").is_none());
+            for field in ["calibration", "hardware_revision", "calibration_revision", "calibration_sha256"] {
+                assert_eq!(asset[field], before[field], "{field}: {fault:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn dyblue_input_type_survives_legacy_pending_update_and_null_rpc_mode() {
+    let fixture = Fixture::new(true);
+    let (mut rows, mut request) = dyblue_input_type_fixture(&fixture);
+    let mut sidecar = range_doc(&fixture);
+    let channel = &mut sidecar["assets"]["1"]["channels"][0];
+    channel["input_type"] = json!("SingleEnded");
+    channel["pending_update"] = json!({"full_scale_v_peak":2.5,"expected_source_range_v":10.0,
+        "expected_source_revision":3,"expected_target_revision":3,"source_calibration_version":2,
+        "target_calibration_version":2,"expected_trusted":true,"expected_correction_db":120.0});
+    std::fs::write(fixture.data_dir.join(RANGE_FILE), sidecar.to_string()).unwrap();
+    for row in rows["rows"].as_array_mut().unwrap() {
+        row["input_type"] = json!("SingleEnded");
+    }
+    std::fs::write(fixture.data_dir.join("develop_channel_workbench.json"), rows.to_string()).unwrap();
+    let mut rpc = fixture.rpc();
+    for range in [2.5, 5.0] {
+        let asset = if range == 2.5 {
+            rpc.ok("devices.managed_inputs", json!({}))["inputs"][0].clone()
+        } else {
+            request["full_scale_v_peak"] = json!(range);
+            request["dyblue_input_type"] = Value::Null;
+            rpc.ok("devices.save_managed_calibration", request.clone())["managed_input"].clone()
+        };
+        let active = range_doc(&fixture)["assets"]["1"]["channels"][0].clone();
+        assert_eq!(active["input_type"], "SingleEnded");
+        assert_eq!(active["full_scale_v_peak"], range);
+        assert!(active["pending_update"].is_null());
+        assert_eq!(asset["channel_ranges"][0]["input_type"], "SingleEnded");
+        for row in rows["rows"].as_array_mut().unwrap() {
+            row["full_scale_v_peak"] = json!(range);
+        }
+        assert_eq!(rpc.ok("devices.channel_workbench_get", json!({})), rows);
+    }
+}
+
+#[test]
+fn dyblue_input_type_replay_validates_persisted_mode_snapshots() {
+    let fixture = Fixture::new(true);
+    dyblue_input_type_fixture(&fixture);
+    let mut rpc = fixture.rpc();
+    let mut sidecar = range_doc(&fixture);
+    sidecar["assets"]["1"]["channels"][0]["pending_update"] = json!({
+        "full_scale_v_peak":10.0,"expected_source_range_v":10.0,
+        "expected_source_revision":3,"expected_target_revision":3,"source_calibration_version":2,
+        "target_calibration_version":2,"expected_trusted":true,"expected_correction_db":120.0,
+        "input_type":"SingleEnded","expected_source_input_type":"IEPE"
+    });
+    let path = fixture.data_dir.join(RANGE_FILE);
+    for bad in ["Current", "Differential"] {
+        sidecar["assets"]["1"]["channels"][0]["input_type"] = json!(bad);
+        let bytes = serde_json::to_vec(&sidecar).unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+        rpc.error("devices.managed_inputs", json!({}), "DYBLUE_RANGE_MISMATCH");
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    }
+    // Derive an omitted source mode from the active channel before promotion.
+    // It must remain available if the workbench write fails after promotion.
+    let channel = &mut sidecar["assets"]["1"]["channels"][0];
+    channel.as_object_mut().unwrap().remove("input_type");
+    channel["pending_update"].as_object_mut().unwrap().remove("expected_source_input_type");
+    std::fs::write(&path, sidecar.to_string()).unwrap();
+    fault_once(&fixture.data_dir, "workbench_repair");
+    rpc.error("devices.managed_inputs", json!({}), "STORAGE_ERROR");
+    rpc.ok("devices.managed_inputs", json!({}));
+    let workbench = rpc.ok("devices.channel_workbench_get", json!({}));
+    for row in workbench["rows"].as_array().unwrap() {
+        assert_eq!(row["input_type"], "SingleEnded");
+    }
+    assert!(range_doc(&fixture)["assets"]["1"]["channels"][0]["pending_update"].is_null());
+}
+
+#[test]
+fn dyblue_input_type_combined_calibration_repairs_workbench_before_reply() {
+    for fault in [None, Some("workbench_repair"), Some("range_clear")] {
+        let fixture = Fixture::new(true);
+        let (mut expected, mut request) = dyblue_input_type_fixture(&fixture);
+        let mut rpc = fixture.rpc();
+        request["range_only"] = json!(false);
+        request["correction_db"] = json!(125.0);
+        request["dyblue_input_type"] = json!("SingleEnded");
+        let asset = if let Some(fault) = fault {
+            fault_once(&fixture.data_dir, fault);
+            rpc.error("devices.save_managed_calibration", request, "MANAGED_INPUT_COMMIT_UNCERTAIN");
+            rpc.ok("devices.managed_inputs", json!({}))["inputs"][0].clone()
+        } else {
+            // Read the workbench immediately, without an inventory-triggered replay.
+            rpc.ok("devices.save_managed_calibration", request)["managed_input"].clone()
+        };
+        for row in expected["rows"].as_array_mut().unwrap() {
+            row["input_type"] = json!("SingleEnded");
+        }
+        assert_eq!(rpc.ok("devices.channel_workbench_get", json!({})), expected);
+        assert_eq!(asset["calibration"]["channels"][0]["correction_db"], 125.0);
+        assert_eq!(asset["hardware_revision"], "5");
+        assert_eq!(asset["calibration_revision"], "4");
+        assert_eq!(asset["channel_ranges"][0]["input_type"], "SingleEnded");
+        assert!(range_doc(&fixture)["assets"]["1"]["channels"][0]["pending_update"].is_null());
+    }
+}
+
+#[test]
+fn dyblue_input_type_preflights_workbench_size_before_staging() {
+    let fixture = Fixture::new(true);
+    let (mut rows, mut request) = dyblue_input_type_fixture(&fixture);
+    let mut rpc = fixture.rpc();
+    let size = serde_json::to_vec(&rows).unwrap().len();
+    rows["rows"][0]["notes"] = json!("x".repeat("kept".len() + (256 * 1024 - size)));
+    rpc.ok("devices.channel_workbench_save", rows.clone());
+    let before = range_doc(&fixture);
+    request["dyblue_input_type"] = json!("SingleEnded");
+    rpc.error("devices.save_managed_calibration", request, "WORKBENCH_INVALID");
+    assert_eq!(range_doc(&fixture), before);
+    assert_eq!(rpc.ok("devices.channel_workbench_get", json!({})), rows);
 }
 
 #[test]
@@ -1265,6 +1559,17 @@ fn develop_channel_workbench_enriches_native_ranges_without_a_range_doc() {
         ]));
         assert!(assets["inputs"][0].get("dyblue_channel_ranges").is_none());
         assert!(!fixture.data_dir.join(RANGE_FILE).exists());
+        let workbench_path = fixture.data_dir.join("develop_channel_workbench.json");
+        let before = std::fs::read(&workbench_path).unwrap();
+        for range_only in [false, true] {
+            rpc.error("devices.save_managed_calibration", json!({"hardware_id":"1",
+                "expected_hardware_revision":"4","expected_calibration_revision":"3","channel_index":0,
+                "range_only":range_only,"full_scale_v_peak":2.5,"correction_db":125.0,
+                "dyblue_input_type":"SingleEnded"}), "INVALID_ARGUMENT");
+        }
+        assert_eq!(rpc.ok("devices.managed_inputs", json!({})), assets);
+        assert_eq!(std::fs::read(&workbench_path).unwrap(), before);
+        assert!(!fixture.data_dir.join(RANGE_FILE).exists());
     }
 }
 
@@ -1349,7 +1654,7 @@ fn develop_channel_workbench_range_only_rpc_replays_without_recalibration() {
                 device_id: "input".into(), device_name: "input".into(), sample_rate_hz: 48_000,
                 channel_count: 1, sample_formats: vec!["F32".into()],
             };
-            assert_eq!(crate::develop_capture_rpc::input_config(&fixture.data_dir, &binding, Some(ranges)).unwrap().channel_scales_v, [2.5]);
+            assert_eq!(crate::develop_capture_rpc::input_config(&fixture.data_dir, &binding, Some(ranges), None).unwrap().channel_scales_v, [2.5]);
         }
     }
 }
@@ -1391,6 +1696,9 @@ fn dyblue_rpc_enriched_rollback_and_no_row_range_survives() {
     );
     let asset = register_card(&mut rpc, "DYBLUE", "loopback", "dyblue:loopback");
     assert_eq!(asset["dyblue_channel_ranges"][0]["full_scale_v_peak"], 10.0);
+    assert_eq!(asset["channel_ranges"][0]["input_type"], "IEPE");
+    let id = asset["hardware_id"].as_str().unwrap();
+    assert_eq!(range_doc(&fixture)["assets"][id]["channels"][0]["input_type"], "IEPE");
     assert!(asset["in_use"].is_boolean());
     let conn = Connection::open(&fixture.db_path).unwrap();
     conn.execute(
@@ -1675,6 +1983,42 @@ fn calibration_run(rpc: &mut RpcHarness, asset: &Value, binding: &Value, job_id:
         || rpc.ok("devices.calibration_status", json!({"job_id":job_id})),
         |s| matches!(s["phase"].as_str(), Some("measured" | "failed")),
     )
+}
+
+#[cfg(feature = "production-audio")]
+#[test]
+fn dyblue_rpc_apply_rejects_measured_calibration_after_mode_change() {
+    let fixture = Fixture::new(true);
+    let card = LoopbackCard::new("loopback", Duration::ZERO);
+    let mut rpc = fixture.rpc();
+    rpc.ok("devices.dyblue_endpoints_save", json!({"endpoints":[card.endpoint]}));
+    let asset = register_card(&mut rpc, "Dyblue", "measured", "dyblue:loopback");
+    assert_eq!(asset["channel_ranges"][0]["input_type"], "IEPE");
+    bind_card(&mut rpc, &asset, Value::Null);
+    let id = &asset["hardware_id"];
+    let binding = rpc.ok("devices.native_binding", json!({"hardware_id":id}));
+    rpc.ok("devices.channel_workbench_save", workbench(&asset, &[10.0]));
+
+    let job = "10000000000000000000000000000001";
+    let measured = calibration_run(&mut rpc, &asset, &binding, job);
+    assert_eq!(measured["phase"], "measured", "{measured}");
+    let changed = rpc.ok("devices.save_managed_calibration", json!({"hardware_id":id,
+        "expected_hardware_revision":asset["hardware_revision"], "expected_calibration_revision":asset["calibration_revision"],
+        "channel_index":0, "range_only":true, "dyblue_input_type":"SingleEnded"}))["managed_input"].clone();
+    assert_eq!(changed["channel_ranges"][0]["input_type"], "SingleEnded");
+    for key in ["calibration", "hardware_revision", "calibration_revision"] {
+        assert_eq!(changed[key], asset[key], "{key} changed on mode-only save");
+    }
+    let paths = [RANGE_FILE, "develop_channel_workbench.json"].map(|file| fixture.data_dir.join(file));
+    let before_apply = paths.each_ref().map(|path| std::fs::read(path).unwrap());
+
+    let applied = rpc.ok("devices.calibration_apply", json!({"job_id":job}));
+    assert_eq!(applied["phase"], "failed");
+    assert_eq!(applied["error"]["code"], "STALE_CALIBRATION_TARGET");
+    assert_eq!(applied["error"]["message"], "受管输入通道输入模式已变化，请重新测量");
+    assert_eq!(paths.each_ref().map(|path| std::fs::read(path).unwrap()), before_apply);
+    assert_eq!(rpc.ok("devices.managed_inputs", json!({}))["inputs"][0], changed);
+    assert_eq!(rpc.ok("devices.native_binding", json!({"hardware_id":id})), binding);
 }
 
 #[cfg(feature = "production-audio")]
@@ -2263,7 +2607,7 @@ fn dyblue_two_live_residents_share_wasapi_monitor_admission_and_exclude_asio() {
     use jingchen_backend::{
         audio_process_lease::AudioLeaseError,
         cpal_input::{DyblueOpenConfig, HostKind, InputConfig},
-        dyblue_protocol::DyblueEndpoint,
+        dyblue_protocol::{DyblueEndpoint, DYBLUE_DEFAULT_INPUT_TYPE},
     };
     let data = tempfile::tempdir().unwrap();
     let cards = [
@@ -2291,6 +2635,7 @@ fn dyblue_two_live_residents_share_wasapi_monitor_admission_and_exclude_asio() {
                     channels: 1,
                     sample_rate: 8000,
                     channel_ranges_v: vec![range],
+                    channel_input_types: vec![DYBLUE_DEFAULT_INPUT_TYPE],
                     endpoints: endpoints.clone(),
                 }),
             },

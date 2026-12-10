@@ -239,6 +239,45 @@ test('NSIS leaves running processes and recording data intact', { skip: process.
   assert.equal(verifyNewBinding(), 2, 'unexpected installed bytes cannot be marked safe');
   fs.writeFileSync(path.join(installRoot, uninstallFilename), originalUninstaller);
 
+  await t.test('pre-rename uninstaller binding', async t => {
+    const legacy = 'Uninstall 精诚电机声学检测系统.exe';
+    const other = 'Uninstall other.exe';
+    writeFiles(installRoot, [legacy, other]);
+    writeFiles(root, [legacy]);
+    t.after(() => {
+      for (const name of [legacy, other]) fs.unlinkSync(path.join(installRoot, name));
+    });
+
+    const bindingFor = (directory, filename, mode = '/currentuser') => {
+      const registered = `"${path.join(directory, filename)}" ${mode}`;
+      return {
+        JINGCHEN_TEST_REGISTERED: registered, JINGCHEN_TEST_RECORDED: registered,
+        JINGCHEN_TEST_DIGEST: hashes(directory, [filename])[0].toUpperCase(),
+      };
+    };
+    const legacyBinding = bindingFor(installRoot, legacy);
+    const caseChangedCommand = legacyBinding.JINGCHEN_TEST_REGISTERED.replace('.exe"', '.EXE"');
+    for (const [name, env, status] of [
+      ['accepts the exact legacy command and SHA-256', legacyBinding, 0],
+      ['rejects the wrong scope', bindingFor(installRoot, legacy, '/allusers'), 2],
+      ['rejects the legacy filename in another directory', bindingFor(root, legacy), 2],
+      ['rejects an unrecognized filename with its own valid binding', bindingFor(installRoot, other), 2],
+      ['rejects a case-changed legacy filename', {
+        ...legacyBinding, JINGCHEN_TEST_REGISTERED: caseChangedCommand, JINGCHEN_TEST_RECORDED: caseChangedCommand,
+      }, 2],
+      ['rejects a case-changed recorded command', { ...legacyBinding, JINGCHEN_TEST_RECORDED: caseChangedCommand }, 2],
+      ['rejects a case-changed recorded digest', {
+        ...legacyBinding, JINGCHEN_TEST_DIGEST: legacyBinding.JINGCHEN_TEST_DIGEST.toLowerCase(),
+      }, 2],
+    ]) {
+      await t.test(name, () => assert.equal(verifyBinding(env), status));
+    }
+    await t.test('rejects tampered legacy bytes', () => {
+      fs.writeFileSync(path.join(installRoot, legacy), 'replaced unsafe legacy uninstaller');
+      assert.equal(verifyBinding(legacyBinding), 2);
+    });
+  });
+
   await t.test('install preflight refuses a data file or junction before payload work', () => {
     const data = path.join(installRoot, 'data');
     const heldData = path.join(root, 'original data');

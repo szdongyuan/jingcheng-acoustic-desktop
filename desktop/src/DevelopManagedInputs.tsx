@@ -18,17 +18,22 @@ import {
 } from './AudioHardwareMenus';
 import { useAudioColumnLayout, type AudioColumnId } from './audioHardwareLayout';
 import {
+  DYBLUE_DEFAULT_INPUT_TYPE,
   DYBLUE_DEFAULT_RANGE_V,
   DYBLUE_DEFAULT_SAMPLE_RATE,
+  DYBLUE_INPUT_TYPE_OPTIONS,
   DYBLUE_RANGE_OPTIONS_V,
   WORKBENCH_STORAGE_KEY,
+  authoritativeInputTypeForAssetChannel,
   authoritativeRangeVForAssetChannel,
   calibrationBadgeClass,
   calibrationForMapping,
   channelSensitivityForRow,
+  dyblueInputTypeLabel,
   dyblueRangeLabel,
   exactNumber,
   hasTrustedCalibration,
+  isDyblueInputType,
   maxChannelsFor,
   newChannelRow,
   parseWorkbenchDocument,
@@ -46,6 +51,7 @@ import {
   type BindingState,
   type BindingStatus,
   type ChannelRow,
+  type DyblueInputType,
   type InputDevice,
   type InputHost,
   type ManagedInput,
@@ -74,6 +80,7 @@ function validateWorkbench(raw: unknown): WorkbenchDocument {
       && (row.hardware_id === null || exactNumber(row.hardware_id)) && nullableText(row.device_id) && nullableText(row.device_name)
       && typeof row.physical_channel === 'number' && Number.isInteger(row.physical_channel) && row.physical_channel >= 1
       && nullablePositive(row.sample_rate) && nullablePositive(row.full_scale_v_peak) && nullablePositive(row.sensitivity_mv_pa)
+      && (row.input_type == null || isDyblueInputType(row.input_type))
       && (row.calibration_source === null || row.calibration_source === 'default'
         || row.calibration_source === 'manual' || row.calibration_source === 'acoustic_capture')
       && (row.last_calibrated_at_ms === null || Number.isFinite(row.last_calibrated_at_ms)) && typeof row.sensor_notes === 'string')
@@ -123,6 +130,7 @@ function validAsset(asset: unknown): asset is ManagedInput {
       || (Array.isArray(ranges) && ranges.every(ch => isObject(ch)
         && typeof ch.channel_index === 'number' && Number.isInteger(ch.channel_index) && ch.channel_index >= 0 && ch.channel_index < channelCount
         && typeof ch.full_scale_v_peak === 'number' && Number.isFinite(ch.full_scale_v_peak) && ch.full_scale_v_peak > 0
+        && (ch.input_type === undefined || isDyblueInputType(ch.input_type))
         && (ch.workbench_conflict === undefined || typeof ch.workbench_conflict === 'boolean'))
         && new Set(ranges.map(ch => ch.channel_index)).size === ranges.length));
 }
@@ -455,6 +463,7 @@ export function DevelopManagedInputs({
     calibration: { trusted: boolean; correction_db: number | null } & (
       { snapshot_copy: true; standard_spl: number | null } | { snapshot_copy?: never; standard_spl?: never }
     ) | null,
+    dyblueInputType?: DyblueInputType,
   ): Promise<ManagedInput> => {
     const { managed_input: updated } = await invokeManagedHardware<{ managed_input: ManagedInput }>('devices.save_managed_calibration', {
       hardware_id: asset.hardware_id,
@@ -465,6 +474,7 @@ export function DevelopManagedInputs({
       ...calibration,
       full_scale_v_peak: vPeak,
       ...(savedHost(asset.descriptor.hostapi_name) === 'Dyblue' && { dyblue_full_scale_v_peak: vPeak }),
+      ...(dyblueInputType && { dyblue_input_type: dyblueInputType }),
     });
     if (!validAsset(updated) || updated.hardware_id !== asset.hardware_id) throw new Error('校准更新回执与当前设备不一致');
     adoptAsset(updated);
@@ -671,6 +681,7 @@ export function DevelopManagedInputs({
           physical_channel: nextPhysicalChannel,
           sample_rate: finalAsset.descriptor.sample_rate_hz,
           full_scale_v_peak: vPeak,
+          input_type: authoritativeInputTypeForAssetChannel(finalAsset, nextPhysicalChannel - 1),
           ...sensitivity,
         } : item),
       }));
@@ -836,6 +847,46 @@ export function DevelopManagedInputs({
     }
   }, [canWrite, editsBlocked, inventory, bindings, saveChannelCalibration, saveWorkbench, adoptVerifiedWorkbench, writeCalibration, checkBinding]);
 
+  const commitInputType = useCallback(async (rowId: string, nextInputType: DyblueInputType) => {
+    const prevDoc = verifiedWorkbenchRef.current;
+    const row = prevDoc?.rows.find(item => item.id === rowId);
+    if (!canWrite || editsBlocked || !prevDoc || !inventory || row?.protocol !== 'Dyblue') return;
+    const asset = inventory.find(item => item.hardware_id === row.hardware_id);
+    const channelIndex = row.physical_channel - 1;
+    if (row.input_type === nextInputType && (!asset || authoritativeInputTypeForAssetChannel(asset, channelIndex) === nextInputType)) return;
+
+    setRowBusy(prev => ({ ...prev, [rowId]: true }));
+    setFeedback(null);
+    let verifying = false;
+    try {
+      if (!asset) {
+        await saveWorkbench({ ...prevDoc, rows: prevDoc.rows.map(item =>
+          item.id === rowId ? { ...item, input_type: nextInputType } : item) });
+        return;
+      }
+      const currentRange = authoritativeRangeVForAssetChannel(asset, channelIndex);
+      const updated = await writeCalibration(asset, channelIndex, currentRange, null, nextInputType);
+      // The backend repairs all rows mapped to the channel; do not overwrite that repair.
+      verifying = true;
+      const diskDoc = await loadStoredWorkbenchStrict();
+      const matches = (item: ChannelRow) => item.hardware_id === asset.hardware_id && item.physical_channel === row.physical_channel;
+      if (!diskDoc.rows.some(item => matches(item) && item.id === rowId)
+        || diskDoc.rows.some(item => matches(item) && item.input_type !== nextInputType)) {
+        throw new Error('磁盘输入模式与保存结果不一致');
+      }
+      adoptVerifiedWorkbench(diskDoc);
+      await checkBinding(updated);
+    } catch (error) {
+      if (verifying || (isObject(error) && error.code === 'STORAGE_ERROR') || isAmbiguousWriteError(error)) {
+        setLoadError('输入模式变更结果待核对，请重新读取。');
+      } else {
+        setFeedback({ text: `输入模式保存失败：${sanitizeDeviceText(errorMessage(error))}`, error: true });
+      }
+    } finally {
+      if (mountedRef.current) setRowBusy(prev => ({ ...prev, [rowId]: false }));
+    }
+  }, [canWrite, editsBlocked, inventory, saveWorkbench, writeCalibration, adoptVerifiedWorkbench, checkBinding]);
+
   const commitCellNumber = useCallback((row: ChannelRow, kind: 'range' | 'sens', raw: string) => {
     const key = `${row.id}:${kind}`;
     setCellDrafts(prev => {
@@ -894,6 +945,7 @@ export function DevelopManagedInputs({
         ...item,
         physical_channel: nextCh,
         full_scale_v_peak: vPeak,
+        input_type: authoritativeInputTypeForAssetChannel(asset, nextCh - 1),
         ...sensitivity,
       } : item),
     }));
@@ -978,11 +1030,12 @@ export function DevelopManagedInputs({
       for (const ch of oldAsset.calibration.channels) {
         if (ch.channel_index >= maxCh) continue;
         const vPeak = authoritativeRangeVForAssetChannel(oldAsset, ch.channel_index);
+        const mode = authoritativeInputTypeForAssetChannel(oldAsset, ch.channel_index);
         const defaultRange = binding.host === 'Dyblue' ? DYBLUE_DEFAULT_RANGE_V : DEFAULT_CARD_V_PEAK;
-        if (!ch.trusted && vPeak === defaultRange) continue;
+        if (!ch.trusted && vPeak === defaultRange && (mode === null || mode === DYBLUE_DEFAULT_INPUT_TYPE)) continue;
         replacement = await writeCalibration(replacement, ch.channel_index, vPeak,
-          { trusted: ch.trusted, correction_db: ch.trusted ? ch.correction_db : null,
-            snapshot_copy: true, standard_spl: ch.standard_spl ?? null });
+          mode !== null && !ch.trusted ? null : { trusted: ch.trusted, correction_db: ch.trusted ? ch.correction_db : null,
+            snapshot_copy: true, standard_spl: ch.standard_spl ?? null }, mode ?? undefined);
       }
       const replacementRevision = await readBindingRevision(replacement);
       backup = await renameAsset(oldAsset, backupAlias);
@@ -1512,6 +1565,16 @@ export function DevelopManagedInputs({
                           </div>}
                         </td>
                       ),
+                      'input-mode': (
+                        <td key="input-mode" data-column="input-mode">
+                          {row.protocol === 'Dyblue' ? (
+                            <select aria-label={`${row.name}输入模式`} value={row.input_type ?? DYBLUE_DEFAULT_INPUT_TYPE} disabled={rowDisabled}
+                              onChange={event => void commitInputType(row.id, event.target.value as DyblueInputType)}>
+                              {DYBLUE_INPUT_TYPE_OPTIONS.map(mode => <option key={mode} value={mode}>{dyblueInputTypeLabel(mode)}</option>)}
+                            </select>
+                          ) : <span className="audio-muted">—</span>}
+                        </td>
+                      ),
                       calibration: (
                         <td key="calibration" data-column="calibration" className="audio-calibration" title={calStatus}>
                           <span className={calibrationBadgeClass(calStatus)}>{calStatus}</span>
@@ -1546,6 +1609,7 @@ export function DevelopManagedInputs({
                                   sample_rate: null,
                                   physical_channel: 1,
                                   full_scale_v_peak: nextProtocol === 'Dyblue' ? DYBLUE_DEFAULT_RANGE_V : DEFAULT_CARD_V_PEAK,
+                                  input_type: nextProtocol === 'Dyblue' ? DYBLUE_DEFAULT_INPUT_TYPE : null,
                                 } : item),
                               }));
                             }}

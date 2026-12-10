@@ -11,25 +11,38 @@
   Quit
 !macroend
 
+; Only previous installations can use the pre-rename filename.
+!define JC_LEGACY_UNINSTALL_FILENAME "Uninstall 精诚电机声学检测系统.exe"
+
 ; Arguments are the registered command, the recorded command and digest, the
 ; registered installation directory and the scope switch that builder writes.
 !macro jcValidatePreviousUninstaller COMMAND RECORDED DIGEST DIRECTORY MODE
   ${If} "${DIRECTORY}" == ""
-    !insertmacro jcRejectPreviousUninstaller
-  ${EndIf}
-  StrCpy $4 '"${DIRECTORY}\${UNINSTALL_FILENAME}" ${MODE}'
-  ${If} "${COMMAND}" S!= $4
   ${OrIf} "${COMMAND}" S!= "${RECORDED}"
     !insertmacro jcRejectPreviousUninstaller
   ${EndIf}
-  StrLen $4 "${DIGEST}"
-  ${If} $4 != 64
+
+  Push $5
+  StrLen $5 "${DIGEST}"
+  ${If} $5 != 64
+    Pop $5
     !insertmacro jcRejectPreviousUninstaller
   ${EndIf}
-  ${StdUtils.HashFile} $4 "SHA2-256" "${DIRECTORY}\${UNINSTALL_FILENAME}"
-  ${If} $4 S!= "${DIGEST}"
+
+  ${If} "${COMMAND}" S== '"${DIRECTORY}\${UNINSTALL_FILENAME}" ${MODE}'
+    StrCpy $5 "${DIRECTORY}\${UNINSTALL_FILENAME}"
+  ${ElseIf} "${COMMAND}" S== '"${DIRECTORY}\${JC_LEGACY_UNINSTALL_FILENAME}" ${MODE}'
+    StrCpy $5 "${DIRECTORY}\${JC_LEGACY_UNINSTALL_FILENAME}"
+  ${Else}
+    Pop $5
     !insertmacro jcRejectPreviousUninstaller
   ${EndIf}
+  ${StdUtils.HashFile} $5 "SHA2-256" "$5"
+  ${If} $5 S!= "${DIGEST}"
+    Pop $5
+    !insertmacro jcRejectPreviousUninstaller
+  ${EndIf}
+  Pop $5
 !macroend
 
 !macro jcCheckPreviousUninstaller HIVE KEY MODE

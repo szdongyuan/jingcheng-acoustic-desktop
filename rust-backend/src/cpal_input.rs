@@ -17,8 +17,8 @@ use crate::audio_process_lease::{AudioLeaseError, AudioProcessLease, WasapiMonit
 use crate::capture_worker::{LiveMonitorControl, LiveMonitorReceiver};
 use crate::dyblue_input::{DyblueStream, DyblueTeardownReport};
 use crate::dyblue_protocol::{
-    probe_endpoints_detailed, DyblueEndpoint, DYBLUE_OPEN_TIMEOUT, DYBLUE_SAMPLE_RATE_MAX,
-    DYBLUE_SAMPLE_RATE_MIN,
+    probe_endpoints_detailed, DyblueEndpoint, DyblueInputType, DYBLUE_OPEN_TIMEOUT,
+    DYBLUE_SAMPLE_RATE_MAX, DYBLUE_SAMPLE_RATE_MIN,
 };
 
 mod asio_monitor;
@@ -143,6 +143,7 @@ pub struct DyblueOpenConfig {
     pub channels: u16,
     pub sample_rate: u32,
     pub channel_ranges_v: Vec<f64>,
+    pub channel_input_types: Vec<DyblueInputType>,
     pub endpoints: Vec<DyblueEndpoint>,
 }
 

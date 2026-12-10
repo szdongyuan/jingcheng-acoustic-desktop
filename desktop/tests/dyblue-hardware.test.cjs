@@ -44,7 +44,7 @@ function asset({ id = '5', alias = '主麦', rev = '1', rate = 51200, used = fal
   channels = [channel(0), channel(1)] } = {}) {
   return { hardware_id: id, alias, hardware_revision: rev, calibration_revision: '0', in_use: used,
     descriptor: { device_name: device(host).name, hostapi_name: hostNames[host], sample_rate_hz: rate, input_channels: 2 },
-    calibration: { channels: channels.map(({ full_scale_v_peak, workbench_conflict, ...ch }) => ch) }, channel_ranges: channels,
+    calibration: { channels: channels.map(({ full_scale_v_peak, workbench_conflict, input_type, ...ch }) => ch) }, channel_ranges: channels,
     ...(host === 'Dyblue' && { dyblue_channel_ranges: channels }) };
 }
 function binding(asset, rev = '7') {
@@ -56,7 +56,8 @@ function binding(asset, rev = '7') {
 const row = (id = '主麦', hardwareId = '5', overrides = {}) => ({ id, name: id, protocol: 'Dyblue', enabled: true, hardware_id: hardwareId,
   device_id: hardwareId ? device().id : null, device_name: hardwareId ? device().name : null, physical_channel: 1,
   sample_rate: hardwareId ? 51200 : null, full_scale_v_peak: 10, sensitivity_mv_pa: 1000,
-  calibration_source: 'manual', last_calibrated_at_ms: null, sensor_notes: '', ...overrides });
+  calibration_source: 'manual', last_calibrated_at_ms: null, sensor_notes: '',
+  ...(hardwareId && (overrides.protocol ?? 'Dyblue') === 'Dyblue' && { input_type: 'IEPE' }), ...overrides });
 const workbench = (rows = [], known = ['5']) => ({ version: 1, rows, known_hardware_ids: known });
 
 // Stateful external boundary: SQLite assets, binding revisions, workbench and optional replay are independent.
@@ -108,7 +109,8 @@ function store({ inputs = [asset()], disk = workbench([row()]) } = {}) {
           const range = p.full_scale_v_peak ?? p.dyblue_full_scale_v_peak;
           if (dyblue) assert.ok(ranges.includes(p.dyblue_full_scale_v_peak), 'Dyblue writes must include an exact range');
           const ch = (a.channel_ranges ?? a.dyblue_channel_ranges)[p.channel_index];
-          const next = { ...ch, full_scale_v_peak: range ?? ch.full_scale_v_peak };
+          const next = { ...ch, full_scale_v_peak: range ?? ch.full_scale_v_peak,
+            ...(p.dyblue_input_type !== undefined && { input_type: p.dyblue_input_type }) };
           const updateChannel = (channels, value) => channels.map(c => c.channel_index === p.channel_index ? value : c);
           let updated = { ...a };
           if (p.range_only) {
@@ -120,10 +122,14 @@ function store({ inputs = [asset()], disk = workbench([row()]) } = {}) {
             }
             Object.assign(next, { trusted: p.trusted ?? true, correction_db: p.correction_db, standard_spl: p.standard_spl ?? null,
               channel_calibration_revision: ch.channel_calibration_revision + 1 });
-            const { full_scale_v_peak, ...calibration } = next;
+            const { full_scale_v_peak, input_type, ...calibration } = next;
             updated = { ...a, hardware_revision: bump(a.hardware_revision), calibration_revision: bump(a.calibration_revision),
               calibration: { channels: updateChannel(a.calibration.channels, calibration) } };
             if (bindings.has(a.hardware_id)) bindings.set(a.hardware_id, binding(updated, bump(bindings.get(a.hardware_id).binding_revision)));
+          }
+          if (dyblue && (next.input_type ?? 'IEPE') !== (ch.input_type ?? 'IEPE')) {
+            s.disk.rows.filter(r => r.hardware_id === p.hardware_id && r.physical_channel === p.channel_index + 1)
+              .forEach(r => { r.input_type = next.input_type; });
           }
           updated.channel_ranges = updateChannel(a.channel_ranges ?? a.dyblue_channel_ranges, next);
           if (dyblue) updated.dyblue_channel_ranges = updated.channel_ranges;
@@ -276,6 +282,245 @@ test('strict workbench helpers reject bad reads and writes without adopting the 
     assert.deepEqual(calls.at(-1), [rpc.channel_workbench_save, next]);
     assert.deepEqual(adopted, []);
     assert.deepEqual(cache(), stale);
+  });
+});
+
+const inputMode = (doc, name) => field(doc, `${name}输入模式`);
+const modePending = '输入模式变更结果待核对，请重新读取。';
+function assertModePending(doc) {
+  assert.match(button(doc, '重新读取').closest('[role="alert"]').textContent, new RegExp(modePending));
+  assert.equal(button(doc, '新增输入').disabled, true);
+}
+
+test('legacy Dyblue input mode defaults to IEPE; only Dyblue rows render the mode selector', async () => {
+  const legacy = row('网口');
+  delete legacy.input_type;
+  const s = store({ disk: workbench([legacy,
+    row('本机', null, { protocol: 'Wasapi' }), row('驱动', null, { protocol: 'Asio', input_type: null })]) });
+  await mount(s, async doc => {
+    assert.equal(doc.querySelector('th[data-column="input-mode"]')?.textContent, '输入模式');
+    const select = inputMode(doc, '网口');
+    assert.equal(select.tagName, 'SELECT');
+    assert.deepEqual([...select.options].map(o => [o.value, o.textContent]), [
+      ['IEPE', 'IEPE'], ['SingleEnded', '单端电压'], ['Differential', '差分电压'],
+    ]);
+    assert.equal(select.value, 'IEPE');
+    assert.equal(select.disabled, false);
+    for (const name of ['本机', '驱动']) {
+      const cell = field(doc, `${name}名称`).closest('tr').querySelector('td[data-column="input-mode"]');
+      assert.equal(cell.textContent, '—');
+      assert.equal(cell.querySelector('select'), null);
+    }
+    assert.equal(s.disk.rows[0].input_type, 'IEPE');
+    assert.equal(s.disk.rows[1].input_type, undefined);
+    assert.equal(s.disk.rows[2].input_type, null);
+    assert.equal(doc.querySelector('[role="alert"]'), null);
+  });
+});
+
+test('the input mode model projects authoritative modes and keeps optional modes in the display cache', () => {
+  const a = asset({ channels: [{ ...channel(0), input_type: 'Differential' }, channel(1)] });
+  delete a.channel_ranges;
+  assert.equal(model.authoritativeInputTypeForAssetChannel(a, 0, 'SingleEnded'), 'Differential');
+  assert.equal(model.authoritativeInputTypeForAssetChannel(a, 1, 'SingleEnded'), 'SingleEnded');
+  assert.equal(model.authoritativeInputTypeForAssetChannel(a, 1, null), 'IEPE');
+  assert.equal(model.authoritativeInputTypeForAssetChannel(asset({ host: 'Asio' }), 1, 'SingleEnded'), null);
+  const legacy = row();
+  delete legacy.input_type;
+  const nonDyblue = row('本机', null, { protocol: 'Wasapi', input_type: 'SingleEnded' });
+  const projection = model.reconcileWorkbench(workbench([legacy, nonDyblue]), [a], {});
+  assert.equal(projection.hasConflict, false);
+  assert.deepEqual(projection.doc.rows.map(r => r.input_type), ['Differential', null]);
+  const discovered = model.reconcileWorkbench(workbench([], []), [a], {});
+  assert.deepEqual(discovered.doc.rows.map(r => r.input_type), ['Differential', 'IEPE']);
+  assert.deepEqual(model.parseWorkbenchDocument(discovered.doc), discovered.doc);
+  assert.equal(model.newChannelRow([]).input_type, null);
+});
+
+test('strict workbench input mode validation accepts only missing, null or canonical strings', async () => {
+  let disk;
+  await withDom({ invokeManagedHardware: async () => ok(disk) }, async () => {
+    for (const mode of [undefined, null, 'IEPE', 'SingleEnded', 'Differential', 'iepe', 'Current', 1, {}]) {
+      disk = workbench([row('网口', null, mode === undefined ? {} : { input_type: mode })], []);
+      if (mode === undefined || mode === null || ['IEPE', 'SingleEnded', 'Differential'].includes(mode)) {
+        assert.deepEqual(await hardware.loadStoredWorkbenchStrict(), disk);
+      } else {
+        await assert.rejects(hardware.loadStoredWorkbenchStrict(), { code: 'INVALID_REPLY' });
+      }
+    }
+  });
+});
+
+for (const [key, mode] of [['channel_ranges', null], ['channel_ranges', 1], ['dyblue_channel_ranges', 'Current']]) {
+  test(`managed inventory rejects malformed input mode in ${key}: ${mode}`, async () => {
+    const a = asset();
+    a[key] = [{ ...channel(0), input_type: mode }, channel(1)];
+    const s = store({ inputs: [a] });
+    await mount(s, async doc => {
+      assert.match(doc.querySelector('[role="alert"]')?.textContent ?? '', /输入硬件列表无效/);
+      assert.equal(s.count(rpc.channel_workbench_get), 0);
+      assert.equal(button(doc, '新增输入').disabled, true);
+    });
+  });
+}
+
+function boundModeStore() {
+  const calibrated = { ...channel(1, 2.5, 75, 2), standard_spl: 94, input_type: 'IEPE' };
+  const edited = row('CH2', '5', { physical_channel: 2, full_scale_v_peak: 2.5, sensitivity_mv_pa: 75,
+    calibration_source: 'acoustic_capture', last_calibrated_at_ms: 1234, sensor_notes: 'keep' });
+  return store({ inputs: [asset({ channels: [channel(0), calibrated] })],
+    disk: workbench([row('CH1'), edited, { ...edited, id: 'dup', name: 'CH2 副本' }]) });
+}
+
+test('bound input mode writes the current range only, verifies and updates both dropdowns before reload', async () => {
+  const s = boundModeStore();
+  const originalAsset = structuredClone(s.assets.get('5'));
+  const originalDoc = structuredClone(s.disk);
+  const write = defer();
+  s.overrides[rpc.save_managed_calibration] = async (_p, normal) => { await write.promise; return normal(); };
+  await mount(s, async (doc, show) => {
+    const start = s.calls.length;
+    await edit(inputMode(doc, 'CH2'), 'IEPE');
+    assert.equal(s.calls.length, start, 'matching row and asset mode do not write');
+    await edit(inputMode(doc, 'CH2'), 'SingleEnded');
+    assert.equal(inputMode(doc, 'CH2').value, 'IEPE', 'do not render an optimistic selection');
+    assert.equal(inputMode(doc, 'CH2').disabled, true);
+    await act(async () => write.resolve());
+    assert.deepEqual(s.calls.slice(start).map(c => c.method), [rpc.save_managed_calibration, rpc.channel_workbench_get, rpc.native_binding]);
+    assert.deepEqual(s.params(rpc.save_managed_calibration), [{ hardware_id: '5', expected_hardware_revision: '1',
+      expected_calibration_revision: '0', channel_index: 1, range_only: true, full_scale_v_peak: 2.5,
+      dyblue_full_scale_v_peak: 2.5, dyblue_input_type: 'SingleEnded' }]);
+    const assertSelection = () => {
+      assert.deepEqual(['CH1', 'CH2', 'CH2 副本'].map(name => inputMode(doc, name).value), ['IEPE', 'SingleEnded', 'SingleEnded']);
+      assert.equal(inputMode(doc, 'CH2').disabled, false);
+      assert.equal(field(doc, 'CH2量程').value, '2.5');
+      assert.equal(field(doc, 'CH2灵敏度').value, '75');
+      assert.equal(doc.querySelector('[role="alert"]'), null);
+    };
+    assertSelection();
+    assert.deepEqual(s.disk.rows, originalDoc.rows.map(r => r.physical_channel === 2 ? { ...r, input_type: 'SingleEnded' } : r));
+    assert.deepEqual(cache(), s.disk);
+    const persisted = s.assets.get('5');
+    const expected = originalAsset.channel_ranges.map(ch => ch.channel_index === 1 ? { ...ch, input_type: 'SingleEnded' } : ch);
+    assert.deepEqual(persisted, { ...originalAsset, channel_ranges: expected, dyblue_channel_ranges: expected });
+    await show({ refresh: 1 });
+    assertSelection();
+    assert.equal(s.count(rpc.channel_workbench_save), 0);
+  });
+});
+
+for (const failure of ['missing edited row', 'moved edited row', 'stale duplicate', 'failed readback']) {
+  test(`bound input mode requires verified disk state: ${failure}`, async () => {
+    const s = boundModeStore();
+    const original = structuredClone(s.disk);
+    await mount(s, async doc => {
+      s.overrides[rpc.channel_workbench_get] = () => {
+        const disk = structuredClone(s.disk);
+        if (failure === 'missing edited row') disk.rows = disk.rows.filter(r => r.id !== 'CH2');
+        if (failure === 'moved edited row') disk.rows.find(r => r.id === 'CH2').physical_channel = 1;
+        if (failure === 'stale duplicate') disk.rows.find(r => r.id === 'dup').input_type = 'IEPE';
+        return failure === 'failed readback' ? reject('STORAGE_UNAVAILABLE') : ok(disk);
+      };
+      await edit(inputMode(doc, 'CH2'), 'SingleEnded');
+      assertModePending(doc);
+      assert.deepEqual(cache(), original, 'do not adopt unverified disk state');
+      assert.equal(inputMode(doc, 'CH2').disabled, true);
+    });
+  });
+}
+
+test('unbound input mode saves only the workbench and persists after reload', async () => {
+  const draft = row('草稿', null);
+  const s = store({ inputs: [], disk: workbench([draft], []) });
+  const save = defer();
+  s.overrides[rpc.channel_workbench_save] = async (_p, normal) => { await save.promise; return normal(); };
+  await mount(s, async (doc, show) => {
+    await edit(inputMode(doc, '草稿'), 'Differential');
+    assert.equal(inputMode(doc, '草稿').value, 'IEPE');
+    assert.equal(inputMode(doc, '草稿').disabled, true);
+    await act(async () => save.resolve());
+    assert.deepEqual(s.params(rpc.channel_workbench_save), [workbench([{ ...draft, input_type: 'Differential' }], [])]);
+    assert.equal(s.count(rpc.save_managed_calibration), 0);
+    assert.equal(inputMode(doc, '草稿').value, 'Differential');
+    await show({ refresh: 1 });
+    assert.equal(inputMode(doc, '草稿').value, 'Differential');
+  });
+});
+
+for (const bound of [false, true]) for (const code of ['STORAGE_ERROR', 'TIMEOUT']) {
+  test(`${bound ? 'bound' : 'unbound'} input mode reports uncertain ${code} and requires reload`, async () => {
+    const s = bound ? boundModeStore() : store({ inputs: [], disk: workbench([row('CH2', null)], []) });
+    const method = bound ? rpc.save_managed_calibration : rpc.channel_workbench_save;
+    await mount(s, async (doc, show) => {
+      s.overrides[method] = (_p, normal) => { normal(); return code === 'TIMEOUT' ? timeout() : reject(code); };
+      await edit(inputMode(doc, 'CH2'), 'SingleEnded');
+      assertModePending(doc);
+      assert.equal(s.count(method), 1);
+      assert.equal(inputMode(doc, 'CH2').value, 'IEPE');
+      assert.equal(inputMode(doc, 'CH2').disabled, true);
+      await show({ refresh: 1 });
+      assert.equal(inputMode(doc, 'CH2').value, 'SingleEnded');
+      assert.equal(inputMode(doc, 'CH2').disabled, false);
+      assert.equal(doc.querySelector('[role="alert"]'), null);
+    });
+  });
+}
+
+test('Dyblue sample-rate replacement copies all input modes before remapping rows', async () => {
+  const a = asset({ channels: [{ ...channel(0), input_type: 'SingleEnded' },
+    { ...channel(1, 2.5, 75), input_type: 'Differential', standard_spl: 94 }] });
+  const s = store({ inputs: [a], disk: workbench([
+    row('CH1', '5', { input_type: 'SingleEnded' }),
+    row('CH2', '5', { physical_channel: 2, full_scale_v_peak: 2.5, input_type: 'Differential',
+      sensitivity_mv_pa: 75, calibration_source: 'acoustic_capture' }),
+  ]) });
+  s.overrides[rpc.channel_workbench_save] = (p, normal) => p.rows.some(r => {
+    const range = s.assets.get(r.hardware_id).channel_ranges.find(ch => ch.channel_index === r.physical_channel - 1);
+    return (range.input_type ?? 'IEPE') !== (r.input_type ?? 'IEPE');
+  }) ? reject('WORKBENCH_RANGE_CONFLICT') : normal();
+  await mount(s, async (doc, show) => {
+    await edit(field(doc, 'CH1采样率'), 48000);
+    assert.match(doc.body.textContent, /采样率已切换至 48000 Hz/);
+    assert.deepEqual([...s.assets.keys()], ['6']);
+    assert.deepEqual(s.disk.rows.map(r => [r.hardware_id, r.sample_rate, r.input_type]),
+      [['6', 48000, 'SingleEnded'], ['6', 48000, 'Differential']]);
+    assert.deepEqual(s.params(rpc.save_managed_calibration).map(p => [p.channel_index, p.full_scale_v_peak,
+      p.dyblue_input_type, p.range_only, p.snapshot_copy]), [[0, 10, 'SingleEnded', true, undefined], [1, 2.5, 'Differential', false, true]]);
+    assert.deepEqual(s.assets.get('6').channel_ranges.map(ch => [ch.full_scale_v_peak, ch.input_type, ch.trusted]),
+      [[10, 'SingleEnded', false], [2.5, 'Differential', true]]);
+    assert.equal(s.assets.get('6').calibration.channels[1].correction_db, a.calibration.channels[1].correction_db);
+    assert.equal(s.assets.get('6').calibration.channels[1].standard_spl, 94);
+    await show({ refresh: 1 });
+    assert.deepEqual(['CH1', 'CH2'].map(name => inputMode(doc, name).value), ['SingleEnded', 'Differential']);
+    assert.equal(doc.querySelector('[role="alert"]'), null);
+  });
+});
+
+test('protocol, device and physical channel switches synchronize the input mode', async () => {
+  const a = asset({ channels: [{ ...channel(0, 10, 50), input_type: 'SingleEnded' },
+    { ...channel(1, 2.5, 75), input_type: 'Differential' }] });
+  const s = store({ inputs: [a], disk: workbench([row('切换', null, { protocol: 'Wasapi' })]) });
+  await mount(s, async doc => {
+    const assertMode = expected => {
+      assert.equal(s.disk.rows[0].input_type, expected);
+      if (expected) assert.equal(inputMode(doc, '切换').value, expected);
+      else assert.equal(doc.querySelector('[aria-label="切换输入模式"]'), null);
+    };
+    await edit(field(doc, '切换协议'), 'Dyblue');
+    assertMode('IEPE');
+    await edit(field(doc, '切换设备'), device().id);
+    assert.equal(s.disk.rows[0].hardware_id, '5');
+    assertMode('SingleEnded');
+    await edit(field(doc, '切换通道'), 2);
+    assert.equal(s.disk.rows[0].physical_channel, 2);
+    assertMode('Differential');
+    await edit(field(doc, '切换协议'), 'Wasapi');
+    assertMode(null);
+    await edit(field(doc, '切换协议'), 'Dyblue');
+    assertMode('IEPE');
+    await edit(field(doc, '切换协议'), 'Asio');
+    assertMode(null);
+    assert.equal(s.count(rpc.save_managed_calibration), 0);
   });
 });
 
@@ -1688,7 +1933,9 @@ for (const mode of ['in-use', 'rename-reject', 'save-reject', 'save-lost-old', '
         assert.equal(s.count(rpc.register_managed_input), 0);
         assert.match(doc.body.textContent, /引用/); return;
       }
-      assert.equal(s.params(rpc.save_managed_calibration).find(p => p.channel_index === 1).dyblue_full_scale_v_peak, 0.5);
+      const untrustedWrite = s.params(rpc.save_managed_calibration).find(p => p.channel_index === 1);
+      assert.equal(untrustedWrite.dyblue_full_scale_v_peak, 0.5);
+      assert.equal(untrustedWrite.range_only, true);
       const retained = mode.endsWith('unreadable');
       const success = ['save-lost-new', 'remove-ok-cleanup-pending', 'remove-lost-deleted', 'remove-uncertain'].includes(mode);
       if (retained) {
@@ -1701,7 +1948,8 @@ for (const mode of ['in-use', 'rename-reject', 'save-reject', 'save-lost-old', '
         assert.equal(s.assets.get('6').alias, '主麦');
         assert.deepEqual(s.disk.known_hardware_ids, ['6']);
         assert.deepEqual([s.disk.rows[0].hardware_id, s.disk.rows[0].full_scale_v_peak], ['6', 2.5]);
-        assert.equal(s.params(rpc.bind_native_input).at(-1).expected_binding_revision, '11');
+        assert.equal(s.params(rpc.bind_native_input).at(-1).expected_binding_revision, '10',
+          'only the trusted snapshot advances the binding revision');
         await show({ refresh: 1 });
         assert.equal(field(doc, '主麦采样率').value, '48000');
       } else {

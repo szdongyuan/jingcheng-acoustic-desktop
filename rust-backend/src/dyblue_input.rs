@@ -10,7 +10,8 @@ use crate::cpal_input::{InputConfig, InputFault, Shared};
 use crate::dyblue_protocol::{
     canonical_range, decode_24bit_frames, invalid_data, probe_endpoints_detailed, remaining_budget,
     resolve_dyblue_endpoint, valid_sample_rate, validate_endpoints, BufferedDeadlineSocket,
-    ChannelScale, IoBudget, DYBLUE_MAX_CHANNELS, DYBLUE_OPEN_RESOLVE_BUDGET, DYBLUE_SETUP_TIMEOUT,
+    ChannelScale, DyblueInputType, IoBudget, DYBLUE_MAX_CHANNELS, DYBLUE_OPEN_RESOLVE_BUDGET,
+    DYBLUE_SETUP_TIMEOUT,
     DYBLUE_START_TIMEOUT, DYBLUE_STREAM_STALL_TIMEOUT,
 };
 
@@ -80,6 +81,9 @@ impl DyblueStream {
         {
             return Err("dyblue 采样率、通道数或量程配置无效".into());
         }
+        if options.channel_input_types.len() != usize::from(options.channels) {
+            return Err("dyblue 通道输入模式数量与通道数不一致".into());
+        }
         let endpoints =
             validate_endpoints(&options.endpoints).map_err(|error| error.to_string())?;
         let catalog = probe_endpoints_detailed(&endpoints, resolve_deadline);
@@ -103,17 +107,59 @@ impl DyblueStream {
                 control.write_attribute(attribute, value, setup_deadline)?;
             }
             let mut scales = Vec::with_capacity(usize::from(options.channels));
-            for (index, &range_v) in options.channel_ranges_v.iter().enumerate() {
+            for (index, (&range_v, &mode)) in options
+                .channel_ranges_v
+                .iter()
+                .zip(&options.channel_input_types)
+                .enumerate()
+            {
                 let channel = format!("INPUT voltage{index}");
                 let input_type = format!("{channel} InputType");
+                let expected = mode.as_wire();
                 step = format!("写入 {input_type}");
-                control.write_attribute(&input_type, "IEPE", setup_deadline)?;
+                let written = control.write_attribute_checked(&input_type, expected, setup_deadline)?;
+                step = format!("校验 {input_type}（预期 {expected}）");
+                let readback = control.read_attribute(&input_type, setup_deadline);
+                if !written {
+                    let detail = match readback {
+                        Ok(Some(raw)) => format!("读回 {}", raw.trim()),
+                        Ok(None) => "设备未返回当前模式".into(),
+                        Err(error) => format!("回读失败：{error}"),
+                    };
+                    return Err(invalid_data(format!(
+                        "网口设备拒绝设置 {input_type}（预期 {expected}，{detail}）"
+                    )));
+                }
+                match readback {
+                    Ok(Some(raw)) if DyblueInputType::from_wire(&raw) == Some(mode) => {}
+                    Ok(Some(raw)) => {
+                        return Err(invalid_data(format!(
+                            "网口设备的 {input_type} 与设置值 {expected} 不一致（读回 {}）",
+                            raw.trim()
+                        )));
+                    }
+                    Ok(None) => {
+                        return Err(invalid_data(format!(
+                            "网口设备的 {input_type} 回读不可用（预期 {expected}，设备未返回当前模式）"
+                        )));
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::TimedOut => return Err(error),
+                    Err(error) => {
+                        return Err(io::Error::new(
+                            error.kind(),
+                            format!("网口设备的 {input_type} 回读失败（预期 {expected}）：{error}"),
+                        ));
+                    }
+                }
 
                 // Set unity IEPE sensitivity before programming the range;
                 // both values affect the scale factors reported by firmware.
-                let accel_sensitivity = format!("{channel} AccelSensitivity");
-                step = format!("写入 {accel_sensitivity}");
-                control.write_attribute(&accel_sensitivity, "1.0", setup_deadline)?;
+                let accel_sensitivity = (mode == DyblueInputType::Iepe)
+                    .then(|| format!("{channel} AccelSensitivity"));
+                if let Some(attribute) = &accel_sensitivity {
+                    step = format!("写入 {attribute}");
+                    control.write_attribute(attribute, "1.0", setup_deadline)?;
+                }
 
                 let input_range = format!("{channel} InputRange");
                 step = format!("写入 {input_range}");
@@ -136,17 +182,19 @@ impl DyblueStream {
                     )));
                 }
 
-                step = format!("校验 {accel_sensitivity}");
-                let actual_sensitivity = read_positive_attribute(
-                    &mut control,
-                    &accel_sensitivity,
-                    "灵敏度",
-                    setup_deadline,
-                )?;
-                if (actual_sensitivity - 1.0).abs() > 1e-4 {
-                    return Err(invalid_data(format!(
-                        "网口设备的 {accel_sensitivity} 与设置值 1.0 不一致（读回 {actual_sensitivity}）"
-                    )));
+                if let Some(attribute) = &accel_sensitivity {
+                    step = format!("校验 {attribute}");
+                    let actual_sensitivity = read_positive_attribute(
+                        &mut control,
+                        attribute,
+                        "灵敏度",
+                        setup_deadline,
+                    )?;
+                    if (actual_sensitivity - 1.0).abs() > 1e-4 {
+                        return Err(invalid_data(format!(
+                            "网口设备的 {attribute} 与设置值 1.0 不一致（读回 {actual_sensitivity}）"
+                        )));
+                    }
                 }
 
                 let scale_multiplier = format!("{channel} ScaleMultiplier");
@@ -430,8 +478,8 @@ mod tests {
     use crate::cpal_input::{DyblueOpenConfig, HostKind, InputConfig, InputFault, InputStream};
     use crate::dyblue_protocol::{
         decode_24bit_frames,
-        tests::{local_listener, read_command, reply_attribute, serve_probe},
-        DyblueEndpoint, DYBLUE_OPEN_RESOLVE_BUDGET,
+        tests::{local_listener, read_command, reply_attribute, serve_probe, serve_probe_geometry},
+        DyblueEndpoint, DyblueInputType, DYBLUE_DEFAULT_INPUT_TYPE, DYBLUE_OPEN_RESOLVE_BUDGET,
     };
     use std::io::{BufReader, Read, Write};
     use std::net::{TcpListener, TcpStream};
@@ -450,6 +498,7 @@ mod tests {
                 channels: 1,
                 sample_rate: 51_200,
                 channel_ranges_v: vec![2.5],
+                channel_input_types: vec![DYBLUE_DEFAULT_INPUT_TYPE],
                 endpoints,
             }),
             max_callback_frames: 8,
@@ -493,6 +542,10 @@ mod tests {
         }
     }
 
+    fn read_setup_read(control: &mut BufReader<TcpStream>, attribute: &str) {
+        assert_eq!(read_command(control), format!("READ iio:device0 {attribute}"));
+    }
+
     fn serve_setup(listener: TcpListener) -> (BufReader<TcpStream>, BufReader<TcpStream>) {
         serve_setup_with_write_delay(listener, Duration::ZERO)
     }
@@ -521,8 +574,12 @@ mod tests {
         serve_probe(listener, Some("Available"), Duration::ZERO);
         let mut control = socket(listener);
         serve_device_settings(&mut control, ack_delay);
+        let input_type = "INPUT voltage0 InputType";
+        read_setup_write(&mut control, input_type, "IEPE");
+        control.get_mut().write_all(b"4\n").unwrap();
+        read_setup_read(&mut control, input_type);
+        reply_attribute(control.get_mut(), "IEPE");
         for (attribute, value) in [
-            ("INPUT voltage0 InputType", "IEPE"),
             ("INPUT voltage0 AccelSensitivity", "1.0"),
             ("INPUT voltage0 InputRange", requested_range),
         ] {
@@ -535,7 +592,7 @@ mod tests {
             ("ScaleMultiplier", "1.42045455"),
             ("ScaleDivisor", "1000000"),
         ] {
-            assert_eq!(read_command(&mut control), format!("READ iio:device0 INPUT voltage0 {attribute}"));
+            read_setup_read(&mut control, &format!("INPUT voltage0 {attribute}"));
             let readback = readback_override.filter(|readback| readback.attribute == attribute);
             let padded = format!(" \t{value} ");
             reply_attribute(control.get_mut(), readback.map_or(padded.as_str(), |r| r.reported));
@@ -731,6 +788,183 @@ mod tests {
         assert!(!clipped, "36 mV clipped on the ±0.1 V range: {output:?}");
         assert!((f64::from(output[0]) - 0.0361235797).abs() < 2e-9);
         assert_eq!(divisor, 1_000_000.0);
+    }
+
+    #[test]
+    fn dyblue_setup_verifies_mixed_input_types_and_decodes_volts() {
+        let _serial = serialize();
+        let (listener, endpoint) = local_listener();
+        let server = thread::spawn(move || {
+            serve_probe_geometry(&listener, "VE3668N", Some("Available"), Duration::ZERO, 3);
+            let mut control = socket(&listener);
+            serve_device_settings(&mut control, Duration::ZERO);
+            for (index, (mode, range, multiplier, divisor)) in [
+                ("IEPE", "0.5", "1.5", "1024"),
+                ("SingleEnded", "2.5", "4", "2048"),
+                ("Differential", "1", "0.25", "512"),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let attribute = |name| format!("INPUT voltage{index} {name}");
+                let write = |control: &mut BufReader<TcpStream>, name, value: &str| {
+                    read_setup_write(control, &attribute(name), value);
+                    writeln!(control.get_mut(), "{}", value.len()).unwrap();
+                };
+                let read = |control: &mut BufReader<TcpStream>, name, value: &str| {
+                    read_setup_read(control, &attribute(name));
+                    reply_attribute(control.get_mut(), value);
+                };
+                write(&mut control, "InputType", mode);
+                read(&mut control, "InputType", &format!(" \t{mode} "));
+                if index == 0 {
+                    write(&mut control, "AccelSensitivity", "1.0");
+                }
+                write(&mut control, "InputRange", range);
+                read(&mut control, "InputRange", range);
+                if index == 0 {
+                    read(&mut control, "AccelSensitivity", "1.0000000000");
+                }
+                read(&mut control, "ScaleMultiplier", multiplier);
+                read(&mut control, "ScaleDivisor", divisor);
+            }
+            let mut data = socket(&listener);
+            assert_eq!(read_command(&mut control), "");
+            assert_eq!(read_command(&mut data), "");
+        });
+        let mut config = config(vec![endpoint]);
+        config.channels = 3;
+        config.channel_scales_v = vec![1.0; 3];
+        let options = config.dyblue.as_mut().unwrap();
+        options.channels = 3;
+        options.channel_ranges_v = vec![0.5, 2.5, 1.0];
+        options.channel_input_types = vec![
+            DyblueInputType::Iepe,
+            DyblueInputType::SingleEnded,
+            DyblueInputType::Differential,
+        ];
+        let sockets = DyblueStream::open_with_budgets(
+            &config,
+            Arc::new(AudioProcessLease::try_acquire().unwrap()),
+            DYBLUE_OPEN_RESOLVE_BUDGET,
+            Duration::from_secs(2),
+            |_| {},
+        )
+        .expect("the mixed-mode handshake must complete");
+        let payload: Vec<_> = [256_i32, -128, 512, -1]
+            .into_iter()
+            .flat_map(i32::to_le_bytes)
+            .collect();
+        let mut output = [0.0; 3];
+        assert!(!decode_24bit_frames(&payload, &sockets.scales, &mut output).unwrap());
+        assert_eq!(output, [0.375, -0.25, 0.25]);
+        drop(sockets);
+        server.join().unwrap();
+    }
+
+    fn input_type_error(
+        write_rc: &'static [u8],
+        readback: Option<&'static [u8]>,
+    ) -> (String, Option<InputFault>) {
+        const ATTRIBUTE: &str = "INPUT voltage0 InputType";
+        let _serial = serialize();
+        let (listener, endpoint) = local_listener();
+        let server = thread::spawn(move || {
+            serve_probe(&listener, Some("Available"), Duration::ZERO);
+            let mut control = socket(&listener);
+            serve_device_settings(&mut control, Duration::ZERO);
+            read_setup_write(&mut control, ATTRIBUTE, "Differential");
+            control.get_mut().write_all(write_rc).unwrap();
+            if let Some(response) = readback {
+                // An empty response withholds the reply until the client times out.
+                read_setup_read(&mut control, ATTRIBUTE);
+                control.get_mut().write_all(response).unwrap();
+            }
+            assert_eq!(read_command(&mut control), "", "the failed setup must stop here");
+        });
+        let mut config = config(vec![endpoint]);
+        config.dyblue.as_mut().unwrap().channel_input_types[0] = DyblueInputType::Differential;
+        let mut fault = None;
+        let error = DyblueStream::open_with_budgets(
+            &config,
+            Arc::new(AudioProcessLease::try_acquire().unwrap()),
+            DYBLUE_OPEN_RESOLVE_BUDGET,
+            Duration::from_millis(500),
+            |reported| fault = Some(reported),
+        )
+        .err()
+        .expect("the input mode handshake must fail");
+        assert!(error.contains(ATTRIBUTE), "{error}");
+        if readback.is_some() {
+            assert!(
+                error.contains("校验 INPUT voltage0 InputType（预期 Differential）"),
+                "{error}"
+            );
+        }
+        server.join().unwrap();
+        (error, fault)
+    }
+
+    #[test]
+    fn dyblue_setup_diagnoses_clean_input_type_write_rejections() {
+        for (readback, reason) in [
+            (b"11\nSingleEnded\n".as_slice(), "读回 SingleEnded"),
+            (b"12\nDifferential\n".as_slice(), "读回 Differential"),
+            (b"-2\n".as_slice(), "设备未返回当前模式"),
+            (b"1\n\xff\n".as_slice(), "回读失败：网口设备属性不是有效文本"),
+        ] {
+            let (error, fault) = input_type_error(b"-22\n", Some(readback));
+            assert_eq!(fault, Some(InputFault::DeviceError));
+            assert!(error.contains("拒绝") && error.contains(reason), "{error}");
+        }
+    }
+
+    #[test]
+    fn dyblue_setup_rejects_input_type_mismatch_or_unusable_readback() {
+        for (readback, reason) in [
+            (b"11\nSingleEnded\n".as_slice(), "读回 SingleEnded"),
+            (b"-2\n".as_slice(), "设备未返回当前模式"),
+            (b"1\n\xff\n".as_slice(), "网口设备属性不是有效文本"),
+        ] {
+            let (error, fault) = input_type_error(b"12\n", Some(readback));
+            assert_eq!(fault, Some(InputFault::DeviceError));
+            assert!(error.contains(reason), "{error}");
+        }
+    }
+
+    #[test]
+    fn dyblue_setup_preserves_input_type_readback_timeout() {
+        let (error, fault) = input_type_error(b"12\n", Some(b""));
+        assert_eq!(fault, Some(InputFault::InputTimeout));
+        assert!(error.starts_with("dyblue 打开超时"), "{error}");
+    }
+
+    #[test]
+    fn dyblue_setup_does_not_read_input_type_after_malformed_write_rc() {
+        let (error, fault) = input_type_error(b"invalid\n", None);
+        assert_eq!(fault, Some(InputFault::DeviceError));
+        assert!(error.contains("写入 INPUT voltage0 InputType"), "{error}");
+        assert!(error.contains("返回了无效的状态或长度"), "{error}");
+    }
+
+    #[test]
+    fn dyblue_setup_rejects_incorrect_input_type_count_before_connecting() {
+        let _serial = serialize();
+        let (listener, endpoint) = local_listener();
+        listener.set_nonblocking(true).unwrap();
+        for count in [0, 2] {
+            let mut config = config(vec![endpoint.clone()]);
+            config.dyblue.as_mut().unwrap().channel_input_types =
+                vec![DYBLUE_DEFAULT_INPUT_TYPE; count];
+            let error = InputStream::open(&config)
+                .err()
+                .expect("invalid channel mode count");
+            assert_eq!(
+                listener.accept().unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+            assert!(error.contains("输入模式数量") && error.contains("通道数"), "{error}");
+        }
     }
 
     fn open_with_readback(

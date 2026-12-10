@@ -1152,7 +1152,8 @@ mod tests {
         assert_eq!(freeze(), before);
         let mut edit = SaveCalibration { hardware_id: 1, expected_hardware_revision: 4,
             expected_calibration_revision: 3, channel_index: 0, trusted: false, correction_db: None,
-            standard_spl: None, dyblue_full_scale_v_peak: None, full_scale_v_peak: Some(2.5), range_only: true };
+            standard_spl: None, dyblue_full_scale_v_peak: None, full_scale_v_peak: Some(2.5),
+            range_only: true, dyblue_input_type: None };
         develop_managed_input_write::save_manual_calibration(&path, dir.path(), &edit).unwrap();
         assert_eq!(freeze(), before);
         edit.range_only = false;

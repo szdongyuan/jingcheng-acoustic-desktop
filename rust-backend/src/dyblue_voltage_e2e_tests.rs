@@ -16,6 +16,7 @@ use super::{
 use jingchen_backend::{
     develop_analysis_inputs::{FrozenDevelopAnalysis, RegisteredPcmFacts},
     develop_capture_audio::{DevelopArtifactIdentity, DevelopAudioSpec},
+    dyblue_protocol::{DyblueInputType, DYBLUE_DEFAULT_INPUT_TYPE},
     live_monitor_output::MonitorCallbackSlot,
     playback_output::render_clip_to_vec,
     wav_store::WavSpec,
@@ -51,6 +52,7 @@ fn volts(frame: usize, rms: f64) -> f64 {
 }
 
 struct Register {
+    mode: DyblueInputType,
     range: String,
     sensitivity: f64,
     divisor: f64,
@@ -59,7 +61,7 @@ struct Register {
 struct Firmware {
     channels: [Register; 2],
     verified_setups: usize,
-    opens: Vec<[String; 2]>,
+    opens: Vec<[(String, DyblueInputType); 2]>,
     violations: Vec<String>,
 }
 
@@ -80,6 +82,7 @@ impl Card {
         let endpoint = json!({"ip":"127.0.0.1","port":listener.local_addr().unwrap().port()});
         let state = Arc::new(Mutex::new(Firmware {
             channels: std::array::from_fn(|_| Register {
+                mode: DYBLUE_DEFAULT_INPUT_TYPE,
                 range: "10".into(),
                 sensitivity: 0.05,
                 divisor: ADC / 10.0 * 0.05,
@@ -133,7 +136,7 @@ impl Card {
         self.rms_bits.store(rms.to_bits(), Relaxed);
     }
 
-    fn assert_stream(&self, range: f64, opens_before: usize) {
+    fn assert_stream(&self, range: f64, mode_ch2: DyblueInputType, opens_before: usize) {
         let state = self.state.lock().unwrap();
         assert!(
             state.violations.is_empty(),
@@ -148,7 +151,7 @@ impl Card {
         let token = jingchen_backend::dyblue_protocol::canonical_range(range).unwrap();
         assert_eq!(
             state.opens.last().unwrap(),
-            &[token.to_owned(), token.to_owned()]
+            &[(token.to_owned(), DyblueInputType::Iepe), (token.to_owned(), mode_ch2)]
         );
     }
 }
@@ -165,6 +168,12 @@ impl Drop for Card {
 
 fn serve_card(socket: TcpStream, state: &Mutex<Firmware>, rms_bits: &AtomicU64) -> io::Result<()> {
     const MASK: &str = "00000203"; // two analog lanes + DIN1
+    const INPUT_TYPE_READ: u8 = 1 << 4;
+    const SENSITIVITY_READ: u8 = 1 << 1;
+    const VOLTAGE_READBACKS: u8 = 0b1_1101;
+    let expected_readbacks = |reg: &Register| {
+        VOLTAGE_READBACKS | if reg.mode == DyblueInputType::Iepe { SENSITIVITY_READ } else { 0 }
+    };
     socket.set_nonblocking(false)?;
     socket.set_nodelay(true)?;
     socket.set_read_timeout(Some(DEADLINE))?;
@@ -193,22 +202,28 @@ fn serve_card(socket: TcpStream, state: &Mutex<Firmware>, rms_bits: &AtomicU64) 
                     ["DeviceStatus"] => Some("Available".into()),
                     ["SamplingFrequency"] => Some(RATE.to_string()),
                     ["INPUT", name, attr] => channel(name).and_then(|ch| {
-                        if configuring && stage[ch] != 3 {
-                            registers
-                                .violations
-                                .push(format!("read {name} {attr} before range latch"));
+                        let expected_stage = if attr == "InputType" { 1 } else { 3 };
+                        if configuring && (stage[ch] != expected_stage
+                            || (attr == "AccelSensitivity" && registers.channels[ch].mode != DyblueInputType::Iepe)) {
+                            registers.violations.push(format!(
+                                "read {name} {attr} at stage {}, expected {expected_stage}",
+                                stage[ch]
+                            ));
                         }
                         let reg = &registers.channels[ch];
                         let (bit, value) = match attr {
+                            "InputType" => (INPUT_TYPE_READ, reg.mode.as_wire().into()),
                             "InputRange" => (1, reg.range.clone()),
-                            "AccelSensitivity" => (2, reg.sensitivity.to_string()),
+                            "AccelSensitivity" => (SENSITIVITY_READ, reg.sensitivity.to_string()),
                             "ScaleMultiplier" => (4, "1".into()),
                             "ScaleDivisor" => (8, reg.divisor.to_string()),
                             _ => return None,
                         };
-                        if configuring && readbacks != [15, 15] {
+                        if configuring {
+                            let expected = registers.channels.each_ref().map(expected_readbacks);
+                            let complete_before = readbacks == expected;
                             readbacks[ch] |= bit;
-                            if readbacks == [15, 15] && stage == [3, 3] {
+                            if !complete_before && readbacks == expected && stage == [3, 3] {
                                 registers.verified_setups += 1;
                             }
                         }
@@ -239,11 +254,14 @@ fn serve_card(socket: TcpStream, state: &Mutex<Firmware>, rms_bits: &AtomicU64) 
                         let ch = channel(name).unwrap();
                         let mut registers = state.lock().unwrap();
                         let reg = &mut registers.channels[ch];
-                        let expected = match attr {
-                            "InputType" if value == "IEPE" => 0,
+                        let (expected, next, valid) = match attr {
+                            "InputType" => {
+                                reg.mode = DyblueInputType::from_wire(value).unwrap();
+                                (0, 1, true)
+                            }
                             "AccelSensitivity" => {
                                 reg.sensitivity = value.parse().unwrap();
-                                1
+                                (1, 2, reg.mode == DyblueInputType::Iepe && value == "1.0")
                             }
                             "InputRange" => {
                                 let range: f64 = value.parse().unwrap();
@@ -253,20 +271,24 @@ fn serve_card(socket: TcpStream, state: &Mutex<Firmware>, rms_bits: &AtomicU64) 
                                 );
                                 reg.range = value.into();
                                 // Real firmware latches divisor here, not on sensitivity writes.
-                                reg.divisor = ADC / range * reg.sensitivity;
-                                2
+                                if reg.mode == DyblueInputType::Iepe {
+                                    reg.divisor = ADC / range * reg.sensitivity;
+                                    (2, 3, reg.sensitivity == 1.0)
+                                } else {
+                                    reg.divisor = 1_000_000.0;
+                                    (1, 3, true)
+                                }
                             }
                             _ => panic!("unexpected channel WRITE: {line} {value}"),
                         };
-                        if !configuring
-                            || stage[ch] != expected
-                            || (expected != 0 && reg.sensitivity != 1.0)
+                        if !configuring || !valid || stage[ch] != expected
+                            || (expected != 0 && readbacks[ch] & INPUT_TYPE_READ == 0)
                         {
                             registers
                                 .violations
                                 .push(format!("{name} {attr}={value} at stage {}", stage[ch]));
                         }
-                        stage[ch] = expected + 1;
+                        stage[ch] = next;
                     }
                     _ => panic!("unexpected WRITE: {line}"),
                 }
@@ -279,27 +301,27 @@ fn serve_card(socket: TcpStream, state: &Mutex<Firmware>, rms_bits: &AtomicU64) 
                         .violations
                         .push("OPEN2 without one complete, verified control setup".into());
                 }
-                let ranges = registers.channels.each_ref().map(|reg| reg.range.clone());
-                data = Some(ranges.each_ref().map(|s| s.parse::<f64>().unwrap()));
-                registers.opens.push(ranges);
+                data = Some(registers.channels.each_ref().map(|reg| reg.divisor));
+                let setup = registers.channels.each_ref().map(|reg| (reg.range.clone(), reg.mode));
+                registers.opens.push(setup);
                 clock = Instant::now();
                 writeln!(socket.get_mut(), "0")?;
             }
             ["READBUF2", "iio:device0", requested] => {
-                let ranges = data.expect("READBUF2 before OPEN2");
+                let divisors = data.expect("READBUF2 before OPEN2");
                 let frames = (requested.parse::<usize>().unwrap() / 12).min(512);
                 clock += Duration::from_secs_f64(frames as f64 / f64::from(RATE));
                 thread::sleep(clock.saturating_duration_since(Instant::now()));
                 let rms = f64::from_bits(rms_bits.load(Relaxed));
                 let mut packet = format!("{}\n{MASK}\n", frames * 12).into_bytes();
                 for _ in 0..frames {
-                    for (ch, range) in ranges.into_iter().enumerate() {
+                    for (ch, divisor) in divisors.into_iter().enumerate() {
                         let v = if ch == 0 {
                             volts(frame, rms)
                         } else {
                             -volts(frame, 0.007)
                         };
-                        let count = (v * ADC / range).round() as i32;
+                        let count = (v * divisor).round() as i32;
                         assert!((-8_388_608..8_388_608).contains(&count));
                         // The top byte is not part of the signed ADC sample.
                         packet.extend_from_slice(&[
@@ -456,7 +478,13 @@ fn edit_range(rpc: &mut RpcHarness, asset: &mut Value, range: f64) {
     }
 }
 
-fn measure(rpc: &mut RpcHarness, asset: &Value, job: usize, purpose: &str) -> (String, Value) {
+fn edit_ch2_mode(rpc: &mut RpcHarness, asset: &Value, mode: DyblueInputType) -> Value {
+    rpc.ok("devices.save_managed_calibration", json!({"hardware_id":asset["hardware_id"],
+        "expected_hardware_revision":asset["hardware_revision"],"expected_calibration_revision":asset["calibration_revision"],
+        "channel_index":1,"range_only":true,"dyblue_input_type":mode}))["managed_input"].clone()
+}
+
+fn measure(rpc: &mut RpcHarness, asset: &Value, job: usize, channel: u16, purpose: &str) -> (String, Value) {
     let binding = rpc.ok(
         "devices.native_binding",
         json!({"hardware_id":asset["hardware_id"]}),
@@ -464,7 +492,7 @@ fn measure(rpc: &mut RpcHarness, asset: &Value, job: usize, purpose: &str) -> (S
     let job_id = format!("{job:032x}");
     rpc.ok("devices.calibration_start", json!({"hardware_id":asset["hardware_id"], "job_id":job_id,
         "expected_hardware_revision":asset["hardware_revision"],"expected_calibration_revision":asset["calibration_revision"],
-        "expected_binding_revision":binding["binding_revision"],"channel_index":0,"reference_db":94,
+        "expected_binding_revision":binding["binding_revision"],"channel_index":channel,"reference_db":94,
         "level_correction_db":0.0,"purpose":purpose,"duration_s":2}));
     let reading = poll(
         || rpc.ok("devices.calibration_status", json!({"job_id":job_id})),
@@ -579,6 +607,7 @@ fn closed_loop_matrix() {
         "channel_index":0,"trusted":true,"correction_db":120.0,"standard_spl":94.0,"snapshot_copy":true}))["managed_input"].clone();
     assert_eq!(asset["calibration"]["version"], 2);
     assert_eq!(asset["calibration"]["channels"][0]["standard_spl"], 94.0);
+    asset = edit_ch2_mode(&mut rpc, &asset, DyblueInputType::SingleEnded);
     init_capture_fixture(&fixture, &asset["hardware_id"], 2.0);
     {
         let db = Connection::open(&fixture.db_path).unwrap();
@@ -685,7 +714,7 @@ fn closed_loop_matrix() {
                 .unwrap_or_else(|| panic!("{label} missing live dominant_hz: {preview}"));
             close(&format!("{label} live dominant_hz"), live_dom_hz, 1000.0, 2.0);
             if index == 0 {
-                card.assert_stream(range, opens_before);
+                card.assert_stream(range, DyblueInputType::SingleEnded, opens_before);
                 assert_ne!(
                     generation.as_deref(),
                     view["source_generation"].as_str(),
@@ -817,16 +846,23 @@ fn closed_loop_matrix() {
         let opens_before = card.state.lock().unwrap().opens.len();
         edit_range(&mut rpc, &mut asset, range);
         card.tone(0.05);
-        let (_, tested) = measure(&mut rpc, &asset, 2 * index + 1, "test");
+        let (_, tested) = measure(&mut rpc, &asset, 3 * index + 1, 1, "test");
+        close(
+            &format!("{range} V single-ended test AC Vrms"),
+            db(tested["rms"].as_f64().unwrap()),
+            db(0.007),
+            0.01,
+        );
+        card.assert_stream(range, DyblueInputType::SingleEnded, opens_before);
+        let (_, tested) = measure(&mut rpc, &asset, 3 * index + 2, 0, "test");
         close(
             &format!("{range} V calibration test AC Vrms"),
             db(tested["rms"].as_f64().unwrap()),
             -26.0206,
             0.01,
         );
-        card.assert_stream(range, opens_before);
         card.tone(0.050118723);
-        let (job, measured) = measure(&mut rpc, &asset, 2 * index + 2, "calibration");
+        let (job, measured) = measure(&mut rpc, &asset, 3 * index + 3, 0, "calibration");
         let correction = measured["correction_db"].as_f64().unwrap();
         close(
             &format!("{range} V calibrator correction"),
@@ -845,7 +881,13 @@ fn closed_loop_matrix() {
         );
     }
     spread("94 dB calibrator corrections", &corrections, 0.01);
-    assert!(card.state.lock().unwrap().violations.is_empty());
+
+    // Change only CH2's mode while the last calibration stream is idle.
+    let opens_before = card.state.lock().unwrap().opens.len();
+    asset = edit_ch2_mode(&mut rpc, &asset, DyblueInputType::Differential);
+    let (_, tested) = measure(&mut rpc, &asset, 3 * RANGES.len() + 1, 1, "test");
+    card.assert_stream(10.0, DyblueInputType::Differential, opens_before);
+    close("differential test AC Vrms", db(tested["rms"].as_f64().unwrap()), db(0.007), 0.01);
     let float = float_run.unwrap();
     assert_eq!(
         verify_capture(&db_path, &legacy, "WAV_PCM", "PCM_S16LE"),

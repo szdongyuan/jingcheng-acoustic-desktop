@@ -8,7 +8,9 @@ use std::{
     sync::{Mutex, MutexGuard},
 };
 
-use jingchen_backend::dyblue_protocol::{canonical_range, DYBLUE_DEFAULT_RANGE_V};
+use jingchen_backend::dyblue_protocol::{
+    canonical_range, DyblueInputType, DYBLUE_DEFAULT_INPUT_TYPE, DYBLUE_DEFAULT_RANGE_V,
+};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -154,6 +156,8 @@ struct AssetRanges {
 struct ChannelRange {
     channel_index: u16,
     full_scale_v_peak: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    input_type: Option<DyblueInputType>,
     trusted: bool,
     correction_db: Option<f64>,
     channel_calibration_revision: u64,
@@ -175,6 +179,10 @@ pub(crate) struct BindingSync {
 struct PendingUpdate {
     full_scale_v_peak: f64,
     expected_source_range_v: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    input_type: Option<DyblueInputType>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    expected_source_input_type: Option<DyblueInputType>,
     expected_source_revision: u64,
     expected_target_revision: u64,
     #[serde(default = "legacy_version")]
@@ -308,7 +316,7 @@ impl Sidecars<'_> {
                 {
                     target.correction_db =
                         target.correction_db.map(|db| db - 20.0 * v_peak.log10());
-                    active.stage(target, v_peak, CALIBRATION_VERSION, None);
+                    active.stage(target, v_peak, None, asset.is_dyblue(), CALIBRATION_VERSION, None);
                 }
                 updates.push((asset.hardware_id, encode_calibration_json(&channels)));
             }
@@ -349,20 +357,23 @@ impl Sidecars<'_> {
         (
             Option<crate::develop_native_binding::NativeBinding>,
             Option<Vec<f64>>,
+            Option<Vec<DyblueInputType>>,
         ),
         RpcError,
     > {
         let asset = crate::develop_managed_inputs::read_by_hardware_id(config, hardware_id)?;
-        let ranges = match asset {
-            Some(asset) => Some(
-                self.reconcile(&read_inventory(config)?)?
-                    .resolve_channel_ranges(&asset)?,
-            ),
-            _ => None,
+        let (ranges, input_types) = if let Some(asset) = asset {
+            let state = self.reconcile(&read_inventory(config)?)?;
+            (
+                Some(state.resolve_channel_ranges(&asset)?),
+                state.resolve_channel_input_types(&asset)?,
+            )
+        } else {
+            (None, None)
         };
         let binding_path = self.data.join("develop_cpal_bindings.db");
         let binding = NativeBindingStore::new(&binding_path).current(config, hardware_id)?;
-        Ok((binding, ranges))
+        Ok((binding, ranges, input_types))
     }
 
     pub(crate) fn save_workbench(
@@ -385,10 +396,12 @@ impl Sidecars<'_> {
         for asset in &assets {
             if let Some(entry) = state.ranges.assets.get(&asset.hardware_id) {
                 for channel in &entry.channels {
-                    if workbench_conflict(payload, asset.hardware_id, channel, asset.is_dyblue()) {
+                    let dyblue = asset.is_dyblue();
+                    if workbench_conflict(payload, asset.hardware_id, channel, dyblue, None) {
                         return Err(workbench_conflict_error(
                             asset.hardware_id,
                             channel.channel_index,
+                            if dyblue { "量程或输入模式" } else { "量程" },
                         ));
                     }
                 }
@@ -484,6 +497,7 @@ impl RangeState {
                     .map(|(cal, &range)| ChannelRange {
                         channel_index: cal.channel_index,
                         full_scale_v_peak: range,
+                        input_type: asset.is_dyblue().then_some(DYBLUE_DEFAULT_INPUT_TYPE),
                         trusted: cal.trusted,
                         correction_db: cal.correction_db,
                         channel_calibration_revision: cal.channel_calibration_revision,
@@ -501,12 +515,14 @@ impl RangeState {
         asset: &ManagedInputAsset,
         target: &CalibrationChannel,
         range_v: Option<f64>,
+        input_type: Option<DyblueInputType>,
         binding_sync: Option<BindingSync>,
     ) -> Result<bool, RpcError> {
         let id = asset.hardware_id;
         let index = usize::from(target.channel_index);
+        let dyblue = asset.is_dyblue();
         let stored = self.ranges.assets.get(&id);
-        if !asset.is_dyblue() && range_v.is_none() && stored.is_none() {
+        if !dyblue && range_v.is_none() && stored.is_none() {
             return Ok(false);
         }
         let range_only = asset.calibration.version == CALIBRATION_VERSION
@@ -519,26 +535,29 @@ impl RangeState {
                 (ranges[index], Some(ranges))
             }
         };
-        let range = range_v.unwrap_or(previous);
-        if range != previous || range_only {
-            // Validate the exact repair replay would make before recording the intent.
-            let mut candidate = self.workbench.clone();
-            if repair_workbench_range(
-                &mut candidate,
-                id,
-                target.channel_index,
-                previous,
-                range,
-                range_only,
-            ) {
-                validate_workbench_write(&candidate)?;
-            }
-        }
         if let Some(ranges) = resolved {
             self.materialize(asset, &ranges);
         }
         let channel = &mut self.ranges.assets.get_mut(&id).unwrap().channels[index];
-        channel.stage(target, range, asset.calibration.version, binding_sync);
+        if let Some(previous_mode) = channel.effective_input_type(dyblue).filter(|_| input_type.is_some()) {
+            check_workbench_mode(&self.workbench, id, channel.channel_index, previous_mode)?;
+        }
+        let range = range_v.unwrap_or(previous);
+        let pending = channel.stage(
+            target,
+            range,
+            input_type,
+            dyblue,
+            asset.calibration.version,
+            binding_sync,
+        );
+        if range != previous || range_only || pending.input_type != pending.expected_source_input_type {
+            // Validate the exact repair replay would make before recording the intent.
+            let mut candidate = self.workbench.clone();
+            if repair_workbench_channel(&mut candidate, id, target.channel_index, pending) {
+                validate_workbench_write(&candidate)?;
+            }
+        }
         files.persist(&self.ranges, "range_stage")?;
         Ok(true)
     }
@@ -576,7 +595,7 @@ impl RangeState {
             .clone()
             .ok_or_else(|| missing_range(hardware_id))?;
         channel.promote(&pending);
-        if !workbench_conflict(&self.workbench, hardware_id, channel, dyblue) {
+        if !workbench_conflict(&self.workbench, hardware_id, channel, dyblue, None) {
             channel.pending_update = None;
         }
         files.persist(&self.ranges, "range_promote")
@@ -595,30 +614,27 @@ impl RangeState {
             .iter()
             .map(|cal| {
                 let index = cal.channel_index;
-                let (range, conflict) = if let Some(entry) = authoritative {
+                let (range, input_type, conflict) = if let Some(entry) = authoritative {
                     let channel = &entry.channels[usize::from(index)];
                     // Source rows covered by an outstanding write-ahead intent are
                     // recoverable, not unexplained conflicts in a mutation reply.
-                    let conflict = channel_rows(&self.workbench, id, index).any(|row| {
-                        let value = &row["full_scale_v_peak"];
-                        let range = value.as_f64();
-                        (dyblue || !value.is_null())
-                            && range != Some(channel.full_scale_v_peak)
-                            && !channel
-                                .pending_update
-                                .as_ref()
-                                .is_some_and(|p| range == Some(p.expected_source_range_v))
-                    });
-                    (channel.full_scale_v_peak, conflict)
+                    let conflict = workbench_conflict(
+                        &self.workbench, id, channel, dyblue, channel.pending_update.as_ref(),
+                    );
+                    (channel.full_scale_v_peak, channel.effective_input_type(dyblue), conflict)
                 } else {
                     (
                         workbench_range(&self.workbench, id, index, false)?.unwrap_or(1.0),
+                        None,
                         false,
                     )
                 };
                 let mut view = json!({"channel_index":index,"full_scale_v_peak":range,
                 "trusted":cal.trusted,"correction_db":cal.correction_db,
                 "channel_calibration_revision":cal.channel_calibration_revision});
+                if let Some(input_type) = input_type {
+                    view["input_type"] = json!(input_type);
+                }
                 if conflict {
                     view["workbench_conflict"] = json!(true);
                 }
@@ -663,7 +679,7 @@ impl RangeState {
                         return Err(if dyblue {
                             missing_range(id)
                         } else {
-                            workbench_conflict_error(id, index)
+                            workbench_conflict_error(id, index, "量程")
                         });
                     }
                     Ok(range)
@@ -672,6 +688,37 @@ impl RangeState {
                 }
             })
             .collect()
+    }
+
+    #[cfg(any(feature = "production-audio", test))]
+    pub(crate) fn resolve_channel_input_types(
+        &self,
+        asset: &ManagedInputAsset,
+    ) -> Result<Option<Vec<DyblueInputType>>, RpcError> {
+        if !asset.is_dyblue() {
+            return Ok(None);
+        }
+        let id = asset.hardware_id;
+        let entry = self.ranges.assets.get(&id).ok_or_else(|| missing_range(id))?;
+        let modes = entry.channels.iter().map(|channel| {
+            let mode = channel.effective_input_type(true).expect("dyblue channel mode");
+            check_workbench_mode(&self.workbench, id, channel.channel_index, mode)?;
+            Ok(mode)
+        }).collect::<Result<Vec<_>, RpcError>>()?;
+        Ok(Some(modes))
+    }
+
+    /// Read the authoritative mode for a validated asset and channel after reconciliation.
+    pub(crate) fn channel_input_type(
+        &self,
+        asset: &ManagedInputAsset,
+        channel_index: u16,
+    ) -> Option<DyblueInputType> {
+        if !asset.is_dyblue() {
+            return None;
+        }
+        self.ranges.assets[&asset.hardware_id].channels[usize::from(channel_index)]
+            .effective_input_type(true)
     }
 
     pub(crate) fn legacy_import_correction(&self, hardware_id: u64, channel: u16) -> Option<f64> {
@@ -692,6 +739,7 @@ impl RangeState {
                         asset.hardware_id,
                         channel,
                         asset.is_dyblue(),
+                        None,
                     )
                 {
                     channel.pending_update = None;
@@ -769,9 +817,17 @@ impl RangeState {
                             dirty = true;
                         }
                     }
+                    let active_mode = active.effective_input_type(dyblue);
+                    let mode_changed = active_mode != pending.effective_target_input_type(active, dyblue);
                     if active.full_scale_v_peak != pending.full_scale_v_peak
+                        || mode_changed
                         || !active.matches(sqlite, version)
                     {
+                        if mode_changed && pending.expected_source_input_type.is_none() {
+                            // Keep the inferred source for repair if a retry sees the promoted mode.
+                            pending.expected_source_input_type = active_mode;
+                            active.pending_update = Some(pending.clone());
+                        }
                         active.promote(&pending);
                         migrated |= pending.is_migration();
                         dirty = true;
@@ -808,14 +864,7 @@ impl RangeState {
         }
         let mut workbench_changed = false;
         for (id, index, pending) in &repairs {
-            workbench_changed |= repair_workbench_range(
-                &mut self.workbench,
-                *id,
-                *index,
-                pending.expected_source_range_v,
-                pending.full_scale_v_peak,
-                pending.is_range_only(),
-            );
+            workbench_changed |= repair_workbench_channel(&mut self.workbench, *id, *index, pending);
         }
         if workbench_changed {
             files.checkpoint("workbench_repair")?;
@@ -832,19 +881,28 @@ impl RangeState {
 }
 
 impl ChannelRange {
+    fn effective_input_type(&self, dyblue: bool) -> Option<DyblueInputType> {
+        dyblue.then(|| self.input_type.unwrap_or(DYBLUE_DEFAULT_INPUT_TYPE))
+    }
+
     fn stage(
         &mut self,
         target: &CalibrationChannel,
         range: f64,
+        input_type: Option<DyblueInputType>,
+        dyblue: bool,
         version: u8,
         binding_sync: Option<BindingSync>,
-    ) {
+    ) -> &PendingUpdate {
         if self.calibration_version != version {
             self.legacy_import_correction_db = self.correction_db;
         }
-        self.pending_update = Some(PendingUpdate {
+        let expected_source_input_type = self.effective_input_type(dyblue);
+        self.pending_update.insert(PendingUpdate {
             full_scale_v_peak: range,
             expected_source_range_v: self.full_scale_v_peak,
+            input_type: input_type.or(expected_source_input_type),
+            expected_source_input_type,
             expected_source_revision: self.channel_calibration_revision,
             expected_target_revision: target.channel_calibration_revision,
             source_calibration_version: self.calibration_version,
@@ -852,7 +910,7 @@ impl ChannelRange {
             expected_trusted: target.trusted,
             expected_correction_db: target.correction_db,
             binding_sync,
-        });
+        })
     }
 
     fn matches(&self, cal: &CalibrationChannel, version: u8) -> bool {
@@ -868,6 +926,9 @@ impl ChannelRange {
         }
         self.calibration_version = pending.target_calibration_version;
         self.full_scale_v_peak = pending.full_scale_v_peak;
+        if let Some(mode) = pending.input_type {
+            self.input_type = Some(mode);
+        }
         self.channel_calibration_revision = pending.expected_target_revision;
         self.trusted = pending.expected_trusted;
         self.correction_db = pending.expected_correction_db;
@@ -893,6 +954,10 @@ impl PendingUpdate {
             && self.expected_correction_db == cal.correction_db
     }
 
+    fn effective_target_input_type(&self, active: &ChannelRange, dyblue: bool) -> Option<DyblueInputType> {
+        self.input_type.or(active.effective_input_type(dyblue))
+    }
+
     fn valid(&self, active: &ChannelRange, dyblue: bool) -> bool {
         let same_revision = self.expected_source_revision == self.expected_target_revision;
         let step = match (
@@ -915,10 +980,12 @@ impl PendingUpdate {
             }
             _ => false,
         };
+        let active_mode = active.effective_input_type(dyblue);
         let snapshot = (
             active.calibration_version,
             active.channel_calibration_revision,
             active.full_scale_v_peak,
+            active_mode,
         );
         step && valid_range(dyblue, self.full_scale_v_peak)
             && valid_range(dyblue, self.expected_source_range_v)
@@ -927,12 +994,14 @@ impl PendingUpdate {
                     self.source_calibration_version,
                     self.expected_source_revision,
                     self.expected_source_range_v,
+                    self.expected_source_input_type.or(active_mode),
                 )
                 || snapshot
                     == (
                         self.target_calibration_version,
                         self.expected_target_revision,
                         self.full_scale_v_peak,
+                        self.effective_target_input_type(active, dyblue),
                     ))
     }
 }
@@ -955,24 +1024,35 @@ fn matching_row(row: &Value, id: &str, index: u16) -> bool {
     matches_id && row["physical_channel"].as_f64() == Some(f64::from(index) + 1.0)
 }
 
-fn repair_workbench_range(
-    doc: &mut Value,
-    id: u64,
-    index: u16,
-    previous: f64,
-    target: f64,
-    fill_missing: bool,
-) -> bool {
+fn workbench_input_type(row: &Value) -> DyblueInputType {
+    Option::<DyblueInputType>::deserialize(&row["input_type"])
+        .expect("validated workbench input type")
+        .unwrap_or(DYBLUE_DEFAULT_INPUT_TYPE)
+}
+
+fn repair_workbench_channel(doc: &mut Value, id: u64, index: u16, pending: &PendingUpdate) -> bool {
     let id = id.to_string();
     let mut changed = false;
+    let previous = pending.expected_source_range_v;
+    let target = pending.full_scale_v_peak;
+    let mode_change = pending.expected_source_input_type.zip(pending.input_type)
+        .filter(|(source, target)| source != target);
     for row in doc["rows"].as_array_mut().expect("validated workbench") {
+        if !matching_row(row, &id, index) {
+            continue;
+        }
         let range = &row["full_scale_v_peak"];
-        if matching_row(row, &id, index)
-            && ((previous != target && range.as_f64() == Some(previous))
-                || (fill_missing && range.is_null()))
+        if (previous != target && range.as_f64() == Some(previous))
+            || (pending.is_range_only() && range.is_null())
         {
             row["full_scale_v_peak"] = json!(target);
             changed = true;
+        }
+        if let Some((source, target)) = mode_change {
+            if workbench_input_type(row) == source {
+                row["input_type"] = json!(target);
+                changed = true;
+            }
         }
     }
     changed
@@ -998,27 +1078,46 @@ fn workbench_range(
                     valid_range(false, range)
                 }
             })
-            .ok_or_else(|| workbench_conflict_error(id, index))?;
+            .ok_or_else(|| workbench_conflict_error(id, index, "量程"))?;
         if common.is_some_and(|previous| previous != range) {
-            return Err(workbench_conflict_error(id, index));
+            return Err(workbench_conflict_error(id, index, "量程"));
         }
         common = Some(range);
     }
     Ok(common)
 }
 
-fn workbench_conflict(doc: &Value, id: u64, channel: &ChannelRange, dyblue: bool) -> bool {
+fn workbench_conflict(
+    doc: &Value,
+    id: u64,
+    channel: &ChannelRange,
+    dyblue: bool,
+    pending: Option<&PendingUpdate>,
+) -> bool {
     channel_rows(doc, id, channel.channel_index).any(|row| {
         let range = &row["full_scale_v_peak"];
-        (dyblue || !range.is_null()) && range.as_f64() != Some(channel.full_scale_v_peak)
+        let range_conflict = (dyblue || !range.is_null())
+            && range.as_f64() != Some(channel.full_scale_v_peak)
+            && !pending.is_some_and(|p| range.as_f64() == Some(p.expected_source_range_v));
+        range_conflict || channel.effective_input_type(dyblue).is_some_and(|mode| {
+            let row_mode = workbench_input_type(row);
+            row_mode != mode && !pending.is_some_and(|p| Some(row_mode) == p.expected_source_input_type)
+        })
     })
 }
 
-fn workbench_conflict_error(id: u64, index: u16) -> RpcError {
+fn check_workbench_mode(doc: &Value, id: u64, index: u16, mode: DyblueInputType) -> Result<(), RpcError> {
+    if channel_rows(doc, id, index).any(|row| workbench_input_type(row) != mode) {
+        return Err(workbench_conflict_error(id, index, "输入模式"));
+    }
+    Ok(())
+}
+
+fn workbench_conflict_error(id: u64, index: u16, setting: &str) -> RpcError {
     (
         "WORKBENCH_RANGE_CONFLICT",
         format!(
-            "输入设备 {id} 的物理通道 {} 与通道工作台量程不一致",
+            "输入设备 {id} 的物理通道 {} 与通道工作台{setting}不一致",
             u32::from(index) + 1
         ),
     )
@@ -1065,6 +1164,7 @@ fn validate(doc: &Value) -> Result<(), RpcError> {
                         row["calibration_source"].as_str(),
                         Some("default" | "manual" | "acoustic_capture")
                     ))
+                && Option::<DyblueInputType>::deserialize(&row["input_type"]).is_ok()
         })
     {
         return Err(("INVALID_ARGUMENT", "通道列表数据无效".into()));
