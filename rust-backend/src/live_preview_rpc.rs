@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use jingchen_backend::capture_worker::LivePreviewReceiver;
 use jingchen_backend::legacy_channel::DEFAULT_SPL_TIME_CONSTANT;
+use jingchen_backend::legacy_config::parse_config_channel_roles;
 use jingchen_backend::live_spl::LiveSpl;
 use jingchen_backend::record_analysis::stft_color_scale;
 use serde::Serialize;
@@ -126,9 +127,12 @@ struct SplSettings {
     sensitivity_pa_per_v: f64,
 }
 
-pub(crate) fn settings_for(config: &Value, channels: &[ChannelPlan]) -> Vec<Settings> {
-    let vibration = config["vibration_view_channel_index"].as_u64();
-    channels
+pub(crate) fn try_settings_for(
+    config: &Value,
+    channels: &[ChannelPlan],
+) -> Result<Vec<Settings>, &'static str> {
+    let roles = parse_config_channel_roles(config)?;
+    Ok(channels
         .iter()
         .map(|channel| {
             let source_channel = channel.physical_index;
@@ -142,7 +146,7 @@ pub(crate) fn settings_for(config: &Value, channels: &[ChannelPlan]) -> Vec<Sett
             let overlap = row
                 .and_then(|value| value["stft_overlap"].as_f64())
                 .unwrap_or(0.5);
-            let sound = vibration != Some(source_channel as u64);
+            let sound = !roles.vibration_channels.contains(&(source_channel as u16));
             Settings {
                 source_channel,
                 stft: StftSettings {
@@ -155,7 +159,14 @@ pub(crate) fn settings_for(config: &Value, channels: &[ChannelPlan]) -> Vec<Sett
                     .then(|| loudness_preview::settings(row, channel.sensitivity_pa_per_v)),
             }
         })
-        .collect()
+        .collect())
+}
+
+// Some preview fixtures use Null as shorthand for a config with no settings.
+#[cfg(test)]
+fn settings_for(config: &Value, channels: &[ChannelPlan]) -> Vec<Settings> {
+    let defaults = json!({});
+    try_settings_for(if config.is_null() { &defaults } else { config }, channels).unwrap()
 }
 
 fn spl_settings(
@@ -675,6 +686,31 @@ mod tests {
             read(&rolling)["channels"][0]["spl"]["end_frame"],
             (origin + 1301).to_string()
         );
+    }
+
+    #[test]
+    fn capture_rpc_preview_renders_six_lanes_without_acoustic_meters_on_either_vibration_lane() {
+        let ordered = [7, 3, 6, 2, 1, 0];
+        let mut config = json!({"vibration_channel_indices":[3,2], "vibration_view_channel_index":2});
+        let channels = plan(&ordered.map(|channel| (channel, 1.0)));
+        let settings = try_settings_for(&config, &channels).unwrap();
+        let loudness_sources: Vec<_> = settings.iter().filter(|lane| lane.loudness.is_some())
+            .map(|lane| lane.source_channel).collect();
+        assert_eq!(loudness_sources, [7, 6, 1, 0]);
+        let mut rolling = RollingInput::new(48_000, settings, 1024, 0);
+        let expected = ordered.map(|channel| (channel + 1) as f32 / 16.0);
+        rolling.push(0, &expected.repeat(2048), Instant::now());
+        let snapshot = serde_json::to_value(rolling.graph_input().compute(1, 0, &mut DspEngine::new())).unwrap();
+        let lanes = snapshot["channels"].as_array().unwrap();
+        assert_eq!(lanes.len(), ordered.len());
+        for ((lane, source), amplitude) in lanes.iter().zip(ordered).zip(expected) {
+            assert_eq!(lane["source_channel"], source);
+            assert_eq!(lane["waveform"][0]["min"], amplitude);
+            assert_eq!(lane["spl"].is_null(), [2, 3].contains(&source));
+        }
+        config["vibration_channel_indices"] = json!("malformed");
+        // A malformed list must not be treated as a scalar-only vibration configuration.
+        assert!(try_settings_for(&config, &channels).is_err());
     }
 
     #[test]

@@ -12,8 +12,8 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use jingchen_backend::capture_manifest::{
-    FreshSourceCommitError, JudgmentLabel, JudgmentSource, ManifestError, ManifestStore,
-    StagedConfirmedPrefix, VerifiedPartialRecording,
+    CaptureManifest, FreshSourceCommitError, JudgmentLabel, JudgmentSource, ManifestError,
+    ManifestStore, StagedConfirmedPrefix, VerifiedPartialRecording,
 };
 use jingchen_backend::capture_pcm_archive::{
     self, LivePcmEvidence, LivePcmHandoff, PcmArchiveError, ProjectedPcmEvidence, RawPcmEvidence,
@@ -28,6 +28,7 @@ use jingchen_backend::capture_worker::{
 };
 use jingchen_backend::config_id_history::{SelectionGenerations, CONFIG_SELECTION_CHANGED};
 use jingchen_backend::cpal_input::HostKind;
+use jingchen_backend::legacy_config::parse_config_channel_roles;
 use jingchen_backend::pretrigger_ring::GenerationTrigger;
 use jingchen_backend::qpc_alignment::{QpcClock, TriggerQpc};
 use jingchen_backend::reserved_capture_session::{
@@ -2084,6 +2085,24 @@ struct FrozenDashboard {
     channels: Value,
 }
 
+impl FrozenDashboard {
+    fn from_manifest(manifest: &CaptureManifest) -> Result<Self, &'static str> {
+        let roles = parse_config_channel_roles(&manifest.config_snapshot)?;
+        Ok(Self {
+            layout: manifest.config_snapshot.get("result_dashboard_layout").cloned()
+                .unwrap_or_else(jingchen_backend::dashboard_layout::default_layout),
+            channels: Value::Array(manifest.source_channels.iter().map(|&source| {
+                let vibration = roles.vibration_channels.contains(&source);
+                json!({
+                    "source_channel": source,
+                    "kind": if vibration { "vibration" } else { "acoustic" },
+                    "primary_vibration": roles.primary_vibration == Some(source),
+                })
+            }).collect()),
+        })
+    }
+}
+
 struct PlannedCapture {
     input: ReservedCaptureSessionInput,
     wav_path: PathBuf,
@@ -2159,14 +2178,7 @@ fn build_request(
     )
     .map_err(|error| RpcError::from(error).1)?;
     let manifest = request.manifest();
-    let dashboard = FrozenDashboard {
-        layout: manifest.config_snapshot.get("result_dashboard_layout").cloned()
-            .unwrap_or_else(jingchen_backend::dashboard_layout::default_layout),
-        channels: json!(manifest.source_channels.iter().map(|&source| {
-            let vibration = manifest.config_snapshot["vibration_view_channel_index"].as_u64() == Some(u64::from(source));
-            json!({"source_channel":source, "kind":if vibration { "vibration" } else { "acoustic" }})
-        }).collect::<Vec<_>>()),
-    };
+    let dashboard = FrozenDashboard::from_manifest(manifest)?;
     Ok(PlannedCapture {
         input: ReservedCaptureSessionInput {
             input: request.input_config().clone(),
@@ -2184,10 +2196,7 @@ fn build_request(
         },
         wav_path: request.manifest().wav_path.clone(),
         audio_data_id: request.manifest().audio_data_id.clone(),
-        preview_settings: live_preview_rpc::settings_for(
-            &request.manifest().config_snapshot,
-            &plan.channels,
-        ),
+        preview_settings: live_preview_rpc::try_settings_for(&manifest.config_snapshot, &plan.channels)?,
         current_meter: plan.current_meter,
         monitor: plan.monitor,
         dashboard,
@@ -3390,6 +3399,32 @@ fn retain_for_recovery(job: &Job, detail: String, owner: impl Sized) -> ! {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_dashboard_keeps_six_physical_slots_and_marks_only_the_designated_primary() {
+        use jingchen_backend::capture_manifest::LegacyMetadata;
+        let temp = tempfile::tempdir().unwrap();
+        let ordered = vec![7, 3, 6, 2, 1, 0];
+        let manifest = CaptureManifest::new(
+            "run-1".into(), "audio-1".into(), temp.path().join("audio.wav"), 48_000,
+            ordered.clone(), 48_000,
+            LegacyMetadata { product_model: String::new(), record_date: "2026-11-20".into(), barcode: None, analyse_config: None },
+            json!({"config_id": 1, "selected_channels": ordered,
+                "vibration_channel_indices": [3, 2], "vibration_view_channel_index": 2}),
+            json!({}), json!({}),
+        ).unwrap();
+        let job = Job::new("20".into(), 1, CaptureStart::Manual);
+        job.state().dashboard = Some(Arc::new(FrozenDashboard::from_manifest(&manifest).unwrap()));
+        let reply = job.snapshot_with_dashboard(true);
+        assert_eq!(reply["dashboard_channels"], json!([
+            {"source_channel":7, "kind":"acoustic", "primary_vibration":false},
+            {"source_channel":3, "kind":"vibration", "primary_vibration":false},
+            {"source_channel":6, "kind":"acoustic", "primary_vibration":false},
+            {"source_channel":2, "kind":"vibration", "primary_vibration":true},
+            {"source_channel":1, "kind":"acoustic", "primary_vibration":false},
+            {"source_channel":0, "kind":"acoustic", "primary_vibration":false},
+        ]));
+    }
 
     #[test]
     fn factory_workorder_preserves_exact_legacy_fields_and_edge_identity() {

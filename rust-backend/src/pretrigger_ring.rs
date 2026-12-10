@@ -1947,6 +1947,25 @@ mod tests {
     }
 
     #[test]
+    fn six_lane_seed_and_recovery_keep_both_vibration_lanes_raw() {
+        let mut ring = PretriggerRing::new_dual(7, 8000, 6, 4, 4, 1, 8192).unwrap();
+        let policy = CaptureFilterPolicy::new(true, &[2, 3], 20_000);
+        let raw = [1., 2., -0.0, 4., 5., 6., 21., 22., 23., -0.0, 25., 26.];
+        let filtered = [11., 12., 13., 14., 15., 16., 31., 32., 33., 34., 35., 36.];
+        ring.push_dual(7, 3, &raw[..6], &filtered[..6], None).unwrap();
+        ring.push_dual(7, 4, &raw[6..], &filtered[6..], None).unwrap();
+        let pin = ring.pin(7, 3..5).unwrap();
+        let columns = [5, 3, 0, 2, 1, 4];
+        let expected = [16.0_f32, 4., 11., -0.0, 12., 15., 36., -0.0, 31., 23., 32., 35.].map(f32::to_bits);
+        let mut seed = [0.0; 12];
+        ring.copy_projected_with_policy(pin, &columns, policy, &mut seed).unwrap();
+        assert_eq!(seed.map(f32::to_bits), expected);
+        let mut recovery = [0.0; 12];
+        ring.copy_projected_for_recovery_with_policy(pin, &columns, policy, &mut recovery).unwrap();
+        assert_eq!(recovery.map(f32::to_bits), expected);
+    }
+
+    #[test]
     fn recovery_projection_does_not_change_transfer_acknowledgement_state() {
         let mut ring = ring(5, 4, 1);
         ring.push(11, 0, &values(0, 4), None).unwrap();

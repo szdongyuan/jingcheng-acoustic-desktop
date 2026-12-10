@@ -7,6 +7,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+use crate::legacy_config::MAX_SELECTED_CHANNELS;
+
 pub const LIVE_PREVIEW_PACKET_FRAMES: usize = 1024;
 const SLOTS: usize = 8;
 
@@ -53,8 +55,9 @@ pub fn live_preview_channel(
     source_channels: &[usize],
 ) -> Result<(LivePreviewSender, LivePreviewReceiver), &'static str> {
     if sample_rate == 0
-        || !(1..=2).contains(&source_channels.len())
-        || (source_channels.len() == 2 && source_channels[0] == source_channels[1])
+        || !(1..=MAX_SELECTED_CHANNELS).contains(&source_channels.len())
+        || source_channels.iter().enumerate()
+            .any(|(i, channel)| source_channels[..i].contains(channel))
     {
         return Err("invalid live preview source");
     }
@@ -248,6 +251,29 @@ mod tests {
                 assert_eq!(chunk.start_frame(), (first + index * packet) as u64);
                 assert_eq!(chunk.samples(), expected);
             }
+        }
+    }
+
+    #[test]
+    fn preview_packets_preserve_six_ordered_lanes_and_reject_duplicate_maps() {
+        let channels = [7, 3, 6, 2, 1, 0];
+        let (mut sender, receiver) = live_preview_channel(48_000, &channels).unwrap();
+        assert_eq!(receiver.source_channels(), channels);
+        assert!(sender.matches_source(48_000, &channels));
+        assert!(!sender.matches_source(48_000, &[7, 3, 2, 6, 1, 0]));
+        for invalid in [&[][..], &[7, 3, 6, 2, 1, 3], &[7, 3, 6, 2, 1, 0, 4]] {
+            assert!(live_preview_channel(48_000, invalid).is_err(), "{invalid:?}");
+        }
+        let count = receiver.packet_frames();
+        let samples: Vec<_> = (0..2 * count).flat_map(|frame| {
+            channels.map(|channel| (10 * frame + channel) as f32)
+        }).collect();
+        sender.publish(17, &samples[..42]);
+        sender.publish(24, &samples[42..]);
+        for (i, expected) in samples.chunks_exact(count * channels.len()).enumerate() {
+            let packet = receiver.try_recv().unwrap();
+            assert_eq!(packet.start_frame(), (17 + i * count) as u64);
+            assert_eq!(packet.samples(), expected);
         }
     }
 

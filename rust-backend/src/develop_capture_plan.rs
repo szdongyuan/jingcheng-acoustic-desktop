@@ -143,11 +143,8 @@ impl CapturePlan {
             return Err(("MANAGED_INPUT_MIGRATION_REQUIRED", "受管输入校准版本尚未升级，请重新加载设备配置".into()));
         }
         let row = &raw["config"];
-        let columns: Vec<u16> = row["selected_channels"]
-            .as_str()
-            .and_then(|text| serde_json::from_str(text).ok())
-            .filter(|channels: &Vec<u16>| !channels.is_empty())
-            .ok_or_else(|| invalid("请选择录音通道"))?;
+        let endpoint = &hardware.descriptor;
+        let columns = capture_columns(row, endpoint.input_channels).map_err(invalid)?;
         let mut calibration_order = columns.clone();
         calibration_order.sort_unstable();
         hardware.freeze_referenced_channels(
@@ -155,7 +152,6 @@ impl CapturePlan {
             hardware.calibration_revision,
             &calibration_order,
         )?;
-        let endpoint = &hardware.descriptor;
         let rate = endpoint.sample_rate_hz;
         if rate < 1.0
             || rate > f64::from(u32::MAX)
@@ -267,6 +263,24 @@ impl CapturePlan {
             .map_err(|_| capacity())?;
         Ok(plan)
     }
+}
+
+/// Validate the persisted row before legacy normalization can infer a selection.
+pub(crate) fn capture_columns(
+    config: &Value,
+    input_channels: u16,
+) -> std::result::Result<Vec<u16>, &'static str> {
+    let selected = legacy_config::parse_raw_selected_channels(config.get("selected_channels"))?
+        .filter(|selected| !selected.is_empty())
+        .ok_or("请选择 1 至 6 个不重复的输入通道")?;
+    let roles = legacy_config::parse_config_channel_roles(config)?;
+    legacy_config::validate_channel_roles(
+        &selected,
+        &roles.vibration_channels,
+        roles.primary_vibration,
+        Some(input_channels),
+    )?;
+    Ok(selected)
 }
 
 fn golden_error(error: impl std::fmt::Display) -> (&'static str, String) {
@@ -639,6 +653,72 @@ mod tests {
             calibration_sha256: String::new(),
         };
         (raw, hardware)
+    }
+
+    #[test]
+    fn station_capture_read_admits_six_ordered_channels_and_rejects_invalid_raw_roles() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE test_config_table(config_id INTEGER,config_name TEXT,
+                 input_hardware_device_id INTEGER,input_device_samplerate REAL,selected_channels TEXT,
+                 vibration_channel_indices TEXT,vibration_view_channel_index INTEGER,
+                 record_duration REAL,analysis_duration REAL,analysis_window_offset_ms INTEGER);
+             CREATE TABLE channel_config_table(channel_config_id INTEGER,config_id INTEGER,channel_index INTEGER);
+             CREATE TABLE managed_audio_input_table(hardware_id INTEGER,alias TEXT,hardware_revision INTEGER,
+                 stable_backend_uid TEXT,descriptor_device_name TEXT,descriptor_hostapi_name TEXT,
+                 descriptor_sample_rate_hz REAL,descriptor_input_channels INTEGER,calibration_revision INTEGER,
+                 calibration_json TEXT,created_time TEXT,updated_time TEXT);
+             INSERT INTO test_config_table VALUES(1,'Fixture',3,48000,'[7,3,6,2,1,0]',NULL,NULL,1,1,0);
+             INSERT INTO channel_config_table VALUES(1,1,0),(2,1,3),(3,1,2),(4,1,1),(5,1,6),(6,1,7);",
+        ).unwrap();
+        let calibration = json!({"version":2,"channels":(0..8).map(|index| json!({
+            "channel_index":index,"trusted":true,"channel_calibration_revision":1,"correction_db":0.0
+        })).collect::<Vec<_>>()});
+        conn.execute(
+            "INSERT INTO managed_audio_input_table VALUES(3,'Fixture',1,NULL,'USB','Windows WASAPI',48000,8,1,?1,'2026','2026')",
+            [calibration.to_string()],
+        ).unwrap();
+        let tx = conn.unchecked_transaction().unwrap();
+        let set_roles = |selected: &str, roles: Option<&str>, primary: Option<u16>| {
+            tx.execute("UPDATE test_config_table SET selected_channels=?1, vibration_channel_indices=?2,
+                vibration_view_channel_index=?3", params![selected, roles, primary]).unwrap();
+        };
+        let ordered = [7, 3, 6, 2, 1, 0];
+        let six = "[7,3,6,2,1,0]";
+        for (roles, vibration) in [
+            ("[3,2]", &[3, 2][..]),
+            ("[3,6,2,1,0]", &[3, 6, 2, 1, 0][..]),
+        ] {
+            set_roles(six, Some(roles), Some(2));
+            if vibration.len() == 5 {
+                tx.execute("UPDATE test_config_table SET selected_channels=?1", [six.as_bytes()]).unwrap();
+            }
+            let plan = CapturePlan::read(&tx, 1, &Value::Null).unwrap();
+            assert_eq!(plan.physical_columns, ordered);
+            assert_eq!(plan.spec.channels, 6);
+            assert_eq!(plan.config_snapshot["channel_mapping"]["channel_order"], json!(ordered));
+            assert_eq!(plan.config_snapshot["config"]["vibration_view_channel_index"], 2);
+            for channel in ordered {
+                assert_eq!(plan.filter_policy.filters_channel(channel), !vibration.contains(&channel));
+            }
+        }
+        for (selected, roles, primary, message) in [
+            ("[7,3,6,2,1,0,4]", None, None, "1 至 6"),
+            ("[3,2]", Some("[3,2]"), Some(2), "声学通道"),
+            ("[0]", None, Some(0), "声学通道"),
+            (six, Some("oops"), Some(2), "振动"),
+            (six, Some("[]"), Some(2), "主振动"),
+            (six, Some("[3,2]"), Some(7), "主振动"),
+            (six, Some("[4]"), Some(4), "已选"),
+            ("[8,0]", None, None, "硬件通道范围"),
+            ("[0,0]", None, None, "不重复"),
+            ("[]", None, None, "1 至 6"),
+        ] {
+            set_roles(selected, roles, primary);
+            let (code, detail) = CapturePlan::read(&tx, 1, &Value::Null).err().unwrap();
+            assert_eq!(code, "CONFIG_ERROR", "{selected}: {detail}");
+            assert!(detail.contains(message), "{selected}: {detail}");
+        }
     }
 
     #[test]
