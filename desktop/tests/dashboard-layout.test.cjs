@@ -495,6 +495,39 @@ test('historical import rejects the entire v2 map when a config assignment targe
   assert.deepEqual(panels.map(p => p.chartChannel), [null, null, null]);
 });
 
+test('three-column layout previews show concise subtitles and role accents without shortening tooltips or options', async () => {
+  const { DashboardLayoutDialog } = await server.ssrLoadModule('/src/DashboardLayoutDialog.tsx');
+  await withMountedChart(async ({ document, renderElement }) => {
+    document.defaultView.backend = { invokeDashboardLayout: async () => ({ ok: true, value: {
+      config_id: '7', revision: 'layout-rev', uses_default: false,
+      selected_channels: sixPhysical.map(lane => lane.source_channel), vibration_channels: [2, 3], vibration_channel: 2,
+      layout: { ...sixSlots, version: 2, panels: sixSlots.panels.filter(p => p.type !== 'result_summary') },
+    } }) };
+    await renderElement(React.createElement(DashboardLayoutDialog,
+      { configId: '7', develop: true, canEdit: true, onClose() {}, onSaved() {} }));
+
+    const card = id => document.querySelector(`[data-panel-id="${id}"]`);
+    for (const [id, subtitle, title, accent] of [
+      ['acoustic', '主声学 · CH1', '主声学通道 · CH1', 'is-acoustic'],
+      ['primary-vib', '主振动 · CH3（PLC）', '主振动通道 · CH3（PLC）', 'is-vibration'],
+      ['slot-4', '第 4 路 · CH4（振动）', '第 4 选中通道 · CH4（振动）', 'is-vibration'],
+      ['slot-6', '第 6 路 · CH8（声学）', '第 6 选中通道 · CH8（声学）', 'is-acoustic'],
+    ]) {
+      const preview = card(id);
+      assert.equal(preview.querySelector(':scope > small').textContent, subtitle, id);
+      assert.equal(preview.title, title, id);
+      assert.ok(preview.classList.contains(accent), id);
+    }
+
+    const optionText = value => document.querySelector(`[name="panel_channel"] option[value="${value}"]`).textContent;
+    assert.equal(optionText('primary_acoustic'), '主声学通道 · CH1');
+    await React.act(async () => card('slot-4').click());
+    assert.equal(optionText('vibration'), '主振动通道 · CH3（PLC）');
+    assert.equal(optionText('selected_4'), '第 4 选中通道 · CH4（振动）');
+    assert.equal(optionText('selected_6'), '第 6 选中通道 · CH8（声学）');
+  });
+});
+
 test('layout dialog previews six-slot roles, warns for acoustic vibration binding and validates mutation readback', async () => {
   const { DashboardLayoutDialog } = await server.ssrLoadModule('/src/DashboardLayoutDialog.tsx');
   const raw = { config_id: '7', revision: 'layout-rev', uses_default: false, selected_channels: [0, 1, 2, 3],

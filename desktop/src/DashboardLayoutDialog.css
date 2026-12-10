@@ -1,10 +1,10 @@
 .dashboard-layout-channel-legend {
-  display: flex; flex-wrap: wrap; align-items: center; gap: 6px;
-  padding: 8px; border: 1px solid var(--ind-border-subtle, #e2e8f0); border-radius: 4px;
-  background: var(--ind-surface-subtle, #f5f7fa); font-size: 12px;
+  display: flex; flex-wrap: wrap; align-items: center; gap: 5px;
+  padding: 6px 8px; border: 1px solid var(--ind-border-subtle, #e2e8f0); border-radius: 4px;
+  background: var(--ind-surface-subtle, #f5f7fa); font-size: 11px;
 }
 .dashboard-layout-channel-chip {
-  white-space: nowrap; padding: 3px 6px; border: 1px solid var(--ind-border-subtle, #e2e8f0);
+  white-space: nowrap; padding: 2px 5px; border: 1px solid var(--ind-border-subtle, #e2e8f0);
   border-radius: 4px; background: var(--ind-surface, #fff);
 }
 
@@ -68,11 +68,15 @@
   border-color: #93b4f8;
 }
 
-.dashboard-layout-card strong, .dashboard-layout-card small {
+.dashboard-layout-card.is-vibration { border-left: 3px solid #7c3aed; }
+.dashboard-layout-card.is-acoustic { border-left: 3px solid #1d5fd6; }
+
+.dashboard-layout-card strong {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.dashboard-layout-card > small { font-size: 11px; overflow-wrap: anywhere; }
 
 .dashboard-layout-actions {
   display: flex;

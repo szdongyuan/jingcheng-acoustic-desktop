@@ -58,10 +58,11 @@ function readPosition(input: PositionText): Position | null {
   return { row: Number(input.row) - 1, column: Number(input.column) - 1, row_span: Number(input.row_span), column_span: Number(input.column_span) };
 }
 
-function channelLabel(channel: DashboardChannel, snapshot: LayoutSnapshot) {
+function channelLabel(channel: DashboardChannel, snapshot: LayoutSnapshot, format: 'full' | 'compact' = 'full') {
   const { selectedChannels, vibrationChannel, vibrationChannels } = snapshot;
-  const title = dashboardChannelTitles[channel];
   const slot = selectedSlotIndex(channel);
+  const title = format === 'full' ? dashboardChannelTitles[channel]
+    : slot >= 0 ? `第 ${slot + 1} 路` : dashboardChannelTitles[channel].replace(/通道$/, '');
   if (slot >= 0) {
     const physical = selectedChannels[slot];
     return physical === undefined ? `${title}（未选中）` : `${title} · CH${physical + 1}（${vibrationChannels.includes(physical) ? '振动' : '声学'}）`;
@@ -153,15 +154,17 @@ function LayoutPreview({ layout, selected, target, snapshot, canMove, onCell, on
       {cells.map((cell, index) => <div key={index} className="dashboard-layout-cell" aria-hidden="true"
         style={{ ...placement(cell), background: target?.row === cell.row && target.column === cell.column ? '#dcefe9' : undefined }}
         onClick={() => { if (canMove) onCell(cell); }} />)}
-      {layout.panels.map(panel => <button key={panel.id} type="button" className="dashboard-layout-card"
+      {layout.panels.map(panel => <button key={panel.id} type="button"
+        className={'dashboard-layout-card' + (panel.type === 'result_summary' ? '' : panel.type.startsWith('vibration_') ? ' is-vibration' : ' is-acoustic')}
         data-testid="dashboard-layout-panel" data-panel-id={panel.id} aria-pressed={selected === panel.id}
+        title={channelLabel(panel.channel, snapshot)}
         style={placement(panel, panel.row_span, panel.column_span)}
         onPointerDown={event => grab(event, panel)} onPointerUp={drop} onPointerCancel={cancel} onLostPointerCapture={cancel}
         onClick={event => {
           if (event.detail !== 0 && dragged.current === panel.id) { dragged.current = null; return; }
           onPanel(panel.id);
         }}>
-        <strong>{dashboardPanelTitles[panel.type]}</strong><small>{channelLabel(panel.channel, snapshot)}</small>
+        <strong>{dashboardPanelTitles[panel.type]}</strong><small>{channelLabel(panel.channel, snapshot, 'compact')}</small>
       </button>)}
     </div>
   </div>;

@@ -115,7 +115,10 @@
 }
 .develop-config-channel-choices { margin: 0; min-width: 0; padding: 6px 10px 8px; border: 1px solid var(--ind-border); border-radius: 4px; }
 .develop-config-channel-choices legend { padding: 0 4px; font-size: 12px; color: var(--ind-muted); font-weight: 600; }
-.config-input-channel-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(112px, 1fr)); gap: 6px; }
+.config-input-channel-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 6px; }
+@media (width < 640px) {
+  .config-input-channel-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
 .config-input-channel-grid .config-input-channel-choice {
   display: flex; flex-direction: row; align-items: center; gap: 6px; padding: 6px;
   border: 1px solid var(--ind-border-subtle); border-radius: 4px; background: var(--ind-surface-subtle);

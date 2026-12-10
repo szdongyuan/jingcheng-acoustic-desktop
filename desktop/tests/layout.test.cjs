@@ -9305,7 +9305,8 @@ test('dashboard layout editor checks spans, preserves pointer grab offset and sa
     assert.equal(card('wide-spectrum').style.gridRow, '2 / span 2');
     assert.equal(card('wide-spectrum').style.gridColumn, '2 / span 2');
     await change('panel_channel', 'selected_2');
-    assert.match(card('wide-spectrum').textContent, /第 2 选中通道.*CH1（声学）/);
+    assert.equal(card('wide-spectrum').querySelector('small').textContent, '第 2 路 · CH1（声学）');
+    assert.equal(card('wide-spectrum').title, '第 2 选中通道 · CH1（声学）');
     await change('delete_row', '2');
     await click('删除行');
     assert.match(dialog.textContent, /占用该行的面板/);
