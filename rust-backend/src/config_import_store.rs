@@ -12,14 +12,17 @@ use jingchen_backend::config_read::{
     get_config_in_transaction, get_import_dependencies_in_transaction,
 };
 use jingchen_backend::config_timing::window_fits;
+use jingchen_backend::dashboard_layout;
 use jingchen_backend::fault_type_codec;
 use jingchen_backend::golden_assets::GoldenBinding;
 use jingchen_backend::legacy_channel::{
     derive_stft_win_hop, normalize_channel, DEFAULT_SPL_TIME_CONSTANT,
 };
 use jingchen_backend::legacy_config::{
-    normalize_config, valid_capture_highpass_cutoff_hz, CAPTURE_HIGHPASS_20HZ_COLUMN,
-    CAPTURE_HIGHPASS_CUTOFF_HZ_COLUMN, DEFAULT_CAPTURE_HIGHPASS_CUTOFF_HZ,
+    normalize_config, parse_config_channel_roles, parse_raw_selected_channels,
+    valid_capture_highpass_cutoff_hz, validate_channel_roles, ChannelRoles,
+    CAPTURE_HIGHPASS_20HZ_COLUMN, CAPTURE_HIGHPASS_CUTOFF_HZ_COLUMN,
+    DEFAULT_CAPTURE_HIGHPASS_CUTOFF_HZ, VIBRATION_CHANNEL_INDICES_COLUMN,
 };
 use jingchen_backend::record_analysis::golden_frame_options;
 use rusqlite::{
@@ -32,6 +35,7 @@ use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 
 use crate::ai_registry::{self, ToolchainRecipe};
+use crate::config_input::{add_vibration_channel_indices_column, order_vibration_channels};
 
 type RpcError = (&'static str, String);
 type Result<T> = std::result::Result<T, RpcError>;
@@ -107,6 +111,8 @@ pub(crate) struct ImportResult {
 
 struct PreparedConfig {
     config: Fields,
+    selected_channels: Vec<u16>,
+    roles: ChannelRoles,
     channels: BTreeMap<u16, Fields>,
     archived_golden: BTreeSet<u16>,
     ai: AiBinding,
@@ -352,6 +358,22 @@ pub(crate) fn apply<P>(
             config_table.columns.insert(cutoff_col.into());
         }
     }
+    let vibration = VIBRATION_CHANNEL_INDICES_COLUMN;
+    match (
+        config_fields.contains_key(vibration),
+        config_table.columns.contains(vibration),
+    ) {
+        // A legacy overwrite must not inherit the old row's role list.
+        (false, true) => {
+            config_fields.insert(vibration.into(), Value::Null);
+        }
+        (false, false) => {}
+        (true, true) => {}
+        (true, false) => {
+            add_vibration_channel_indices_column(&tx).map_err(db_error)?;
+            config_table.columns.insert(vibration.into());
+        }
+    }
     let defaults = default_config_fields()?;
     if action == ConfigAction::Create {
         config_fields.insert("created_time".into(), json!(timestamp));
@@ -495,11 +517,33 @@ fn destination(
         prepared.ai.toolchain_id.as_deref(),
     )
     .map_err(db_error)?;
-    let matching_hardware_id = package_hardware_id.filter(|_| {
-        hardware
-            .as_ref()
-            .is_some_and(|hardware| hardware_matches(&prepared.config, hardware))
-    });
+    let matching_hardware_id = if let Some(local) = hardware
+        .as_ref()
+        .filter(|local| !managed && hardware_identity_matches(&prepared.config, local))
+    {
+        let count = local["channel_count"]
+            .as_u64()
+            .expect("matched hardware channel count");
+        if prepared.selected_channels.is_empty() {
+            return Err(invalid("请选择 1 至 6 个不重复的输入通道"));
+        }
+        validate_channel_roles(
+            &prepared.selected_channels,
+            &prepared.roles.vibration_channels,
+            prepared.roles.primary_vibration,
+            u16::try_from(count).ok(), // Larger counts contain every u16 index.
+        )
+        .map_err(invalid)?;
+        if prepared.config["monitor_channel_index"]
+            .as_u64()
+            .is_some_and(|index| index >= count)
+        {
+            return Err(invalid("监听通道超出输入硬件范围"));
+        }
+        package_hardware_id
+    } else {
+        None
+    };
     if matching_hardware_id.is_none()
         && ["input_hardware_device_id", "input_device_name"]
             .iter()
@@ -554,25 +598,16 @@ fn destination(
     })
 }
 
-fn hardware_matches(config: &Fields, hardware: &Value) -> bool {
-    let channels = hardware["channel_count"].as_u64().unwrap_or(0);
-    channels > 0
+fn hardware_identity_matches(config: &Fields, hardware: &Value) -> bool {
+    hardware["channel_count"]
+        .as_u64()
+        .is_some_and(|count| count > 0)
         && exact_device_text(config.get("input_device_name"), &hardware["device_name"])
         && exact_device_text(config.get("input_device_hostapi"), &hardware["hostapi"])
         && config
             .get("input_device_samplerate")
             .and_then(Value::as_f64)
             .is_some_and(|rate| rate > 0.0 && hardware["samplerate"].as_f64() == Some(rate))
-        && config["selected_channels"]
-            .as_array()
-            .is_some_and(|indices| {
-                indices
-                    .iter()
-                    .all(|index| index.as_u64().is_some_and(|index| index < channels))
-            })
-        && config["monitor_channel_index"]
-            .as_u64()
-            .is_none_or(|index| index < channels)
 }
 
 fn exact_device_text(imported: Option<&Value>, local: &Value) -> bool {
@@ -638,8 +673,11 @@ fn prepare(config: &Value, ai_binding: &Value) -> Result<PreparedConfig> {
         Some(Value::Array(channels)) if channels.len() <= 65_536 => channels,
         _ => return Err(invalid("导入通道列表无效")),
     };
+    let raw_selection =
+        parse_raw_selected_channels(raw.get("selected_channels")).map_err(invalid)?;
     let mut archived_golden = BTreeSet::new();
     let mut raw_channels = Vec::new();
+    let mut row_indices = Vec::new();
     let mut seen = BTreeSet::new();
     for channel in channels {
         let mut channel = object(channel)?;
@@ -650,6 +688,7 @@ fn prepare(config: &Value, ai_binding: &Value) -> Result<PreparedConfig> {
         if !seen.insert(index) {
             return Err(invalid("导入通道序号重复"));
         }
+        row_indices.push(index);
         if GOLDEN_FIELDS
             .iter()
             .any(|key| channel.get(*key).is_some_and(|value| !value.is_null()))
@@ -677,7 +716,23 @@ fn prepare(config: &Value, ai_binding: &Value) -> Result<PreparedConfig> {
         }
         raw_channels.push(Value::Object(channel));
     }
-    json_field(&mut raw, "selected_channels", true)?;
+    // Only a missing selection can inherit legacy channel rows. An explicit
+    // empty list is portable and must never become a bound selection by inference.
+    let selected_channels = raw_selection.unwrap_or(row_indices);
+    let source = Value::Object(raw);
+    let mut roles = parse_config_channel_roles(&source).map_err(invalid)?;
+    validate_channel_roles(
+        &selected_channels,
+        &roles.vibration_channels,
+        roles.primary_vibration,
+        None,
+    )
+    .map_err(invalid)?;
+    let mut raw = object(source)?;
+    raw.insert(
+        "selected_channels".into(),
+        json!(serde_json::to_string(&selected_channels).map_err(db_error)?),
+    );
     json_field(&mut raw, "result_dashboard_layout", false)?;
     if let Some(meter) = raw.remove("current_meter").filter(|value| !value.is_null()) {
         let mut meter = object(meter)?;
@@ -719,7 +774,18 @@ fn prepare(config: &Value, ai_binding: &Value) -> Result<PreparedConfig> {
     let mut normalized =
         normalize_config(&json!({"config": raw, "channels": raw_channels}), Some(0))
             .map_err(invalid)?;
+    // Legacy normalization infers rows even for explicit []; restore the
+    // validated selection and check the layout against its real slot count.
+    if selected_channels.is_empty() {
+        dashboard_layout::normalize_layout(&normalized["result_dashboard_layout"], Some(0))
+            .map_err(invalid)?;
+    }
+    normalized["selected_channels"] = json!(selected_channels);
     normalized["monitor_channel_index"] = monitor;
+    if roles.explicit_list {
+        order_vibration_channels(&selected_channels, &mut roles.vibration_channels);
+        normalized[VIBRATION_CHANNEL_INDICES_COLUMN] = json!(roles.vibration_channels);
+    }
     let mut config = object(normalized)?;
     let channels = config.remove("channels").expect("normalized channel list");
     validate_config(&config)?;
@@ -771,6 +837,8 @@ fn prepare(config: &Value, ai_binding: &Value) -> Result<PreparedConfig> {
     }
     Ok(PreparedConfig {
         config,
+        selected_channels,
+        roles,
         channels,
         archived_golden,
         ai,
@@ -787,23 +855,6 @@ fn validate_config(config: &Fields) -> Result<()> {
         .ok_or_else(timing)?;
     if !window_fits(record, analysis, offset) {
         return Err(timing());
-    }
-    let selected = config["selected_channels"]
-        .as_array()
-        .expect("normalized selected channels");
-    let indices = selected
-        .iter()
-        .map(channel_index)
-        .collect::<Option<BTreeSet<_>>>()
-        .ok_or_else(|| invalid("选中的输入通道无效"))?;
-    if selected.len() > 2 || indices.len() != selected.len() {
-        return Err(invalid("最多选择两个不同的输入通道"));
-    }
-    if !config["vibration_view_channel_index"].is_null()
-        && !channel_index(&config["vibration_view_channel_index"])
-            .is_some_and(|index| indices.contains(&index))
-    {
-        return Err(invalid("振动视图通道必须来自已选择通道"));
     }
     if !config["monitor_gain_db"]
         .as_f64()
@@ -1269,7 +1320,226 @@ mod tests {
         Ok((BTreeMap::new(), ()))
     }
 
+    use crate::config_input::tests::{six_slot_layout, SIX_CHANNELS};
+    const ROLES: &str = jingchen_backend::legacy_config::VIBRATION_CHANNEL_INDICES_COLUMN;
     const HPF: &str = jingchen_backend::legacy_config::CAPTURE_HIGHPASS_20HZ_COLUMN;
+
+    fn six_channel_package() -> Value {
+        let mut config = archive();
+        config["selected_channels"] = json!(SIX_CHANNELS);
+        config[ROLES] = json!([2, 3]);
+        config["vibration_view_channel_index"] = json!(2);
+        config["result_dashboard_layout"] = six_slot_layout(1);
+        config
+    }
+
+    #[test]
+    fn matching_six_channel_hardware_round_trips_roles_and_layout_and_legacy_overwrite_clears_roles(
+    ) {
+        use jingchen_backend::config_package_export::write_config_only_package;
+        use std::io::Cursor;
+
+        let mut conn = fixture();
+        conn.execute_batch(
+            "ALTER TABLE test_config_table ADD COLUMN result_dashboard_layout TEXT;
+            UPDATE input_hardware_table SET channel_count=8",
+        )
+        .unwrap();
+        let config = six_channel_package();
+        let ai = serde_json::from_value::<AiBinding>(binding()).unwrap();
+        let mut bytes = Cursor::new(Vec::new());
+        let before = conn.total_changes();
+        let preview = inspect(&conn, &config, &Value::Null).unwrap();
+        assert!(!preview
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("输入设备需要重新绑定")));
+        assert_eq!(conn.total_changes(), before);
+        conn.execute_batch(
+            "CREATE TRIGGER reject_import BEFORE INSERT ON channel_config_table
+            BEGIN SELECT RAISE(ABORT, 'test channel failure'); END;",
+        )
+        .unwrap();
+        assert!(apply(
+            &mut conn,
+            &config,
+            &Value::Null,
+            &preview.revision,
+            ConfigAction::Create,
+            AiAction::Clear,
+            None,
+            no_golden
+        )
+        .unwrap_err()
+        .1
+        .contains("test channel failure"));
+        let columns = Table::load(
+            &conn.unchecked_transaction().unwrap(),
+            CONFIG,
+            "config_id",
+            &[],
+        )
+        .unwrap()
+        .columns;
+        assert!(!columns.contains(ROLES));
+        assert!(inspect(&conn, &config, &Value::Null)
+            .unwrap()
+            .config_id
+            .is_none());
+        conn.execute_batch("DROP TRIGGER reject_import").unwrap();
+        let id = import_highpass(&mut conn, &config, ConfigAction::Create);
+        let raw = get_config(&conn, id).unwrap();
+        assert_eq!(raw["config"]["input_hardware_device_id"], 8);
+        assert_eq!(raw["config"][ROLES], "[3,2]");
+        let normalized = normalize_config(&raw, Some(8)).unwrap();
+        write_config_only_package(
+            &mut bytes,
+            &normalized,
+            &ai,
+            "2026-12-10T00:00:00Z",
+            &|| false,
+        )
+        .unwrap();
+        bytes.set_position(0);
+        let exported = read_config_package(bytes, &|| false).unwrap().config;
+        assert_eq!(exported["selected_channels"], json!(SIX_CHANNELS));
+        assert_eq!(exported[ROLES], json!([3, 2]));
+        assert_eq!(exported["vibration_view_channel_index"], 2);
+        assert_eq!(exported["result_dashboard_layout"], six_slot_layout(1));
+        assert_eq!(
+            import_highpass(&mut conn, &exported, ConfigAction::Overwrite),
+            id
+        );
+        assert_eq!(
+            import_highpass(&mut conn, &archive(), ConfigAction::Overwrite),
+            id
+        );
+        let legacy = get_config(&conn, id).unwrap();
+        assert_eq!(legacy["config"].get(ROLES), Some(&Value::Null));
+        assert_eq!(legacy["config"]["vibration_view_channel_index"], 0);
+        assert!(normalize_config(&legacy, Some(8))
+            .unwrap()
+            .get(ROLES)
+            .is_none());
+    }
+
+    #[test]
+    fn unmatched_and_managed_imports_keep_portable_channels_and_roles_unbound() {
+        for managed in [false, true] {
+            let mut conn = fixture();
+            if managed {
+                conn.execute_batch("CREATE TABLE managed_audio_input_table(hardware_id INTEGER)")
+                    .unwrap();
+            } else {
+                conn.execute_batch(
+                    "UPDATE input_hardware_table SET device_name='Different device'",
+                )
+                .unwrap();
+            }
+            let mut config = six_channel_package();
+            config
+                .as_object_mut()
+                .unwrap()
+                .remove("result_dashboard_layout");
+            let preview = inspect(&conn, &config, &Value::Null).unwrap();
+            let saved = apply(
+                &mut conn,
+                &config,
+                &Value::Null,
+                &preview.revision,
+                ConfigAction::Create,
+                AiAction::Clear,
+                None,
+                no_golden,
+            )
+            .unwrap();
+            for warnings in [preview.warnings, saved.warnings] {
+                assert!(warnings
+                    .iter()
+                    .any(|warning| warning.contains("输入设备需要重新绑定")));
+            }
+            let raw = get_config(&conn, saved.config_id.parse().unwrap()).unwrap();
+            assert!(raw["config"]["input_hardware_device_id"].is_null());
+            assert_eq!(raw["config"]["selected_channels"], "[7,3,6,2,1,0]");
+            assert_eq!(raw["config"][ROLES], "[3,2]");
+            assert_eq!(raw["config"]["vibration_view_channel_index"], 2);
+        }
+    }
+
+    fn assert_import_rejected(conn: &mut Connection, package: &Value) {
+        let before = conn.total_changes();
+        assert_eq!(
+            inspect(conn, package, &Value::Null).unwrap_err().0,
+            "INVALID_ARGUMENT",
+            "{package}"
+        );
+        assert_eq!(
+            apply(
+                conn,
+                package,
+                &Value::Null,
+                "unused revision",
+                ConfigAction::Create,
+                AiAction::Clear,
+                None,
+                |_| -> Result<(BTreeMap<u16, GoldenBinding>, ())> {
+                    panic!("invalid package must not publish files");
+                }
+            )
+            .unwrap_err()
+            .0,
+            "INVALID_ARGUMENT",
+            "{package}"
+        );
+        assert_eq!(conn.total_changes(), before);
+    }
+
+    #[test]
+    fn matching_hardware_rejects_out_of_bounds_inputs_and_explicit_empty_before_fallback() {
+        let mut conn = fixture();
+        for (field, value) in [
+            ("selected_channels", json!([2, 0])),
+            ("monitor_channel_index", json!(2)),
+        ] {
+            let mut package = archive();
+            package[field] = value;
+            assert_import_rejected(&mut conn, &package);
+        }
+        let mut package = archive();
+        package["selected_channels"] = json!([]);
+        package["vibration_view_channel_index"] = Value::Null;
+        assert_import_rejected(&mut conn, &package);
+        // With nonmatching hardware the same explicit empty selection stays empty.
+        package["input_device_name"] = json!("Remote device");
+        let id = import_highpass(&mut conn, &package, ConfigAction::Create);
+        let raw = get_config(&conn, id).unwrap();
+        assert_eq!(raw["config"]["selected_channels"], "[]");
+        assert_eq!(raw["channels"].as_array().unwrap().len(), 2);
+        assert!(raw["config"]["input_hardware_device_id"].is_null());
+    }
+
+    #[test]
+    fn rejects_invalid_portable_selection_and_roles_even_without_local_hardware() {
+        let mut conn = fixture();
+        for (selected, roles, primary) in [
+            (json!([0, 1, 2, 3, 4, 5, 6]), json!([]), Value::Null),
+            (json!([0, 0]), json!([]), Value::Null),
+            (json!([0, 1]), json!([0, 1]), json!(0)),
+            (json!([0]), Value::Null, json!(0)),
+            (json!([]), json!([1]), json!(1)),
+            (json!([0, 1]), json!([]), json!(0)),
+            (json!([0, 1]), json!([0, 0]), json!(0)),
+            (json!([0, 1]), json!([0]), json!(1)),
+            (json!([0, 1]), json!("bad"), Value::Null),
+        ] {
+            let mut package = archive();
+            package["input_device_name"] = json!("Remote device");
+            package["selected_channels"] = selected;
+            package[ROLES] = roles;
+            package["vibration_view_channel_index"] = primary;
+            assert_import_rejected(&mut conn, &package);
+        }
+    }
 
     fn import_highpass(conn: &mut Connection, config: &Value, action: ConfigAction) -> i64 {
         let preview = inspect(conn, config, &Value::Null).unwrap();

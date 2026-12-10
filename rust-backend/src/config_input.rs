@@ -4,13 +4,14 @@
 //! caller owns the recording/storage lease. No RPC in this module opens a
 //! native input stream or changes a hardware profile.
 
-use base64::{engine::general_purpose::STANDARD, Engine as _};
 use jingchen_backend::{
     config_read, dashboard_layout,
     legacy_config::{
         self, capture_highpass_20hz_enabled, capture_highpass_cutoff_hz,
-        valid_capture_highpass_cutoff_hz, CAPTURE_HIGHPASS_20HZ_COLUMN,
+        parse_config_channel_roles, parse_raw_selected_channels, valid_capture_highpass_cutoff_hz,
+        validate_channel_roles, validate_frozen_channel_roles, CAPTURE_HIGHPASS_20HZ_COLUMN,
         CAPTURE_HIGHPASS_CUTOFF_HZ_COLUMN, DEFAULT_CAPTURE_HIGHPASS_CUTOFF_HZ,
+        MAX_SELECTED_CHANNELS, VIBRATION_CHANNEL_INDICES_COLUMN,
     },
 };
 use rusqlite::{params, types::ValueRef, Connection, Transaction, TransactionBehavior};
@@ -51,6 +52,7 @@ pub(crate) struct InputStatus {
 struct Selection {
     hardware_id: Option<String>,
     selected_channels: Vec<u16>,
+    vibration_channel_indices: Vec<u16>,
     vibration_view_channel_index: Option<u16>,
     monitor_channel_index: Option<u16>,
     monitor_gain_db: f64,
@@ -84,6 +86,8 @@ pub(crate) struct InputEdit {
     #[serde(deserialize_with = "Deserialize::deserialize")]
     hardware_id: Option<String>,
     selected_channels: Vec<u16>,
+    #[serde(default)]
+    vibration_channel_indices: Option<Vec<u16>>,
     #[serde(deserialize_with = "Deserialize::deserialize")]
     vibration_view_channel_index: Option<u16>,
     #[serde(deserialize_with = "Deserialize::deserialize")]
@@ -120,6 +124,13 @@ pub(crate) fn add_capture_highpass_cutoff_column(tx: &Transaction<'_>) -> rusqli
     ))
 }
 
+pub(crate) fn add_vibration_channel_indices_column(tx: &Transaction<'_>) -> rusqlite::Result<()> {
+    tx.execute_batch(&format!(
+        "ALTER TABLE main.test_config_table ADD COLUMN
+        {VIBRATION_CHANNEL_INDICES_COLUMN} TEXT"
+    ))
+}
+
 #[derive(Debug, Serialize)]
 pub(crate) struct InputUpdate {
     config_id: String,
@@ -148,7 +159,7 @@ pub(crate) fn update(
     config_id: i64,
     machine_fingerprint: &str,
     expected_revision: &str,
-    edit: InputEdit,
+    mut edit: InputEdit,
 ) -> Result<InputUpdate> {
     let hardware_id = edit.hardware_id.as_deref().map(hardware_id).transpose()?;
     if !(-60.0..=35.0).contains(&edit.monitor_gain_db) {
@@ -169,6 +180,11 @@ pub(crate) fn update(
     }
     let config = &snapshot.raw["config"];
     let current = &snapshot.status.current;
+    let mut vibration = edit
+        .vibration_channel_indices
+        .take()
+        .unwrap_or_else(|| edit.vibration_view_channel_index.into_iter().collect());
+    order_vibration_channels(&edit.selected_channels, &mut vibration);
     let enabled_changed =
         current.capture_highpass_20hz_enabled != edit.capture_highpass_20hz_enabled;
     let cutoff_changed =
@@ -178,9 +194,16 @@ pub(crate) fn update(
     // channels and golden samples against a changed catalog.
     if highpass_changed
         && !edit.clear_incompatible_golden
+        && hardware_id.is_some()
         && edit.hardware_id == current.hardware_id
         && edit.selected_channels == current.selected_channels
+        && vibration == current.vibration_channel_indices
         && edit.vibration_view_channel_index == current.vibration_view_channel_index
+        && filter_only_roles_allowed(
+            &edit.selected_channels,
+            &vibration,
+            edit.vibration_view_channel_index,
+        )
         && edit.monitor_channel_index == current.monitor_channel_index
         && edit.monitor_gain_db == current.monitor_gain_db
     {
@@ -217,7 +240,13 @@ pub(crate) fn update(
                 .ok_or_else(|| invalid("请选择有效的本地受管输入硬件"))
         })
         .transpose()?;
-    validate_selection(&edit, device)?;
+    validate_input_selection(
+        &edit.selected_channels,
+        &vibration,
+        edit.vibration_view_channel_index,
+        edit.monitor_channel_index,
+        device.map(|device| device.channel_count),
+    )?;
 
     let mut warnings = Vec::new();
     let channels = snapshot.raw["channels"]
@@ -249,21 +278,21 @@ pub(crate) fn update(
             warnings.push("超出当前设备范围的同采样率黄金样本仍保存在原通道配置中。".into());
         }
     }
-    let layout = if device.is_some() {
-        set_dashboard_channels(
-            &config["result_dashboard_layout"],
-            edit.selected_channels.len(),
-            &mut warnings,
-        )
-    } else {
-        None
-    };
+    let layout = repair_dashboard_layout(
+        &config["result_dashboard_layout"],
+        edit.selected_channels.len(),
+        &mut warnings,
+    );
+    let vibration = serde_json::to_string(&vibration).map_err(db_error)?;
     let changed = highpass_changed
-        || introduces_selection_change(config, hardware_id, device, &edit)
+        || introduces_selection_change(config, hardware_id, device, &edit, &vibration)
         || layout.is_some()
         || !incompatible.is_empty();
     if changed {
         let selected = serde_json::to_string(&edit.selected_channels).map_err(db_error)?;
+        if config.get(VIBRATION_CHANNEL_INDICES_COLUMN).is_none() {
+            add_vibration_channel_indices_column(&tx).map_err(db_error)?;
+        }
         let mut highpass_assignment = String::new();
         if enabled_changed {
             if config.get(CAPTURE_HIGHPASS_20HZ_COLUMN).is_none() {
@@ -291,7 +320,8 @@ pub(crate) fn update(
              input_device_name=?2,input_device_hostapi=?3,input_device_samplerate=?4,
              selected_channels=?5,vibration_view_channel_index=?6,monitor_channel_index=?7,
              monitor_gain_db=?8,result_dashboard_layout=coalesce(?9,result_dashboard_layout),
-             {highpass_assignment}updated_time=datetime('now','+8 hours') WHERE config_id=?10"
+             {VIBRATION_CHANNEL_INDICES_COLUMN}=?10,
+             {highpass_assignment}updated_time=datetime('now','+8 hours') WHERE config_id=?11"
                 ),
                 params![
                     hardware_id,
@@ -299,10 +329,11 @@ pub(crate) fn update(
                     device.map(|device| device.hostapi.as_str()),
                     device.map(|device| device.sample_rate),
                     selected,
-                    edit.vibration_view_channel_index,
+                    edit.vibration_view_channel_index.map(i64::from),
                     edit.monitor_channel_index,
                     edit.monitor_gain_db,
                     layout,
+                    vibration,
                     config_id
                 ],
             )
@@ -525,7 +556,6 @@ fn current_selection(raw: &Value, devices: &[Device], warnings: &mut Vec<String>
     };
     let input_fields = json!({"config":{
         "selected_channels":config["selected_channels"],
-        "vibration_view_channel_index":config["vibration_view_channel_index"],
         "monitor_gain_db":config["monitor_gain_db"],
     },"channels":channels});
     let normalized = legacy_config::normalize_config(&input_fields, Some(0)).unwrap_or_else(|_| {
@@ -541,20 +571,22 @@ fn current_selection(raw: &Value, devices: &[Device], warnings: &mut Vec<String>
                 selected_channels.push(index);
             }
         }
-        if selected_channels.len() != values.len() || selected_channels.len() > 2 {
+        if selected_channels.len() != values.len()
+            || selected_channels.len() > MAX_SELECTED_CHANNELS
+        {
             warnings.push("已有的录音通道包含无效索引或超出数量，请重新选择。".into());
         }
     }
-    let (vibration_view_channel_index, monitor_channel_index) = if hardware_id.is_some() {
-        (
-            channel_index(&normalized["vibration_view_channel_index"]),
-            stored_integer(&config["monitor_channel_index"])
-                .and_then(|index| u16::try_from(index).ok()),
-        )
-    } else {
-        selected_channels.clear();
-        (None, None)
-    };
+    let (vibration_channel_indices, vibration_view_channel_index, monitor_channel_index) =
+        if hardware_id.is_some() {
+            let (vibration, primary) = read_vibration_roles(config, &selected_channels, warnings);
+            let monitor = stored_integer(&config["monitor_channel_index"])
+                .and_then(|index| u16::try_from(index).ok());
+            (vibration, primary, monitor)
+        } else {
+            selected_channels.clear();
+            (Vec::new(), None, None)
+        };
     if let Some(device) = device {
         warn_about_device(device, &selected_channels, warnings);
         if config["input_device_name"].as_str() != Some(device.name.as_str())
@@ -575,6 +607,7 @@ fn current_selection(raw: &Value, devices: &[Device], warnings: &mut Vec<String>
     Selection {
         hardware_id,
         selected_channels,
+        vibration_channel_indices,
         vibration_view_channel_index,
         monitor_channel_index,
         monitor_gain_db: normalized["monitor_gain_db"].as_f64().unwrap_or(0.0),
@@ -583,36 +616,66 @@ fn current_selection(raw: &Value, devices: &[Device], warnings: &mut Vec<String>
     }
 }
 
-fn validate_selection(edit: &InputEdit, device: Option<&Device>) -> Result<()> {
-    let Some(device) = device else {
-        if !edit.selected_channels.is_empty()
-            || edit.vibration_view_channel_index.is_some()
-            || edit.monitor_channel_index.is_some()
-        {
-            return Err(invalid("未选择输入硬件时不能保存录音、监听或振动通道"));
+pub(crate) fn validate_input_selection(
+    selected: &[u16],
+    vibration: &[u16],
+    primary: Option<u16>,
+    monitor: Option<u16>,
+    channel_count: Option<u16>,
+) -> Result<()> {
+    if let Some(count) = channel_count {
+        if selected.is_empty() {
+            return Err(invalid("请选择 1 至 6 个不重复的输入通道"));
         }
-        return Ok(());
-    };
-    let selected = &edit.selected_channels;
-    if !(1..=2).contains(&selected.len())
-        || selected.iter().any(|&index| index >= device.channel_count)
-        || (selected.len() == 2 && selected[0] == selected[1])
-    {
-        return Err(invalid("请选择一到两个不同的有效物理输入通道"));
+        if monitor.is_some_and(|index| index >= count) {
+            return Err(invalid("监听通道超出输入硬件范围"));
+        }
+    } else if !selected.is_empty() || monitor.is_some() {
+        return Err(invalid("未选择输入硬件时不能保存录音、监听或振动通道"));
     }
-    if edit
-        .vibration_view_channel_index
-        .is_some_and(|index| !selected.contains(&index))
-    {
-        return Err(invalid("振动视图通道必须来自已选择的录音通道"));
+    validate_channel_roles(selected, vibration, primary, channel_count).map_err(invalid)
+}
+
+pub(crate) fn order_vibration_channels(selected: &[u16], vibration: &mut [u16]) {
+    // Keep invalid indices and duplicates so write validation can reject them.
+    vibration.sort_by_key(|index| {
+        selected
+            .iter()
+            .position(|ch| ch == index)
+            .unwrap_or(usize::MAX)
+    });
+}
+
+pub(crate) fn read_vibration_roles(
+    config: &Value,
+    selected: &[u16],
+    warnings: &mut Vec<String>,
+) -> (Vec<u16>, Option<u16>) {
+    match parse_config_channel_roles(config).and_then(|mut roles| {
+        validate_frozen_channel_roles(selected, &roles)?;
+        order_vibration_channels(selected, &mut roles.vibration_channels);
+        Ok(roles)
+    }) {
+        Ok(roles) => (roles.vibration_channels, roles.primary_vibration),
+        Err(error) => {
+            warnings.push(format!(
+                "已有振动通道设置无法读取：{error}。请重新选择后保存。"
+            ));
+            (Vec::new(), None)
+        }
     }
-    if edit
-        .monitor_channel_index
-        .is_some_and(|index| index >= device.channel_count)
-    {
-        return Err(invalid("监听通道超出输入硬件范围"));
-    }
-    Ok(())
+}
+
+pub(crate) fn filter_only_roles_allowed(
+    selected: &[u16],
+    vibration: &[u16],
+    primary: Option<u16>,
+) -> bool {
+    // A matching oversized row can be left alone, but a filter edit must not
+    // otherwise bypass validation of the supplied roles.
+    !selected.is_empty()
+        && (selected.len() > MAX_SELECTED_CHANNELS
+            || validate_channel_roles(selected, vibration, primary, None).is_ok())
 }
 
 fn warn_about_device(device: &Device, selected: &[u16], warnings: &mut Vec<String>) {
@@ -634,7 +697,7 @@ fn warn_about_device(device: &Device, selected: &[u16], warnings: &mut Vec<Strin
     }
 }
 
-fn set_dashboard_channels(
+pub(crate) fn repair_dashboard_layout(
     raw: &Value,
     selected_count: usize,
     warnings: &mut Vec<String>,
@@ -642,30 +705,11 @@ fn set_dashboard_channels(
     if dashboard_layout::normalize_layout(raw, Some(selected_count)).is_ok() {
         return None;
     }
-    let Ok(mut layout) = dashboard_layout::normalize_layout(raw, None) else {
+    let Some(layout) = dashboard_layout::repair_layout_for_channel_count(raw, selected_count)
+    else {
         warnings.push("已保存的结果面板布局无法读取。请先核对布局再运行检测。".into());
         return None;
     };
-    let panels = layout["panels"]
-        .as_array_mut()
-        .expect("normalized dashboard has panels");
-    for panel in panels {
-        let missing_slot = match panel["channel"].as_str() {
-            Some("selected_1") => selected_count < 1,
-            Some("selected_2") => selected_count < 2,
-            _ => false,
-        };
-        if missing_slot {
-            panel["channel"] = json!(if panel["type"]
-                .as_str()
-                .is_some_and(|kind| kind.starts_with("vibration_"))
-            {
-                "vibration"
-            } else {
-                "primary_acoustic"
-            });
-        }
-    }
     warnings.push(
         "部分结果图表引用了已取消的录音通道，图表仍在原位置并使用对应的声学或振动通道。".into(),
     );
@@ -677,21 +721,18 @@ fn introduces_selection_change(
     id: Option<i64>,
     device: Option<&Device>,
     edit: &InputEdit,
+    vibration_json: &str,
 ) -> bool {
-    let selected = match &config["selected_channels"] {
-        Value::String(text) => serde_json::from_str::<Vec<u16>>(text).ok(),
-        value => value
-            .get("$sqlite_blob_base64")
-            .and_then(Value::as_str)
-            .and_then(|encoded| STANDARD.decode(encoded).ok())
-            .and_then(|text| serde_json::from_slice::<Vec<u16>>(&text).ok()),
-    };
+    let selected = parse_raw_selected_channels(config.get("selected_channels"))
+        .ok()
+        .flatten();
     stored_integer(&config["input_hardware_device_id"]) != id
         || config["input_device_name"].as_str() != device.map(|device| device.name.as_str())
         || config["input_device_hostapi"].as_str() != device.map(|device| device.hostapi.as_str())
         || channel_sensitivity(&config["input_device_samplerate"])
             != device.map(|device| f64::from(device.sample_rate))
         || selected.as_ref() != Some(&edit.selected_channels)
+        || config[VIBRATION_CHANNEL_INDICES_COLUMN].as_str() != Some(vibration_json)
         || stored_integer(&config["vibration_view_channel_index"])
             != edit.vibration_view_channel_index.map(i64::from)
         || stored_integer(&config["monitor_channel_index"])
@@ -783,7 +824,7 @@ fn db_error(error: impl std::fmt::Display) -> Error {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::test_run_plan;
 
@@ -849,6 +890,7 @@ mod tests {
         InputEdit {
             hardware_id: Some(id.into()),
             selected_channels: selected_channels.to_vec(),
+            vibration_channel_indices: None,
             vibration_view_channel_index: None,
             monitor_channel_index: None,
             monitor_gain_db: 0.0,
@@ -861,6 +903,234 @@ mod tests {
     fn save(db: &mut Connection, edit: InputEdit) -> Result<InputUpdate> {
         let status = inspect(db, 1, MACHINE)?;
         update(db, 1, MACHINE, &status.revision, edit)
+    }
+
+    pub(crate) const SIX_CHANNELS: [u16; 6] = [7, 3, 6, 2, 1, 0];
+
+    pub(crate) fn six_slot_layout(version: u8) -> Value {
+        let mut panels = Vec::new();
+        if version == 1 {
+            panels.push(
+                json!({"id":"summary","type":"result_summary","channel":"none",
+                "row":6,"column":0,"row_span":1,"column_span":2}),
+            );
+        }
+        for row in 0..6 {
+            panels.push(json!({"id":format!("slot{row}"),
+                "type":if row % 2 == 0 { "stft" } else { "vibration_stft" },
+                "channel":format!("selected_{}",row+1),"row":row,"column":0,
+                "row_span":1,"column_span":2}));
+        }
+        json!({"version":version,"columns":2,"rows":panels.len(),"panels":panels})
+    }
+
+    pub(crate) fn assert_repaired(layout: &Value, version: u8, count: usize) {
+        let mut expected = six_slot_layout(version);
+        for panel in expected["panels"].as_array_mut().unwrap() {
+            if panel["type"] != "result_summary" && panel["row"].as_u64().unwrap() >= count as u64 {
+                panel["channel"] = if panel["type"] == "stft" {
+                    json!("primary_acoustic")
+                } else {
+                    json!("vibration")
+                };
+            }
+        }
+        assert_eq!(*layout, expected);
+    }
+
+    pub(crate) fn invalid_channel_edits() -> [(Value, Value, Value); 10] {
+        [
+            (json!([7, 3, 6, 2, 1, 0, 4]), json!([]), Value::Null),
+            (json!([]), json!([]), Value::Null),
+            (json!([2, 2]), json!([]), Value::Null),
+            (json!([8]), json!([]), Value::Null),
+            (json!(SIX_CHANNELS), json!(SIX_CHANNELS), json!(2)),
+            (json!([3]), Value::Null, json!(3)),
+            (json!(SIX_CHANNELS), json!([3, 2]), json!(7)),
+            (json!(SIX_CHANNELS), json!([]), json!(3)),
+            (json!(SIX_CHANNELS), json!([3, 3]), json!(3)),
+            (json!(SIX_CHANNELS), json!([3, 2]), Value::Null),
+        ]
+    }
+
+    fn multi_edit(channels: Value, vibration: Value, primary: Value) -> Value {
+        json!({"hardware_id":"1","selected_channels":channels,
+            "vibration_channel_indices":vibration,"vibration_view_channel_index":primary,
+            "monitor_channel_index":null,"monitor_gain_db":0,"clear_incompatible_golden":false})
+    }
+
+    #[test]
+    fn six_channel_roles_read_write_migrate_and_participate_in_revision() {
+        let mut db = fixture();
+        db.execute_batch(
+            "UPDATE input_hardware_table SET channel_count=8 WHERE hardware_id=1;
+            UPDATE test_config_table SET input_hardware_device_id=1,selected_channels='[1,0]',
+            vibration_view_channel_index=0;",
+        )
+        .unwrap();
+        let legacy = inspect(&db, 1, MACHINE).unwrap();
+        assert_eq!(
+            serde_json::to_value(&legacy).unwrap()["current"]["vibration_channel_indices"],
+            json!([0])
+        );
+        assert!(config_read::get_config(&db, 1).unwrap()["config"]
+            .get("vibration_channel_indices")
+            .is_none());
+        let payload = multi_edit(json!(SIX_CHANNELS), json!([2, 3]), json!(2));
+        db.execute_batch(
+            "CREATE TRIGGER reject_input AFTER UPDATE ON test_config_table
+            BEGIN SELECT RAISE(FAIL, 'test late failure'); END;",
+        )
+        .unwrap();
+        assert!(
+            save(&mut db, serde_json::from_value(payload.clone()).unwrap())
+                .unwrap_err()
+                .1
+                .contains("test late failure")
+        );
+        assert_eq!(inspect(&db, 1, MACHINE).unwrap().revision, legacy.revision);
+        db.execute_batch("DROP TRIGGER reject_input").unwrap();
+        let mut revision = legacy.revision;
+        for (payload, canonical) in [
+            (payload, json!([3, 2])),
+            (
+                multi_edit(json!(SIX_CHANNELS), json!([0, 1, 2, 6, 3]), json!(2)),
+                json!([3, 6, 2, 1, 0]),
+            ),
+        ] {
+            assert!(
+                save(&mut db, serde_json::from_value(payload.clone()).unwrap())
+                    .unwrap()
+                    .changed
+            );
+            let readback = serde_json::to_value(inspect(&db, 1, MACHINE).unwrap()).unwrap();
+            assert_eq!(
+                readback["current"]["selected_channels"],
+                json!(SIX_CHANNELS)
+            );
+            assert_eq!(readback["current"]["vibration_channel_indices"], canonical);
+            assert_eq!(readback["current"]["vibration_view_channel_index"], 2);
+            let raw = config_read::get_config(&db, 1).unwrap();
+            assert_eq!(
+                raw["config"]["vibration_channel_indices"],
+                canonical.to_string()
+            );
+            assert_eq!(
+                update(
+                    &mut db,
+                    1,
+                    MACHINE,
+                    &revision,
+                    serde_json::from_value(payload).unwrap()
+                )
+                .unwrap_err()
+                .0,
+                "STALE_CONFIG"
+            );
+            revision = readback["revision"].as_str().unwrap().to_owned();
+        }
+    }
+
+    #[test]
+    fn oversized_rows_allow_filter_only_changes_but_not_role_changes() {
+        let mut db = fixture();
+        db.execute_batch("UPDATE input_hardware_table SET channel_count=8 WHERE hardware_id=1;
+            ALTER TABLE test_config_table ADD vibration_channel_indices TEXT;
+            UPDATE test_config_table SET input_hardware_device_id=1, selected_channels='[7,3,6,2,1,0,4]',
+            vibration_channel_indices='[3,2]', vibration_view_channel_index=2;").unwrap();
+        let status = inspect(&db, 1, MACHINE).unwrap();
+        assert_eq!(status.current.selected_channels.len(), 7);
+        assert!(status
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("超出数量")));
+        let mut edit = multi_edit(json!([7, 3, 6, 2, 1, 0, 4]), json!([6, 2]), json!(2));
+        edit["capture_highpass_20hz_enabled"] = json!(false);
+        assert_eq!(
+            save(&mut db, serde_json::from_value(edit.clone()).unwrap())
+                .unwrap_err()
+                .0,
+            "INVALID_ARGUMENT"
+        );
+        edit["vibration_channel_indices"] = json!([2, 3]);
+        assert!(
+            save(&mut db, serde_json::from_value(edit).unwrap())
+                .unwrap()
+                .changed
+        );
+        let saved = config_read::get_config(&db, 1).unwrap();
+        assert_eq!(saved["config"]["vibration_channel_indices"], "[3,2]");
+        assert_eq!(saved["config"][CAPTURE_HIGHPASS_20HZ_COLUMN], 0);
+    }
+
+    #[test]
+    fn rejects_invalid_multi_channel_edits_without_writes() {
+        let mut db = fixture();
+        db.execute_batch("UPDATE input_hardware_table SET channel_count=8 WHERE hardware_id=1")
+            .unwrap();
+        let changes = db.total_changes();
+        for (selected, vibration, primary) in invalid_channel_edits() {
+            let payload = multi_edit(selected, vibration, primary);
+            assert_eq!(
+                save(&mut db, serde_json::from_value(payload.clone()).unwrap())
+                    .unwrap_err()
+                    .0,
+                "INVALID_ARGUMENT",
+                "{payload}"
+            );
+        }
+        assert_eq!(db.total_changes(), changes);
+    }
+
+    #[test]
+    fn shrink_and_unbind_repair_v1_layout_atomically() {
+        let mut db = fixture();
+        db.execute_batch("UPDATE input_hardware_table SET channel_count=8 WHERE hardware_id=1")
+            .unwrap();
+        let layout = six_slot_layout(1);
+        db.execute(
+            "UPDATE test_config_table SET input_hardware_device_id=1,selected_channels=?1,
+            vibration_view_channel_index=2,result_dashboard_layout=?2",
+            params![json!(SIX_CHANNELS).to_string(), layout.to_string()],
+        )
+        .unwrap();
+        let mut unbind = multi_edit(json!([]), json!([]), Value::Null);
+        unbind["hardware_id"] = Value::Null;
+        for (payload, count) in [
+            (multi_edit(json!([7, 3, 6, 2]), json!([2, 3]), json!(2)), 4),
+            (unbind, 0),
+        ] {
+            let before = config_read::get_config(&db, 1).unwrap();
+            db.execute_batch("CREATE TRIGGER reject_layout AFTER UPDATE OF result_dashboard_layout ON test_config_table
+                WHEN NEW.result_dashboard_layout != OLD.result_dashboard_layout
+                BEGIN SELECT RAISE(FAIL, 'test layout failure'); END;").unwrap();
+            assert!(
+                save(&mut db, serde_json::from_value(payload.clone()).unwrap())
+                    .unwrap_err()
+                    .1
+                    .contains("test layout failure")
+            );
+            assert_eq!(config_read::get_config(&db, 1).unwrap(), before);
+            db.execute_batch("DROP TRIGGER reject_layout").unwrap();
+            let result = save(&mut db, serde_json::from_value(payload.clone()).unwrap()).unwrap();
+            assert!(result
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("图表引用了已取消")));
+            let raw = config_read::get_config(&db, 1).unwrap();
+            assert_repaired(
+                &serde_json::from_str(raw["config"]["result_dashboard_layout"].as_str().unwrap())
+                    .unwrap(),
+                1,
+                count,
+            );
+            if count == 0 {
+                assert_eq!(raw["config"]["vibration_channel_indices"], "[]");
+                assert!(raw["config"]["vibration_view_channel_index"].is_null());
+                assert!(raw["config"]["input_hardware_device_id"].is_null());
+                assert_eq!(raw["config"]["selected_channels"], "[]");
+            }
+        }
     }
 
     #[test]
@@ -1042,7 +1312,7 @@ mod tests {
         for edit in [
             choose("1", &[0, 0]),
             choose("1", &[4]),
-            choose("1", &[0, 1, 2]),
+            choose("1", &[]),
             choose("99", &[0]),
         ] {
             assert_eq!(save(&mut db, edit).unwrap_err().0, "INVALID_ARGUMENT");
@@ -1261,7 +1531,13 @@ mod tests {
         let raw = config_read::get_config(&db, 1).unwrap();
         assert!(raw["config"]["input_device_samplerate"].is_null());
         assert_eq!(raw["config"]["selected_channels"], "[]");
-        assert_eq!(raw["config"]["result_dashboard_layout"], repaired);
+        let mut expected = layout;
+        expected["panels"][1]["channel"] = json!("primary_acoustic");
+        assert_eq!(
+            dashboard_layout::normalize_layout(&raw["config"]["result_dashboard_layout"], Some(0))
+                .unwrap(),
+            expected
+        );
         assert_eq!(raw["channels"][2]["golden_sample_path"], "retained.wav");
     }
 

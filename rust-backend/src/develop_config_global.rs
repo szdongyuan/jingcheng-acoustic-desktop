@@ -77,7 +77,7 @@ fn save(connection: &mut Connection, edit: GlobalEdit) -> Result<Value> {
         // sample geometry. The revision was checked before any own writes.
         let result = develop_config_input::apply(&tx, config_id, input.input)?;
         changed |= result.changed;
-        warnings = result.warnings;
+        warnings.extend(result.warnings);
     }
     if let Some(plc) = edit.plc {
         let id = plc.plc_id.map(|id| positive_config_id(&Value::String(id))).transpose()?;
@@ -93,6 +93,53 @@ fn save(connection: &mut Connection, edit: GlobalEdit) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn global_save_surfaces_layout_repair_and_calibration_warnings() {
+        use crate::config_input::tests::{assert_repaired, six_slot_layout, SIX_CHANNELS};
+        use develop_config_input::tests::{fixture, multi_edit, seed_eight_inputs};
+        let (root, connection) = fixture();
+        let path = root.path().join("settings.db");
+        seed_eight_inputs(&connection);
+        connection
+            .execute_batch(
+                "CREATE TABLE users_table(user_name TEXT, access_level TEXT, password TEXT);",
+            )
+            .unwrap();
+        connection
+            .execute(
+                "UPDATE test_config_table SET input_hardware_device_id=7,selected_channels=?1,
+            vibration_view_channel_index=2,result_dashboard_layout=?2 WHERE config_id=1",
+                rusqlite::params![
+                    json!(SIX_CHANNELS).to_string(),
+                    six_slot_layout(2).to_string()
+                ],
+            )
+            .unwrap();
+        let before = serde_json::to_value(
+            develop_config_input::inspect(&connection, 1, root.path()).unwrap(),
+        )
+        .unwrap();
+        let result = update(&path, json!({"config_id":"1","input":{
+            "revision":before["revision"],"input":multi_edit(json!([7,3,6,2]), json!([3,2]), json!(2))
+        }})).unwrap();
+        assert_eq!(result["changed"], true);
+        let warnings = result["warnings"].as_array().unwrap();
+        assert!(warnings
+            .iter()
+            .any(|warning| warning.as_str().unwrap().contains("图表引用了已取消")));
+        assert!(warnings
+            .iter()
+            .any(|warning| warning.as_str().unwrap().contains("尚无可信校准")));
+        let saved: String = connection
+            .query_row(
+                "SELECT result_dashboard_layout FROM test_config_table WHERE config_id=1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_repaired(&serde_json::from_str(&saved).unwrap(), 2, 4);
+    }
 
     #[test]
     fn rejects_stale_sections_and_rolls_back_the_whole_edit_when_binding_fails() {
@@ -131,8 +178,7 @@ mod tests {
         let identity = json!({"config_id":"1"});
         let plc = config_plc::call_develop("config.plc_status", &path, &identity).unwrap();
         let input = serde_json::to_value(
-            develop_config_input::inspect(&connection, 1, &root.path().join("bindings.db"))
-                .unwrap(),
+            develop_config_input::inspect(&connection, 1, root.path()).unwrap(),
         )
         .unwrap();
         let mut request = json!({
@@ -183,8 +229,7 @@ mod tests {
         let key = "capture_highpass_20hz_enabled";
         let inspect = || {
             serde_json::to_value(
-                develop_config_input::inspect(&connection, 1, &root.path().join("bindings.db"))
-                    .unwrap(),
+                develop_config_input::inspect(&connection, 1, root.path()).unwrap(),
             )
             .unwrap()
         };
