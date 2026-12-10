@@ -289,20 +289,29 @@ pub fn normalize_config(
     raw: &Value,
     hardware_channel_count: Option<usize>,
 ) -> Result<Value, &'static str> {
-    normalize_config_impl(raw, hardware_channel_count, false)
+    normalize_config_impl(raw, hardware_channel_count, false, true)
+}
+
+/// Export dormant channel settings without promoting them into an explicit empty selection.
+pub(crate) fn normalize_package_config(
+    raw: &Value,
+    hardware_channel_count: Option<usize>,
+) -> Result<Value, &'static str> {
+    normalize_config_impl(raw, hardware_channel_count, false, false)
 }
 
 pub(crate) fn normalize_runtime_config(
     raw: &Value,
     hardware_channel_count: Option<usize>,
 ) -> Result<Value, &'static str> {
-    normalize_config_impl(raw, hardware_channel_count, true)
+    normalize_config_impl(raw, hardware_channel_count, true, true)
 }
 
 fn normalize_config_impl(
     raw: &Value,
     hardware_channel_count: Option<usize>,
     presentation: bool,
+    infer_explicit_empty: bool,
 ) -> Result<Value, &'static str> {
     let root = raw
         .as_object()
@@ -328,7 +337,10 @@ fn normalize_config_impl(
         json_storage_field(row, "selected_channels", Value::Null)?,
         json!([]),
     )?;
-    if selected.as_array().is_some_and(Vec::is_empty) && !channels.is_empty() {
+    if (infer_explicit_empty || row.get("selected_channels").is_none_or(Value::is_null))
+        && selected.as_array().is_some_and(Vec::is_empty)
+        && !channels.is_empty()
+    {
         let mut inferred = Vec::new();
         inferred
             .try_reserve_exact(channels.len())

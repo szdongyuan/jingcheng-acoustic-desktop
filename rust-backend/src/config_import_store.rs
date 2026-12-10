@@ -1519,6 +1519,61 @@ mod tests {
     }
 
     #[test]
+    fn unbind_export_import_preserves_empty_selection_and_seven_dormant_rows() {
+        use crate::develop_config_input;
+        use develop_config_input::tests::{fixture as develop_fixture, multi_edit};
+        use jingchen_backend::{config_package_io::export_config_only, export::ExportControl};
+
+        let (root, mut source) = develop_fixture();
+        source.execute_batch(
+            "CREATE TABLE audio_data_table(file_path TEXT);
+             UPDATE test_config_table SET input_hardware_device_id=7 WHERE config_id=1;
+             DELETE FROM channel_config_table;
+             WITH RECURSIVE idx(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM idx WHERE i<6)
+             INSERT INTO channel_config_table(channel_config_id,config_id,channel_index,stft_nfft,
+                 fft_nfft,fft_band_limits,fft_show_golden_overlay,fft_golden_mode)
+             SELECT i+1,1,i,1024,4096,'[]',0,'off' FROM idx;",
+        )
+        .unwrap();
+        let before = serde_json::to_value(
+            develop_config_input::inspect(&source, 1, root.path()).unwrap(),
+        )
+        .unwrap();
+        let mut unbind = multi_edit(json!([]), json!([]), Value::Null);
+        unbind["hardware_id"] = Value::Null;
+        unbind["expected_hardware_revision"] = Value::Null;
+        develop_config_input::update(
+            &mut source,
+            1,
+            before["revision"].as_str().unwrap(),
+            serde_json::from_value(unbind).unwrap(),
+        )
+        .unwrap();
+
+        let path = root.path().join("unbound.dy");
+        export_config_only(&source, 1, &path, &ExportControl::new()).unwrap();
+        let package = read_config_package(std::fs::File::open(path).unwrap(), &|| false).unwrap();
+        assert_eq!(package.config["selected_channels"], json!([]));
+        assert_eq!(package.config[ROLES], json!([]));
+        assert_eq!(package.config["channels"].as_array().unwrap().len(), 7);
+
+        let mut destination = fixture();
+        let id = import_highpass(&mut destination, &package.config, ConfigAction::Create);
+        let saved = get_config(&destination, id).unwrap();
+        assert_eq!(saved["config"]["selected_channels"], "[]");
+        assert_eq!(saved["config"][ROLES], "[]");
+        assert!(saved["config"]["input_hardware_device_id"].is_null());
+        assert!(saved["config"]["vibration_view_channel_index"].is_null());
+        let indices: Vec<_> = saved["channels"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["channel_index"].as_u64().unwrap())
+            .collect();
+        assert_eq!(indices, [0, 1, 2, 3, 4, 5, 6]);
+    }
+
+    #[test]
     fn rejects_invalid_portable_selection_and_roles_even_without_local_hardware() {
         let mut conn = fixture();
         for (selected, roles, primary) in [

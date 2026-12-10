@@ -198,6 +198,7 @@ pub fn read_config_export<T>(
     let binding = binding_from_row(rows.ai_binding())?;
     let ai = read_ai(&tx, &binding)?;
     tx.commit().map_err(|error| error.to_string())?;
+    // Export saved slots, not a selection inferred from dormant channel rows.
     let config = rows.normalize_package()?;
     let exported_at = utc_timestamp(conn, SystemTime::now())?;
     Ok((
@@ -400,6 +401,28 @@ mod tests {
         );
         assert_eq!(payload["golden_sample_assets"], json!({}));
         assert!(!temp.path().join("not-needed-golden.wav").exists());
+    }
+
+    #[test]
+    fn export_infers_dormant_rows_only_for_missing_or_null_selection() {
+        let temp = tempfile::tempdir().unwrap();
+        let conn = fixture(temp.path());
+        let path = temp.path().join("selection.dy");
+        for (sql, expected) in [
+            ("UPDATE test_config_table SET selected_channels='[]'", json!([])),
+            (
+                "UPDATE test_config_table SET selected_channels=CAST(' [ ] ' AS BLOB)",
+                json!([]),
+            ),
+            ("UPDATE test_config_table SET selected_channels=NULL", json!([0])),
+            ("ALTER TABLE test_config_table DROP COLUMN selected_channels", json!([0])),
+        ] {
+            conn.execute_batch(sql).unwrap();
+            export_config_only(&conn, 1, &path, &ExportControl::new()).unwrap();
+            let payload = package(&path).1;
+            assert_eq!(payload["config"]["selected_channels"], expected, "{sql}");
+            assert_eq!(payload["config"]["channels"][0]["channel_index"], 0);
+        }
     }
 
     #[test]

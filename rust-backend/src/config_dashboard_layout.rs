@@ -10,14 +10,13 @@ use jingchen_backend::dashboard_layout::{
     default_develop_layout, default_layout, normalize_presentation_layout, MAX_PRESENTATION_BYTES,
 };
 use jingchen_backend::legacy_config::{
-    normalize_config, parse_config_channel_roles, validate_frozen_channel_roles,
-    VIBRATION_CHANNEL_INDICES_COLUMN,
+    normalize_config, parse_config_channel_roles, VIBRATION_CHANNEL_INDICES_COLUMN,
 };
 use rusqlite::{params, types::ValueRef, Connection, Transaction, TransactionBehavior};
 use serde_json::{json, Number, Value};
 use sha2::{Digest, Sha256};
 
-use crate::database;
+use crate::{config_input::validate_saved_channel_roles, database};
 
 type Error = (&'static str, String);
 type Result<T> = std::result::Result<T, Error>;
@@ -253,7 +252,7 @@ impl Snapshot {
         }
         let selected_channels = physical_channels(&projected["selected_channels"])?;
         if roles.explicit_list {
-            validate_frozen_channel_roles(&selected_channels, &roles).map_err(invalid)?;
+            validate_saved_channel_roles(&selected_channels, &roles).map_err(invalid)?;
         }
         // Legacy scalar-only layouts tolerated an obsolete vibration channel
         // after an external selection change, so don't project a missing lane.

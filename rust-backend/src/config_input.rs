@@ -9,9 +9,10 @@ use jingchen_backend::{
     legacy_config::{
         self, capture_highpass_20hz_enabled, capture_highpass_cutoff_hz,
         parse_config_channel_roles, parse_raw_selected_channels, valid_capture_highpass_cutoff_hz,
-        validate_channel_roles, validate_frozen_channel_roles, CAPTURE_HIGHPASS_20HZ_COLUMN,
-        CAPTURE_HIGHPASS_CUTOFF_HZ_COLUMN, DEFAULT_CAPTURE_HIGHPASS_CUTOFF_HZ,
-        MAX_SELECTED_CHANNELS, VIBRATION_CHANNEL_INDICES_COLUMN,
+        validate_channel_roles, validate_frozen_channel_roles, ChannelRoles,
+        CAPTURE_HIGHPASS_20HZ_COLUMN, CAPTURE_HIGHPASS_CUTOFF_HZ_COLUMN,
+        DEFAULT_CAPTURE_HIGHPASS_CUTOFF_HZ, MAX_SELECTED_CHANNELS,
+        VIBRATION_CHANNEL_INDICES_COLUMN,
     },
 };
 use rusqlite::{params, types::ValueRef, Connection, Transaction, TransactionBehavior};
@@ -646,13 +647,30 @@ pub(crate) fn order_vibration_channels(selected: &[u16], vibration: &mut [u16]) 
     });
 }
 
+pub(crate) fn validate_saved_channel_roles(
+    selected: &[u16],
+    roles: &ChannelRoles,
+) -> std::result::Result<(), &'static str> {
+    // Unlike a frozen run, a saved configuration may have no active inputs.
+    if selected.is_empty() {
+        validate_channel_roles(
+            selected,
+            &roles.vibration_channels,
+            roles.primary_vibration,
+            None,
+        )
+    } else {
+        validate_frozen_channel_roles(selected, roles)
+    }
+}
+
 pub(crate) fn read_vibration_roles(
     config: &Value,
     selected: &[u16],
     warnings: &mut Vec<String>,
 ) -> (Vec<u16>, Option<u16>) {
     match parse_config_channel_roles(config).and_then(|mut roles| {
-        validate_frozen_channel_roles(selected, &roles)?;
+        validate_saved_channel_roles(selected, &roles)?;
         order_vibration_channels(selected, &mut roles.vibration_channels);
         Ok(roles)
     }) {
@@ -835,7 +853,10 @@ pub(crate) mod tests {
         r#"[{"kind":"upper","points":[{"freq":950.0,"limit":8.0},{"freq":1050.0,"limit":8.0}]}]"#;
 
     fn fixture() -> Connection {
-        let mut db = Connection::open_in_memory().unwrap();
+        seed_fixture(Connection::open_in_memory().unwrap())
+    }
+
+    fn seed_fixture(mut db: Connection) -> Connection {
         db.execute_batch("CREATE TABLE test_config_table(
                 config_id INTEGER PRIMARY KEY, config_name TEXT, record_duration REAL, analysis_duration REAL,
                 analysis_window_offset_ms INTEGER, input_hardware_device_id INTEGER, input_device_name TEXT,
@@ -936,6 +957,25 @@ pub(crate) mod tests {
             }
         }
         assert_eq!(*layout, expected);
+    }
+
+    pub(crate) fn assert_unbound_layout(path: &std::path::Path, version: u8) {
+        let status = crate::config_dashboard_layout::call(
+            "config.dashboard_layout_status",
+            path,
+            &json!({"config_id":"1"}),
+        )
+        .unwrap();
+        assert_eq!(status["selected_channels"], json!([]));
+        assert_eq!(status["vibration_channels"], json!([]));
+        assert!(status["vibration_channel"].is_null());
+        assert_eq!(status["uses_default"], false);
+        assert_repaired(&status["layout"], version, 0);
+
+        let presentation =
+            crate::config_dashboard_layout::read_presentation(path, 1, None, || false).unwrap();
+        assert_eq!(presentation["dashboard_layout"], status["layout"]);
+        assert_eq!(presentation["dashboard_channels"], json!([]));
     }
 
     pub(crate) fn invalid_channel_edits() -> [(Value, Value, Value); 10] {
@@ -1084,7 +1124,9 @@ pub(crate) mod tests {
 
     #[test]
     fn shrink_and_unbind_repair_v1_layout_atomically() {
-        let mut db = fixture();
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("settings.db");
+        let mut db = seed_fixture(Connection::open(&path).unwrap());
         db.execute_batch("UPDATE input_hardware_table SET channel_count=8 WHERE hardware_id=1")
             .unwrap();
         let layout = six_slot_layout(1);
@@ -1129,6 +1171,12 @@ pub(crate) mod tests {
                 assert!(raw["config"]["vibration_view_channel_index"].is_null());
                 assert!(raw["config"]["input_hardware_device_id"].is_null());
                 assert_eq!(raw["config"]["selected_channels"], "[]");
+                let status = inspect(&db, 1, MACHINE).unwrap();
+                assert!(status.current.selected_channels.is_empty());
+                assert!(status.current.vibration_channel_indices.is_empty());
+                assert!(status.current.vibration_view_channel_index.is_none());
+                assert!(status.warnings.is_empty(), "{:?}", status.warnings);
+                assert_unbound_layout(&path, 1);
             }
         }
     }

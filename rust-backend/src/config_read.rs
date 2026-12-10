@@ -502,7 +502,7 @@ impl ConsistentConfigSnapshot {
         }
         let normalize = match layout_mode {
             DashboardLayoutMode::Runtime => crate::legacy_config::normalize_runtime_config,
-            DashboardLayoutMode::Strict => crate::legacy_config::normalize_config,
+            DashboardLayoutMode::Strict => crate::legacy_config::normalize_package_config,
         };
         let mut normalized = match normalize(projection.as_ref(), channel_count) {
             Err(_)

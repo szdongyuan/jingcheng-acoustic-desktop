@@ -3,7 +3,7 @@
 use std::{
     collections::BTreeMap,
     fs,
-    io::{self, Write},
+    io::{self, Read, Write},
     path::Path,
     sync::{Mutex, MutexGuard},
 };
@@ -43,21 +43,25 @@ fn default_document() -> Value {
     })
 }
 
-fn load(data_dir: &Path) -> Result<Value, RpcError> {
-    let path = data_dir.join(FILE_NAME);
-    match fs::read(&path) {
-        Ok(bytes) => {
-            if bytes.len() > MAX_BYTES {
-                return Err(("WORKBENCH_INVALID", "通道工作台配置文件过大".into()));
-            }
-            let parsed: Value = serde_json::from_slice(&bytes)
-                .map_err(|e| ("WORKBENCH_INVALID", format!("读取通道工作台失败：{e}")))?;
-            validate(&parsed)?;
-            Ok(parsed)
-        }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(default_document()),
-        Err(err) => Err(("STORAGE_ERROR", format!("无法读取通道工作台：{err}"))),
+/// Read the atomically published workbench without acquiring a sidecar lock.
+pub(crate) fn load(data_dir: &Path) -> Result<Value, RpcError> {
+    let storage = |err: io::Error| ("STORAGE_ERROR", format!("无法读取通道工作台：{err}"));
+    let file = match fs::File::open(data_dir.join(FILE_NAME)) {
+        Ok(file) => file,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(default_document()),
+        Err(err) => return Err(storage(err)),
+    };
+    let mut bytes = Vec::new();
+    file.take(MAX_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(storage)?;
+    if bytes.len() > MAX_BYTES {
+        return Err(("WORKBENCH_INVALID", "通道工作台配置文件过大".into()));
     }
+    let parsed = serde_json::from_slice(&bytes)
+        .map_err(|e| ("WORKBENCH_INVALID", format!("读取通道工作台失败：{e}")))?;
+    validate(&parsed)?;
+    Ok(parsed)
 }
 
 fn validate_workbench_write(payload: &Value) -> Result<(), RpcError> {

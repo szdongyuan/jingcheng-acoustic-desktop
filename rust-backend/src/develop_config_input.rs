@@ -5,7 +5,7 @@
 //! read-only here. The caller supplies its ordinary configuration write gate.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::{fs, path::Path};
+use std::path::Path;
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use jingchen_backend::{
@@ -32,6 +32,7 @@ use crate::config_input::{
     filter_only_roles_allowed, order_vibration_channels, read_vibration_roles,
     repair_dashboard_layout, validate_input_selection,
 };
+use crate::develop_channel_workbench;
 use crate::develop_managed_inputs::{read_inventory, ManagedInputAsset};
 use crate::develop_native_binding::NativeBindingStore;
 
@@ -180,15 +181,10 @@ impl Snapshot {
 pub(crate) fn inspect(conn: &Connection, config_id: i64, data_dir: &Path) -> Result<InputStatus> {
     // Labels are display-only. Read the atomically published file without
     // taking the sidecar lock or adding labels to the revision.
-    let workbench = fs::read(data_dir.join("develop_channel_workbench.json"))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
+    let workbench = develop_channel_workbench::load(data_dir);
     let mut labels = BTreeMap::new();
-    if let Some(rows) = workbench
-        .as_ref()
-        .and_then(|doc| doc["rows"].as_array())
-        .filter(|rows| rows.iter().all(Value::is_object))
-    {
+    if let Ok(doc) = &workbench {
+        let rows = doc["rows"].as_array().expect("validated workbench rows");
         for row in rows {
             let id = row["hardware_id"]
                 .as_u64()
@@ -497,19 +493,17 @@ fn read_current(snapshot: &Snapshot, warnings: &mut Vec<String>) -> Selection {
         .filter(|&id| id > 0)
         .map(|id| id.to_string());
     let input_device_name = text(config.get("input_device_name"));
-    let mut selected_channels = match decoded_selection(config.get("selected_channels")) {
-        Some(values) => values,
-        None => {
+    let selected_channels = match config.get("selected_channels").filter(|raw| !raw.is_null()) {
+        Some(raw) => decoded_selection(raw).unwrap_or_else(|| {
             warnings.push("已有录音通道格式无效，请重新选择。".into());
             Vec::new()
-        }
+        }),
+        None if hardware_id.is_some() || input_device_name.is_some() => rows
+            .iter()
+            .filter_map(|row| row_index(row.get("channel_index")))
+            .collect(),
+        None => Vec::new(),
     };
-    if selected_channels.is_empty() && (hardware_id.is_some() || input_device_name.is_some()) {
-        selected_channels.extend(
-            rows.iter()
-                .filter_map(|row| row_index(row.get("channel_index"))),
-        );
-    }
     if selected_channels.len() > MAX_SELECTED_CHANNELS
         || selected_channels.iter().collect::<BTreeSet<_>>().len() != selected_channels.len()
     {
@@ -534,10 +528,7 @@ fn read_current(snapshot: &Snapshot, warnings: &mut Vec<String>) -> Selection {
     }
 }
 
-fn decoded_selection(raw: Option<&Value>) -> Option<Vec<u16>> {
-    let Some(raw) = raw.filter(|raw| !raw.is_null()) else {
-        return Some(Vec::new());
-    };
+fn decoded_selection(raw: &Value) -> Option<Vec<u16>> {
     if let Some(text) = raw.as_str() {
         return serde_json::from_str(text).ok();
     }
@@ -865,7 +856,7 @@ fn db_error(error: impl std::fmt::Display) -> Error {
 pub(crate) mod tests {
     use super::*;
     use crate::config_input::tests::{
-        assert_repaired, invalid_channel_edits, six_slot_layout, SIX_CHANNELS,
+        assert_repaired, assert_unbound_layout, invalid_channel_edits, six_slot_layout, SIX_CHANNELS,
     };
     use crate::develop_managed_inputs::{encode_calibration_json, CalibrationChannel};
     use jingchen_backend::config_id_history::record_deletion;
@@ -1157,7 +1148,62 @@ pub(crate) mod tests {
                 assert!(raw["config"]["vibration_view_channel_index"].is_null());
                 assert!(raw["config"]["input_hardware_device_id"].is_null());
                 assert_eq!(raw["config"]["selected_channels"], "[]");
+                let status = inspect(&conn, 1, root.path()).unwrap();
+                assert!(status.current.selected_channels.is_empty());
+                assert!(status.current.vibration_channel_indices.is_empty());
+                assert!(status.current.vibration_view_channel_index.is_none());
+                assert!(status.warnings.is_empty(), "{:?}", status.warnings);
+                assert_unbound_layout(&root.path().join("settings.db"), 2);
             }
+        }
+    }
+
+    #[test]
+    fn unbound_import_keeps_explicitly_empty_selection_with_dormant_rows() {
+        let (root, conn) = fixture();
+        // An unbound portable import retains the original device name and channel rows.
+        conn.execute_batch("UPDATE test_config_table SET selected_channels='[]' WHERE config_id=1")
+            .unwrap();
+        let read = || inspect(&conn, 1, root.path()).unwrap();
+        let empty = read();
+        assert!(empty.current.hardware_id.is_none());
+        assert_eq!(
+            empty.current.input_device_name.as_deref(),
+            Some("old cached name")
+        );
+        assert!(empty.current.selected_channels.is_empty());
+        conn.execute_batch(
+            "UPDATE test_config_table SET selected_channels=CAST('[]' AS BLOB) WHERE config_id=1",
+        )
+        .unwrap();
+        assert!(read().current.selected_channels.is_empty());
+
+        conn.execute_batch("UPDATE test_config_table SET selected_channels='bad json' WHERE config_id=1")
+            .unwrap();
+        let corrupt = read();
+        assert!(corrupt.current.selected_channels.is_empty());
+        assert!(corrupt.warnings.iter().any(|warning| warning.contains("录音通道格式无效")));
+
+        conn.execute_batch("ALTER TABLE test_config_table DROP COLUMN selected_channels")
+            .unwrap();
+        assert_eq!(read().current.selected_channels, [0]);
+        conn.execute_batch("ALTER TABLE test_config_table ADD COLUMN selected_channels TEXT")
+            .unwrap();
+        assert_eq!(read().current.selected_channels, [0]);
+    }
+
+    #[test]
+    fn inspect_ignores_unsupported_and_oversized_workbench_files_without_creating_lock() {
+        let (root, conn) = fixture();
+        let path = root.path().join("develop_channel_workbench.json");
+        for (version, name) in [(2, "alias".to_owned()), (1, "x".repeat(256 * 1024))] {
+            let doc = json!({"version":version,"known_hardware_ids":["7"],"rows":[
+                {"hardware_id":"7","physical_channel":1,"name":name}
+            ]});
+            std::fs::write(&path, doc.to_string()).unwrap();
+            let status = inspect(&conn, 1, root.path()).unwrap();
+            assert!(status.devices[0].channels[0].workbench_label.is_none(), "version {version}");
+            assert!(!root.path().join(".develop_sidecars.lock").exists());
         }
     }
 
