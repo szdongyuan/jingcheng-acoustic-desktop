@@ -100,6 +100,32 @@ pub(crate) fn freeze(
         expected_generation, info, request, wav_calibration, canceled)
 }
 
+/// Resolve the same channel choices for preview and registration. Only a
+/// missing legacy selection may inherit channel rows from normalization.
+pub(crate) fn normalize_import_config(raw: &Value) -> Result<(Value, Vec<u16>)> {
+    let saved = &raw["config"];
+    let saved_selection = legacy_config::parse_raw_selected_channels(saved.get("selected_channels"))
+        .map_err(invalid)?;
+    if !saved["input_hardware_device_id"].is_null()
+        && saved_selection.as_ref().is_some_and(Vec::is_empty)
+    {
+        return Err(invalid("已绑定输入硬件的配置必须至少选择一个通道"));
+    }
+    let mut config = legacy_config::normalize_config(raw, Some(0)).map_err(invalid)?;
+    let selected = if let Some(selection) = saved_selection {
+        config["selected_channels"] = json!(selection);
+        selection
+    } else {
+        legacy_config::parse_raw_selected_channels(config.get("selected_channels"))
+            .map_err(invalid)?
+            .ok_or_else(|| invalid("离线导入缺少配置的选中通道列表"))?
+    };
+    if selected.len() > legacy_config::MAX_SELECTED_CHANNELS {
+        return Err(invalid("请选择 1 至 6 个不重复的输入通道"));
+    }
+    Ok((config, selected))
+}
+
 pub(crate) fn freeze_with_sidecars(
     tx: &Transaction<'_>,
     sidecars: Sidecars<'_>,
@@ -123,40 +149,20 @@ pub(crate) fn freeze_with_sidecars(
         ));
     }
     let raw = config_read::get_config_in_transaction(tx, config_id).map_err(storage)?;
-    let saved = &raw["config"];
-    let saved_selection = legacy_config::parse_raw_selected_channels(saved.get("selected_channels"))
-        .map_err(invalid)?;
-    let roles = legacy_config::parse_config_channel_roles(saved).map_err(invalid)?;
-    let mut config = legacy_config::normalize_config(&raw, Some(0)).map_err(invalid)?;
+    let roles = legacy_config::parse_config_channel_roles(&raw["config"]).map_err(invalid)?;
+    let (mut config, selected) = normalize_import_config(&raw)?;
     if config["config_id"].as_i64() != Some(config_id) {
         return Err(invalid("离线导入缺少已保存的配置身份"));
     }
-    // Python's generic configuration reader infers channels from old rows.
-    // A modern explicitly unbound config may also retain dormant rows. It
-    // should never turn those rows into eligible hardware channels.
-    if saved["input_hardware_device_id"].is_null()
-        && saved_selection.as_ref().is_some_and(Vec::is_empty)
-    {
-        config["selected_channels"] = json!([]);
-    }
-    let selected = legacy_config::parse_raw_selected_channels(config.get("selected_channels"))
-        .map_err(invalid)?
-        .ok_or_else(|| invalid("离线导入缺少配置的选中通道列表"))?;
-    if selected.len() > legacy_config::MAX_SELECTED_CHANNELS {
-        return Err(invalid("请选择 1 至 6 个不重复的输入通道"));
-    }
-    // Legacy inference is allowed for a missing selection, but must not
-    // make a vibration role valid on a dormant row in an explicit selection.
-    let role_selection = saved_selection.as_deref().unwrap_or(&selected);
-    if role_selection.is_empty() {
+    if selected.is_empty() {
         legacy_config::validate_channel_roles(
-            role_selection,
+            &selected,
             &roles.vibration_channels,
             roles.primary_vibration,
             None,
         )
     } else {
-        legacy_config::validate_frozen_channel_roles(role_selection, &roles)
+        legacy_config::validate_frozen_channel_roles(&selected, &roles)
     }
     .map_err(invalid)?;
     config_read::materialize_steady_segments(&mut config).map_err(invalid)?;
@@ -1352,6 +1358,32 @@ mod tests {
             assert!(!root.join("run_audio").exists());
         }
         assert_eq!(fs::read(path).unwrap(), bytes);
+    }
+
+    #[test]
+    fn review_round2_bound_empty_selection_cannot_stage_an_import_using_dormant_rows() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap();
+        let (config, db) = databases(&root, 3);
+        config.execute_batch("UPDATE test_config_table SET selected_channels='[]', input_hardware_device_id=1;").unwrap();
+        let path = root.join("original.wav");
+        make_wav(&path, false);
+        let mut source = ImportedSource::open(&path).unwrap();
+        let result = (|| -> Result<()> {
+            let tx = config.unchecked_transaction().unwrap();
+            let frozen = freeze(&tx, &root, 1, None, source.info(), &request(), &Ok(None), &|| false)?;
+            tx.commit().unwrap();
+            prepare(&db, ids(), &mut source, frozen, &|| false)?.commit(&|| false, || Ok(()))?;
+            Ok(())
+        })();
+        let storage = Connection::open(&db).unwrap();
+        let counts: (i64, i64) = storage.query_row(
+            "SELECT (SELECT count(*) FROM run), (SELECT count(*) FROM audio)", [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        ).unwrap();
+        assert_eq!(counts, (0, 0));
+        assert_eq!(result, Err(("IMPORT_INVALID", "已绑定输入硬件的配置必须至少选择一个通道".into())));
+        assert!(!root.join("run_audio").exists());
     }
 
     #[test]

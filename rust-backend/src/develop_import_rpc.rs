@@ -12,10 +12,10 @@ use std::sync::{
 use jingchen_backend::config_id_history::ConfigIdHistory;
 use jingchen_backend::playback_wav::{Container, Encoding, WavInfo};
 use jingchen_backend::record_analysis::imported::{
-    default_window, resolve_import_window, selected_channels, ChannelAssignment, ImportFrameRange,
-    ImportRequest, ImportedSource,
+    default_window, resolve_import_window, ChannelAssignment, ImportFrameRange, ImportRequest,
+    ImportedSource,
 };
-use jingchen_backend::{config_read, legacy_config, wav_calibration_metadata};
+use jingchen_backend::{config_read, wav_calibration_metadata};
 use rusqlite::Transaction;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -136,17 +136,8 @@ impl ImportSession {
         let tx = conn.unchecked_transaction().map_err(db_error)?;
         let raw = read_configuration(&tx, config_id, expected_generation)?;
         let config_sha256 = fingerprint(&raw)?;
-        let mut config = legacy_config::normalize_config(&raw, Some(0)).map_err(invalid)?;
-        if raw["config"]["input_hardware_device_id"].is_null()
-            && raw["config"]["selected_channels"]
-                .as_str()
-                .is_some_and(|text| {
-                    serde_json::from_str::<Vec<u16>>(text).is_ok_and(|channels| channels.is_empty())
-                })
-        {
-            config["selected_channels"] = json!([]);
-        }
-        jingchen_backend::config_read::materialize_steady_segments(&mut config).map_err(invalid)?;
+        let (mut config, selected_channels) = develop_import_audio::normalize_import_config(&raw)?;
+        config_read::materialize_steady_segments(&mut config).map_err(invalid)?;
         let config_name = config["config_name"]
             .as_str()
             .filter(|name| !name.trim().is_empty())
@@ -182,7 +173,7 @@ impl ImportSession {
             "file_name":file_name,"sample_rate":info.sample_rate,"wav_channels":info.channels,
             "frames":info.frames.to_string(),"duration_seconds":info.frames as f64 / rate,
             "container_format":container,"bits_per_sample":info.bits_per_sample,"valid_bits_per_sample":info.valid_bits_per_sample,
-            "selected_channels":selected_channels(&config),
+            "selected_channels":selected_channels,
             "default_start_seconds":range.start_frame as f64 / rate,
             "default_duration_seconds":(range.end_frame-range.start_frame) as f64 / rate,
             "default_start_frame":range.start_frame.to_string(),"default_end_frame":range.end_frame.to_string(),
@@ -998,6 +989,55 @@ pub(crate) mod tests {
         assert_eq!(status["phase"], "failed");
         assert_eq!(status["detail"], error.1);
         assert!(!fixture.run.parent().unwrap().join("run_audio").exists());
+    }
+
+    #[test]
+    fn review_round2_bound_empty_selection_is_rejected_in_import_preview() {
+        let fixture = fixture();
+        let config = Connection::open(&fixture.config).unwrap();
+        install_stereo_calibration(&config);
+        configure_stereo(&config, Some(1));
+        config.execute("UPDATE test_config_table SET selected_channels='[]'", []).unwrap();
+        let error = ImportSession::default()
+            .open(&fixture.config, &fixture.run, 1, None, &fixture.source, 7, &|| false)
+            .unwrap_err();
+        assert_eq!(error, ("IMPORT_INVALID", "已绑定输入硬件的配置必须至少选择一个通道".into()));
+        let run = Connection::open(&fixture.run).unwrap();
+        let counts: (i64, i64) = run.query_row(
+            "SELECT (SELECT count(*) FROM run), (SELECT count(*) FROM audio)", [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        ).unwrap();
+        assert_eq!(counts, (0, 0));
+    }
+
+    #[test]
+    fn review_round2_unbound_empty_blob_previews_and_saves_without_dormant_mappings() {
+        let fixture = fixture();
+        let config = Connection::open(&fixture.config).unwrap();
+        config.execute("UPDATE test_config_table SET selected_channels=?1", [&b"[]"[..]]).unwrap();
+        let editor = ImportSession::default();
+        let view = fixture.open_selection(&editor);
+        let mut save = save_request(&view);
+        let error = editor.save(&fixture.run, 7, &save, &|| false, || -> Result<()> {
+            panic!("a dormant physical channel must not be accepted as a mapping")
+        }).unwrap_err();
+        assert_eq!(error.0, "IMPORT_INVALID");
+        assert!(!fixture.run.parent().unwrap().join("run_audio").exists());
+
+        save["request"]["assignments"] = json!([
+            {"kind":"chart","wav_channel":0}, {"kind":"chart","wav_channel":1},
+        ]);
+        let (saved, ()) = editor.save(&fixture.run, 7, &save, &|| false, || Ok(())).unwrap();
+        assert_eq!(saved["phase"], "registered");
+        let run = Connection::open(&fixture.run).unwrap();
+        let snapshot: String = run.query_row("SELECT config_snapshot_json FROM run", [], |row| row.get(0)).unwrap();
+        let snapshot: Value = serde_json::from_str(&snapshot).unwrap();
+        assert_eq!(snapshot["config"]["selected_channels"], json!([]));
+        assert_eq!(view["selected_channels"], snapshot["config"]["selected_channels"]);
+        assert_eq!(snapshot["channel_mapping"]["assignments"], json!([
+            {"mode":"chart","wav_channel_index":0,"channel_index":null},
+            {"mode":"chart","wav_channel_index":1,"channel_index":null},
+        ]));
     }
 
     #[test]
