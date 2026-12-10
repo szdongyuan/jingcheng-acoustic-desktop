@@ -71,12 +71,13 @@
 .dashboard-layout-card.is-vibration { border-left: 3px solid #7c3aed; }
 .dashboard-layout-card.is-acoustic { border-left: 3px solid #1d5fd6; }
 
-.dashboard-layout-card strong {
+.dashboard-layout-card strong, .dashboard-layout-card small {
+  flex-shrink: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.dashboard-layout-card > small { font-size: 11px; overflow-wrap: anywhere; }
+.dashboard-layout-card > small { font-size: 11px; }
 
 .dashboard-layout-actions {
   display: flex;

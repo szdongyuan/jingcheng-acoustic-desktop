@@ -70,7 +70,7 @@ function channelLabel(channel: DashboardChannel, snapshot: LayoutSnapshot, forma
   if (channel === 'vibration') return vibrationChannel === null ? `${title}（未指定）` : `${title} · CH${vibrationChannel + 1}（PLC）`;
   if (channel === 'primary_acoustic') {
     const acoustic = selectedChannels.find(index => !vibrationChannels.includes(index));
-    return acoustic === undefined ? `${title}（无可用声学通道）` : `${title} · CH${acoustic + 1}`;
+    return acoustic === undefined ? `${title}（${format === 'compact' ? '无可用' : '无可用声学通道'}）` : `${title} · CH${acoustic + 1}`;
   }
   return title;
 }

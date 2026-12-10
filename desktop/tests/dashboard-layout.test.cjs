@@ -528,6 +528,32 @@ test('three-column layout previews show concise subtitles and role accents witho
   });
 });
 
+test('empty-channel layout previews shorten unavailable subtitles without shortening tooltips or options', async () => {
+  const { DashboardLayoutDialog } = await server.ssrLoadModule('/src/DashboardLayoutDialog.tsx');
+  await withMountedChart(async ({ document, renderElement }) => {
+    document.defaultView.backend = { invokeDashboardLayout: async () => ({ ok: true, value: {
+      config_id: '7', revision: 'layout-rev', uses_default: true, layout: null,
+      selected_channels: [], vibration_channels: [], vibration_channel: null,
+    } }) };
+    await renderElement(React.createElement(DashboardLayoutDialog,
+      { configId: '7', develop: true, canEdit: true, onClose() {}, onSaved() {} }));
+
+    const unavailableSlots = Array.from({ length: 6 }, (_, i) => [`第 ${i + 1} 选中通道（未选中）`, true]);
+    for (const [id, subtitle, fullLabel] of [
+      ['spectrum_acoustic', '主声学（无可用）', '主声学通道（无可用声学通道）'],
+      ['vibration_frequency', '主振动（未指定）', '主振动通道（未指定）'],
+    ]) {
+      const card = document.querySelector(`[data-panel-id="${id}"]`);
+      assert.equal(card.querySelector(':scope > small').textContent, subtitle, id);
+      assert.equal(card.title, fullLabel, id);
+      await React.act(async () => card.click());
+      const { options, selectedOptions } = document.querySelector('[name="panel_channel"]');
+      assert.equal(selectedOptions[0].textContent, fullLabel, id);
+      assert.deepEqual([...options].map(option => [option.textContent, option.disabled]), [[fullLabel, false], ...unavailableSlots]);
+    }
+  });
+});
+
 test('layout dialog previews six-slot roles, warns for acoustic vibration binding and validates mutation readback', async () => {
   const { DashboardLayoutDialog } = await server.ssrLoadModule('/src/DashboardLayoutDialog.tsx');
   const raw = { config_id: '7', revision: 'layout-rev', uses_default: false, selected_channels: [0, 1, 2, 3],
