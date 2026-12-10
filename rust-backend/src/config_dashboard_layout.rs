@@ -148,6 +148,7 @@ impl Snapshot {
             "selected_channels",
             "vibration_view_channel_index",
             VIBRATION_CHANNEL_INDICES_COLUMN,
+            "input_hardware_device_id",
         ];
         let present = fields.map(|field| columns.iter().any(|column| column == field));
         // SQLite can reject an oversized legacy value before Rust gets a row.
@@ -219,6 +220,8 @@ impl Snapshot {
             "vibration_view_channel_index":primary, VIBRATION_CHANNEL_INDICES_COLUMN:vibration,
         }))
         .map_err(invalid)?;
+        // Older schemas without a binding column can still use the singleton input.
+        let detached = present[6] && matches!(row.get_ref(6).map_err(db_error)?, ValueRef::Null);
         if rows.next().map_err(db_error)?.is_some() {
             return Err(("INVALID_SCHEMA", "存在重复的配置 ID".into()));
         }
@@ -234,7 +237,7 @@ impl Snapshot {
 
         // The narrow projection uses the same Peewee conversions as a capture
         // snapshot while remaining independent of hardware and AI settings.
-        let explicitly_empty = (develop || roles.explicit_list)
+        let explicitly_empty = (develop || roles.explicit_list || detached)
             && (selected.as_array().is_some_and(Vec::is_empty)
                 || selected
                     .as_str()
@@ -766,6 +769,68 @@ mod tests {
         assert_eq!(
             inspect(&conn, CONFIG, false).unwrap()["selected_channels"],
             json!([1, 6])
+        );
+    }
+
+    fn legacy_fixture_with_channel_rows() -> Connection {
+        let conn = fixture();
+        conn.execute_batch("ALTER TABLE test_config_table ADD COLUMN input_hardware_device_id INTEGER")
+            .unwrap();
+        conn.execute("INSERT INTO channel_config_table VALUES(1,?1,0),(2,?1,1)", [CONFIG])
+            .unwrap();
+        conn
+    }
+
+    #[test]
+    fn detached_legacy_config_does_not_expose_dormant_slots() {
+        let mut conn = legacy_fixture_with_channel_rows();
+        let mut slotted = default_layout();
+        slotted["panels"][1]["channel"] = json!("selected_1");
+        conn.execute(
+            "UPDATE test_config_table SET input_hardware_device_id=NULL, selected_channels='[]',
+             vibration_view_channel_index=NULL, result_dashboard_layout=?1",
+            [slotted.to_string()],
+        )
+        .unwrap();
+
+        let status = inspect(&conn, CONFIG, false).unwrap();
+        assert_eq!(status["selected_channels"], json!([]));
+        assert_eq!(
+            inspect(&conn, CONFIG, true).unwrap()["dashboard_channels"],
+            json!([])
+        );
+        let changes = conn.total_changes();
+        assert_eq!(
+            update(&mut conn, CONFIG, revision(&status), &slotted)
+                .unwrap_err()
+                .0,
+            "INVALID_ARGUMENT"
+        );
+        assert_eq!(conn.total_changes(), changes);
+    }
+
+    #[test]
+    fn bound_legacy_config_infers_implicit_slots_and_revision_includes_binding() {
+        let mut conn = legacy_fixture_with_channel_rows();
+        conn.execute_batch("UPDATE test_config_table SET selected_channels=NULL, input_hardware_device_id=7")
+            .unwrap();
+        let before = inspect(&conn, CONFIG, false).unwrap();
+        assert_eq!(before["selected_channels"], json!([0, 1]));
+        conn.execute_batch("UPDATE test_config_table SET input_hardware_device_id=8")
+            .unwrap();
+        let after = inspect(&conn, CONFIG, false).unwrap();
+        assert_eq!(after["selected_channels"], before["selected_channels"]);
+        assert_eq!(
+            update(&mut conn, CONFIG, revision(&before), &summary_layout())
+                .unwrap_err()
+                .0,
+            "STALE_CONFIG"
+        );
+        let mut slotted = default_layout();
+        slotted["panels"][1]["channel"] = json!("selected_1");
+        assert_eq!(
+            update(&mut conn, CONFIG, revision(&after), &slotted).unwrap()["layout"],
+            slotted
         );
     }
 
