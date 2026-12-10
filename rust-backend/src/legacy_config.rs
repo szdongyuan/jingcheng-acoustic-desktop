@@ -10,12 +10,174 @@ use crate::legacy_channel::{
     peewee_integer, python_strip, python_truth,
 };
 use serde_json::{json, Map, Value};
+use std::collections::HashSet;
 
 pub const CAPTURE_HIGHPASS_20HZ_COLUMN: &str = "capture_highpass_20hz_enabled";
 pub const CAPTURE_HIGHPASS_CUTOFF_HZ_COLUMN: &str = "capture_highpass_cutoff_hz";
 pub const DEFAULT_CAPTURE_HIGHPASS_CUTOFF_HZ: f64 = 20.0;
 pub const MIN_CAPTURE_HIGHPASS_CUTOFF_HZ: f64 = 5.0;
 pub const MAX_CAPTURE_HIGHPASS_CUTOFF_HZ: f64 = 2000.0;
+
+pub const MAX_SELECTED_CHANNELS: usize = 6;
+pub const VIBRATION_CHANNEL_INDICES_COLUMN: &str = "vibration_channel_indices";
+
+const INVALID_SELECTED_CHANNELS: &str = "请选择 1 至 6 个不重复的输入通道";
+const INVALID_VIBRATION_CHANNELS: &str = "振动通道必须是不重复的有效通道编号";
+const INVALID_PRIMARY_VIBRATION: &str = "主振动通道必须属于振动通道列表，无振动通道时必须为空";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChannelRoles {
+    pub vibration_channels: Vec<u16>,
+    pub primary_vibration: Option<u16>,
+    pub explicit_list: bool,
+}
+
+fn channel_index(value: &Value) -> Option<u16> {
+    u16::try_from(value.as_u64()?).ok()
+}
+
+fn decode_channel_array(raw: &Value, invalid: &'static str) -> Result<Vec<u16>, &'static str> {
+    let storage;
+    let value = match raw {
+        Value::Object(_) => {
+            // The raw-selection API takes an individual cell, not a row.
+            let row = Map::from_iter([("channels".into(), raw.clone())]);
+            storage = json_storage_field(&row, "channels", Value::Null).map_err(|_| invalid)?;
+            &storage
+        }
+        _ => raw,
+    };
+    let channels: Vec<u16> = match value {
+        Value::String(text) => {
+            let text = crate::legacy_json::normalize_integer_negative_zero(text).map_err(|_| invalid)?;
+            serde_json::from_str(&text).map_err(|_| invalid)?
+        }
+        Value::Array(array) => array
+            .iter()
+            .map(|value| channel_index(value).ok_or(invalid))
+            .collect::<Result<_, _>>()?,
+        _ => return Err(invalid),
+    };
+    let mut seen = HashSet::new();
+    if channels.iter().any(|&channel| !seen.insert(channel)) {
+        return Err(invalid);
+    }
+    Ok(channels)
+}
+
+fn validate_primary(vibration: &[u16], primary: Option<u16>) -> Result<(), &'static str> {
+    match primary {
+        None if vibration.is_empty() => Ok(()),
+        Some(index) if vibration.contains(&index) => Ok(()),
+        _ => Err(INVALID_PRIMARY_VIBRATION),
+    }
+}
+
+/// Decode channel roles from a saved row or frozen configuration. Validate the
+/// returned roles against the selected channels separately at admission.
+pub fn parse_config_channel_roles(config: &Value) -> Result<ChannelRoles, &'static str> {
+    let config = config.as_object().ok_or("配置记录无效")?;
+    let primary_vibration = config
+        .get("vibration_view_channel_index")
+        .filter(|value| !value.is_null())
+        .map(|value| channel_index(value).ok_or("主振动通道编号无效"))
+        .transpose()?;
+    let explicit = config
+        .get(VIBRATION_CHANNEL_INDICES_COLUMN)
+        .filter(|value| !value.is_null());
+    let vibration_channels = if let Some(raw) = explicit {
+        let vibration = decode_channel_array(raw, INVALID_VIBRATION_CHANNELS)?;
+        validate_primary(&vibration, primary_vibration)?;
+        vibration
+    } else {
+        primary_vibration.into_iter().collect()
+    };
+    Ok(ChannelRoles {
+        vibration_channels,
+        primary_vibration,
+        explicit_list: explicit.is_some(),
+    })
+}
+
+/// Decode the raw selection before legacy normalization can infer dormant rows.
+/// An explicitly stored empty array is different from SQL NULL or a missing column.
+pub fn parse_raw_selected_channels(raw: Option<&Value>) -> Result<Option<Vec<u16>>, &'static str> {
+    raw.filter(|value| !value.is_null())
+        .map(|value| decode_channel_array(value, INVALID_SELECTED_CHANNELS))
+        .transpose()
+}
+
+/// Validate roles for a new save, import, or capture. An unbound empty
+/// selection is allowed here; bound callers must require a nonempty selection.
+pub fn validate_channel_roles(
+    selected: &[u16],
+    vibration_channels: &[u16],
+    primary_vibration: Option<u16>,
+    max_hardware_channels: Option<u16>,
+) -> Result<(), &'static str> {
+    if selected.len() > MAX_SELECTED_CHANNELS {
+        return Err(INVALID_SELECTED_CHANNELS);
+    }
+    if max_hardware_channels.is_some_and(|count| selected.iter().any(|&index| index >= count)) {
+        return Err("选定的输入通道超出硬件通道范围");
+    }
+    validate_role_membership(
+        selected,
+        vibration_channels,
+        primary_vibration,
+        !selected.is_empty(),
+    )
+}
+
+/// Validate a frozen selection without rejecting historical mono-vibration runs.
+pub fn validate_frozen_channel_roles(
+    selected: &[u16],
+    roles: &ChannelRoles,
+) -> Result<(), &'static str> {
+    validate_role_membership(
+        selected,
+        &roles.vibration_channels,
+        roles.primary_vibration,
+        roles.explicit_list,
+    )
+}
+
+fn validate_role_membership(
+    selected: &[u16],
+    vibration: &[u16],
+    primary: Option<u16>,
+    require_acoustic: bool,
+) -> Result<(), &'static str> {
+    let mut acoustic: HashSet<_> = selected.iter().copied().collect();
+    if acoustic.len() != selected.len() {
+        return Err(INVALID_SELECTED_CHANNELS);
+    }
+    // Removing each member checks both membership and uniqueness.
+    if vibration.iter().any(|channel| !acoustic.remove(channel)) {
+        return Err("振动通道必须是不重复的已选输入通道");
+    }
+    validate_primary(vibration, primary)?;
+    if require_acoustic && acoustic.is_empty() {
+        return Err("至少保留 1 路声学通道");
+    }
+    Ok(())
+}
+
+/// Project roles from an already-validated config. At admission, frozen-data,
+/// and RPC boundaries call the fallible [`parse_config_channel_roles`] first.
+pub fn effective_vibration_channels(config: &Value) -> Vec<u16> {
+    parse_config_channel_roles(config)
+        .expect("validated channel roles")
+        .vibration_channels
+}
+
+/// Project the designated primary from an already-validated config. At
+/// boundaries use the fallible [`parse_config_channel_roles`] instead.
+pub fn primary_vibration_channel(config: &Value) -> Option<u16> {
+    parse_config_channel_roles(config)
+        .expect("validated channel roles")
+        .primary_vibration
+}
 
 /// Read the capture toggle from a saved row or normalized configuration.
 pub fn capture_highpass_20hz_enabled(config: &Value) -> bool {
@@ -282,6 +444,16 @@ fn normalize_config_impl(
             output.insert(CAPTURE_HIGHPASS_CUTOFF_HZ_COLUMN.into(), json!(cutoff));
         }
     }
+    if row
+        .get(VIBRATION_CHANNEL_INDICES_COLUMN)
+        .is_some_and(|value| !value.is_null())
+    {
+        let roles = parse_config_channel_roles(&root["config"])?;
+        output.insert(
+            VIBRATION_CHANNEL_INDICES_COLUMN.into(),
+            json!(roles.vibration_channels),
+        );
+    }
     // Older databases have neither column. Preserve their v1 projection;
     // develop rows carry canonical JSON and a separately stored visibility
     // flag, both of which must survive package import and export.
@@ -324,6 +496,214 @@ fn normalize_config_impl(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vibration_roles_fall_back_without_changing_legacy_snapshot_bytes() {
+        let mut raw = json!({
+            "config":{"selected_channels":"[7,3]","vibration_view_channel_index":3},
+            "channels":[]
+        });
+        let legacy = ChannelRoles {
+            vibration_channels: vec![3],
+            primary_vibration: Some(3),
+            explicit_list: false,
+        };
+        assert_eq!(parse_config_channel_roles(&raw["config"]), Ok(legacy.clone()));
+        let normalized = normalize_config(&raw, None).unwrap();
+        assert!(normalized.get(VIBRATION_CHANNEL_INDICES_COLUMN).is_none());
+        assert_eq!(parse_config_channel_roles(&normalized), Ok(legacy.clone()));
+        raw["config"][VIBRATION_CHANNEL_INDICES_COLUMN] = Value::Null;
+        assert_eq!(parse_config_channel_roles(&raw["config"]), Ok(legacy));
+        assert_eq!(
+            normalize_config(&raw, None).unwrap().to_string(),
+            normalized.to_string()
+        );
+        assert_eq!(
+            parse_config_channel_roles(&json!({})),
+            Ok(ChannelRoles {
+                vibration_channels: vec![],
+                primary_vibration: None,
+                explicit_list: false,
+            })
+        );
+    }
+
+    #[test]
+    fn explicit_vibration_roles_accept_array_text_and_blob_and_preserve_order() {
+        for list in [
+            json!([3, 2]),
+            json!("[3,2]"),
+            json!({"$sqlite_blob_base64":"WzMsMl0="}),
+        ] {
+            let raw = json!({"config":{
+                "selected_channels":"[7,3,6,2,1,0]",
+                "vibration_channel_indices":list,
+                "vibration_view_channel_index":2
+            },"channels":[]});
+            let roles = ChannelRoles {
+                vibration_channels: vec![3, 2],
+                primary_vibration: Some(2),
+                explicit_list: true,
+            };
+            assert_eq!(parse_config_channel_roles(&raw["config"]), Ok(roles.clone()));
+            let normalized = normalize_config(&raw, None).unwrap();
+            assert_eq!(normalized[VIBRATION_CHANNEL_INDICES_COLUMN], json!([3, 2]));
+            assert_eq!(parse_config_channel_roles(&normalized), Ok(roles));
+            assert_eq!(effective_vibration_channels(&normalized), vec![3, 2]);
+            assert_eq!(primary_vibration_channel(&normalized), Some(2));
+        }
+        let raw = json!({
+            "config":{"vibration_channel_indices":"[]","vibration_view_channel_index":null},
+            "channels":[]
+        });
+        let normalized = normalize_config(&raw, Some(0)).unwrap();
+        assert_eq!(normalized[VIBRATION_CHANNEL_INDICES_COLUMN], json!([]));
+        assert_eq!(
+            parse_config_channel_roles(&normalized),
+            Ok(ChannelRoles {
+                vibration_channels: vec![],
+                primary_vibration: None,
+                explicit_list: true,
+            })
+        );
+    }
+
+    #[test]
+    fn explicit_vibration_roles_reject_bad_storage_and_inconsistent_primary() {
+        for (list, primary) in [
+            (json!([]), json!(0)),
+            (json!([0]), Value::Null),
+            (json!([0]), json!(1)),
+            (json!([0]), json!("0")),
+            (json!("[0,"), json!(0)),
+            (json!("null"), Value::Null),
+            (json!(0), json!(0)),
+            (json!([0, 0]), json!(0)),
+            (json!([0, 1.0]), json!(0)),
+            (json!([0, "1"]), json!(0)),
+            (json!([0, -1]), json!(0)),
+            (json!([0, 65_536]), json!(0)),
+            (json!({"$sqlite_blob_base64":"/w=="}), json!(0)),
+        ] {
+            let raw = json!({"config":{
+                "vibration_channel_indices":list,
+                "vibration_view_channel_index":primary
+            },"channels":[]});
+            assert!(parse_config_channel_roles(&raw["config"]).is_err(), "{raw}");
+            assert!(normalize_config(&raw, Some(0)).is_err(), "{raw}");
+        }
+        for primary in [json!(true), json!("1"), json!(1.0), json!(-1), json!(65_536)] {
+            let config = json!({"vibration_view_channel_index":primary});
+            assert!(parse_config_channel_roles(&config).is_err(), "{config}");
+        }
+        assert_eq!(
+            primary_vibration_channel(&json!({"vibration_view_channel_index":65_535})),
+            Some(u16::MAX)
+        );
+    }
+
+    #[test]
+    fn raw_selection_distinguishes_unset_and_explicit_empty_before_inference() {
+        assert_eq!(parse_raw_selected_channels(None), Ok(None));
+        assert_eq!(parse_raw_selected_channels(Some(&Value::Null)), Ok(None));
+        for cell in [json!([]), json!("[]"), json!({"$sqlite_blob_base64":"W10="})] {
+            assert_eq!(parse_raw_selected_channels(Some(&cell)), Ok(Some(vec![])));
+        }
+        for cell in [
+            json!([7, 3, 65_535]),
+            json!("[7,3,65535]"),
+            json!({"$sqlite_blob_base64":"WzcsMyw2NTUzNV0="}),
+        ] {
+            assert_eq!(
+                parse_raw_selected_channels(Some(&cell)),
+                Ok(Some(vec![7, 3, u16::MAX]))
+            );
+        }
+        let raw = json!({"config":{"selected_channels":"[]"},"channels":[{"channel_index":3}]});
+        assert_eq!(
+            parse_raw_selected_channels(raw["config"].get("selected_channels")),
+            Ok(Some(vec![]))
+        );
+        assert_eq!(normalize_config(&raw, None).unwrap()["selected_channels"], json!([3]));
+    }
+
+    #[test]
+    fn raw_selection_rejects_invalid_values_instead_of_falling_back() {
+        for cell in [
+            json!(""), json!("[1,"), json!("null"), json!({}), json!(true), json!(0),
+            json!("[1,1]"), json!([1, 1]), json!([1.0]), json!(["1"]), json!([null]),
+            json!([-1]), json!([65_536]), json!({"$sqlite_blob_base64":"!"}),
+            json!({"$sqlite_blob_base64":"/w=="}), json!({"$sqlite_blob_base64":"Ww=="}),
+        ] {
+            assert!(parse_raw_selected_channels(Some(&cell)).is_err(), "{cell}");
+        }
+    }
+
+    #[test]
+    fn strict_roles_validate_ordered_selection_hardware_bounds_and_acoustic_channel() {
+        let selected = [7, 3, 6, 2, 1, 0];
+        let vibration = [3, 6, 2, 1, 0];
+        assert_eq!(
+            validate_channel_roles(&selected, &vibration, Some(2), Some(8)),
+            Ok(())
+        );
+        assert_eq!(validate_channel_roles(&selected, &[], None, None), Ok(()));
+        assert_eq!(validate_channel_roles(&[], &[], None, Some(0)), Ok(()));
+        assert_eq!(validate_channel_roles(&[u16::MAX], &[], None, None), Ok(()));
+        assert!(validate_channel_roles(&selected, &vibration, Some(2), Some(7)).is_err());
+        assert!(validate_channel_roles(&[7, 3, 6, 2, 1, 0, 4], &[], None, None).is_err());
+        for all_vibration in [&selected[..], &[0][..]] {
+            assert_eq!(
+                validate_channel_roles(all_vibration, all_vibration, Some(0), None),
+                Err("至少保留 1 路声学通道")
+            );
+        }
+        for (selection, vibration, primary) in [
+            (&[0, 0][..], &[][..], None),
+            (&selected[..], &[3, 3][..], Some(3)),
+            (&selected[..], &[3, 4][..], Some(3)),
+            (&selected[..], &[3][..], Some(7)),
+            (&selected[..], &[3][..], None),
+            (&selected[..], &[][..], Some(7)),
+            (&[][..], &[0][..], Some(0)),
+            (&[][..], &[][..], Some(0)),
+        ] {
+            assert!(
+                validate_channel_roles(selection, vibration, primary, None).is_err(),
+                "{selection:?}, {vibration:?}, {primary:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn frozen_explicit_roles_require_an_acoustic_lane_even_with_no_selection() {
+        let roles = parse_config_channel_roles(&json!({"vibration_channel_indices":[]})).unwrap();
+        assert_eq!(
+            validate_frozen_channel_roles(&[], &roles),
+            Err("至少保留 1 路声学通道")
+        );
+    }
+
+    #[test]
+    fn frozen_roles_keep_legacy_mono_vibration_but_reject_corruption() {
+        let legacy = parse_config_channel_roles(&json!({"vibration_view_channel_index":0})).unwrap();
+        let explicit = parse_config_channel_roles(&json!({
+            "vibration_channel_indices":[0], "vibration_view_channel_index":0
+        }))
+        .unwrap();
+        assert_eq!(validate_frozen_channel_roles(&[0], &legacy), Ok(()));
+        assert_eq!(validate_frozen_channel_roles(&[0, 1], &explicit), Ok(()));
+        assert_eq!(
+            validate_frozen_channel_roles(&[0], &explicit),
+            Err("至少保留 1 路声学通道")
+        );
+        assert!(validate_frozen_channel_roles(&[1], &legacy).is_err());
+        assert!(validate_frozen_channel_roles(&[0, 0, 1], &legacy).is_err());
+        let duplicate = ChannelRoles { vibration_channels: vec![0, 0], ..explicit.clone() };
+        let wrong_primary = ChannelRoles { primary_vibration: Some(1), ..explicit };
+        assert!(validate_frozen_channel_roles(&[0, 1], &duplicate).is_err());
+        assert!(validate_frozen_channel_roles(&[0, 1], &wrong_primary).is_err());
+    }
 
     #[test]
     fn highpass_defaults_on_but_normalization_only_emits_present_columns() {

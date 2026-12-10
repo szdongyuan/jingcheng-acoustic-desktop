@@ -1129,6 +1129,23 @@ impl ChannelHighPassBank {
         self.process_interleaved_masked_into(raw, filtered, None)
     }
 
+    /// Copy exempt lanes verbatim without advancing their filter state. The
+    /// mask has one entry per physical input lane. Invalid lengths leave both
+    /// the output and filter state untouched.
+    pub fn process_interleaved_exempt_into(
+        &mut self,
+        raw: &[f32],
+        filtered: &mut [f32],
+        exempt_channels: &[bool],
+    ) -> Result<(), DspError> {
+        if exempt_channels.len() != self.channels {
+            return Err(DspError::InputLengthMismatch);
+        }
+        self.validate_buffer_lengths(raw, filtered)?;
+        self.process_interleaved_with(raw, filtered, |index| exempt_channels[index]);
+        Ok(())
+    }
+
     /// Copy a skipped channel verbatim without advancing its state. On invalid
     /// geometry neither the output nor the filter bank is modified.
     pub fn process_interleaved_masked_into(
@@ -1137,12 +1154,27 @@ impl ChannelHighPassBank {
         filtered: &mut [f32],
         skip_channel: Option<usize>,
     ) -> Result<(), DspError> {
-        if raw.len() != filtered.len() || raw.len() % self.channels != 0 {
-            return Err(DspError::InputLengthMismatch);
-        }
+        self.validate_buffer_lengths(raw, filtered)?;
         if skip_channel.is_some_and(|index| index >= self.channels) {
             return Err(DspError::InvalidChannelIndex);
         }
+        self.process_interleaved_with(raw, filtered, |index| skip_channel == Some(index));
+        Ok(())
+    }
+
+    fn validate_buffer_lengths(&self, raw: &[f32], filtered: &[f32]) -> Result<(), DspError> {
+        if raw.len() != filtered.len() || raw.len() % self.channels != 0 {
+            return Err(DspError::InputLengthMismatch);
+        }
+        Ok(())
+    }
+
+    fn process_interleaved_with(
+        &mut self,
+        raw: &[f32],
+        filtered: &mut [f32],
+        is_exempt: impl Fn(usize) -> bool,
+    ) {
         for (input, output) in raw
             .chunks_exact(self.channels)
             .zip(filtered.chunks_exact_mut(self.channels))
@@ -1150,14 +1182,13 @@ impl ChannelHighPassBank {
             for (index, ((&sample, target), filter)) in
                 input.iter().zip(output).zip(&mut self.filters).enumerate()
             {
-                *target = if skip_channel == Some(index) {
+                *target = if is_exempt(index) {
                     sample
                 } else {
                     filter.process_sample(sample)
                 };
             }
         }
-        Ok(())
     }
 }
 
@@ -1766,6 +1797,61 @@ mod capture_highpass_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn multiple_exempt_lanes_are_bit_exact_and_do_not_advance_filter_state() {
+        let rate = RATES[0];
+        let mut bank = ChannelHighPassBank::new(6, CUTOFF, rate).unwrap();
+        let mut reference = [(); 6].map(|()| CaptureHighPassFilter::new(CUTOFF, rate).unwrap());
+        let frames = [
+            [1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
+            [0.1, f32::from_bits(0x7fc0_0123), -2.0, 2.5, -0.0, 2.0],
+            [0.2, 0.75, -0.3, 1.5, f32::INFINITY, 0.75],
+            [-1.0, 1.25, 3.0, 2.0, 0.75, 0.0],
+        ];
+        let mask = [false, true, false, false, true, false];
+        let mut filtered = [[0.0; 6]; 4];
+        for (range, mask) in [(0..1, [false; 6]), (1..3, mask), (3..4, [false; 6])] {
+            let raw = frames[range.clone()].as_flattened();
+            let actual = filtered[range].as_flattened_mut();
+            bank.process_interleaved_exempt_into(raw, actual, &mask).unwrap();
+            for (i, (&input, output)) in raw.iter().zip(actual).enumerate() {
+                let ch = i % 6;
+                let expected = if mask[ch] { input } else { reference[ch].process_sample(input) };
+                assert_eq!(output.to_bits(), expected.to_bits(), "sample {i}, channel {ch}");
+            }
+        }
+    }
+
+    #[test]
+    fn mismatched_mask_or_buffers_leave_output_and_filter_history_untouched() {
+        let rate = RATES[0];
+        let mut bank = ChannelHighPassBank::new(3, CUTOFF, rate).unwrap();
+        let mut reference = ChannelHighPassBank::new(3, CUTOFF, rate).unwrap();
+        let seed = [1.25, 2.0, -1.0, 0.5, -0.5, 0.25];
+        bank.process_interleaved_into(&seed, &mut [0.0; 6]).unwrap();
+        reference
+            .process_interleaved_into(&seed, &mut [0.0; 6])
+            .unwrap();
+        let raw = [1.0, 3.0, 5.0, 7.0, 9.0, 11.0];
+        for (input_len, output_len, mask) in [
+            (6, 6, &[false, true][..]),
+            (6, 6, &[false, true, false, true][..]),
+            (6, 3, &[false; 3][..]),
+            (4, 4, &[false; 3][..]),
+        ] {
+            let mut filtered = [-99.0; 6];
+            assert_eq!(
+                bank.process_interleaved_exempt_into(&raw[..input_len], &mut filtered[..output_len], mask),
+                Err(DspError::InputLengthMismatch)
+            );
+            assert_eq!(filtered, [-99.0; 6]);
+        }
+        let (mut actual, mut expected) = ([0.0; 6], [0.0; 6]);
+        bank.process_interleaved_into(&raw, &mut actual).unwrap();
+        reference.process_interleaved_into(&raw, &mut expected).unwrap();
+        assert_eq!(actual.map(f32::to_bits), expected.map(f32::to_bits));
     }
 
     #[test]

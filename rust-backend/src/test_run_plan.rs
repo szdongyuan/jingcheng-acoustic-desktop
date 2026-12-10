@@ -1052,7 +1052,7 @@ pub(crate) mod tests {
         let prepare_inputs = |plan| prepare_capture_inputs(plan, &path, json!({}), "2026-11-20".into(), limits()).unwrap();
         let on = prepare_inputs(&on);
         let off = prepare_inputs(&off);
-        assert_eq!(on.filter_policy().vibration_channel, Some(3));
+        assert_eq!(on.filter_policy().first_exempt_channel(), Some(3));
         assert!(on.filter_policy().filters_channel(0));
         assert!(!on.filter_policy().filters_channel(3));
         assert!(!off.filter_policy().filters_channel(0));

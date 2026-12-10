@@ -3,6 +3,7 @@
 //! Invalid layouts are reported to the caller; this function does not silently
 //! replace a saved layout or write it back to the database.
 
+use crate::legacy_config::MAX_SELECTED_CHANNELS;
 use serde_json::{json, Value};
 use std::collections::HashSet;
 
@@ -114,6 +115,38 @@ fn nonempty(value: Option<&Value>) -> Option<&str> {
         .filter(|value| !python_trim(value).is_empty())
 }
 
+/// Return the one-based slot number for a canonical `selected_k` channel.
+pub fn selected_slot_index(channel: &str) -> Option<usize> {
+    const SLOTS: [&str; MAX_SELECTED_CHANNELS] = [
+        "selected_1", "selected_2", "selected_3", "selected_4", "selected_5", "selected_6",
+    ];
+    SLOTS
+        .iter()
+        .position(|&slot| slot == channel)
+        .map(|index| index + 1)
+}
+
+/// Return a repaired layout only if a valid saved layout references removed
+/// slots. Keep the panel order and geometry, changing just those channels.
+pub fn repair_layout_for_channel_count(layout: &Value, selected_count: usize) -> Option<Value> {
+    let mut layout = normalize_layout(layout, None).ok()?;
+    let mut changed = false;
+    let panels = layout["panels"].as_array_mut().expect("normalized layout panels");
+    for panel in panels {
+        let channel = panel["channel"].as_str().expect("normalized panel channel");
+        if selected_slot_index(channel).is_some_and(|slot| slot > selected_count) {
+            let kind = panel["type"].as_str().expect("normalized panel type");
+            panel["channel"] = json!(if kind.starts_with("vibration_") {
+                "vibration"
+            } else {
+                "primary_acoustic"
+            });
+            changed = true;
+        }
+    }
+    changed.then_some(layout)
+}
+
 /// Normalize the saved layout with the selected channel count. Layouts whose
 /// integer fields do not fit SQLite/Rust i64 are reported as unsupported.
 pub fn normalize_layout(
@@ -182,24 +215,24 @@ pub fn normalize_layout(
         {
             return Err("layout panel out of bounds");
         }
+        let selected_slot = selected_slot_index(channel);
         let allowed = match kind {
             "result_summary" if version == 1 => {
                 summaries += 1;
                 channel == "none"
             }
             "stft" | "spectrum" | "octave" | "spl" | "loudness" => {
-                ["primary_acoustic", "selected_1", "selected_2"].contains(&channel)
+                channel == "primary_acoustic" || selected_slot.is_some()
             }
             "vibration_stft"
             | "vibration_spectrum"
             | "vibration_octave"
             | "vibration_frequency_stability"
-            | "vibration_pulse" => ["vibration", "selected_1", "selected_2"].contains(&channel),
+            | "vibration_pulse" => channel == "vibration" || selected_slot.is_some(),
             _ => return Err("unknown layout panel type"),
         };
         if !allowed
-            || (channel == "selected_1" && selected_channels.is_some_and(|count| count < 1))
-            || (channel == "selected_2" && selected_channels.is_some_and(|count| count < 2))
+            || selected_slot.is_some_and(|slot| selected_channels.is_some_and(|count| count < slot))
         {
             return Err("invalid layout panel channel");
         }
@@ -228,6 +261,98 @@ pub fn normalize_layout(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn six_slot_layout(version: i64) -> Value {
+        let mut panels = Vec::new();
+        if version == 1 {
+            panels.push(json!({"id":"summary","type":"result_summary","channel":"none",
+                "row":0,"column":0,"row_span":1,"column_span":3}));
+        }
+        for slot in 1..=6 {
+            for (kind, column, column_span) in [("stft", 0, 2), ("vibration_stft", 2, 1)] {
+                panels.push(json!({"id":format!("{kind}-{slot}"),"type":kind,"channel":format!("selected_{slot}"),
+                    "row":slot * 2,"column":column,"row_span":2,"column_span":column_span}));
+            }
+        }
+        json!({"version":version,"columns":3,"rows":14,"panels":panels})
+    }
+
+    #[test]
+    fn selected_slots_are_one_based_and_require_canonical_names() {
+        for slot in 1..=6 {
+            assert_eq!(selected_slot_index(&format!("selected_{slot}")), Some(slot));
+        }
+        for channel in [
+            "primary_acoustic", "vibration", "none", "selected_0", "selected_7",
+            "selected_01", "selected_+1", "selected_6 ", "selected_", "selected_１２",
+        ] {
+            assert_eq!(selected_slot_index(channel), None, "{channel}");
+        }
+    }
+
+    #[test]
+    fn both_layout_versions_validate_all_six_slots_for_acoustic_and_vibration_panels() {
+        for version in [1, 2] {
+            let layout = six_slot_layout(version);
+            for count in [Some(6), None] {
+                assert_eq!(normalize_layout_for_version(&layout, count, version), Ok(layout.clone()));
+            }
+            let panels = layout["panels"].as_array().unwrap();
+            for panel in panels.iter().filter(|p| p["channel"] != "none") {
+                let channel = panel["channel"].as_str().unwrap();
+                let slot = channel.strip_prefix("selected_").unwrap().parse::<usize>().unwrap();
+                let mut isolated = layout.clone();
+                isolated["panels"] = json!(panels.iter()
+                    .filter(|p| *p == panel || p["type"] == "result_summary")
+                    .collect::<Vec<_>>());
+                assert!(normalize_layout_for_version(&isolated, Some(slot), version).is_ok(), "{isolated}");
+                assert_eq!(
+                    normalize_layout_for_version(&isolated, Some(slot - 1), version),
+                    Err("invalid layout panel channel")
+                );
+                if slot > 4 {
+                    assert!(normalize_layout_for_version(&isolated, Some(4), version).is_err());
+                }
+            }
+            let mut invalid = layout.clone();
+            invalid["panels"][1]["channel"] = json!("selected_7");
+            assert!(normalize_layout_for_version(&invalid, None, version).is_err());
+        }
+    }
+
+    #[test]
+    fn shrinking_and_unbinding_repair_only_missing_slots_and_keep_panel_geometry() {
+        for version in [1, 2] {
+            let layout = six_slot_layout(version);
+            assert_eq!(repair_layout_for_channel_count(&layout, 6), None);
+            for count in [4, 0] {
+                let mut expected = layout.clone();
+                for panel in expected["panels"].as_array_mut().unwrap() {
+                    let channel = panel["channel"].as_str().unwrap();
+                    let slot = channel.strip_prefix("selected_").map(|slot| slot.parse::<usize>().unwrap());
+                    if slot.is_some_and(|slot| slot > count) {
+                        panel["channel"] = if panel["type"] == "vibration_stft" {
+                            json!("vibration")
+                        } else {
+                            json!("primary_acoustic")
+                        };
+                    }
+                }
+                let repaired = repair_layout_for_channel_count(&layout, count).unwrap();
+                assert_eq!(repaired, expected);
+                assert_eq!(
+                    normalize_layout_for_version(&repaired, Some(count), version),
+                    Ok(expected)
+                );
+                assert_eq!(repair_layout_for_channel_count(&repaired, count), None);
+            }
+            assert_eq!(
+                repair_layout_for_channel_count(&json!(layout.to_string()), 4),
+                repair_layout_for_channel_count(&layout, 4)
+            );
+        }
+        assert_eq!(repair_layout_for_channel_count(&json!("not a layout"), 0), None);
+    }
 
     #[test]
     fn layouts_match_legacy_normalization_and_rejections() {

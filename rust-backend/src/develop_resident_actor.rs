@@ -1836,11 +1836,7 @@ mod tests {
         ).unwrap();
         source.start().unwrap();
         let observer = source.cursor_observer();
-        let policy = CaptureFilterPolicy {
-            highpass_20hz_enabled: true,
-            vibration_channel: Some(1),
-            cutoff_milli_hz: 0,
-        };
+        let policy = CaptureFilterPolicy::new(true, &[1], 0);
         // The first block evolves the filter before the trigger. Starting a
         // new filter at the seed boundary would disagree with this reference.
         let words: Vec<_> = (0..3 * BLOCK as i32)
@@ -1954,7 +1950,7 @@ mod tests {
     fn shared_packet_allows_independent_window_policies_and_physical_monitor_channels() {
         use jingchen_backend::capture_worker::live_monitor_channel_with_options;
         let mut windows = [window(1, 0, vec![0, 1]), window(2, 0, vec![0, 1]), window(3, 0, vec![1])];
-        let policy = CaptureFilterPolicy { highpass_20hz_enabled: true, vibration_channel: Some(1), cutoff_milli_hz: 0 };
+        let policy = CaptureFilterPolicy::new(true, &[1], 0);
         windows[0].filter_policy = policy;
         windows[2].filter_policy = policy;
         let mut receivers: Vec<_> = windows.iter_mut().zip([1, 0, 0]).map(|(window, ch)| {
@@ -1999,11 +1995,7 @@ mod tests {
             queue_capacity: 8,
             dyblue: None,
         };
-        let custom_policy = CaptureFilterPolicy {
-            highpass_20hz_enabled: true,
-            vibration_channel: Some(1),
-            cutoff_milli_hz: 250_000,
-        };
+        let custom_policy = CaptureFilterPolicy::new(true, &[1], 250_000);
         let mut windows = [window(1, 0, vec![0, 1]), window(2, 0, vec![0, 1])];
         windows[0].filter_policy = custom_policy;
         let (sender, mut receiver, _) =

@@ -13,6 +13,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 use crate::candidate_coverage::{DevelopCandidateCoverage, DevelopCoverageKind};
+use crate::legacy_config::{self, MAX_SELECTED_CHANNELS};
 use crate::pretrigger_alignment::{retained_candidates, CandidateError};
 use crate::pretrigger_ring::{PinId, PretriggerRing, RingError};
 
@@ -87,7 +88,8 @@ pub struct CaptureRequestSpec {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct CaptureFilterPolicy {
     pub highpass_20hz_enabled: bool,
-    pub vibration_channel: Option<u16>,
+    exempt_channels: [u16; MAX_SELECTED_CHANNELS],
+    exempt_len: u8,
     /// Cutoff in milli-Hz (`0` canonically represents the default `20_000` mHz = `20.0` Hz).
     pub cutoff_milli_hz: u32,
 }
@@ -95,12 +97,44 @@ pub struct CaptureFilterPolicy {
 impl CaptureFilterPolicy {
     pub const DEFAULT_CUTOFF_MILLI_HZ: u32 = 20_000;
 
+    /// Build a policy from physical channel IDs, ignoring duplicate exemptions.
+    /// Panics if more than `MAX_SELECTED_CHANNELS` distinct IDs are supplied.
+    pub fn new(highpass_20hz_enabled: bool, exempt: &[u16], cutoff_milli_hz: u32) -> Self {
+        let mut policy = Self {
+            highpass_20hz_enabled,
+            cutoff_milli_hz,
+            ..Self::default()
+        };
+        for &channel in exempt {
+            if let Err(position) = policy.exempt_channels().binary_search(&channel) {
+                let len = usize::from(policy.exempt_len);
+                assert!(len < MAX_SELECTED_CHANNELS, "too many capture filter exemptions");
+                policy
+                    .exempt_channels
+                    .copy_within(position..len, position + 1);
+                policy.exempt_channels[position] = channel;
+                policy.exempt_len += 1;
+            }
+        }
+        policy
+    }
+
+    pub fn exempt_channels(&self) -> &[u16] {
+        &self.exempt_channels[..usize::from(self.exempt_len)]
+    }
+
+    /// Compatibility accessor for single-exemption callers, not the PLC primary.
+    pub fn first_exempt_channel(&self) -> Option<u16> {
+        self.exempt_channels().first().copied()
+    }
+
     pub fn disabled() -> Self {
         Self::default()
     }
 
+    /// Build from a configuration whose channel roles have been validated.
     pub fn from_config(config: &serde_json::Value) -> Self {
-        let cutoff_hz = crate::legacy_config::capture_highpass_cutoff_hz(config);
+        let cutoff_hz = legacy_config::capture_highpass_cutoff_hz(config);
         let milli = (cutoff_hz * 1000.0).round();
         let cutoff_milli_hz = if milli.is_finite() && milli > 0.0 && milli <= f64::from(u32::MAX) {
             let quantized = milli as u32;
@@ -112,18 +146,16 @@ impl CaptureFilterPolicy {
         } else {
             0
         };
-        Self {
-            highpass_20hz_enabled: crate::legacy_config::capture_highpass_20hz_enabled(config),
-            vibration_channel: config["vibration_view_channel_index"]
-                .as_u64()
-                .and_then(|channel| u16::try_from(channel).ok()),
+        Self::new(
+            legacy_config::capture_highpass_20hz_enabled(config),
+            &legacy_config::effective_vibration_channels(config),
             cutoff_milli_hz,
-        }
+        )
     }
 
     pub fn cutoff_hz(&self) -> f64 {
         if self.cutoff_milli_hz == 0 {
-            crate::legacy_config::DEFAULT_CAPTURE_HIGHPASS_CUTOFF_HZ
+            legacy_config::DEFAULT_CAPTURE_HIGHPASS_CUTOFF_HZ
         } else {
             f64::from(self.cutoff_milli_hz) / 1000.0
         }
@@ -136,7 +168,7 @@ impl CaptureFilterPolicy {
     }
 
     pub fn filters_channel(&self, ch: u16) -> bool {
-        self.highpass_20hz_enabled && self.vibration_channel != Some(ch)
+        self.highpass_20hz_enabled && !self.exempt_channels().contains(&ch)
     }
 }
 
@@ -158,6 +190,53 @@ fn capture_filter_policy_defaults_on_and_exempts_the_physical_vibration_channel(
     assert!(custom.uses_custom_cutoff());
     assert!(!CaptureFilterPolicy::from_config(&serde_json::json!({"capture_highpass_20hz_enabled": false, "capture_highpass_cutoff_hz": 120.0})).filters_channel(0));
     assert!(!CaptureFilterPolicy::disabled().filters_channel(0));
+}
+
+#[cfg(test)]
+#[test]
+fn capture_filter_policy_exempts_every_physical_vibration_lane() {
+    for vibration in [&[3, 2][..], &[3, 6, 2, 1, 0][..]] {
+        let config = serde_json::json!({
+            "selected_channels": [7, 3, 6, 2, 1, 0],
+            "vibration_channel_indices": vibration,
+            "vibration_view_channel_index": 2,
+        });
+        let policy = CaptureFilterPolicy::from_config(&config);
+        for ch in 0..8 {
+            assert_eq!(
+                policy.filters_channel(ch),
+                !vibration.contains(&ch),
+                "channel {ch}"
+            );
+        }
+        let mut sorted = vibration.to_vec();
+        sorted.sort_unstable();
+        assert_eq!(policy.exempt_channels(), sorted);
+        assert_eq!(policy.first_exempt_channel(), sorted.first().copied());
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn capture_filter_policy_has_a_canonical_copyable_exemption_set() {
+    let policy = CaptureFilterPolicy::new(true, &[7, 0, 7, 2, 6, 5, 3], 120_500);
+    let copied = policy;
+    assert_eq!(copied, policy);
+    assert_eq!(policy.exempt_channels(), &[0, 2, 3, 5, 6, 7]);
+    assert_eq!(policy.first_exempt_channel(), Some(0));
+    assert_eq!(policy.cutoff_hz(), 120.5);
+    assert!(policy.uses_custom_cutoff());
+    assert_eq!(
+        policy,
+        CaptureFilterPolicy::new(true, &[0, 2, 3, 5, 6, 7], 120_500)
+    );
+    let disabled = CaptureFilterPolicy::new(false, &[7, 2], 120_500);
+    assert_eq!(disabled.exempt_channels(), &[2, 7]);
+    assert!(!disabled.filters_channel(0));
+    assert!(!disabled.filters_channel(2));
+    assert!(!disabled.uses_custom_cutoff());
+    assert!(CaptureFilterPolicy::default().exempt_channels().is_empty());
+    assert_eq!(CaptureFilterPolicy::default().first_exempt_channel(), None);
 }
 
 /// A view into the input block; the caller must copy or write it before the

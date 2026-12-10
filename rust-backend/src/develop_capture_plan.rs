@@ -682,11 +682,7 @@ mod tests {
         let off = CapturePlan::freeze(raw, 1, hardware, &Value::Null, None).unwrap();
         assert_eq!(
             off.filter_policy,
-            CaptureFilterPolicy {
-                highpass_20hz_enabled: false,
-                vibration_channel: Some(2),
-                cutoff_milli_hz: 150_000,
-            }
+            CaptureFilterPolicy::new(false, &[2], 150_000)
         );
     }
 

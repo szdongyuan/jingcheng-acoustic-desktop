@@ -371,13 +371,15 @@ where
 /// Materialize active settings only. Historical snapshots never call this.
 /// A selected physical channel can exist without its own stored settings row.
 pub fn materialize_steady_segments(config: &mut Value) -> Result<(), String> {
-    let vibration = config["vibration_view_channel_index"].as_u64();
+    let roles = crate::legacy_config::parse_config_channel_roles(config)?;
     let selected: std::collections::BTreeSet<_> = config["selected_channels"]
         .as_array()
         .ok_or("配置的选定通道无效")?
         .iter()
         .filter_map(Value::as_u64)
-        .filter(|index| Some(*index) != vibration)
+        .filter(|index| {
+            !roles.vibration_channels.iter().any(|&ch| u64::from(ch) == *index)
+        })
         .collect();
     let channels = config["channels"]
         .as_array_mut()
@@ -808,6 +810,45 @@ fn row_value(row: &Row<'_>, names: &[String], budget: &mut Budget) -> Result<Val
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn steady_segments_materialize_only_for_selected_acoustic_channels() {
+        let mut config = json!({
+            "selected_channels":[7,3,6,2,1,0],
+            "vibration_channel_indices":[3,6,2,1],
+            "vibration_view_channel_index":2,
+            "channels":[
+                {"channel_index":3,"steady_segment_config":"not an acoustic config"},
+                {"channel_index":2},
+                {"channel_index":7,"loudness_unit":"phon"},
+                {"channel_index":4}
+            ]
+        });
+        let stored = config["channels"].clone();
+        materialize_steady_segments(&mut config).unwrap();
+        let channels = config["channels"].as_array().unwrap();
+        assert_eq!(channels.len(), 5);
+        for i in [0, 1, 3] {
+            assert_eq!(channels[i], stored[i]);
+        }
+        assert_eq!(channels[2]["channel_index"], 7);
+        assert_eq!(channels[2]["steady_segment_config"]["enabled"], true);
+        assert_eq!(channels[4]["channel_index"], 0);
+        assert_eq!(channels[4]["steady_segment_config"]["enabled"], true);
+    }
+
+    #[test]
+    fn steady_segments_reject_malformed_roles_before_changing_channels() {
+        for list in [json!("[3,"), json!([3, 3]), json!([]), json!([2])] {
+            let mut config = json!({
+                "selected_channels":[7,3,2], "channels":[],
+                "vibration_view_channel_index":3, "vibration_channel_indices":list,
+            });
+            let before = config.clone();
+            assert!(materialize_steady_segments(&mut config).is_err(), "{config}");
+            assert_eq!(config, before);
+        }
+    }
 
     #[test]
     fn capture_geometry_reads_without_the_optional_ai_table() {

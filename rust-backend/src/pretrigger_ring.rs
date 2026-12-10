@@ -1925,7 +1925,7 @@ mod tests {
 
     #[test]
     fn dual_planes_share_wrapping_pin_eviction_and_acknowledgement() {
-        let policy = CaptureFilterPolicy { highpass_20hz_enabled: true, vibration_channel: Some(1), cutoff_milli_hz: 0 };
+        let policy = CaptureFilterPolicy::new(true, &[1], 0);
         let mut ring = PretriggerRing::new_dual(7, 48_000, 2, 3, 4, 1, 4096).unwrap();
         ring.push_dual(7, 2, &[1., 2., 3., 4.], &[11., 12., 13., 14.], None).unwrap();
         let pin = ring.pin(7, 2..4).unwrap();
