@@ -337,7 +337,9 @@ fn normalize_config_impl(
         json_storage_field(row, "selected_channels", Value::Null)?,
         json!([]),
     )?;
-    if (infer_explicit_empty || row.get("selected_channels").is_none_or(Value::is_null))
+    let preserve_explicit_selection = !infer_explicit_empty
+        && row.get("selected_channels").is_some_and(|saved| !saved.is_null());
+    if !preserve_explicit_selection
         && selected.as_array().is_some_and(Vec::is_empty)
         && !channels.is_empty()
     {
@@ -379,6 +381,11 @@ fn normalize_config_impl(
             } else {
                 crate::dashboard_layout::default_layout()
             })
+    } else if preserve_explicit_selection && selected_values.is_empty() {
+        // Old detaches left layout slots behind. Validate the whole layout
+        // before repairing references, so a malformed layout still fails export.
+        let layout = crate::dashboard_layout::normalize_layout(&raw_layout, None)?;
+        crate::dashboard_layout::repair_layout_for_channel_count(&layout, 0).unwrap_or(layout)
     } else {
         crate::dashboard_layout::normalize_layout(&raw_layout, Some(selected_values.len()))?
     };
@@ -512,6 +519,42 @@ fn normalize_config_impl(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn detached_package_layout_repair_does_not_hide_invalid_layouts_or_change_other_projections() {
+        let mut layout = crate::dashboard_layout::default_layout();
+        layout["panels"][1]["channel"] = json!("selected_2");
+        let mut raw = json!({"config":{
+            "selected_channels":"[]","result_dashboard_layout":layout.to_string()
+        },"channels":[{"channel_index":0},{"channel_index":1}]});
+        for normalized in [
+            normalize_config(&raw, Some(0)),
+            normalize_runtime_config(&raw, Some(0)),
+        ] {
+            let normalized = normalized.unwrap();
+            assert_eq!(normalized["selected_channels"], json!([0, 1]));
+            assert_eq!(normalized["result_dashboard_layout"], layout);
+        }
+        raw["config"]["selected_channels"] = json!("[0]");
+        assert_eq!(
+            normalize_package_config(&raw, Some(0)),
+            Err("invalid layout panel channel")
+        );
+
+        raw["config"]["selected_channels"] = json!("[]");
+        let mut unknown = layout.clone();
+        unknown["panels"][2]["type"] = json!("unknown");
+        let mut overlapping = layout;
+        overlapping["panels"][2]["column"] = overlapping["panels"][1]["column"].clone();
+        for (saved_layout, error) in [
+            ("{bad json".to_owned(), "invalid layout JSON"),
+            (unknown.to_string(), "unknown layout panel type"),
+            (overlapping.to_string(), "layout panels overlap"),
+        ] {
+            raw["config"]["result_dashboard_layout"] = json!(saved_layout);
+            assert_eq!(normalize_package_config(&raw, Some(0)), Err(error));
+        }
+    }
 
     #[test]
     fn vibration_roles_fall_back_without_changing_legacy_snapshot_bytes() {

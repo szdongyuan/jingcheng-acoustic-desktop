@@ -1574,6 +1574,72 @@ mod tests {
     }
 
     #[test]
+    fn pre_upgrade_detached_layout_repairs_in_export_and_round_trips_through_import() {
+        use jingchen_backend::{config_package_io::export_config_only, export::ExportControl};
+
+        let root = tempfile::tempdir().unwrap();
+        let mut source = fixture();
+        source.execute_batch(
+            "ALTER TABLE test_config_table ADD COLUMN result_dashboard_layout TEXT;
+             CREATE TABLE device_table(id INTEGER PRIMARY KEY, input_channel_count TEXT);",
+        )
+        .unwrap();
+        let id = import_highpass(&mut source, &archive(), ConfigAction::Create);
+        let layout = json!({"version":1,"columns":3,"rows":2,"panels":[
+            {"id":"summary","type":"result_summary","channel":"none",
+             "row":0,"column":0,"row_span":1,"column_span":3},
+            {"id":"sound","type":"stft","channel":"selected_1",
+             "row":1,"column":0,"row_span":1,"column_span":2},
+            {"id":"vibration","type":"vibration_stft","channel":"selected_2",
+             "row":1,"column":2,"row_span":1,"column_span":1}
+        ]});
+        // Old unbinds left the channel settings and layout intact.
+        source.execute(
+            "UPDATE test_config_table SET input_hardware_device_id=NULL, input_device_name=NULL,
+             input_device_hostapi=NULL, input_device_samplerate=NULL, selected_channels='[]',
+             vibration_view_channel_index=NULL, monitor_channel_index=NULL,
+             result_dashboard_layout=?1 WHERE config_id=?2",
+            params![layout.to_string(), id],
+        )
+        .unwrap();
+        let detached = get_config(&source, id).unwrap();
+        assert_eq!(detached["channels"].as_array().unwrap().len(), 2);
+
+        let path = root.path().join("pre-upgrade-detached.dy");
+        export_config_only(&source, id, &path, &ExportControl::new()).unwrap();
+        assert_eq!(
+            get_config(&source, id).unwrap(), detached,
+            "export is read-only"
+        );
+        let package = read_config_package(std::fs::File::open(path).unwrap(), &|| false).unwrap();
+        let mut expected = layout;
+        expected["panels"][1]["channel"] = json!("primary_acoustic");
+        expected["panels"][2]["channel"] = json!("vibration");
+        assert_eq!(package.config["selected_channels"], json!([]));
+        assert_eq!(package.config["result_dashboard_layout"], expected);
+        assert_eq!(package.config["channels"].as_array().unwrap().len(), 2);
+
+        let mut destination = fixture();
+        destination
+            .execute_batch("ALTER TABLE test_config_table ADD COLUMN result_dashboard_layout TEXT")
+            .unwrap();
+        let imported_id = import_highpass(&mut destination, &package.config, ConfigAction::Create);
+        let saved = get_config(&destination, imported_id).unwrap();
+        assert!(saved["config"]["input_hardware_device_id"].is_null());
+        assert_eq!(saved["config"]["selected_channels"], "[]");
+        let channels = saved["channels"].as_array().unwrap();
+        assert_eq!(channels.len(), 2);
+        assert_eq!(channels[0]["channel_index"], 0);
+        assert_eq!(channels[1]["channel_index"], 1);
+        assert_eq!(channels[1]["spl_weighting"], "C");
+        let saved_layout: Value = serde_json::from_str(
+            saved["config"]["result_dashboard_layout"].as_str().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(saved_layout, expected);
+    }
+
+    #[test]
     fn rejects_invalid_portable_selection_and_roles_even_without_local_hardware() {
         let mut conn = fixture();
         for (selected, roles, primary) in [
