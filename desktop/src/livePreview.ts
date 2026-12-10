@@ -3,6 +3,7 @@ import { axis, dictionary, finite, parseStft, parseWaveform, samples, type TimeF
 import type { AnalysisSample } from './AnalysisCharts';
 import { invoke } from './backend';
 import { parseCurrentTrace, type CurrentTrace } from './currentTrace';
+import { maxSelectedChannels } from './dashboardLayout';
 
 export type LiveSplUnavailableReason = 'uncalibrated' | 'invalid_settings' | 'no_signal' | 'awaiting_samples';
 export type LiveSpl = { status: 'measured'; weighting: 'A' | 'C' | 'Z'; levelDb: number }
@@ -104,7 +105,7 @@ export function parseLiveSpl(raw: unknown): LiveSpl | null {
   return { status: 'measured', weighting, levelDb: level_db };
 }
 
-function parseLoudness(raw: unknown, channelLimit = 2): ReadonlyMap<number, LiveLoudness> {
+function parseLoudness(raw: unknown, channelLimit: number): ReadonlyMap<number, LiveLoudness> {
   if (!Array.isArray(raw) || raw.length === 0 || raw.length > channelLimit) return noLoudness;
   const readings = new Map<number, LiveLoudness>();
   const seen = new Set<number>();
@@ -344,7 +345,8 @@ export function useLivePreview(jobId: string, configId: string, develop = false)
 
         const hasCurrent = Object.hasOwn(reply, 'current');
         const current = parseCurrentTrace(hasCurrent ? reply.current : dictionary(reply.snapshot)?.current);
-        const loudness = parseLoudness(reply.loudness, develop ? 8 : 2);
+        const channelLimit = develop ? 8 : maxSelectedChannels;
+        const loudness = parseLoudness(reply.loudness, channelLimit);
         const audioUnavailable = () => {
           after = null;
           publish('unavailable', null, current, loudness);
@@ -372,7 +374,7 @@ export function useLivePreview(jobId: string, configId: string, develop = false)
           publish(state.phase, state.snapshot, unchangedCurrent, loudness);
           return;
         }
-        const snapshot = parseSnapshot(reply.snapshot, develop ? 8 : 2, develop);
+        const snapshot = parseSnapshot(reply.snapshot, channelLimit, develop);
         if (!snapshot) { audioUnavailable(); return; }
         after = revision;
         publish('ready', snapshot, current, loudness);

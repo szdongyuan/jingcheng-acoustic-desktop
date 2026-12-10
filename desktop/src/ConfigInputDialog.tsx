@@ -1,10 +1,13 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import { dictionary } from './analysisData';
 import { invokeConfigInput } from './backend';
+import { maxSelectedChannels } from './dashboardLayout';
+import './DevelopConfigPage.css';
 
 type InputFields = {
   hardware_id: string | null;
   selected_channels: number[];
+  vibration_channel_indices: number[];
   vibration_view_channel_index: number | null;
   monitor_channel_index: number | null;
   monitor_gain_db: number;
@@ -12,7 +15,7 @@ type InputFields = {
   capture_highpass_cutoff_hz: number;
 };
 
-type InputChannel = { index: number; calibration_valid: boolean };
+export type InputChannel = { index: number; calibration_valid: boolean; workbench_label?: string };
 type InputDevice = {
   hardware_id: string;
   alias: string;
@@ -64,8 +67,10 @@ function readDevice(value: unknown, develop: boolean): InputDevice | null {
   for (const value of device.channels) {
     const channel = dictionary(value);
     if (!channel || !indexValue(channel.index) || channel.index >= device.channel_count
-      || typeof channel.calibration_valid !== 'boolean') return null;
-    channels.push({ index: channel.index, calibration_valid: channel.calibration_valid });
+      || typeof channel.calibration_valid !== 'boolean'
+      || (channel.workbench_label !== undefined && typeof channel.workbench_label !== 'string')) return null;
+    const { index, calibration_valid, workbench_label } = channel;
+    channels.push({ index, calibration_valid, workbench_label });
   }
   if (new Set(channels.map(channel => channel.index)).size !== device.channel_count || channels.length !== device.channel_count) return null;
   const { hardware_id, alias, name, hostapi, sample_rate, bound, incompatible_golden } = device;
@@ -78,6 +83,7 @@ export function readInputStatus(value: unknown, configId: string, develop: boole
   if (!data || data.config_id !== configId || typeof data.revision !== 'string' || !data.revision
     || !current || (current.hardware_id !== null && !isId(current.hardware_id))
     || !Array.isArray(current.selected_channels) || !current.selected_channels.every(indexValue)
+    || new Set(current.selected_channels).size !== current.selected_channels.length
     || (current.vibration_view_channel_index !== null && !indexValue(current.vibration_view_channel_index))
     || (current.monitor_channel_index !== null && !indexValue(current.monitor_channel_index))
     || typeof current.monitor_gain_db !== 'number' || !Number.isFinite(current.monitor_gain_db)
@@ -96,9 +102,15 @@ export function readInputStatus(value: unknown, configId: string, develop: boole
     devices.push(device);
   }
   const { hardware_id, selected_channels, vibration_view_channel_index, monitor_channel_index, monitor_gain_db } = current;
+  const vibration = Object.hasOwn(current, 'vibration_channel_indices') ? current.vibration_channel_indices
+    : vibration_view_channel_index === null ? [] : [vibration_view_channel_index];
+  if (!Array.isArray(vibration) || !vibration.every(indexValue) || new Set(vibration).size !== vibration.length
+    || vibration.some(index => !selected_channels.includes(index))
+    || (vibration.length ? vibration_view_channel_index === null || !vibration.includes(vibration_view_channel_index) : vibration_view_channel_index !== null)) return null;
   return {
     revision: data.revision, devices, warnings: data.warnings,
-    current: { hardware_id, selected_channels, vibration_view_channel_index, monitor_channel_index, monitor_gain_db,
+    current: { hardware_id, selected_channels, vibration_channel_indices: selected_channels.filter(index => vibration.includes(index)),
+      vibration_view_channel_index, monitor_channel_index, monitor_gain_db,
       capture_highpass_20hz_enabled, capture_highpass_cutoff_hz },
   };
 }
@@ -113,7 +125,7 @@ export function inputDraftFrom(fields: InputFields, develop: boolean): InputDraf
   };
 }
 
-const channelLabel = (index: number) => `通道 ${index + 1}`;
+const channelLabel = (index: number) => `CH${index + 1}`;
 
 function selectedIndex(value: string): number | null {
   return value === '' ? null : Number(value);
@@ -125,7 +137,7 @@ function inputSelection(snapshot: InputStatus, draft: InputDraft, develop: boole
   const hasChannel = (index: number | null | undefined) => device?.channels.some(channel => channel.index === index) === true;
   const incompatible = develop ? device?.incompatible_golden_channels?.filter(channel => channels.includes(channel)).length ?? 0
     : device?.incompatible_golden ?? 0;
-  const oversized = develop && channels.length > 2;
+  const oversized = channels.length > maxSelectedChannels;
   const orphaned = develop && draft.hardware_id === null
     && (channels.length > 0 || draft.monitor_channel_index !== null || draft.vibration_view_channel_index !== null);
   return { device, channels, hasChannel, incompatible, oversized, orphaned };
@@ -142,23 +154,26 @@ export function prepareConfigInputEdit(snapshot: InputStatus, draft: InputDraft,
   const cutoff = validCutoff ? rawCutoff : current.capture_highpass_cutoff_hz;
   const highpassChanged = draft.capture_highpass_20hz_enabled !== current.capture_highpass_20hz_enabled
     || cutoff !== current.capture_highpass_cutoff_hz;
-  // A filter-only edit preserves the saved input, even if it no longer matches the catalog.
-  const highpassOnly = !draft.clear_incompatible_golden
+  const { device, channels, hasChannel, incompatible, orphaned, oversized } = inputSelection(snapshot, draft, develop);
+  const vibration = draft.vibration_channel_indices;
+  const primary = draft.vibration_view_channel_index;
+  const validRoles = vibration.length < channels.length && new Set(vibration).size === vibration.length
+    && vibration.every(index => channels.includes(index)) && (vibration.length ? primary !== null && vibration.includes(primary) : primary === null);
+  // An unchanged oversized or out-of-catalog selection can still get filter-only edits.
+  const highpassOnly = (oversized || validRoles) && !draft.clear_incompatible_golden
     && highpassChanged
     && draft.hardware_id === current.hardware_id
-    && draft.vibration_view_channel_index === current.vibration_view_channel_index
+    && primary === current.vibration_view_channel_index && vibration.length === current.vibration_channel_indices.length
+    && vibration.every(index => current.vibration_channel_indices.includes(index))
     && draft.monitor_channel_index === current.monitor_channel_index
     && gain === current.monitor_gain_db
     && draft.selected_channels.length === current.selected_channels.length
     && draft.selected_channels.every((channel, index) => channel === current.selected_channels[index]);
 
-  const { device, channels, hasChannel, incompatible, orphaned } = inputSelection(snapshot, draft, develop);
   if (develop && draft.hardware_id !== null && !device?.hardware_revision) return null;
   if (!highpassOnly) {
-    const validChannels = !!device && channels.length >= 1 && channels.length <= 2
-      && new Set(channels).size === channels.length && channels.every(hasChannel);
-    if (orphaned || (draft.hardware_id !== null && (!validChannels
-      || (draft.vibration_view_channel_index !== null && !channels.includes(draft.vibration_view_channel_index))
+    const validChannels = !!device && !oversized && new Set(channels).size === channels.length && channels.every(hasChannel);
+    if (orphaned || (draft.hardware_id !== null && (!validChannels || !validRoles
       || (draft.monitor_channel_index !== null && !hasChannel(draft.monitor_channel_index))))
       || (incompatible > 0 && !draft.clear_incompatible_golden)) return null;
   }
@@ -166,7 +181,8 @@ export function prepareConfigInputEdit(snapshot: InputStatus, draft: InputDraft,
   return { revision: snapshot.revision, input: {
     hardware_id: draft.hardware_id,
     selected_channels: keepSelection ? channels : [],
-    vibration_view_channel_index: keepSelection ? draft.vibration_view_channel_index : null,
+    vibration_channel_indices: keepSelection ? channels.filter(index => vibration.includes(index)) : [],
+    vibration_view_channel_index: keepSelection ? primary : null,
     monitor_channel_index: keepSelection ? draft.monitor_channel_index : null,
     monitor_gain_db: gain,
     capture_highpass_20hz_enabled: draft.capture_highpass_20hz_enabled,
@@ -185,37 +201,42 @@ export function ConfigInputFields({ snapshot, draft, develop, editing, onDraft, 
   inline?: boolean;
 }) {
   const { device, channels, hasChannel, incompatible, oversized, orphaned } = inputSelection(snapshot, draft, develop);
-  // Keep the saved Legacy selection for filter-only saves, but start the two-slot editor empty.
-  const visibleChannels = !develop && channels.length > 2 ? [] : channels;
-  const [firstChannel, secondChannel] = visibleChannels;
+  const [blockedRole, setBlockedRole] = useState<{ draft: InputDraft; channel: number } | null>(null);
   const missingDevice = draft.hardware_id !== null && !device;
+  const vibration = draft.vibration_channel_indices;
+  const acousticCount = channels.length - vibration.length;
+  const uncalibrated = device?.channels.filter(channel => channels.includes(channel.index) && !channel.calibration_valid) ?? [];
 
   function chooseDevice(value: string) {
-    onDraft({ ...draft, hardware_id: value || null, selected_channels: [], vibration_view_channel_index: null,
+    onDraft({ ...draft, hardware_id: value || null, selected_channels: [], vibration_channel_indices: [], vibration_view_channel_index: null,
       monitor_channel_index: null, clear_incompatible_golden: false });
   }
 
-  function changeChannels(selected_channels: number[]) {
-    const vibration = draft.vibration_view_channel_index;
-    onDraft({ ...draft, selected_channels,
-      vibration_view_channel_index: vibration !== null && selected_channels.includes(vibration) ? vibration : null,
+  function changeChannels(selected_channels: number[], roles = vibration) {
+    const vibration_channel_indices = selected_channels.filter(index => roles.includes(index));
+    const primary = draft.vibration_view_channel_index;
+    onDraft({ ...draft, selected_channels, vibration_channel_indices,
+      vibration_view_channel_index: primary !== null && vibration_channel_indices.includes(primary) ? primary : vibration_channel_indices[0] ?? null,
       clear_incompatible_golden: develop ? false : draft.clear_incompatible_golden });
   }
 
-  function chooseChannel(position: 0 | 1, index: number | null) {
-    if (oversized) return;
-    const first = position === 0 ? index : firstChannel ?? null;
-    const second = position === 1 ? index : secondChannel ?? null;
-    changeChannels(first === null ? [] : second === null ? [first] : [first, second]);
+  function changeRole(index: number, nextVibration: boolean) {
+    setBlockedRole(null);
+    if (nextVibration === vibration.includes(index)) return;
+    if (nextVibration && acousticCount <= 1) { setBlockedRole({ draft, channel: index }); return; }
+    changeChannels(channels, nextVibration ? [...vibration, index] : vibration.filter(role => role !== index));
   }
 
-  function channelOptions(selected: number | null | undefined, other?: number) {
-    return <>
-      {selected != null && !hasChannel(selected) && <option value={selected} disabled>{channelLabel(selected)}（当前硬件无此通道）</option>}
-      {device?.channels.map(channel => <option key={channel.index} value={channel.index} disabled={channel.index === other}>
-        {inline ? `输入${channel.index + 1}` : channelLabel(channel.index)}{!channel.calibration_valid ? '（校准待检查）' : ''}
-      </option>)}
-    </>;
+  function moveChannel(slot: number, delta: number) {
+    const ordered = [...channels];
+    [ordered[slot], ordered[slot + delta]] = [ordered[slot + delta], ordered[slot]];
+    changeChannels(ordered);
+  }
+
+  function optionLabel(index: number) {
+    const info = device?.channels.find(channel => channel.index === index);
+    return channelLabel(index) + (info?.workbench_label ? `（硬件表：${info.workbench_label}）` : '')
+      + (info?.calibration_valid === false ? '（待校准）' : '') + (!info ? '（当前硬件无此通道）' : '');
   }
 
   return <>
@@ -232,66 +253,66 @@ export function ConfigInputFields({ snapshot, draft, develop, editing, onDraft, 
       <p className="hardware-warning">未绑定输入硬件的配置仍保存有通道选择，请选择硬件或明确清理这些设置。</p>
       <button type="button" className="secondary" disabled={!editing} onClick={() => chooseDevice('')}>清理遗留通道设置</button>
     </>}
-    {oversized && <p className="hardware-warning">原配置的录音顺序为 {channels.map(channelLabel).join('、')}。此处可设置一至两路，保存前请明确重新选择。</p>}
+    {oversized && <p className="hardware-warning">原配置含多于六路录音通道。仅修改高通滤波可保留原通道；修改通道前请重新选择。</p>}
     {device && <>
       {!inline && <dl className="golden-meta"><dt>设备</dt><dd>{device.name}</dd><dt>本机绑定</dt><dd>{device.bound ? '已绑定' : '未绑定'}</dd></dl>}
       {!device.bound && <p className="hardware-warning">请在硬件管理中完成本机绑定后开始录音。</p>}
-      {oversized && <button type="button" className="secondary" disabled={!editing} onClick={() => changeChannels([])}>重新选择录音通道</button>}
-      {!develop && snapshot.current.selected_channels.length > 2 && draft.hardware_id === snapshot.current.hardware_id &&
-        <p className="hardware-warning">原配置含多于两路录音通道，请重新选择。</p>}
-      {inline ? <>
-        <fieldset className="develop-config-channel-choices" disabled={!editing || oversized}>
-          <legend>通道选择</legend>
-          <div>{device.channels.map(channel => {
-            const selected = channels.includes(channel.index);
-            return <label key={channel.index} className="checkbox-label">
-              <input type="checkbox" checked={selected} disabled={!selected && channels.length >= 2}
-                onChange={event => changeChannels(event.target.checked ? [...channels, channel.index] : channels.filter(index => index !== channel.index))} />
-              输入{channel.index + 1}
-            </label>;
-          })}</div>
-        </fieldset>
-        {inline && channels.length > 0 && <div className="develop-channel-order-row">
-          <p title="同步多通道录音，不是先后轮流录音；决定 WAV 声道序号、图表的第一/第二选中通道以及默认监听通道。">
-            <strong>通道顺序</strong>{' '}
-            {channels.map((index, slot) => `通道 ${slot + 1} = 输入${index + 1}`).join('，')}
-            <span className="muted">（同步录音，决定 WAV 声道与图表通道映射）</span>
-          </p>
-          {channels.length === 2 && <button type="button" className="secondary compact" disabled={!editing}
-            onClick={() => onDraft({ ...draft, selected_channels: [channels[1], channels[0]] })}>交换通道顺序</button>}
-        </div>}
-      </> : <div className="config-input-grid">
-        <label><span id="config-input-channel-first">录音通道 1</span><select aria-labelledby="config-input-channel-first"
-          value={firstChannel ?? ''} disabled={!editing || oversized} onChange={event => chooseChannel(0, selectedIndex(event.target.value))}>
-          <option value="">请选择</option>{channelOptions(firstChannel, secondChannel)}
-        </select></label>
-        <label><span id="config-input-channel-second">录音通道 2（可选）</span><select aria-labelledby="config-input-channel-second"
-          value={secondChannel ?? ''} disabled={!editing || oversized || firstChannel === undefined} onChange={event => chooseChannel(1, selectedIndex(event.target.value))}>
-          <option value="">不录制第 2 路</option>{channelOptions(secondChannel, firstChannel)}
-        </select></label>
-      </div>}
-      {!inline && channels.length === 2 && <button type="button" className="secondary" disabled={!editing}
-        onClick={() => onDraft({ ...draft, selected_channels: [channels[1], channels[0]] })}>交换通道顺序</button>}
-      {inline && channels.some(index => !hasChannel(index)) && <p className="hardware-warning">已保存的录音顺序包含当前硬件没有的通道。</p>}
-      {inline && !oversized && channels.some(index => !hasChannel(index)) &&
-        <button type="button" className="secondary" disabled={!editing} onClick={() => changeChannels(channels.filter(hasChannel))}>移除不可用的录音通道</button>}
-      {device.channels.some(channel => visibleChannels.includes(channel.index) && !channel.calibration_valid) &&
-        <p className="hardware-warning">所选通道的校准数据需要在硬件管理中检查。</p>}
-      <div className="config-input-grid">
-        <label>振动视图通道<select value={draft.vibration_view_channel_index ?? ''} disabled={!editing}
-          onChange={event => onDraft({ ...draft, vibration_view_channel_index: selectedIndex(event.target.value) })}>
-          <option value="">未指定</option>
-          {draft.vibration_view_channel_index !== null && !visibleChannels.includes(draft.vibration_view_channel_index) &&
-            <option value={draft.vibration_view_channel_index} disabled>{channelLabel(draft.vibration_view_channel_index)}（未选为录音通道）</option>}
-          {[...new Set(visibleChannels)].filter(index => !inline || hasChannel(index)).map(index =>
-            <option key={index} value={index}>{inline ? `输入${index + 1}` : channelLabel(index)}</option>)}
-        </select></label>
-        <label>监听通道<select value={draft.monitor_channel_index ?? ''} disabled={!editing}
-          onChange={event => onDraft({ ...draft, monitor_channel_index: selectedIndex(event.target.value) })}>
-          <option value="">跟随第 1 路录音通道</option>{channelOptions(draft.monitor_channel_index)}
-        </select></label>
-      </div>
+      <fieldset className="develop-config-channel-choices" disabled={!editing}>
+        <legend>通道选择（已选 {channels.length} / {maxSelectedChannels} 路，勾选物理通道）</legend>
+        <div className="config-input-channel-grid">{device.channels.map(channel => {
+          const { index, calibration_valid, workbench_label } = channel;
+          const selected = channels.includes(index);
+          return <label key={index} className="config-input-channel-choice">
+            <input type="checkbox" aria-label={channelLabel(index)} checked={selected} disabled={!editing || (!selected && channels.length >= maxSelectedChannels)}
+              onChange={event => changeChannels(event.target.checked ? [...channels, index] : channels.filter(ch => ch !== index))} />
+            <span><strong>{channelLabel(index)}</strong>{!calibration_valid && <span className="channel-calibration-pill">待校准</span>}
+              {workbench_label && <small>硬件表：{workbench_label}</small>}</span>
+          </label>;
+        })}</div>
+      </fieldset>
     </>}
+    {channels.length ? <div className="config-input-order">
+      <strong>已选通道顺序与类型（声学 {acousticCount} 路 · 振动 {vibration.length} 路）</strong>
+      <small>同步录音；顺序决定 WAV 声道序号、布局选中通道和默认监听通道。</small>
+      {channels.map((index, slot) => {
+        const name = channelLabel(index);
+        const info = device?.channels.find(channel => channel.index === index);
+        const isVibration = vibration.includes(index);
+        return <div key={index} className="config-input-order-row">
+          <span className="channel-slot-badge">通道 {slot + 1}</span>
+          <span className="config-input-order-name"><strong>{name}</strong>{info?.workbench_label && <small>（{info.workbench_label}）</small>}
+            {info?.calibration_valid === false && <span className="channel-calibration-pill">待校准</span>}
+            {index === draft.vibration_view_channel_index && <span className="plc-tag">PLC 回传 / 主振动</span>}</span>
+          <div className="channel-role-segment" role="group" aria-label={`${name} 通道类型`}>
+            <button type="button" aria-label={`${name} 声学`} aria-pressed={!isVibration} disabled={!editing} onClick={() => changeRole(index, false)}>声学</button>
+            <button type="button" aria-label={`${name} 振动`} aria-pressed={isVibration} disabled={!editing} onClick={() => changeRole(index, true)}>振动</button>
+          </div>
+          <div className="config-input-order-controls">
+            <button type="button" className="secondary compact" aria-label={`${name} 上移`} disabled={!editing || slot === 0} onClick={() => moveChannel(slot, -1)}>↑</button>
+            <button type="button" className="secondary compact" aria-label={`${name} 下移`} disabled={!editing || slot === channels.length - 1} onClick={() => moveChannel(slot, 1)}>↓</button>
+            <button type="button" className="secondary compact" aria-label={`${name} 移除`} disabled={!editing} onClick={() => changeChannels(channels.filter(ch => ch !== index))}>×</button>
+          </div>
+        </div>;
+      })}
+    </div> : <p className="develop-config-input-empty">尚未勾选任何通道。请勾选 1～6 路物理通道后调整顺序与类型。</p>}
+    {blockedRole?.draft === draft && <p className="error-banner" role="alert">至少保留 1 路声学通道：{channelLabel(blockedRole.channel)} 是当前唯一声学通道。</p>}
+    {channels.length > 0 && acousticCount === 0 && <p className="hardware-warning">至少保留 1 路声学通道后才能保存。</p>}
+    {device && channels.some(index => !hasChannel(index)) && <p className="hardware-warning">已保存的录音顺序包含当前硬件没有的通道。</p>}
+    {uncalibrated.length > 0 && <p className="hardware-warning">所选物理通道 {uncalibrated.map(item => channelLabel(item.index)).join('、')} 尚未完成可信校准，请在硬件管理中校准或改选通道。</p>}
+    <div className="config-input-grid">
+      <label>PLC 回传 / 主振动通道<select value={draft.vibration_view_channel_index ?? ''} disabled={!editing || vibration.length === 0}
+        onChange={event => onDraft({ ...draft, vibration_view_channel_index: selectedIndex(event.target.value) })}>
+        {vibration.length === 0 && <option value="">未标记振动通道</option>}
+        {vibration.map(index => <option key={index} value={index}>{optionLabel(index)}{vibration.length === 1 && '（唯一振动通道自动默认）'}</option>)}
+      </select></label>
+      <label>监听通道<select value={draft.monitor_channel_index ?? ''} disabled={!editing || !device}
+        onChange={event => onDraft({ ...draft, monitor_channel_index: selectedIndex(event.target.value) })}>
+        <option value="">跟随第 1 路录音通道{channels.length > 0 && `（${channelLabel(channels[0])}）`}</option>
+        {draft.monitor_channel_index !== null && !hasChannel(draft.monitor_channel_index) &&
+          <option value={draft.monitor_channel_index} disabled>{optionLabel(draft.monitor_channel_index)}</option>}
+        {device?.channels.map(({ index }) => <option key={index} value={index}>{optionLabel(index)}</option>)}
+      </select></label>
+    </div>
     <label>监听增益（dB）<input type="number" required={!inline} min={-60} max={35} step="any" value={draft.monitor_gain_db} disabled={!editing}
       onChange={event => onDraft({ ...draft, monitor_gain_db: event.target.value })} /></label>
     <div className="config-input-grid">
@@ -301,6 +322,7 @@ export function ConfigInputFields({ snapshot, draft, develop, editing, onDraft, 
         value={draft.capture_highpass_cutoff_hz} disabled={!editing || !draft.capture_highpass_20hz_enabled}
         onChange={event => onDraft({ ...draft, capture_highpass_cutoff_hz: event.target.value })} /></label>
     </div>
+    <p className="disabled-hint">仅作用于声学通道，所有振动通道均自动豁免。</p>
     {incompatible > 0 && <>
       <p className="hardware-warning">有 {incompatible} 个黄金样本绑定与所选输入不兼容。清除绑定后，依赖黄金样本的判定项将保持待判定，直到重新绑定匹配的样本。</p>
       <label className="checkbox-label"><input type="checkbox" checked={draft.clear_incompatible_golden} disabled={!editing}

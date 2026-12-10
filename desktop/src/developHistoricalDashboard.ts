@@ -2,9 +2,10 @@ import type { ComponentProps } from 'react';
 import type { AnalysisBarsProps, AnalysisHeatmap, AnalysisLines } from './AnalysisCharts';
 import { axis, dictionary, finite, parseStft, samples } from './analysisData';
 import { parseSteadyHighlight, parseSteadySegment, type ChannelSteadySegmentAnalysis } from './analysisResult';
-import { importedPrimaryAcousticChannel, resolveDefaultPlaybackChannel, verifiedChannelIds, type DevelopPlaybackTarget } from './developPlayback';
+import { importedPrimaryAcousticChannel, readFrozenVibrationChannels, readImportedChannelMapping, resolveDefaultPlaybackChannel,
+  verifiedChannelIds, type DevelopPlaybackTarget } from './developPlayback';
 import {
-  dashboardPanelTitles, parseDashboardLayout, parseDevelopDashboardLayout, resolveDashboardChannel,
+  dashboardPanelTitles, parseDashboardLayout, parseDevelopDashboardLayout, resolveDashboardLane,
   type DashboardLayout, type DashboardPanel, type DashboardPhysicalChannel,
 } from './dashboardLayout';
 import { vibrationFrequencyMetrics, vibrationPulseMetrics } from './vibrationMetrics';
@@ -34,6 +35,7 @@ export type HistoricalDashboardPanel = {
   panel: DashboardPanel;
   title: string;
   channel: number | null;
+  chartChannel: number | null;
   channelLabel: string | null;
   plot: HistoricalDashboardPlot | null;
   metricPills?: Array<string | ChartMetricPill>;
@@ -117,11 +119,13 @@ function playbackTarget(
   const channels = audio.channel_count;
   const ingressKind = data.ingress_kind;
   const vibrationChannel = frozen.vibration_view_channel_index;
+  const vibrationChannels = frozen.vibration_channel_indices;
   const channelIds = verifiedChannelIds(ingressKind, frozen.selected_channels, channels);
   const defaultHint = data.default_playback_channel ?? (ingressKind === 'IMPORTED'
-    ? importedPrimaryAcousticChannel(data.frozen_channel_mapping, frozen.selected_channels, vibrationChannel, channels)
+    ? importedPrimaryAcousticChannel(data.frozen_channel_mapping, frozen.selected_channels, vibrationChannel, channels, vibrationChannels)
+      ?? (vibrationChannels != null ? null : undefined)
     : undefined);
-  const defaultChannelId = resolveDefaultPlaybackChannel(ingressKind, channels, channelIds, vibrationChannel, defaultHint);
+  const defaultChannelId = resolveDefaultPlaybackChannel(ingressKind, channels, channelIds, vibrationChannel, defaultHint, vibrationChannels);
   return { runId, audioId: audio.audio_id, channels, channelIds, defaultChannelId };
 }
 
@@ -234,24 +238,9 @@ function interpolateLegacyTable(table: LegacyNormalizedTable, frequency: number)
   return Number.isFinite(ratio) && Number.isFinite(value) ? value : null;
 }
 
-function findConfigChannelSettings(
-  displayConfig: Record<string, unknown>, channel: number | null, importDetails: Record<string, unknown> | null,
-): Record<string, unknown> | null {
-  if (channel === null || !Array.isArray(displayConfig.channels)) return null;
-  let targetIndex = channel;
-  const mapping = dictionary(importDetails?.channel_mapping);
-  if (Array.isArray(mapping?.assignments)) {
-    const assigned = mapping.assignments.map(dictionary).find(row => row?.wav_channel_index === channel);
-    if (assigned) {
-      if (assigned.mode !== 'config' || !finite(assigned.channel_index)) return null;
-      targetIndex = assigned.channel_index;
-    }
-  }
-  for (const item of displayConfig.channels) {
-    const settings = dictionary(item);
-    if (settings?.channel_index === targetIndex) return settings;
-  }
-  return null;
+function findConfigChannelSettings(config: Record<string, unknown>, channel: number | null): Record<string, unknown> | null {
+  if (channel === null || !Array.isArray(config.channels)) return null;
+  return config.channels.map(dictionary).find(settings => settings?.channel_index === channel) ?? null;
 }
 
 function resolveSpectrumLimitBounds(
@@ -591,35 +580,52 @@ export function parseDevelopHistoricalDashboard(
   if (!frozen || !workorder || (data.result_state === 'saved' ? !review : data.review !== null)
       || (data.result_state !== 'saved' && data.charts_state === 'saved')) return null;
   const imported = data.ingress_kind === 'IMPORTED';
-  const displayConfig = (imported && dictionary(review?.config_payload)) || frozen;
-  const displayedChannels = selectedChannels(displayConfig);
-  const channels = imported
-    ? [...new Set([...selectedChannels(frozen).filter(channel => displayedChannels.includes(channel)), ...displayedChannels])]
-    : displayedChannels;
+  const importDetails = imported ? dictionary(dictionary(review?.review)?.import) : null;
+  const rawMapping = imported ? data.frozen_channel_mapping ?? importDetails?.channel_mapping : null;
+  const hasMapping = rawMapping != null;
+  const channelCount = dictionary(data.audio)?.channel_count;
+  const mapping = readImportedChannelMapping(rawMapping, typeof channelCount === 'number' ? channelCount : undefined);
+  const frozenOrder = selectedChannels(frozen);
+  // Older results with no mapping used the display configuration's chart IDs directly.
+  const legacyDisplay = imported && !hasMapping ? dictionary(review?.config_payload) : null;
+  const displayConfig = legacyDisplay ?? frozen;
+  const displayed = selectedChannels(displayConfig);
+  const channels = legacyDisplay ? [...new Set([...frozenOrder.filter(channel => displayed.includes(channel)), ...displayed])] : frozenOrder;
+  const primary = displayConfig.vibration_view_channel_index;
+  const explicitRoles = displayConfig.vibration_channel_indices;
+  const vibration = readFrozenVibrationChannels(explicitRoles, primary);
+  if (!vibration || (explicitRoles != null && (vibration.some(index => !channels.includes(index))
+    || (channels.length > 0 && vibration.length === channels.length)))) return null;
   const physical: DashboardPhysicalChannel[] = channels.map(source_channel => ({
-    source_channel, kind: source_channel === displayConfig.vibration_view_channel_index ? 'vibration' : 'acoustic',
+    // Keep invalid legacy lane IDs visible so the chart can report its own scoped error.
+    source_channel, kind: vibration.includes(source_channel) || (explicitRoles == null && source_channel === primary) ? 'vibration' : 'acoustic',
+    primary_vibration: source_channel === primary,
+    ...(hasMapping && { chart_channel: mapping?.configToWav.get(source_channel) ?? null }),
   }));
   const rawLayout = displayConfig.result_dashboard_layout ?? null;
   const layout = parseDevelopDashboardLayout(rawLayout, channels.length) ?? parseDashboardLayout(rawLayout, channels.length);
-  const details = dictionary(review?.review);
-  const importDetails = imported ? dictionary(details?.import) : null;
   const labels = dictionary(importDetails?.display_channel_labels);
   const charts = data.charts_state === 'saved' ? dictionary(review?.chart_payload) : null;
   const analysisWindow = timeWindow(review?.analysis_window);
   const summary = dictionary(review?.summary_payload);
   const steadySegment = parseSteadySegment(summary?.steady_segment);
   if (steadySegment === null) return null;
-  const primaryAcoustic = physical.find(channel => channel.kind === 'acoustic');
+  const primaryAcoustic = physical.find(channel => channel.kind === 'acoustic' && channel.chart_channel !== null);
   const steadySegmentChannelLabel = steadySegment ? savedChannelLabel(summary?.steady_segment_channel_label)
     ?? readSavedSummaryRows(summary?.rows).find(row => row.key === 'stft_score')?.channelLabel
-    ?? (primaryAcoustic ? `CH${primaryAcoustic.source_channel + 1}` : null) : null;
+    ?? (primaryAcoustic ? `CH${(primaryAcoustic.chart_channel ?? primaryAcoustic.source_channel) + 1}` : null) : null;
   const steadySegmentFailures = readSavedSteadySegmentFailures(summary);
   const panels: HistoricalDashboardPanel[] = (layout?.panels ?? []).map(panel => {
     const title = dashboardPanelTitles[panel.type];
-    const channel = resolveDashboardChannel(panel, physical) ?? null;
-    const channelCharts = channel === null ? null : dictionary(charts?.[String(channel)]);
-    const lane = channel === null ? null : `CH${channel + 1}`;
-    const channelSettings = findConfigChannelSettings(displayConfig, channel, importDetails);
+    const physicalLane = resolveDashboardLane(panel, physical);
+    const chartOnly = panel.channel === 'primary_acoustic' && mapping?.configToWav.size === 0 ? mapping.chartChannel : undefined;
+    const chartSource = physicalLane?.chart_channel ?? physicalLane?.source_channel ?? chartOnly;
+    const channel = physicalLane?.source_channel ?? chartOnly ?? null;
+    const channelCharts = chartSource === undefined ? null : dictionary(charts?.[String(chartSource)]);
+    const physicalLabel = physicalLane ? `CH${physicalLane.source_channel + 1}` : null;
+    // Saved import summaries use the same WAV column keys as the charts.
+    const lane = chartSource === undefined ? null : `CH${chartSource + 1}`;
+    const channelSettings = findConfigChannelSettings(displayConfig, physicalLane?.source_channel ?? null);
     const stftOptions = panel.type === 'stft' || panel.type === 'vibration_stft' ? {
       current: currentTrace(channelCharts?.current_trace),
       timeRangeSec: analysisWindow ?? timeWindow(dictionary(channelCharts?.spl)?.x_axis_range_sec)
@@ -628,12 +634,13 @@ export function parseDevelopHistoricalDashboard(
     const plot = plotFor(panel, title, channelCharts, stftOptions, {
       channelSettings, lane, summary, steadySegment, steadySegmentChannelLabel,
     });
-    const channelLabel = channel === null ? null : text(labels?.[String(channel)]) ?? '通道 ' + (channel + 1);
+    const channelLabel = chartSource === undefined ? null : text(labels?.[String(chartSource)])
+      ?? (hasMapping ? `${physicalLabel ?? '仅图表'} / WAV ${chartSource + 1}` : `通道 ${chartSource + 1}`);
     if (plot) plot.props.viewportKey = [expected.runId, expected.successfulAttemptId, panel.id, channel].join('/');
     const metricPills = (panel.type === 'spl' || panel.type === 'loudness') && lane !== null
       ? acousticMetricPills(panel.type, dictionary(channelCharts?.[panel.type]), lane, summary, steadySegment, steadySegmentFailures)
       : panelMetricPills(panel, channelCharts);
-    return { panel, title, channel, channelLabel, plot, ...stftOptions, ...(metricPills.length && { metricPills }) };
+    return { panel, title, channel, chartChannel: chartSource ?? null, channelLabel, plot, ...stftOptions, ...(metricPills.length && { metricPills }) };
   });
   return {
     runId: expected.runId, configId: expected.configId, causalRevision: expected.causalRevision,

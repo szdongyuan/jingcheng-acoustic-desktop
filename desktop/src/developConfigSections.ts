@@ -7,14 +7,14 @@ type Result<Snapshot, Draft> = { snapshot: Snapshot; draft: Draft } | { error: s
 
 function useConfigSection<Snapshot, Draft>(id: string | null, version: number, available: boolean,
   queue: RefObject<Promise<void>>, read: (id: string, active: () => boolean) => Promise<Snapshot | undefined>,
-  draftFrom: (snapshot: Snapshot) => Draft) {
+  draftFrom: (snapshot: Snapshot) => Draft, readbackRequired: boolean, retainWhileLocked = false) {
   const [attempt, setAttempt] = useState(0);
   const [loaded, setLoaded] = useState<{ id: string; key: string; result: Result<Snapshot, Draft> } | null>(null);
-  const forceSyncRef = useRef(false);
+  const forceSyncRef = useRef<string | null>(null);
   const key = `${id}:${version}:${attempt}`;
   const needsFetch = available && id !== null && loaded?.key !== key;
-  const visibleResult = available && id !== null && loaded?.id === id ? loaded.result : null;
-  const reading = needsFetch && visibleResult === null;
+  const visibleResult = (available || retainWhileLocked) && id !== null && loaded?.id === id ? loaded.result : null;
+  const reading = needsFetch && (readbackRequired || visibleResult === null);
   const ready = visibleResult && 'snapshot' in visibleResult ? visibleResult : null;
 
   useEffect(() => {
@@ -25,8 +25,8 @@ function useConfigSection<Snapshot, Draft>(id: string | null, version: number, a
       if (!active) return;
       const snapshot = await read(id, () => active);
       if (active && snapshot !== undefined) {
-        const forceSync = forceSyncRef.current;
-        forceSyncRef.current = false;
+        const forceSync = forceSyncRef.current === id;
+        if (forceSync) forceSyncRef.current = null;
         setLoaded(previous => {
           if (!forceSync && previous?.id === id && 'snapshot' in previous.result) {
             const wasDirty = JSON.stringify(previous.result.draft) !== JSON.stringify(draftFrom(previous.result.snapshot));
@@ -49,12 +49,13 @@ function useConfigSection<Snapshot, Draft>(id: string | null, version: number, a
 
   return {
     ready,
+    fresh: available && !!ready && !needsFetch,
     reading,
     error: visibleResult && 'error' in visibleResult ? visibleResult.error : '',
     dirty: !!ready && JSON.stringify(ready.draft) !== JSON.stringify(draftFrom(ready.snapshot)),
     edit,
     reset: () => { if (ready) edit(draftFrom(ready.snapshot)); },
-    syncSaved: () => { forceSyncRef.current = true; },
+    syncSaved: () => { forceSyncRef.current = id; },
     retry: () => setAttempt(value => value + 1),
   };
 }
@@ -84,9 +85,10 @@ async function readPlc(configId: string, active: () => boolean) {
 const initialInput = (snapshot: InputStatus) => inputDraftFrom(snapshot.current, true);
 const initialPlc = (snapshot: ConfigPlcBinding) => snapshot.plcId;
 
-export function useDevelopConfigSections(configId: string | null, version: number, inputAvailable: boolean, plcAvailable: boolean) {
+export function useDevelopConfigSections(configId: string | null, version: number, inputAvailable: boolean, plcAvailable: boolean,
+  readbackRequired: boolean, retainInput: boolean) {
   const queue = useRef(Promise.resolve());
-  const input = useConfigSection(configId, version, inputAvailable, queue, readInput, initialInput);
-  const plc = useConfigSection(configId, version, plcAvailable, queue, readPlc, initialPlc);
+  const input = useConfigSection(configId, version, inputAvailable, queue, readInput, initialInput, readbackRequired, retainInput);
+  const plc = useConfigSection(configId, version, plcAvailable, queue, readPlc, initialPlc, readbackRequired);
   return { input, plc };
 }

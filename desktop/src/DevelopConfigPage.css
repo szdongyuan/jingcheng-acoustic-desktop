@@ -102,13 +102,6 @@
   font-size: 12px;
 }
 .develop-config-timing-row > label > input { width: 100%; min-width: 0; padding-block: 6px; }
-.develop-channel-order-row {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px 12px;
-}
-.develop-channel-order-row > p { margin: 0; }
 .develop-config-fields > label > :is(input, select), .develop-config-audio-fields .config-input-grid select {
   width: 100%; min-width: 0; padding-block: 6px;
 }
@@ -122,7 +115,39 @@
 }
 .develop-config-channel-choices { margin: 0; min-width: 0; padding: 6px 10px 8px; border: 1px solid var(--ind-border); border-radius: 4px; }
 .develop-config-channel-choices legend { padding: 0 4px; font-size: 12px; color: var(--ind-muted); font-weight: 600; }
-.develop-config-channel-choices > div { display: grid; grid-template-columns: repeat(auto-fit, minmax(76px, 1fr)); gap: 6px; max-width: 575px; }
+.config-input-channel-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(112px, 1fr)); gap: 6px; }
+.config-input-channel-grid .config-input-channel-choice {
+  display: flex; flex-direction: row; align-items: center; gap: 6px; padding: 6px;
+  border: 1px solid var(--ind-border-subtle); border-radius: 4px; background: var(--ind-surface-subtle);
+}
+.config-input-channel-choice:has(input:checked) { border-color: var(--ind-accent); background: var(--ind-accent-soft); }
+.config-input-channel-choice:has(input:disabled) { opacity: .65; }
+.config-input-channel-choice > span { min-width: 0; }
+.config-input-channel-choice small { display: block; overflow-wrap: anywhere; color: var(--ind-muted); }
+.config-input-order {
+  display: grid; gap: 5px; padding: 8px; border: 1px solid var(--ind-border-subtle);
+  border-radius: 4px; background: var(--ind-surface-subtle);
+}
+.config-input-order > small { color: var(--ind-muted); }
+.config-input-order-row {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 6px;
+  background: var(--ind-surface, #fff); border: 1px solid var(--ind-border-subtle); border-radius: 4px; padding: 5px 8px;
+}
+.config-input-order-name { flex: 1 1 125px; }
+.config-input-order-name, .develop-config-channel-label { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; }
+.config-input-order-controls { display: flex; gap: 4px; }
+.channel-calibration-pill, .channel-slot-badge, .plc-tag, .role-pill-vibration, .role-pill-acoustic {
+  font-size: 11px; font-weight: 600; padding: 1px 5px; border-radius: 4px; white-space: nowrap;
+}
+.channel-calibration-pill { background: #fef3c7; color: #92400e; }
+.config-input-channel-choice .channel-calibration-pill { margin-inline-start: 4px; }
+.channel-slot-badge, .plc-tag, .role-pill-acoustic { background: #dbeafe; color: #1d4ed8; }
+.role-pill-vibration { background: #f3e8ff; color: #6d28d9; }
+.channel-role-segment { display: flex; border: 1px solid var(--ind-border); border-radius: 4px; overflow: hidden; }
+.channel-role-segment button { border: 0; padding: 4px 8px; background: var(--ind-surface-subtle); color: var(--ind-ink-secondary); }
+.channel-role-segment button:first-child[aria-pressed='true'] { background: #1d5fd6; color: #fff; }
+.channel-role-segment button:last-child[aria-pressed='true'] { background: #6d28d9; color: #fff; }
+.channel-role-segment button:disabled { opacity: .55; }
 .develop-config-audio-fields .checkbox-label,
 .develop-config-section > .checkbox-label,
 .develop-config-section-title .checkbox-label { display: inline-flex; flex-direction: row; align-items: center; gap: 6px; width: auto; white-space: nowrap; flex-shrink: 0; }

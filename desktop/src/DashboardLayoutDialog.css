@@ -1,3 +1,13 @@
+.dashboard-layout-channel-legend {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 6px;
+  padding: 8px; border: 1px solid var(--ind-border-subtle, #e2e8f0); border-radius: 4px;
+  background: var(--ind-surface-subtle, #f5f7fa); font-size: 12px;
+}
+.dashboard-layout-channel-chip {
+  white-space: nowrap; padding: 3px 6px; border: 1px solid var(--ind-border-subtle, #e2e8f0);
+  border-radius: 4px; background: var(--ind-surface, #fff);
+}
+
 .dashboard-layout-draft {
   display: grid;
   grid-template-columns: minmax(0, 1fr) minmax(235px, .8fr);

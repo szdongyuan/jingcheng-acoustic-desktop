@@ -3462,9 +3462,119 @@ function assertCaptureHighpassControl(scope, vibrationOptions) {
   assert.equal(cutoffInput.min, '5');
   assert.equal(cutoffInput.max, '2000');
   assert.equal(scope.querySelector('.hpf-hint, .status-pill'), null);
-  assert.deepEqual([...inputControl(scope, '振动视图通道').options].map(option => option.textContent), vibrationOptions);
+  assert.match(row.nextElementSibling.textContent, /仅作用于声学通道，所有振动通道均自动豁免/);
+  assert.deepEqual([...inputControl(scope, primaryInput).options].map(option => option.textContent), vibrationOptions);
   return checkbox;
 }
+
+const primaryInput = 'PLC 回传 / 主振动通道';
+const inputOrder = scope => [...scope.querySelectorAll('.config-input-order-row strong')].map(el => el.textContent);
+const channelBox = (scope, number) => scope.querySelector(`input[aria-label="CH${number}"]`);
+const orderAction = (scope, number, label) => scope.querySelector(`button[aria-label="CH${number} ${label}"]`);
+const inputClick = el => React.act(async () => { assert.ok(el); el.click(); });
+
+function sixChannelInput(status, current = {}) {
+  status.current = { ...originalInput, selected_channels: [0, 1, 2, 3, 6, 7],
+    vibration_channel_indices: [], vibration_view_channel_index: null, ...current };
+  const device = status.devices[0];
+  device.channel_count = 8;
+  device.channels = Array.from({ length: 8 }, (_, index) => ({ index, calibration_valid: index !== 4 && index !== 5,
+    ...(index >= 6 && { workbench_label: `输入 ${index - 1}` }) }));
+  return status;
+}
+
+test('six-channel modal renders physical channel names and submits ordered roles and manual primary once', async () => {
+  const reading = Promise.withResolvers();
+  const saving = Promise.withResolvers();
+  const writes = [];
+  const current = sixChannelInput(inputConfigStatus());
+  const backend = inputConfigFixture((method, params) => {
+    if (method === 'config.input_status') return reading.promise;
+    assert.equal(method, 'config.update_input');
+    writes.push(params);
+    return saving.promise;
+  });
+  await withMountedPage(inputConfigPage(), backend, async (document, window) => {
+    await inputClick(goldenButton(document, '录音输入'));
+    const modal = document.querySelector('.config-input-modal');
+    assert.match(modal.textContent, /正在读取录音输入…/);
+    assert.equal(goldenButton(modal, '保存').disabled, true);
+    await React.act(async () => reading.resolve({ ok: true, value: current }));
+    assert.match(modal.querySelector('legend').textContent, /通道选择（已选 6 \/ 6 路，勾选物理通道）/);
+    assert.deepEqual(inputOrder(modal), ['CH1', 'CH2', 'CH3', 'CH4', 'CH7', 'CH8']);
+    for (const n of [5, 6]) {
+      assert.equal(channelBox(modal, n).disabled, true);
+      assert.match(channelBox(modal, n).closest('label').textContent, /待校准/);
+    }
+    assert.equal(channelBox(modal, 8).disabled, false);
+    assert.match(channelBox(modal, 7).closest('label').textContent, /硬件表：输入 5/);
+    assert.match(channelBox(modal, 8).closest('label').textContent, /硬件表：输入 6/);
+    assert.match(inputControl(modal, '监听通道').options[8].textContent, /CH8.*输入 6/);
+    assert.match(modal.textContent, /仅作用于声学通道，所有振动通道均自动豁免/);
+    assert.doesNotMatch(modal.textContent, /交换通道顺序|振动视图通道|PROTOTYPE TOOLBAR|Highlight Changes|Change Manifest/);
+    assert.equal(inputControl(modal, primaryInput).disabled, true);
+    await inputClick(orderAction(modal, 8, '上移'));
+    await inputClick(orderAction(modal, 1, '下移'));
+    await inputClick(orderAction(modal, 3, '振动'));
+    assert.equal(inputControl(modal, primaryInput).value, '2');
+    assert.match(inputControl(modal, primaryInput).selectedOptions[0].textContent, /唯一振动通道自动默认/);
+    await inputClick(orderAction(modal, 4, '振动'));
+    await changeInputSelect(modal, window, primaryInput, '3');
+    assert.match(orderAction(modal, 4, '振动').closest('.config-input-order-row').textContent, /PLC 回传 \/ 主振动/);
+    await inputClick(goldenButton(modal, '保存'));
+    await React.act(async () => modal.querySelector('form').dispatchEvent(new window.Event('submit', { bubbles: true, cancelable: true })));
+    assert.equal(goldenButton(modal, '正在保存…').disabled, true);
+    assert.equal(orderAction(modal, 4, '振动').disabled, true);
+    assert.deepEqual(writes, [{ config_id: '7', revision: current.revision, input: { ...current.current,
+      selected_channels: [1, 0, 2, 3, 7, 6], vibration_channel_indices: [2, 3], vibration_view_channel_index: 3,
+      clear_incompatible_golden: false } }]);
+    await React.act(async () => saving.resolve({ ok: true, value: { config_id: '7', changed: true, warnings: [] } }));
+    assert.equal(document.querySelector('.config-input-modal'), null);
+  });
+});
+
+test('arming PLC keeps the loaded channel editor visible but locks its controls and saves', async () => {
+  const fixture = developConfigEditorFixture(() => assert.fail('armed PLC must not write'));
+  sixChannelInput(fixture.input, { vibration_channel_indices: [2, 3], vibration_view_channel_index: 3 });
+  const view = locked => React.cloneElement(fixture.page(locked), { status: { ...fixture.page().props.status,
+    capabilities: { ...fixture.page().props.status.capabilities, config_channel_metrics_edit: true, golden_config: true } } });
+  await withMountedPage(view(false), fixture.backend, async (document, _window, root) => {
+    assert.equal(channelBox(document, 1).disabled, false);
+    await React.act(async () => root.render(view(true)));
+    assert.match(document.querySelector('[data-testid="config-factory-lock-banner"]').textContent, /PLC 自动检测已开启/);
+    assert.deepEqual(inputOrder(document), ['CH1', 'CH2', 'CH3', 'CH4', 'CH7', 'CH8']);
+    for (const field of [channelBox(document, 1), orderAction(document, 4, '上移'), orderAction(document, 3, '声学'),
+      inputControl(document, primaryInput), inputControl(document, '监听通道'), goldenButton(document, '保存配置'),
+      goldenButton(document, 'CH4 声学参数'), goldenButton(document, 'CH4 黄金样本')]) assert.equal(field.disabled, true);
+    await React.act(async () => root.render(view(false)));
+    assert.equal(channelBox(document, 1).disabled, false);
+  });
+});
+
+test('develop channel editor validates the last acoustic lane and reconciles primary selection on changes', async () => {
+  const fixture = developConfigEditorFixture(() => assert.fail('invalid edit must not write'));
+  sixChannelInput(fixture.input, { selected_channels: [2, 3, 5], vibration_channel_indices: [2, 3], vibration_view_channel_index: 3 });
+  await withMountedPage(fixture.page(), fixture.backend, async (document) => {
+    assert.equal(document.querySelectorAll('.develop-config-channel-row .role-pill-vibration').length, 2);
+    assert.match(document.querySelector('.develop-config-channel-row .plc-tag').parentElement.textContent, /CH4.*PLC 回传/);
+    assert.match(document.body.textContent, /所选物理通道 CH6.*校准/);
+    await inputClick(orderAction(document, 6, '振动'));
+    assert.match(document.querySelector('[role="alert"]').textContent, /至少保留 1 路声学通道.*CH6/);
+    assert.equal(orderAction(document, 6, '声学').getAttribute('aria-pressed'), 'true');
+    await inputClick(orderAction(document, 4, '声学'));
+    const primary = inputControl(document, primaryInput);
+    assert.equal(primary.value, '2');
+    assert.equal(document.querySelector('[role="alert"]'), null);
+    await inputClick(orderAction(document, 3, '移除'));
+    assert.equal(primary.disabled, true);
+    assert.match(primary.textContent, /未标记振动通道/);
+    await inputClick(channelBox(document, 4));
+    await inputClick(channelBox(document, 6));
+    assert.match(document.body.textContent, /尚未勾选任何通道/);
+    assert.match(document.body.textContent, /请先选择输入设备及录音通道/);
+    assert.equal(goldenButton(document, '保存配置').disabled, true);
+  });
+});
 
 test('capture high-pass status defaults to ON and 20 Hz when omitted and round-trips booleans and cutoffs', async () => {
   const { readInputStatus } = await server.ssrLoadModule('/src/ConfigInputDialog.tsx');
@@ -3542,7 +3652,7 @@ test('legacy capture high-pass saves OFF, ON, and custom cutoff with unchanged c
       return document.querySelector('.config-input-modal');
     };
     let dialog = await open();
-    let checkbox = assertCaptureHighpassControl(dialog, ['未指定', '通道 4', '通道 1']);
+    let checkbox = assertCaptureHighpassControl(dialog, ['CH4（当前硬件无此通道）（唯一振动通道自动默认）']);
     let cutoffField = inputControl(dialog, captureHighpassCutoffLabel);
     assert.equal(checkbox.checked, true);
     assert.equal(checkbox.disabled, false);
@@ -3552,9 +3662,9 @@ test('legacy capture high-pass saves OFF, ON, and custom cutoff with unchanged c
     await React.act(async () => checkbox.click());
     assert.equal(checkbox.checked, false);
     assert.equal(cutoffField.disabled, true);
-    await click(dialog, '交换通道顺序');
+    await inputClick(orderAction(dialog, 4, '下移'));
     assert.equal(goldenButton(dialog, '保存').disabled, true, 'a real input edit still validates the stale channels');
-    await click(dialog, '交换通道顺序');
+    await inputClick(orderAction(dialog, 4, '上移'));
     assert.equal(goldenButton(dialog, '保存').disabled, false);
     await click(dialog, '保存');
 
@@ -3579,17 +3689,16 @@ test('legacy capture high-pass saves OFF, ON, and custom cutoff with unchanged c
     await click(dialog, '保存');
 
     assert.deepEqual(writes, [
-      { config_id: '7', revision: 'rev-0', input: { ...current, capture_highpass_20hz_enabled: false, capture_highpass_cutoff_hz: 20, clear_incompatible_golden: false } },
-      { config_id: '7', revision: 'rev-1', input: { ...current, capture_highpass_20hz_enabled: true, capture_highpass_cutoff_hz: 100, clear_incompatible_golden: false } },
+      { config_id: '7', revision: 'rev-0', input: { ...current, vibration_channel_indices: [3], capture_highpass_20hz_enabled: false, capture_highpass_cutoff_hz: 20, clear_incompatible_golden: false } },
+      { config_id: '7', revision: 'rev-1', input: { ...current, vibration_channel_indices: [3], capture_highpass_20hz_enabled: true, capture_highpass_cutoff_hz: 100, clear_incompatible_golden: false } },
     ]);
     assert.equal(document.querySelector('.config-input-modal'), null);
   });
 });
 
-test('legacy capture high-pass preserves three saved channels until the user reselects recording channels', async () => {
-  const current = { ...originalInput, selected_channels: [0, 1, 3], vibration_view_channel_index: 3 };
-  const [device] = inputConfigStatus().devices;
-  const devices = [{ ...device, channel_count: 4, channels: [...device.channels, { index: 3, calibration_valid: true }] }];
+test('legacy capture high-pass preserves seven saved channels until the user reselects recording channels', async () => {
+  const { current, devices } = sixChannelInput(inputConfigStatus(), { selected_channels: [0, 1, 3, 4, 5, 6, 7],
+    vibration_channel_indices: [3, 7], vibration_view_channel_index: 3 });
   const writes = [];
   let saved = current;
   const backend = inputConfigFixture(async (method, params) => {
@@ -3599,43 +3708,39 @@ test('legacy capture high-pass preserves three saved channels until the user res
     saved = params.input;
     return { ok: true, value: { config_id: '7', changed: true, warnings: [] } };
   });
-  await withMountedPage(inputConfigPage(), backend, async (document, window) => {
-    const click = element => React.act(async () => element.click());
+  await withMountedPage(inputConfigPage(), backend, async document => {
     const open = async () => {
-      await click(goldenButton(document, '录音输入'));
+      await inputClick(goldenButton(document, '录音输入'));
       return document.querySelector('.config-input-modal');
     };
-    const first = '录音通道 1';
-    const second = '录音通道 2（可选）';
     let dialog = await open();
     const save = () => goldenButton(dialog, '保存');
-    const highpass = assertCaptureHighpassControl(dialog, ['未指定', '通道 4（未选为录音通道）']);
-    assert.equal(inputControl(dialog, first).value, '');
-    assert.equal(inputControl(dialog, first).disabled, false);
-    assert.equal(inputControl(dialog, second).value, '');
-    assert.equal(inputControl(dialog, second).disabled, true);
+    const highpass = assertCaptureHighpassControl(dialog, ['CH4', 'CH8（硬件表：输入 6）']);
+    assert.match(dialog.textContent, /原配置含多于六路录音通道/);
+    assert.deepEqual(inputOrder(dialog), ['CH1', 'CH2', 'CH4', 'CH5', 'CH6', 'CH7', 'CH8']);
+    assert.equal(channelBox(dialog, 3).disabled, true);
+    assert.equal(channelBox(dialog, 4).disabled, false);
     assert.equal(save().disabled, true);
-    await click(highpass);
-    assert.equal(save().disabled, false, 'a filter-only change can save the untouched three-channel selection');
-    await click(save());
+    await inputClick(highpass);
+    assert.equal(save().disabled, false, 'a filter-only change can save the untouched seven-channel selection');
+    await inputClick(orderAction(dialog, 7, '上移'));
+    assert.equal(save().disabled, true, 'a channel edit may not save an oversized selection');
+    await inputClick(orderAction(dialog, 7, '下移'));
+    await inputClick(save());
     const preserved = { ...current, capture_highpass_20hz_enabled: false, clear_incompatible_golden: false };
     assert.deepEqual(writes, [{ config_id: '7', revision: 'rev-0', input: preserved }]);
 
     dialog = await open();
-    await click(inputControl(dialog, captureHighpassLabel));
-    await changeInputSelect(dialog, window, first, '0');
-    assert.equal(inputControl(dialog, first).value, '0');
-    assert.equal(inputControl(dialog, second).value, '', 'reselection does not inherit the saved second channel');
-    assert.equal(inputControl(dialog, second).disabled, false);
-    assert.equal(save().disabled, false);
-    await changeInputSelect(dialog, window, first, '');
+    await inputClick(inputControl(dialog, captureHighpassLabel));
+    for (const index of current.selected_channels) await inputClick(channelBox(dialog, index + 1));
     assert.equal(save().disabled, true, 'a channel edit with no recording channels cannot be saved');
-    await changeInputSelect(dialog, window, first, '0');
-    await changeInputSelect(dialog, window, second, '3');
+    await inputClick(channelBox(dialog, 1));
+    assert.deepEqual(inputOrder(dialog), ['CH1']);
+    await inputClick(channelBox(dialog, 4));
     assert.equal(save().disabled, false);
-    await click(save());
+    await inputClick(save());
     assert.deepEqual(writes[1], { config_id: '7', revision: 'rev-1', input: {
-      ...preserved, selected_channels: [0, 3], vibration_view_channel_index: null, capture_highpass_20hz_enabled: true,
+      ...preserved, selected_channels: [0, 3], vibration_channel_indices: [], vibration_view_channel_index: null, capture_highpass_20hz_enabled: true,
     } });
   });
 });
@@ -3653,21 +3758,21 @@ test('recording input saves physical channel order, preserves the follow-first m
     await React.act(async () => { goldenButton(document, '录音输入').click(); });
     const dialog = document.querySelector('.config-input-modal');
     assert.equal(dialog.querySelector('h2').textContent, '录音输入');
-    const firstChannel = inputControl(dialog, '录音通道 1');
-    assert.equal(document.getElementById(firstChannel.getAttribute('aria-labelledby')).textContent, '录音通道 1');
-    assert.equal(inputControl(dialog, '录音通道 1').value, '2');
-    assert.equal(inputControl(dialog, '录音通道 2（可选）').value, '0');
+    assert.match(dialog.querySelector('legend').textContent, /通道选择（已选 2 \/ 6 路/);
+    assert.deepEqual(inputOrder(dialog), ['CH3', 'CH1']);
+    assert.equal(channelBox(dialog, 3).checked, true);
+    assert.equal(channelBox(dialog, 1).checked, true);
     await changeInputSelect(dialog, window, '受管输入硬件', alternateInputId);
     assert.match(dialog.textContent, /完成本机绑定后开始录音/);
     assert.match(dialog.textContent, /依赖黄金样本的判定项将保持待判定/);
-    assert.equal(inputControl(dialog, '录音通道 1').value, '');
-    await changeInputSelect(dialog, window, '录音通道 1', '1');
-    assert.equal([...inputControl(dialog, '录音通道 2（可选）').options].find(option => option.value === '1').disabled, true);
-    await changeInputSelect(dialog, window, '录音通道 2（可选）', '0');
-    await changeInputSelect(dialog, window, '振动视图通道', '1');
-    await React.act(async () => { goldenButton(dialog, '交换通道顺序').click(); });
-    assert.match(dialog.textContent, /所选通道的校准数据需要在硬件管理中检查/);
-    assert.equal(inputControl(dialog, '振动视图通道').value, '1');
+    assert.deepEqual(inputOrder(dialog), []);
+    await inputClick(channelBox(dialog, 2));
+    assert.deepEqual(inputOrder(dialog), ['CH2'], 'each physical channel has one checkbox and one slot');
+    await inputClick(channelBox(dialog, 1));
+    await inputClick(orderAction(dialog, 2, '振动'));
+    await inputClick(orderAction(dialog, 2, '下移'));
+    assert.match(dialog.textContent, /所选物理通道 CH2 尚未完成可信校准/);
+    assert.equal(inputControl(dialog, primaryInput).value, '1');
     assert.equal(inputControl(dialog, '监听通道').value, '');
     await React.act(async () => {
       const field = inputControl(dialog, '监听增益（dB）');
@@ -3680,11 +3785,10 @@ test('recording input saves physical channel order, preserves the follow-first m
     await React.act(async () => { goldenButton(dialog, '保存').click(); });
     assert.match(dialog.textContent, /存储繁忙/);
     assert.equal(confirmation.checked, true);
-    assert.equal(inputControl(dialog, '录音通道 1').value, '0');
-    assert.equal(inputControl(dialog, '录音通道 2（可选）').value, '1');
+    assert.deepEqual(inputOrder(dialog), ['CH1', 'CH2']);
     await React.act(async () => { goldenButton(dialog, '保存').click(); });
     const expected = { config_id: '7', revision: 'input-rev-1', input: {
-      hardware_id: alternateInputId, selected_channels: [0, 1], vibration_view_channel_index: 1,
+      hardware_id: alternateInputId, selected_channels: [0, 1], vibration_channel_indices: [1], vibration_view_channel_index: 1,
       monitor_channel_index: null, monitor_gain_db: -5.5, capture_highpass_20hz_enabled: true, capture_highpass_cutoff_hz: 20, clear_incompatible_golden: true,
     } };
     assert.deepEqual(writes, [expected, expected]);
@@ -3710,19 +3814,18 @@ test('recording input requires a fresh snapshot after a stale save and can expli
   await withMountedPage(inputConfigPage(), backend, async (document, window) => {
     await React.act(async () => { goldenButton(document, '录音输入').click(); });
     const dialog = document.querySelector('.config-input-modal');
-    await React.act(async () => { goldenButton(dialog, '交换通道顺序').click(); });
+    await inputClick(orderAction(dialog, 3, '下移'));
     await React.act(async () => { goldenButton(dialog, '保存').click(); });
     assert.equal(goldenButton(dialog, '保存').disabled, true);
     await React.act(async () => { goldenButton(dialog, '重新读取录音输入').click(); });
-    assert.equal(inputControl(dialog, '录音通道 1').value, '1');
-    assert.equal(inputControl(dialog, '录音通道 2（可选）').value, '2');
+    assert.deepEqual(inputOrder(dialog), ['CH2', 'CH3']);
     await changeInputSelect(dialog, window, '受管输入硬件', '');
     await React.act(async () => { goldenButton(dialog, '保存').click(); });
     assert.equal(reads, 2);
     assert.deepEqual(writes[0].input.selected_channels, [0, 2]);
     assert.equal(writes[0].input.monitor_channel_index, 0);
     assert.deepEqual(writes[1], { config_id: '7', revision: 'input-rev-2', input: {
-      hardware_id: null, selected_channels: [], vibration_view_channel_index: null,
+      hardware_id: null, selected_channels: [], vibration_channel_indices: [], vibration_view_channel_index: null,
       monitor_channel_index: null, monitor_gain_db: -3, capture_highpass_20hz_enabled: true, capture_highpass_cutoff_hz: 20, clear_incompatible_golden: false,
     } });
     assert.equal(document.querySelector('[role=dialog]'), null);
@@ -3792,6 +3895,104 @@ function developConfigEditorFixture(save) {
   return { id, initial, config, input, plc, calls, backend, leaveGuard, page };
 }
 
+test('develop readback keeps same-config edits and sub-dialog writes locked through delay, error and validated retry', async () => {
+  const fixture = developConfigEditorFixture(() => ({ ok: false,
+    error: { code: 'COMMIT_UNCERTAIN', message: '配置写入待核对', requestMayHaveBeenSent: true } }));
+  let detail = null;
+  let plcRead = null;
+  const bridge = async (method, params) => method === 'config.get' && detail ? detail.promise : fixture.backend(method, params);
+  Object.assign(bridge, fixture.backend, {
+    invokePlcSettings: (...args) => plcRead ? plcRead.promise : fixture.backend.invokePlcSettings(...args),
+    invokeDashboardLayout: () => assert.fail('readback must block opening the layout'),
+  });
+  const view = React.cloneElement(fixture.page(), { status: { ...fixture.page().props.status,
+    capabilities: { ...fixture.page().props.status.capabilities, config_dashboard_layout_edit: true } } });
+  await withMountedPage(view, bridge, async document => {
+    const writes = () => fixture.calls.filter(([method]) => method === 'config.update_develop_global');
+    const layout = () => document.querySelector('[data-testid="dashboard-layout-open"]');
+    await inputClick(orderAction(document, 3, '下移'));
+    await inputClick(layout());
+    assert.match(document.body.textContent, /配置写入待核对/);
+    assert.equal(layout().disabled, true);
+    detail = Promise.withResolvers();
+    await inputClick(goldenButton(document, '重新读取配置'));
+    assert.equal(layout().disabled, true);
+    assert.equal(channelBox(document, 1).disabled, true);
+    await inputClick(layout());
+    await React.act(async () => detail.reject(new Error('暂时无法读取账本')));
+    assert.match(document.body.textContent, /暂时无法读取账本/);
+    assert.ok(goldenButton(document, '重新读取配置'));
+    detail = Promise.withResolvers();
+    plcRead = Promise.withResolvers();
+    await inputClick(goldenButton(document, '重新读取配置'));
+    await React.act(async () => detail.resolve(await fixture.backend('config.get', { config_id: fixture.id })));
+    assert.equal(channelBox(document, 1).disabled, true, 'wait for both input and PLC snapshots');
+    assert.equal(layout().disabled, true);
+    await React.act(async () => plcRead.resolve({ ok: true, value: fixture.plc }));
+    assert.equal(channelBox(document, 1).disabled, false);
+    assert.equal(layout().disabled, false);
+    assert.equal(writes().length, 1);
+  });
+});
+
+test('develop global save reloads all six physical slots and a non-first primary among five vibration channels', async () => {
+  const fixture = developConfigEditorFixture(({ input }) => {
+    fixture.input.current = input.input;
+    return { ok: true, value: { config_id_exact: fixture.id, changed: true, warnings: [] } };
+  });
+  sixChannelInput(fixture.input);
+  await withMountedPage(fixture.page(), fixture.backend, async (document, window) => {
+    await inputClick(orderAction(document, 8, '上移'));
+    for (const n of [1, 3, 4, 7, 8]) await inputClick(orderAction(document, n, '振动'));
+    await changeInputSelect(document, window, primaryInput, '6');
+    await inputClick(goldenButton(document, '保存配置'));
+    assert.deepEqual(fixture.calls.filter(([method]) => method === 'config.update_develop_global'), [
+      ['config.update_develop_global', { config_id: fixture.id, input: { revision: fixture.input.revision, input: { ...originalInput,
+        selected_channels: [0, 1, 2, 3, 7, 6], vibration_channel_indices: [0, 2, 3, 7, 6], vibration_view_channel_index: 6,
+        clear_incompatible_golden: false, expected_hardware_revision: '3' } } }],
+    ]);
+    assert.deepEqual(inputOrder(document), ['CH1', 'CH2', 'CH3', 'CH4', 'CH8', 'CH7']);
+    assert.equal(document.querySelectorAll('.develop-config-channel-row .role-pill-vibration').length, 5);
+    assert.equal(inputControl(document, primaryInput).value, '6');
+    assert.equal(goldenButton(document, '保存配置').disabled, true);
+    assert.equal(fixture.calls.filter(([method]) => method === 'config.input_status').length, 2);
+  });
+});
+
+test('shrinking six to four autosaves the exact global input and surfaces the layout repair warning', async () => {
+  const warning = '已修复超出录音通道数量的结果面板绑定。';
+  const fixture = developConfigEditorFixture(({ input }) => {
+    fixture.input.current = input.input;
+    return { ok: true, value: { config_id_exact: fixture.id, changed: true, warnings: [warning] } };
+  });
+  sixChannelInput(fixture.input, { vibration_channel_indices: [2, 3], vibration_view_channel_index: 3 });
+  const view = React.cloneElement(fixture.page(), { status: { ...fixture.page().props.status, capabilities: {
+    ...fixture.page().props.status.capabilities, config_dashboard_layout_edit: true, config_channel_metrics_edit: true, golden_config: true,
+  } } });
+  fixture.backend.invokeDashboardLayout = async method => {
+    assert.equal(method, 'config.dashboard_layout_status');
+    return { ok: true, value: { config_id: fixture.id, revision: 'repaired', layout: null, uses_default: true,
+      selected_channels: [0, 1, 2, 3], vibration_channels: [2, 3], vibration_channel: 3 } };
+  };
+  await withMountedPage(view, fixture.backend, async document => {
+    const rows = document.querySelectorAll('.develop-config-channel-row');
+    assert.equal(rows.length, 6);
+    assert.match(rows[5].textContent, /通道 6 · CH8.*输入 6.*声学通道.*CH8 声学参数.*CH8 黄金样本/);
+    assert.match(rows[3].textContent, /CH4.*振动通道.*PLC 回传/);
+    await inputClick(orderAction(document, 8, '移除'));
+    await inputClick(orderAction(document, 7, '移除'));
+    await inputClick(document.querySelector('[data-testid="dashboard-layout-open"]'));
+    assert.ok(document.querySelector('[data-testid="dashboard-layout-dialog"]'));
+    assert.match(document.querySelector('.develop-config-header-notices').textContent, new RegExp(warning));
+    assert.match(document.querySelector('[data-testid="dashboard-layout-dialog"]').textContent, new RegExp(warning));
+    assert.deepEqual(fixture.calls.filter(([method]) => method === 'config.update_develop_global'), [
+      ['config.update_develop_global', { config_id: fixture.id, input: { revision: fixture.input.revision, input: { ...originalInput,
+        selected_channels: [0, 1, 2, 3], vibration_channel_indices: [2, 3], vibration_view_channel_index: 3,
+        clear_incompatible_golden: false, expected_hardware_revision: '3' } } }],
+    ]);
+  });
+});
+
 test('develop capture high-pass cannot save when the saved device is missing from the catalog', async () => {
   const { input, calls, backend, page } = developConfigEditorFixture(() => assert.fail('must not save with no hardware revision'));
   input.devices = input.devices.filter(device => device.hardware_id !== input.current.hardware_id);
@@ -3821,7 +4022,7 @@ test('develop capture high-pass saves OFF and ON despite an existing incompatibl
   input.devices[1].incompatible_golden_channels = [0];
   await withMountedPage(page(), backend, async (document, window) => {
     const scope = document.querySelector('.develop-config-audio-fields');
-    const highpass = assertCaptureHighpassControl(scope, ['未指定', '输入3', '输入1']);
+    const highpass = assertCaptureHighpassControl(scope, ['CH3（唯一振动通道自动默认）']);
     const save = () => goldenButton(document, '保存配置');
     const click = element => React.act(async () => element.click());
     assert.equal(highpass.checked, true);
@@ -3837,22 +4038,22 @@ test('develop capture high-pass saves OFF and ON despite an existing incompatibl
     }
     const writes = () => calls.filter(([method]) => method === 'config.update_develop_global');
     assert.deepEqual(writes(), [false, true].map(enabled => ['config.update_develop_global', { config_id: id,
-      input: { revision: input.revision, input: { ...originalInput, capture_highpass_20hz_enabled: enabled,
+      input: { revision: input.revision, input: { ...originalInput, vibration_channel_indices: [2], capture_highpass_20hz_enabled: enabled,
         expected_hardware_revision: '3', clear_incompatible_golden: false } },
     }]));
 
     await click(highpass);
-    await click(goldenButton(scope, '交换通道顺序'));
+    await click(orderAction(scope, 3, '下移'));
     assert.equal(save().disabled, true, 'changing the recording order still needs golden confirmation');
     await changeInputSelect(scope, window, '受管输入硬件', alternateInputId);
     assert.equal(highpass.checked, false);
-    await click(inputControl(scope, '输入1'));
+    await click(channelBox(scope, 1));
     assert.equal(save().disabled, true, 'changing the device still needs golden confirmation');
     await click(inputControl(scope, '清除不兼容的黄金样本绑定'));
     assert.equal(save().disabled, false);
     await click(save());
     assert.deepEqual(writes()[2], ['config.update_develop_global', { config_id: id, input: { revision: input.revision, input: {
-      hardware_id: alternateInputId, expected_hardware_revision: '4', selected_channels: [0], vibration_view_channel_index: null,
+      hardware_id: alternateInputId, expected_hardware_revision: '4', selected_channels: [0], vibration_channel_indices: [], vibration_view_channel_index: null,
       monitor_channel_index: null, monitor_gain_db: 0, capture_highpass_20hz_enabled: false, capture_highpass_cutoff_hz: 20, clear_incompatible_golden: true,
     } } }]);
   });
@@ -3885,7 +4086,7 @@ test('develop configuration saves timing, physical channel order, and exact PLC 
     assert.equal(goldenButton(document, '保存配置').disabled, true);
     await React.act(async () => boxes()[2].click());
     await React.act(async () => boxes()[1].click());
-    await changeInputSelect(root, window, '振动视图通道', '1');
+    await inputClick(orderAction(root, 2, '振动'));
     await changeImportedField(window, plcSelect(), plc.profiles[1].plc_id);
     await setValue('配置名称', '新版配置');
     await setValue('起始分析时间（毫秒）', '200');
@@ -3898,7 +4099,7 @@ test('develop configuration saves timing, physical channel order, and exact PLC 
       timing: { config_name: '新版配置', expected: initial, timing: { record_seconds: '5', analysis_seconds: '2',
         analysis_window_offset_ms: 200, allow_incomplete_recording_analysis: false } },
       input: { revision: input.revision, input: { hardware_id: '23', expected_hardware_revision: '3', selected_channels: [0, 1],
-        vibration_view_channel_index: 1, monitor_channel_index: 0, monitor_gain_db: 0, capture_highpass_20hz_enabled: true, capture_highpass_cutoff_hz: 20,
+        vibration_channel_indices: [1], vibration_view_channel_index: 1, monitor_channel_index: 0, monitor_gain_db: 0, capture_highpass_20hz_enabled: true, capture_highpass_cutoff_hz: 20,
         clear_incompatible_golden: false } },
       plc: { revision: plc.revision, plc_id: plc.profiles[1].plc_id },
     }]]);
@@ -8917,7 +9118,7 @@ test('dashboard layout editor checks spans, preserves pointer grab offset and sa
     assert.equal(card('wide-spectrum').style.gridRow, '2 / span 2');
     assert.equal(card('wide-spectrum').style.gridColumn, '2 / span 2');
     await change('panel_channel', 'selected_2');
-    assert.match(card('wide-spectrum').textContent, /第二选中通道.*CH1/);
+    assert.match(card('wide-spectrum').textContent, /第 2 选中通道.*CH1（声学）/);
     await change('delete_row', '2');
     await click('删除行');
     assert.match(dialog.textContent, /占用该行的面板/);
@@ -9161,7 +9362,7 @@ test('develop configuration opens sub-dialogs directly without false unsaved pro
     await React.act(async () => { goldenButton(document, '取消').click(); });
 
     // Per-channel metrics quick button opens pre-selected to channel index 2 (输入 3).
-    await React.act(async () => { goldenButton(document, '输入 3 声学参数').click(); });
+    await React.act(async () => { goldenButton(document, 'CH3 声学参数').click(); });
     assert.equal(document.querySelector('#config-unsaved-title'), null);
     const metricsDialog = document.querySelector('.channel-metrics-modal');
     assert.ok(metricsDialog);
@@ -9431,6 +9632,23 @@ test('historical dashboard playback uses frozen captured channels and import map
   ]) {
     assert.equal(playback(invalid).defaultChannelId, 0, reason);
   }
+});
+
+test('default playback skips secondary as well as primary vibration for captured and mapped imports', async () => {
+  const { resolveDefaultPlaybackChannel, importedPrimaryAcousticChannel, defaultPlaybackChannelValue } = await server.ssrLoadModule('/src/developPlayback.tsx');
+  const selected = [7, 3, 6, 2, 1, 0];
+  const roles = [7, 3, 2, 1, 0];
+  assert.equal(resolveDefaultPlaybackChannel('CAPTURED', 6, selected, 3, undefined, roles), 6);
+  assert.equal(resolveDefaultPlaybackChannel('CAPTURED', 6, selected, 3, 7, roles), 6);
+  const mapping = { schema: 'audio-import-map/v2', source_channel_count: 8, assignments: [
+    { wav_channel_index: 0, channel_index: 7, mode: 'config' },
+    { wav_channel_index: 6, channel_index: 6, mode: 'config' },
+    { wav_channel_index: 1, channel_index: null, mode: 'chart' },
+  ] };
+  assert.equal(importedPrimaryAcousticChannel(mapping, selected, 3, 8, roles), 6);
+  const defaultChannelId = resolveDefaultPlaybackChannel('IMPORTED', 8, undefined, null, null);
+  assert.equal(defaultChannelId, null, 'no default acoustic WAV column was confirmed by the backend');
+  assert.equal(defaultPlaybackChannelValue({ channels: 8, defaultChannelId }), '');
 });
 
 test('imported playback honors an in-range default from history and archive', async () => {

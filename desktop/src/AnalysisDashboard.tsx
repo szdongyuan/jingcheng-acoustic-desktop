@@ -249,8 +249,8 @@ export const HistoricalStftSession = createContext<HistoricalStftCache | undefin
 function useHistoricalStft(cache: HistoricalStftCache | undefined, selection: HistoricalDashboardSelection, snapshot: DevelopHistoricalDashboard | null) {
   const { runId, configId, causalRevision, manualRevision, successfulAttemptId } = selection;
   const key = selectionKey(selection);
-  const sources = useMemo(() => [...new Set(snapshot?.panels.flatMap(({ panel, channel }) =>
-    isTimeFrequencyPanel(panel) && channel !== null ? [channel] : []))], [snapshot]);
+  const sources = useMemo(() => [...new Set(snapshot?.panels.flatMap(({ panel, chartChannel }) =>
+    isTimeFrequencyPanel(panel) && chartChannel !== null ? [chartChannel] : []))], [snapshot]);
   type ViewState = { state: HistoricalStftState; retry?: () => void };
   const [reads, setReads] = useState<{ cache: HistoricalStftCache; key: string; states: Map<number, ViewState> }>();
   useLayoutEffect(() => {
@@ -305,9 +305,9 @@ export function HistoricalAnalysisDashboard({ selection, available, cache, stftC
       const saved = displaySnapshot.panels.find(item => item.panel.id === dashboardPanel.id);
       const plot = saved?.plot;
       const hdPanel = isTimeFrequencyPanel(dashboardPanel) && !!asyncStft && !!selection.successfulAttemptId;
-      const read = hdPanel && activeSnapshot === displaySnapshot && saved?.channel != null ? stftReads?.get(saved.channel) : undefined;
+      const read = hdPanel && activeSnapshot === displaySnapshot && saved?.chartChannel != null ? stftReads?.get(saved.chartChannel) : undefined;
       const state = read?.state;
-      const waiting = hdPanel && saved?.channel != null && activeSnapshot === displaySnapshot && (!state || state.status === 'loading');
+      const waiting = hdPanel && saved?.chartChannel != null && activeSnapshot === displaySnapshot && (!state || state.status === 'loading');
       const title = saved?.title ?? dashboardPanelTitles[dashboardPanel.type];
       let content: ReactNode;
       if (waiting) content = <StftLoading />;
@@ -1073,11 +1073,6 @@ export function AnalysisDashboard({ analysis, judgment, judgmentPending, importe
   const choice = imported ? importedChoice : recordedChoice;
   const setChoice = imported ? setImportedChoice : setRecordedChoice;
   const result = status?.phase === 'complete' ? status.result : null;
-  const completedPresentation = useMemo(() => result?.dashboard && ({ ...result.dashboard,
-    channels: result.dashboard.channels ?? result.channels.map(lane => ({
-      source_channel: lane.source, kind: lane.role === 'vibration' ? 'vibration' as const : 'acoustic' as const,
-    })),
-  }), [result]);
   const current = recoveredReview || (imported && !recordingReview) ? null : analysis.current;
   const reviewAi = imported?.recordingKind === 'committed' ? imported.reviewAi : undefined;
   const ai = imported || partial ? reviewAi : analysis.ai;
@@ -1116,17 +1111,24 @@ export function AnalysisDashboard({ analysis, judgment, judgmentPending, importe
   const waveformTitle = imported && !recordingReview ? 'WAV 波形' : '录音波形';
   const analysisName = recoveredReview ? '恢复早停录音框选分析' : partialReview ? '早停录音框选分析' : recordingReview ? '录音框选分析'
     : imported ? '导入音频分析' : partial ? '早停录音分析' : '录音分析';
-  const presentation = completedPresentation ?? (imported ? imported.dashboard : dashboard);
+  const priorPresentation = imported ? imported.dashboard : dashboard;
+  const presentation = result?.dashboard ?? priorPresentation;
   const savedCustomLayout = presentation && (developDefault
     ? !isDefaultDevelopDashboardLayout(presentation.layout)
     : !isDefaultDashboardLayout(presentation.layout)) ? presentation.layout : null;
   const useDevelopDefault = developDefault && !savedCustomLayout;
   const configured = savedCustomLayout ?? (useDevelopDefault ? defaultDevelopDashboardLayout : null);
   const lanes = new Map(result?.channels.map(lane => [lane.source, lane]));
-  const layoutChannels = presentation?.channels ?? (useDevelopDefault ? result?.channels.map(lane => ({
-    source_channel: lane.source, kind: lane.role === 'vibration' ? 'vibration' as const : 'acoustic' as const,
-  })) ?? [] : []);
-  const bindings = new Map(configured?.panels.map(panel => [panel.id, resolveDashboardChannel(panel, layoutChannels)]));
+  // A capture's frozen presentation may be newer than its legacy analysis payload.
+  // For imported reviews, the pre-analysis presentation does not know the WAV columns.
+  const layoutChannels = result?.dashboard?.channels ?? (!imported ? dashboard?.channels : undefined)
+    ?? result?.channels.map(lane => ({
+      source_channel: lane.source, kind: lane.role === 'vibration' ? 'vibration' as const : 'acoustic' as const,
+    })) ?? priorPresentation?.channels ?? [];
+  const chartOnlyAcoustic = imported?.assignments.every(assignment => assignment.kind !== 'config')
+    ? result?.channels.find(lane => lane.role === 'sound')?.source : undefined;
+  const bindings = new Map(configured?.panels.map(panel => [panel.id, resolveDashboardChannel(panel, layoutChannels)
+    ?? (panel.channel === 'primary_acoustic' ? chartOnlyAcoustic : undefined)]));
   const canShowRange = !!imported && (!!channel || ((recordingReview || !!configured) && !!imported.sampleRate && !!imported.range));
   const brushPanel = canShowRange && channel ? configured?.panels.find(panel => isTimeFrequencyPanel(panel)
     && bindings.get(panel.id) === channel.source && (channel.stft || imported?.overview?.has(channel.source)))?.id : undefined;

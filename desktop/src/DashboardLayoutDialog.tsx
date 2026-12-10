@@ -3,14 +3,14 @@ import { dictionary } from './analysisData';
 import { invokeDashboardLayout } from './backend';
 import {
   dashboardChannelTitles, dashboardChannelsFor, dashboardMaxColumns, dashboardMaxRows, dashboardPanelTitles,
-  defaultDashboardLayout, defaultDevelopDashboardLayout, parseDashboardLayout, parseDevelopDashboardLayout,
+  defaultDashboardLayout, defaultDevelopDashboardLayout, parseDashboardLayout, parseDevelopDashboardLayout, selectedSlotIndex,
   type DashboardChannel, type DashboardLayout, type DashboardPanel, type DashboardPanelType,
 } from './dashboardLayout';
 import './DashboardLayoutDialog.css';
 
 type LayoutSnapshot = {
   revision: string; layout: DashboardLayout; selectedChannels: number[]; vibrationChannel: number | null;
-  usesDefault: boolean; changed?: boolean;
+  vibrationChannels: number[]; usesDefault: boolean; changed?: boolean;
 };
 type Cell = { row: number; column: number };
 type Position = Pick<DashboardPanel, 'row' | 'column' | 'row_span' | 'column_span'>;
@@ -38,10 +38,15 @@ function readSnapshot(raw: unknown, configId: string, develop = false): LayoutSn
     || !value.selected_channels.every(physicalChannel) || new Set(value.selected_channels).size !== value.selected_channels.length
     || (value.vibration_channel !== null && (!physicalChannel(value.vibration_channel) || !value.selected_channels.includes(value.vibration_channel)))
     || typeof value.uses_default !== 'boolean' || (value.changed !== undefined && typeof value.changed !== 'boolean')) return null;
+  const selected = value.selected_channels;
+  const primary = value.vibration_channel;
+  const roles = Object.hasOwn(value, 'vibration_channels') ? value.vibration_channels : primary === null ? [] : [primary];
+  if (!Array.isArray(roles) || !roles.every(physicalChannel) || new Set(roles).size !== roles.length
+    || roles.some(index => !selected.includes(index)) || (roles.length ? primary === null || !roles.includes(primary) : primary !== null)) return null;
   const parse = develop ? parseDevelopDashboardLayout : parseDashboardLayout;
-  const layout = parse(value.layout, value.selected_channels.length);
-  return layout ? { revision: value.revision, layout, selectedChannels: value.selected_channels,
-    vibrationChannel: value.vibration_channel, usesDefault: value.uses_default, changed: value.changed } : null;
+  const layout = parse(value.layout, selected.length);
+  return layout ? { revision: value.revision, layout, selectedChannels: selected,
+    vibrationChannels: selected.filter(index => roles.includes(index)), vibrationChannel: primary, usesDefault: value.uses_default, changed: value.changed } : null;
 }
 
 function positionText(panel: DashboardPanel): PositionText {
@@ -54,11 +59,19 @@ function readPosition(input: PositionText): Position | null {
 }
 
 function channelLabel(channel: DashboardChannel, snapshot: LayoutSnapshot) {
-  const { selectedChannels, vibrationChannel } = snapshot;
-  const physical = channel === 'selected_1' ? selectedChannels[0] : channel === 'selected_2' ? selectedChannels[1]
-    : channel === 'vibration' ? vibrationChannel : channel === 'primary_acoustic'
-      ? selectedChannels.find(index => index !== vibrationChannel) : null;
-  return physical == null ? dashboardChannelTitles[channel] : dashboardChannelTitles[channel] + ' · CH' + (physical + 1);
+  const { selectedChannels, vibrationChannel, vibrationChannels } = snapshot;
+  const title = dashboardChannelTitles[channel];
+  const slot = selectedSlotIndex(channel);
+  if (slot >= 0) {
+    const physical = selectedChannels[slot];
+    return physical === undefined ? `${title}（未选中）` : `${title} · CH${physical + 1}（${vibrationChannels.includes(physical) ? '振动' : '声学'}）`;
+  }
+  if (channel === 'vibration') return vibrationChannel === null ? `${title}（未指定）` : `${title} · CH${vibrationChannel + 1}（PLC）`;
+  if (channel === 'primary_acoustic') {
+    const acoustic = selectedChannels.find(index => !vibrationChannels.includes(index));
+    return acoustic === undefined ? `${title}（无可用声学通道）` : `${title} · CH${acoustic + 1}`;
+  }
+  return title;
 }
 
 function covers(panel: DashboardPanel, cell: Cell) {
@@ -154,8 +167,8 @@ function LayoutPreview({ layout, selected, target, snapshot, canMove, onCell, on
   </div>;
 }
 
-export function DashboardLayoutDialog({ configId, canEdit, develop = false, onClose, onSaved }: {
-  configId: string; canEdit: boolean; develop?: boolean;
+export function DashboardLayoutDialog({ configId, canEdit, develop = false, warnings = [], onClose, onSaved }: {
+  configId: string; canEdit: boolean; develop?: boolean; warnings?: string[];
   onClose: (uncertain: boolean, checked: boolean) => void; onSaved: (changed: boolean) => void;
 }) {
   const parseLayout = develop ? parseDevelopDashboardLayout : parseDashboardLayout;
@@ -282,6 +295,7 @@ export function DashboardLayoutDialog({ configId, canEdit, develop = false, onCl
       const saved = readSnapshot(reply.value, configId, develop);
       if (!saved || saved.usesDefault || typeof saved.changed !== 'boolean'
         || saved.vibrationChannel !== snapshot.vibrationChannel || JSON.stringify(saved.selectedChannels) !== JSON.stringify(snapshot.selectedChannels)
+        || JSON.stringify(saved.vibrationChannels) !== JSON.stringify(snapshot.vibrationChannels)
         || JSON.stringify(saved.layout) !== JSON.stringify(draft)) {
         setCheck('uncertain'); setError('后端未确认此配置的布局保存结果。'); return;
       }
@@ -290,6 +304,8 @@ export function DashboardLayoutDialog({ configId, canEdit, develop = false, onCl
   }
 
   const selectedIndex = draft?.panels.findIndex(item => item.id === selected) ?? -1;
+  const binding = panel && snapshot?.selectedChannels[selectedSlotIndex(panel.channel)];
+  const acousticVibrationBinding = panel?.type.startsWith('vibration_') && binding !== undefined && !snapshot?.vibrationChannels.includes(binding);
   const applyPosition = () => {
     if (!panel || !position || !editing) return;
     const next = readPosition(position);
@@ -308,6 +324,15 @@ export function DashboardLayoutDialog({ configId, canEdit, develop = false, onCl
       {check === 'stale' && <p className="hardware-warning" role="status">布局或通道设置已变化，请重新读取。</p>}
       {check === 'uncertain' && !checked && <p className="hardware-warning" role="status">保存结果待核对。</p>}
       {checked && <p role="status">以下为当前已保存的结果展示布局。</p>}
+      {warnings.length > 0 && <p className="hardware-warning" role="status">{warnings.join('；')}</p>}
+      {snapshot && <div className="dashboard-layout-channel-legend" aria-label="当前通道映射">
+        {snapshot.selectedChannels.length ? <><strong>当前通道映射：</strong>{snapshot.selectedChannels.map((index, slot) => {
+          const vibration = snapshot.vibrationChannels.includes(index);
+          return <span key={index} className="dashboard-layout-channel-chip">第 {slot + 1} 路 CH{index + 1} ·{' '}
+            <b className={vibration ? 'role-pill-vibration' : 'role-pill-acoustic'}>{vibration ? '振动' : '声学'}</b>
+            {index === snapshot.vibrationChannel && ' (PLC)'}</span>;
+        })}</> : '当前配置未选择录音通道'}
+      </div>}
       {snapshot?.usesDefault && <p className="disabled-hint">当前使用默认布局。保存可将预览中的布局写入配置。</p>}
       {draft && snapshot && <fieldset className="dashboard-layout-draft" disabled={!editing}>
         <div className="dashboard-layout-grid-controls">
@@ -349,10 +374,11 @@ export function DashboardLayoutDialog({ configId, canEdit, develop = false, onCl
             <label>面板通道<select name="panel_channel" value={panel.channel} disabled={!gridEditing || panel.type === 'result_summary'}
               onChange={event => editPanel(selected, { channel: event.target.value as DashboardChannel })}>
               {dashboardChannelsFor(panel.type).map(channel => <option key={channel} value={channel}
-                disabled={channel === 'selected_1' && !snapshot.selectedChannels.length || channel === 'selected_2' && snapshot.selectedChannels.length < 2}>
+                disabled={selectedSlotIndex(channel) >= snapshot.selectedChannels.length}>
                 {channelLabel(channel, snapshot)}
               </option>)}
             </select></label>
+            {acousticVibrationBinding && <p className="hardware-warning" role="status">CH{binding + 1} 当前为声学通道，绑定到振动类面板时将显示无振动数据。</p>}
             <div className="dashboard-layout-coordinates">
               {positionFields.map(field => <label key={field.key}>{field.label}<input type="number" min="1"
                 max={field.key === 'column' || field.key === 'column_span' ? draft.columns : draft.rows} name={field.name} value={position[field.key]}
