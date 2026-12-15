@@ -1,6 +1,7 @@
 const { test, before, after } = require('node:test');
 const assert = require('node:assert/strict');
 const path = require('node:path');
+const { format } = require('node:util');
 const React = require('react');
 const { JSDOM } = require('jsdom');
 
@@ -38,9 +39,10 @@ const ack = { job_id: 'job-1', phase: 'running', total_runs: 2, toolchain_id: 'm
   channel_mode: 'primary_acoustic', explicit_channel: null, effective_threshold_override: null, default_threshold: .60 };
 
 async function mount(run, { component = 'dialog', props = {}, rpc, invoke } = {}) {
-  const { window } = new JSDOM('<!doctype html><div id="root"></div>', { url: 'http://localhost/' });
+  const { window } = new JSDOM('<!doctype html><div id="root"></div>', { url: 'http://localhost/', pretendToBeVisual: true });
   const { document: doc } = window;
-  const globals = { window, document: doc, navigator: window.navigator, HTMLElement: window.HTMLElement, IS_REACT_ACT_ENVIRONMENT: true };
+  const globals = { window, document: doc, navigator: window.navigator, HTMLElement: window.HTMLElement, IS_REACT_ACT_ENVIRONMENT: true,
+    requestAnimationFrame: window.requestAnimationFrame.bind(window), cancelAnimationFrame: window.cancelAnimationFrame.bind(window) };
   const previous = Object.keys(globals).map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]);
   for (const [key, value] of Object.entries(globals)) Object.defineProperty(globalThis, key, { value, configurable: true, writable: true });
   const calls = [], active = [], modal = [], close = [];
@@ -89,12 +91,28 @@ async function mount(run, { component = 'dialog', props = {}, rpc, invoke } = {}
     importSupported: true, importPreviewSupported: true, faultTypesSupported: true, selectIdsSupported: true,
     ...props, ...extra,
   })));
+  const rendererErrors = [];
+  window.addEventListener('error', event => {
+    rendererErrors.push(event.error ?? event.message);
+    event.preventDefault();
+  });
+  window.addEventListener('unhandledrejection', event => {
+    rendererErrors.push(event.reason);
+    event.preventDefault();
+  });
+  const consoleError = console.error;
+  console.error = (...args) => { rendererErrors.push(format(...args)); };
   try {
-    await render();
-    await run({ doc, calls, active, modal, close, render, button, field, type, click, escape, waitFor,
-      clear: () => React.act(async () => root.render(null)), text: () => doc.body.textContent });
+    try {
+      await render();
+      await run({ doc, calls, active, modal, close, render, button, field, type, click, escape, waitFor,
+        clear: () => React.act(async () => root.render(null)), text: () => doc.body.textContent });
+    } finally {
+      await React.act(async () => root.unmount());
+    }
+    assert.deepEqual(rendererErrors, [], 'Unexpected renderer errors');
   } finally {
-    await React.act(async () => root.unmount());
+    console.error = consoleError;
     window.close();
     for (const [key, descriptor] of previous) if (descriptor) Object.defineProperty(globalThis, key, descriptor); else delete globalThis[key];
   }
@@ -121,6 +139,37 @@ test('setup shows the read-only scope, the single model catalog and three channe
   await escape();
   assert.deepEqual(close, [true]);
 }));
+
+test('enabling a threshold override preserves the configured cutoff through submission and results', async () => mount(async ({ doc, field, click, calls, waitFor, text }) => {
+  const cutoff = field(thresholdLabel);
+  const metadata = doc.querySelector('.archive-ai-model-meta');
+  const displayedDefault = cutoff.value;
+  await React.act(async () => field('临时覆盖本次推理阈值').click());
+  assert.equal(cutoff.value, '0.604');
+  assert.equal(displayedDefault, '0.604');
+  assert.equal(cutoff.validity.stepMismatch, false);
+  assert.match(metadata.textContent, /默认判定阈值0\.604/);
+  await click(startLabel);
+  assert.equal(calls.find(([name]) => name === 'start')[1].threshold_override, 0.604);
+  await waitFor(() => text().includes('SN001'));
+  assert.match(doc.querySelector('.archive-ai-result-meta').textContent, /本次阈值：0\.604（临时覆盖）/);
+}, { rpc: (name, p) => name === 'toolchains' ? ok({ toolchains: [{ ...tool, default_threshold: 0.604 }] })
+  : name === 'status' && p.job_id ? ok({ ...completed, effective_threshold: 0.604, threshold_is_override: true }) : undefined }));
+
+test('comparison keeps scores and per-row thresholds distinct near the cutoff', async () => mount(async ({ doc, click, waitFor }) => {
+  await click(startLabel);
+  await waitFor(() => doc.querySelectorAll('tbody tr').length === 2);
+  const [below, above] = doc.querySelectorAll('tbody tr');
+  assert.equal(below.cells[4].querySelector('small').textContent, '0.5998');
+  assert.equal(below.cells[5].textContent, '0.599阈值 0.60');
+  assert.equal(below.cells[6].querySelector('.label-badge').textContent, 'NG');
+  assert.equal(above.cells[5].textContent, '0.6041阈值 0.604');
+  assert.equal(above.cells[6].querySelector('.label-badge').textContent, 'OK');
+}, { rpc: (name, p) => name === 'status' && p.job_id ? ok({ ...completed, threshold_varies: true, effective_threshold: null,
+  succeeded_runs: 2, new_ok_count: 1, ng_to_ok_count: 1, skipped_count: 0 })
+  : name === 'results' ? ok(page([{ ...rows[0], original_ai_score: 0.5998, new_score: 0.599 }, {
+    ...rows[1], status: 'ok', diff_kind: 'ng_to_ok', effective_threshold: 0.604, new_score: 0.6041, new_judgment: 'PASS', note: '推理完成',
+  }])) : undefined }));
 
 test('loading, catalog error, empty models and reread recover without enabling Start early', async () => {
   const pending = deferred();
@@ -364,6 +413,7 @@ test('archive preserves the existing shell, integrates after Export, and explain
     await click('导入音频分析');
     reason('当前存在进行中的操作或弹窗，请先完成后再试');
     await React.act(async () => doc.querySelector('[role="dialog"] button[aria-label="关闭"]').click());
+    await waitFor(() => doc.activeElement === button('导入音频分析', scope));
     await props({ available: false });
     reason('当前存在进行中的操作或弹窗，请先完成后再试');
     await props({ available: true });
@@ -382,5 +432,6 @@ test('archive preserves the existing shell, integrates after Export, and explain
     assert.equal(doc.querySelector('.develop-management-pagination'), pagination);
     assert.equal(doc.querySelector('thead'), columns);
   }, { component: 'archive', invoke: (method) => method === 'runs.archive' ? Promise.resolve({ available: true, entries: [archiveRow], next_cursor: null })
-    : method === 'runs.archive_select_ids' ? selectAll.promise : Promise.reject(new Error(`Unexpected RPC: ${method}`)) });
+    : method === 'runs.archive_select_ids' ? selectAll.promise
+      : method === 'test.config_choices' ? Promise.resolve({ choices: [], next_cursor: null }) : Promise.reject(new Error(`Unexpected RPC: ${method}`)) });
 });

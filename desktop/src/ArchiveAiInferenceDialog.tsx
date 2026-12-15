@@ -103,12 +103,13 @@ function Stats({ label, values }: { label: string; values: [string, number, stri
     {values.map(([name, number, tone]) => <div key={name} className={tone}><dt>{name}</dt><dd>{number}</dd></div>)}
   </dl>;
 }
-const scoreText = (x: number | null) => x === null ? '—' : x.toFixed(2);
+// Pad short decimals without rounding away differences at the cutoff.
+const decimalText = (x: number | null) => x === null ? '—' : String(x).replace(/^(-?\d+)(?:\.(\d))?$/, (_, whole: string, tenths?: string) => `${whole}.${tenths ?? '0'}0`);
 const judgmentText = (x: Judgment) => x === 'PASS' ? 'OK' : x === 'FAIL' ? 'NG' : '未判定';
 const channelText = (mode: Channel, explicit: number | null) => mode === 'explicit_channel' ? `指定物理通道 CH${explicit}`
   : mode === 'primary_acoustic' ? '主声学通道' : channelOptions.original_config[0];
 const jobThreshold = (job: Job) => job.varies ? '按模型返回（每条独立）' : job.threshold === null ? defaultThreshold
-  : `${scoreText(job.threshold)}${job.override ? '（临时覆盖）' : '（默认）'}`;
+  : `${decimalText(job.threshold)}${job.override ? '（临时覆盖）' : '（默认）'}`;
 function elapsedText(ms: number) {
   const seconds = Math.floor(ms / 1000);
   return [Math.floor(seconds / 60), seconds % 60].map(part => String(part).padStart(2, '0')).join(':');
@@ -358,8 +359,9 @@ export function ArchiveAiInferenceDialog({ runIds, originalJudgments, onClose, o
   const percent = Math.floor((done / total) * 100);
   const close = () => { if (!busy.current) onClose(); };
   const reread = () => { setCatalog({ kind: 'loading' }); refreshCatalog(value => value + 1); };
-  const defaultValue = model?.threshold == null ? defaultThreshold : scoreText(model.threshold);
-  const setupThreshold = override ? `${scoreText(Number(threshold))}（临时覆盖）` : defaultValue;
+  const thresholdPrefill = decimalText(model?.threshold ?? 0.5);
+  const defaultValue = model?.threshold == null ? defaultThreshold : thresholdPrefill;
+  const setupThreshold = override ? `${decimalText(Number(threshold))}（临时覆盖）` : defaultValue;
 
   return createPortal(<div className="modal-backdrop archive-ai-backdrop">
     <section className="archive-ai-dialog" ref={modal} tabIndex={-1} role="dialog" aria-modal="true" aria-labelledby={`${id}-title`}>
@@ -408,11 +410,11 @@ export function ArchiveAiInferenceDialog({ runIds, originalJudgments, onClose, o
               <strong>判定阈值设置</strong>
               <div className="archive-ai-threshold-row"><label><input type="checkbox" checked={override} onChange={e => {
                 setOverride(e.target.checked);
-                if (e.target.checked && !threshold) setThreshold(model?.threshold?.toFixed(2) ?? '0.50');
+                if (e.target.checked && !threshold) setThreshold(thresholdPrefill);
                 editField('threshold');
               }} />临时覆盖本次推理阈值</label>
-                <input aria-label="本次推理阈值" type="number" min="0" max="1" step="0.01" disabled={!override}
-                  value={override ? threshold : model?.threshold?.toFixed(2) ?? '0.50'} aria-invalid={!!errors.threshold}
+                <input aria-label="本次推理阈值" type="number" min="0" max="1" step="any" disabled={!override}
+                  value={override ? threshold : thresholdPrefill} aria-invalid={!!errors.threshold}
                   aria-describedby={`${id}-polarity${errors.threshold ? ` ${id}-errThreshold` : ''}`}
                   onChange={e => { setThreshold(e.target.value); editField('threshold'); }} /><small>范围 0.00 – 1.00</small>
               </div>
@@ -542,8 +544,8 @@ function ComparisonResults({ job, disabled }: { job: Job; disabled: boolean }) {
           {page.kind === 'ready' && page.data.rows.map(row => <tr key={row.id} className={row.diff}>
             <td><span className="archive-ai-run-id" title={row.id}>{row.id}</span></td><td>{row.sn || '—'}</td><td>{row.model || '—'}</td><td>{row.used || '—'}</td>
             <td><span className={`label-badge ${row.original === 'PASS' ? 'ok' : row.original === 'FAIL' ? 'ng' : ''}`}>{judgmentText(row.original)}</span>
-              <small>{scoreText(row.originalScore)}</small></td>
-            <td><span className="archive-ai-score">{scoreText(row.score)}</span>{job.varies && row.threshold !== null && <small>阈值 {scoreText(row.threshold)}</small>}</td>
+              <small>{decimalText(row.originalScore)}</small></td>
+            <td><span className="archive-ai-score">{decimalText(row.score)}</span>{job.varies && row.threshold !== null && <small>阈值 {decimalText(row.threshold)}</small>}</td>
             <td>{row.verdict && <span className={`label-badge ${row.verdict === 'PASS' ? 'ok' : 'ng'}`}>{judgmentText(row.verdict)}</span>}<small>{row.label || '—'}</small></td>
             <td><strong>{diffLabels[row.diff]}{row.diff === 'unjudged_to_decided' ? ` ${judgmentText(row.verdict)}` : ''}</strong></td>
             <td><strong>{statusLabels[row.status]}</strong><small>{row.note || '—'}</small></td>
