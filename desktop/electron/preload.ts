@@ -50,6 +50,10 @@ const aiDatasetEvalMethods = new Set([
   "ai.dataset_eval_export_errors", "ai.dataset_eval_export_status", "ai.dataset_eval_export_error_rows",
   "ai.dataset_eval_play_sample", "ai.dataset_eval_stop_playback", "ai.dataset_eval_playback_status",
 ]);
+const archiveAiInferMethods = new Set([
+  "runs.archive_ai_toolchains", "runs.archive_ai_start", "runs.archive_ai_status", "runs.archive_ai_results",
+  "runs.archive_ai_cancel", "runs.archive_ai_export_csv", "runs.archive_ai_export_xlsx",
+]);
 const currentMeterConfigMethods = new Set(["config.current_meter_status", "config.update_current_meter"]);
 const channelMetricsMethods = new Set(["config.channel_metrics_status", "config.update_channel_metrics"]);
 const importedAudioMethods = new Set([
@@ -73,6 +77,12 @@ contextBridge.exposeInMainWorld("backend", {
       return { ok: false, error: { code: "INVALID_REQUEST", message: "无效的测试集评估操作", requestMayHaveBeenSent: false } };
     }
     return ipcRenderer.invoke("backend:ai-dataset-eval", method, params);
+  },
+  async invokeArchiveAiInfer(method: string, params: unknown = {}): Promise<Reply> {
+    if (!archiveAiInferMethods.has(method)) {
+      return { ok: false, error: { code: "INVALID_REQUEST", message: "无效的批量 AI 推理操作", requestMayHaveBeenSent: false } };
+    }
+    return ipcRenderer.invoke("backend:archive-ai-infer", method, params);
   },
   async invokeSpectrumCsv(method: string, params: unknown = {}): Promise<Reply> {
     if (method !== "test.analysis_spectrum_csv" && method !== "test.import_audio_spectrum_csv") {
