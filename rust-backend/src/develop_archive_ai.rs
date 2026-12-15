@@ -5,7 +5,6 @@ use std::fmt::{Display, Write as _};
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::ops::Range;
-use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
@@ -19,12 +18,21 @@ use rusqlite::{params_from_iter, Connection, OpenFlags, Row};
 use serde::Serialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use windows_sys::Win32::Storage::FileSystem::{
-    FileDispositionInfo, FileIdInfo, FileRenameInfo, GetFileInformationByHandleEx,
-    SetFileInformationByHandle, DELETE, FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_INFO,
-    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ,
-    FILE_GENERIC_WRITE, FILE_ID_INFO, FILE_READ_ATTRIBUTES, FILE_RENAME_INFO, FILE_SHARE_DELETE,
-    FILE_SHARE_READ, FILE_SHARE_WRITE,
+use windows_sys::{
+    Wdk::Storage::FileSystem::{
+        FileRenameInformation, NtSetInformationFile, FILE_RENAME_INFORMATION,
+    },
+    Win32::{
+        Foundation::RtlNtStatusToDosError,
+        Storage::FileSystem::{
+            FileDispositionInfo, FileIdInfo, GetFileInformationByHandleEx,
+            SetFileInformationByHandle, DELETE, FILE_ATTRIBUTE_REPARSE_POINT,
+            FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+            FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_ID_INFO, FILE_READ_ATTRIBUTES,
+            FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE,
+        },
+        System::IO::IO_STATUS_BLOCK,
+    },
 };
 use zip::{write::SimpleFileOptions, CompressionMethod, ZipArchive, ZipWriter};
 
@@ -37,6 +45,7 @@ type Result<T> = std::result::Result<T, Error>;
 const SQLITE_CHUNK: usize = 500;
 const MAX_SNAPSHOT_BYTES: u64 = 1024 * 1024;
 const MAX_RESULT_READ_BYTES: u64 = 12 * 1024 * 1024;
+const MAX_CATALOG_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, Serialize)]
 pub(crate) struct ArchiveAiToolchainSummary {
@@ -89,8 +98,7 @@ pub(crate) struct ArchiveRunSnapshot {
 
 #[derive(Debug, Default)]
 struct FrozenArchiveInputs {
-    // Ordered pairs of (WAV column, physical configuration channel).
-    channels: Vec<(u16, u16)>,
+    channels: ArchivedChannels,
     vibration: HashSet<u16>,
     seconds_window: Option<Range<f64>>,
     import_window: Option<Range<u64>>,
@@ -140,7 +148,14 @@ fn channel_index(value: &Value) -> Option<u16> {
     u16::try_from(value.as_u64()?).ok()
 }
 
-fn archived_channels(mapping: &Value, count: u16) -> Option<Vec<(u16, u16)>> {
+#[derive(Debug, Default)]
+struct ArchivedChannels {
+    // Ordered pairs of (WAV column, physical configuration channel).
+    configured: Vec<(u16, u16)>,
+    first_chart: Option<u16>,
+}
+
+fn archived_channels(mapping: &Value, count: u16) -> Option<ArchivedChannels> {
     let mut physical = HashSet::new();
     match mapping["schema"].as_str()? {
         "audio-channel-map/v1" => {
@@ -148,13 +163,17 @@ fn archived_channels(mapping: &Value, count: u16) -> Option<Vec<(u16, u16)>> {
             if order.len() != usize::from(count) {
                 return None;
             }
-            (0..count)
+            let configured = (0..count)
                 .zip(order)
                 .map(|(column, index)| {
                     let index = channel_index(index).filter(|&index| physical.insert(index))?;
                     Some((column, index))
                 })
-                .collect()
+                .collect::<Option<Vec<_>>>()?;
+            Some(ArchivedChannels {
+                configured,
+                first_chart: None,
+            })
         }
         "audio-import-map/v2" => {
             if channel_index(&mapping["source_channel_count"]) != Some(count) {
@@ -165,7 +184,7 @@ fn archived_channels(mapping: &Value, count: u16) -> Option<Vec<(u16, u16)>> {
                 return None;
             }
             let mut columns = HashSet::new();
-            let mut channels = Vec::new();
+            let mut channels = ArchivedChannels::default();
             for assignment in assignments {
                 let column = channel_index(&assignment["wav_channel_index"])
                     .filter(|&column| column < count && columns.insert(column))?;
@@ -173,13 +192,22 @@ fn archived_channels(mapping: &Value, count: u16) -> Option<Vec<(u16, u16)>> {
                     "config" => {
                         let index = channel_index(&assignment["channel_index"])
                             .filter(|&index| physical.insert(index))?;
-                        channels.push((column, index));
+                        channels.configured.push((column, index));
                     }
-                    "chart" | "ignore" => {}
+                    "chart" => {
+                        channels.first_chart = Some(
+                            channels
+                                .first_chart
+                                .map_or(column, |first| first.min(column)),
+                        )
+                    }
+                    "ignore" => {}
                     _ => return None,
                 }
             }
-            channels.sort_unstable_by_key(|&(column, _)| column);
+            channels
+                .configured
+                .sort_unstable_by_key(|&(column, _)| column);
             Some(channels)
         }
         _ => None,
@@ -211,7 +239,7 @@ pub(crate) struct PreparedArchiveSpecimen {
     pub(crate) channel_count: u16,
     pub(crate) source_channels: Vec<u16>,
     pub(crate) cropped_frames: u64,
-    pub(crate) cropped_duration_ms: u64,
+    pub(crate) cropped_duration_ms: f64,
     pub(crate) original_window_start_frame: u64,
     pub(crate) original_window_end_frame_exclusive: u64,
     pub(crate) pcm16_sha256: String,
@@ -277,6 +305,24 @@ pub(crate) struct ProtectedExportPaths<'a> {
     pub(crate) source_wavs: &'a [PathBuf],
 }
 
+// Count the actual encoded bytes, including escaping, without constructing a
+// second copy of the catalog or serializing any non-whitelisted fields.
+struct CatalogBudget(usize);
+
+impl Write for CatalogBudget {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0 = self
+            .0
+            .checked_sub(bytes.len())
+            .ok_or_else(|| io::Error::other("AI 工具链查询结果过大（上限 4 MiB）"))?;
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 pub(crate) fn list_archive_ai_toolchains(
     config_db: &Path,
 ) -> Result<Vec<ArchiveAiToolchainSummary>> {
@@ -285,6 +331,7 @@ pub(crate) fn list_archive_ai_toolchains(
         default_timeout_ms, enabled, params_json FROM main.ai_toolchain_table ORDER BY toolchain_id")
         .map_err(db_error)?;
     let mut rows = statement.query([]).map_err(db_error)?;
+    let mut budget = CatalogBudget(MAX_CATALOG_RESPONSE_BYTES - br#"{"toolchains":[]}"#.len());
     let mut catalog = Vec::new();
     while let Some(row) = rows.next().map_err(db_error)? {
         let execution_mode = match row.get_ref(3).map_err(db_error)?.as_str() {
@@ -305,7 +352,7 @@ pub(crate) fn list_archive_ai_toolchains(
             .and_then(|text| serde_json::from_str::<Value>(text).ok())
             .and_then(|params| params["decision_threshold"].as_f64())
             .filter(|&value| is_probability(value));
-        catalog.push(ArchiveAiToolchainSummary {
+        let item = ArchiveAiToolchainSummary {
             toolchain_id: row.get(0).map_err(db_error)?,
             display_name: row.get(1).map_err(db_error)?,
             version: row.get(2).map_err(db_error)?,
@@ -313,7 +360,12 @@ pub(crate) fn list_archive_ai_toolchains(
             default_timeout_ms: row.get(4).map_err(db_error)?,
             enabled,
             default_threshold,
-        });
+        };
+        if !catalog.is_empty() {
+            budget.write_all(b",").map_err(db_error)?;
+        }
+        serde_json::to_writer(&mut budget, &item).map_err(db_error)?;
+        catalog.push(item);
     }
     Ok(catalog)
 }
@@ -553,23 +605,28 @@ pub(crate) fn resolve_archive_channel_plan(
         .ok_or_else(|| SkipReason("没有已登记的原录音".into()))?;
     let frozen = &run.frozen;
     let display = |physical| format!("CH{}", u32::from(physical) + 1);
+    let configured = &frozen.channels.configured;
     let (channels, used_channel_display) = match mode {
         ChannelMode::PrimaryAcoustic => {
-            let &(column, physical) = frozen
-                .channels
-                .iter()
-                .find(|(_, physical)| {
-                    run.ingress_kind != "CAPTURED" || !frozen.vibration.contains(physical)
-                })
-                .ok_or_else(|| SkipReason("原记录没有可用的声学通道".into()))?;
-            (
-                vec![(column, physical)],
-                format!("{} (主声学)", display(physical)),
-            )
+            if let Some(&(column, physical)) = configured.iter().find(|(_, physical)| {
+                run.ingress_kind != "CAPTURED" || !frozen.vibration.contains(physical)
+            }) {
+                (
+                    vec![(column, physical)],
+                    format!("{} (主声学)", display(physical)),
+                )
+            } else if let Some(column) = frozen.channels.first_chart {
+                // A chart-only lane has no physical channel; its source index is the WAV column.
+                (
+                    vec![(column, column)],
+                    format!("WAV通道 {} (主声学)", u32::from(column) + 1),
+                )
+            } else {
+                return Err(SkipReason("原记录没有可用的声学通道".into()));
+            }
         }
         ChannelMode::ExplicitChannel(ch @ 1..=8) => {
-            let &pair = frozen
-                .channels
+            let &pair = configured
                 .iter()
                 .find(|&&(_, physical)| physical == u16::from(ch - 1))
                 .ok_or_else(|| SkipReason(format!("原记录未包含物理通道 CH{ch}")))?;
@@ -578,16 +635,15 @@ pub(crate) fn resolve_archive_channel_plan(
         ChannelMode::ExplicitChannel(_) => {
             return Err(SkipReason("物理通道须为 CH1 到 CH8".into()))
         }
-        ChannelMode::OriginalConfig if frozen.channels.is_empty() => {
+        ChannelMode::OriginalConfig if configured.is_empty() => {
             (vec![(0, 0)], "CH1 (默认回退)".into())
         }
         ChannelMode::OriginalConfig => {
-            let labels = frozen
-                .channels
+            let labels = configured
                 .iter()
                 .map(|&(_, physical)| display(physical))
                 .collect::<Vec<_>>();
-            (frozen.channels.clone(), labels.join(" / "))
+            (configured.clone(), labels.join(" / "))
         }
     };
     let (wav_columns, source_channels) = channels.into_iter().unzip();
@@ -669,10 +725,7 @@ pub(crate) fn prepare_archive_specimen_wav(
         return Err(audio_error("原录音分析区间或通道超出 WAV 数据范围"));
     }
     let cropped_frames = window.end - window.start;
-    // Whole-file V1 consumers using integer milliseconds must not read past EOF.
-    let cropped_duration_ms =
-        u64::try_from(u128::from(cropped_frames) * 1000 / u128::from(info.sample_rate))
-            .map_err(audio_error)?;
+    let cropped_duration_ms = cropped_frames as f64 * 1000.0 / f64::from(info.sample_rate);
     let spec = WavSpec {
         sample_rate: info.sample_rate,
         channels: plan.wav_columns.len() as u16,
@@ -1262,19 +1315,13 @@ fn write_export_atomic(
     check_cancelled(cancelled)?;
     let leaf =
         safe_file_leaf(target).ok_or_else(|| invalid("导出需要绝对路径和有效的 Windows 文件名"))?;
-    let parent =
-        AnchoredDirectory::open(target.parent().unwrap()).map_err(|error| match error.kind {
-            AnchorErrorKind::InvalidPath | AnchorErrorKind::DirectoryChanged => {
-                export_conflict(error)
-            }
-            _ => export_io(error),
-        })?;
+    let parent = LockedExportDirectory::open(target.parent().unwrap())?;
     let run_parent = protected
         .run_db
         .parent()
         .ok_or_else(|| export_io("运行库缺少父目录"))?;
     let run_root = AnchoredDirectory::open(run_parent).map_err(export_io)?;
-    let output_dir = parent.resolved_guid_directory();
+    let output_dir = parent.anchor.resolved_guid_directory();
     if output_dir.starts_with(run_root.resolved_guid_directory()) {
         return Err(export_conflict("导出目标不能位于原运行存档目录内"));
     }
@@ -1290,11 +1337,49 @@ fn write_export_atomic(
     let mut staged = StagedReport::create(output_dir).map_err(export_io)?;
     write(&mut staged.file)?;
     staged.file.sync_all().map_err(export_io)?;
-    // Recheck a preexisting/replaced leaf just before publishing. The directory
-    // chain is pinned throughout; rename never writes through the target file.
-    check_export_aliases(target, &destination, protected, cancelled)?;
+    // Recheck a preexisting/replaced leaf under the same write-denying pin.
     check_cancelled(cancelled)?;
-    staged.publish(&destination).map_err(export_io)
+    check_export_aliases(target, &destination, protected, cancelled)?;
+    staged.publish(parent, leaf)
+}
+
+struct LockedExportDirectory {
+    anchor: AnchoredDirectory,
+    write_pin: File,
+}
+
+impl LockedExportDirectory {
+    fn open(path: &Path) -> Result<Self> {
+        let anchor = AnchoredDirectory::open(path).map_err(|error| match error.kind {
+            AnchorErrorKind::InvalidPath | AnchorErrorKind::DirectoryChanged => {
+                export_conflict(error)
+            }
+            _ => export_io(error),
+        })?;
+        // The ancestor anchors deny deletion, but do not stop an empty leaf
+        // directory from being converted to a junction in place.
+        let write_pin = verified_directory_handle(&anchor, FILE_SHARE_READ)?;
+        Ok(Self { anchor, write_pin })
+    }
+}
+
+fn verified_directory_handle(anchor: &AnchoredDirectory, share_mode: u32) -> Result<File> {
+    let directory = OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES | FILE_TRAVERSE)
+        .share_mode(share_mode)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(anchor.resolved_guid_directory())
+        .map_err(export_io)?;
+    let meta = directory.metadata().map_err(export_io)?;
+    let expected = anchor.identity();
+    if !meta.is_dir()
+        || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+        || file_identity(&directory).map_err(export_io)?
+            != (expected.volume_serial(), *expected.file_id())
+    {
+        return Err(export_conflict("导出目录已更改或为重解析点"));
+    }
+    Ok(directory)
 }
 
 fn safe_file_leaf(path: &Path) -> Option<&str> {
@@ -1331,19 +1416,7 @@ fn check_export_aliases(
     protected: &ProtectedExportPaths<'_>,
     cancelled: &impl Fn() -> bool,
 ) -> Result<()> {
-    let target_id = match open_attributes(physical, FILE_FLAG_OPEN_REPARSE_POINT)
-        .map_err(export_io)?
-    {
-        Some(file) => {
-            let metadata = file.metadata().map_err(export_io)?;
-            if !metadata.is_file() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
-            {
-                return Err(export_conflict("导出目标指向目录或重解析点"));
-            }
-            Some(file_identity(&file).map_err(export_io)?)
-        }
-        None => None,
-    };
+    let target_id = export_target_identity(physical)?;
     let sidecar = |suffix| {
         let mut name = protected.run_db.as_os_str().to_owned();
         name.push(suffix);
@@ -1369,7 +1442,23 @@ fn check_export_aliases(
             }
         }
     }
+    // A replacement while checking source identities invalidates the check,
+    // including a leaf created in place of a previously absent destination.
+    if export_target_identity(physical)? != target_id {
+        return Err(export_conflict("导出目标在校验期间已更改"));
+    }
     Ok(())
+}
+
+fn export_target_identity(path: &Path) -> Result<Option<(u64, [u8; 16])>> {
+    let Some(file) = open_attributes(path, FILE_FLAG_OPEN_REPARSE_POINT).map_err(export_io)? else {
+        return Ok(None);
+    };
+    let metadata = file.metadata().map_err(export_io)?;
+    if !metadata.is_file() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(export_conflict("导出目标指向目录或重解析点"));
+    }
+    file_identity(&file).map(Some).map_err(export_io)
 }
 
 fn open_attributes(path: &Path, flags: u32) -> io::Result<Option<File>> {
@@ -1428,29 +1517,45 @@ impl StagedReport {
         })
     }
 
-    fn publish(mut self, destination: &Path) -> io::Result<()> {
-        // Publish the exact staged handle, not a path that another process could swap.
-        let name = destination.as_os_str().encode_wide().collect::<Vec<_>>();
-        let size = std::mem::size_of::<FILE_RENAME_INFO>() + name.len() * 2;
+    fn publish(mut self, parent: LockedExportDirectory, leaf: &str) -> Result<()> {
+        let name = leaf.encode_utf16().collect::<Vec<_>>();
+        let size = std::mem::size_of::<FILE_RENAME_INFORMATION>() + name.len() * 2;
         let mut storage = vec![0u64; size.div_ceil(8)];
-        let info = storage.as_mut_ptr().cast::<FILE_RENAME_INFO>();
-        let renamed = unsafe {
+        let info = storage.as_mut_ptr().cast::<FILE_RENAME_INFORMATION>();
+        let mut io_status = IO_STATUS_BLOCK::default();
+        let directory =
+            verified_directory_handle(&parent.anchor, FILE_SHARE_READ | FILE_SHARE_WRITE)?;
+        // Windows needs write sharing for file addition during rename. The
+        // held staged file keeps the directory nonempty, and the anchor still
+        // denies replacement. Rename relative to the verified directory handle.
+        drop(parent.write_pin);
+        let status = unsafe {
             (*info).Anonymous.ReplaceIfExists = true;
+            (*info).RootDirectory = directory.as_raw_handle();
             (*info).FileNameLength = (name.len() * 2) as u32;
             std::ptr::copy_nonoverlapping(
                 name.as_ptr(),
                 std::ptr::addr_of_mut!((*info).FileName).cast::<u16>(),
                 name.len(),
             );
-            SetFileInformationByHandle(
+            let status = NtSetInformationFile(
                 self.file.as_raw_handle(),
-                FileRenameInfo,
+                &mut io_status,
                 info.cast(),
                 size as u32,
-            )
+                FileRenameInformation,
+            );
+            if status == 0 {
+                io_status.Anonymous.Status
+            } else {
+                status
+            }
         };
-        if renamed == 0 {
-            return Err(io::Error::last_os_error());
+        if status != 0 {
+            return Err(export_io(io::Error::from_raw_os_error(unsafe {
+                RtlNtStatusToDosError(status)
+            }
+                as i32)));
         }
         self.published = true;
         Ok(())
@@ -1507,11 +1612,8 @@ mod tests {
         false
     }
 
-    #[test]
-    fn toolchains_are_sorted_and_only_whitelisted_metadata_is_serialized() {
-        let root = tempfile::tempdir().unwrap();
-        let path = root.path().join("config.db");
-        let db = Connection::open(&path).unwrap();
+    fn create_toolchain_db(path: &Path) -> Connection {
+        let db = Connection::open(path).unwrap();
         db.execute_batch(
             "CREATE TABLE managed_audio_input_table(x);
             CREATE TABLE test_config_table(config_id,config_name);
@@ -1523,6 +1625,14 @@ mod tests {
                 params_json TEXT, entrypoint TEXT, package_dir TEXT);",
         )
         .unwrap();
+        db
+    }
+
+    #[test]
+    fn toolchains_are_sorted_and_only_whitelisted_metadata_is_serialized() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("config.db");
+        let db = create_toolchain_db(&path);
         for (id, mode, enabled, params) in [
             ("g", "oneshot_process", 1, "not-json"),
             ("f", "oneshot_process", 1, r#"{"decision_threshold":1.01}"#),
@@ -1568,6 +1678,29 @@ mod tests {
         assert!(!items[2].enabled);
         assert!(!serde_json::to_string(&items).unwrap().contains("hidden-"));
         assert_eq!(fs::read(path).unwrap(), before);
+    }
+
+    #[test]
+    fn toolchain_catalog_budget_counts_serialized_bytes_across_rows() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("config.db");
+        let db = create_toolchain_db(&path);
+        // Each control character takes six bytes in JSON, but only one in SQLite.
+        // Three rows fit the wire budget; four do not. No individual row is too large.
+        let display_name = "\u{1}".repeat(180_000);
+        for id in 0..4 {
+            db.execute("INSERT INTO ai_toolchain_table VALUES(?1, ?2, 'v1', 'oneshot_process', 100, 1, '{}', '', '')",
+                params![id.to_string(), display_name]).unwrap();
+            if id == 2 {
+                assert_eq!(list_archive_ai_toolchains(&path).unwrap().len(), 3);
+            }
+        }
+        drop(db);
+        let checksum = Sha256::digest(fs::read(&path).unwrap());
+        let (code, detail) = list_archive_ai_toolchains(&path).unwrap_err();
+        assert_eq!(code, "DATABASE_ERROR");
+        assert!(detail.contains("AI 工具链查询结果过大"), "{detail}");
+        assert_eq!(Sha256::digest(fs::read(&path).unwrap()), checksum);
     }
 
     fn run_id(n: usize) -> String {
@@ -1907,6 +2040,45 @@ mod tests {
         }
     }
 
+    #[test]
+    fn chart_only_import_uses_a_wav_lane_but_does_not_invent_a_physical_channel() {
+        let archive = |assignments| {
+            frozen_run(
+                "IMPORTED",
+                3,
+                json!({"channel_mapping":{
+                    "schema":"audio-import-map/v2", "source_channel_count":3, "assignments":assignments,
+                }}),
+                Value::Null,
+            )
+        };
+        let chart_only = archive(json!([
+            {"mode":"chart","wav_channel_index":2,"channel_index":null},
+            {"mode":"ignore","wav_channel_index":0,"channel_index":null},
+            {"mode":"chart","wav_channel_index":1,"channel_index":null}
+        ]));
+        let primary = resolve_archive_channel_plan(&chart_only, PrimaryAcoustic).unwrap();
+        assert_eq!(primary.wav_columns, [1]);
+        assert_eq!(primary.source_channels, [1]);
+        assert_eq!(primary.used_channel_display, "WAV通道 2 (主声学)");
+        assert_eq!(
+            resolve_archive_channel_plan(&chart_only, ExplicitChannel(2)).unwrap_err(),
+            SkipReason("原记录未包含物理通道 CH2".into())
+        );
+        let original = resolve_archive_channel_plan(&chart_only, OriginalConfig).unwrap();
+        assert_eq!(original.wav_columns, [0]);
+        assert_eq!(original.used_channel_display, "CH1 (默认回退)");
+
+        let mixed = archive(json!([
+            {"mode":"chart","wav_channel_index":0,"channel_index":null},
+            {"mode":"config","wav_channel_index":2,"channel_index":3}
+        ]));
+        let primary = resolve_archive_channel_plan(&mixed, PrimaryAcoustic).unwrap();
+        assert_eq!(primary.wav_columns, [2]);
+        assert_eq!(primary.source_channels, [3]);
+        assert_eq!(primary.used_channel_display, "CH4 (主声学)");
+    }
+
     fn source_wav(path: &Path, tag: u16, width: usize, samples: &[i16]) -> ArchiveAudio {
         let frame_count = samples.len() as u64 / 2;
         let spec = WavSpec {
@@ -1991,7 +2163,7 @@ mod tests {
                     specimen.original_window_start_frame,
                     specimen.original_window_end_frame_exclusive
                 ),
-                (2, 2, 1, 3)
+                (2, 2.0, 1, 3)
             );
             assert_eq!(
                 specimen.pcm16_sha256,
@@ -2012,6 +2184,51 @@ mod tests {
             drop(wav);
             assert_eq!(fs::read(&source).unwrap(), before);
             fs::remove_file(&target).unwrap();
+        }
+    }
+
+    #[test]
+    fn specimen_reports_fractional_and_sub_millisecond_duration() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("archive.wav");
+        let source = WavSpec {
+            sample_rate: 48_000,
+            channels: 1,
+            expected_frames: 48_048,
+        };
+        let mut bytes = source.pcm16_finished_header().unwrap();
+        bytes.resize(bytes.len() + source.expected_frames as usize * 2, 0);
+        fs::write(&path, &bytes).unwrap();
+        let audio = ArchiveAudio {
+            audio_id: "audio".into(),
+            source_kind: "IMPORTED_SOURCE".into(),
+            final_path: path,
+            container_format: "WAV_PCM".into(),
+            sample_rate_hz: source.sample_rate,
+            channel_count: 1,
+            frame_count: source.expected_frames,
+            duration_ms: 1001,
+            byte_size: bytes.len() as u64,
+        };
+        for (frames, expected_ms) in [(48_047, 1000.9791666666666), (1, 0.020833333333333332)] {
+            let plan = ArchiveChannelPlan {
+                used_channel_display: "CH1".into(),
+                wav_columns: vec![0],
+                source_channels: vec![0],
+                window: 1..1 + frames,
+            };
+            let output = root.path().join(format!("{frames}.wav"));
+            let specimen =
+                prepare_archive_specimen_wav(&audio, &plan, &output, &never_cancel).unwrap();
+            assert_eq!(specimen.cropped_frames, frames);
+            assert_eq!(
+                WavStream::open(fs::File::open(output).unwrap())
+                    .unwrap()
+                    .info()
+                    .frames,
+                frames
+            );
+            assert_eq!(specimen.cropped_duration_ms, expected_ms, "{frames} frames");
         }
     }
 
@@ -2444,6 +2661,104 @@ else:
             "INVALID_ARGUMENT"
         );
         assert_eq!(fs::read(artifact).unwrap(), b"artifact");
+    }
+
+    fn junction_data(junction: &Path) -> Vec<u8> {
+        // FSCTL_GET_REPARSE_POINT: read a real junction for the in-place conversion regression.
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(junction)
+            .unwrap();
+        let mut data = vec![0u8; 16 * 1024];
+        let mut read = 0;
+        let success = unsafe {
+            windows_sys::Win32::System::IO::DeviceIoControl(
+                file.as_raw_handle(),
+                0x0009_00a8,
+                std::ptr::null(),
+                0,
+                data.as_mut_ptr().cast(),
+                data.len() as u32,
+                &mut read,
+                std::ptr::null_mut(),
+            )
+        };
+        assert_ne!(success, 0, "{}", io::Error::last_os_error());
+        data.truncate(read as usize);
+        data
+    }
+
+    fn set_test_junction(directory: &Path, data: &[u8]) -> io::Result<()> {
+        // FSCTL_SET_REPARSE_POINT: convert an existing empty directory without renaming it.
+        let file = OpenOptions::new()
+            .write(true)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(directory)?;
+        let mut returned = 0;
+        let success = unsafe {
+            windows_sys::Win32::System::IO::DeviceIoControl(
+                file.as_raw_handle(),
+                0x0009_00a4,
+                data.as_ptr().cast(),
+                data.len() as u32,
+                std::ptr::null_mut(),
+                0,
+                &mut returned,
+                std::ptr::null_mut(),
+            )
+        };
+        if success == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn export_blocks_in_place_junction_conversion_before_staging() {
+        let fixture = ExportFixture::new();
+        let root = fixture.root.path();
+        let artifacts = fixture.run_db.parent().unwrap().join("run_results");
+        let original = artifacts.join("result.csv");
+        fs::write(&original, "original artifact").unwrap();
+        let template = root.join("template");
+        make_junction(&template, &artifacts);
+        let reparse_data = junction_data(&template);
+        let control = root.join("control");
+        fs::create_dir(&control).unwrap();
+        set_test_junction(&control, &reparse_data).unwrap();
+        assert_eq!(
+            fs::read(control.join("result.csv")).unwrap(),
+            b"original artifact"
+        );
+        fs::remove_dir(control).unwrap();
+
+        let output = root.join("output");
+        fs::create_dir(&output).unwrap();
+        let checks = Cell::new(0);
+        let blocked = Cell::new(false);
+        let cancel = || {
+            checks.set(checks.get() + 1);
+            if checks.get() == 2 {
+                // Protection must already hold here, while the validated directory is still empty.
+                assert_eq!(fs::read_dir(&output).unwrap().count(), 0);
+                let replacement_blocked = fs::rename(&output, root.join("displaced")).is_err();
+                let in_place_blocked = set_test_junction(&output, &reparse_data).is_err();
+                blocked.set(replacement_blocked && in_place_blocked);
+            }
+            false
+        };
+        let target = output.join("result.csv");
+        let result =
+            write_comparison_csv_atomic(&target, &fixture.report(), &fixture.protected(), &cancel);
+        assert_eq!(fs::read(&original).unwrap(), b"original artifact");
+        assert_eq!(fs::read_dir(artifacts).unwrap().count(), 1);
+        assert!(
+            blocked.get(),
+            "validated directory could be moved or converted in place"
+        );
+        result.unwrap();
+        assert!(fs::read(target).unwrap().starts_with(b"\xef\xbb\xbf"));
     }
 
     #[test]
