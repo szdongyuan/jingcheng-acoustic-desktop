@@ -498,18 +498,19 @@ impl FrameFeatureExtractor {
         let mut sorted = smoothed.clone();
         sorted.sort_unstable_by(f64::total_cmp);
         let p1_floor = percentile(&sorted, 0.01);
-        // Require 15 low-energy hops so one dropped FFT window cannot set the floor.
-        let floor = if sorted.len() > 20 {
+        // Require 15 low-energy hops to establish contrast, not to gate short pauses.
+        let contrast_floor = if sorted.len() > 20 {
             p1_floor.max(sorted[14])
         } else {
             p1_floor
         };
         let reference = percentile(&sorted, 0.70);
-        let contrast = reference - floor;
-        if contrast < 6.0 {
+        if reference - contrast_floor < 6.0 {
             return Err(SteadySegmentError::InsufficientContrast);
         }
-        let global_floor_gate = (floor + 4.0).max((floor + 0.35 * contrast).min(reference - 15.0));
+        let p1_contrast = reference - p1_floor;
+        let global_floor_gate =
+            (p1_floor + 4.0).max((p1_floor + 0.35 * p1_contrast).min(reference - 15.0));
 
         const SIDE: usize = 80;
         const EDGE_MIN: usize = 25;
@@ -844,10 +845,14 @@ mod tests {
             .collect()
     }
 
-    fn assert_four_bench_segments(samples: &[f64], config: &SteadySegmentConfig, onsets: [f64; 2]) {
+    fn assert_four_bench_segments(
+        samples: &[f64],
+        config: &SteadySegmentConfig,
+        onsets: [f64; 2],
+    ) -> SteadySegmentDetection {
         let detected = detect_in_samples(samples, BENCH_RATE, config).unwrap();
         assert_eq!(detected.detected_segment_count, 4, "{detected:?}");
-        for (window, onset) in [detected.segment3, detected.segment4]
+        for (window, onset) in [&detected.segment3, &detected.segment4]
             .into_iter()
             .zip(onsets)
         {
@@ -858,24 +863,54 @@ mod tests {
                 "expected onset near {onset}s, got {detected_onset}s: {window:?}"
             );
         }
+        detected
     }
 
-    #[test]
-    fn steady_segment_finds_four_phases_with_short_uneven_pauses() {
-        // All three pauses last 0.12 s, but the last drops only about 13 dB
-        // rather than the roughly 22 dB of the noise-only pauses.
-        let samples = bench_signal(
+    fn assert_windows_inside_phases(
+        detected: &SteadySegmentDetection,
+        phases: [std::ops::RangeInclusive<f64>; 2],
+    ) {
+        for (window, phase) in [&detected.segment3, &detected.segment4]
+            .into_iter()
+            .zip(phases)
+        {
+            assert!(
+                phase.contains(&window.start_sec) && phase.contains(&window.end_sec),
+                "expected window inside {phase:?}, got {window:?}"
+            );
+        }
+    }
+
+    fn short_uneven_pause_signal(first_gain: f64, noise_gain: f64) -> Vec<f64> {
+        // All three pauses last 0.12 s. The last drops only about 13 dB
+        // rather than the roughly 22 dB from full gain to noise only.
+        bench_signal(
             8.85,
             &[
-                (0.0, 2.03, 0.5),
+                (0.0, 2.03, first_gain),
                 (2.15, 4.17, 0.5),
                 (4.29, 6.50, 0.5),
                 (6.50, 6.62, 0.105),
                 (6.62, 8.85, 0.5),
             ],
-            0.06,
-        );
+            noise_gain,
+        )
+    }
+
+    #[test]
+    fn steady_segment_finds_four_phases_with_short_uneven_pauses() {
+        let samples = short_uneven_pause_signal(0.5, 0.06);
         assert_four_bench_segments(&samples, &SteadySegmentConfig::default(), [4.29, 6.62]);
+    }
+
+    #[test]
+    fn steady_segment_retains_quiet_first_phase_with_short_uneven_pauses() {
+        // Phase 1 is 14.4 dB quieter in the same short-pause geometry. The
+        // slightly higher noise makes the supported floor too high for gating.
+        let samples = short_uneven_pause_signal(0.095, 0.068);
+        let config = SteadySegmentConfig::default();
+        let detected = assert_four_bench_segments(&samples, &config, [4.29, 6.62]);
+        assert_windows_inside_phases(&detected, [4.29..=6.50, 6.62..=8.85]);
     }
 
     #[test]
@@ -924,15 +959,7 @@ mod tests {
         assert_eq!(detected.detected_segment_count, 4, "{detected:?}");
         // At the default offsets, both windows must lie entirely within
         // their respective loud phases.
-        for (window, phase) in [detected.segment3, detected.segment4]
-            .into_iter()
-            .zip([6.50..=7.65, 8.45..=9.70])
-        {
-            assert!(
-                phase.contains(&window.start_sec) && phase.contains(&window.end_sec),
-                "expected window inside {phase:?}, got {window:?}"
-            );
-        }
+        assert_windows_inside_phases(&detected, [6.50..=7.65, 8.45..=9.70]);
     }
 
     #[test]
