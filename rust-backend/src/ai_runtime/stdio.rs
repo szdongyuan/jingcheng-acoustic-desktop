@@ -79,6 +79,9 @@ impl Process {
             workers: Vec::new(),
         };
 
+        // Archive residents keep bounded excerpts and JSONL frames, but neither
+        // pipe has a lifetime byte cap across otherwise valid requests.
+        let cap_total = !resident || policy == ResponsePolicy::Legacy;
         let drain_state = Arc::clone(&process.state);
         let job = Arc::downgrade(&process.tree.job);
         let spawn_drain = |input, stream| {
@@ -90,7 +93,7 @@ impl Process {
                     _ => "ai-stdout",
                 },
                 move || {
-                    if let Err(error) = drain(input, &stream, &state) {
+                    if let Err(error) = drain(input, &stream, &state, cap_total) {
                         state.fail(error);
                         if let Some(job) = job.upgrade() {
                             windows::terminate(&job);
@@ -252,16 +255,18 @@ enum Stream {
     JsonLines(SyncSender<Vec<u8>>, ResponsePolicy),
 }
 
-fn drain(mut file: File, stream: &Stream, state: &PipeState) -> Result<(), RunError> {
+fn drain(
+    mut file: File,
+    stream: &Stream,
+    state: &PipeState,
+    cap_total: bool,
+) -> Result<(), RunError> {
     let excerpt = if matches!(stream, Stream::Stderr) {
         &state.stderr
     } else {
         &state.stdout
     };
     let mut buffer = [0u8; 8192];
-    // Archive resident stdout is bounded by frame size and the queue, not
-    // by the sum of otherwise valid replies across the entire batch.
-    let cap_total = !matches!(stream, Stream::JsonLines(_, ResponsePolicy::Archive(_)));
     let mut total = 0usize;
     let mut lines = Lines::default();
     loop {

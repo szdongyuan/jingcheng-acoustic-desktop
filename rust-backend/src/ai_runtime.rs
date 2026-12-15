@@ -904,6 +904,64 @@ for count, line in enumerate(sys.stdin, 1):
     }
 
     #[test]
+    fn develop_archive_ai_resident_stderr_outlives_legacy_stream_budget() {
+        use serde_json::json;
+        const LOGS_PER_RUN: usize = 4 * 1024 * 1024;
+        const LEGACY_STREAM_BYTES: usize = 64 * 1024 * 1024;
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("logs.py"), r#"
+import json, sys
+for count, line in enumerate(sys.stdin, 1):
+    msg = json.loads(line)
+    sys.stderr.buffer.write(b'x' * msg['request']['size'])
+    sys.stderr.buffer.flush()
+    request_id = msg['request_id']
+    reply = dict(protocol_version=1, request_id=request_id, count=count)
+    print(json.dumps(dict(message_type='result', request_id=request_id, response=reply)), flush=True)
+"#).unwrap();
+        let spec = CommandSpec {
+            entrypoint: "python.exe -I logs.py".into(),
+            package_dir: dir.path().to_owned(),
+            mode: ExecutionMode::Resident,
+            identity: "long-stderr".into(),
+        };
+        let request = json!({"protocol_version":1,"request_id":"row","size":LOGS_PER_RUN});
+        let timeout = Duration::from_secs(5);
+        let mut supervisor = Supervisor::default();
+        for archive in [true, false] {
+            for i in 0..=LEGACY_STREAM_BYTES / LOGS_PER_RUN {
+                let work = dir.path().join(format!("{archive}-{i}"));
+                fs::create_dir(&work).unwrap();
+                let response = if archive {
+                    supervisor.run_with_response_limit(
+                        &spec,
+                        &work,
+                        &request,
+                        timeout,
+                        256 * 1024,
+                        || false,
+                    )
+                } else {
+                    let outcome = supervisor.run(&spec, &work, &request, timeout, || false);
+                    assert_eq!(outcome.stderr_excerpt, "x".repeat(2_000));
+                    outcome.response.map_err(ArchiveRuntimeError::Runtime)
+                };
+                if !archive && (i + 1) * LOGS_PER_RUN > LEGACY_STREAM_BYTES {
+                    assert!(
+                        matches!(response, Err(ArchiveRuntimeError::Runtime(RunError::InvalidOutput(message))) if message.contains("超出处理范围"))
+                    );
+                } else {
+                    let reply = response.unwrap_or_else(|error| {
+                        panic!("archive={archive}, run {}: {error:?}", i + 1)
+                    });
+                    assert_eq!(reply["count"], i + 1);
+                }
+            }
+        }
+        assert!(supervisor.shutdown());
+    }
+
+    #[test]
     fn develop_archive_ai_probe_does_not_execute_entrypoint_code() {
         let dir = tempfile::tempdir().unwrap();
         fs::write(

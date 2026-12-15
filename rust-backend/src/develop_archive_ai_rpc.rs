@@ -322,7 +322,6 @@ impl ArchiveAiManager {
             return Err(invalid("批量 AI 请求参数须为对象"));
         }
         self.reap();
-        self.deferred_cleanup.reap();
         match method {
             "runs.archive_ai_picker_scope" => Ok(json!({"session":session.to_string()})),
             "runs.archive_ai_toolchains" => {
@@ -499,8 +498,10 @@ impl ArchiveAiManager {
         };
         let result = Arc::clone(&task.result);
         let output = target.clone();
+        let deferred_cleanup = Arc::clone(&self.deferred_cleanup);
         self.spawn(Arc::default(), move |control| {
             let outcome = catch_unwind(AssertUnwindSafe(|| {
+                deferred_cleanup.reap();
                 export_comparison(&job, &output, format, &control)
             }))
             .unwrap_or_else(|_| Err(("EXPORT_IO_FAILED", "对比报告导出异常退出".into())));
@@ -575,7 +576,6 @@ impl ArchiveAiManager {
             let drained = self.workers.is_empty();
             let remaining = timeout.saturating_sub(start.elapsed());
             if drained || remaining.is_zero() {
-                self.deferred_cleanup.reap();
                 return drained;
             }
             thread::sleep(remaining.min(WORKER_POLL));
@@ -683,15 +683,19 @@ fn remove_work_dir(path: &Path) -> io::Result<()> {
     }
 }
 
-// Keep deferred paths across session revocation, but never wait on an external
-// file handle during an RPC or shutdown. A reap makes just one pass.
+// Keep deferred paths across session revocation. Only workers and final
+// shutdown retry deletion, making one pass without retry sleeps.
 #[derive(Default)]
 struct DeferredCleanup(Mutex<Vec<PathBuf>>);
 
 impl DeferredCleanup {
     fn reap(&self) {
         let mut paths = std::mem::take(&mut *self.0.lock().unwrap());
-        paths.retain(|path| remove_work_dir(path).is_err());
+        paths.retain(|path| {
+            #[cfg(test)]
+            tests::at_stage(path, "deferred_cleanup");
+            remove_work_dir(path).is_err()
+        });
         if !paths.is_empty() {
             self.0.lock().unwrap().append(&mut paths);
         }
@@ -742,6 +746,7 @@ impl Drop for OwnedSupervisor {
 
 fn batch_worker(job: &ArchiveAiJob, control: &Control, deferred: &DeferredCleanup) {
     let outcome = catch_unwind(AssertUnwindSafe(|| {
+        deferred.reap();
         run_archive_batch(job, control, deferred)
     }))
     .unwrap_or_else(|_| Err(worker_error("批量 AI 推理异常退出")));
@@ -1718,9 +1723,51 @@ else:
             }
             drop(lock);
             if cancel {
+                let dispatcher = thread::current().id();
+                let (entered, reaping) = mpsc::channel();
+                let (release, resume) = mpsc::channel();
+                let resume = Mutex::new(resume);
+                install_hook(&root, "deferred_cleanup", move || {
+                    let current = thread::current().id();
+                    entered.send(current).unwrap();
+                    if current != dispatcher {
+                        let _ = resume.lock().unwrap().recv_timeout(Duration::from_secs(5));
+                    }
+                });
+
                 assert_eq!(
                     f.call(&mut m, "status", json!({})).unwrap()["phase"],
                     "idle"
+                );
+                assert!(root.exists(), "status performed deferred deletion");
+                assert!(m.try_shutdown(Duration::ZERO));
+                assert!(root.exists(), "try_shutdown performed deferred deletion");
+
+                let next = f.start(&mut m, 10..=10);
+                assert_ne!(
+                    reaping.recv_timeout(Duration::from_secs(3)).unwrap(),
+                    dispatcher
+                );
+                let began = Instant::now();
+                assert_eq!(
+                    f.call(&mut m, "status", json!({"job_id":next})).unwrap()["phase"],
+                    "running"
+                );
+                assert_eq!(
+                    f.call(&mut m, "cancel", json!({"job_id":next})).unwrap()["phase"],
+                    "cancelling"
+                );
+                assert!(!m.try_shutdown(Duration::from_millis(25)));
+                assert!(
+                    began.elapsed() < Duration::from_secs(2),
+                    "deferred deletion stalled the dispatcher"
+                );
+                assert!(root.exists(), "cleanup should still be blocked");
+                release.send(()).unwrap();
+                assert!(m.try_shutdown(Duration::from_secs(2)));
+                assert_eq!(
+                    f.finish(&mut m, "status", json!({"job_id":next}))["phase"],
+                    "cancelled"
                 );
             } else {
                 m.shutdown();
