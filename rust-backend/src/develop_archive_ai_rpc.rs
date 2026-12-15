@@ -25,6 +25,7 @@ type RpcResult<T> = Result<T, RpcError>;
 const MAX_RESPONSE_BYTES: usize = 256 * 1024;
 const MAX_PAGE_BYTES: usize = 4 * 1024 * 1024;
 const WORKER_POLL: Duration = Duration::from_millis(10);
+const WORKDIR_CLEANUP_RETRY: Duration = Duration::from_millis(100);
 const CANCELLED: &str = "ARCHIVE_AI_CANCELLED";
 
 pub(crate) fn authorize_archive_ai(role: Option<&str>) -> RpcResult<()> {
@@ -300,6 +301,7 @@ struct ExportTask {
 pub(crate) struct ArchiveAiManager {
     session_epoch: Arc<Mutex<u64>>,
     workers: Vec<Worker>,
+    deferred_cleanup: Arc<DeferredCleanup>,
     job: Option<Arc<ArchiveAiJob>>,
     export: Option<(ExportTask, PathBuf, ExportFormat)>,
 }
@@ -320,6 +322,7 @@ impl ArchiveAiManager {
             return Err(invalid("批量 AI 请求参数须为对象"));
         }
         self.reap();
+        self.deferred_cleanup.reap();
         match method {
             "runs.archive_ai_picker_scope" => Ok(json!({"session":session.to_string()})),
             "runs.archive_ai_toolchains" => {
@@ -450,8 +453,9 @@ impl ArchiveAiManager {
             "toolchain_id":job.tool.id,"toolchain_name":job.tool.name,"channel_mode":mode,"explicit_channel":explicit,
             "effective_threshold_override":threshold_override,"default_threshold":job.tool.default_threshold});
         let worker_job = Arc::clone(&job);
+        let deferred_cleanup = Arc::clone(&self.deferred_cleanup);
         self.spawn(Arc::clone(&job.stop), move |control| {
-            batch_worker(&worker_job, &control)
+            batch_worker(&worker_job, &control, &deferred_cleanup)
         })?;
         self.job = Some(job);
         Ok(ack)
@@ -568,12 +572,11 @@ impl ArchiveAiManager {
         let start = Instant::now();
         loop {
             self.reap();
-            if self.workers.is_empty() {
-                return true;
-            }
+            let drained = self.workers.is_empty();
             let remaining = timeout.saturating_sub(start.elapsed());
-            if remaining.is_zero() {
-                return false;
+            if drained || remaining.is_zero() {
+                self.deferred_cleanup.reap();
+                return drained;
             }
             thread::sleep(remaining.min(WORKER_POLL));
         }
@@ -591,6 +594,7 @@ impl ArchiveAiManager {
         for worker in self.workers.drain(..) {
             let _ = worker.thread.join();
         }
+        self.deferred_cleanup.reap();
     }
 }
 
@@ -618,12 +622,7 @@ fn results(job: &ArchiveAiJob, params: &Value) -> RpcResult<Value> {
         None => |_| true,
         Some(value) => match value.as_str() {
             Some("all") => |_| true,
-            Some("diff") => |kind| {
-                matches!(
-                    kind,
-                    DiffKind::OkToNg | DiffKind::NgToOk | DiffKind::UnjudgedToDecided
-                )
-            },
+            Some("diff") => |kind| matches!(kind, DiffKind::OkToNg | DiffKind::NgToOk),
             Some("ok_to_ng") => |kind| kind == DiffKind::OkToNg,
             Some("ng_to_ok") => |kind| kind == DiffKind::NgToOk,
             Some("error") => |kind| {
@@ -684,14 +683,44 @@ fn remove_work_dir(path: &Path) -> io::Result<()> {
     }
 }
 
-struct WorkDir(PathBuf);
-impl Drop for WorkDir {
+// Keep deferred paths across session revocation, but never wait on an external
+// file handle during an RPC or shutdown. A reap makes just one pass.
+#[derive(Default)]
+struct DeferredCleanup(Mutex<Vec<PathBuf>>);
+
+impl DeferredCleanup {
+    fn reap(&self) {
+        let mut paths = std::mem::take(&mut *self.0.lock().unwrap());
+        paths.retain(|path| remove_work_dir(path).is_err());
+        if !paths.is_empty() {
+            self.0.lock().unwrap().append(&mut paths);
+        }
+    }
+}
+
+struct WorkDir<'a> {
+    path: PathBuf,
+    deferred: &'a DeferredCleanup,
+}
+
+impl Drop for WorkDir<'_> {
     fn drop(&mut self) {
-        if let Err(error) = remove_work_dir(&self.0) {
-            eprintln!("批量 AI 工作目录仍在释放 ({}): {error}", self.0.display());
-            while remove_work_dir(&self.0).is_err() {
-                thread::sleep(WORKER_POLL);
+        let start = Instant::now();
+        while let Err(error) = remove_work_dir(&self.path) {
+            let remaining = WORKDIR_CLEANUP_RETRY.saturating_sub(start.elapsed());
+            if remaining.is_zero() {
+                eprintln!(
+                    "批量 AI 工作目录已延迟清理 ({}): {error}",
+                    self.path.display()
+                );
+                self.deferred
+                    .0
+                    .lock()
+                    .unwrap()
+                    .push(std::mem::take(&mut self.path));
+                return;
             }
+            thread::sleep(remaining.min(WORKER_POLL));
         }
     }
 }
@@ -711,10 +740,13 @@ impl Drop for OwnedSupervisor {
     }
 }
 
-fn batch_worker(job: &ArchiveAiJob, control: &Control) {
-    let outcome = catch_unwind(AssertUnwindSafe(|| run_archive_batch(job, control)))
-        .unwrap_or_else(|_| Err(worker_error("批量 AI 推理异常退出")));
-    // The supervisor and workspace have been dropped on all paths, including unwind.
+fn batch_worker(job: &ArchiveAiJob, control: &Control, deferred: &DeferredCleanup) {
+    let outcome = catch_unwind(AssertUnwindSafe(|| {
+        run_archive_batch(job, control, deferred)
+    }))
+    .unwrap_or_else(|_| Err(worker_error("批量 AI 推理异常退出")));
+    // The supervisor has drained and the workspace is removed or queued for cleanup,
+    // including on unwind.
     control.publish(|| {
         let mut state = job.state.lock().unwrap();
         state.phase = match outcome {
@@ -743,7 +775,11 @@ fn batch_worker(job: &ArchiveAiJob, control: &Control) {
     });
 }
 
-fn run_archive_batch(job: &ArchiveAiJob, control: &Control) -> RpcResult<()> {
+fn run_archive_batch(
+    job: &ArchiveAiJob,
+    control: &Control,
+    deferred: &DeferredCleanup,
+) -> RpcResult<()> {
     if control.cancelled() {
         return Ok(());
     }
@@ -751,14 +787,15 @@ fn run_archive_batch(job: &ArchiveAiJob, control: &Control) -> RpcResult<()> {
     let path = std::env::temp_dir().join(format!("jc_archive_ai_{}", job.id));
     fs::create_dir(&path)
         .map_err(|error| worker_error(format!("无法创建批量 AI 工作目录：{error}")))?;
-    let root = WorkDir(path);
+    let root = WorkDir { path, deferred };
     let package = Path::new(
         tool["package_dir"]
             .as_str()
             .expect("frozen package directory"),
     );
     let sources =
-        match ProgramSources::collect(package, &root.0.join("program"), &|| control.cancelled()) {
+        match ProgramSources::collect(package, &root.path.join("program"), &|| control.cancelled())
+        {
             Ok(sources) => sources,
             Err(_) if control.cancelled() => return Ok(()),
             Err(error) => return Err(startup_error(format!("无法打开 AI 工具链目录：{error}"))),
@@ -841,7 +878,7 @@ fn run_archive_batch(job: &ArchiveAiJob, control: &Control) -> RpcResult<()> {
             };
             row.used_channel_display
                 .clone_from(&plan.used_channel_display);
-            let dir = root.0.join(format!("row-{}", row.sequence));
+            let dir = root.path.join(format!("row-{}", row.sequence));
             fs::create_dir(&dir)
                 .map_err(|error| RowError::Failed(format!("无法创建试样目录：{error}")))?;
             let dir = work.insert(dir);
@@ -903,7 +940,10 @@ fn run_archive_batch(job: &ArchiveAiJob, control: &Control) -> RpcResult<()> {
         if let Some(work) = work {
             if remove_work_dir(&work).is_err() {
                 supervisor.drain();
-                drop(WorkDir(work));
+                drop(WorkDir {
+                    path: work,
+                    deferred,
+                });
             }
         }
     }
@@ -1395,6 +1435,11 @@ def reply(req):
         assert 'decision_threshold' not in req['params']
     if n == 4:
         time.sleep(10)
+    if n == 9:
+        ready = pathlib.Path(s['audio_path']).with_name('ready')
+        ready.touch()
+        while not ready.with_name('continue').exists():
+            time.sleep(0.01)
     result = dict(protocol_version=1, request_id=req['request_id'], ai_result=dict(
         score=0.48 if n == 2 else 0.74, ai_label='NG', extra=dict(decision_threshold=0.8 if n in (2, 8) else 0.6)))
     if n == 3:
@@ -1584,6 +1629,142 @@ else:
         let p = f.call(&mut m, "results", json!({"job_id":job})).unwrap();
         assert_eq!(p["items"][0]["status"], "ok");
         assert_eq!(p["items"][2]["status"], "cancelled");
+    }
+
+    #[test]
+    fn diff_results_include_only_judgment_flips() {
+        let f = Fixture::new("resident_process");
+        for (n, judgment) in [(1, "FAIL"), (2, "PASS"), (7, "FAIL")] {
+            f.seed(n, judgment, 3);
+        }
+        Connection::open(&f.runs).unwrap().execute(
+            "UPDATE run SET judgment=NULL, judgment_source='NONE', manual_judgment_revision=NULL, judged_at=NULL WHERE run_id=?1",
+            [run_id(7)],
+        ).unwrap();
+        let mut m = ArchiveAiManager::default();
+        let mut p = request(1..=1);
+        p["run_ids"] = json!([run_id(1), run_id(2), run_id(7)]);
+        let job = f.call(&mut m, "start", p).unwrap()["job_id"].clone();
+        let status = f.finish(&mut m, "status", json!({"job_id":job}));
+        let all = f
+            .call(&mut m, "results", json!({"job_id":job,"filter":"all"}))
+            .unwrap();
+        assert_eq!(all["filtered_total"], 3);
+        assert_eq!(all["items"][2]["diff_kind"], "unjudged_to_decided");
+        let diff = f
+            .call(&mut m, "results", json!({"job_id":job,"filter":"diff"}))
+            .unwrap();
+        let flips =
+            status["ok_to_ng_count"].as_u64().unwrap() + status["ng_to_ok_count"].as_u64().unwrap();
+        assert_eq!(diff["filtered_total"], flips);
+        let items = diff["items"].as_array().unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0]["diff_kind"], "ng_to_ok");
+        assert_eq!(items[1]["diff_kind"], "ok_to_ng");
+    }
+
+    #[test]
+    fn persistent_specimen_lock_does_not_block_settlement_or_shutdown() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+
+        let f = Fixture::new("resident_process");
+        f.seed(9, "FAIL", 3);
+        f.update(
+            "UPDATE ai_toolchain_table SET default_timeout_ms=?1",
+            "10000",
+        );
+        let mut m = ArchiveAiManager::default();
+        for cancel in [true, false] {
+            let job = f.start(&mut m, 9..=9);
+            let root =
+                std::env::temp_dir().join(format!("jc_archive_ai_{}", job.as_str().unwrap()));
+            let row = root.join("row-1");
+            // The external handle is acquired once the child has read the WAV.
+            // Declare it after the manager so a failed assertion releases it before Drop.
+            let lock = wait_for(|| {
+                row.join("ready").exists().then(|| {
+                    fs::OpenOptions::new()
+                        .read(true)
+                        .share_mode(FILE_SHARE_READ)
+                        .open(row.join("specimen.wav"))
+                        .unwrap()
+                })
+            });
+            let began = Instant::now();
+            if cancel {
+                assert_eq!(
+                    f.call(&mut m, "cancel", json!({"job_id":job})).unwrap()["phase"],
+                    "cancelling"
+                );
+                assert!(
+                    m.try_shutdown(Duration::from_secs(2)),
+                    "external lock prevented cancellation drain"
+                );
+            } else {
+                fs::write(row.join("continue"), []).unwrap();
+            }
+            let status = f.finish(&mut m, "status", json!({"job_id":job}));
+            assert!(began.elapsed() < Duration::from_secs(3));
+            assert_eq!(
+                status["phase"],
+                if cancel { "cancelled" } else { "completed" }
+            );
+            assert!(m.try_shutdown(Duration::from_secs(1)));
+            assert!(row.join("specimen.wav").exists());
+            if cancel {
+                m.shutdown(); // even explicit shutdown must not wait for the external handle
+                assert!(root.exists());
+            }
+            drop(lock);
+            if cancel {
+                assert_eq!(
+                    f.call(&mut m, "status", json!({})).unwrap()["phase"],
+                    "idle"
+                );
+            } else {
+                m.shutdown();
+            }
+            assert!(
+                !root.exists(),
+                "deferred cleanup did not remove {}",
+                root.display()
+            );
+        }
+    }
+
+    #[test]
+    fn preflight_rejects_an_os_unlaunchable_pe_even_if_all_rows_skip() {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::GetBinaryTypeW;
+
+        let f = Fixture::new("oneshot_process");
+        f.seed(1, "FAIL", 0);
+        let mut image = fs::read(std::env::var_os("ComSpec").unwrap()).unwrap();
+        let pe = u32::from_le_bytes(image[0x3c..0x40].try_into().unwrap()) as usize;
+        assert_eq!(&image[pe..pe + 4], b"PE\0\0");
+        // PE32 and PE32+ both place Subsystem 68 bytes into the optional header.
+        let subsystem = pe + 24 + 68;
+        image[subsystem..subsystem + 2].copy_from_slice(&u16::MAX.to_le_bytes());
+        let bad = f.package.join("bad-subsystem.exe");
+        fs::write(&bad, image).unwrap();
+        let wide = bad.as_os_str().encode_wide().chain([0]).collect::<Vec<_>>();
+        let mut binary_type = 0;
+        assert_ne!(
+            unsafe { GetBinaryTypeW(wide.as_ptr(), &mut binary_type) },
+            0
+        );
+        assert!(matches!(binary_type, 0 | 6)); // the previous preflight would accept it
+        f.update(
+            "UPDATE ai_toolchain_table SET entrypoint=?1",
+            r".\bad-subsystem.exe",
+        );
+        let mut m = ArchiveAiManager::default();
+        let job = f.start(&mut m, 1..=1);
+        let status = f.finish(&mut m, "status", json!({"job_id":job}));
+        assert_eq!(status["phase"], "failed", "{status}");
+        assert_eq!(status["fatal_error"]["code"], "ARCHIVE_AI_STARTUP_FAILED");
+        assert_eq!(status["completed_runs"], 0);
     }
 
     #[test]

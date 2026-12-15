@@ -18,7 +18,6 @@ use windows_sys::Win32::{
         LocalFree, SetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT, WAIT_OBJECT_0, WAIT_TIMEOUT,
     },
     Security::SECURITY_ATTRIBUTES,
-    Storage::FileSystem::GetBinaryTypeW,
     System::{
         JobObjects::{
             CreateJobObjectW, IsProcessInJob, JobObjectBasicAccountingInformation,
@@ -42,9 +41,7 @@ use windows_sys::Win32::{
 
 const MAX_COMMAND_UNITS: usize = 32_767;
 const STOP_EXIT_CODE: u32 = 1;
-// GetBinaryTypeW results from WinBase.h.
-const SCS_32BIT_BINARY: u32 = 0;
-const SCS_64BIT_BINARY: u32 = 6;
+const PREFLIGHT_REAP_MS: u32 = 1_000;
 
 pub(super) struct ChildTree {
     pub(super) job: Arc<OwnedHandle>,
@@ -98,24 +95,35 @@ pub(super) struct Launched {
 }
 
 pub(super) fn preflight(cwd: &Path, entrypoint: &str) -> io::Result<()> {
-    let argv = resolve_entrypoint(cwd, entrypoint)?;
-    command_line(&argv)?;
-    wide_z(cwd.as_os_str())?;
-    let application = wide_z(&argv[0])?;
-    // GetBinaryTypeW can report DOS binary for an arbitrary .exe file;
-    // require a Windows image without executing it, even when every row skips.
-    let mut binary_type = 0;
-    checked(unsafe { GetBinaryTypeW(application.as_ptr(), &mut binary_type) })?;
-    if !matches!(binary_type, SCS_32BIT_BINARY | SCS_64BIT_BINARY) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "AI 入口不是 Windows 可执行程序",
-        ));
+    let (probe, _) = create_suspended(cwd, entrypoint, &[])?;
+    // Do not resume the primary thread. Close the job as a backstop to explicit
+    // termination, then give Windows a bounded period to release the image.
+    let ChildTree { job, process } = probe.tree;
+    terminate(&job);
+    drop(job);
+    match unsafe { WaitForSingleObject(process.as_raw_handle(), PREFLIGHT_REAP_MS) } {
+        WAIT_OBJECT_0 => Ok(()),
+        WAIT_TIMEOUT => Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "AI 启动预检进程关闭尚未确认",
+        )),
+        _ => Err(io::Error::last_os_error()),
     }
-    Ok(())
 }
 
 pub(super) fn launch(cwd: &Path, entrypoint: &str, args: &[OsString]) -> io::Result<Launched> {
+    let (child, thread) = create_suspended(cwd, entrypoint, args)?;
+    if unsafe { ResumeThread(thread.as_raw_handle()) } != 1 {
+        return Err(io::Error::other("无法恢复 AI 进程的主线程"));
+    }
+    Ok(child)
+}
+
+fn create_suspended(
+    cwd: &Path,
+    entrypoint: &str,
+    args: &[OsString],
+) -> io::Result<(Launched, OwnedHandle)> {
     let mut argv = resolve_entrypoint(cwd, entrypoint)?;
     argv.extend_from_slice(args);
     let mut command = command_line(&argv)?;
@@ -191,18 +199,18 @@ pub(super) fn launch(cwd: &Path, entrypoint: &str, args: &[OsString]) -> io::Res
         };
         return Err(io::Error::other("Windows 未确认 AI 进程的 Job Object 归属"));
     }
-    if unsafe { ResumeThread(thread.as_raw_handle()) } != 1 {
-        return Err(io::Error::other("无法恢复 AI 进程的主线程"));
-    }
-    Ok(Launched {
-        tree: ChildTree {
-            job: Arc::new(job),
-            process,
+    Ok((
+        Launched {
+            tree: ChildTree {
+                job: Arc::new(job),
+                process,
+            },
+            stdin,
+            stdout,
+            stderr,
         },
-        stdin,
-        stdout,
-        stderr,
-    })
+        thread,
+    ))
 }
 
 fn checked(result: i32) -> io::Result<()> {

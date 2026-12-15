@@ -1,7 +1,7 @@
 //! Drain child pipes outside the supervisor thread. In particular, a plugin
 //! that never reads stdin cannot block the deadline or prevent tree teardown.
 
-use super::{windows, RunError, POLL_INTERVAL};
+use super::{windows, ResponsePolicy, RunError, POLL_INTERVAL};
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::windows::io::AsRawHandle;
@@ -61,7 +61,7 @@ impl Process {
     pub(super) fn new(
         child: windows::Launched,
         resident: bool,
-        max_response_bytes: usize,
+        policy: ResponsePolicy,
     ) -> Result<Self, (Self, RunError)> {
         let windows::Launched {
             tree,
@@ -103,7 +103,7 @@ impl Process {
         // spawn fails, Process::drop still terminates the contained child.
         let setup = (|| {
             let kind = if resident {
-                Stream::JsonLines(output, max_response_bytes)
+                Stream::JsonLines(output, policy)
             } else {
                 Stream::Stdout
             };
@@ -249,7 +249,7 @@ fn spawn(name: &str, callback: impl FnOnce() + Send + 'static) -> Result<JoinHan
 enum Stream {
     Stdout,
     Stderr,
-    JsonLines(SyncSender<Vec<u8>>, usize),
+    JsonLines(SyncSender<Vec<u8>>, ResponsePolicy),
 }
 
 fn drain(mut file: File, stream: &Stream, state: &PipeState) -> Result<(), RunError> {
@@ -259,6 +259,9 @@ fn drain(mut file: File, stream: &Stream, state: &PipeState) -> Result<(), RunEr
         &state.stdout
     };
     let mut buffer = [0u8; 8192];
+    // Archive resident stdout is bounded by frame size and the queue, not
+    // by the sum of otherwise valid replies across the entire batch.
+    let cap_total = !matches!(stream, Stream::JsonLines(_, ResponsePolicy::Archive(_)));
     let mut total = 0usize;
     let mut lines = Lines::default();
     loop {
@@ -273,18 +276,20 @@ fn drain(mut file: File, stream: &Stream, state: &PipeState) -> Result<(), RunEr
                 )))
             }
         };
-        total += count;
         let bytes = &buffer[..count];
         excerpt
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .append(bytes);
-        if total > MAX_STREAM_BYTES {
-            return Err(RunError::InvalidOutput("AI 子进程输出超出处理范围".into()));
+        if cap_total {
+            total += count;
+            if total > MAX_STREAM_BYTES {
+                return Err(RunError::InvalidOutput("AI 子进程输出超出处理范围".into()));
+            }
         }
-        if let Stream::JsonLines(sender, max_response_bytes) = stream {
+        if let Stream::JsonLines(sender, policy) = stream {
             state.decoding_line.store(true, Ordering::Release);
-            lines.push(bytes, *max_response_bytes, |line| {
+            lines.push(bytes, policy.max_bytes(), |line| {
                 sender
                     .try_send(line)
                     .map_err(|_| RunError::Protocol("驻留 AI 返回了多余的消息".into()))

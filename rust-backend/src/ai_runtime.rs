@@ -103,16 +103,31 @@ pub(crate) struct RunOutcome {
 
 const MAX_RESIDENT_TOOLCHAINS: usize = 6;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ResponsePolicy {
+    Legacy,
+    Archive(usize),
+}
+
+impl ResponsePolicy {
+    fn max_bytes(self) -> usize {
+        match self {
+            Self::Legacy => MAX_JSON_BYTES,
+            Self::Archive(max_bytes) => max_bytes,
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Supervisor {
-    residents: Vec<(CommandSpec, usize, Process)>,
+    residents: Vec<(CommandSpec, ResponsePolicy, Process)>,
     closing: Vec<Process>,
 }
 
 impl Supervisor {
     pub(crate) fn has_resident(&self, spec: &CommandSpec) -> bool {
-        self.residents.iter().any(|(existing, limit, process)| {
-            existing == spec && *limit == MAX_JSON_BYTES && idle_ready(process)
+        self.residents.iter().any(|(existing, policy, process)| {
+            existing == spec && *policy == ResponsePolicy::Legacy && idle_ready(process)
         })
     }
 
@@ -169,7 +184,7 @@ impl Supervisor {
             work_dir,
             request,
             &deadline,
-            max_response_bytes,
+            ResponsePolicy::Archive(max_response_bytes),
             &mut Observation::default(),
         );
         if matches!(
@@ -214,11 +229,18 @@ impl Supervisor {
         deadline: &Deadline<'_>,
         observed: &mut Observation,
     ) -> Result<Value, RunError> {
-        self.execute_limited(spec, work_dir, request, deadline, MAX_JSON_BYTES, observed)
-            .map_err(|error| match error {
-                ArchiveRuntimeError::Runtime(error) => error,
-                ArchiveRuntimeError::LaunchFailed(message) => RunError::Process(message),
-            })
+        self.execute_limited(
+            spec,
+            work_dir,
+            request,
+            deadline,
+            ResponsePolicy::Legacy,
+            observed,
+        )
+        .map_err(|error| match error {
+            ArchiveRuntimeError::Runtime(error) => error,
+            ArchiveRuntimeError::LaunchFailed(message) => RunError::Process(message),
+        })
     }
 
     fn execute_limited(
@@ -227,7 +249,7 @@ impl Supervisor {
         work_dir: &Path,
         request: &Value,
         deadline: &Deadline<'_>,
-        max_response_bytes: usize,
+        policy: ResponsePolicy,
         observed: &mut Observation,
     ) -> Result<Value, ArchiveRuntimeError> {
         deadline.check()?;
@@ -256,8 +278,8 @@ impl Supervisor {
             .position(|(previous, _, _)| previous == spec)
             .map(|index| self.residents.remove(index));
         let reused = match existing {
-            Some((_, limit, process))
-                if resident && limit == max_response_bytes && idle_ready(&process) =>
+            Some((_, previous_policy, process))
+                if resident && previous_policy == policy && idle_ready(&process) =>
             {
                 process.clear_excerpts();
                 Some(process)
@@ -289,7 +311,7 @@ impl Supervisor {
                         ArchiveRuntimeError::LaunchFailed(format!("无法启动 AI 工具链：{error}"))
                     },
                 )?;
-                match Process::new(child, resident, max_response_bytes) {
+                match Process::new(child, resident, policy) {
                     Ok(process) => process,
                     Err((process, error)) => {
                         let message = if self.close(process).0 {
@@ -316,8 +338,7 @@ impl Supervisor {
                         let (_, _, oldest) = self.residents.remove(0);
                         let _ = self.close(oldest);
                     }
-                    self.residents
-                        .push((spec.clone(), max_response_bytes, process));
+                    self.residents.push((spec.clone(), policy, process));
                     return response.map_err(Into::into);
                 }
                 let (closed, failure, stdout, stderr) = self.close(process);
@@ -357,7 +378,7 @@ impl Supervisor {
                 if (deadline.cancelled)() {
                     return Err(RunError::Cancelled.into());
                 }
-                read_response(&files.response, request_id, max_response_bytes).map_err(Into::into)
+                read_response(&files.response, request_id, policy.max_bytes()).map_err(Into::into)
             }
         }
     }
@@ -794,6 +815,110 @@ for line in sys.stdin:
             }
         }
         assert!(supervisor.shutdown());
+    }
+
+    #[test]
+    fn develop_archive_ai_resident_frames_outlive_legacy_stream_budget() {
+        use serde_json::json;
+        const LEGACY_STREAM_BYTES: usize = 64 * 1024 * 1024;
+        const ARCHIVE_FRAME_BYTES: usize = 256 * 1024;
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("frames.py"), r#"
+import json, sys
+for count, line in enumerate(sys.stdin, 1):
+    msg = json.loads(line)
+    request_id = msg['request_id']
+    payload = 'x' * msg['request']['size']
+    reply = dict(protocol_version=1, request_id=request_id, count=count, payload=payload)
+    print(json.dumps(dict(message_type='result', request_id=request_id, response=reply)), flush=True)
+"#).unwrap();
+        let spec = CommandSpec {
+            entrypoint: "python.exe -I frames.py".into(),
+            package_dir: dir.path().to_owned(),
+            mode: ExecutionMode::Resident,
+            identity: "long-stream".into(),
+        };
+        let work = |group: &str, i: usize| {
+            let dir = dir.path().join(format!("{group}-{i}"));
+            fs::create_dir(&dir).unwrap();
+            dir
+        };
+        let request = |size| json!({"protocol_version":1,"request_id":"row","size":size});
+        let timeout = Duration::from_secs(5);
+        let mut supervisor = Supervisor::default();
+        let archive_payload = 255 * 1024;
+        for i in 0..=LEGACY_STREAM_BYTES / archive_payload {
+            let response = supervisor
+                .run_with_response_limit(
+                    &spec,
+                    &work("archive", i),
+                    &request(archive_payload),
+                    timeout,
+                    ARCHIVE_FRAME_BYTES,
+                    || false,
+                )
+                .unwrap_or_else(|error| panic!("valid frame {}: {error:?}", i + 1));
+            assert_eq!(response["count"], i + 1);
+            assert_eq!(response["payload"].as_str().unwrap().len(), archive_payload);
+        }
+        assert!(
+            matches!(supervisor.run_with_response_limit(&spec, &work("oversized", 0),
+            &request(ARCHIVE_FRAME_BYTES), timeout, ARCHIVE_FRAME_BYTES, || false),
+            Err(ArchiveRuntimeError::Runtime(RunError::InvalidOutput(message))) if message.contains("JSONL"))
+        );
+
+        // An archive resident with the same frame limit must not be reused by legacy run().
+        assert_eq!(
+            supervisor
+                .run_with_response_limit(
+                    &spec,
+                    &work("archive-legacy-size", 0),
+                    &request(1),
+                    timeout,
+                    MAX_JSON_BYTES,
+                    || false
+                )
+                .unwrap()["count"],
+            1
+        );
+        let legacy_payload = 1000 * 1024;
+        for i in 0..=LEGACY_STREAM_BYTES / legacy_payload {
+            let response = supervisor
+                .run(
+                    &spec,
+                    &work("legacy", i),
+                    &request(legacy_payload),
+                    timeout,
+                    || false,
+                )
+                .response;
+            if (i + 1) * legacy_payload > LEGACY_STREAM_BYTES {
+                assert!(
+                    matches!(response, Err(RunError::InvalidOutput(message)) if message.contains("超出处理范围"))
+                );
+            } else {
+                assert_eq!(response.unwrap()["count"], i + 1);
+            }
+        }
+        assert!(supervisor.shutdown());
+    }
+
+    #[test]
+    fn develop_archive_ai_probe_does_not_execute_entrypoint_code() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("probe.py"),
+            "from pathlib import Path\nPath('probe-ran').touch()\n",
+        )
+        .unwrap();
+        let spec = CommandSpec {
+            entrypoint: "python.exe -I probe.py".into(),
+            package_dir: dir.path().to_owned(),
+            mode: ExecutionMode::Oneshot,
+            identity: "probe".into(),
+        };
+        Supervisor::preflight_command(&spec).unwrap();
+        assert!(!dir.path().join("probe-ran").exists());
     }
 
     #[test]
