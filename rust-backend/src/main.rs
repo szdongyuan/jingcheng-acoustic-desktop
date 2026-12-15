@@ -30,6 +30,8 @@ mod develop_excel_export;
 #[cfg(windows)]
 mod develop_run_data_export;
 #[cfg(windows)]
+mod develop_archive_ai;
+#[cfg(windows)]
 mod develop_run_delete;
 #[cfg(all(windows, feature = "production-audio"))]
 mod develop_import_audio;
