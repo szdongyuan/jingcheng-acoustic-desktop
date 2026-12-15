@@ -601,6 +601,7 @@ function App() {
             dataExportSupported={status.capabilities?.develop_run_data_export === true}
             deleteSupported={status.capabilities?.develop_run_delete === true}
             selectIdsSupported={status.capabilities?.develop_archive_select_ids === true}
+            aiInferSupported={status.capabilities?.develop_archive_ai_inference === true} canAiInfer={maintenanceRole}
             faultTypesSupported={status.capabilities?.develop_archive_fault_types === true}
             importSupported={status.capabilities?.develop_offline_import === true}
             importPreviewSupported={status.capabilities?.develop_import_preview === true}
