@@ -33,6 +33,7 @@ let handlingExit = false;
 let choosingSourceFile = false;
 let choosingReportTarget = false;
 let exportingRunAudio = false;
+let archiveAiExporting = false;
 
 type SourceFilePicker = {
   authorize: string;
@@ -473,6 +474,7 @@ function installIpc(): void {
   ipcMain.handle("backend:archive-ai-infer", async (event, method: unknown, params: unknown) => {
     let rpcAttempted = false;
     let exportRunning = false;
+    let ownsExportLock = false;
     try {
       const owner = mainWindow;
       if (!owner || !trustedSender(event) || typeof method !== "string" || !archiveAiInferMethods.has(method)) {
@@ -485,10 +487,14 @@ function installIpc(): void {
         return { ok: true, value: await activeBackend.invoke(method, params) };
       }
 
+      if (archiveAiExporting) throw new BackendError("ARCHIVE_AI_BUSY", "已有导出任务正在进行，请等待完成");
       const format = method === "runs.archive_ai_export_csv" ? "csv" : "xlsx";
       const jobId = (params as { job_id?: unknown } | null | undefined)?.job_id;
       if (typeof jobId !== "string" || !jobId) throw new BackendError("INVALID_REQUEST", "批量 AI 推理任务编号无效");
       if (choosingSourceFile) throw new BackendError("BACKEND_BUSY", "正在选择文件或目录");
+      // Keep Rust's single export status slot reserved until this request observes the result.
+      archiveAiExporting = true;
+      ownsExportLock = true;
       const sessionChangedMessage = "导出会话已变化，请重新选择保存路径";
       const ensureSender = () => {
         if (owner !== mainWindow || activeBackend !== backend || !trustedSender(event)) {
@@ -562,6 +568,8 @@ function installIpc(): void {
         message: error instanceof Error ? error.message : "AI 批量推理请求失败",
         requestMayHaveBeenSent: exportRunning || (rpcAttempted && (!(error instanceof BackendError) || error.requestMayHaveBeenSent)),
       } };
+    } finally {
+      if (ownsExportLock) archiveAiExporting = false;
     }
   });
   ipcMain.handle("backend:invoke", async (event, method: unknown, params: unknown, settlementToken: unknown) => {

@@ -178,7 +178,9 @@ test("archive AI export locks a pending Save Dialog and treats cancellation as s
   } });
   const pending = main.request(rpc("export_csv"), { job_id: "job" });
   await Promise.race([opened.promise, pending]);
-  assert.equal((await main.request(rpc("export_xlsx"), { job_id: "job" })).error.code, "BACKEND_BUSY");
+  assert.equal((await main.dispatch("backend:invoke", main.event, "config.golden_pick_source", {})).error.code, "BACKEND_BUSY");
+  assert.deepEqual(await main.request(rpc("export_xlsx"), { job_id: "job" }),
+    errorReply("ARCHIVE_AI_BUSY", "已有导出任务正在进行，请等待完成"));
   selection.resolve({ canceled: true });
   assert.deepEqual(await pending, success({ canceled: true }));
   assert.deepEqual(main.calls, [[rpc("picker_scope"), {}], ["dialog"]]);
@@ -244,6 +246,49 @@ test("archive AI exports CSV and XLSX to the native target and polls every 100 m
       [rpc("export_status"), { export_id: "export" }], ["wait", 100], [rpc("export_status"), { export_id: "export" }],
     ]);
   }
+});
+
+test("archive AI export rejects overlapping exports while polling and unlocks on completion", async () => {
+  const polling = Promise.withResolvers();
+  const finish = Promise.withResolvers();
+  const targetA = path.resolve("first.csv");
+  const targetB = path.resolve("next.xlsx");
+  let dialogs = 0;
+  let pollsA = 0;
+  let active;
+  const main = await loadMain({ async invoke(method, params) {
+    if (method === rpc("picker_scope")) return { session: "1" };
+    if (method === rpc("export_start")) {
+      active = { id: params.job_id, target: params.target_path };
+      return { export_id: active.id, phase: "running" };
+    }
+    assert.equal(method, rpc("export_status"));
+    if (params.export_id === "job-a") {
+      if (++pollsA === 1) return { phase: "running" };
+      polling.resolve();
+      await finish.promise;
+    }
+    if (active.id !== params.export_id) throw new BackendError("ARCHIVE_AI_NOT_FOUND", "导出任务不存在");
+    return { phase: "completed", target_path: active.target };
+  }, save: () => ({ canceled: false, filePath: ++dialogs === 1 ? targetA : targetB }) });
+
+  const first = main.request(rpc("export_csv"), { job_id: "job-a" });
+  try {
+    await Promise.race([polling.promise, first]);
+    assert.equal(pollsA, 2);
+    const callsWhilePolling = main.calls.slice();
+    for (const method of [rpc("export_xlsx"), rpc("export_csv")]) {
+      assert.deepEqual(await main.request(method, { job_id: "job-b" }),
+        errorReply("ARCHIVE_AI_BUSY", "已有导出任务正在进行，请等待完成"));
+    }
+    assert.deepEqual(main.calls, callsWhilePolling, "overlapping exports must not open dialogs or send RPCs");
+  } finally {
+    finish.resolve();
+  }
+  assert.deepEqual(await first, success({ canceled: false, target_path: targetA, format: "csv" }));
+  assert.deepEqual(await main.request(rpc("export_xlsx"), { job_id: "job-b" }),
+    success({ canceled: false, target_path: targetB, format: "xlsx" }));
+  assert.equal(dialogs, 2);
 });
 
 test("archive AI export preserves terminal failures and rejects invalid backend acknowledgements or status", async () => {
