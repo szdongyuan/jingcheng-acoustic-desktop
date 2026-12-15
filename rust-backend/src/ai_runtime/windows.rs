@@ -18,6 +18,7 @@ use windows_sys::Win32::{
         LocalFree, SetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT, WAIT_OBJECT_0, WAIT_TIMEOUT,
     },
     Security::SECURITY_ATTRIBUTES,
+    Storage::FileSystem::GetBinaryTypeW,
     System::{
         JobObjects::{
             CreateJobObjectW, IsProcessInJob, JobObjectBasicAccountingInformation,
@@ -41,6 +42,9 @@ use windows_sys::Win32::{
 
 const MAX_COMMAND_UNITS: usize = 32_767;
 const STOP_EXIT_CODE: u32 = 1;
+// GetBinaryTypeW results from WinBase.h.
+const SCS_32BIT_BINARY: u32 = 0;
+const SCS_64BIT_BINARY: u32 = 6;
 
 pub(super) struct ChildTree {
     pub(super) job: Arc<OwnedHandle>,
@@ -93,13 +97,29 @@ pub(super) struct Launched {
     pub(super) stderr: File,
 }
 
+pub(super) fn preflight(cwd: &Path, entrypoint: &str) -> io::Result<()> {
+    let argv = resolve_entrypoint(cwd, entrypoint)?;
+    command_line(&argv)?;
+    wide_z(cwd.as_os_str())?;
+    let application = wide_z(&argv[0])?;
+    // GetBinaryTypeW can report DOS binary for an arbitrary .exe file;
+    // require a Windows image without executing it, even when every row skips.
+    let mut binary_type = 0;
+    checked(unsafe { GetBinaryTypeW(application.as_ptr(), &mut binary_type) })?;
+    if !matches!(binary_type, SCS_32BIT_BINARY | SCS_64BIT_BINARY) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "AI 入口不是 Windows 可执行程序",
+        ));
+    }
+    Ok(())
+}
+
 pub(super) fn launch(cwd: &Path, entrypoint: &str, args: &[OsString]) -> io::Result<Launched> {
-    let mut argv = split_entrypoint(entrypoint)?;
-    let program = resolve_program(cwd, &argv[0])?;
-    argv[0] = program.as_os_str().to_owned();
+    let mut argv = resolve_entrypoint(cwd, entrypoint)?;
     argv.extend_from_slice(args);
     let mut command = command_line(&argv)?;
-    let application = wide_z(program.as_os_str())?;
+    let application = wide_z(&argv[0])?;
     let directory = wide_z(cwd.as_os_str())?;
 
     let job = owned(unsafe { CreateJobObjectW(null(), null()) })?;
@@ -336,6 +356,12 @@ pub(crate) fn executable_path(raw: &OsStr) -> io::Result<PathBuf> {
         }
     }
     Ok(program)
+}
+
+fn resolve_entrypoint(cwd: &Path, entrypoint: &str) -> io::Result<Vec<OsString>> {
+    let mut argv = split_entrypoint(entrypoint)?;
+    argv[0] = resolve_program(cwd, &argv[0])?.into_os_string();
+    Ok(argv)
 }
 
 fn resolve_program(cwd: &Path, raw: &OsStr) -> io::Result<PathBuf> {

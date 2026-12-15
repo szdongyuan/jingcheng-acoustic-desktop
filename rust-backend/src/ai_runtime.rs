@@ -7,8 +7,8 @@
 mod stdio;
 mod windows;
 
-pub(crate) use self::windows::{command_line, executable_path, split_entrypoint};
 use self::stdio::Process;
+pub(crate) use self::windows::{command_line, executable_path, split_entrypoint};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::ffi::OsString;
@@ -81,6 +81,18 @@ impl fmt::Display for RunError {
 impl std::error::Error for RunError {}
 
 #[derive(Debug)]
+pub(crate) enum ArchiveRuntimeError {
+    LaunchFailed(String),
+    Runtime(RunError),
+}
+
+impl From<RunError> for ArchiveRuntimeError {
+    fn from(error: RunError) -> Self {
+        Self::Runtime(error)
+    }
+}
+
+#[derive(Debug)]
 pub(crate) struct RunOutcome {
     pub response: Result<Value, RunError>,
     pub duration_ms: u64,
@@ -93,15 +105,15 @@ const MAX_RESIDENT_TOOLCHAINS: usize = 6;
 
 #[derive(Default)]
 pub(crate) struct Supervisor {
-    residents: Vec<(CommandSpec, Process)>,
+    residents: Vec<(CommandSpec, usize, Process)>,
     closing: Vec<Process>,
 }
 
 impl Supervisor {
     pub(crate) fn has_resident(&self, spec: &CommandSpec) -> bool {
-        self.residents
-            .iter()
-            .any(|(existing, process)| existing == spec && idle_ready(process))
+        self.residents.iter().any(|(existing, limit, process)| {
+            existing == spec && *limit == MAX_JSON_BYTES && idle_ready(process)
+        })
     }
 
     pub(crate) fn run(
@@ -132,6 +144,45 @@ impl Supervisor {
         }
     }
 
+    pub(crate) fn preflight_command(command: &CommandSpec) -> Result<(), ArchiveRuntimeError> {
+        windows::preflight(&command.package_dir, &command.entrypoint).map_err(|error| {
+            ArchiveRuntimeError::LaunchFailed(format!("无法启动 AI 工具链：{error}"))
+        })
+    }
+
+    pub(crate) fn run_with_response_limit(
+        &mut self,
+        spec: &CommandSpec,
+        work_dir: &Path,
+        request: &Value,
+        timeout: Duration,
+        max_response_bytes: usize,
+        cancelled: impl Fn() -> bool + Send + Sync,
+    ) -> Result<Value, ArchiveRuntimeError> {
+        let deadline = Deadline {
+            started: Instant::now(),
+            timeout,
+            cancelled: &cancelled,
+        };
+        let response = self.execute_limited(
+            spec,
+            work_dir,
+            request,
+            &deadline,
+            max_response_bytes,
+            &mut Observation::default(),
+        );
+        if matches!(
+            response,
+            Err(ArchiveRuntimeError::Runtime(
+                RunError::Cancelled | RunError::Timeout
+            ))
+        ) {
+            self.shutdown();
+        }
+        response
+    }
+
     fn drain_closing(&mut self) -> bool {
         let pending = std::mem::take(&mut self.closing);
         let mut all_closed = true;
@@ -147,7 +198,7 @@ impl Supervisor {
     /// worker remains. Unresolved trees are retained for another check.
     pub(crate) fn shutdown(&mut self) -> bool {
         let mut all_closed = self.drain_closing();
-        for (_, process) in std::mem::take(&mut self.residents) {
+        for (_, _, process) in std::mem::take(&mut self.residents) {
             if !self.close(process).0 {
                 all_closed = false;
             }
@@ -163,9 +214,25 @@ impl Supervisor {
         deadline: &Deadline<'_>,
         observed: &mut Observation,
     ) -> Result<Value, RunError> {
+        self.execute_limited(spec, work_dir, request, deadline, MAX_JSON_BYTES, observed)
+            .map_err(|error| match error {
+                ArchiveRuntimeError::Runtime(error) => error,
+                ArchiveRuntimeError::LaunchFailed(message) => RunError::Process(message),
+            })
+    }
+
+    fn execute_limited(
+        &mut self,
+        spec: &CommandSpec,
+        work_dir: &Path,
+        request: &Value,
+        deadline: &Deadline<'_>,
+        max_response_bytes: usize,
+        observed: &mut Observation,
+    ) -> Result<Value, ArchiveRuntimeError> {
         deadline.check()?;
         if !self.drain_closing() {
-            return Err(RunError::Process("上一次 AI 进程关闭尚未确认".into()));
+            return Err(RunError::Process("上一次 AI 进程关闭尚未确认".into()).into());
         }
         let request_id = request_id(request)?;
         let files = RunFiles::prepare(work_dir, request)?;
@@ -186,16 +253,18 @@ impl Supervisor {
         let existing = self
             .residents
             .iter()
-            .position(|(previous, _)| previous == spec)
-            .map(|index| self.residents.remove(index).1);
+            .position(|(previous, _, _)| previous == spec)
+            .map(|index| self.residents.remove(index));
         let reused = match existing {
-            Some(process) if resident && idle_ready(&process) => {
+            Some((_, limit, process))
+                if resident && limit == max_response_bytes && idle_ready(&process) =>
+            {
                 process.clear_excerpts();
                 Some(process)
             }
-            Some(process) => {
+            Some((_, _, process)) => {
                 if !self.close(process).0 {
-                    return Err(RunError::Process("上一个驻留 AI 进程关闭尚未确认".into()));
+                    return Err(RunError::Process("上一个驻留 AI 进程关闭尚未确认".into()).into());
                 }
                 None
             }
@@ -203,9 +272,9 @@ impl Supervisor {
         };
         if reused.is_none() && resident {
             while self.residents.len() >= MAX_RESIDENT_TOOLCHAINS {
-                let (_, oldest) = self.residents.remove(0);
+                let (_, _, oldest) = self.residents.remove(0);
                 if !self.close(oldest).0 {
-                    return Err(RunError::Process("上一个驻留 AI 进程关闭尚未确认".into()));
+                    return Err(RunError::Process("上一个驻留 AI 进程关闭尚未确认".into()).into());
                 }
             }
         }
@@ -215,15 +284,20 @@ impl Supervisor {
             None => {
                 deadline.check()?;
                 let args = if resident { Vec::new() } else { files.args() };
-                let child = windows::launch(&spec.package_dir, &spec.entrypoint, &args)
-                    .map_err(|error| RunError::Process(format!("无法启动 AI 工具链：{error}")))?;
-                match Process::new(child, resident) {
+                let child = windows::launch(&spec.package_dir, &spec.entrypoint, &args).map_err(
+                    |error| {
+                        ArchiveRuntimeError::LaunchFailed(format!("无法启动 AI 工具链：{error}"))
+                    },
+                )?;
+                match Process::new(child, resident, max_response_bytes) {
                     Ok(process) => process,
                     Err((process, error)) => {
-                        if !self.close(process).0 {
-                            return Err(RunError::Process(format!("{error}，AI 进程关闭尚未确认")));
-                        }
-                        return Err(error);
+                        let message = if self.close(process).0 {
+                            error.to_string()
+                        } else {
+                            format!("{error}，AI 进程关闭尚未确认")
+                        };
+                        return Err(ArchiveRuntimeError::LaunchFailed(message));
                     }
                 }
             }
@@ -239,21 +313,22 @@ impl Supervisor {
                 if response.is_ok() && idle_ready(&process) {
                     (observed.stdout, observed.stderr) = process.excerpts();
                     while self.residents.len() >= MAX_RESIDENT_TOOLCHAINS {
-                        let (_, oldest) = self.residents.remove(0);
+                        let (_, _, oldest) = self.residents.remove(0);
                         let _ = self.close(oldest);
                     }
-                    self.residents.push((spec.clone(), process));
-                    return response;
+                    self.residents
+                        .push((spec.clone(), max_response_bytes, process));
+                    return response.map_err(Into::into);
                 }
                 let (closed, failure, stdout, stderr) = self.close(process);
                 observed.stdout = stdout;
                 observed.stderr = stderr;
                 if !closed {
-                    return Err(RunError::Process("驻留 AI 进程关闭尚未确认".into()));
+                    return Err(RunError::Process("驻留 AI 进程关闭尚未确认".into()).into());
                 }
                 match (response, failure) {
-                    (Ok(_), Some(error)) => Err(error),
-                    (response, _) => response,
+                    (Ok(_), Some(error)) => Err(error.into()),
+                    (response, _) => response.map_err(Into::into),
                 }
             }
             None => {
@@ -270,19 +345,19 @@ impl Supervisor {
                 observed.stdout = stdout;
                 observed.stderr = stderr;
                 if !closed {
-                    return Err(RunError::Process("AI 进程关闭尚未确认".into()));
+                    return Err(RunError::Process("AI 进程关闭尚未确认".into()).into());
                 }
                 let code = result?;
                 if let Some(error) = failure {
-                    return Err(error);
+                    return Err(error.into());
                 }
                 if code != 0 {
-                    return Err(RunError::Process(format!("AI 进程退出码为 {code}")));
+                    return Err(RunError::Process(format!("AI 进程退出码为 {code}")).into());
                 }
                 if (deadline.cancelled)() {
-                    return Err(RunError::Cancelled);
+                    return Err(RunError::Cancelled.into());
                 }
-                read_response(&files.response, request_id)
+                read_response(&files.response, request_id, max_response_bytes).map_err(Into::into)
             }
         }
     }
@@ -545,7 +620,11 @@ fn check_response(value: Value, request_id: &str) -> Result<Value, RunError> {
     Ok(value)
 }
 
-fn read_response(path: &Path, request_id: &str) -> Result<Value, RunError> {
+fn read_response(
+    path: &Path,
+    request_id: &str,
+    max_response_bytes: usize,
+) -> Result<Value, RunError> {
     let file = OpenOptions::new()
         .read(true)
         .share_mode(FILE_SHARE_READ)
@@ -561,15 +640,15 @@ fn read_response(path: &Path, request_id: &str) -> Result<Value, RunError> {
     let metadata = file.metadata().map_err(file_error)?;
     if !metadata.is_file()
         || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
-        || metadata.len() > MAX_JSON_BYTES as u64
+        || metadata.len() > max_response_bytes as u64
     {
         return Err(RunError::InvalidOutput("AI 响应文件类型或长度无效".into()));
     }
     let mut bytes = Vec::new();
-    file.take((MAX_JSON_BYTES + 1) as u64)
+    file.take((max_response_bytes as u64).saturating_add(1))
         .read_to_end(&mut bytes)
         .map_err(file_error)?;
-    if bytes.len() > MAX_JSON_BYTES {
+    if bytes.len() > max_response_bytes {
         return Err(RunError::InvalidOutput("AI 响应文件过长".into()));
     }
     let response = serde_json::from_slice(&bytes)
@@ -620,6 +699,101 @@ mod tests {
             decode_resident(stale, "r2"),
             Err(RunError::Protocol(_))
         ));
+    }
+
+    #[test]
+    fn develop_archive_ai_preflight_and_launch_classify_resolution_failures() {
+        let dir = tempfile::tempdir().unwrap();
+        let comspec = std::env::var_os("ComSpec").unwrap();
+        fs::create_dir(dir.path().join("tools")).unwrap();
+        fs::copy(&comspec, dir.path().join("tools/cmd.exe")).unwrap();
+        for entrypoint in [
+            "cmd.exe".to_owned(),
+            r".\tools\cmd.exe".into(),
+            format!("\"{}\"", Path::new(&comspec).display()),
+        ] {
+            let spec = CommandSpec {
+                entrypoint,
+                package_dir: dir.path().to_owned(),
+                mode: ExecutionMode::Oneshot,
+                identity: "test".into(),
+            };
+            Supervisor::preflight_command(&spec).unwrap();
+        }
+        let spec = CommandSpec {
+            entrypoint: "missing-jc-archive-tool.exe".into(),
+            package_dir: dir.path().to_owned(),
+            mode: ExecutionMode::Oneshot,
+            identity: "test".into(),
+        };
+        assert!(matches!(
+            Supervisor::preflight_command(&spec),
+            Err(ArchiveRuntimeError::LaunchFailed(_))
+        ));
+        let work = dir.path().join("work");
+        fs::create_dir(&work).unwrap();
+        let request = serde_json::json!({"protocol_version":1,"request_id":"row"});
+        assert!(matches!(
+            Supervisor::default().run_with_response_limit(
+                &spec,
+                &work,
+                &request,
+                Duration::from_secs(3),
+                256 * 1024,
+                || false
+            ),
+            Err(ArchiveRuntimeError::LaunchFailed(_))
+        ));
+    }
+
+    #[test]
+    fn develop_archive_ai_keeps_the_legacy_response_limit_with_a_shared_supervisor() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("large.py"), r#"
+import json, sys
+for line in sys.stdin:
+    request_id = json.loads(line)['request_id']
+    reply = dict(protocol_version=1, request_id=request_id, payload='x' * (256 * 1024))
+    print(json.dumps(dict(message_type='result', request_id=request_id, response=reply)), flush=True)
+"#).unwrap();
+        let spec = CommandSpec {
+            entrypoint: "python.exe -I large.py".into(),
+            package_dir: dir.path().to_owned(),
+            mode: ExecutionMode::Resident,
+            identity: "test".into(),
+        };
+        let mut supervisor = Supervisor::default();
+        let timeout = Duration::from_secs(5);
+        let request = serde_json::json!({"protocol_version":1,"request_id":"row"});
+        for i in 0..3 {
+            let work = dir.path().join(i.to_string());
+            fs::create_dir(&work).unwrap();
+            if i == 1 {
+                assert!(matches!(
+                    supervisor.run_with_response_limit(
+                        &spec,
+                        &work,
+                        &request,
+                        timeout,
+                        256 * 1024,
+                        || false
+                    ),
+                    Err(ArchiveRuntimeError::Runtime(RunError::InvalidOutput(_)))
+                ));
+            } else {
+                assert_eq!(
+                    supervisor
+                        .run(&spec, &work, &request, timeout, || false)
+                        .response
+                        .unwrap()["payload"]
+                        .as_str()
+                        .unwrap()
+                        .len(),
+                    256 * 1024
+                );
+            }
+        }
+        assert!(supervisor.shutdown());
     }
 
     #[test]

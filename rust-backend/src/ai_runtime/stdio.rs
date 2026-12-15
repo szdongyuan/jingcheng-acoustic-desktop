@@ -1,7 +1,7 @@
 //! Drain child pipes outside the supervisor thread. In particular, a plugin
 //! that never reads stdin cannot block the deadline or prevent tree teardown.
 
-use super::{windows, RunError, MAX_JSON_BYTES, POLL_INTERVAL};
+use super::{windows, RunError, POLL_INTERVAL};
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::windows::io::AsRawHandle;
@@ -58,7 +58,11 @@ impl PipeState {
 }
 
 impl Process {
-    pub(super) fn new(child: windows::Launched, resident: bool) -> Result<Self, (Self, RunError)> {
+    pub(super) fn new(
+        child: windows::Launched,
+        resident: bool,
+        max_response_bytes: usize,
+    ) -> Result<Self, (Self, RunError)> {
         let windows::Launched {
             tree,
             stdin,
@@ -99,7 +103,7 @@ impl Process {
         // spawn fails, Process::drop still terminates the contained child.
         let setup = (|| {
             let kind = if resident {
-                Stream::JsonLines(output)
+                Stream::JsonLines(output, max_response_bytes)
             } else {
                 Stream::Stdout
             };
@@ -245,7 +249,7 @@ fn spawn(name: &str, callback: impl FnOnce() + Send + 'static) -> Result<JoinHan
 enum Stream {
     Stdout,
     Stderr,
-    JsonLines(SyncSender<Vec<u8>>),
+    JsonLines(SyncSender<Vec<u8>>, usize),
 }
 
 fn drain(mut file: File, stream: &Stream, state: &PipeState) -> Result<(), RunError> {
@@ -278,9 +282,9 @@ fn drain(mut file: File, stream: &Stream, state: &PipeState) -> Result<(), RunEr
         if total > MAX_STREAM_BYTES {
             return Err(RunError::InvalidOutput("AI 子进程输出超出处理范围".into()));
         }
-        if let Stream::JsonLines(sender) = stream {
+        if let Stream::JsonLines(sender, max_response_bytes) = stream {
             state.decoding_line.store(true, Ordering::Release);
-            lines.push(bytes, |line| {
+            lines.push(bytes, *max_response_bytes, |line| {
                 sender
                     .try_send(line)
                     .map_err(|_| RunError::Protocol("驻留 AI 返回了多余的消息".into()))
@@ -326,12 +330,13 @@ impl Lines {
     fn push(
         &mut self,
         bytes: &[u8],
+        max_response_bytes: usize,
         mut send: impl FnMut(Vec<u8>) -> Result<(), RunError>,
     ) -> Result<(), RunError> {
         for part in bytes.split_inclusive(|&byte| byte == b'\n') {
             let complete = part.last() == Some(&b'\n');
             let data = &part[..part.len() - usize::from(complete)];
-            if self.pending.len().saturating_add(data.len()) > MAX_JSON_BYTES {
+            if self.pending.len().saturating_add(data.len()) > max_response_bytes {
                 return Err(RunError::InvalidOutput("驻留 AI JSONL 消息过长".into()));
             }
             self.pending.extend_from_slice(data);
@@ -345,6 +350,7 @@ impl Lines {
 
 #[cfg(test)]
 mod tests {
+    use super::super::MAX_JSON_BYTES;
     use super::*;
 
     #[test]
@@ -352,19 +358,21 @@ mod tests {
         let mut lines = Lines::default();
         let mut result = Vec::new();
         lines
-            .push(b"one\r", |line| {
+            .push(b"one\r", MAX_JSON_BYTES, |line| {
                 result.push(line);
                 Ok(())
             })
             .unwrap();
         lines
-            .push(b"\ntwo\nthree", |line| {
+            .push(b"\ntwo\nthree", MAX_JSON_BYTES, |line| {
                 result.push(line);
                 Ok(())
             })
             .unwrap();
         assert_eq!(result, [b"one\r".to_vec(), b"two".to_vec()]);
         assert_eq!(lines.pending, b"three");
-        assert!(lines.push(&vec![b'x'; MAX_JSON_BYTES], |_| Ok(())).is_err());
+        assert!(lines
+            .push(&vec![b'x'; MAX_JSON_BYTES], MAX_JSON_BYTES, |_| Ok(()))
+            .is_err());
     }
 }
