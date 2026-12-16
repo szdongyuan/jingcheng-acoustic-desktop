@@ -31,7 +31,7 @@ use std::{
     ops::Range,
     os::windows::fs::{MetadataExt, OpenOptionsExt},
     path::{Component, Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex, MutexGuard, TryLockError},
     time::{Duration, Instant},
 };
 use windows_sys::Win32::Storage::FileSystem::{
@@ -252,7 +252,9 @@ pub(crate) fn preflight(
         for model in &models {
             let package = ProgramSources::inspect(&model.recipe.package_dir, &|| check().is_err())
                 .map_err(|cause| check().err().unwrap_or_else(|| io_error(cause)))?;
-            pins.push(pin_deployment(&model.recipe, package, &check)?);
+            let (command, deployment) = pin_deployment(&model.recipe, package, &check)?;
+            preflight_pinned_command(&command)?;
+            pins.push(deployment);
         }
         check_registered_models(config_db, &models)?;
         return check();
@@ -732,41 +734,83 @@ struct ToolchainSlot {
 }
 
 impl ToolchainSlot {
-    fn finish_bounded(&mut self, command: &CommandSpec, outcome: &RunOutcome) -> Result<()> {
+    fn wait<'a>(
+        handle: &'a Mutex<Self>,
+        started: Instant,
+        remaining: Duration,
+        cancelled: &impl Fn() -> bool,
+    ) -> Result<MutexGuard<'a, Self>> {
+        loop {
+            check_budget(started, remaining, cancelled)?;
+            match handle.try_lock() {
+                Ok(slot) => return Ok(slot),
+                Err(TryLockError::Poisoned(poisoned)) => return Ok(poisoned.into_inner()),
+                Err(TryLockError::WouldBlock) => std::thread::sleep(
+                    Duration::from_millis(10).min(remaining.saturating_sub(started.elapsed())),
+                ),
+            }
+        }
+    }
+
+    fn finish_bounded(
+        &mut self,
+        command: &CommandSpec,
+        outcome: &RunOutcome,
+        valid_response: bool,
+    ) -> Result<()> {
         if !outcome.shutdown_confirmed {
             return Err(stop_pending());
         }
-        if outcome.response.is_err()
+        if !valid_response
             || !self
                 .supervisor
                 .has_resident_bounded(command, MAX_PROTOCOL_BYTES)
         {
-            if !self.supervisor.shutdown() {
-                return Err(stop_pending());
-            }
-            self.deployment = None;
+            return self.shutdown();
         }
+        self.invocation = None;
+        Ok(())
+    }
+
+    // Keep the anchor (and the other pins) until both teardown and cleanup succeed.
+    // This also handles a previously pending invocation when its slot is reused.
+    fn shutdown(&mut self) -> Result<()> {
+        if !self.supervisor.shutdown() {
+            return Err(stop_pending());
+        }
+        if let Some(pins) = self
+            .invocation
+            .as_ref()
+            .filter(|p| p.cleanup_oversized_response)
+        {
+            let path = pins.work_anchor.resolved_guid_directory().join("response.json");
+            match fs::symlink_metadata(&path) {
+                Ok(meta) if meta.is_file() && meta.len() > MAX_PROTOCOL_BYTES as u64 => {
+                    fs::remove_file(&path).map_err(io_error)?;
+                }
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(io_error(e)),
+            }
+        }
+        self.invocation = None;
+        self.deployment = None;
         Ok(())
     }
 }
 
 #[derive(Default)]
 pub(crate) struct DevelopAiRunner {
-    slots: std::sync::Mutex<std::collections::BTreeMap<CommandSpec, std::sync::Arc<std::sync::Mutex<ToolchainSlot>>>>,
+    slots: Mutex<std::collections::BTreeMap<CommandSpec, Arc<Mutex<ToolchainSlot>>>>,
 }
 
 impl DevelopAiRunner {
-    fn slot_for(
-        &self,
-        command: &CommandSpec,
-    ) -> std::sync::Arc<std::sync::Mutex<ToolchainSlot>> {
+    fn slot_for(&self, command: &CommandSpec) -> Arc<Mutex<ToolchainSlot>> {
         let mut slots = self
             .slots
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        std::sync::Arc::clone(slots.entry(command.clone()).or_insert_with(|| {
-            std::sync::Arc::new(std::sync::Mutex::new(ToolchainSlot::default()))
-        }))
+        Arc::clone(slots.entry(command.clone()).or_default())
     }
 
     /// If termination is unconfirmed, that toolchain slot retains its path
@@ -783,10 +827,10 @@ impl DevelopAiRunner {
         let mut all_closed = true;
         for slot in slots {
             let mut guard = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-            if guard.supervisor.shutdown() {
-                guard.invocation = None;
-                guard.deployment = None;
-            } else {
+            if let Err((code, detail)) = guard.shutdown() {
+                if code == "ANALYSIS_AI_IO" {
+                    eprintln!("AI response cleanup pending: {detail}");
+                }
                 all_closed = false;
             }
         }
@@ -941,12 +985,14 @@ impl DevelopAiRunner {
             let mut prepared = Vec::with_capacity(models.len());
             for model in &models {
                 check()?;
-                prepared.push(PreparedModelDeployment::collect(
+                let deployment = PreparedModelDeployment::collect(
                     &model.recipe,
                     &dir,
                     &format!("m{}", model.order),
                     &check,
-                )?);
+                )?;
+                preflight_pinned_command(&deployment.command)?;
+                prepared.push(deployment);
             }
             check_registered_models(config_db, &models)?;
             let evidence = AiExecutionEvidence::new(attempt, &specimen, audio_digest);
@@ -959,30 +1005,37 @@ impl DevelopAiRunner {
             for (model, deployment) in models.iter().zip(&prepared) {
                 check()?;
                 let request = specimen.request(attempt, envelope, &model.recipe, audio_digest)?;
-                let outcome = match check_size(&request, "AI 请求超出 256 KiB") {
-                    Err(("ANALYSIS_AI_PROTOCOL", detail)) => RunOutcome {
-                        response: Err(RunError::Protocol(detail)),
-                        shutdown_confirmed: true,
-                        duration_ms: 0,
-                        exit_code: None,
-                        stdout_excerpt: String::new(),
-                        stderr_excerpt: String::new(),
-                    },
-                    Err(cause) => return Err(cause),
-                    Ok(_) => {
-                        let command = &deployment.command;
-                        let handle = self.slot_for(command);
-                        let mut slot = handle
-                            .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner());
-                        if (slot.invocation.is_some()
+                let command = &deployment.command;
+                let handle = self.slot_for(command);
+                let ready = check_size(&request, "AI 请求超出 256 KiB")
+                    .and_then(|_| ToolchainSlot::wait(&handle, started, remaining, &cancelled));
+                let (mut outcome, active) = match ready {
+                    Err((code, detail)) => {
+                        let cause = match code {
+                            "ANALYSIS_AI_PROTOCOL" => RunError::Protocol(detail),
+                            "ANALYSIS_AI_TIMEOUT" => RunError::Timeout,
+                            _ => return Err((code, detail)),
+                        };
+                        (
+                            RunOutcome {
+                                response: Err(cause),
+                                shutdown_confirmed: true,
+                                duration_ms: 0,
+                                exit_code: None,
+                                stdout_excerpt: String::new(),
+                                stderr_excerpt: String::new(),
+                            },
+                            None,
+                        )
+                    }
+                    Ok(mut slot) => {
+                        if slot.invocation.is_some()
                             || (slot.deployment.is_some()
                                 && !slot
                                     .supervisor
-                                    .has_resident_bounded(command, MAX_PROTOCOL_BYTES)))
-                            && !slot.supervisor.shutdown()
+                                    .has_resident_bounded(command, MAX_PROTOCOL_BYTES))
                         {
-                            return Err(stop_pending());
+                            slot.shutdown()?;
                         }
                         check()?;
                         let (anchor, pin) =
@@ -990,7 +1043,8 @@ impl DevelopAiRunner {
                         slot.invocation = Some(InvocationPins {
                             _audio_anchor: anchor,
                             _audio: pin,
-                            _work_anchor: Arc::clone(&deployment.work_anchor),
+                            work_anchor: Arc::clone(&deployment.work_anchor),
+                            cleanup_oversized_response: command.mode == ExecutionMode::Oneshot,
                         });
                         slot.deployment = Some(Arc::clone(&deployment.pins));
                         let timeout = model
@@ -1005,64 +1059,46 @@ impl DevelopAiRunner {
                             MAX_PROTOCOL_BYTES,
                             &cancelled,
                         );
-                        slot.finish_bounded(command, &outcome)?;
-                        slot.invocation = None;
-                        outcome
+                        (outcome, Some(slot))
                     }
                 };
                 let work = deployment.work_anchor.resolved_guid_directory();
-                if model.recipe.execution_mode == ExecutionMode::Oneshot {
-                    let path = work.join("response.json");
-                    match fs::symlink_metadata(&path) {
-                        Ok(meta) if meta.is_file() && meta.len() > MAX_PROTOCOL_BYTES as u64 => {
-                            fs::remove_file(&path).map_err(io_error)?;
-                        }
-                        Ok(_) => {}
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                        Err(e) => return Err(io_error(e)),
+                // Keep the slot locked until the response is safe to archive and belongs
+                // to this model. A successful transport alone does not permit reuse.
+                let fields = outcome.response.as_mut().ok().map(|response| {
+                    if command.mode == ExecutionMode::Resident {
+                        write_diagnostic(&work.join("response.json"), response)?;
                     }
+                    // V1 one-shot rejects explicit null but accepts an omitted score.
+                    // Both represent a missing score for a multi-model vote.
+                    if let Some(result) = response["ai_result"].as_object_mut() {
+                        if result.get("score").is_some_and(Value::is_null) {
+                            result.remove("score");
+                        }
+                    }
+                    response_fields(
+                        response,
+                        attempt,
+                        &model.recipe,
+                        &specimen,
+                        &evidence,
+                        configured_threshold(&model.recipe.params)?,
+                        &deployment.work_dir,
+                    )
+                });
+                if let Some(mut slot) = active {
+                    slot.finish_bounded(command, &outcome, matches!(fields, Some(Ok(_))))?;
                 }
                 check()?;
                 if matches!(outcome.response, Err(RunError::Cancelled)) {
                     return Err(process_error(RunError::Cancelled));
                 }
                 write_transport(work, &model.recipe, &deployment.digest, &outcome)?;
-                let result = match outcome.response {
-                    Ok(mut response) => {
-                        if model.recipe.execution_mode == ExecutionMode::Resident {
-                            if let Err(cause) =
-                                write_diagnostic(&work.join("response.json"), &response)
-                            {
-                                if cause.0 != "ANALYSIS_AI_PROTOCOL" {
-                                    return Err(cause);
-                                }
-                                results.push(model.result(
-                                    Err(RunError::Protocol(cause.1)),
-                                    outcome.duration_ms,
-                                    &deployment.digest,
-                                ));
-                                continue;
-                            }
-                        }
-                        // V1 one-shot rejects explicit null but accepts an omitted score.
-                        // Both represent a missing score for a multi-model vote.
-                        if let Some(result) = response["ai_result"].as_object_mut() {
-                            if result.get("score").is_some_and(Value::is_null) {
-                                result.remove("score");
-                            }
-                        }
-                        response_fields(
-                            &response,
-                            attempt,
-                            &model.recipe,
-                            &specimen,
-                            &evidence,
-                            configured_threshold(&model.recipe.params)?,
-                            &deployment.work_dir,
-                        )
-                        .map_err(|(_, detail)| RunError::Protocol(detail))
-                    }
-                    Err(cause) => Err(cause),
+                let result = match fields {
+                    Some(Ok(fields)) => Ok(fields),
+                    Some(Err(("ANALYSIS_AI_PROTOCOL", detail))) => Err(RunError::Protocol(detail)),
+                    Some(Err(cause)) => return Err(cause),
+                    None => Err(outcome.response.unwrap_err()),
                 };
                 results.push(model.result(result, outcome.duration_ms, &deployment.digest));
                 check()?;
@@ -1093,16 +1129,16 @@ impl DevelopAiRunner {
             let mut slot = slot_handle
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if (slot.invocation.is_some()
-                || (slot.deployment.is_some() && !slot.supervisor.has_resident(&command)))
-                && !slot.supervisor.shutdown()
+            if slot.invocation.is_some()
+                || (slot.deployment.is_some() && !slot.supervisor.has_resident(&command))
             {
-                return Err(stop_pending());
+                slot.shutdown()?;
             }
             slot.invocation = Some(InvocationPins {
                 _audio_anchor: audio_anchor,
                 _audio: audio_pin,
-                _work_anchor: work_anchor,
+                work_anchor,
+                cleanup_oversized_response: false,
             });
             slot.deployment = Some(deployment);
             let timeout = recipe
@@ -1363,7 +1399,8 @@ fn window_error() -> Error {
 struct InvocationPins {
     _audio_anchor: AnchoredDirectory,
     _audio: File,
-    _work_anchor: Arc<AnchoredDirectory>,
+    work_anchor: Arc<AnchoredDirectory>,
+    cleanup_oversized_response: bool,
 }
 
 struct PreparedModelDeployment {
@@ -1544,6 +1581,15 @@ fn pin_deployment(
     ))
 }
 
+// Multi-AI admission and final collection both probe the pinned executable without
+// running its entrypoint. The legacy path still reports loader errors at launch.
+fn preflight_pinned_command(command: &CommandSpec) -> Result<()> {
+    Supervisor::preflight_command(command).map_err(|cause| match cause {
+        ai_runtime::ArchiveRuntimeError::LaunchFailed(detail) => io_error(detail),
+        ai_runtime::ArchiveRuntimeError::Runtime(cause) => process_error(cause),
+    })
+}
+
 fn require_direct_program(path: &Path) -> Result<()> {
     let name = path
         .file_name()
@@ -1695,14 +1741,9 @@ impl FrozenAiModel {
                     RunError::InvalidOutput(_) | RunError::Protocol(_) => "protocol_error",
                     RunError::Cancelled => unreachable!("cancellation aborts the attempt"),
                 };
-                result.error_message = Some(
-                    cause
-                        .to_string()
-                        .replace('\0', "�")
-                        .chars()
-                        .take(1024)
-                        .collect(),
-                );
+                let mut detail = cause.to_string().trim().replace('\0', "�");
+                detail.truncate(detail.floor_char_boundary(1024));
+                result.error_message = Some(detail);
             }
         }
         result
@@ -2260,9 +2301,19 @@ if '--request' in sys.argv:
     req = json.loads(Path(sys.argv[2]).read_bytes())
     Path(sys.argv[4]).write_text(json.dumps(respond(req)), encoding='utf-8')
 else:
-    for line in sys.stdin:
+    with (root / 'resident_starts').open('a') as log:
+        print('started', file=log)
+    for line in sys.stdin.buffer:
         req = json.loads(line)['request']
-        print(json.dumps(dict(message_type='result', request_id=req['request_id'], response=respond(req))), flush=True)
+        if 'error' in req['params']:
+            print(json.dumps(dict(message_type='error', request_id=req['request_id'], error=req['params']['error'])), flush=True)
+            continue
+        wire = json.dumps(dict(message_type='result', request_id=req['request_id'], response=respond(req)))
+        if req['params'].get('expand'):
+            # Small on the wire, but re-encoding the parsed floats exceeds the diagnostic cap.
+            wire = wire.replace('"padding": ""', '"padding": [' + '1e10,' * 22000 + '1]')
+            assert len(wire) < 256 * 1024
+        print(wire, flush=True)
 "#;
 
     struct MultiRun {
@@ -2304,6 +2355,13 @@ else:
                 db.execute("INSERT INTO ai_toolchain_table SELECT ?1,1,entrypoint,?2,?3,1,5000,?4,'1','fixture'
                     FROM ai_toolchain_table WHERE toolchain_id='local-mock'",
                     params![id,package.to_str().unwrap(),mode,options.to_string()]).unwrap();
+                if options["invalid_exe"] == true {
+                    fs::write(package.join("broken.exe"), b"not a Windows executable").unwrap();
+                    db.execute(
+                        "UPDATE ai_toolchain_table SET entrypoint='broken.exe' WHERE toolchain_id=?1",
+                        [&id],
+                    ).unwrap();
+                }
                 models.push(
                     json!({"toolchain_id":id,"enabled":true,"is_deciding":deciding[i],
                     "decision_threshold":options["override"],"timeout_ms":options["timeout"]}),
@@ -2631,6 +2689,165 @@ else:
     }
 
     #[test]
+    fn multi_ai_unloadable_later_executable_prevents_any_invocation() {
+        let mut run = MultiRun::new(
+            "all_pass",
+            &[true, false],
+            &[json!({"score":0.9}), json!({"invalid_exe":true})],
+        );
+        let probe = preflight(&run.config_db, &run.envelope, &|| false);
+        let execution = run.run(Duration::from_secs(10));
+        assert!(!run.root.path().join("invocations").exists());
+        assert!(!run.root.path().join("resident_starts").exists());
+        assert_eq!(probe.unwrap_err().0, "ANALYSIS_AI_IO");
+        assert_eq!(execution.unwrap_err().0, "ANALYSIS_AI_IO");
+    }
+
+    #[test]
+    fn legacy_unloadable_executable_still_reports_a_launch_error_at_execution() {
+        let run = MultiRun::new("all_pass", &[true], &[json!({"invalid_exe":true})]);
+        let legacy = tempfile::tempdir().unwrap();
+        let (mut source, attempt) = native_fixture(
+            legacy.path(),
+            run.envelope["analysis"]["toolchain"].clone(),
+        );
+        let snapshot = serde_json::from_str(source.config_json()).unwrap();
+        preflight(&run.config_db, &snapshot, &|| false).unwrap();
+        let err = run
+            .runner
+            .execute(
+                &run.config_db,
+                &run.runs,
+                &mut source,
+                &attempt,
+                Duration::from_secs(10),
+                || false,
+            )
+            .unwrap_err();
+        assert_eq!(err.0, "ANALYSIS_AI_PROCESS");
+    }
+
+    #[test]
+    fn multi_ai_slot_wait_observes_cancellation_and_remaining_budget() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let mut run = MultiRun::new("all_pass", &[true], &[json!({"sleep":true})]);
+        let other = tempfile::tempdir().unwrap();
+        let (mut source, mut attempt) = native_fixture_with_analysis(
+            other.path(),
+            run.envelope["analysis"].clone(),
+            None,
+            32,
+            false,
+            "waiting",
+        );
+        let marker = run.root.path().join("invocations");
+        let stop_first = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let first = scope.spawn(|| {
+                run.runner.execute(
+                    &run.config_db,
+                    &run.runs,
+                    &mut run.source,
+                    &run.attempt,
+                    Duration::from_secs(10),
+                    || stop_first.load(Ordering::Acquire),
+                )
+            });
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !marker.metadata().is_ok_and(|meta| meta.len() > 0) {
+                assert!(!first.is_finished() && Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let start = Instant::now();
+            let err = run
+                .runner
+                .execute(
+                    &run.config_db,
+                    &other.path().join("cancel"),
+                    &mut source,
+                    &attempt,
+                    Duration::from_secs(10),
+                    || start.elapsed() >= Duration::from_millis(300),
+                )
+                .unwrap_err();
+            assert_eq!(err.0, "ANALYSIS_AI_CANCELED");
+            assert!(
+                start.elapsed() < Duration::from_secs(2),
+                "blocked on the active model"
+            );
+            assert!(!first.is_finished());
+            attempt.attempt_id = "32b1c3d4-4a1e-4050-a7b0-123456789aa2".into();
+            let start = Instant::now();
+            let timed = run
+                .runner
+                .execute(
+                    &run.config_db,
+                    &other.path().join("timeout"),
+                    &mut source,
+                    &attempt,
+                    Duration::from_millis(500),
+                    || false,
+                )
+                .unwrap();
+            assert_eq!(timed.result_payload()["models"][0]["status"], "timeout");
+            assert!(start.elapsed() < Duration::from_secs(2));
+            assert!(!first.is_finished());
+            stop_first.store(true, Ordering::Release);
+            assert_eq!(first.join().unwrap().unwrap_err().0, "ANALYSIS_AI_CANCELED");
+        });
+        assert_eq!(fs::read_to_string(marker).unwrap(), "tool-0\n");
+        assert!(run.runner.shutdown());
+    }
+
+    #[test]
+    fn multi_ai_never_reuses_residents_after_semantic_or_diagnostic_failure() {
+        for (options, status, starts) in [
+            (json!({"bad_id":true}), "protocol_error", 2),
+            (json!({"expand":true,"score":0.9}), "protocol_error", 2),
+            (json!({"score":0.9}), "success", 1),
+        ] {
+            let mut run = MultiRun::new("all_pass", &[true], &[options.clone()]);
+            for id in [ATTEMPT, "32b1c3d4-4a1e-4050-a7b0-123456789aa2"] {
+                run.attempt.attempt_id = id.into();
+                let payload = run.run(Duration::from_secs(10)).unwrap().result_payload();
+                assert_eq!(payload["models"][0]["status"], status, "{options}");
+                if options["expand"] == true {
+                    assert_eq!(
+                        payload["models"][0]["error_message"],
+                        "AI 回执或诊断超出 256 KiB"
+                    );
+                    assert!(!run.runs.join(id).join("m0/response.json").exists());
+                }
+            }
+            let launches = fs::read_to_string(run.root.path().join("resident_starts")).unwrap();
+            assert_eq!(launches.lines().count(), starts, "{options}");
+            let slots = run.runner.slots.lock().unwrap();
+            let (command, handle) = slots.first_key_value().unwrap();
+            let slot = handle.lock().unwrap();
+            assert_eq!(
+                slot.supervisor
+                    .has_resident_bounded(command, MAX_PROTOCOL_BYTES),
+                status == "success"
+            );
+            assert_eq!(slot.deployment.is_some(), status == "success");
+            drop(slot);
+            drop(slots);
+            assert!(run.runner.shutdown());
+        }
+    }
+
+    #[test]
+    fn multi_ai_trimmed_error_is_utf8_byte_bounded_and_verifiable() {
+        for spaces in [1100, 2100] {
+            let message = format!("{}{}  ", " ".repeat(spaces), "错".repeat(400));
+            let mut run = MultiRun::new("all_pass", &[true], &[json!({"error":message})]);
+            let payload = run.checked(false, None, None);
+            assert_eq!(payload["models"][0]["status"], "process_error");
+            assert_eq!(payload["models"][0]["error_message"], "错".repeat(341));
+        }
+    }
+
+    #[test]
     fn multi_ai_oversized_frames_are_isolated_and_oneshot_file_is_removed() {
         let huge = json!({"score":0.9,"output_size":MAX_PROTOCOL_BYTES});
         let mut run = MultiRun::new(
@@ -2748,6 +2965,71 @@ else:
     }
 
     #[test]
+    fn multi_ai_deferred_oneshot_cleanup_runs_on_shutdown_and_slot_reuse() {
+        for reuse in [false, true] {
+            let mut run = MultiRun::new(
+                "all_pass",
+                &[true; 2],
+                &[json!({"score":1}), json!({"score":1})],
+            );
+            let (models, _) = multi_snapshot(&run.envelope).unwrap().unwrap();
+            let deployment =
+                PreparedModelDeployment::collect(&models[1].recipe, &run.runs, "deferred", &|| {
+                    Ok(())
+                })
+                .unwrap();
+            let response = deployment.work_dir.join("response.json");
+            fs::write(&response, vec![b'x'; MAX_PROTOCOL_BYTES + 1]).unwrap();
+            let handle = run.runner.slot_for(&deployment.command);
+            let (anchor, audio) = pin_specimen(&run.source).unwrap();
+            {
+                let mut slot = handle.lock().unwrap();
+                slot.deployment = Some(deployment.pins);
+                slot.invocation = Some(InvocationPins {
+                    _audio_anchor: anchor,
+                    _audio: audio,
+                    work_anchor: deployment.work_anchor,
+                    cleanup_oversized_response: true,
+                });
+                let pending = RunOutcome {
+                    response: Err(RunError::Timeout),
+                    shutdown_confirmed: false,
+                    exit_code: None,
+                    duration_ms: 10,
+                    stdout_excerpt: String::new(),
+                    stderr_excerpt: String::new(),
+                };
+                assert_eq!(
+                    slot.finish_bounded(&deployment.command, &pending, false)
+                        .unwrap_err()
+                        .0,
+                    "ANALYSIS_AI_STOP_PENDING"
+                );
+            }
+            assert!(response.is_file());
+            if reuse {
+                let payload = run.run(Duration::from_secs(10)).unwrap().result_payload();
+                assert_eq!(payload["models"][1]["status"], "success");
+                assert!(run.runs.join(ATTEMPT).join("m1/response.json").is_file());
+            } else {
+                let locked = pin_file(&response).unwrap();
+                assert!(
+                    !run.runner.shutdown(),
+                    "cannot delete the locked response yet"
+                );
+                assert!(handle.lock().unwrap().invocation.is_some());
+                drop(locked);
+                assert!(run.runner.shutdown());
+            }
+            assert!(!response.exists());
+            let slot = handle.lock().unwrap();
+            assert!(slot.invocation.is_none() && slot.deployment.is_none());
+            drop(slot);
+            assert!(run.runner.shutdown());
+        }
+    }
+
+    #[test]
     fn multi_ai_unconfirmed_teardown_keeps_pins_and_aborts_instead_of_voting() {
         let run = MultiRun::new("all_pass", &[true], &[json!({})]);
         let (_, recipe) = frozen_recipe(&run.envelope).unwrap();
@@ -2766,7 +3048,9 @@ else:
             stderr_excerpt: String::new(),
         };
         assert_eq!(
-            slot.finish_bounded(&command, &pending).unwrap_err().0,
+            slot.finish_bounded(&command, &pending, false)
+                .unwrap_err()
+                .0,
             "ANALYSIS_AI_STOP_PENDING"
         );
         assert!(slot.deployment.is_some());

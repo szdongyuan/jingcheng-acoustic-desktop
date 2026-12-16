@@ -1351,6 +1351,11 @@ pub(crate) mod tests {
             ("/ai_models/0/decision_threshold", json!(0.3)),
             ("/ai_models/0/timeout_ms", json!(-1)),
             ("/ai_models/0/recipe/execution_revision", json!("bad")),
+            (
+                "/ai_models/0/recipe/execution_mode",
+                json!({"resident_process":null}),
+            ),
+            ("/ai_strategy/strategy", json!({"at_least_n":null})),
             ("/ai_models/0/recipe/params", Value::Null),
             ("/ai_models/0/recipe/timeout_seconds", json!(2.0)),
         ] {

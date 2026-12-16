@@ -350,11 +350,17 @@ pub(crate) fn frozen_multi_ai(
         .as_array()
         .filter(|rows| (1..=MAX_MULTI_AI_MODELS).contains(&rows.len()))
         .ok_or(INVALID)?;
+    // Serde also accepts externally tagged unit variants; the snapshot wire format does not.
+    if !analysis["ai_strategy"]["strategy"].is_string() {
+        return Err(INVALID);
+    }
     let strategy = FrozenAiStrategy::deserialize(&analysis["ai_strategy"]).map_err(|_| INVALID)?;
     let mut models = Vec::with_capacity(raw.len());
     let mut ids = std::collections::HashSet::new();
     for (order, row) in raw.iter().enumerate() {
-        if !row["recipe"].is_object() || !row["recipe"]["timeout_seconds"].is_f64() {
+        if !row["recipe"]["execution_mode"].is_string()
+            || !row["recipe"]["timeout_seconds"].is_f64()
+        {
             return Err(INVALID);
         }
         let model = FrozenAiModel::deserialize(row).map_err(|_| INVALID)?;
@@ -1203,6 +1209,17 @@ pub(crate) mod tests {
         let legacy = multi_plan(&db).config_snapshot;
         assert_eq!(legacy["analysis"].as_object().unwrap().len(), 6);
         assert_eq!(legacy["analysis"]["toolchain"]["toolchain_id"], "main");
+    }
+
+    #[test]
+    fn multi_ai_frozen_strategy_requires_a_string_not_an_externally_tagged_object() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        install_multi(&db);
+        let mut analysis = multi_plan(&db).config_snapshot["analysis"].take();
+        analysis["ai_strategy"] = json!({"strategy":"all_pass","min_pass_count":null});
+        assert!(frozen_multi_ai(&analysis).is_ok());
+        analysis["ai_strategy"]["strategy"] = json!({"all_pass":null});
+        assert!(frozen_multi_ai(&analysis).is_err());
     }
 
     #[test]

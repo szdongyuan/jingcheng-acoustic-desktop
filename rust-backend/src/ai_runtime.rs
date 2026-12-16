@@ -394,7 +394,13 @@ impl Supervisor {
 
         match input {
             Some(input) => {
-                let mut response = resident_result(&process, input, request_id, deadline);
+                let mut response = resident_result(
+                    &process,
+                    input,
+                    request_id,
+                    deadline,
+                    request_limit.is_some(),
+                );
                 observed.exit_code = process.exit_code().ok().flatten();
                 if response.is_ok() && (deadline.cancelled)() {
                     response = Err(RunError::Cancelled);
@@ -601,6 +607,7 @@ fn resident_result(
     input: Vec<u8>,
     request_id: &str,
     deadline: &Deadline<'_>,
+    bounded: bool,
 ) -> Result<Value, RunError> {
     deadline.check()?;
     if !idle_ready(process) {
@@ -633,7 +640,7 @@ fn resident_result(
                     ));
                 }
                 deadline.check()?;
-                result = Some((decode_resident(&line, request_id)?, Instant::now()));
+                result = Some((decode_resident(&line, request_id, bounded)?, Instant::now()));
                 continue;
             }
             Err(TryRecvError::Empty) => false,
@@ -667,7 +674,7 @@ fn resident_result(
     }
 }
 
-fn decode_resident(line: &[u8], expected: &str) -> Result<Value, RunError> {
+fn decode_resident(line: &[u8], expected: &str, bounded: bool) -> Result<Value, RunError> {
     let mut value: Value = serde_json::from_slice(line)
         .map_err(|_| RunError::Protocol("驻留 AI 响应不是有效的 JSONL".into()))?;
     let envelope = value
@@ -689,6 +696,9 @@ fn decode_resident(line: &[u8], expected: &str) -> Result<Value, RunError> {
                 .get("error")
                 .and_then(Value::as_str)
                 .filter(|value| !value.trim().is_empty())
+                // Preserve the useful part of a bounded model error before this
+                // transport excerpt is shortened again for the saved result.
+                .map(|value| if bounded { value.trim() } else { value })
                 .unwrap_or("驻留 AI 返回错误")
                 .chars()
                 .take(2_000)
@@ -791,16 +801,16 @@ mod tests {
     fn resident_checks_both_request_ids_and_preserves_the_inner_response() {
         let good = br#"{"message_type":"result","request_id":"r1","response":{"protocol_version":1,"request_id":"r1","ai_result":{"ai_label":"ok"}}}"#;
         assert_eq!(
-            decode_resident(good, "r1").unwrap()["ai_result"]["ai_label"],
+            decode_resident(good, "r1", false).unwrap()["ai_result"]["ai_label"],
             "ok"
         );
         assert!(matches!(
-            decode_resident(good, "r2"),
+            decode_resident(good, "r2", false),
             Err(RunError::Protocol(_))
         ));
         let stale = br#"{"message_type":"result","request_id":"r2","response":{"protocol_version":1,"request_id":"r1"}}"#;
         assert!(matches!(
-            decode_resident(stale, "r2"),
+            decode_resident(stale, "r2", false),
             Err(RunError::Protocol(_))
         ));
     }
