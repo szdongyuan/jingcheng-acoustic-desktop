@@ -836,6 +836,119 @@ fn check_cancelled(cancelled: &impl Fn() -> bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::develop_analysis_rpc::publication_tests::{AiCase, PublishedCapture};
+    use crate::develop_plc_output_plan::Field;
+
+    fn resolve_capture(capture: &PublishedCapture) -> Result<VerifiedPlcResult> {
+        resolve(
+            &capture.runs,
+            &capture.station,
+            &capture.checkpoint,
+            &capture.attempt.audio.audio_id,
+            &capture.attempt.attempt_id,
+            capture.revision,
+            || false,
+        )
+    }
+
+    #[test]
+    fn multi_ai_resolution_writes_one_headline_and_the_strategy_verdict() {
+        for (case, verdict) in [
+            (AiCase::AllPass, Verdict::Fail),
+            (AiCase::AnyPass, Verdict::Pass),
+        ] {
+            let capture = PublishedCapture::new(case, true);
+            let verified = resolve_capture(&capture).unwrap();
+            assert_eq!(verified.verdict(), verdict);
+            assert_eq!(verified.values().ai_score, Some(0.48));
+            let bit = |field, bit, value| S7Write::Bit {
+                field,
+                db: 7,
+                byte: 0,
+                bit,
+                value,
+            };
+            assert_eq!(
+                verified.writes(),
+                &[
+                    S7Write::Int16 {
+                        field: Field::Error,
+                        db: 7,
+                        byte: 104,
+                        big_endian: [0, 0]
+                    },
+                    bit(Field::Result, 5, verdict == Verdict::Pass),
+                    S7Write::Real32 {
+                        field: Field::AiScore,
+                        db: 7,
+                        byte: 140,
+                        big_endian: 0.48_f32.to_be_bytes()
+                    },
+                    bit(Field::Finish, 4, true),
+                    bit(Field::Testing, 3, false),
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn multi_ai_resolution_rejects_repacked_non_headline_evidence() {
+        let capture = PublishedCapture::new(AiCase::AnyPass, true);
+        resolve_capture(&capture).unwrap();
+        let db = rusqlite::Connection::open(&capture.runs).unwrap();
+        for (field, value) in [
+            ("deployment_sha256", json!("ab".repeat(32))),
+            ("passed", json!(true)),
+        ] {
+            let mut altered = capture.result.clone();
+            let advisory = &mut altered["review"]["ai_result"]["models"][2];
+            assert_ne!(advisory[field], value);
+            advisory[field] = value;
+            // Recompute the outer file digest so only the AI evidence check can detect the edit.
+            let artifact = crate::develop_analysis_artifacts::publish(
+                &capture.runs,
+                &capture.attempt.attempt_id,
+                &capture.judgment,
+                &altered,
+                &|| false,
+            )
+            .unwrap();
+            db.execute(
+                "UPDATE analysis_attempt SET result_payload_json=?1 WHERE attempt_id=?2",
+                params![artifact.reference_json(), capture.attempt.attempt_id],
+            )
+            .unwrap();
+            let error = resolve_capture(&capture)
+                .err()
+                .expect("altered AI evidence accepted");
+            assert_eq!(error.0, "PLC_RESULT_INVALID");
+            assert!(error.1.contains("AI"), "{error:?}");
+        }
+    }
+
+    #[test]
+    fn multi_ai_missing_headline_only_blocks_a_mapped_score_register() {
+        for (case, verdict) in [
+            (AiCase::AllTimeout, Verdict::Fail),
+            (AiCase::AdvisoryFirstTimeout, Verdict::Pass),
+        ] {
+            let unmapped = PublishedCapture::new(case, false);
+            let verified = resolve_capture(&unmapped).unwrap();
+            assert_eq!(verified.verdict(), verdict);
+            assert_eq!(verified.values().ai_score, None);
+            assert_eq!(verified.writes().len(), 4);
+            assert!(!verified
+                .writes()
+                .iter()
+                .any(|write| matches!(write, S7Write::Real32 { .. })));
+            let mapped = PublishedCapture::new(case, true);
+            let error = resolve_capture(&mapped)
+                .err()
+                .expect("enabled AI cannot write a sentinel");
+            assert_eq!(error.0, "PLC_RESULT_METRIC_UNAVAILABLE");
+            assert!(error.1.contains("AiScore"), "{error:?}");
+        }
+    }
 
     fn result_json() -> Value {
         json!({

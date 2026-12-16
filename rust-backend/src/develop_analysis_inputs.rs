@@ -66,6 +66,10 @@ struct FrozenExecution {
     execution_timeout_seconds: f64,
     queue_timeout_seconds: Value,
     toolchain: Value,
+    #[serde(default)]
+    ai_models: Option<Value>,
+    #[serde(default)]
+    ai_strategy: Option<Value>,
 }
 
 #[derive(Deserialize)]
@@ -138,6 +142,8 @@ impl FrozenDevelopAnalysis {
                     .as_f64()
                     .is_some_and(positive))
             || !(analysis.toolchain.is_null() || analysis.toolchain.is_object())
+            || analysis.ai_models.is_some() != analysis.ai_strategy.is_some()
+            || analysis.ai_models.is_some() && analysis.toolchain.is_null()
         {
             return Err(AnalysisError::Unavailable(
                 "冻结分析配置与录音身份或算法版本不一致",
@@ -779,6 +785,22 @@ mod tests {
         .unwrap();
         assert_eq!(sample[0], 1.0);
         assert_eq!(wav.frames_read(), 2);
+    }
+
+    #[test]
+    fn multi_ai_decodes_paired_fields_without_relaxing_revision_or_unknown_keys() {
+        let mut snapshot = envelope();
+        let decode =
+            |value: &Value| FrozenDevelopAnalysis::decode(facts(), &value.to_string(), CALIBRATION);
+        snapshot["analysis"]["toolchain"] = json!({"toolchain_id":"first"});
+        snapshot["analysis"]["ai_models"] = json!([{"order":0,"toolchain_id":"first"}]);
+        snapshot["analysis"]["ai_strategy"] = json!({"strategy":"all_pass","min_pass_count":null});
+        decode(&snapshot).unwrap();
+        let mut unknown = snapshot.clone();
+        unknown["analysis"]["unexpected"] = Value::Null;
+        assert!(decode(&unknown).is_err());
+        snapshot["analysis"]["algorithm_revision"] = json!("ai-unavailable");
+        assert!(decode(&snapshot).is_err());
     }
 
     #[test]

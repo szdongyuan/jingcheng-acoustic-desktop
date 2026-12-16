@@ -570,6 +570,59 @@ mod tests {
     }
 
     #[test]
+    fn multi_ai_limit_uses_mirrored_decider_override_then_its_toolchain_default() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("limits.db");
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE test_config_table(config_id INTEGER PRIMARY KEY);
+             INSERT INTO test_config_table VALUES (10);
+             CREATE TABLE test_config_ai_binding_table(
+                binding_id INTEGER PRIMARY KEY, config_id INTEGER UNIQUE, enabled INTEGER,
+                toolchain_id TEXT REFERENCES ai_toolchain_table, timeout_ms INTEGER, params_json TEXT);
+             CREATE TABLE ai_toolchain_table(
+                toolchain_id TEXT PRIMARY KEY, display_name TEXT, version TEXT, entrypoint TEXT,
+                package_dir TEXT, protocol_version INTEGER, execution_mode TEXT,
+                default_timeout_ms INTEGER, params_json TEXT, enabled INTEGER);",
+        ).unwrap();
+        for (id, threshold) in [("advisor", 0.1), ("primary", 0.55)] {
+            conn.execute(
+                "INSERT INTO ai_toolchain_table VALUES
+                    (?1,?1,'1','test.exe',?2,1,'oneshot_process',5000,?3,1)",
+                (
+                    id,
+                    directory.path().to_str().unwrap(),
+                    json!({"decision_threshold":threshold}).to_string(),
+                ),
+            )
+            .unwrap();
+        }
+        for (threshold, expected) in [(Some(0.75), 0.75), (None, 0.55)] {
+            let status =
+                crate::ai_settings::call("config.ai_status", &path, &json!({"config_id":"10"}))
+                    .unwrap();
+            crate::ai_settings::call(
+                "config.update_ai",
+                &path,
+                &json!({
+                    "config_id":"10", "revision":status["revision"], "enabled":true,
+                    "strategy":"all_pass", "min_pass_count":null, "models":[
+                        {"toolchain_id":"advisor", "enabled":true, "is_deciding":false,
+                         "decision_threshold":0.9, "timeout_ms":null},
+                        {"toolchain_id":"primary", "enabled":true, "is_deciding":true,
+                         "decision_threshold":threshold, "timeout_ms":null},
+                    ]
+                }),
+            )
+            .unwrap();
+            assert_eq!(
+                read_ai_decision_threshold(&conn, 10).unwrap(),
+                Some(expected)
+            );
+        }
+    }
+
+    #[test]
     fn plc_limit_values_prefer_product_model_and_load_ai_decision_threshold() {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(

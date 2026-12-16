@@ -901,6 +901,20 @@ fn validate_capture_envelope(value: &Value) -> Result<()> {
                 && toolchain["params"].is_object()
                 && positive_float(&toolchain["timeout_seconds"]))
     });
+    let valid_execution = match (analysis.get("ai_models"), analysis.get("ai_strategy")) {
+        (None, None) => object_len(analysis, 6),
+        (Some(Value::Null), Some(Value::Null)) => {
+            object_len(analysis, 8)
+                && analysis["toolchain"].is_null()
+                && analysis["algorithm_revision"]
+                    == crate::develop_capture_plan::AI_UNAVAILABLE_REVISION
+        }
+        (Some(_), Some(_)) => {
+            object_len(analysis, 8)
+                && crate::develop_capture_plan::frozen_multi_ai(analysis).is_ok()
+        }
+        _ => false,
+    };
     if !object_len(value, 5)
         || value["schema"].as_str() != Some("analysis-input/v1")
         || !value["config"].is_object()
@@ -908,7 +922,7 @@ fn validate_capture_envelope(value: &Value) -> Result<()> {
         || !object_len(captured_mapping, 2)
         || captured_mapping["schema"].as_str() != Some("audio-channel-map/v1")
         || !valid_order
-        || !object_len(analysis, 6)
+        || !valid_execution
         || !analysis["window_start_seconds"].is_f64()
         || !analysis["window_end_seconds"].is_f64()
         || !valid_window
@@ -1276,6 +1290,85 @@ pub(crate) mod tests {
             accepted_at: UNIX_EPOCH + Duration::from_secs(1_726_000_000),
             wav_encoding,
         }
+    }
+
+    #[test]
+    fn multi_ai_admission_accepts_only_complete_paired_snapshots() {
+        use crate::develop_capture_plan::tests::{install_multi, multi_plan};
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        install_multi(&db);
+        let plan = multi_plan(&db);
+        let snapshot = plan.config_snapshot;
+        validate_capture_envelope(&snapshot).unwrap();
+        let facts = jingchen_backend::develop_analysis_inputs::RegisteredPcmFacts {
+            audio_id: AUDIO_A,
+            config_id: plan.config_id,
+            hardware_id: plan.hardware.hardware_id,
+            sample_rate: plan.spec.sample_rate,
+            channel_count: plan.spec.channels,
+            frame_count: plan.spec.expected_frames,
+        };
+        jingchen_backend::develop_analysis_inputs::FrozenDevelopAnalysis::decode(
+            facts,
+            &snapshot.to_string(),
+            &plan.calibration_snapshot.to_string(),
+        )
+        .unwrap();
+        #[cfg(feature = "production-audio")]
+        assert!(crate::develop_analysis_store::check_initial_analysis_input(&snapshot).unwrap());
+        assert_eq!(snapshot["analysis"].as_object().unwrap().len(), 8);
+        for key in [
+            "ai_models",
+            "ai_strategy",
+            "toolchain",
+            "queue_timeout_seconds",
+        ] {
+            let mut bad = snapshot.clone();
+            bad["analysis"].as_object_mut().unwrap().remove(key);
+            assert!(validate_capture_envelope(&bad).is_err());
+            bad["analysis"]["unknown"] = Value::Null;
+            assert!(validate_capture_envelope(&bad).is_err());
+        }
+        let model = &snapshot["analysis"]["ai_models"][0];
+        let recipe_tuple = model["recipe"]
+            .as_object()
+            .unwrap()
+            .values()
+            .cloned()
+            .collect::<Vec<_>>();
+        for (path, value) in [
+            ("/ai_models/0/recipe", Value::Array(recipe_tuple)),
+            ("/toolchain", Value::Null),
+            ("/toolchain", model["recipe"].clone()),
+            ("/ai_models", Value::Null),
+            ("/ai_models", json!([])),
+            ("/ai_models", json!(vec![model; 17])),
+            ("/ai_strategy", Value::Null),
+            ("/ai_strategy/min_pass_count", json!(2)),
+            ("/ai_strategy/strategy", json!("unknown")),
+            ("/ai_models/0/order", json!(1)),
+            ("/ai_models/0/is_deciding", json!(1)),
+            ("/ai_models/0/decision_threshold", json!(0.3)),
+            ("/ai_models/0/timeout_ms", json!(-1)),
+            ("/ai_models/0/recipe/execution_revision", json!("bad")),
+            (
+                "/ai_models/0/recipe/execution_mode",
+                json!({"resident_process":null}),
+            ),
+            ("/ai_strategy/strategy", json!({"at_least_n":null})),
+            ("/ai_models/0/recipe/params", Value::Null),
+            ("/ai_models/0/recipe/timeout_seconds", json!(2.0)),
+        ] {
+            let mut bad = snapshot.clone();
+            *bad["analysis"].pointer_mut(path).unwrap() = value;
+            assert!(validate_capture_envelope(&bad).is_err(), "{path}");
+        }
+        db.execute("UPDATE ai_toolchain_table SET enabled=0", [])
+            .unwrap();
+        let mut unavailable = multi_plan(&db).config_snapshot;
+        validate_capture_envelope(&unavailable).unwrap();
+        unavailable["analysis"]["algorithm_revision"] = json!("legacy-judgment/v1");
+        assert!(validate_capture_envelope(&unavailable).is_err());
     }
 
     fn sealed_wav(

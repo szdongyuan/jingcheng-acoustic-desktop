@@ -17,11 +17,12 @@ use rusqlite::{
     OptionalExtension, Row, Transaction,
 };
 use serde::{
-    de::{IgnoredAny, MapAccess, SeqAccess, Visitor},
+    de::{Error as _, IgnoredAny, MapAccess, SeqAccess, Visitor},
     Deserialize, Deserializer, Serialize,
 };
 use serde_json::{json, value::RawValue, Value};
 
+use crate::ai_settings::MAX_MULTI_AI_MODELS;
 use crate::develop_run_judgment::{develop_run_id, develop_uuid, read_saved_result};
 
 const APPLICATION_ID: i64 = 1_245_924_688;
@@ -620,11 +621,182 @@ struct SavedCardReview {
 struct HistoryCardSummary {
     rows: Vec<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    ai_models: Option<Vec<HistoryAiModelSummary>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ai_strategy: Option<HistoryAiStrategySummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     steady_segment: Option<jingchen_backend::record_analysis::ChannelSteadySegmentAnalysis>,
     #[serde(skip_serializing_if = "Option::is_none")]
     steady_segment_channel_label: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     steady_segment_failures: Vec<SteadySegmentCardFailure>,
+}
+
+#[derive(Clone, PartialEq, Serialize)]
+struct AiText(String);
+
+impl<'de> Deserialize<'de> for AiText {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        struct Text;
+        impl Visitor<'_> for Text {
+            type Value = AiText;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("short AI summary text")
+            }
+
+            fn visit_str<E: serde::de::Error>(self, text: &str) -> std::result::Result<AiText, E> {
+                if text.len() > MAX_SHORT_TEXT_BYTES || text.contains('\0') {
+                    return Err(E::custom("invalid AI summary text"));
+                }
+                Ok(AiText(text.to_owned()))
+            }
+        }
+        deserializer.deserialize_str(Text)
+    }
+}
+
+// Nullable fields are required on the wire: a missing field is not an explicit null.
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct HistoryAiModelSummary {
+    order: usize,
+    toolchain_id: AiText,
+    display_name: AiText,
+    is_deciding: bool,
+    status: AiText,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    score: Option<f64>,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    threshold: Option<f64>,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    passed: Option<bool>,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    ai_label: Option<AiText>,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    error_message: Option<AiText>,
+    duration_ms: u64,
+    is_headline: bool,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct HistoryAiStrategySummary {
+    strategy: AiText,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    min_pass_count: Option<usize>,
+    deciding_count: usize,
+    deciding_passed_count: usize,
+    advisory_count: usize,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    headline_toolchain_id: Option<AiText>,
+}
+
+// Serde also accepts positional arrays for derived structs. Artifacts must use objects.
+struct AiObject<T>(T);
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for AiObject<T> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        struct Object<T>(std::marker::PhantomData<T>);
+        impl<'de, T: Deserialize<'de>> Visitor<'de> for Object<T> {
+            type Value = AiObject<T>;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("AI summary object")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(
+                self,
+                map: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                T::deserialize(serde::de::value::MapAccessDeserializer::new(map)).map(AiObject)
+            }
+        }
+        deserializer.deserialize_map(Object(std::marker::PhantomData))
+    }
+}
+
+struct CardAiModels(Vec<HistoryAiModelSummary>);
+
+impl<'de> Deserialize<'de> for CardAiModels {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        struct Models;
+        impl<'de> Visitor<'de> for Models {
+            type Value = CardAiModels;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("bounded AI model summaries")
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> std::result::Result<CardAiModels, A::Error> {
+                let mut models: Vec<HistoryAiModelSummary> = Vec::new();
+                while models.len() < MAX_MULTI_AI_MODELS {
+                    let Some(AiObject(model)) =
+                        seq.next_element::<AiObject<HistoryAiModelSummary>>()?
+                    else {
+                        break;
+                    };
+                    let valid_outcome = match (
+                        model.status.0.as_str(),
+                        model.score,
+                        model.threshold,
+                        model.passed,
+                        &model.error_message,
+                    ) {
+                        ("success", Some(score), Some(threshold), Some(passed), None) => {
+                            passed == (score >= threshold)
+                        }
+                        ("missing_score", None, Some(_), None, Some(_)) => true,
+                        (
+                            "timeout" | "process_error" | "protocol_error",
+                            None,
+                            None,
+                            None,
+                            Some(_),
+                        ) => model.ai_label.is_none(),
+                        _ => false,
+                    };
+                    if !valid_outcome
+                        || model.order != models.len()
+                        || model.toolchain_id.0.trim().is_empty()
+                        || model.display_name.0.trim().is_empty()
+                        || models
+                            .iter()
+                            .any(|prior| prior.toolchain_id == model.toolchain_id)
+                        || [model.score, model.threshold]
+                            .into_iter()
+                            .flatten()
+                            .any(|v| !(0.0..=1.0).contains(&v))
+                        || model
+                            .error_message
+                            .as_ref()
+                            .is_some_and(|text| text.0.trim().is_empty())
+                    {
+                        return Err(A::Error::custom("invalid AI model summary"));
+                    }
+                    models.push(model);
+                }
+                if models.is_empty()
+                    || (models.len() == MAX_MULTI_AI_MODELS
+                        && seq.next_element::<IgnoredAny>()?.is_some())
+                {
+                    return Err(A::Error::custom("invalid AI model count"));
+                }
+                Ok(CardAiModels(models))
+            }
+        }
+        deserializer.deserialize_seq(Models)
+    }
+}
+
+// Absent for legacy cards; explicit null or a partial pair is malformed.
+fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+    de: D,
+) -> std::result::Result<Option<T>, D::Error> {
+    T::deserialize(de).map(Some)
 }
 
 #[derive(Clone, Serialize)]
@@ -677,14 +849,56 @@ impl<'de> Deserialize<'de> for HistoryCardSummary {
         struct SavedSummary {
             #[serde(default, deserialize_with = "card_metric_rows")]
             rows: CardMetricRows,
+            #[serde(default, deserialize_with = "present")]
+            ai_models: Option<CardAiModels>,
+            #[serde(default, deserialize_with = "present")]
+            ai_strategy: Option<AiObject<HistoryAiStrategySummary>>,
             steady_segment: Option<jingchen_backend::record_analysis::ChannelSteadySegmentAnalysis>,
             steady_segment_channel_label: Option<Value>,
             steady_segment_failures: Option<CardFailures>,
         }
         let saved = SavedSummary::deserialize(deserializer)?;
+        let ai_strategy = saved.ai_strategy.map(|AiObject(strategy)| strategy);
+        let ai_models = match (saved.ai_models, &ai_strategy) {
+            (None, None) => None,
+            (Some(CardAiModels(models)), Some(strategy)) => {
+                let deciding = models.iter().filter(|m| m.is_deciding);
+                let count = deciding.clone().count();
+                let passed = deciding.clone().filter(|m| m.passed == Some(true)).count();
+                let headline = if count == 0 {
+                    Some(&models[0])
+                } else {
+                    deciding
+                        .filter_map(|m| m.score.map(|score| (score, m)))
+                        .min_by(|a, b| a.0.partial_cmp(&b.0).unwrap())
+                        .map(|(_, m)| m)
+                };
+                let valid_strategy = match (strategy.strategy.0.as_str(), strategy.min_pass_count) {
+                    ("all_pass" | "any_pass", None) => true,
+                    ("at_least_n", Some(n)) => (1..=count).contains(&n),
+                    _ => false,
+                };
+                let headline_id = headline.map(|m| &m.toolchain_id);
+                if !valid_strategy
+                    || strategy.deciding_count != count
+                    || strategy.deciding_passed_count != passed
+                    || strategy.advisory_count != models.len() - count
+                    || strategy.headline_toolchain_id.as_ref() != headline_id
+                    || models
+                        .iter()
+                        .any(|m| m.is_headline != (Some(&m.toolchain_id) == headline_id))
+                {
+                    return Err(D::Error::custom("invalid AI strategy summary"));
+                }
+                Some(models)
+            }
+            _ => return Err(D::Error::custom("incomplete AI summary")),
+        };
         let CardMetricRows { metrics, legacy_failure } = saved.rows;
         Ok(Self {
             rows: metrics,
+            ai_models,
+            ai_strategy,
             steady_segment: saved.steady_segment,
             steady_segment_channel_label: saved.steady_segment_channel_label.as_ref().and_then(card_channel_label),
             steady_segment_failures: match saved.steady_segment_failures {
@@ -1576,6 +1790,135 @@ pub(crate) mod tests {
     use sha2::{Digest, Sha256};
     use std::io::Write;
 
+    fn multi_ai_card(count: usize) -> Value {
+        let models: Vec<_> = (0..count).map(|order| json!({
+            "order":order, "toolchain_id":format!("tool-{order}"), "display_name":"模型",
+            "is_deciding":true, "status":"success", "score":0.75, "threshold":0.5, "passed":true,
+            "ai_label":"OK", "error_message":null, "duration_ms":123, "is_headline":order == 0
+        })).collect();
+        json!({"rows":[{"item_key":"ai", "actual_value":0.75, "status":"OK"}], "ai_models":models,
+            "ai_strategy":{"strategy":"at_least_n", "min_pass_count":1, "deciding_count":count,
+                "deciding_passed_count":count, "advisory_count":0, "headline_toolchain_id":"tool-0"}})
+    }
+
+    #[test]
+    fn multi_ai_card_round_trips_sixteen_models_and_omits_legacy_metadata() {
+        let mut payload = multi_ai_card(16);
+        payload["ai_models"][0]["display_name"] = json!("a".repeat(MAX_SHORT_TEXT_BYTES));
+        let card = serde_json::from_str::<HistoryCardSummary>(&payload.to_string()).unwrap();
+        assert_eq!(serde_json::to_value(card).unwrap(), payload);
+        let legacy = json!({"rows":payload["rows"]});
+        let card = serde_json::from_value::<HistoryCardSummary>(legacy.clone()).unwrap();
+        assert_eq!(serde_json::to_value(card).unwrap(), legacy);
+    }
+
+    #[test]
+    fn multi_ai_card_requires_named_fields_not_positional_arrays() {
+        for key in ["ai_models", "ai_strategy"] {
+            let mut payload = multi_ai_card(1);
+            let object = if key == "ai_models" {
+                &mut payload[key][0]
+            } else {
+                &mut payload[key]
+            };
+            *object = Value::Array(object.as_object().unwrap().values().cloned().collect());
+            assert!(
+                serde_json::from_str::<HistoryCardSummary>(&payload.to_string()).is_err(),
+                "{key}"
+            );
+        }
+    }
+
+    #[test]
+    fn multi_ai_card_accepts_fault_statuses_and_retains_the_first_advisory_headline() {
+        let mut payload = multi_ai_card(4);
+        let statuses = [
+            "process_error",
+            "protocol_error",
+            "timeout",
+            "missing_score",
+        ];
+        for (index, status) in statuses.into_iter().enumerate() {
+            let model = &mut payload["ai_models"][index];
+            model["is_deciding"] = json!(false);
+            model["status"] = json!(status);
+            model["passed"] = Value::Null;
+            model["score"] = Value::Null;
+            model["error_message"] = json!("未返回有效分数");
+            if status != "missing_score" {
+                model["threshold"] = Value::Null;
+                model["ai_label"] = Value::Null;
+            }
+        }
+        payload["rows"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("actual_value");
+        payload["ai_strategy"] = json!({"strategy":"all_pass", "min_pass_count":null, "deciding_count":0,
+            "deciding_passed_count":0, "advisory_count":4, "headline_toolchain_id":"tool-0"});
+        let card = serde_json::from_str::<HistoryCardSummary>(&payload.to_string()).unwrap();
+        assert_eq!(serde_json::to_value(card).unwrap(), payload);
+    }
+
+    #[test]
+    fn multi_ai_card_rejects_unbounded_invalid_or_inconsistent_metadata() {
+        let reject = |value: &Value| {
+            assert!(
+                serde_json::from_str::<HistoryCardSummary>(&value.to_string()).is_err(),
+                "accepted invalid multi-AI summary"
+            );
+        };
+        reject(&multi_ai_card(17));
+        reject(&multi_ai_card(0));
+        let valid = multi_ai_card(2);
+        for key in ["ai_models", "ai_strategy"] {
+            let mut bad = valid.clone();
+            bad.as_object_mut().unwrap().remove(key);
+            reject(&bad);
+            reject(&json!({key: null}));
+        }
+        let too_long = json!("界".repeat(MAX_SHORT_TEXT_BYTES / 3 + 1));
+        for (key, value) in [
+            ("status", json!("fault")),
+            ("order", json!(0)),
+            ("score", json!("NaN")),
+            ("threshold", json!(1.01)),
+            ("toolchain_id", json!("tool-0")),
+            ("is_headline", json!(true)),
+            ("display_name", too_long.clone()),
+            ("ai_label", too_long.clone()),
+            ("error_message", too_long.clone()),
+            ("passed", Value::Null),
+            ("duration_ms", json!(-1)),
+            ("unknown", json!({})),
+        ] {
+            let mut bad = valid.clone();
+            bad["ai_models"][1][key] = value;
+            reject(&bad);
+        }
+        for (key, value) in [
+            ("strategy", json!("majority")),
+            ("strategy", json!({"at_least_n":null})),
+            ("min_pass_count", json!(3)),
+            ("deciding_count", json!(100)),
+            ("advisory_count", json!(1)),
+            ("deciding_passed_count", json!(0)),
+            ("headline_toolchain_id", too_long),
+        ] {
+            let mut bad = valid.clone();
+            bad["ai_strategy"][key] = value;
+            reject(&bad);
+        }
+        let mut bad = valid.clone();
+        bad["ai_models"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("error_message");
+        reject(&bad);
+        let overflow = valid.to_string().replace("0.75", "1e999");
+        assert!(serde_json::from_str::<HistoryCardSummary>(&overflow).is_err());
+    }
+
     #[test]
     fn card_summary_preserves_only_boolean_constraint_provenance() {
         let summary: HistoryCardSummary = serde_json::from_value(json!({"rows":[
@@ -2096,9 +2439,10 @@ pub(crate) mod tests {
             params![AUDIO_A, RUN_A],
         ).unwrap();
 
+        let ai = multi_ai_card(2);
         let payload = json!({"judgment":"PASS","result":{
             "displayed_config_id":7,
-            "summary_payload":{"rows":[
+            "summary_payload":{"ai_models":ai["ai_models"],"ai_strategy":ai["ai_strategy"],"rows":[
                 {"item_key":"spl","actual_display":"66.50 dB SPL","status":"PASS"},
                 {"item_key":"spl_average","actual_display":"61.00 dB SPL"}
             ]}
@@ -2138,6 +2482,9 @@ pub(crate) mod tests {
         assert_eq!(cached_populate["entries"][0]["summary_payload"]["rows"][0]["actual_display"], "66.50 dB SPL");
         let cached_hit = list(&path, &params).unwrap();
         assert_eq!(cached_hit["entries"][0]["summary_payload"], cached_populate["entries"][0]["summary_payload"]);
+        for key in ["ai_models", "ai_strategy"] {
+            assert_eq!(cached_hit["entries"][0]["summary_payload"][key], ai[key]);
+        }
 
         fs::remove_file(&artifact_file).unwrap();
         let after_delete = list(&path, &params).unwrap();

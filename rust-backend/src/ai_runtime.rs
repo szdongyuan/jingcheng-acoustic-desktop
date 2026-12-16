@@ -94,6 +94,7 @@ impl From<RunError> for ArchiveRuntimeError {
 
 #[derive(Debug)]
 pub(crate) struct RunOutcome {
+    pub shutdown_confirmed: bool,
     pub response: Result<Value, RunError>,
     pub duration_ms: u64,
     pub exit_code: Option<i32>,
@@ -131,6 +132,37 @@ impl Supervisor {
         })
     }
 
+    pub(crate) fn has_resident_bounded(
+        &self,
+        spec: &CommandSpec,
+        max_response_bytes: usize,
+    ) -> bool {
+        self.residents.iter().any(|(existing, policy, process)| {
+            existing == spec
+                && *policy == ResponsePolicy::Archive(max_response_bytes)
+                && idle_ready(process)
+        })
+    }
+
+    pub(crate) fn run_bounded(
+        &mut self,
+        spec: &CommandSpec,
+        work_dir: &Path,
+        request: &Value,
+        timeout: Duration,
+        max_response_bytes: usize,
+        cancelled: impl Fn() -> bool + Send + Sync,
+    ) -> RunOutcome {
+        self.run_observed(
+            spec,
+            work_dir,
+            request,
+            timeout,
+            ResponsePolicy::Archive(max_response_bytes),
+            &cancelled,
+        )
+    }
+
     pub(crate) fn run(
         &mut self,
         spec: &CommandSpec,
@@ -139,18 +171,69 @@ impl Supervisor {
         timeout: Duration,
         cancelled: impl Fn() -> bool + Send + Sync,
     ) -> RunOutcome {
+        self.run_observed(
+            spec,
+            work_dir,
+            request,
+            timeout,
+            ResponsePolicy::Legacy,
+            &cancelled,
+        )
+    }
+
+    fn run_observed(
+        &mut self,
+        spec: &CommandSpec,
+        work_dir: &Path,
+        request: &Value,
+        timeout: Duration,
+        policy: ResponsePolicy,
+        cancelled: &dyn Fn() -> bool,
+    ) -> RunOutcome {
         let started = Instant::now();
         let deadline = Deadline {
             started,
             timeout,
-            cancelled: &cancelled,
+            cancelled,
         };
         let mut observed = Observation::default();
-        let mut response = self.execute(spec, work_dir, request, &deadline, &mut observed);
-        if matches!(response, Err(RunError::Cancelled | RunError::Timeout)) && !self.shutdown() {
+        let request_limit = match policy {
+            ResponsePolicy::Legacy => None,
+            ResponsePolicy::Archive(limit) => Some(limit),
+        };
+        let mut response = self
+            .execute_limited(
+                spec,
+                work_dir,
+                request,
+                &deadline,
+                policy,
+                request_limit,
+                &mut observed,
+            )
+            .map_err(|error| match error {
+                ArchiveRuntimeError::Runtime(RunError::InvalidOutput(message))
+                    if policy != ResponsePolicy::Legacy =>
+                {
+                    RunError::Protocol(message)
+                }
+                ArchiveRuntimeError::Runtime(error) => error,
+                ArchiveRuntimeError::LaunchFailed(message) => RunError::Process(message),
+            });
+        let shutdown_confirmed = if matches!(response, Err(RunError::Cancelled | RunError::Timeout))
+        {
+            self.shutdown()
+        } else {
+            self.closing.is_empty()
+        };
+        if !shutdown_confirmed
+            && policy == ResponsePolicy::Legacy
+            && matches!(response, Err(RunError::Cancelled | RunError::Timeout))
+        {
             response = Err(RunError::Process("AI 进程关闭尚未确认".into()));
         }
         RunOutcome {
+            shutdown_confirmed,
             response,
             duration_ms: started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64,
             exit_code: observed.exit_code,
@@ -185,6 +268,7 @@ impl Supervisor {
             request,
             &deadline,
             ResponsePolicy::Archive(max_response_bytes),
+            None,
             &mut Observation::default(),
         );
         if matches!(
@@ -221,28 +305,7 @@ impl Supervisor {
         all_closed
     }
 
-    fn execute(
-        &mut self,
-        spec: &CommandSpec,
-        work_dir: &Path,
-        request: &Value,
-        deadline: &Deadline<'_>,
-        observed: &mut Observation,
-    ) -> Result<Value, RunError> {
-        self.execute_limited(
-            spec,
-            work_dir,
-            request,
-            deadline,
-            ResponsePolicy::Legacy,
-            observed,
-        )
-        .map_err(|error| match error {
-            ArchiveRuntimeError::Runtime(error) => error,
-            ArchiveRuntimeError::LaunchFailed(message) => RunError::Process(message),
-        })
-    }
-
+    #[allow(clippy::too_many_arguments)]
     fn execute_limited(
         &mut self,
         spec: &CommandSpec,
@@ -250,6 +313,7 @@ impl Supervisor {
         request: &Value,
         deadline: &Deadline<'_>,
         policy: ResponsePolicy,
+        request_limit: Option<usize>,
         observed: &mut Observation,
     ) -> Result<Value, ArchiveRuntimeError> {
         deadline.check()?;
@@ -257,15 +321,18 @@ impl Supervisor {
             return Err(RunError::Process("上一次 AI 进程关闭尚未确认".into()).into());
         }
         let request_id = request_id(request)?;
-        let files = RunFiles::prepare(work_dir, request)?;
+        let files = RunFiles::prepare(work_dir, request, request_limit)?;
         let resident = spec.mode == ExecutionMode::Resident;
         let input = if resident {
-            let mut wire = encode(&AnalyzeMessage {
-                message_type: "analyze",
-                request_id,
-                request,
-                artifacts_dir: &files.artifacts,
-            })?;
+            let mut wire = encode_request(
+                &AnalyzeMessage {
+                    message_type: "analyze",
+                    request_id,
+                    request,
+                    artifacts_dir: &files.artifacts,
+                },
+                request_limit.map(|limit| limit.saturating_sub(1)),
+            )?;
             wire.push(b'\n');
             Some(wire)
         } else {
@@ -327,7 +394,13 @@ impl Supervisor {
 
         match input {
             Some(input) => {
-                let mut response = resident_result(&process, input, request_id, deadline);
+                let mut response = resident_result(
+                    &process,
+                    input,
+                    request_id,
+                    deadline,
+                    request_limit.is_some(),
+                );
                 observed.exit_code = process.exit_code().ok().flatten();
                 if response.is_ok() && (deadline.cancelled)() {
                     response = Err(RunError::Cancelled);
@@ -431,7 +504,11 @@ struct RunFiles {
 }
 
 impl RunFiles {
-    fn prepare(dir: &Path, request: &Value) -> Result<Self, RunError> {
+    fn prepare(
+        dir: &Path,
+        request: &Value,
+        request_limit: Option<usize>,
+    ) -> Result<Self, RunError> {
         if !dir.is_absolute() {
             return Err(RunError::Process("AI 工作目录须为绝对路径".into()));
         }
@@ -458,7 +535,7 @@ impl RunFiles {
             Err(error) => return Err(file_error(error)),
             Ok(_) => return Err(RunError::Process("AI 工作目录已有旧响应文件".into())),
         }
-        let request = encode(request)?;
+        let request = encode_request(request, request_limit)?;
         fs::create_dir(&files.artifacts).map_err(file_error)?;
         OpenOptions::new()
             .write(true)
@@ -530,6 +607,7 @@ fn resident_result(
     input: Vec<u8>,
     request_id: &str,
     deadline: &Deadline<'_>,
+    bounded: bool,
 ) -> Result<Value, RunError> {
     deadline.check()?;
     if !idle_ready(process) {
@@ -562,7 +640,7 @@ fn resident_result(
                     ));
                 }
                 deadline.check()?;
-                result = Some((decode_resident(&line, request_id)?, Instant::now()));
+                result = Some((decode_resident(&line, request_id, bounded)?, Instant::now()));
                 continue;
             }
             Err(TryRecvError::Empty) => false,
@@ -596,7 +674,7 @@ fn resident_result(
     }
 }
 
-fn decode_resident(line: &[u8], expected: &str) -> Result<Value, RunError> {
+fn decode_resident(line: &[u8], expected: &str, bounded: bool) -> Result<Value, RunError> {
     let mut value: Value = serde_json::from_slice(line)
         .map_err(|_| RunError::Protocol("驻留 AI 响应不是有效的 JSONL".into()))?;
     let envelope = value
@@ -618,6 +696,9 @@ fn decode_resident(line: &[u8], expected: &str) -> Result<Value, RunError> {
                 .get("error")
                 .and_then(Value::as_str)
                 .filter(|value| !value.trim().is_empty())
+                // Preserve the useful part of a bounded model error before this
+                // transport excerpt is shortened again for the saved result.
+                .map(|value| if bounded { value.trim() } else { value })
                 .unwrap_or("驻留 AI 返回错误")
                 .chars()
                 .take(2_000)
@@ -677,21 +758,33 @@ fn read_response(
     check_response(response, request_id)
 }
 
-fn encode(value: &impl Serialize) -> Result<Vec<u8>, RunError> {
-    let mut bytes = BoundedJson(Vec::new());
-    serde_json::to_writer(&mut bytes, value)
-        .map_err(|error| RunError::Process(format!("无法编码 AI 请求：{error}")))?;
-    Ok(bytes.0)
+fn encode_request(value: &impl Serialize, limit: Option<usize>) -> Result<Vec<u8>, RunError> {
+    let mut writer = BoundedJson {
+        bytes: Vec::new(),
+        limit: limit.unwrap_or(MAX_JSON_BYTES),
+    };
+    serde_json::to_writer(&mut writer, value).map_err(|error| {
+        let message = format!("无法编码 AI 请求：{error}");
+        if limit.is_some() {
+            RunError::Protocol(message)
+        } else {
+            RunError::Process(message)
+        }
+    })?;
+    Ok(writer.bytes)
 }
 
-struct BoundedJson(Vec<u8>);
+struct BoundedJson {
+    bytes: Vec<u8>,
+    limit: usize,
+}
 
 impl Write for BoundedJson {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-        if data.len() > MAX_JSON_BYTES - self.0.len() {
+        if data.len() > self.limit - self.bytes.len() {
             return Err(io::Error::other("AI 请求超出 JSON 大小限制"));
         }
-        self.0.extend_from_slice(data);
+        self.bytes.extend_from_slice(data);
         Ok(data.len())
     }
 
@@ -708,16 +801,16 @@ mod tests {
     fn resident_checks_both_request_ids_and_preserves_the_inner_response() {
         let good = br#"{"message_type":"result","request_id":"r1","response":{"protocol_version":1,"request_id":"r1","ai_result":{"ai_label":"ok"}}}"#;
         assert_eq!(
-            decode_resident(good, "r1").unwrap()["ai_result"]["ai_label"],
+            decode_resident(good, "r1", false).unwrap()["ai_result"]["ai_label"],
             "ok"
         );
         assert!(matches!(
-            decode_resident(good, "r2"),
+            decode_resident(good, "r2", false),
             Err(RunError::Protocol(_))
         ));
         let stale = br#"{"message_type":"result","request_id":"r2","response":{"protocol_version":1,"request_id":"r1"}}"#;
         assert!(matches!(
-            decode_resident(stale, "r2"),
+            decode_resident(stale, "r2", false),
             Err(RunError::Protocol(_))
         ));
     }
@@ -980,8 +1073,111 @@ for count, line in enumerate(sys.stdin, 1):
     }
 
     #[test]
+    fn multi_ai_bounded_supervision_caps_wire_and_responses_and_preserves_observations() {
+        use serde_json::json;
+        const LIMIT: usize = 256 * 1024;
+        let root = tempfile::tempdir().unwrap();
+        fs::write(root.path().join("bounded.py"), r#"
+import json, sys
+from pathlib import Path
+Path('launched').touch()
+def reply(r):
+    print('observed', file=sys.stderr, flush=True)
+    return dict(protocol_version=1, request_id=r['request_id'], payload='x'*r['size'])
+if '--request' in sys.argv:
+    r = json.loads(Path(sys.argv[2]).read_bytes())
+    Path(sys.argv[4]).write_text(json.dumps(reply(r)))
+else:
+    for line in sys.stdin:
+        r = json.loads(line)['request']
+        print(json.dumps(dict(message_type='result', request_id=r['request_id'], response=reply(r))), flush=True)
+"#).unwrap();
+        let mut supervisor = Supervisor::default();
+        let run = |sup: &mut Supervisor, name: &str, mode, size, fill| {
+            let spec = CommandSpec {
+                entrypoint: "python.exe -I bounded.py".into(),
+                package_dir: root.path().to_owned(),
+                mode,
+                identity: "bounded".into(),
+            };
+            let dir = root.path().join(name);
+            fs::create_dir(&dir).unwrap();
+            let request =
+                json!({"protocol_version":1,"request_id":"id","size":size,"fill":"y".repeat(fill)});
+            assert!(request.to_string().len() <= LIMIT);
+            let result =
+                sup.run_bounded(&spec, &dir, &request, Duration::from_secs(5), LIMIT, || {
+                    false
+                });
+            assert!(result.shutdown_confirmed);
+            (spec, result)
+        };
+        let (_, wire) = run(
+            &mut supervisor,
+            "wire",
+            ExecutionMode::Resident,
+            0,
+            LIMIT - 80,
+        );
+        assert!(matches!(wire.response, Err(RunError::Protocol(_))));
+        assert!(!root.path().join("launched").exists());
+        let (spec, ok) = run(&mut supervisor, "valid", ExecutionMode::Resident, 1, 0);
+        assert_eq!(ok.response.unwrap()["payload"], "x");
+        assert!(supervisor.has_resident_bounded(&spec, LIMIT));
+        assert!(!supervisor.has_resident_bounded(&spec, LIMIT + 1));
+        assert!(!supervisor.has_resident(&spec));
+        for mode in [ExecutionMode::Resident, ExecutionMode::Oneshot] {
+            let (_, result) = run(&mut supervisor, &format!("{mode:?}"), mode, LIMIT, 0);
+            assert!(matches!(result.response, Err(RunError::Protocol(_))));
+            assert!(result.stderr_excerpt.contains("observed"));
+            if mode == ExecutionMode::Oneshot {
+                assert_eq!(result.exit_code, Some(0));
+            }
+        }
+        assert!(supervisor.shutdown());
+    }
+
+    #[test]
+    fn multi_ai_request_limit_does_not_change_archive_response_only_contract() {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(root.path().join("reply.py"), r#"
+import json, sys
+for line in sys.stdin:
+    req = json.loads(line)['request']
+    print(json.dumps(dict(message_type='result', request_id='r',response=dict(protocol_version=1,request_id='r'))),flush=True)
+"#).unwrap();
+        let spec = CommandSpec {
+            entrypoint: "python.exe -I reply.py".into(),
+            package_dir: root.path().to_owned(),
+            mode: ExecutionMode::Resident,
+            identity: "test".into(),
+        };
+        let mut sup = Supervisor::default();
+        let request =
+            |n| serde_json::json!({"protocol_version":1,"request_id":"r","data":"x".repeat(n)});
+        let timeout = Duration::from_secs(5);
+        let dir = root.path().join("archive");
+        fs::create_dir(&dir).unwrap();
+        sup.run_with_response_limit(&spec, &dir, &request(500), timeout, 256, || false)
+            .unwrap();
+        assert!(sup.shutdown());
+        let dir = root.path().join("bounded");
+        fs::create_dir(&dir).unwrap();
+        let result = sup.run_bounded(
+            &spec,
+            &dir,
+            &request(MAX_JSON_BYTES),
+            timeout,
+            256 * 1024,
+            || false,
+        );
+        assert!(matches!(result.response, Err(RunError::Protocol(_))));
+        assert!(!dir.join("request.json").exists());
+    }
+
+    #[test]
     fn request_size_is_checked_during_serialization() {
-        assert!(encode(&"x".repeat(MAX_JSON_BYTES)).is_err());
-        assert_eq!(encode(&"x".repeat(12)).unwrap().len(), 14);
+        assert!(encode_request(&"x".repeat(MAX_JSON_BYTES), None).is_err());
+        assert_eq!(encode_request(&"x".repeat(12), None).unwrap().len(), 14);
     }
 }

@@ -1,5 +1,6 @@
 //! Local AI registry authority and saved test-level binding settings.
 
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
@@ -9,7 +10,7 @@ use rusqlite::{
     types::{Value as SqlValue, ValueRef},
     Connection, Row, TransactionBehavior,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
@@ -24,6 +25,129 @@ pub(crate) const MAX_PARAMS_BYTES: usize = 1024 * 1024;
 const MAX_TOOLS: usize = 1024;
 const MAX_CATALOG_BYTES: usize = 2 * 1024 * 1024;
 pub(crate) const MAX_REVISION_BYTES: usize = 8 * 1024 * 1024;
+
+pub(crate) const MAX_MULTI_AI_MODELS: usize = 16;
+pub(crate) const MULTI_AI_KEY: &str = "multi_ai_v1";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum MultiAiStrategy {
+    AllPass,
+    AnyPass,
+    AtLeastN,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct MultiAiModelConfig {
+    pub toolchain_id: String,
+    pub enabled: bool,
+    pub is_deciding: bool,
+    pub decision_threshold: Option<f64>,
+    pub timeout_ms: Option<i64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct MultiAiConfig {
+    pub strategy: MultiAiStrategy,
+    pub min_pass_count: Option<u32>,
+    pub models: Vec<MultiAiModelConfig>,
+}
+
+pub(crate) fn parse_multi_ai_from_params(
+    params_json: Option<&str>,
+    allow_opaque_legacy: bool,
+) -> std::result::Result<Option<MultiAiConfig>, &'static str> {
+    let Some(raw) = params_json else {
+        return Ok(None);
+    };
+    if raw.len() > MAX_PARAMS_BYTES {
+        return Err("AI 绑定参数超出长度限制");
+    }
+    if raw.trim().is_empty() {
+        return Ok(None);
+    }
+    let map = match serde_json::from_str(raw) {
+        Ok(Value::Object(map)) => map,
+        Err(_)
+            if allow_opaque_legacy
+                && !raw.trim_start().starts_with('{')
+                && !raw.contains(MULTI_AI_KEY) =>
+        {
+            return Ok(None);
+        }
+        _ => return Err("AI 绑定参数 JSON 无效"),
+    };
+    let Some(raw_multi) = map.get(MULTI_AI_KEY) else {
+        return Ok(None);
+    };
+    MultiAiConfig::parse(raw_multi).map(Some)
+}
+
+impl MultiAiConfig {
+    fn parse(raw: &Value) -> std::result::Result<Self, &'static str> {
+        let obj = raw.as_object().ok_or("AI 模型或策略格式无效")?;
+        if !obj.contains_key("min_pass_count") || !raw["strategy"].is_string() {
+            return Err("AI 策略或最少通过数量字段无效");
+        }
+        let models = obj
+            .get("models")
+            .and_then(Value::as_array)
+            .ok_or("AI 模型列表无效")?;
+        if models.len() > MAX_MULTI_AI_MODELS {
+            return Err("AI 模型数量不能超过 16 个");
+        }
+        // These keys are nullable, not optional. Serde's Option also accepts omission.
+        if models.iter().any(|model| {
+            model.get("decision_threshold").is_none() || model.get("timeout_ms").is_none()
+        }) {
+            return Err("AI 模型缺少判定阈值或超时字段");
+        }
+        let cfg = Self::deserialize(raw).map_err(|_| "AI 模型或策略字段无效")?;
+        match (cfg.strategy, cfg.min_pass_count) {
+            (MultiAiStrategy::AllPass | MultiAiStrategy::AnyPass, None) => {}
+            (MultiAiStrategy::AtLeastN, Some(n))
+                if (1..=MAX_MULTI_AI_MODELS).contains(&(n as usize)) => {}
+            _ => return Err("AI 策略的最少通过数量无效"),
+        }
+        let mut ids = BTreeSet::new();
+        for model in &cfg.models {
+            if !valid_id(&model.toolchain_id) || !ids.insert(&model.toolchain_id) {
+                return Err("AI 工具链编号无效或重复");
+            }
+            if model
+                .decision_threshold
+                .is_some_and(|v| !(0.0..=1.0).contains(&v))
+            {
+                return Err("AI 判定阈值须为 0 至 1 之间的数值");
+            }
+            if model.timeout_ms.is_some_and(|ms| ms <= 0) {
+                return Err("AI 超时须为正整数毫秒");
+            }
+        }
+        Ok(cfg)
+    }
+
+    // Only AtLeastN has a count. An unsatisfied draft remains readable for repair.
+    pub(crate) fn runnable(&self) -> bool {
+        match self.min_pass_count {
+            None => self.models.iter().any(|m| m.enabled),
+            Some(n) => {
+                let deciding = self.models.iter().filter(|m| m.enabled && m.is_deciding);
+                deciding.count() >= n as usize
+            }
+        }
+    }
+}
+
+pub(crate) fn primary_mirror(models: &[MultiAiModelConfig]) -> Option<&MultiAiModelConfig> {
+    models
+        .iter()
+        .find(|m| m.enabled && m.is_deciding)
+        .or_else(|| models.iter().find(|m| m.enabled))
+        .or_else(|| models.first())
+}
 
 pub struct InstalledTool {
     pub entrypoint: String,
@@ -41,6 +165,8 @@ struct Binding {
     toolchain_id: Option<String>,
     timeout_ms: Option<i64>,
     decision_threshold: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    multi_ai: Option<MultiAiConfig>,
 }
 
 #[derive(Clone, Copy)]
@@ -49,11 +175,12 @@ enum DecisionThresholdEdit {
     Set(Option<f64>),
 }
 
-struct BindingEdit<'a> {
+struct BindingEdit {
     enabled: bool,
-    toolchain_id: Option<&'a str>,
+    toolchain_id: Option<String>,
     timeout_ms: Option<i64>,
     decision_threshold: DecisionThresholdEdit,
+    multi_ai: Option<MultiAiConfig>,
 }
 
 #[derive(Serialize)]
@@ -151,8 +278,30 @@ impl Binding {
         Ok(format!("{:x}", digest.finalize()))
     }
 
+    fn projected(&self) -> Cow<'_, MultiAiConfig> {
+        if let Some(cfg) = &self.multi_ai {
+            return Cow::Borrowed(cfg);
+        }
+        Cow::Owned(MultiAiConfig {
+            strategy: MultiAiStrategy::AllPass,
+            min_pass_count: None,
+            models: self
+                .toolchain_id
+                .iter()
+                .map(|id| MultiAiModelConfig {
+                    toolchain_id: id.clone(),
+                    enabled: true,
+                    is_deciding: true,
+                    decision_threshold: self.decision_threshold,
+                    timeout_ms: self.timeout_ms.filter(|&ms| valid_timeout(ms).is_some()),
+                })
+                .collect(),
+        })
+    }
+
     fn wire(&self, config_id: i64, scope: &Sha256) -> Result<Value> {
         let timeout_ms = self.timeout_ms.and_then(valid_timeout);
+        let cfg = self.projected();
         let mut wire = json!({
             "config_id":config_id.to_string(),
             "revision":self.revision(scope)?,
@@ -160,6 +309,10 @@ impl Binding {
             "toolchain_id":self.toolchain_id,
             "timeout_ms":timeout_ms,
             "decision_threshold":self.decision_threshold,
+            "strategy":cfg.strategy,
+            "min_pass_count":cfg.min_pass_count,
+            "models":cfg.models,
+            "is_legacy_projected":self.multi_ai.is_none() && self.toolchain_id.is_some(),
         });
         if self.timeout_ms.is_some() && timeout_ms.is_none() {
             wire["detail"] = json!("已保存的 AI 超时无效，请重新填写或使用工具链默认值");
@@ -168,20 +321,16 @@ impl Binding {
     }
 }
 
-fn binding_edit(params: &Value) -> Result<(&str, BindingEdit<'_>)> {
+fn binding_edit(params: &Value) -> Result<(&str, BindingEdit)> {
     let object = params
         .as_object()
         .ok_or_else(|| invalid("AI 设置必须是对象"))?;
-    if object.keys().any(|name| {
-        !matches!(
-            name.as_str(),
-            "config_id"
-                | "revision"
-                | "enabled"
-                | "toolchain_id"
-                | "timeout_ms"
-                | "decision_threshold"
-        )
+    let multi = object.contains_key("models");
+    if object.keys().any(|name| match name.as_str() {
+        "config_id" | "revision" | "enabled" | "toolchain_id" | "timeout_ms"
+        | "decision_threshold" => false,
+        "models" | "strategy" | "min_pass_count" => !multi,
+        _ => true,
     }) {
         return Err(invalid("AI 绑定包含不支持的字段"));
     }
@@ -197,9 +346,32 @@ fn binding_edit(params: &Value) -> Result<(&str, BindingEdit<'_>)> {
     let enabled = params["enabled"]
         .as_bool()
         .ok_or_else(|| invalid("需要指定 AI 启用状态"))?;
+    if multi {
+        let min_pass_count = params
+            .get("min_pass_count")
+            .ok_or_else(|| invalid("缺少 AI 策略的最少通过数量字段"))?;
+        let cfg = MultiAiConfig::parse(&json!({
+            "strategy":params["strategy"], "min_pass_count":min_pass_count,
+            "models":params["models"],
+        }))
+        .map_err(invalid)?;
+        let primary = primary_mirror(&cfg.models);
+        return Ok((
+            revision,
+            BindingEdit {
+                enabled,
+                toolchain_id: primary.map(|m| m.toolchain_id.clone()),
+                timeout_ms: primary.and_then(|m| m.timeout_ms),
+                decision_threshold: DecisionThresholdEdit::Set(
+                    primary.and_then(|m| m.decision_threshold),
+                ),
+                multi_ai: Some(cfg),
+            },
+        ));
+    }
     let toolchain_id = match params.get("toolchain_id") {
         Some(Value::Null) => None,
-        Some(Value::String(id)) if valid_id(id) => Some(id.as_str()),
+        Some(Value::String(id)) if valid_id(id) => Some(id.clone()),
         _ => return Err(invalid("AI 工具链编号无效")),
     };
     let timeout_ms = match params.get("timeout_ms") {
@@ -230,26 +402,24 @@ fn binding_edit(params: &Value) -> Result<(&str, BindingEdit<'_>)> {
             toolchain_id,
             timeout_ms,
             decision_threshold,
+            multi_ai: None,
         },
     ))
 }
 
-fn update_params_json(
+pub(crate) fn update_params_json(
     existing: Option<&str>,
     desired: Option<f64>,
+    multi_ai: Option<&MultiAiConfig>,
 ) -> Result<String> {
-    let mut map = match existing {
-        None => serde_json::Map::new(),
-        Some(raw) if raw.trim().is_empty() => serde_json::Map::new(),
-        Some(raw) => {
-            let parsed: Value = serde_json::from_str(raw)
-                .map_err(|_| invalid("已保存的 AI 绑定参数不是有效的 JSON"))?;
-            let Value::Object(map) = parsed else {
-                return Err(invalid("已保存的 AI 绑定参数必须是 JSON 对象"));
-            };
-            map
-        }
-    };
+    let raw = existing.filter(|s| !s.trim().is_empty()).unwrap_or("{}");
+    let mut map: serde_json::Map<String, Value> = serde_json::from_str(raw)
+        .map_err(|_| ("INVALID_SCHEMA", "AI 绑定参数 JSON 无效".into()))?;
+    if let Some(cfg) = multi_ai {
+        map.insert(MULTI_AI_KEY.into(), json!(cfg));
+    } else {
+        map.remove(MULTI_AI_KEY);
+    }
     match desired {
         Some(threshold) => {
             map.insert("decision_threshold".into(), json!(threshold));
@@ -265,11 +435,18 @@ fn update_params_json(
     Ok(encoded)
 }
 
+fn validate_timeout_change(prior: Option<i64>, desired: Option<i64>) -> Result<()> {
+    if desired != prior && desired.is_some_and(|ms| ms > MAX_BINDING_TIMEOUT_MS) {
+        return Err(invalid("AI 绑定超时须为 1 至 600000 毫秒"));
+    }
+    Ok(())
+}
+
 fn update(
     conn: &mut Connection,
     config_id: i64,
     revision: &str,
-    edit: BindingEdit<'_>,
+    edit: BindingEdit,
 ) -> Result<Value> {
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -283,33 +460,64 @@ fn update(
             "配置或本机 AI 工具链已变化，请重新读取后保存".into(),
         ));
     }
-    let changed_tool = edit.toolchain_id != before.toolchain_id.as_deref();
-    if edit.timeout_ms != before.timeout_ms
-        && edit
-            .timeout_ms
-            .is_some_and(|timeout| timeout > MAX_BINDING_TIMEOUT_MS)
-    {
-        return Err(invalid("AI 绑定超时须为 1 至 600000 毫秒"));
-    }
-    if edit.enabled || (changed_tool && edit.toolchain_id.is_some()) {
-        let id = edit
-            .toolchain_id
-            .ok_or_else(|| invalid("请先选择 AI 工具链"))?;
-        let tool = read_registry_row(&tx, id).map_err(tool_unavailable)?;
-        tool.effective_timeout(edit.timeout_ms)
-            .map_err(tool_unavailable)?;
-        tool.into_installed().map_err(tool_unavailable)?;
+    let changed_tool = edit.toolchain_id != before.toolchain_id;
+    if let Some(cfg) = &edit.multi_ai {
+        if edit.enabled && !cfg.runnable() {
+            return Err(invalid("已启用的 AI 模型或决定项数量不足"));
+        }
+        let previous = before.projected();
+        for model in &cfg.models {
+            let id = model.toolchain_id.as_str();
+            let prior = previous.models.iter().find(|m| m.toolchain_id == id);
+            validate_timeout_change(prior.and_then(|m| m.timeout_ms), model.timeout_ms)?;
+            let new_primary = changed_tool && edit.toolchain_id.as_deref() == Some(id);
+            if (edit.enabled && model.enabled) || (!edit.enabled && prior.is_none()) {
+                validate_installed(&tx, id, model.timeout_ms).map_err(invalid)?;
+            } else if prior.is_none() || new_primary {
+                // Dormant rows need not run, but neither a new reference nor a
+                // changed foreign key may point at a missing registry entry.
+                let exists: bool = tx
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM main.ai_toolchain_table
+                         WHERE toolchain_id=?1 COLLATE BINARY)",
+                        [id],
+                        |row| row.get(0),
+                    )
+                    .map_err(database_error)?;
+                if !exists {
+                    return Err(invalid("所选本机 AI 工具链不存在"));
+                }
+            }
+        }
+    } else {
+        validate_timeout_change(before.timeout_ms, edit.timeout_ms)?;
+        if edit.enabled || (changed_tool && edit.toolchain_id.is_some()) {
+            let id = edit
+                .toolchain_id
+                .as_deref()
+                .ok_or_else(|| invalid("请先选择 AI 工具链"))?;
+            validate_installed(&tx, id, edit.timeout_ms).map_err(tool_unavailable)?;
+        }
     }
 
-    let next_params_json = match edit.decision_threshold {
-        DecisionThresholdEdit::Keep => None,
-        DecisionThresholdEdit::Set(desired) if desired == before.decision_threshold => None,
-        DecisionThresholdEdit::Set(desired) => {
-            if !columns.contains("params_json") {
-                return Err(("INVALID_SCHEMA", "旧库 AI 绑定表缺少参数字段".into()));
-            }
-            Some(update_params_json(before_params.as_deref(), desired)?)
+    let threshold = match edit.decision_threshold {
+        DecisionThresholdEdit::Keep => before.decision_threshold,
+        DecisionThresholdEdit::Set(desired) => desired,
+    };
+    // Compare the encoded mirrors too: a stale null/invalid threshold is not
+    // distinguishable from an absent override in the projected binding.
+    let next_params_json = if edit.multi_ai.is_some()
+        || before.multi_ai.is_some()
+        || threshold != before.decision_threshold
+    {
+        if !columns.contains("params_json") {
+            return Err(("INVALID_SCHEMA", "旧库 AI 绑定表缺少参数字段".into()));
         }
+        let encoded =
+            update_params_json(before_params.as_deref(), threshold, edit.multi_ai.as_ref())?;
+        (Some(&encoded) != before_params.as_ref()).then_some(encoded)
+    } else {
+        None
     };
 
     let fields = [
@@ -322,7 +530,8 @@ fn update(
             "toolchain_id",
             changed_tool.then(|| {
                 edit.toolchain_id
-                    .map_or(SqlValue::Null, |id| SqlValue::Text(id.to_owned()))
+                    .clone()
+                    .map_or(SqlValue::Null, SqlValue::Text)
             }),
         ),
         (
@@ -330,10 +539,7 @@ fn update(
             (edit.timeout_ms != before.timeout_ms)
                 .then(|| edit.timeout_ms.map_or(SqlValue::Null, SqlValue::Integer)),
         ),
-        (
-            "params_json",
-            next_params_json.clone().map(SqlValue::Text),
-        ),
+        ("params_json", next_params_json.clone().map(SqlValue::Text)),
     ];
     let changes: Vec<_> = fields
         .into_iter()
@@ -365,28 +571,21 @@ fn update(
         ).map_err(database_error)?;
         (affected, id)
     } else {
-        let affected = insert_binding(
-            &tx,
-            &columns,
-            config_id,
-            &edit,
-            next_params_json.as_deref(),
-        )?;
+        let affected =
+            insert_binding(&tx, &columns, config_id, &edit, next_params_json.as_deref())?;
         (affected, tx.last_insert_rowid())
     };
     if affected != 1 || tx.total_changes().checked_sub(previous_count) != Some(1) {
         return Err(side_effect());
     }
-    let (saved, _) = read_binding_with_params(&tx, config_id, &columns)?;
-    let threshold_matches = match edit.decision_threshold {
-        DecisionThresholdEdit::Keep => true,
-        DecisionThresholdEdit::Set(desired) => saved.decision_threshold == desired,
-    };
+    let (saved, saved_params) = read_binding_with_params(&tx, config_id, &columns)?;
     if saved.row_id != Some(row_id)
         || saved.is_enabled() != edit.enabled
-        || saved.toolchain_id.as_deref() != edit.toolchain_id
+        || saved.toolchain_id != edit.toolchain_id
         || saved.timeout_ms != edit.timeout_ms
-        || !threshold_matches
+        || saved.decision_threshold != threshold
+        || saved.multi_ai != edit.multi_ai
+        || (next_params_json.is_some() && saved_params != next_params_json)
     {
         return Err(side_effect());
     }
@@ -405,7 +604,7 @@ fn insert_binding(
     conn: &Connection,
     columns: &BTreeSet<String>,
     config_id: i64,
-    edit: &BindingEdit<'_>,
+    edit: &BindingEdit,
     params_override: Option<&str>,
 ) -> Result<usize> {
     let mut fields = vec!["config_id", "enabled", "toolchain_id", "timeout_ms"];
@@ -413,11 +612,16 @@ fn insert_binding(
         SqlValue::Integer(config_id),
         SqlValue::Integer(i64::from(edit.enabled)),
         edit.toolchain_id
-            .map_or(SqlValue::Null, |id| SqlValue::Text(id.to_owned())),
-        edit.timeout_ms
-            .map_or(SqlValue::Null, SqlValue::Integer),
+            .clone()
+            .map_or(SqlValue::Null, SqlValue::Text),
+        edit.timeout_ms.map_or(SqlValue::Null, SqlValue::Integer),
     ];
-    let mut placeholders = vec!["?1".to_owned(), "?2".to_owned(), "?3".to_owned(), "?4".to_owned()];
+    let mut placeholders = vec![
+        "?1".to_owned(),
+        "?2".to_owned(),
+        "?3".to_owned(),
+        "?4".to_owned(),
+    ];
     if columns.contains("params_json") {
         fields.push("params_json");
         bound.push(SqlValue::Text(params_override.unwrap_or("{}").to_owned()));
@@ -509,11 +713,10 @@ fn read_binding_with_params(
     let Some(row) = rows.next().map_err(database_error)? else {
         return Ok((Binding::default(), None));
     };
-    let params_json = if has_params_json {
-        read_text(row, "params_json", MAX_PARAMS_BYTES).map_err(database_error)?
-    } else {
-        None
-    };
+    let params_json = read_text(row, "params_json", MAX_PARAMS_BYTES)
+        .map_err(|detail| ("INVALID_SCHEMA", detail))?;
+    let multi_ai = parse_multi_ai_from_params(params_json.as_deref(), false)
+        .map_err(|detail| ("INVALID_SCHEMA", detail.into()))?;
     let decision_threshold = extract_decision_threshold(params_json.as_deref());
     let binding = Binding {
         row_id: Some(row.get(0).map_err(database_error)?),
@@ -521,6 +724,7 @@ fn read_binding_with_params(
         toolchain_id: read_text(row, "toolchain_id", MAX_ID_BYTES).map_err(database_error)?,
         timeout_ms: row.get(3).map_err(database_error)?,
         decision_threshold,
+        multi_ai,
     };
     if rows.next().map_err(database_error)?.is_some() || binding.row_id.is_none_or(|id| id <= 0) {
         return Err((
@@ -642,10 +846,18 @@ fn toolchain_catalog(
         metadata_budget = metadata_budget
             .checked_sub(bytes)
             .ok_or_else(catalog_too_large)?;
-        result.push(json!({
+        let mut item = json!({
             "toolchain_id":id, "display_name":name, "version":version,
             "execution_mode":mode, "default_timeout_ms":timeout, "enabled":enabled,
-        }));
+        });
+        if columns.contains("params_json") {
+            let params_text =
+                read_text(row, "params_json", MAX_PARAMS_BYTES).map_err(database_error)?;
+            if let Some(value) = extract_decision_threshold(params_text.as_deref()) {
+                item["default_decision_threshold"] = json!(value);
+            }
+        }
+        result.push(item);
     }
     Ok(result)
 }
@@ -790,13 +1002,19 @@ pub(crate) fn runtime_recipe(
     Ok((package_dir, params))
 }
 
+fn validate_installed(
+    conn: &Connection,
+    id: &str,
+    timeout_override: Option<i64>,
+) -> std::result::Result<(), String> {
+    let tool = read_registry_row(conn, id)?;
+    tool.effective_timeout(timeout_override)?;
+    tool.into_installed()?;
+    Ok(())
+}
+
 pub(crate) fn usable_tool(conn: &Connection, id: &str, timeout_override: Option<i64>) -> bool {
-    read_registry_row(conn, id)
-        .and_then(|tool| {
-            tool.effective_timeout(timeout_override)?;
-            tool.into_installed()
-        })
-        .is_ok()
+    validate_installed(conn, id, timeout_override).is_ok()
 }
 
 pub(crate) fn read_text(
@@ -931,6 +1149,576 @@ mod tests {
                 "toolchain_id":tool, "timeout_ms":timeout,
             }),
         )
+    }
+
+    fn model(id: &str, enabled: bool, deciding: bool) -> Value {
+        json!({"toolchain_id":id, "enabled":enabled, "is_deciding":deciding,
+               "decision_threshold":null, "timeout_ms":null})
+    }
+
+    #[test]
+    fn parser_limits_opaque_compatibility_to_legacy_registry_text() {
+        for raw in [None, Some(" \n"), Some(r#"{"keep":true}"#)] {
+            assert_eq!(parse_multi_ai_from_params(raw, false), Ok(None));
+        }
+        assert_eq!(
+            parse_multi_ai_from_params(Some("keep-first"), true),
+            Ok(None)
+        );
+        assert!(parse_multi_ai_from_params(Some("keep-first"), false).is_err());
+        for raw in [
+            "  {broken",
+            "opaque multi_ai_v1",
+            "null",
+            "[]",
+            r#"{"multi_ai_v1":null}"#,
+            &"x".repeat(MAX_PARAMS_BYTES + 1),
+        ] {
+            assert!(parse_multi_ai_from_params(Some(raw), true).is_err());
+        }
+        let full = format!("{{}}{}", " ".repeat(MAX_PARAMS_BYTES - 2));
+        assert_eq!(parse_multi_ai_from_params(Some(&full), false), Ok(None));
+    }
+
+    #[test]
+    fn parser_rejects_malformed_models_and_strategies_but_accepts_repairable_drafts() {
+        let parse = |value: &Value| {
+            parse_multi_ai_from_params(Some(&json!({"multi_ai_v1":value}).to_string()), false)
+        };
+        let valid = json!({"strategy":"at_least_n", "min_pass_count":16,
+                           "models":[model(ID, true, true)]});
+        let cfg = parse(&valid).unwrap().unwrap();
+        assert_eq!(json!(cfg), valid);
+        for (field, value) in [
+            ("unknown", json!(true)),
+            ("strategy", json!("other")),
+            ("min_pass_count", json!(null)),
+            ("min_pass_count", json!(0)),
+            ("min_pass_count", json!(17)),
+            ("min_pass_count", json!(1.5)),
+            ("strategy", json!("all_pass")),
+            ("strategy", json!("any_pass")),
+            ("models", json!(null)),
+            ("models", json!([[ID, true, true, null, null]])),
+            (
+                "models",
+                json!([model(ID, true, true), model(ID, false, false)]),
+            ),
+            (
+                "models",
+                json!((0..17)
+                    .map(|i| model(&i.to_string(), true, true))
+                    .collect::<Vec<_>>()),
+            ),
+        ] {
+            let mut bad = valid.clone();
+            bad[field] = value;
+            assert!(parse(&bad).is_err(), "{bad}");
+        }
+        for (field, value) in [
+            ("unknown", json!(true)),
+            ("enabled", json!(1)),
+            ("is_deciding", json!(null)),
+            ("toolchain_id", json!("  ")),
+            ("toolchain_id", json!("a\0b")),
+            ("toolchain_id", json!("a".repeat(MAX_ID_BYTES + 1))),
+            ("timeout_ms", json!(-1)),
+            ("timeout_ms", json!(0)),
+            ("timeout_ms", json!(0.5)),
+            ("decision_threshold", json!(-0.1)),
+            ("decision_threshold", json!(1.1)),
+            ("decision_threshold", json!("NaN")),
+        ] {
+            let mut bad = valid.clone();
+            bad["models"][0][field] = value;
+            assert!(parse(&bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn mirror_prefers_first_enabled_decider_then_enabled_advisor_then_first_draft() {
+        let mut models: Vec<MultiAiModelConfig> = serde_json::from_value(json!([
+            model("off", false, true),
+            model("advisor", true, false),
+            model("one", true, true),
+            model("two", true, true),
+        ]))
+        .unwrap();
+        assert_eq!(primary_mirror(&models).unwrap().toolchain_id, "one");
+        models.truncate(2);
+        assert_eq!(primary_mirror(&models).unwrap().toolchain_id, "advisor");
+        models[1].enabled = false;
+        assert_eq!(primary_mirror(&models).unwrap().toolchain_id, "off");
+        assert_eq!(primary_mirror(&[]), None);
+    }
+
+    #[test]
+    fn status_projects_legacy_models_and_only_exposes_configured_catalog_defaults() {
+        let (directory, conn) = fixture();
+        let path = directory.path().join("ai.db");
+        let empty = status(&path, 1);
+        assert_eq!(empty["models"], json!([]));
+        assert_eq!(empty["is_legacy_projected"], false);
+        assert_eq!(empty["strategy"], "all_pass");
+        assert_eq!(empty.get("min_pass_count"), Some(&Value::Null));
+        assert!(empty["toolchains"][0]
+            .get("default_decision_threshold")
+            .is_none());
+
+        conn.execute_batch(
+            r#"UPDATE test_config_ai_binding_table SET enabled=1,timeout_ms=15000,
+                    params_json='{"decision_threshold":0.6,"keep":1}';
+               UPDATE ai_toolchain_table SET params_json='{"decision_threshold":0.45,"secret":1}'
+                    WHERE enabled=1;"#,
+        )
+        .unwrap();
+        let legacy = status(&path, CONFIG_ID);
+        assert_eq!(legacy["is_legacy_projected"], true);
+        assert_eq!(legacy["strategy"], "all_pass");
+        assert_eq!(legacy.get("min_pass_count"), Some(&Value::Null));
+        assert_eq!(
+            legacy["models"],
+            json!([{
+                "toolchain_id": ID, "enabled": true, "is_deciding": true,
+                "decision_threshold": 0.6, "timeout_ms": 15000,
+            }])
+        );
+        assert_eq!(legacy["toolchains"][0]["default_decision_threshold"], 0.45);
+        assert!(!legacy.to_string().contains("secret"));
+        let disabled = edit(&path, &legacy, false, Some(ID), Some(15000)).unwrap();
+        assert_eq!(disabled["models"], legacy["models"]);
+    }
+
+    #[test]
+    fn invalid_saved_params_block_status_and_update_before_revision_check() {
+        let (directory, conn) = fixture();
+        let path = directory.path().join("ai.db");
+        let before = status(&path, CONFIG_ID);
+        for raw in [
+            r#"{"multi_ai_v1":null}"#,
+            r#"{"multi_ai_v1":{"bad":1}}"#,
+            r#"{"multi_ai_v1":false}"#,
+            "keep-first",
+            "[]",
+            "null",
+            "{",
+            &" ".repeat(MAX_PARAMS_BYTES + 1),
+        ] {
+            conn.execute(
+                "UPDATE test_config_ai_binding_table SET params_json=?1",
+                [raw],
+            )
+            .unwrap();
+            assert_eq!(
+                call(
+                    "config.ai_status",
+                    &path,
+                    &json!({"config_id":CONFIG_ID.to_string()})
+                )
+                .unwrap_err()
+                .0,
+                "INVALID_SCHEMA"
+            );
+            assert_eq!(
+                edit(&path, &before, false, None, None).unwrap_err().0,
+                "INVALID_SCHEMA"
+            );
+        }
+    }
+
+    fn add_tool(conn: &Connection, id: &str) {
+        conn.execute(
+            "INSERT INTO ai_toolchain_table SELECT ?1,?1,version,entrypoint,package_dir,
+             protocol_version,execution_mode,default_timeout_ms,params_json,enabled,description
+             FROM ai_toolchain_table WHERE toolchain_id=?2",
+            (id, ID),
+        )
+        .unwrap();
+    }
+
+    fn multi_request(before: &Value, enabled: bool, models: Value) -> Value {
+        json!({"config_id":before["config_id"], "revision":before["revision"], "enabled":enabled,
+               "strategy":"all_pass", "min_pass_count":null, "models":models})
+    }
+
+    fn saved_params(conn: &Connection) -> Value {
+        let raw: String = conn
+            .query_row(
+                "SELECT params_json FROM test_config_ai_binding_table WHERE binding_id=99",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        serde_json::from_str(&raw).unwrap()
+    }
+
+    fn omit_nullable_field(cfg: &mut Value, field: &str) {
+        let target = if field == "min_pass_count" {
+            cfg
+        } else {
+            &mut cfg["models"][1]
+        };
+        assert_eq!(
+            target.as_object_mut().unwrap().remove(field),
+            Some(Value::Null)
+        );
+    }
+
+    #[test]
+    fn multi_rpc_requires_explicit_nullable_fields_even_on_disabled_models() {
+        let (directory, conn) = fixture();
+        let path = directory.path().join("ai.db");
+        let mut request = multi_request(
+            &status(&path, CONFIG_ID),
+            true,
+            json!([model(ID, true, true), model("disabled", false, false)]),
+        );
+        let saved = call("config.update_ai", &path, &request).unwrap();
+        request["revision"] = saved["revision"].clone();
+        let before = saved_params(&conn);
+        for field in ["min_pass_count", "decision_threshold", "timeout_ms"] {
+            let mut incomplete = request.clone();
+            omit_nullable_field(&mut incomplete, field);
+            assert_eq!(
+                call("config.update_ai", &path, &incomplete)
+                    .expect_err(field)
+                    .0,
+                "INVALID_ARGUMENT",
+                "missing {field}"
+            );
+        }
+        assert_eq!(saved_params(&conn), before);
+    }
+
+    #[test]
+    fn persisted_multi_requires_explicit_nullable_fields_on_read_and_write() {
+        let (directory, conn) = fixture();
+        let path = directory.path().join("ai.db");
+        let before = status(&path, CONFIG_ID);
+        for field in ["min_pass_count", "decision_threshold", "timeout_ms"] {
+            let mut params = json!({"multi_ai_v1":{
+                "strategy":"any_pass", "min_pass_count":null,
+                "models":[model(ID,true,true),model("disabled",false,false)]
+            }});
+            omit_nullable_field(&mut params["multi_ai_v1"], field);
+            conn.execute(
+                "UPDATE test_config_ai_binding_table SET params_json=?1",
+                [params.to_string()],
+            )
+            .unwrap();
+            let query = json!({"config_id":CONFIG_ID.to_string()});
+            assert_eq!(
+                call("config.ai_status", &path, &query).expect_err(field).0,
+                "INVALID_SCHEMA",
+                "missing {field}"
+            );
+            assert_eq!(
+                edit(&path, &before, false, None, None).unwrap_err().0,
+                "INVALID_SCHEMA",
+                "missing {field}"
+            );
+            assert_eq!(saved_params(&conn), params);
+        }
+    }
+
+    #[test]
+    fn multi_save_round_trips_mirrors_rejects_stale_reorder_and_converts_back_to_legacy() {
+        let (directory, conn) = fixture();
+        let path = directory.path().join("ai.db");
+        add_tool(&conn, "advisor");
+        add_tool(&conn, "other");
+        let before = status(&path, CONFIG_ID);
+        let mut req = multi_request(
+            &before,
+            true,
+            json!([
+                model("advisor", true, false),
+                model(ID, true, true),
+                model("other", true, true),
+            ]),
+        );
+        req["strategy"] = json!("at_least_n");
+        req["min_pass_count"] = json!(2);
+        req["models"][1]["decision_threshold"] = json!(0.65);
+        req["models"][1]["timeout_ms"] = json!(700000);
+        req["models"][2]["timeout_ms"] = json!(600000);
+        // Redundant mirrors cannot override the ordered models.
+        req["toolchain_id"] = json!("other");
+        req["timeout_ms"] = json!(5000);
+        req["decision_threshold"] = json!(0.4);
+        let save = |request: &Value| call("config.update_ai", &path, request);
+        let saved = save(&req).unwrap();
+        assert_eq!(saved["changed"], true);
+        assert_eq!(saved["is_legacy_projected"], false);
+        assert_eq!(saved["enabled"], true);
+        assert_eq!(saved["toolchain_id"], ID);
+        assert_eq!(saved["timeout_ms"], 700000);
+        assert_eq!(saved["decision_threshold"], 0.65);
+        assert_eq!(saved["models"], req["models"]);
+        assert_eq!(saved["strategy"], "at_least_n");
+        assert_eq!(saved["min_pass_count"], 2);
+        assert_eq!(
+            saved_params(&conn),
+            json!({
+                "portable":"do not use", "decision_threshold":0.65,
+                "multi_ai_v1":{"strategy":"at_least_n", "min_pass_count":2, "models":req["models"]},
+            })
+        );
+        let reopened = status(&path, CONFIG_ID);
+        for (key, value) in saved.as_object().unwrap() {
+            if key != "changed" {
+                assert_eq!(&reopened[key], value, "{key}");
+            }
+        }
+        req["revision"] = saved["revision"].clone();
+        assert_eq!(save(&req).unwrap()["changed"], false);
+        let stale = req.clone();
+        req["models"].as_array_mut().unwrap().swap(0, 1);
+        let reordered = save(&req).unwrap();
+        assert_eq!(reordered["toolchain_id"], ID);
+        assert_ne!(reordered["revision"], saved["revision"]);
+        assert_eq!(save(&stale).unwrap_err().0, "STALE_CONFIG");
+        req["revision"] = reordered["revision"].clone();
+        req["enabled"] = json!(false);
+        let off = save(&req).unwrap();
+        assert_eq!(off["models"], reordered["models"]);
+        assert_eq!(off["strategy"], "at_least_n");
+        assert_eq!(off["min_pass_count"], 2);
+        let legacy = edit(&path, &off, false, Some(ID), Some(700000)).unwrap();
+        assert_eq!(legacy["changed"], true);
+        assert_eq!(legacy["is_legacy_projected"], true);
+        assert_eq!(
+            saved_params(&conn),
+            json!({"portable":"do not use", "decision_threshold":0.65})
+        );
+    }
+
+    #[test]
+    fn disabled_drafts_preserve_missing_references_but_cannot_promote_a_missing_primary() {
+        let (directory, conn) = fixture();
+        let path = directory.path().join("ai.db");
+        conn.execute_batch(
+            "PRAGMA foreign_keys=OFF;
+             UPDATE test_config_ai_binding_table SET enabled=1,toolchain_id='missing';
+             PRAGMA foreign_keys=ON;",
+        )
+        .unwrap();
+        let before = status(&path, CONFIG_ID);
+        let save = |req: &Value| call("config.update_ai", &path, req);
+        let mut req = multi_request(&before, false, before["models"].clone());
+        req["strategy"] = json!("at_least_n");
+        req["min_pass_count"] = json!(2);
+        let off = save(&req).unwrap();
+        assert_eq!(off["enabled"], false);
+        assert_eq!(off["models"], before["models"]);
+        req["revision"] = off["revision"].clone();
+        req["models"]
+            .as_array_mut()
+            .unwrap()
+            .insert(0, model(ID, true, true));
+        let moved = save(&req).unwrap();
+        assert_eq!(moved["toolchain_id"], ID);
+        req["revision"] = moved["revision"].clone();
+        req["enabled"] = json!(true);
+        assert_eq!(save(&req).unwrap_err().0, "INVALID_ARGUMENT");
+        req["enabled"] = json!(false);
+        req["models"].as_array_mut().unwrap().swap(0, 1);
+        assert_eq!(save(&req).unwrap_err().0, "INVALID_ARGUMENT");
+        assert_eq!(status(&path, CONFIG_ID)["revision"], moved["revision"]);
+    }
+
+    #[test]
+    fn multi_edit_checks_new_references_and_each_enabled_recipe_without_requiring_deciders() {
+        let (directory, conn) = fixture();
+        let path = directory.path().join("ai.db");
+        add_tool(&conn, "broken");
+        conn.execute_batch(
+            "UPDATE ai_toolchain_table SET default_timeout_ms=0 WHERE toolchain_id='broken';
+             UPDATE ai_toolchain_table SET default_timeout_ms=100 WHERE toolchain_id='disabled';",
+        )
+        .unwrap();
+        let before = status(&path, 1);
+        let save = |req: &Value| call("config.update_ai", &path, req);
+        for id in ["missing", "disabled", "broken"] {
+            for enabled in [true, false] {
+                let req = multi_request(
+                    &before,
+                    enabled,
+                    json!([model(ID, true, false), model(id, enabled, true),]),
+                );
+                assert_eq!(save(&req).unwrap_err().0, "INVALID_ARGUMENT", "{req}");
+            }
+        }
+        let mut req = multi_request(
+            &before,
+            true,
+            json!([model("missing", false, true), model(ID, true, false),]),
+        );
+        assert_eq!(save(&req).unwrap_err().0, "INVALID_ARGUMENT");
+        req["models"][0] = model("disabled", false, true);
+        req["strategy"] = json!("any_pass");
+        let saved = save(&req).unwrap();
+        assert_eq!(saved["toolchain_id"], ID);
+        assert_eq!(saved["enabled"], true);
+        assert_eq!(saved["strategy"], "any_pass");
+        req["revision"] = saved["revision"].clone();
+        req["enabled"] = json!(false);
+        req["models"][1]["enabled"] = json!(false);
+        let draft = save(&req).unwrap();
+        assert_eq!(draft["toolchain_id"], "disabled");
+        let empty = save(&multi_request(&draft, false, json!([]))).unwrap();
+        assert_eq!(empty["toolchain_id"], Value::Null);
+        assert_eq!(empty["models"], json!([]));
+        assert_eq!(empty["is_legacy_projected"], false);
+    }
+
+    #[test]
+    fn multi_edit_rejects_invalid_values_including_transferred_legacy_timeout_without_writes() {
+        let (directory, conn) = fixture();
+        let path = directory.path().join("ai.db");
+        add_tool(&conn, "other");
+        let before = status(&path, CONFIG_ID);
+        let reject = |req: &Value| {
+            assert_eq!(
+                call("config.update_ai", &path, req).unwrap_err().0,
+                "INVALID_ARGUMENT",
+                "{req}"
+            );
+        };
+        for enabled in [false, true] {
+            for models in [
+                json!(null),
+                json!([model(ID, true, true), model(ID, false, true)]),
+                json!((0..17)
+                    .map(|i| model(&i.to_string(), true, true))
+                    .collect::<Vec<_>>()),
+            ] {
+                reject(&multi_request(&before, enabled, models));
+            }
+            for (field, value) in [
+                ("toolchain_id", json!("")),
+                ("decision_threshold", json!(-0.01)),
+                ("decision_threshold", json!(1.01)),
+                ("timeout_ms", json!(0)),
+                ("timeout_ms", json!(600001)),
+                ("timeout_ms", json!(700000)),
+                ("extra", json!(1)),
+            ] {
+                let mut req = multi_request(
+                    &before,
+                    enabled,
+                    json!([model(ID, true, true), model("other", false, true)]),
+                );
+                req["models"][1][field] = value;
+                reject(&req);
+            }
+            let mut req = multi_request(&before, enabled, before["models"].clone());
+            req["models"][0]["timeout_ms"] = json!(700001);
+            reject(&req);
+            req["models"][0]["timeout_ms"] = json!(null);
+            for (strategy, n) in [
+                ("all_pass", json!(1)),
+                ("any_pass", json!(1)),
+                ("invalid", json!(null)),
+                ("at_least_n", json!(0)),
+                ("at_least_n", json!(17)),
+                ("at_least_n", json!(null)),
+            ] {
+                req["strategy"] = json!(strategy);
+                req["min_pass_count"] = n;
+                reject(&req);
+            }
+        }
+        reject(&multi_request(&before, true, json!([])));
+        reject(&multi_request(
+            &before,
+            true,
+            json!([model(ID, false, true)]),
+        ));
+        let mut req = multi_request(
+            &before,
+            true,
+            json!([model(ID, true, false), model("other", false, true)]),
+        );
+        req["strategy"] = json!("at_least_n");
+        req["min_pass_count"] = json!(1);
+        reject(&req);
+        req["models"][0]["is_deciding"] = json!(true);
+        req["min_pass_count"] = json!(2);
+        reject(&req);
+        assert_eq!(status(&path, CONFIG_ID), before);
+        assert_eq!(saved_params(&conn), json!({"portable":"do not use"}));
+    }
+
+    #[test]
+    fn multi_save_accepts_the_full_sixteen_model_boundary_and_repairs_stale_mirrors() {
+        let (directory, conn) = fixture();
+        let path = directory.path().join("ai.db");
+        let mut models = Vec::new();
+        for i in 0..17 {
+            let id = format!("model-{i}");
+            add_tool(&conn, &id);
+            models.push(model(&id, true, true));
+        }
+        let before = status(&path, CONFIG_ID);
+        let save = |req: &Value| call("config.update_ai", &path, req);
+        assert_eq!(
+            save(&multi_request(&before, true, json!(models)))
+                .unwrap_err()
+                .0,
+            "INVALID_ARGUMENT"
+        );
+        models.pop();
+        models[0]["timeout_ms"] = json!(1);
+        models[1]["decision_threshold"] = json!(0.0);
+        models[2]["decision_threshold"] = json!(1.0);
+        let mut req = multi_request(&before, true, json!(models));
+        req["strategy"] = json!("at_least_n");
+        req["min_pass_count"] = json!(16);
+        let saved = save(&req).unwrap();
+        assert_eq!(saved["models"], req["models"]);
+        assert_eq!(saved["timeout_ms"], 1);
+        conn.execute_batch(
+            "UPDATE test_config_ai_binding_table SET
+             params_json=json_set(params_json,'$.decision_threshold','invalid')",
+        )
+        .unwrap();
+        req["revision"] = status(&path, CONFIG_ID)["revision"].clone();
+        save(&req).unwrap();
+        assert!(saved_params(&conn).get("decision_threshold").is_none());
+    }
+
+    #[test]
+    fn multi_edit_rolls_back_trigger_writes_and_refuses_oversize_or_missing_params_storage() {
+        let (directory, conn) = fixture();
+        let path = directory.path().join("ai.db");
+        let save = || {
+            let req = multi_request(
+                &status(&path, CONFIG_ID),
+                true,
+                json!([model(ID, true, true)]),
+            );
+            call("config.update_ai", &path, &req).unwrap_err().0
+        };
+        conn.execute_batch(
+            "CREATE TRIGGER extra AFTER UPDATE ON test_config_ai_binding_table
+             BEGIN UPDATE ai_toolchain_table SET enabled=0; END;",
+        )
+        .unwrap();
+        assert_eq!(save(), "UNEXPECTED_SIDE_EFFECT");
+        assert_eq!(saved_params(&conn), json!({"portable":"do not use"}));
+        conn.execute_batch("DROP TRIGGER extra").unwrap();
+        let large = json!({"keep":"a".repeat(MAX_PARAMS_BYTES - 20)});
+        conn.execute(
+            "UPDATE test_config_ai_binding_table SET params_json=?1",
+            [large.to_string()],
+        )
+        .unwrap();
+        assert_eq!(save(), "INVALID_ARGUMENT");
+        assert_eq!(saved_params(&conn), large);
+        conn.execute_batch("ALTER TABLE test_config_ai_binding_table DROP COLUMN params_json")
+            .unwrap();
+        assert_eq!(save(), "INVALID_SCHEMA");
     }
 
     #[test]

@@ -5,10 +5,14 @@
 use crate::{
     ai_inference::{legacy_decision, parse_v1_response_fields},
     ai_package_files::ProgramSources,
-    ai_runtime::{self, CommandSpec, ExecutionMode, RunError, Supervisor},
+    ai_runtime::{self, CommandSpec, ExecutionMode, RunError, RunOutcome, Supervisor},
+    ai_settings::MultiAiStrategy,
     database,
     develop_analysis_store::{requires_initial_ai, InitialAttempt, RegisteredAudio},
-    develop_capture_plan::freeze_toolchain_for_config,
+    develop_capture_plan::{
+        freeze_toolchain_for_config, freeze_toolchain_with_overrides, frozen_multi_ai,
+        FrozenAiModel, FrozenAiStrategy, Recipe,
+    },
     develop_capture_recovery_rpc::AnalysisCaptureInput,
     develop_import_analysis::VerifiedImportInput,
     develop_run_judgment::{develop_run_id, develop_uuid},
@@ -27,6 +31,7 @@ use std::{
     ops::Range,
     os::windows::fs::{MetadataExt, OpenOptionsExt},
     path::{Component, Path, PathBuf},
+    sync::{Arc, Mutex, MutexGuard, TryLockError},
     time::{Duration, Instant},
 };
 use windows_sys::Win32::Storage::FileSystem::{
@@ -36,14 +41,30 @@ use windows_sys::Win32::Storage::FileSystem::{
 type Error = (&'static str, String);
 type Result<T> = std::result::Result<T, Error>;
 const MAX_PROTOCOL_BYTES: usize = 256 * 1024;
-const MAX_TIMEOUT_MS: u64 = i32::MAX as u64;
 const EVIDENCE_SCHEMA: &str = "develop-ai-execution/v1";
 const INVALID_EVIDENCE: &str = "分析附件的 AI 试样、工具链或判定证据不一致";
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(from = "bool", into = "bool")]
 pub(crate) enum AiDecision {
     Pass,
     Fail,
+}
+
+impl From<bool> for AiDecision {
+    fn from(passed: bool) -> Self {
+        if passed {
+            Self::Pass
+        } else {
+            Self::Fail
+        }
+    }
+}
+
+impl From<AiDecision> for bool {
+    fn from(decision: AiDecision) -> Self {
+        decision == AiDecision::Pass
+    }
 }
 
 impl AiDecision {
@@ -63,6 +84,59 @@ pub(crate) enum ThresholdSource {
     Default,
 }
 
+// Only the five static protocol literals below can be deserialized, never borrowed input.
+type ModelStatus = &'static str;
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DevelopAiModelResult {
+    pub order: usize,
+    pub toolchain_id: String,
+    pub display_name: String,
+    pub is_deciding: bool,
+    #[serde(deserialize_with = "model_status")]
+    pub status: ModelStatus,
+    #[serde(rename = "passed")]
+    pub decision: Option<AiDecision>,
+    pub score: Option<f64>,
+    pub threshold: Option<f64>,
+    #[serde(rename = "decision_threshold_source")]
+    pub threshold_source: Option<ThresholdSource>,
+    #[serde(rename = "ai_label")]
+    pub label: Option<String>,
+    pub channel_index: Option<u16>,
+    pub summary: Option<String>,
+    pub error_message: Option<String>,
+    pub duration_ms: u64,
+    pub execution_revision: String,
+    pub execution_mode: ExecutionMode,
+    pub deployment_sha256: String,
+}
+
+fn model_status<'de, D: serde::Deserializer<'de>>(
+    de: D,
+) -> std::result::Result<&'static str, D::Error> {
+    let status = String::deserialize(de)?;
+    [
+        "success",
+        "missing_score",
+        "timeout",
+        "process_error",
+        "protocol_error",
+    ]
+    .into_iter()
+    .find(|s| *s == status)
+    .ok_or_else(|| serde::de::Error::custom("无效的 AI 模型状态"))
+}
+
+#[derive(Debug)]
+pub(crate) struct DevelopAiMultiMeta {
+    pub strategy: MultiAiStrategy,
+    pub min_pass_count: Option<u32>,
+    pub headline_toolchain_id: Option<String>,
+    pub models: Vec<DevelopAiModelResult>,
+}
+
 #[derive(Debug)]
 pub(crate) struct DevelopAiResult {
     evidence: AiExecutionEvidence,
@@ -70,8 +144,9 @@ pub(crate) struct DevelopAiResult {
     pub(crate) decision: Option<AiDecision>,
     pub(crate) score: Option<f64>,
     pub(crate) label: Option<String>,
-    pub(crate) threshold: f64,
-    pub(crate) threshold_source: ThresholdSource,
+    pub(crate) threshold: Option<f64>,
+    pub(crate) threshold_source: Option<ThresholdSource>,
+    pub(crate) multi: Option<DevelopAiMultiMeta>,
     pub(crate) channel_index: Option<u16>,
     pub(crate) summary: Option<String>,
     pub(crate) status: &'static str,
@@ -88,7 +163,7 @@ impl DevelopAiResult {
     }
 
     pub(crate) fn result_payload(&self) -> Value {
-        json!({
+        let mut payload = json!({
             "status":self.status,"threshold":self.threshold,
             "decision_threshold_source":self.threshold_source,
             "score":self.score,"passed":self.decision.map(|result| result == AiDecision::Pass),
@@ -98,11 +173,18 @@ impl DevelopAiResult {
             "execution_mode":self.execution_mode,
             "deployment_sha256":self.deployment_sha256,
             "evidence":self.evidence,
-        })
+        });
+        if let Some(meta) = &self.multi {
+            payload["strategy"] =
+                json!({"strategy":meta.strategy,"min_pass_count":meta.min_pass_count});
+            payload["headline_toolchain_id"] = json!(meta.headline_toolchain_id);
+            payload["models"] = json!(meta.models);
+        }
+        payload
     }
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct AiExecutionEvidence {
     schema: String,
@@ -164,6 +246,19 @@ pub(crate) fn preflight(
     }
     let check = || check_cancelled(cancelled);
     check()?;
+    if let Some((models, _)) = multi_snapshot(envelope)? {
+        check_registered_models(config_db, &models)?;
+        let mut pins = Vec::with_capacity(models.len());
+        for model in &models {
+            let package = ProgramSources::inspect(&model.recipe.package_dir, &|| check().is_err())
+                .map_err(|cause| check().err().unwrap_or_else(|| io_error(cause)))?;
+            let (command, deployment) = pin_deployment(&model.recipe, package, &check)?;
+            preflight_pinned_command(&command)?;
+            pins.push(deployment);
+        }
+        check_registered_models(config_db, &models)?;
+        return check();
+    }
     let config_id = envelope["config"]["config_id"].as_i64();
     let (toolchain, recipe) = frozen_recipe(envelope)?;
     check_registered_recipe(config_db, toolchain, &recipe, config_id)?;
@@ -174,8 +269,43 @@ pub(crate) fn preflight(
     check()
 }
 
-pub(crate) fn required_toolchain(envelope: &Value) -> Result<&Value> {
-    frozen_recipe(envelope).map(|(toolchain, _)| toolchain)
+fn multi_snapshot(envelope: &Value) -> Result<Option<(Vec<FrozenAiModel>, FrozenAiStrategy)>> {
+    let analysis = &envelope["analysis"];
+    if analysis.get("ai_models").is_none() && analysis.get("ai_strategy").is_none() {
+        return Ok(None);
+    }
+    frozen_multi_ai(analysis)
+        .map(Some)
+        .map_err(|detail| error("ANALYSIS_AI_CONFIG", detail))
+}
+
+pub(crate) fn validate_frozen_ai(envelope: &Value) -> Result<()> {
+    if multi_snapshot(envelope)?.is_none() {
+        frozen_recipe(envelope)?;
+    }
+    Ok(())
+}
+
+fn check_registered_models(config_db: &Path, models: &[FrozenAiModel]) -> Result<()> {
+    let mut db = database::open_configuration(config_db, true)
+        .map_err(|cause| error("ANALYSIS_AI_CONFIG", cause))?;
+    let tx = db.transaction().map_err(io_error)?;
+    for model in models {
+        let (recipe, _) = freeze_toolchain_with_overrides(
+            &tx,
+            &model.toolchain_id,
+            model.timeout_ms,
+            model.decision_threshold,
+        )
+        .map_err(|detail| error("ANALYSIS_AI_REVISION", detail))?;
+        if recipe != json!(model.recipe) {
+            return Err(error(
+                "ANALYSIS_AI_REVISION",
+                "本机 AI 工具链已偏离录音时的冻结版本",
+            ));
+        }
+    }
+    tx.commit().map_err(io_error)
 }
 
 fn frozen_recipe(envelope: &Value) -> Result<(&Value, Recipe)> {
@@ -193,7 +323,7 @@ fn frozen_recipe(envelope: &Value) -> Result<(&Value, Recipe)> {
             "冻结的 AI 工具链快照不完整或执行模式不受支持",
         )
     })?;
-    if !valid_revision(&recipe.execution_revision) {
+    if !recipe.valid_revision() {
         return Err(error(
             "ANALYSIS_AI_REVISION",
             "冻结 AI 版本需要按其原始指纹规则核对",
@@ -215,6 +345,15 @@ fn frozen_recipe(envelope: &Value) -> Result<(&Value, Recipe)> {
 
 #[derive(Deserialize)]
 pub(crate) struct SavedAiReview {
+    evidence: Option<AiExecutionEvidence>,
+    // Multi-AI requires the exact canonical shape, including nullable keys. Legacy
+    // receipts predate some of those keys and retain their original typed decoder.
+    #[serde(flatten)]
+    fields: Value,
+}
+
+#[derive(Deserialize)]
+struct LegacyAiFields {
     status: String,
     threshold: Option<f64>,
     decision_threshold_source: Option<ThresholdSource>,
@@ -228,13 +367,27 @@ pub(crate) struct SavedAiReview {
     execution_revision: Option<String>,
     execution_mode: Option<ExecutionMode>,
     deployment_sha256: Option<String>,
-    evidence: Option<AiExecutionEvidence>,
 }
 
 impl SavedAiReview {
+    fn legacy(&self) -> std::result::Result<LegacyAiFields, &'static str> {
+        if ["models", "strategy", "headline_toolchain_id"]
+            .iter()
+            .any(|key| self.fields.get(*key).is_some())
+        {
+            return Err(INVALID_EVIDENCE);
+        }
+        LegacyAiFields::deserialize(&self.fields).map_err(|_| INVALID_EVIDENCE)
+    }
+
+    fn is_skipped(&self) -> bool {
+        self.evidence.is_none() && self.legacy().is_ok_and(|fields| fields.is_skipped())
+    }
+}
+
+impl LegacyAiFields {
     fn is_skipped(&self) -> bool {
         self.status == "skipped"
-            && self.evidence.is_none()
             && self.threshold.is_none()
             && self.decision_threshold_source.is_none()
             && self.score.is_none()
@@ -273,14 +426,8 @@ pub(crate) fn verify_saved_ai(
     }
     let saved = saved.ok_or(INVALID_EVIDENCE)?;
     let evidence = saved.evidence.as_ref().ok_or(INVALID_EVIDENCE)?;
-    let (_, recipe) = frozen_recipe(envelope).map_err(|_| INVALID_EVIDENCE)?;
-    if saved.status != "success"
-        || saved.error_message.is_some()
-        || saved.toolchain_id.as_deref() != Some(recipe.toolchain_id.as_str())
-        || saved.execution_revision.as_deref() != Some(recipe.execution_revision.as_str())
-        || saved.execution_mode.unwrap_or(ExecutionMode::Resident) != recipe.execution_mode
-        || !saved.deployment_sha256.as_deref().is_some_and(is_sha256)
-        || !develop_uuid(attempt_id)
+    let multi = multi_snapshot(envelope).map_err(|_| INVALID_EVIDENCE)?;
+    if !develop_uuid(attempt_id)
         || !evidence.matches_scope(audio, attempt_id)
         || !is_sha256(&evidence.pcm16_sha256)
         || expected_pcm.is_some_and(|digest| evidence.pcm16_sha256 != hex_digest(digest))
@@ -292,14 +439,30 @@ pub(crate) fn verify_saved_ai(
         .filter(|frames| frames == &evidence_frames)
         .and_then(|frames| Specimen::new(audio, envelope, frames).ok())
         .or_else(|| {
+            if multi.is_some() {
+                return None;
+            }
             Specimen::for_legacy_evidence(audio, envelope)
                 .filter(|specimen| specimen.frames == evidence_frames)
         })
         .ok_or(INVALID_EVIDENCE)?;
-    if evidence.channel_order != specimen.columns
+    if evidence.channel_order != specimen.columns {
+        return Err(INVALID_EVIDENCE);
+    }
+    if let Some((models, strategy)) = multi {
+        return verify_multi(saved, evidence, &models, strategy).map(Some);
+    }
+    let (_, recipe) = frozen_recipe(envelope).map_err(|_| INVALID_EVIDENCE)?;
+    let saved = saved.legacy()?;
+    if saved.status != "success"
+        || saved.error_message.is_some()
+        || !saved.deployment_sha256.as_deref().is_some_and(is_sha256)
         || saved
             .channel_index
             .is_some_and(|index| !specimen.columns.contains(&index))
+        || saved.toolchain_id.as_deref() != Some(recipe.toolchain_id.as_str())
+        || saved.execution_revision.as_deref() != Some(recipe.execution_revision.as_str())
+        || saved.execution_mode.unwrap_or(ExecutionMode::Resident) != recipe.execution_mode
     {
         return Err(INVALID_EVIDENCE);
     }
@@ -343,6 +506,194 @@ pub(crate) fn verify_saved_ai(
     }))
 }
 
+fn aggregate_deployment_sha256(
+    evidence: &AiExecutionEvidence,
+    models: &[DevelopAiModelResult],
+) -> String {
+    let mut digest = Sha256::new();
+    digest.update(b"develop-multi-ai-deployment/v1\0");
+    // JSON tuples frame variable-length UTF-8 strings unambiguously, with no object key ordering.
+    digest.update(
+        serde_json::to_vec(&(
+            &evidence.run_id,
+            &evidence.audio_id,
+            &evidence.attempt_id,
+            &evidence.pcm16_sha256,
+        ))
+        .unwrap(),
+    );
+    for model in models {
+        digest.update(
+            serde_json::to_vec(&(
+                model.order,
+                &model.toolchain_id,
+                &model.execution_revision,
+                model.execution_mode,
+                model.is_deciding,
+                &model.deployment_sha256,
+            ))
+            .unwrap(),
+        );
+    }
+    format!("{:x}", digest.finalize())
+}
+
+fn aggregate_multi(
+    evidence: AiExecutionEvidence,
+    strategy: FrozenAiStrategy,
+    models: Vec<DevelopAiModelResult>,
+) -> DevelopAiResult {
+    let deciding = models.iter().filter(|model| model.is_deciding);
+    let primary = deciding.clone().next();
+    let passed = if primary.is_none() {
+        true
+    } else if deciding.clone().any(|model| model.status != "success") {
+        false
+    } else {
+        let ok = deciding
+            .clone()
+            .filter(|m| m.decision == Some(AiDecision::Pass))
+            .count();
+        match strategy.strategy {
+            MultiAiStrategy::AllPass => ok == deciding.clone().count(),
+            MultiAiStrategy::AnyPass => ok > 0,
+            MultiAiStrategy::AtLeastN => ok >= strategy.min_pass_count.unwrap() as usize,
+        }
+    };
+    let headline = if primary.is_none() {
+        Some(&models[0])
+    } else {
+        // min_by keeps the first equivalent element in configured order.
+        deciding
+            .filter_map(|m| m.score.map(|score| (score, m)))
+            .min_by(|a, b| a.0.partial_cmp(&b.0).unwrap())
+            .map(|(_, m)| m)
+    };
+    let identity = headline.or(primary).unwrap_or(&models[0]);
+    let status = match models.iter().filter(|m| m.status == "success").count() {
+        0 => "fault",
+        n if n == models.len() => "success",
+        _ => "partial_fault",
+    };
+    let decision = AiDecision::from(passed);
+    DevelopAiResult {
+        deployment_sha256: aggregate_deployment_sha256(&evidence, &models),
+        evidence,
+        status,
+        decision: Some(decision),
+        label: Some(decision.label().into()),
+        toolchain_id: identity.toolchain_id.clone(),
+        execution_revision: identity.execution_revision.clone(),
+        execution_mode: identity.execution_mode,
+        score: headline.and_then(|m| m.score),
+        channel_index: headline.and_then(|m| m.channel_index),
+        threshold: headline.and_then(|m| m.threshold),
+        threshold_source: headline.and_then(|m| m.threshold_source),
+        summary: None,
+        error_message: None,
+        multi: Some(DevelopAiMultiMeta {
+            strategy: strategy.strategy,
+            min_pass_count: strategy.min_pass_count,
+            headline_toolchain_id: headline.map(|m| m.toolchain_id.clone()),
+            models,
+        }),
+    }
+}
+
+fn verify_multi(
+    saved: &SavedAiReview,
+    evidence: &AiExecutionEvidence,
+    frozen: &[FrozenAiModel],
+    strategy: FrozenAiStrategy,
+) -> std::result::Result<VerifiedAiVerdict, &'static str> {
+    let rows = saved
+        .fields
+        .get("models")
+        .and_then(Value::as_array)
+        .filter(|rows| rows.len() == frozen.len())
+        .ok_or(INVALID_EVIDENCE)?;
+    let mut models = Vec::with_capacity(rows.len());
+    for (row, model) in rows.iter().zip(frozen) {
+        let result = DevelopAiModelResult::deserialize(row).map_err(|_| INVALID_EVIDENCE)?;
+        if result.order != model.order
+            || result.toolchain_id != model.toolchain_id
+            || result.display_name != model.display_name
+            || result.is_deciding != model.is_deciding
+            || result.execution_mode != model.recipe.execution_mode
+            || result.execution_revision != model.recipe.execution_revision
+            || !is_sha256(&result.deployment_sha256)
+            || result
+                .channel_index
+                .is_some_and(|v| !evidence.channel_order.contains(&v))
+            || result
+                .label
+                .as_ref()
+                .is_some_and(|s| s.len() > 512 || s.contains('\0'))
+            || result
+                .summary
+                .as_ref()
+                .is_some_and(|s| s.len() > 4096 || s.contains('\0'))
+        {
+            return Err(INVALID_EVIDENCE);
+        }
+        let success = result.status == "success";
+        if success || result.status == "missing_score" {
+            let threshold = result
+                .threshold
+                .filter(|v| (0.0..=1.0).contains(v))
+                .ok_or(INVALID_EVIDENCE)?;
+            let configured =
+                configured_threshold(&model.recipe.params).map_err(|_| INVALID_EVIDENCE)?;
+            let valid_threshold = match (configured, result.threshold_source) {
+                (Some(v), Some(ThresholdSource::RequestParams)) => {
+                    v.to_bits() == threshold.to_bits()
+                }
+                (None, Some(ThresholdSource::Default)) => threshold == 0.5,
+                (None, Some(ThresholdSource::ResponseExtra)) => true,
+                _ => false,
+            };
+            if !valid_threshold
+                || result.decision != decide_multi_ai(threshold, result.score)
+                || (result.execution_mode == ExecutionMode::Oneshot && result.label.is_none())
+            {
+                return Err(INVALID_EVIDENCE);
+            }
+        } else if result.threshold.is_some()
+            || result.threshold_source.is_some()
+            || result.label.is_some()
+            || result.summary.is_some()
+            || result.channel_index.is_some()
+        {
+            return Err(INVALID_EVIDENCE);
+        }
+        if result.score.is_some() != success
+            || result.decision.is_some() != success
+            || result.error_message.is_some() == success
+            || result
+                .error_message
+                .as_ref()
+                .is_some_and(|s| s.trim().is_empty() || s.len() > 4096 || s.contains('\0'))
+        {
+            return Err(INVALID_EVIDENCE);
+        }
+        models.push(result);
+    }
+    let expected = aggregate_multi(evidence.clone(), strategy, models);
+    // Compare all serialized fields, including model nullability, attribution, strategy,
+    // the deployment commitment and headline. The specimen was verified separately.
+    let mut canonical = expected.result_payload();
+    canonical.as_object_mut().unwrap().remove("evidence");
+    let passed = expected.decision == Some(AiDecision::Pass);
+    if saved.fields != canonical {
+        return Err(INVALID_EVIDENCE);
+    }
+    Ok(VerifiedAiVerdict {
+        passed,
+        score: expected.score,
+        channel_index: expected.channel_index,
+    })
+}
+
 fn registered_window_seconds(audio: &RegisteredAudio, envelope: &Value) -> Option<(f64, f64)> {
     let rate = f64::from(audio.sample_rate_hz);
     let analysis = &envelope["analysis"];
@@ -379,26 +730,87 @@ fn registered_window(audio: &RegisteredAudio, envelope: &Value) -> Option<Range<
 struct ToolchainSlot {
     supervisor: Supervisor,
     invocation: Option<InvocationPins>,
-    deployment: Option<DeploymentPins>,
+    deployment: Option<Arc<DeploymentPins>>,
+}
+
+impl ToolchainSlot {
+    fn wait<'a>(
+        handle: &'a Mutex<Self>,
+        started: Instant,
+        remaining: Duration,
+        cancelled: &impl Fn() -> bool,
+    ) -> Result<MutexGuard<'a, Self>> {
+        loop {
+            check_budget(started, remaining, cancelled)?;
+            match handle.try_lock() {
+                Ok(slot) => return Ok(slot),
+                Err(TryLockError::Poisoned(poisoned)) => return Ok(poisoned.into_inner()),
+                Err(TryLockError::WouldBlock) => std::thread::sleep(
+                    Duration::from_millis(10).min(remaining.saturating_sub(started.elapsed())),
+                ),
+            }
+        }
+    }
+
+    fn finish_bounded(
+        &mut self,
+        command: &CommandSpec,
+        outcome: &RunOutcome,
+        valid_response: bool,
+    ) -> Result<()> {
+        if !outcome.shutdown_confirmed {
+            return Err(stop_pending());
+        }
+        if !valid_response
+            || !self
+                .supervisor
+                .has_resident_bounded(command, MAX_PROTOCOL_BYTES)
+        {
+            return self.shutdown();
+        }
+        self.invocation = None;
+        Ok(())
+    }
+
+    // Keep the anchor (and the other pins) until both teardown and cleanup succeed.
+    // This also handles a previously pending invocation when its slot is reused.
+    fn shutdown(&mut self) -> Result<()> {
+        if !self.supervisor.shutdown() {
+            return Err(stop_pending());
+        }
+        if let Some(pins) = self
+            .invocation
+            .as_ref()
+            .filter(|p| p.cleanup_oversized_response)
+        {
+            let path = pins.work_anchor.resolved_guid_directory().join("response.json");
+            match fs::symlink_metadata(&path) {
+                Ok(meta) if meta.is_file() && meta.len() > MAX_PROTOCOL_BYTES as u64 => {
+                    fs::remove_file(&path).map_err(io_error)?;
+                }
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(io_error(e)),
+            }
+        }
+        self.invocation = None;
+        self.deployment = None;
+        Ok(())
+    }
 }
 
 #[derive(Default)]
 pub(crate) struct DevelopAiRunner {
-    slots: std::sync::Mutex<std::collections::BTreeMap<CommandSpec, std::sync::Arc<std::sync::Mutex<ToolchainSlot>>>>,
+    slots: Mutex<std::collections::BTreeMap<CommandSpec, Arc<Mutex<ToolchainSlot>>>>,
 }
 
 impl DevelopAiRunner {
-    fn slot_for(
-        &self,
-        command: &CommandSpec,
-    ) -> std::sync::Arc<std::sync::Mutex<ToolchainSlot>> {
+    fn slot_for(&self, command: &CommandSpec) -> Arc<Mutex<ToolchainSlot>> {
         let mut slots = self
             .slots
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        std::sync::Arc::clone(slots.entry(command.clone()).or_insert_with(|| {
-            std::sync::Arc::new(std::sync::Mutex::new(ToolchainSlot::default()))
-        }))
+        Arc::clone(slots.entry(command.clone()).or_default())
     }
 
     /// If termination is unconfirmed, that toolchain slot retains its path
@@ -415,10 +827,10 @@ impl DevelopAiRunner {
         let mut all_closed = true;
         for slot in slots {
             let mut guard = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-            if guard.supervisor.shutdown() {
-                guard.invocation = None;
-                guard.deployment = None;
-            } else {
+            if let Err((code, detail)) = guard.shutdown() {
+                if code == "ANALYSIS_AI_IO" {
+                    eprintln!("AI response cleanup pending: {detail}");
+                }
                 all_closed = false;
             }
         }
@@ -564,6 +976,136 @@ impl DevelopAiRunner {
         audio_pin: File,
         cancelled: impl Fn() -> bool + Send + Sync,
     ) -> Result<DevelopAiResult> {
+        if let Some((models, strategy)) = multi_snapshot(envelope)? {
+            let check = || check_cancelled(&cancelled);
+            check()?;
+            check_registered_models(config_db, &models)?;
+            let (dir, _attempt_anchor) = create_work_dir(runs_root, &attempt.attempt_id)?;
+            // No model gets a request until every package and revision has been pinned.
+            let mut prepared = Vec::with_capacity(models.len());
+            for model in &models {
+                check()?;
+                let deployment = PreparedModelDeployment::collect(
+                    &model.recipe,
+                    &dir,
+                    &format!("m{}", model.order),
+                    &check,
+                )?;
+                preflight_pinned_command(&deployment.command)?;
+                prepared.push(deployment);
+            }
+            check_registered_models(config_db, &models)?;
+            let evidence = AiExecutionEvidence::new(attempt, &specimen, audio_digest);
+            // The outer audio pin stays live throughout. Give each slot independent
+            // pins so an unconfirmed child cannot outlive the files it was given.
+            let verified = audio_anchor
+                .resolved_guid_directory()
+                .join(attempt.audio.final_path.file_name().unwrap());
+            let mut results = Vec::with_capacity(models.len());
+            for (model, deployment) in models.iter().zip(&prepared) {
+                check()?;
+                let request = specimen.request(attempt, envelope, &model.recipe, audio_digest)?;
+                let command = &deployment.command;
+                let handle = self.slot_for(command);
+                let ready = check_size(&request, "AI 请求超出 256 KiB")
+                    .and_then(|_| ToolchainSlot::wait(&handle, started, remaining, &cancelled));
+                let (mut outcome, active) = match ready {
+                    Err((code, detail)) => {
+                        let cause = match code {
+                            "ANALYSIS_AI_PROTOCOL" => RunError::Protocol(detail),
+                            "ANALYSIS_AI_TIMEOUT" => RunError::Timeout,
+                            _ => return Err((code, detail)),
+                        };
+                        (
+                            RunOutcome {
+                                response: Err(cause),
+                                shutdown_confirmed: true,
+                                duration_ms: 0,
+                                exit_code: None,
+                                stdout_excerpt: String::new(),
+                                stderr_excerpt: String::new(),
+                            },
+                            None,
+                        )
+                    }
+                    Ok(mut slot) => {
+                        if slot.invocation.is_some()
+                            || (slot.deployment.is_some()
+                                && !slot
+                                    .supervisor
+                                    .has_resident_bounded(command, MAX_PROTOCOL_BYTES))
+                        {
+                            slot.shutdown()?;
+                        }
+                        check()?;
+                        let (anchor, pin) =
+                            pin_verified_file(&attempt.audio.final_path, &verified)?;
+                        slot.invocation = Some(InvocationPins {
+                            _audio_anchor: anchor,
+                            _audio: pin,
+                            work_anchor: Arc::clone(&deployment.work_anchor),
+                            cleanup_oversized_response: command.mode == ExecutionMode::Oneshot,
+                        });
+                        slot.deployment = Some(Arc::clone(&deployment.pins));
+                        let timeout = model
+                            .recipe
+                            .timeout()?
+                            .min(remaining.saturating_sub(started.elapsed()));
+                        let outcome = slot.supervisor.run_bounded(
+                            command,
+                            &deployment.work_dir,
+                            &request,
+                            timeout,
+                            MAX_PROTOCOL_BYTES,
+                            &cancelled,
+                        );
+                        (outcome, Some(slot))
+                    }
+                };
+                let work = deployment.work_anchor.resolved_guid_directory();
+                // Keep the slot locked until the response is safe to archive and belongs
+                // to this model. A successful transport alone does not permit reuse.
+                let fields = outcome.response.as_mut().ok().map(|response| {
+                    if command.mode == ExecutionMode::Resident {
+                        write_diagnostic(&work.join("response.json"), response)?;
+                    }
+                    // V1 one-shot rejects explicit null but accepts an omitted score.
+                    // Both represent a missing score for a multi-model vote.
+                    if let Some(result) = response["ai_result"].as_object_mut() {
+                        if result.get("score").is_some_and(Value::is_null) {
+                            result.remove("score");
+                        }
+                    }
+                    response_fields(
+                        response,
+                        attempt,
+                        &model.recipe,
+                        &specimen,
+                        &evidence,
+                        configured_threshold(&model.recipe.params)?,
+                        &deployment.work_dir,
+                    )
+                });
+                if let Some(mut slot) = active {
+                    slot.finish_bounded(command, &outcome, matches!(fields, Some(Ok(_))))?;
+                }
+                check()?;
+                if matches!(outcome.response, Err(RunError::Cancelled)) {
+                    return Err(process_error(RunError::Cancelled));
+                }
+                write_transport(work, &model.recipe, &deployment.digest, &outcome)?;
+                let result = match fields {
+                    Some(Ok(fields)) => Ok(fields),
+                    Some(Err(("ANALYSIS_AI_PROTOCOL", detail))) => Err(RunError::Protocol(detail)),
+                    Some(Err(cause)) => return Err(cause),
+                    None => Err(outcome.response.unwrap_err()),
+                };
+                results.push(model.result(result, outcome.duration_ms, &deployment.digest));
+                check()?;
+            }
+            check()?;
+            return Ok(aggregate_multi(evidence, strategy, results));
+        }
         let check = || check_budget(started, remaining, &cancelled);
         check()?;
         let config_id = envelope["config"]["config_id"].as_i64();
@@ -573,14 +1115,13 @@ impl DevelopAiRunner {
         let request = specimen.request(attempt, envelope, &recipe, audio_digest)?;
         check_size(&request, "AI 请求超出 256 KiB")?;
         check()?;
-        let (work_dir, work_anchor) = create_work_dir(runs_root, &attempt.attempt_id)?;
-        let package =
-            ProgramSources::collect(&recipe.package_dir, &work_dir.join("request.json"), &|| {
-                check().is_err()
-            })
-            .map_err(|cause| check().err().unwrap_or_else(|| io_error(cause)))?;
-        let (command, mut deployment) = pin_deployment(&recipe, package, &check)?;
-        let deployment_sha256 = deployment.digest(&check)?;
+        let PreparedModelDeployment {
+            command,
+            pins: deployment,
+            digest: deployment_sha256,
+            work_dir,
+            work_anchor,
+        } = PreparedModelDeployment::collect(&recipe, runs_root, &attempt.attempt_id, &check)?;
         check_registered_recipe(config_db, toolchain, &recipe, config_id)?;
         check()?;
         let slot_handle = self.slot_for(&command);
@@ -588,16 +1129,16 @@ impl DevelopAiRunner {
             let mut slot = slot_handle
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if (slot.invocation.is_some()
-                || (slot.deployment.is_some() && !slot.supervisor.has_resident(&command)))
-                && !slot.supervisor.shutdown()
+            if slot.invocation.is_some()
+                || (slot.deployment.is_some() && !slot.supervisor.has_resident(&command))
             {
-                return Err(stop_pending());
+                slot.shutdown()?;
             }
             slot.invocation = Some(InvocationPins {
                 _audio_anchor: audio_anchor,
                 _audio: audio_pin,
-                _work_anchor: work_anchor,
+                work_anchor,
+                cleanup_oversized_response: false,
             });
             slot.deployment = Some(deployment);
             let timeout = recipe
@@ -617,16 +1158,7 @@ impl DevelopAiRunner {
             }
             (outcome, slot.invocation.take())
         };
-        write_diagnostic(
-            &work_dir.join("transport.json"),
-            &json!({
-                "toolchain_id":recipe.toolchain_id,"execution_revision":recipe.execution_revision,
-                "execution_mode":recipe.execution_mode,
-                "deployment_sha256":deployment_sha256,"duration_ms":outcome.duration_ms,
-                "exit_code":outcome.exit_code,"stdout_excerpt":outcome.stdout_excerpt,
-                "stderr_excerpt":outcome.stderr_excerpt,
-            }),
-        )?;
+        write_transport(&work_dir, &recipe, &deployment_sha256, &outcome)?;
         let response = outcome.response.map_err(process_error)?;
         // The supervisor verified the one-shot response file after its
         // process tree exited. Only JSONL needs a separate saved response.
@@ -644,29 +1176,6 @@ impl DevelopAiRunner {
             deployment_sha256,
             &work_dir,
         )
-    }
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Recipe {
-    toolchain_id: String,
-    execution_revision: String,
-    execution_mode: ExecutionMode,
-    entrypoint: String,
-    package_dir: PathBuf,
-    params: Value,
-    timeout_seconds: f64,
-}
-
-impl Recipe {
-    fn timeout(&self) -> Result<Duration> {
-        let millis = (self.timeout_seconds * 1000.0).round() as u64;
-        if !(1..=MAX_TIMEOUT_MS).contains(&millis) || millis as f64 / 1000.0 != self.timeout_seconds
-        {
-            return Err(error("ANALYSIS_AI_CONFIG", "冻结 AI 超时无效"));
-        }
-        Ok(Duration::from_millis(millis))
     }
 }
 
@@ -890,7 +1399,41 @@ fn window_error() -> Error {
 struct InvocationPins {
     _audio_anchor: AnchoredDirectory,
     _audio: File,
-    _work_anchor: AnchoredDirectory,
+    work_anchor: Arc<AnchoredDirectory>,
+    cleanup_oversized_response: bool,
+}
+
+struct PreparedModelDeployment {
+    command: CommandSpec,
+    pins: Arc<DeploymentPins>,
+    digest: String,
+    work_dir: PathBuf,
+    work_anchor: Arc<AnchoredDirectory>,
+}
+
+impl PreparedModelDeployment {
+    fn collect(
+        recipe: &Recipe,
+        root: &Path,
+        leaf: &str,
+        check: &impl Fn() -> Result<()>,
+    ) -> Result<Self> {
+        let (work_dir, work_anchor) = create_work_dir(root, leaf)?;
+        let package =
+            ProgramSources::collect(&recipe.package_dir, &work_dir.join("request.json"), &|| {
+                check().is_err()
+            })
+            .map_err(|cause| check().err().unwrap_or_else(|| io_error(cause)))?;
+        let (command, mut pins) = pin_deployment(recipe, package, check)?;
+        let digest = pins.digest(check)?;
+        Ok(Self {
+            command,
+            pins: Arc::new(pins),
+            digest,
+            work_dir,
+            work_anchor: Arc::new(work_anchor),
+        })
+    }
 }
 
 fn pin_specimen(source: &AnalysisCaptureInput) -> Result<(AnchoredDirectory, File)> {
@@ -1038,6 +1581,15 @@ fn pin_deployment(
     ))
 }
 
+// Multi-AI admission and final collection both probe the pinned executable without
+// running its entrypoint. The legacy path still reports loader errors at launch.
+fn preflight_pinned_command(command: &CommandSpec) -> Result<()> {
+    Supervisor::preflight_command(command).map_err(|cause| match cause {
+        ai_runtime::ArchiveRuntimeError::LaunchFailed(detail) => io_error(detail),
+        ai_runtime::ArchiveRuntimeError::Runtime(cause) => process_error(cause),
+    })
+}
+
 fn require_direct_program(path: &Path) -> Result<()> {
     let name = path
         .file_name()
@@ -1132,16 +1684,81 @@ fn hash_file(
     Ok(())
 }
 
-fn parse_response(
+struct ResponseFields {
+    label: Option<String>,
+    summary: Option<String>,
+    score: Option<f64>,
+    channel_index: Option<u16>,
+    threshold: f64,
+    threshold_source: ThresholdSource,
+}
+
+impl FrozenAiModel {
+    fn result(
+        &self,
+        response: std::result::Result<ResponseFields, RunError>,
+        duration_ms: u64,
+        digest: &str,
+    ) -> DevelopAiModelResult {
+        let mut result = DevelopAiModelResult {
+            order: self.order,
+            toolchain_id: self.toolchain_id.clone(),
+            display_name: self.display_name.clone(),
+            is_deciding: self.is_deciding,
+            status: "success",
+            decision: None,
+            score: None,
+            threshold: None,
+            threshold_source: None,
+            label: None,
+            channel_index: None,
+            summary: None,
+            error_message: None,
+            duration_ms,
+            execution_revision: self.recipe.execution_revision.clone(),
+            execution_mode: self.recipe.execution_mode,
+            deployment_sha256: digest.to_owned(),
+        };
+        match response {
+            Ok(fields) => {
+                result.threshold = Some(fields.threshold);
+                result.threshold_source = Some(fields.threshold_source);
+                result.label = fields.label;
+                result.channel_index = fields.channel_index;
+                result.summary = fields.summary;
+                result.decision = decide_multi_ai(fields.threshold, fields.score);
+                if result.decision.is_some() {
+                    result.score = fields.score;
+                } else {
+                    result.status = "missing_score";
+                    result.error_message = Some("AI 返回缺少有效分数".into());
+                }
+            }
+            Err(cause) => {
+                result.status = match cause {
+                    RunError::Timeout => "timeout",
+                    RunError::Process(_) => "process_error",
+                    RunError::InvalidOutput(_) | RunError::Protocol(_) => "protocol_error",
+                    RunError::Cancelled => unreachable!("cancellation aborts the attempt"),
+                };
+                let mut detail = cause.to_string().trim().replace('\0', "�");
+                detail.truncate(detail.floor_char_boundary(1024));
+                result.error_message = Some(detail);
+            }
+        }
+        result
+    }
+}
+
+fn response_fields(
     response: &Value,
     attempt: &InitialAttempt,
     recipe: &Recipe,
     specimen: &Specimen,
-    evidence: AiExecutionEvidence,
+    evidence: &AiExecutionEvidence,
     configured: Option<f64>,
-    deployment_sha256: String,
     work_dir: &Path,
-) -> Result<DevelopAiResult> {
+) -> Result<ResponseFields> {
     if response["protocol_version"].as_u64() != Some(1)
         || response["request_id"].as_str() != Some(attempt.attempt_id.as_str())
         || [
@@ -1213,6 +1830,36 @@ fn parse_response(
     } else {
         (0.5, ThresholdSource::Default)
     };
+    Ok(ResponseFields {
+        label,
+        summary,
+        score,
+        channel_index,
+        threshold,
+        threshold_source,
+    })
+}
+
+fn parse_response(
+    response: &Value,
+    attempt: &InitialAttempt,
+    recipe: &Recipe,
+    specimen: &Specimen,
+    evidence: AiExecutionEvidence,
+    configured: Option<f64>,
+    deployment_sha256: String,
+    work_dir: &Path,
+) -> Result<DevelopAiResult> {
+    let ResponseFields {
+        label,
+        summary,
+        score,
+        channel_index,
+        threshold,
+        threshold_source,
+    } = response_fields(
+        response, attempt, recipe, specimen, &evidence, configured, work_dir,
+    )?;
     let score = if configured.is_some() {
         score.filter(|value| (0.0..=1.0).contains(value))
     } else {
@@ -1236,8 +1883,9 @@ fn parse_response(
         decision,
         score,
         label,
-        threshold,
-        threshold_source,
+        threshold: Some(threshold),
+        threshold_source: Some(threshold_source),
+        multi: None,
         channel_index,
         summary,
         status: if decision.is_some() {
@@ -1252,6 +1900,12 @@ fn parse_response(
         execution_revision: recipe.execution_revision.clone(),
         deployment_sha256,
     })
+}
+
+fn decide_multi_ai(threshold: f64, score: Option<f64>) -> Option<AiDecision> {
+    score
+        .filter(|v| (0.0..=1.0).contains(v))
+        .map(|v| AiDecision::from(v >= threshold))
 }
 
 fn decide(
@@ -1349,6 +2003,24 @@ fn check_size(value: &Value, message: &'static str) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+fn write_transport(
+    work: &Path,
+    recipe: &Recipe,
+    deployment_sha256: &str,
+    outcome: &RunOutcome,
+) -> Result<()> {
+    write_diagnostic(
+        &work.join("transport.json"),
+        &json!({
+            "toolchain_id":recipe.toolchain_id,"execution_revision":recipe.execution_revision,
+            "execution_mode":recipe.execution_mode,
+            "deployment_sha256":deployment_sha256,"duration_ms":outcome.duration_ms,
+            "exit_code":outcome.exit_code,"stdout_excerpt":outcome.stdout_excerpt,
+            "stderr_excerpt":outcome.stderr_excerpt,
+        }),
+    )
+}
+
 fn write_diagnostic(path: &Path, value: &Value) -> Result<()> {
     let bytes = check_size(value, "AI 回执或诊断超出 256 KiB")?;
     let mut target = OpenOptions::new()
@@ -1375,10 +2047,6 @@ fn is_sha256(digest: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-fn valid_revision(revision: &str) -> bool {
-    revision.strip_prefix("rust-sha256:").is_some_and(is_sha256)
-}
-
 fn stop_pending() -> Error {
     error("ANALYSIS_AI_STOP_PENDING", "AI 进程关闭尚未确认")
 }
@@ -1402,7 +2070,7 @@ fn error(code: &'static str, detail: impl Into<String>) -> Error {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::{
         develop_analysis_store::AnalysisStore, develop_capture_recovery_rpc::open_analysis_capture,
@@ -1479,7 +2147,32 @@ mod tests {
         native_fixture_with_format(root, toolchain, average_lower, config_id, false, "synthetic")
     }
 
-    fn native_fixture_with_format(root: &Path, toolchain: Value, average_lower: Option<f64>, config_id: i64, float: bool, sn: &str) -> (AnalysisCaptureInput, InitialAttempt) {
+    fn native_fixture_with_format(
+        root: &Path,
+        toolchain: Value,
+        average_lower: Option<f64>,
+        config_id: i64,
+        float: bool,
+        sn: &str,
+    ) -> (AnalysisCaptureInput, InitialAttempt) {
+        native_fixture_with_analysis(
+            root,
+            json!({"toolchain":toolchain}),
+            average_lower,
+            config_id,
+            float,
+            sn,
+        )
+    }
+
+    pub(crate) fn native_fixture_with_analysis(
+        root: &Path,
+        analysis: Value,
+        average_lower: Option<f64>,
+        config_id: i64,
+        float: bool,
+        sn: &str,
+    ) -> (AnalysisCaptureInput, InitialAttempt) {
         let run_db = root.join("run_v2.db");
         let db = Connection::open(&run_db).unwrap();
         db.execute_batch("PRAGMA application_id=1245924688; PRAGMA user_version=3;
@@ -1498,7 +2191,11 @@ mod tests {
             "channel_mapping":{"schema":"audio-channel-map/v1","channel_order":[7,2]},
             "analysis":{"window_start_seconds":0.005,"window_end_seconds":0.015,
                 "algorithm_revision":"legacy-judgment/v1","execution_timeout_seconds":30.0,
-                "queue_timeout_seconds":null,"toolchain":toolchain}});
+                "queue_timeout_seconds":null,"toolchain":null}});
+        config["analysis"]
+            .as_object_mut()
+            .unwrap()
+            .extend(analysis.as_object().unwrap().clone());
         if let Some(limit) = average_lower {
             config["config"]["channels"][0] = json!({"channel_index":7,"spl_weighting":"Z",
                 "spl_average_lower_enabled":true,"spl_average_lower_limit":limit});
@@ -1576,6 +2273,787 @@ mod tests {
                 queued_at: SystemTime::now(),
             },
         )
+    }
+
+    const MULTI_SCRIPT: &str = r#"
+import json, sys, time
+from pathlib import Path
+root = Path(__file__).parent.parent
+def respond(req):
+    params = req['params']
+    with (root / 'invocations').open('a', newline='\n') as log:
+        print(req['toolchain_id'], file=log)
+    assert Path(req['segments'][0]['audio_path']).is_file()
+    if 'pinned' in params:
+        for path in (root / params['pinned'] / 'mock.py', Path(req['segments'][0]['audio_path'])):
+            try:
+                with path.open('r+b'): raise AssertionError('unpinned input')
+            except PermissionError: pass
+    if params.get('sleep'): time.sleep(8)
+    if params.get('crash'): sys.exit(17)
+    result = dict(ai_label=params.get('label', 'OK'), summary='test', extra={'channel_index':1})
+    if 'score' in params: result['score'] = params['score']
+    if 'threshold' in params: result['extra']['decision_threshold'] = params['threshold']
+    return dict(protocol_version=1, request_id=req['request_id'], ai_result=result,
+        toolchain_id='wrong' if params.get('bad_id') else req['toolchain_id'],
+        padding='x' * params.get('output_size', 0))
+if '--request' in sys.argv:
+    req = json.loads(Path(sys.argv[2]).read_bytes())
+    Path(sys.argv[4]).write_text(json.dumps(respond(req)), encoding='utf-8')
+else:
+    with (root / 'resident_starts').open('a') as log:
+        print('started', file=log)
+    for line in sys.stdin.buffer:
+        req = json.loads(line)['request']
+        if 'error' in req['params']:
+            print(json.dumps(dict(message_type='error', request_id=req['request_id'], error=req['params']['error'])), flush=True)
+            continue
+        wire = json.dumps(dict(message_type='result', request_id=req['request_id'], response=respond(req)))
+        if req['params'].get('expand'):
+            # Small on the wire, but re-encoding the parsed floats exceeds the diagnostic cap.
+            wire = wire.replace('"padding": ""', '"padding": [' + '1e10,' * 22000 + '1]')
+            assert len(wire) < 256 * 1024
+        print(wire, flush=True)
+"#;
+
+    struct MultiRun {
+        source: AnalysisCaptureInput,
+        attempt: InitialAttempt,
+        config_db: PathBuf,
+        runs: PathBuf,
+        envelope: Value,
+        digest: [u8; 32],
+        runner: DevelopAiRunner,
+        root: tempfile::TempDir,
+    }
+
+    impl MultiRun {
+        // Alternate real resident and one-shot packages in configured order.
+        fn new(strategy: &str, deciding: &[bool], params: &[Value]) -> Self {
+            assert_eq!(deciding.len(), params.len());
+            let root = tempfile::tempdir().unwrap();
+            let runs = root.path().join("runs");
+            let (config_db, _) = register_mock(
+                root.path(),
+                &root.path().join("p0"),
+                ExecutionMode::Resident,
+                "{}",
+                5000,
+            );
+            let db = Connection::open(&config_db).unwrap();
+            let mut models = Vec::new();
+            for (i, options) in params.iter().enumerate() {
+                let package = root.path().join(format!("p{i}"));
+                fs::create_dir(&package).unwrap();
+                fs::write(package.join("mock.py"), MULTI_SCRIPT).unwrap();
+                let id = format!("tool-{i}");
+                let mode = if i % 2 == 0 {
+                    "resident_process"
+                } else {
+                    "oneshot_process"
+                };
+                db.execute("INSERT INTO ai_toolchain_table SELECT ?1,1,entrypoint,?2,?3,1,5000,?4,'1','fixture'
+                    FROM ai_toolchain_table WHERE toolchain_id='local-mock'",
+                    params![id,package.to_str().unwrap(),mode,options.to_string()]).unwrap();
+                if options["invalid_exe"] == true {
+                    fs::write(package.join("broken.exe"), b"not a Windows executable").unwrap();
+                    db.execute(
+                        "UPDATE ai_toolchain_table SET entrypoint='broken.exe' WHERE toolchain_id=?1",
+                        [&id],
+                    ).unwrap();
+                }
+                models.push(
+                    json!({"toolchain_id":id,"enabled":true,"is_deciding":deciding[i],
+                    "decision_threshold":options["override"],"timeout_ms":options["timeout"]}),
+                );
+            }
+            let cfg = serde_json::from_value(json!({"models":models,"strategy":strategy,
+                "min_pass_count":(strategy=="at_least_n").then_some(2)}))
+            .unwrap();
+            let tx = db.unchecked_transaction().unwrap();
+            let mut snapshot = json!({"config":{},"analysis":{"execution_timeout_seconds":30.0}});
+            crate::develop_capture_plan::freeze_multi_ai(&tx, &cfg, Some(1))
+                .unwrap()
+                .apply(&mut snapshot);
+            let (mut source, attempt) = native_fixture_with_analysis(
+                root.path(),
+                snapshot["analysis"].take(),
+                None,
+                32,
+                false,
+                "multi",
+            );
+            let digest = source.verified_pcm_digest(&|| false).unwrap().sha256;
+            let envelope = serde_json::from_str(source.config_json()).unwrap();
+            Self {
+                source,
+                attempt,
+                config_db,
+                runs,
+                envelope,
+                digest,
+                runner: DevelopAiRunner::default(),
+                root,
+            }
+        }
+
+        fn verify(&self, payload: &Value) -> std::result::Result<VerifiedAiVerdict, &'static str> {
+            let saved: SavedAiReview = serde_json::from_value(payload.clone()).unwrap();
+            verify_saved_ai(
+                Some(&saved),
+                &self.attempt.audio,
+                ATTEMPT,
+                &self.envelope,
+                Some(&self.digest),
+            )?
+            .ok_or(INVALID_EVIDENCE)
+        }
+
+        fn run(&mut self, budget: Duration) -> Result<DevelopAiResult> {
+            self.runner.execute(
+                &self.config_db,
+                &self.runs,
+                &mut self.source,
+                &self.attempt,
+                budget,
+                || false,
+            )
+        }
+
+        fn checked(&mut self, passed: bool, score: Option<f64>, headline: Option<&str>) -> Value {
+            preflight(&self.config_db, &self.envelope, &|| false).unwrap();
+            let result = self.run(Duration::from_secs(20)).unwrap();
+            let payload = result.result_payload();
+            assert_eq!(payload["headline_toolchain_id"], json!(headline));
+            assert_eq!(payload["score"], json!(score));
+            assert_eq!(payload["passed"], passed);
+            assert_eq!(payload["ai_label"], if passed { "PASS" } else { "FAIL" });
+            assert_eq!(
+                payload["strategy"],
+                self.envelope["analysis"]["ai_strategy"]
+            );
+            assert_eq!(
+                result.decision,
+                Some(if passed {
+                    AiDecision::Pass
+                } else {
+                    AiDecision::Fail
+                })
+            );
+            let verified = self.verify(&payload).unwrap();
+            assert_eq!((verified.passed, verified.score), (passed, score));
+            assert!(self.runner.shutdown());
+            payload
+        }
+    }
+
+    #[test]
+    fn multi_ai_requires_a_finite_probability_even_at_inclusive_bounds() {
+        for score in [
+            None,
+            Some(f64::INFINITY),
+            Some(f64::NAN),
+            Some(1.01),
+            Some(-0.01),
+        ] {
+            assert_eq!(decide_multi_ai(0.0, score), None);
+        }
+        assert_eq!(decide_multi_ai(0.0, Some(0.0)), Some(AiDecision::Pass));
+        assert_eq!(decide_multi_ai(1.0, Some(1.0)), Some(AiDecision::Pass));
+        assert_eq!(decide_multi_ai(0.7, Some(0.25)), Some(AiDecision::Fail));
+    }
+
+    #[test]
+    fn multi_ai_verifier_forbids_downgrading_or_grafting_legacy_evidence() {
+        let mut run = MultiRun::new("all_pass", &[true, true], &[json!({}), json!({})]);
+        let specimen = Specimen::new(&run.attempt.audio, &run.envelope, 240..720).unwrap();
+        let recipe = &run.envelope["analysis"]["toolchain"];
+        let mut saved = json!({"status":"success","threshold":0.5,"decision_threshold_source":"default",
+            "score":0.8,"passed":true,"ai_label":"OK","toolchain_id":recipe["toolchain_id"],
+            "execution_revision":recipe["execution_revision"],"execution_mode":recipe["execution_mode"],
+            "deployment_sha256":"a".repeat(64),"evidence":AiExecutionEvidence::new(&run.attempt,&specimen,&run.digest)});
+        assert_eq!(run.verify(&saved).unwrap_err(), INVALID_EVIDENCE);
+        for key in ["ai_models", "ai_strategy"] {
+            run.envelope["analysis"]
+                .as_object_mut()
+                .unwrap()
+                .remove(key);
+        }
+        assert!(run.verify(&saved).unwrap().passed);
+        for key in ["models", "strategy", "headline_toolchain_id"] {
+            saved[key] = Value::Null;
+            assert_eq!(run.verify(&saved).unwrap_err(), INVALID_EVIDENCE);
+            saved.as_object_mut().unwrap().remove(key);
+        }
+    }
+
+    #[test]
+    fn multi_ai_score_first_strategies_headline_and_saved_commitment() {
+        let params = [
+            json!({"score":0.7,"override":0.7,"label":"NG"}),
+            json!({"score":0.25,"override":0.7}),
+            json!({"score":0.1}),
+        ];
+        let mut run = MultiRun::new("all_pass", &[true, true, false], &params);
+        let payload = run.checked(false, Some(0.25), Some("tool-1"));
+        assert_eq!(payload["status"], "success");
+        assert_eq!(payload["channel_index"], 2);
+        assert_eq!(payload["threshold"], 0.7);
+        assert_eq!(payload["decision_threshold_source"], "request_params");
+        assert_eq!(payload["models"][0]["ai_label"], "NG");
+        assert_eq!(payload["models"][0]["passed"], true);
+        assert_eq!(payload["models"][1]["ai_label"], "OK");
+        assert_eq!(payload["models"][1]["passed"], false);
+        assert_eq!(
+            fs::read_to_string(run.root.path().join("invocations")).unwrap(),
+            "tool-0\ntool-1\ntool-2\n"
+        );
+        for i in 0..3 {
+            let dir = run.runs.join(ATTEMPT).join(format!("m{i}"));
+            for file in ["request.json", "response.json", "transport.json"] {
+                assert!(fs::metadata(dir.join(file)).unwrap().len() <= MAX_PROTOCOL_BYTES as u64);
+            }
+        }
+        for (path, value) in [
+            ("/models/2/deployment_sha256", json!("a".repeat(64))),
+            ("/deployment_sha256", json!("0".repeat(64))),
+            ("/models/0/threshold", json!(0.2)),
+            ("/models/1/passed", json!(true)),
+            ("/models/0/decision_threshold_source", json!("default")),
+            ("/models/2/channel_index", json!(5)),
+            ("/models/2/is_deciding", json!(true)),
+            ("/models/0/score", json!(1.1)),
+            ("/score", json!(0.1)),
+            ("/passed", json!(true)),
+            ("/strategy/strategy", json!("any_pass")),
+            ("/headline_toolchain_id", json!("tool-0")),
+            ("/toolchain_id", json!("tool-2")),
+            ("/execution_mode", json!("resident_process")),
+            ("/threshold", Value::Null),
+            ("/evidence/pcm16_sha256", json!("c".repeat(64))),
+            ("/evidence/attempt_id", json!(RUN)),
+            ("/status", json!("partial_fault")),
+            ("/ai_label", json!("PASS")),
+            ("/channel_index", json!(7)),
+        ] {
+            let mut bad = payload.clone();
+            *bad.pointer_mut(path).unwrap() = value;
+            assert_eq!(run.verify(&bad).unwrap_err(), INVALID_EVIDENCE, "{path}");
+        }
+        let mut missing = payload.clone();
+        missing.as_object_mut().unwrap().remove("error_message");
+        assert_eq!(run.verify(&missing).unwrap_err(), INVALID_EVIDENCE);
+        let mut swapped = payload.clone();
+        swapped["models"].as_array_mut().unwrap().swap(0, 1);
+        assert_eq!(run.verify(&swapped).unwrap_err(), INVALID_EVIDENCE);
+        MultiRun::new("any_pass", &[true, true, false], &params).checked(
+            true,
+            Some(0.25),
+            Some("tool-1"),
+        );
+        for (second, passed) in [(0.72, true), (0.41, false)] {
+            MultiRun::new(
+                "at_least_n",
+                &[true, true, true],
+                &[
+                    json!({"score":0.862}),
+                    json!({"score":second}),
+                    json!({"score":0.41}),
+                ],
+            )
+            .checked(
+                passed,
+                Some(0.41),
+                Some(if passed { "tool-2" } else { "tool-1" }),
+            );
+        }
+        MultiRun::new(
+            "all_pass",
+            &[false, false],
+            &[json!({"score":0.31}), json!({"score":0.2})],
+        )
+        .checked(true, Some(0.31), Some("tool-0"));
+    }
+
+    #[test]
+    fn multi_ai_missing_and_invalid_scores_in_both_modes_never_use_labels() {
+        let mut options = vec![];
+        for value in [
+            json!({}),
+            json!({"score":null}),
+            json!({"score":1.1}),
+            json!({"score":-0.1}),
+        ] {
+            for threshold in [Value::Null, json!(0.6)] {
+                let mut option = value.clone();
+                option["override"] = threshold;
+                options.extend([option.clone(), option]);
+            }
+        }
+        let mut run = MultiRun::new("any_pass", &[true; 16], &options);
+        let mut payload = run.checked(false, None, None);
+        assert_eq!(payload["status"], "fault");
+        assert!(payload["threshold"].is_null());
+        for model in payload["models"].as_array().unwrap() {
+            assert_eq!(model["status"], "missing_score");
+            assert_eq!(model["ai_label"], "OK");
+            assert!(model["error_message"].is_string());
+            assert!(model["score"].is_null() && model["passed"].is_null());
+        }
+        payload["models"][2]["error_message"] = Value::Null;
+        assert_eq!(run.verify(&payload).unwrap_err(), INVALID_EVIDENCE);
+    }
+
+    #[test]
+    fn multi_ai_faults_continue_and_use_deciding_fallback_or_first_advisory() {
+        let timeout = json!({"sleep":true,"timeout":250});
+        let crash = json!({"crash":true});
+        let pass = json!({"score":0.91,"threshold":0.9});
+        let mut run = MultiRun::new(
+            "any_pass",
+            &[true, true, true],
+            &[timeout.clone(), crash.clone(), pass.clone()],
+        );
+        let mut payload = run.checked(false, Some(0.91), Some("tool-2"));
+        assert_eq!(payload["status"], "partial_fault");
+        assert_eq!(payload["models"][0]["status"], "timeout");
+        assert_eq!(payload["models"][1]["status"], "process_error");
+        assert_eq!(payload["models"][2]["status"], "success");
+        assert_eq!(payload["decision_threshold_source"], "response_extra");
+        payload["models"][0]["passed"] = json!(false);
+        assert_eq!(run.verify(&payload).unwrap_err(), INVALID_EVIDENCE);
+        let mut fallback =
+            MultiRun::new("all_pass", &[false, true], &[pass.clone(), timeout.clone()]);
+        let mut payload = fallback.checked(false, None, None);
+        for key in ["toolchain_id", "execution_revision", "execution_mode"] {
+            assert_eq!(payload[key], payload["models"][1][key]);
+        }
+        payload["execution_revision"] = payload["models"][0]["execution_revision"].clone();
+        assert_eq!(fallback.verify(&payload).unwrap_err(), INVALID_EVIDENCE);
+        MultiRun::new("all_pass", &[false, true], &[timeout.clone(), pass]).checked(
+            true,
+            Some(0.91),
+            Some("tool-1"),
+        );
+        let payload = MultiRun::new("any_pass", &[false, false], &[timeout, crash]).checked(
+            true,
+            None,
+            Some("tool-0"),
+        );
+        assert_eq!(payload["status"], "fault");
+        assert!(payload["threshold"].is_null());
+    }
+
+    #[test]
+    fn multi_ai_keeps_earlier_oneshot_and_later_packages_pinned_across_invocations() {
+        let mut run = MultiRun::new(
+            "all_pass",
+            &[true; 3],
+            &[
+                json!({"pinned":"p2","score":0.9}),
+                json!({"pinned":"p2","score":0.8}),
+                json!({"pinned":"p1","score":0.7}),
+            ],
+        );
+        let payload = run.checked(true, Some(0.7), Some("tool-2"));
+        assert_eq!(payload["status"], "success");
+    }
+
+    #[test]
+    fn multi_ai_later_missing_package_or_registry_drift_prevents_launch() {
+        for drift in [false, true] {
+            let mut run = MultiRun::new(
+                "any_pass",
+                &[true, false],
+                &[json!({"score":0.9}), json!({})],
+            );
+            if drift {
+                Connection::open(&run.config_db).unwrap().execute("UPDATE ai_toolchain_table SET version='changed' WHERE toolchain_id='tool-1'", []).unwrap();
+            } else {
+                fs::remove_dir_all(run.root.path().join("p1")).unwrap();
+            }
+            let expected = if drift {
+                "ANALYSIS_AI_REVISION"
+            } else {
+                "ANALYSIS_AI_IO"
+            };
+            assert_eq!(
+                preflight(&run.config_db, &run.envelope, &|| false)
+                    .unwrap_err()
+                    .0,
+                expected
+            );
+            assert_eq!(run.run(Duration::from_secs(10)).unwrap_err().0, expected);
+            assert!(!run.root.path().join("invocations").exists());
+        }
+    }
+
+    #[test]
+    fn multi_ai_unloadable_later_executable_prevents_any_invocation() {
+        let mut run = MultiRun::new(
+            "all_pass",
+            &[true, false],
+            &[json!({"score":0.9}), json!({"invalid_exe":true})],
+        );
+        let probe = preflight(&run.config_db, &run.envelope, &|| false);
+        let execution = run.run(Duration::from_secs(10));
+        assert!(!run.root.path().join("invocations").exists());
+        assert!(!run.root.path().join("resident_starts").exists());
+        assert_eq!(probe.unwrap_err().0, "ANALYSIS_AI_IO");
+        assert_eq!(execution.unwrap_err().0, "ANALYSIS_AI_IO");
+    }
+
+    #[test]
+    fn legacy_unloadable_executable_still_reports_a_launch_error_at_execution() {
+        let run = MultiRun::new("all_pass", &[true], &[json!({"invalid_exe":true})]);
+        let legacy = tempfile::tempdir().unwrap();
+        let (mut source, attempt) = native_fixture(
+            legacy.path(),
+            run.envelope["analysis"]["toolchain"].clone(),
+        );
+        let snapshot = serde_json::from_str(source.config_json()).unwrap();
+        preflight(&run.config_db, &snapshot, &|| false).unwrap();
+        let err = run
+            .runner
+            .execute(
+                &run.config_db,
+                &run.runs,
+                &mut source,
+                &attempt,
+                Duration::from_secs(10),
+                || false,
+            )
+            .unwrap_err();
+        assert_eq!(err.0, "ANALYSIS_AI_PROCESS");
+    }
+
+    #[test]
+    fn multi_ai_slot_wait_observes_cancellation_and_remaining_budget() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let mut run = MultiRun::new("all_pass", &[true], &[json!({"sleep":true})]);
+        let other = tempfile::tempdir().unwrap();
+        let (mut source, mut attempt) = native_fixture_with_analysis(
+            other.path(),
+            run.envelope["analysis"].clone(),
+            None,
+            32,
+            false,
+            "waiting",
+        );
+        let marker = run.root.path().join("invocations");
+        let stop_first = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let first = scope.spawn(|| {
+                run.runner.execute(
+                    &run.config_db,
+                    &run.runs,
+                    &mut run.source,
+                    &run.attempt,
+                    Duration::from_secs(10),
+                    || stop_first.load(Ordering::Acquire),
+                )
+            });
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !marker.metadata().is_ok_and(|meta| meta.len() > 0) {
+                assert!(!first.is_finished() && Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let start = Instant::now();
+            let err = run
+                .runner
+                .execute(
+                    &run.config_db,
+                    &other.path().join("cancel"),
+                    &mut source,
+                    &attempt,
+                    Duration::from_secs(10),
+                    || start.elapsed() >= Duration::from_millis(300),
+                )
+                .unwrap_err();
+            assert_eq!(err.0, "ANALYSIS_AI_CANCELED");
+            assert!(
+                start.elapsed() < Duration::from_secs(2),
+                "blocked on the active model"
+            );
+            assert!(!first.is_finished());
+            attempt.attempt_id = "32b1c3d4-4a1e-4050-a7b0-123456789aa2".into();
+            let start = Instant::now();
+            let timed = run
+                .runner
+                .execute(
+                    &run.config_db,
+                    &other.path().join("timeout"),
+                    &mut source,
+                    &attempt,
+                    Duration::from_millis(500),
+                    || false,
+                )
+                .unwrap();
+            assert_eq!(timed.result_payload()["models"][0]["status"], "timeout");
+            assert!(start.elapsed() < Duration::from_secs(2));
+            assert!(!first.is_finished());
+            stop_first.store(true, Ordering::Release);
+            assert_eq!(first.join().unwrap().unwrap_err().0, "ANALYSIS_AI_CANCELED");
+        });
+        assert_eq!(fs::read_to_string(marker).unwrap(), "tool-0\n");
+        assert!(run.runner.shutdown());
+    }
+
+    #[test]
+    fn multi_ai_never_reuses_residents_after_semantic_or_diagnostic_failure() {
+        for (options, status, starts) in [
+            (json!({"bad_id":true}), "protocol_error", 2),
+            (json!({"expand":true,"score":0.9}), "protocol_error", 2),
+            (json!({"score":0.9}), "success", 1),
+        ] {
+            let mut run = MultiRun::new("all_pass", &[true], &[options.clone()]);
+            for id in [ATTEMPT, "32b1c3d4-4a1e-4050-a7b0-123456789aa2"] {
+                run.attempt.attempt_id = id.into();
+                let payload = run.run(Duration::from_secs(10)).unwrap().result_payload();
+                assert_eq!(payload["models"][0]["status"], status, "{options}");
+                if options["expand"] == true {
+                    assert_eq!(
+                        payload["models"][0]["error_message"],
+                        "AI 回执或诊断超出 256 KiB"
+                    );
+                    assert!(!run.runs.join(id).join("m0/response.json").exists());
+                }
+            }
+            let launches = fs::read_to_string(run.root.path().join("resident_starts")).unwrap();
+            assert_eq!(launches.lines().count(), starts, "{options}");
+            let slots = run.runner.slots.lock().unwrap();
+            let (command, handle) = slots.first_key_value().unwrap();
+            let slot = handle.lock().unwrap();
+            assert_eq!(
+                slot.supervisor
+                    .has_resident_bounded(command, MAX_PROTOCOL_BYTES),
+                status == "success"
+            );
+            assert_eq!(slot.deployment.is_some(), status == "success");
+            drop(slot);
+            drop(slots);
+            assert!(run.runner.shutdown());
+        }
+    }
+
+    #[test]
+    fn multi_ai_trimmed_error_is_utf8_byte_bounded_and_verifiable() {
+        for spaces in [1100, 2100] {
+            let message = format!("{}{}  ", " ".repeat(spaces), "错".repeat(400));
+            let mut run = MultiRun::new("all_pass", &[true], &[json!({"error":message})]);
+            let payload = run.checked(false, None, None);
+            assert_eq!(payload["models"][0]["status"], "process_error");
+            assert_eq!(payload["models"][0]["error_message"], "错".repeat(341));
+        }
+    }
+
+    #[test]
+    fn multi_ai_oversized_frames_are_isolated_and_oneshot_file_is_removed() {
+        let huge = json!({"score":0.9,"output_size":MAX_PROTOCOL_BYTES});
+        let mut run = MultiRun::new(
+            "any_pass",
+            &[true; 6],
+            &[
+                json!({}),
+                json!({}),
+                huge.clone(),
+                huge,
+                json!({"bad_id":true}),
+                json!({"score":0.8}),
+            ],
+        );
+        // Captured journals are capped below 256 KiB. Exercise the prepared runner with
+        // large registered parameters as can occur on the import path.
+        let specimen = Specimen::new(&run.attempt.audio, &run.envelope, 240..720).unwrap();
+        let db = Connection::open(&run.config_db).unwrap();
+        let tx = db.unchecked_transaction().unwrap();
+        for (i, length) in [(0, MAX_PROTOCOL_BYTES), (1, MAX_PROTOCOL_BYTES + 1)] {
+            let model = &run.envelope["analysis"]["ai_models"][i];
+            let mut recipe: Recipe = serde_json::from_value(model["recipe"].clone()).unwrap();
+            recipe.params = json!({"fill":""});
+            let size = specimen
+                .request(&run.attempt, &run.envelope, &recipe, &run.digest)
+                .unwrap()
+                .to_string()
+                .len();
+            recipe.params["fill"] = json!("z".repeat(length - size));
+            tx.execute(
+                "UPDATE ai_toolchain_table SET params_json=? WHERE toolchain_id=?",
+                params![recipe.params.to_string(), recipe.toolchain_id],
+            )
+            .unwrap();
+            let updated =
+                crate::develop_capture_plan::freeze_toolchain(&tx, &recipe.toolchain_id, None)
+                    .unwrap();
+            run.envelope["analysis"]["ai_models"][i]["recipe"] = updated;
+        }
+        tx.commit().unwrap();
+        run.envelope["analysis"]["toolchain"] =
+            run.envelope["analysis"]["ai_models"][0]["recipe"].clone();
+        let (anchor, pin) = pin_specimen(&run.source).unwrap();
+        let result = run
+            .runner
+            .run_prepared(
+                Instant::now(),
+                Duration::from_secs(20),
+                &run.config_db,
+                &run.runs,
+                &run.attempt,
+                &run.envelope,
+                specimen,
+                &run.digest,
+                anchor,
+                pin,
+                || false,
+            )
+            .unwrap();
+        let payload = result.result_payload();
+        for i in 0..5 {
+            assert_eq!(
+                payload["models"][i]["status"], "protocol_error",
+                "model {i}"
+            );
+            assert!(payload["models"][i]["error_message"].is_string());
+        }
+        assert_eq!(payload["models"][1]["error_message"], "AI 请求超出 256 KiB");
+        assert_eq!(payload["models"][5]["status"], "success");
+        assert!(!run.runs.join(ATTEMPT).join("m3/response.json").exists());
+        assert_eq!(
+            fs::read_to_string(run.root.path().join("invocations")).unwrap(),
+            "tool-2\ntool-3\ntool-4\ntool-5\n"
+        );
+        assert!(!run.verify(&payload).unwrap().passed);
+        assert!(run.runner.shutdown());
+    }
+
+    #[test]
+    fn multi_ai_budget_cancellation_and_unconfirmed_teardown_are_distinct() {
+        let mut run = MultiRun::new(
+            "all_pass",
+            &[true, true],
+            &[json!({"sleep":true}), json!({"score":1})],
+        );
+        let start = Instant::now();
+        let payload = run
+            .run(Duration::from_millis(700))
+            .unwrap()
+            .result_payload();
+        assert!(start.elapsed() < Duration::from_secs(4));
+        for i in 0..2 {
+            assert_eq!(payload["models"][i]["status"], "timeout");
+        }
+        let mut run = MultiRun::new(
+            "all_pass",
+            &[true, true],
+            &[json!({"sleep":true}), json!({"score":1})],
+        );
+        let marker = run.root.path().join("invocations");
+        let err = run
+            .runner
+            .execute(
+                &run.config_db,
+                &run.runs,
+                &mut run.source,
+                &run.attempt,
+                Duration::from_secs(10),
+                || marker.metadata().is_ok_and(|meta| meta.len() > 0),
+            )
+            .unwrap_err();
+        assert_eq!(err.0, "ANALYSIS_AI_CANCELED");
+        assert_eq!(fs::read_to_string(marker).unwrap(), "tool-0\n");
+        assert!(run.runner.shutdown());
+    }
+
+    #[test]
+    fn multi_ai_deferred_oneshot_cleanup_runs_on_shutdown_and_slot_reuse() {
+        for reuse in [false, true] {
+            let mut run = MultiRun::new(
+                "all_pass",
+                &[true; 2],
+                &[json!({"score":1}), json!({"score":1})],
+            );
+            let (models, _) = multi_snapshot(&run.envelope).unwrap().unwrap();
+            let deployment =
+                PreparedModelDeployment::collect(&models[1].recipe, &run.runs, "deferred", &|| {
+                    Ok(())
+                })
+                .unwrap();
+            let response = deployment.work_dir.join("response.json");
+            fs::write(&response, vec![b'x'; MAX_PROTOCOL_BYTES + 1]).unwrap();
+            let handle = run.runner.slot_for(&deployment.command);
+            let (anchor, audio) = pin_specimen(&run.source).unwrap();
+            {
+                let mut slot = handle.lock().unwrap();
+                slot.deployment = Some(deployment.pins);
+                slot.invocation = Some(InvocationPins {
+                    _audio_anchor: anchor,
+                    _audio: audio,
+                    work_anchor: deployment.work_anchor,
+                    cleanup_oversized_response: true,
+                });
+                let pending = RunOutcome {
+                    response: Err(RunError::Timeout),
+                    shutdown_confirmed: false,
+                    exit_code: None,
+                    duration_ms: 10,
+                    stdout_excerpt: String::new(),
+                    stderr_excerpt: String::new(),
+                };
+                assert_eq!(
+                    slot.finish_bounded(&deployment.command, &pending, false)
+                        .unwrap_err()
+                        .0,
+                    "ANALYSIS_AI_STOP_PENDING"
+                );
+            }
+            assert!(response.is_file());
+            if reuse {
+                let payload = run.run(Duration::from_secs(10)).unwrap().result_payload();
+                assert_eq!(payload["models"][1]["status"], "success");
+                assert!(run.runs.join(ATTEMPT).join("m1/response.json").is_file());
+            } else {
+                let locked = pin_file(&response).unwrap();
+                assert!(
+                    !run.runner.shutdown(),
+                    "cannot delete the locked response yet"
+                );
+                assert!(handle.lock().unwrap().invocation.is_some());
+                drop(locked);
+                assert!(run.runner.shutdown());
+            }
+            assert!(!response.exists());
+            let slot = handle.lock().unwrap();
+            assert!(slot.invocation.is_none() && slot.deployment.is_none());
+            drop(slot);
+            assert!(run.runner.shutdown());
+        }
+    }
+
+    #[test]
+    fn multi_ai_unconfirmed_teardown_keeps_pins_and_aborts_instead_of_voting() {
+        let run = MultiRun::new("all_pass", &[true], &[json!({})]);
+        let (_, recipe) = frozen_recipe(&run.envelope).unwrap();
+        let package = ProgramSources::inspect(&recipe.package_dir, &|| false).unwrap();
+        let (command, pins) = pin_deployment(&recipe, package, &|| Ok(())).unwrap();
+        let mut slot = ToolchainSlot {
+            deployment: Some(pins.into()),
+            ..Default::default()
+        };
+        let pending = ai_runtime::RunOutcome {
+            response: Err(RunError::Timeout),
+            shutdown_confirmed: false,
+            exit_code: None,
+            duration_ms: 10,
+            stdout_excerpt: String::new(),
+            stderr_excerpt: String::new(),
+        };
+        assert_eq!(
+            slot.finish_bounded(&command, &pending, false)
+                .unwrap_err()
+                .0,
+            "ANALYSIS_AI_STOP_PENDING"
+        );
+        assert!(slot.deployment.is_some());
     }
 
     #[test]
@@ -1751,7 +3229,7 @@ mod tests {
         let old = parse(&response, None).unwrap();
         assert_eq!(old.decision, Some(AiDecision::Pass));
         assert_eq!(old.channel_index, Some(2));
-        assert_eq!(old.threshold_source, ThresholdSource::ResponseExtra);
+        assert_eq!(old.threshold_source, Some(ThresholdSource::ResponseExtra));
         assert!(old.matches_attempt(&attempt));
         let adjusted = parse(&response, Some(0.5)).unwrap();
         assert_eq!(adjusted.decision, Some(AiDecision::Fail));

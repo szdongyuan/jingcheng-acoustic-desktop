@@ -1,15 +1,26 @@
 //! Registered WAVs and a disposable process speaking the real AI protocol.
 use super::*;
+use crate::develop_capture_rpc::{
+    tests::plc_capture_fixture, PlcCaptureCheckpoint, RunWriterConclusion, RunWriterSettlement,
+};
 use crate::develop_import_audio::{self, ImportIds};
+use crate::develop_plc_output_plan::{DeclaredOutputContract, ErrorEncoding};
+use crate::develop_plc_trigger_input::ObservedWorkorder;
+use crate::develop_station_plan::{
+    StationPlanSet, StationRunPlan, StationSelection, VersionedOutputContract,
+};
 use jingchen_backend::develop_capture_audio::{
     DevelopAudioSpec, DevelopAudioWriter, ProjectedChunk,
 };
+use jingchen_backend::plc_trigger::{DetectedTrigger, TriggerId};
+use jingchen_backend::qpc_alignment::TriggerQpc;
 use jingchen_backend::record_analysis::imported::{
     ChannelAssignment, ImportFrameRange, ImportRequest, ImportedSource,
 };
 use jingchen_backend::wav_store::{FinishMode, WavSpec, WavStore};
 use rusqlite::{params, Connection};
 use std::fs;
+use std::num::NonZeroU64;
 
 pub(crate) const RATE: u32 = 8_000;
 const LIMITS: &str =
@@ -27,7 +38,7 @@ pub(crate) fn steady_samples(segmented: bool) -> Vec<f32> {
         .collect()
 }
 
-pub(crate) fn install_passing_ai(db: &Connection, package: &Path) {
+fn install_fixture_ai(db: &Connection, package: &Path, script: &str) {
     let python = std::env::var_os("JINGCHEN_AI_TEST_PYTHON")
         .map(std::path::PathBuf::from)
         .into_iter()
@@ -38,8 +49,29 @@ pub(crate) fn install_passing_ai(db: &Connection, package: &Path) {
         .find(|path| path.is_absolute() && path.is_file())
         .expect("local Python required for the AI protocol fixture");
     fs::create_dir(package).unwrap();
-    fs::write(
-        package.join("mock.py"),
+    fs::write(package.join("mock.py"), script).unwrap();
+    let command =
+        crate::ai_runtime::command_line(&[python.into_os_string(), "-I".into(), "mock.py".into()])
+            .unwrap();
+    let command = String::from_utf16(&command[..command.len() - 1]).unwrap();
+    db.execute_batch("CREATE TABLE ai_toolchain_table(toolchain_id TEXT PRIMARY KEY, display_name TEXT, version TEXT,
+        entrypoint TEXT, package_dir TEXT, protocol_version INTEGER, execution_mode TEXT,
+        default_timeout_ms INTEGER, params_json TEXT, enabled INTEGER, updated_time TEXT);
+        CREATE TABLE test_config_ai_binding_table(binding_id INTEGER PRIMARY KEY, config_id INTEGER,
+            enabled INTEGER, toolchain_id TEXT, timeout_ms INTEGER);
+        INSERT INTO test_config_ai_binding_table VALUES (1,1,1,'steady-fixture',15000);").unwrap();
+    db.execute(
+        "INSERT INTO ai_toolchain_table VALUES ('steady-fixture','Fixture','1',?1,?2,1,
+        'oneshot_process',15000,'{\"decision_threshold\":0.5}',1,'fixture')",
+        params![command, package.to_str().unwrap()],
+    )
+    .unwrap();
+}
+
+pub(crate) fn install_passing_ai(db: &Connection, package: &Path) {
+    install_fixture_ai(
+        db,
+        package,
         r#"
 import argparse, json, time, wave
 from pathlib import Path
@@ -68,24 +100,7 @@ Path(args.response).write_text(json.dumps({
     'toolchain_id': request['toolchain_id'], 'ai_result': result,
 }), encoding='utf-8')
 "#,
-    )
-    .unwrap();
-    let command =
-        crate::ai_runtime::command_line(&[python.into_os_string(), "-I".into(), "mock.py".into()])
-            .unwrap();
-    let command = String::from_utf16(&command[..command.len() - 1]).unwrap();
-    db.execute_batch("CREATE TABLE ai_toolchain_table(toolchain_id TEXT PRIMARY KEY, display_name TEXT, version TEXT,
-        entrypoint TEXT, package_dir TEXT, protocol_version INTEGER, execution_mode TEXT,
-        default_timeout_ms INTEGER, params_json TEXT, enabled INTEGER, updated_time TEXT);
-        CREATE TABLE test_config_ai_binding_table(binding_id INTEGER PRIMARY KEY, config_id INTEGER,
-            enabled INTEGER, toolchain_id TEXT, timeout_ms INTEGER);
-        INSERT INTO test_config_ai_binding_table VALUES (1,1,1,'steady-fixture',15000);").unwrap();
-    db.execute(
-        "INSERT INTO ai_toolchain_table VALUES ('steady-fixture','Fixture','1',?1,?2,1,
-        'oneshot_process',15000,'{\"decision_threshold\":0.5}',1,'fixture')",
-        params![command, package.to_str().unwrap()],
-    )
-    .unwrap();
+    );
 }
 
 struct Fixture {
@@ -362,6 +377,256 @@ fn exercise_publication(imported: bool) {
             fixture.assert_db("NO_RESULT", None, Some("ANALYSIS_AI_NO_RESULT"));
         }
         jobs.shutdown();
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum AiCase {
+    AnyPass,
+    AllPass,
+    AllTimeout,
+    AdvisoryFirstTimeout,
+    Legacy,
+    Skipped,
+}
+
+/// A sealed PLC capture, the original checkpoint, and the worker's published artifact.
+pub(crate) struct PublishedCapture {
+    _dir: tempfile::TempDir,
+    pub runs: std::path::PathBuf,
+    pub station: StationRunPlan,
+    pub checkpoint: PlcCaptureCheckpoint,
+    pub attempt: InitialAttempt,
+    pub revision: i64,
+    pub judgment: String,
+    pub result: Value,
+}
+
+impl PublishedCapture {
+    pub(crate) fn new(case: AiCase, map_score: bool) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        let runs = root.join("run_v2.db");
+        let configuration = root.join("settings.db");
+        crate::develop_capture_store::ensure_initialized(&runs).unwrap();
+        let db = crate::develop_plc_contracts::tests::protocol_fixture(&root, &[(1, 11, 7)]);
+        db.execute_batch("DROP TABLE test_config_ai_binding_table;
+            CREATE TABLE users_table(user_name TEXT, access_level TEXT, password TEXT);
+            UPDATE plc_field_offset_table SET sn_code_offset=NULL, product_model_offset=NULL,
+                rotation_speed_offset=NULL, res_sn_code_offset=NULL, res_score_offset=NULL;
+            ALTER TABLE channel_config_table ADD stft_score_enabled INTEGER NOT NULL DEFAULT 0;
+            ALTER TABLE channel_config_table ADD steady_segment_config_json TEXT DEFAULT '{\"enabled\":false}';
+            ALTER TABLE channel_config_table ADD spl_average_lower_enabled INTEGER NOT NULL DEFAULT 1;
+            ALTER TABLE channel_config_table ADD spl_average_lower_limit REAL NOT NULL DEFAULT 40.0;
+            UPDATE managed_audio_input_table SET calibration_json=json_set(calibration_json,
+                '$.channels[0].correction_db',94.0,'$.channels[1].correction_db',94.0);").unwrap();
+        if map_score {
+            db.execute(
+                "UPDATE plc_field_offset_table SET res_ai_score_offset='140'",
+                [],
+            )
+            .unwrap();
+        }
+        install_fixture_ai(
+            &db,
+            &root.join("package"),
+            r#"
+import argparse, json, time
+from pathlib import Path
+parser = argparse.ArgumentParser()
+for flag in ['--request', '--response', '--artifacts-dir']:
+    parser.add_argument(flag, required=True)
+args = parser.parse_args()
+r = json.loads(Path(args.request).read_text(encoding='utf-8'))
+if r['params'].get('delay'):
+    time.sleep(5)
+score = {'steady-fixture': 0.862, 'second': 0.48, 'advisory': 0.31}[r['toolchain_id']]
+Path(args.response).write_text(json.dumps({
+    'protocol_version': 1, 'request_id': r['request_id'], 'test_run_id': r['test_run_id'],
+    'audio_id': r['segments'][0]['segment_id'], 'toolchain_id': r['toolchain_id'],
+    'ai_result': {'ai_label': 'PASS', 'score': score},
+}), encoding='utf-8')
+"#,
+        );
+        if case == AiCase::Skipped {
+            db.execute("DELETE FROM test_config_ai_binding_table", [])
+                .unwrap();
+        } else if case != AiCase::Legacy {
+            db.execute_batch("ALTER TABLE test_config_ai_binding_table ADD params_json TEXT;
+                INSERT INTO ai_toolchain_table SELECT 'second','Second',version,entrypoint,package_dir,
+                    protocol_version,execution_mode,default_timeout_ms,params_json,enabled,updated_time FROM ai_toolchain_table;
+                INSERT INTO ai_toolchain_table SELECT 'advisory','Advisory',version,entrypoint,package_dir,
+                    protocol_version,execution_mode,default_timeout_ms,params_json,enabled,updated_time FROM ai_toolchain_table WHERE toolchain_id='second';").unwrap();
+            let models: Vec<_> = ["steady-fixture", "second", "advisory"].into_iter().enumerate().map(|(i, id)| {
+                let timeout = case == AiCase::AllTimeout || (case == AiCase::AdvisoryFirstTimeout && i == 0);
+                if timeout {
+                    db.execute("UPDATE ai_toolchain_table SET params_json='{\"delay\":true}' WHERE toolchain_id=?1", [id]).unwrap();
+                }
+                json!({"toolchain_id":id, "enabled":true, "is_deciding":i < 2 && case != AiCase::AdvisoryFirstTimeout,
+                    "timeout_ms":timeout.then_some(50), "decision_threshold":0.55})
+            }).collect();
+            let binding = json!({"multi_ai_v1":{"models":models, "min_pass_count":null,
+                "strategy":if case == AiCase::AnyPass {"any_pass"} else {"all_pass"}}});
+            db.execute(
+                "UPDATE test_config_ai_binding_table SET params_json=?1",
+                [binding.to_string()],
+            )
+            .unwrap();
+        }
+        db.execute("VACUUM INTO ?1", [configuration.to_str().unwrap()])
+            .unwrap();
+        let selection = StationSelection {
+            config_id: 1,
+            expected_generation: Some(None),
+            output_contract: Some(VersionedOutputContract {
+                revision: NonZeroU64::new(1).unwrap(),
+                declared: DeclaredOutputContract {
+                    error_encoding: ErrorEncoding::Int16,
+                    input_sn_capacity: None,
+                    input_model_capacity: None,
+                    output_sn_capacity: None,
+                    output_model_capacity: None,
+                },
+            }),
+        };
+        let plans = StationPlanSet::load(&db, &root.join("develop_cpal_bindings.db"), &[selection])
+            .unwrap();
+        let plan = &plans.stations()[0];
+        let station = StationRunPlan {
+            plc: plan.plc().clone(),
+            capture: plan.capture().clone(),
+            binding: plan.binding().clone(),
+            output: plan.output().cloned(),
+            observed_at: Instant::now(),
+            workorder: ObservedWorkorder {
+                trigger: DetectedTrigger {
+                    id: TriggerId {
+                        generation: 1,
+                        sequence: 1,
+                    },
+                    observed: TriggerQpc::new(10, 1000).unwrap(),
+                    audio_generation: NonZeroU64::new(1),
+                },
+                config_id: 1,
+                plc_id: 11,
+                sn: None,
+                model: None,
+                rotation_speed: None,
+                torque: None,
+                torque_source: None,
+                torque_status: None,
+            },
+        };
+        let run_id = crate::develop_capture_rpc::new_uuid().unwrap();
+        let (mut writer, checkpoint) = plc_capture_fixture(&root, &station, run_id.clone(), 48_000);
+        let RunWriterSettlement::Saved {
+            audio_id,
+            journal_warning: None,
+        } = writer.finish(RunWriterConclusion::Complete).unwrap()
+        else {
+            panic!("capture not saved")
+        };
+        drop(writer);
+        let mut jobs = AnalysisJobs::default();
+        let mut gate = DeviceWriteGate::new().unwrap();
+        gate.revoke_session().unwrap();
+        let request = json!({"run_id":run_id,"audio_id":audio_id});
+        jobs.start(
+            AnalysisInputPaths {
+                configuration: &configuration,
+                runs: &runs,
+            },
+            &request,
+            1,
+            Arc::new(Mutex::new(gate)),
+            &Arc::new(RuntimeResources::default()),
+            AnalysisMode::Factory,
+        )
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !jobs.finished() {
+            assert!(Instant::now() < deadline, "analysis did not finish");
+            thread::sleep(Duration::from_millis(10));
+        }
+        let status = jobs
+            .status_for_run(1, &request["run_id"], &request["audio_id"])
+            .unwrap();
+        assert_eq!(status["phase"], "succeeded", "{status}");
+        jobs.shutdown();
+        let db = Connection::open(&runs).unwrap();
+        let (judgment, revision, attempt_id, reference): (String, i64, String, String) = db
+            .query_row(
+                "SELECT r.judgment,r.causal_revision,a.attempt_id,a.result_payload_json FROM run r
+             JOIN analysis_attempt a ON a.run_id=r.run_id WHERE r.run_id=?1 AND r.state='SUCCEEDED'
+             AND r.judgment_source='AUTOMATIC' AND a.state='SUCCEEDED' AND a.judgment=r.judgment",
+                [&run_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&reference).unwrap()["schema"],
+            "analysis-result-artifact/v1"
+        );
+        let result = crate::develop_run_judgment::read_saved_result::<Value>(
+            &runs,
+            &reference,
+            &attempt_id,
+            &judgment,
+            12 * 1024 * 1024,
+            &|| false,
+        )
+        .unwrap()
+        .result;
+        let attempt = InitialAttempt {
+            attempt_id,
+            audio: AnalysisStore::new(&runs)
+                .registered_audio(&run_id, &audio_id)
+                .unwrap(),
+            queued_at: SystemTime::now(),
+        };
+        Self {
+            _dir: dir,
+            runs,
+            station,
+            checkpoint,
+            attempt,
+            revision,
+            judgment,
+            result,
+        }
+    }
+}
+
+#[test]
+fn multi_ai_published_success_and_all_fault_round_trip_through_history() {
+    for (case, judgment, status, score, headline) in [
+        (
+            AiCase::AnyPass,
+            "PASS",
+            "success",
+            Some(0.48),
+            Some("second"),
+        ),
+        (AiCase::AllTimeout, "FAIL", "fault", None, None),
+    ] {
+        let capture = PublishedCapture::new(case, true);
+        assert_eq!(capture.judgment, judgment);
+        assert_eq!(capture.result.get("ai_score"), Some(&json!(score)));
+        assert_eq!(capture.result["review"]["ai_result"]["status"], status);
+        let summary = &capture.result["summary_payload"];
+        assert_eq!(summary["ai_models"].as_array().unwrap().len(), 3);
+        assert_eq!(
+            summary["ai_strategy"]["headline_toolchain_id"],
+            json!(headline)
+        );
+        let params = json!({"config_ids":["1"], "include_summaries":true});
+        let history = crate::develop_run_history::list(&capture.runs, &params).unwrap();
+        let entry = &history["entries"][0];
+        assert_eq!(entry["run_id"], capture.attempt.audio.run_id);
+        assert_eq!(entry["judgment"], judgment);
+        for field in ["ai_models", "ai_strategy"] {
+            assert_eq!(entry["summary_payload"][field], summary[field]);
+        }
     }
 }
 

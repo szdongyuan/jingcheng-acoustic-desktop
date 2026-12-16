@@ -89,6 +89,8 @@ pub(crate) fn requires_initial_ai(snapshot: &Value) -> bool {
     let analysis = &snapshot["analysis"];
     let binding = &snapshot["config"]["ai_binding"];
     !analysis["toolchain"].is_null()
+        || analysis.get("ai_models").is_some()
+        || analysis.get("ai_strategy").is_some()
         || analysis["algorithm_revision"].as_str()
             == Some(crate::develop_capture_plan::AI_UNAVAILABLE_REVISION)
         || (!binding.is_null()
@@ -104,7 +106,7 @@ pub(crate) fn check_initial_analysis_input(snapshot: &Value) -> Result<bool> {
     if snapshot["analysis"]["algorithm_revision"].as_str() == Some("legacy-judgment/v1")
         && snapshot["analysis"]["toolchain"].is_object()
     {
-        crate::develop_ai_analysis::required_toolchain(snapshot)?;
+        crate::develop_ai_analysis::validate_frozen_ai(snapshot)?;
         return Ok(true);
     }
     Err(ai_unavailable(snapshot))
@@ -1124,6 +1126,30 @@ mod tests {
         assert_eq!(state(&conn), ("ACTIVE".into(), 1, "RUNNING".into()));
         conn.execute_batch("PRAGMA user_version=3").unwrap();
         assert_eq!(store.finish(&attempt, 1, AnalysisPhase::Running, &no_result, time(3)).unwrap().run_state, "NO_RESULT");
+    }
+
+    #[cfg(feature = "production-audio")]
+    #[test]
+    fn multi_ai_admission_requires_every_frozen_model_and_never_skips_broken_mirrors() {
+        use crate::develop_capture_plan::tests::{install_multi, multi_plan};
+        assert!(requires_initial_ai(&json!({"analysis":{"ai_models":[{}]}})));
+        assert!(check_initial_analysis_input(&json!({"analysis":{"ai_models":null}})).is_err());
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        install_multi(&db);
+        let mut snapshot = multi_plan(&db).config_snapshot;
+        assert!(check_initial_analysis_input(&snapshot).unwrap());
+        snapshot["analysis"]["ai_models"][0]["recipe"]["execution_mode"] = json!("bad");
+        assert_eq!(
+            check_initial_analysis_input(&snapshot).unwrap_err().0,
+            "ANALYSIS_AI_CONFIG"
+        );
+        db.execute("UPDATE ai_toolchain_table SET enabled=0", [])
+            .unwrap();
+        let unavailable = multi_plan(&db).config_snapshot;
+        assert_eq!(
+            check_initial_analysis_input(&unavailable).unwrap_err().0,
+            "ANALYSIS_AI_UNAVAILABLE"
+        );
     }
 
     #[test]
