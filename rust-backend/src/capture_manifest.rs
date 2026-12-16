@@ -3158,10 +3158,14 @@ fn partial_config_id(manifest: &CaptureManifest) -> Option<i64> {
 
 #[cfg(windows)]
 fn partial_review_enabled(manifest: &CaptureManifest) -> bool {
+    use crate::legacy_config::{
+        parse_config_channel_roles, validate_frozen_channel_roles, MAX_SELECTED_CHANNELS,
+    };
+
     let config = &manifest.config_snapshot;
     partial_config_id(manifest).is_some()
         && config["allow_incomplete_recording_analysis"].as_bool() == Some(true)
-        && (1..=2).contains(&manifest.source_channels.len())
+        && (1..=MAX_SELECTED_CHANNELS).contains(&manifest.source_channels.len())
         && config["selected_channels"]
             .as_array()
             .is_some_and(|selected| {
@@ -3170,6 +3174,9 @@ fn partial_review_enabled(manifest: &CaptureManifest) -> bool {
                     .iter()
                     .map(|&channel| Some(u64::from(channel))))
             })
+        && parse_config_channel_roles(config)
+            .and_then(|roles| validate_frozen_channel_roles(&manifest.source_channels, &roles))
+            .is_ok()
         && crate::record_analysis::analysis_window_frames(
             config,
             manifest.sample_rate,
@@ -4784,6 +4791,77 @@ mod tests {
                 .unwrap()
                 .review_available
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn recovered_partial_review_checks_order_and_frozen_vibration_roles() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut frozen = manifest(directory.path().join("partial.wav"), "partial", 48_000);
+        frozen.durable_frames = 24_000;
+        let ordered = [7, 3, 6, 2, 1, 0];
+        let mut eligible = |source: &[u16], selected: Value, vibration: Option<Value>, primary: Value| {
+            frozen.source_channels = source.to_vec();
+            frozen.config_snapshot = json!({
+                "config_id":42, "allow_incomplete_recording_analysis":true,
+                "analysis_window_offset_ms":0, "analysis_duration":0.2,
+                "selected_channels":selected, "vibration_view_channel_index":primary,
+                "channels":[{"channel_index":0}]
+            });
+            if let Some(vibration) = vibration {
+                frozen.config_snapshot["vibration_channel_indices"] = vibration;
+            }
+            partial_review_enabled(&frozen)
+        };
+        for vibration in [json!([3,2]), json!([3,6,2,1,0])] {
+            assert!(eligible(&ordered, json!(ordered), Some(vibration), json!(2)));
+        }
+        // Older scalar-only mono-vibration recordings are still reviewable.
+        assert!(eligible(&[0], json!([0]), None, json!(0)));
+        assert!(!eligible(&[0], json!([0]), Some(json!([0])), json!(0)));
+        assert!(!eligible(&[0], json!([0]), None, json!(1)));
+        assert!(!eligible(&[0], json!([]), None, Value::Null));
+        assert!(!eligible(&[0,0], json!([0,0]), None, Value::Null));
+        assert!(!eligible(&[0,1], json!([1,0]), None, Value::Null));
+        assert!(!eligible(&[0,1,2,3,4,5,6], json!([0,1,2,3,4,5,6]), None, Value::Null));
+        for vibration in [json!([0,1]), json!([]), json!("oops"), json!([2])] {
+            assert!(!eligible(&[0,1], json!([0,1]), Some(vibration), json!(0)));
+        }
+        assert!(!eligible(&[0,1], json!([0,1]), Some(json!([2])), json!(2)));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn historical_mono_vibration_partial_can_still_be_recovered_for_review() {
+        use crate::capture_registry_v2::{CaptureRegistryV2, ReserveV2Outcome};
+
+        let temporary = tempfile::tempdir().unwrap();
+        let directory = fs::canonicalize(temporary.path()).unwrap();
+        let db = directory.join("legacy.db");
+        create_audio_table(&Connection::open(&db).unwrap());
+        let prepared = CaptureManifest::new(
+            "run-mono".into(), "audio-mono".into(), directory.join("MONO.WAV"),
+            48_000, vec![0], 100, metadata(),
+            json!({"config_id":42, "selected_channels":[0], "vibration_view_channel_index":0,
+                "allow_incomplete_recording_analysis":true, "analysis_duration":0.001,
+                "analysis_window_offset_ms":0}),
+            json!({}), json!({}),
+        ).unwrap();
+        let mut registry = CaptureRegistryV2::open(&db).unwrap();
+        let request = "stopped-mono";
+        let ReserveV2Outcome::New(permit) = registry.reserve(request, &serde_json::to_vec(&prepared).unwrap()).unwrap()
+        else { panic!("expected a fresh reservation"); };
+        let mut writer = JournaledWav::create_reserved(permit).unwrap();
+        writer.record_timing(timing(100)).unwrap();
+        writer.append(&[0.125; 48]).unwrap();
+        writer.finish_operator_partial(CLEAN_PARTIAL_REASON).unwrap();
+        drop(writer);
+        drop(registry);
+
+        let proof = ManifestStore::recover_partial_for_review(&db, request, || false).unwrap().unwrap();
+        assert_eq!(proof.manifest().source_channels, [0]);
+        assert_eq!(proof.manifest().durable_frames, 48);
+        assert_eq!(proof.manifest().config_snapshot, prepared.config_snapshot);
     }
 
     #[cfg(windows)]

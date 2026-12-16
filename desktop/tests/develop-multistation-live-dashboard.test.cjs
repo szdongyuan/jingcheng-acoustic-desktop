@@ -547,6 +547,46 @@ test('preview duration uses exact frame subtraction, is optional, and never chan
     });
 });
 
+test('six-channel live station renders both vibration lanes and preserves the non-first primary on completion', async () => {
+  const { AnalysisDashboard } = await server.ssrLoadModule('/src/AnalysisDashboard.tsx');
+  const { parseAnalysisResult } = await server.ssrLoadModule('/src/analysisResult.ts');
+  const order = [7, 3, 6, 2, 1, 0];
+  const dashboard_layout = { version: 2, rows: 2, columns: 3, panels: order.map((_, i) => panel(`p${i}`,
+    i === 1 || i === 3 ? 'vibration_stft' : 'stft', i === 1 ? 'vibration' : i === 3 ? 'selected_2' : `selected_${i + 1}`, Math.floor(i / 3), i % 3)) };
+  const dashboard_channels = order.map(source_channel => ({ source_channel, kind: [3, 2].includes(source_channel) ? 'vibration' : 'acoustic',
+    primary_vibration: source_channel === 2 }));
+  const presentation = parsePresentation({ dashboard_layout, dashboard_channels });
+  const channels = dashboard_channels.map(({ source_channel, kind }) => ({ source_channel, waveform: [], stft,
+    ...(kind === 'acoustic' && { spl: { status: 'measured', weighting: 'A', level_db: 42, end_frame: '305' } }) }));
+  let snapshotChannels = channels;
+  const runId = uuid(49);
+  const completed = parseAnalysisResult({ dashboard_layout, dashboard_channels, sample_rate: 8000,
+    start_frame: 0, end_frame: 305, channels: dashboard_channels.map(({ kind, source_channel }) => ({ source_channel, stft,
+      role: kind === 'vibration' ? kind : 'sound', calibrated: true })) });
+  const live = (develop, key = String(develop)) => h(LiveRecordingDashboard, { key, jobId: runId, configId: '2', develop, dashboard: presentation });
+  await mount(live(true), { invoke: async (method, params) => {
+    assert.ok(['develop.live_preview', 'test.live_preview'].includes(method));
+    const data = preview(runId, params.config_id);
+    return { ...data, current: null, job_id: runId, snapshot: { ...data.snapshot, channels: snapshotChannels } };
+  } }, async ({ document: doc, render }) => {
+    const card = i => doc.querySelector(`[data-dashboard-panel="p${i}"]`);
+    const labels = () => order.map((_, i) => card(i).querySelector('.dashboard-lane').textContent);
+    const expected = ['通道 8', '通道 3', '通道 7', '通道 4', '通道 2', '通道 1'];
+    assert.deepEqual(labels(), expected);
+    assert.ok(order.every((_, i) => card(i).querySelector('canvas')));
+    await render(live(false));
+    assert.deepEqual(labels(), expected);
+    assert.ok(order.every((_, i) => card(i).querySelector('canvas')), 'legacy parser also accepts six preview lanes');
+    snapshotChannels = [...channels, { ...channels[0], source_channel: 5 }];
+    await render(live(false, 'oversized'));
+    assert.ok(order.every((_, i) => !card(i).querySelector('canvas')), 'legacy parser still rejects snapshots beyond six');
+    await render(h(AnalysisDashboard, { analysis: { key: runId, status: { phase: 'complete', result: completed }, partial: false },
+      dashboard: presentation, developDefault: true, judgmentPending: false }));
+    assert.deepEqual(labels(), expected);
+    assert.ok(order.every((_, i) => card(i).querySelector('canvas')));
+  });
+});
+
 test('historical STFT panels independently overlay current using measured or per-channel sound time ranges', async () => {
   const selection = historySelection(two, 51);
   const raw = savedHistory(selection, stationTwo);

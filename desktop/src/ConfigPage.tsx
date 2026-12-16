@@ -25,7 +25,7 @@ type ConfigRow = { config_id: number | string; config_name: string; [key: string
 type ConfigResult = { configs: ConfigRow[]; total: number; page: number; page_size: number };
 type ConfigDetail = { config: Record<string, unknown>; channels: Record<string, unknown>[]; ai_binding: Record<string, unknown> | null };
 type Status = {
-  database?: { schema?: string };
+  database?: { schema?: string; path?: string };
   recording?: { phase?: string; resources_busy?: boolean };
   capabilities?: { golden_config?: boolean; config_package_import?: boolean; config_package_golden_export?: boolean; config_package_ai?: boolean; config_input_edit?: boolean; config_output_edit?: boolean; config_scan_edit?: boolean; config_channel_metrics_edit?: boolean; config_plc_edit?: boolean; plc_limit_sync?: boolean; config_current_meter_edit?: boolean; config_ai_edit?: boolean; config_dashboard_layout_edit?: boolean; config_delete?: boolean; fault_type_config?: boolean };
 };
@@ -38,6 +38,10 @@ type Dialog = BasicDialog
 type Notice = { message: string; warnings?: string[]; checkResult?: boolean };
 type GlobalDraft = { id: string; expected: TimingSnapshot; fields: GlobalFields };
 export type ConfigLeaveGuard = RefObject<((proceed: () => void) => void) | null>;
+
+// Keep unresolved locks across tab unmounts, but not across login sessions.
+const sessionReadbacks = new WeakMap<object, Set<string>>();
+const serverReadbackSession = {};
 
 const labels: Record<string, string> = { record_duration: '录音时长', analysis_duration: '分析时长', sample_rate: '采样率', plc_id: 'PLC', input_hardware_device_id: '输入硬件 ID', created_time: '创建时间', updated_time: '更新时间', description: '描述' };
 function formatValue(value: unknown) { if (value === null || value === undefined || value === '') return '—'; if (typeof value === 'object') return JSON.stringify(value); return String(value); }
@@ -155,6 +159,7 @@ export function ConfigsPage({ status = null, role, factoryLocked = false, develo
   const [pageSize, setPageSize] = useState(50);
   const [detail, setDetail] = useState<ConfigDetail | null>(null);
   const [detailError, setDetailError] = useState('');
+  const [detailReadRevision, setDetailReadRevision] = useState<number | null>(null);
   const [detailBusy, setDetailBusy] = useState(false);
   const [dialog, setDialog] = useState<Dialog | null>(null);
   const [name, setName] = useState('');
@@ -173,7 +178,15 @@ export function ConfigsPage({ status = null, role, factoryLocked = false, develo
   const [notice, setNotice] = useState<Notice | null>(null);
   const [globalDraft, setGlobalDraft] = useState<GlobalDraft | null>(null);
   const [globalError, setGlobalError] = useState('');
-  const [readbackRequired, setReadbackRequired] = useState(false);
+  // App already supplies a new PLC receipts map on each login; standalone pages use their renderer session.
+  const readbackSession = plcLimitReceipts ?? (typeof window === 'undefined' ? serverReadbackSession : window);
+  const readbacks = sessionReadbacks.get(readbackSession);
+  const readbackKeyFor = (id: string) => JSON.stringify([status?.database?.path ?? '', id]);
+  const readbackKey = selected === null ? null : readbackKeyFor(selected);
+  // A refresh revision is meaningful only within this mount, not after returning to the tab.
+  const [readbackRequests, setReadbackRequests] = useState<Record<string, number | null>>({});
+  const readbackRevision = readbackKey !== null && readbacks?.has(readbackKey) ? readbackRequests[readbackKey] ?? null : undefined;
+  const readbackRequired = readbackRevision !== undefined;
   const [pendingNavigation, setPendingNavigation] = useState<(() => void) | null>(null);
   const [localPlcLimitReceipts] = useState(() => new Map<string, string>());
   const inFlight = useRef(false);
@@ -186,7 +199,8 @@ export function ConfigsPage({ status = null, role, factoryLocked = false, develo
   const configResourcesAvailable = canWrite && status?.recording?.resources_busy !== true;
   const canEditGolden = goldenAvailable && configResourcesAvailable && !factoryLocked;
   const inputAvailable = status?.capabilities?.config_input_edit === true;
-  const canEditInput = inputAvailable && configResourcesAvailable && !factoryLocked;
+  const canReadInput = inputAvailable && configResourcesAvailable;
+  const canEditInput = canReadInput && !factoryLocked;
   const outputAvailable = status?.capabilities?.config_output_edit === true;
   const canEditOutput = outputAvailable && configResourcesAvailable && !factoryLocked;
   const scanAvailable = status?.capabilities?.config_scan_edit === true;
@@ -206,7 +220,7 @@ export function ConfigsPage({ status = null, role, factoryLocked = false, develo
   const dashboardLayoutAvailable = status?.capabilities?.config_dashboard_layout_edit === true;
   const canEditDashboardLayout = dashboardLayoutAvailable && configResourcesAvailable && !factoryLocked;
   const deletionAvailable = status?.capabilities?.config_delete === true;
-  const canDelete = deletionAvailable && configResourcesAvailable && !factoryLocked;
+  const canDelete = deletionAvailable && configResourcesAvailable && !factoryLocked && !readbackRequired;
   const importAvailable = status?.capabilities?.config_package_import === true;
   const goldenExportAvailable = status?.capabilities?.config_package_golden_export === true;
   const aiPackageAvailable = status?.capabilities?.config_package_ai === true;
@@ -255,8 +269,11 @@ export function ConfigsPage({ status = null, role, factoryLocked = false, develo
     }
     invoke<ConfigDetail>('config.get', { config_id: selected }).then(value => {
       if (active) {
+        const config = dictionary(dictionary(value)?.config);
+        if (!config || exactConfigId(config) !== selected) throw new Error('后端未返回当前配置详情。');
         detailConfigIdRef.current = selected;
         setDetail(value);
+        setDetailReadRevision(revision);
       }
     }).catch(err => {
       if (active) setDetailError(errorMessage(err));
@@ -293,14 +310,29 @@ export function ConfigsPage({ status = null, role, factoryLocked = false, develo
   const fields = draft?.fields ?? (globalSnapshot && globalFields(globalSnapshot));
   const timingDirty = !!draft && JSON.stringify(draft.fields) !== JSON.stringify(globalFields(draft.expected));
   const canEditGlobal = configResourcesAvailable && !factoryLocked && !busy && !detailBusy && detailMatchesSelection;
-  const { input, plc } = useDevelopConfigSections(develop ? selected : null, revision, canEditInput, canEditPlc);
+  const { input, plc } = useDevelopConfigSections(develop ? selected : null, revision, canReadInput, canEditPlc,
+    readbackRequired, inputAvailable && maintenanceRole);
+  const readbackDetailInvalid = readbackRequired && detailReadRevision === revision && detailMatchesSelection && !globalSnapshot;
+  const detailProblem = detailError || (readbackDetailInvalid ? '配置全局参数不可读取。' : '');
+  useEffect(() => {
+    if (readbackKey === null || readbackRevision == null || revision < readbackRevision || detailReadRevision !== revision
+      || detailProblem || !globalSnapshot || (inputAvailable && !input.fresh) || (plcAvailable && !plc.fresh)) return;
+    readbacks?.delete(readbackKey);
+    setReadbackRequests(current => {
+      const next = { ...current };
+      delete next[readbackKey];
+      return next;
+    });
+    setGlobalError('');
+  }, [readbacks, readbackKey, readbackRevision, revision, detailReadRevision, detailProblem, globalSnapshot, inputAvailable, input.fresh, plcAvailable, plc.fresh]);
   const globalDirty = timingDirty || input.dirty || plc.dirty;
   const inputChange = input.dirty && input.ready && prepareConfigInputEdit(input.ready.snapshot, input.ready.draft, true);
   const plcChange = plc.dirty && plc.ready && canBindPlc(plc.ready.snapshot, plc.ready.draft)
     && { revision: plc.ready.snapshot.revision, plc_id: plc.ready.draft };
   const editProblem = input.dirty && !inputChange ? '请核对所选录音通道、监听增益和黄金样本绑定。'
     : plc.dirty && !plcChange ? '请为当前配置选择有效的 PLC 工位。' : '';
-  const savingBlocked = !!editProblem || (input.dirty && !canEditInput) || (plc.dirty && !canEditPlc);
+  const boundWithoutChannels = input.ready && input.ready.draft.hardware_id !== null && !input.ready.draft.selected_channels.length;
+  const savingBlocked = !!editProblem || !!boundWithoutChannels || (input.dirty && !canEditInput) || (plc.dirty && !canEditPlc);
 
   function editGlobal<Key extends keyof GlobalFields>(key: Key, value: GlobalFields[Key]) {
     if (!globalSnapshot || selected === null || !canEditGlobal || readbackRequired || inFlight.current) return;
@@ -319,13 +351,24 @@ export function ConfigsPage({ status = null, role, factoryLocked = false, develo
     input.reset();
     plc.reset();
     setGlobalError('');
-    setReadbackRequired(false);
+  }
+
+  function requireReadback(configId: string, requestedRevision: number | null = null) {
+    const key = readbackKeyFor(configId);
+    const locked = sessionReadbacks.get(readbackSession) ?? new Set<string>();
+    locked.add(key);
+    sessionReadbacks.set(readbackSession, locked);
+    setReadbackRequests(current => ({ ...current, [key]: requestedRevision }));
   }
 
   function readGlobal() {
-    if (inFlight.current) return;
+    if (inFlight.current || selected === null) return;
+    const nextRevision = revision + 1;
     discardGlobal();
-    setRevision(value => value + 1);
+    input.syncSaved();
+    plc.syncSaved();
+    requireReadback(selected, nextRevision);
+    setRevision(nextRevision);
   }
 
   function navigateAfterGlobalEdit(proceed: () => void) {
@@ -336,7 +379,7 @@ export function ConfigsPage({ status = null, role, factoryLocked = false, develo
   }
 
   async function openSubDialog(open: () => void, opts?: { saveInputIfDirty?: boolean; savePlcIfDirty?: boolean }) {
-    if (inFlight.current || pendingNavigation || dialog || selected === null) return;
+    if (readbackRequired || inFlight.current || pendingNavigation || dialog || selected === null) return;
     const needInput = !!opts?.saveInputIfDirty && input.dirty;
     const needPlc = !!opts?.savePlcIfDirty && plc.dirty;
     if (!needInput && !needPlc) {
@@ -361,14 +404,15 @@ export function ConfigsPage({ status = null, role, factoryLocked = false, develo
       if (attempt !== lifetime.current) return;
       if (!saved.ok) {
         if (saved.error.code === 'STALE_CONFIG' || saved.error.code === 'COMMIT_UNCERTAIN' || saved.error.requestMayHaveBeenSent) {
-          setReadbackRequired(true);
+          requireReadback(selected);
         }
         setGlobalError(saved.error.message);
         return;
       }
       const reply = dictionary(saved.value);
-      if (reply?.config_id_exact !== selected || typeof reply.changed !== 'boolean') {
-        setReadbackRequired(true);
+      if (reply?.config_id_exact !== selected || typeof reply.changed !== 'boolean'
+        || !Array.isArray(reply.warnings) || !reply.warnings.every(warning => typeof warning === 'string')) {
+        requireReadback(selected);
         setGlobalError('配置保存回执待核对，请重新读取。');
         return;
       }
@@ -376,6 +420,8 @@ export function ConfigsPage({ status = null, role, factoryLocked = false, develo
       if (needPlc) plc.syncSaved();
       setRevision(value => value + 1);
       open();
+      // Opening the dialog clears the previous notice, not this save's repair warning.
+      if (reply.warnings.length) setNotice({ message: '配置已保存。', warnings: reply.warnings });
     } finally {
       inFlight.current = false;
       if (attempt === lifetime.current) setSaving(false);
@@ -407,7 +453,7 @@ export function ConfigsPage({ status = null, role, factoryLocked = false, develo
       if (attempt !== lifetime.current) return false;
       if (!saved.ok) {
         if (saved.error.code === 'STALE_CONFIG' || saved.error.code === 'COMMIT_UNCERTAIN' || saved.error.requestMayHaveBeenSent) {
-          setReadbackRequired(true);
+          requireReadback(selected);
         }
         setGlobalError(saved.error.message);
         return false;
@@ -415,7 +461,7 @@ export function ConfigsPage({ status = null, role, factoryLocked = false, develo
       const reply = dictionary(saved.value);
       if (reply?.config_id_exact !== selected || typeof reply.changed !== 'boolean'
         || !Array.isArray(reply.warnings) || !reply.warnings.every(warning => typeof warning === 'string')) {
-        setReadbackRequired(true);
+        requireReadback(selected);
         setGlobalError('配置保存回执待核对，请重新读取。');
         return false;
       }
@@ -423,7 +469,6 @@ export function ConfigsPage({ status = null, role, factoryLocked = false, develo
       input.syncSaved();
       plc.syncSaved();
       setGlobalError('');
-      setReadbackRequired(false);
       if (timing && timing.config_name.trim() !== timing.expected.config_name) onConfigRenamed?.();
       setRevision(value => value + 1);
       setNotice({ message: reply.changed ? '配置已保存。' : '配置已确认。', warnings: reply.warnings });
@@ -753,15 +798,18 @@ export function ConfigsPage({ status = null, role, factoryLocked = false, develo
   const activeDevelopConfig = shownConfig && fields ? shownConfig : retainedSnapshot && retainedConfig ? retainedConfig : undefined;
   const activeDevelopFields = shownConfig && fields ? fields : retainedSnapshot ? globalFields(retainedSnapshot) : undefined;
   const editingDisabled = !canEditGlobal || saving || readbackRequired;
+  const subDialogsLocked = saving || readbackRequired;
   const directAction = (label: string, available: boolean, open: () => void, testId?: string) => ({
-    label, disabled: !available || saving, run: () => void openSubDialog(open), testId,
+    label, disabled: !available || subDialogsLocked, run: () => void openSubDialog(open), testId,
   });
   const channelAction = (label: string, available: boolean, open: () => void, testId?: string) => ({
-    label, disabled: !available || saving, run: () => void openSubDialog(open, { saveInputIfDirty: true }), testId,
+    label, disabled: !available || subDialogsLocked, run: () => void openSubDialog(open, { saveInputIfDirty: true }), testId,
   });
   const plcSyncAction = (label: string, available: boolean, open: () => void) => ({
-    label, disabled: !available || saving, run: () => void openSubDialog(open, { savePlcIfDirty: true }),
+    label, disabled: !available || subDialogsLocked, run: () => void openSubDialog(open, { savePlcIfDirty: true }),
   });
+  const inputDraft = input.ready?.draft;
+  const inputDeviceChannels = input.ready?.snapshot.devices.find(device => device.hardware_id === inputDraft?.hardware_id)?.channels;
   const settings = [
     dashboardLayoutAvailable && channelAction('结果展示布局', canEditDashboardLayout, openDashboardLayout, 'dashboard-layout-open'),
     currentMeterAvailable && directAction('电流表设置', canEditCurrentMeter, openCurrentMeter),
@@ -774,7 +822,7 @@ export function ConfigsPage({ status = null, role, factoryLocked = false, develo
   ].filter(item => item !== false);
   const inputFields = inputAvailable ? <>
     {input.error && <><ErrorBanner message={input.error} /><button type="button" className="secondary"
-      disabled={editingDisabled || !canEditInput} onClick={input.retry}>重新读取录音输入</button></>}
+      disabled={!canReadInput || input.reading || readbackRequired || saving} onClick={input.retry}>重新读取录音输入</button></>}
     {input.reading && <p role="status">正在读取录音输入…</p>}
     {input.ready && <ConfigInputFields snapshot={input.ready.snapshot} draft={input.ready.draft} develop inline
       editing={!editingDisabled && canEditInput} onDraft={next => { input.edit(next); setGlobalError(''); setNotice(null); }} />}
@@ -832,7 +880,10 @@ export function ConfigsPage({ status = null, role, factoryLocked = false, develo
               onClick={() => navigateAfterGlobalEdit(() => setPage(page + 1))}>下一页</button>
           </div>}
         </aside>
-        {detailError ? <ErrorBanner message={`读取配置详情失败：${detailError}`} />
+        {detailProblem ? <div className="develop-config-fields">
+            <ErrorBanner message={`读取配置详情失败：${detailProblem}`} />
+            <button type="button" className="secondary" onClick={readGlobal}>重新读取配置</button>
+          </div>
           : !activeDevelopConfig || !activeDevelopFields ? (detailBusy ? <p className="detail-empty" role="status">正在读取配置详情…</p>
             : <p className="detail-empty">{shownConfig ? '配置全局参数不可读取。' : rows.length ? '请选择一个配置' : '暂无配置，请点击「新建」创建'}</p>)
           : <DevelopConfigEditor config={activeDevelopConfig} fields={activeDevelopFields} disabled={editingDisabled || detailBusy} loading={detailBusy} dirty={globalDirty} saving={saving}
@@ -841,10 +892,11 @@ export function ConfigsPage({ status = null, role, factoryLocked = false, develo
             faultAction={faultTypesAvailable ? directAction('故障类型管理', canEditFaultTypes, openFaultTypes) : undefined}
             plcAction={canReadPlcLimits ? plcSyncAction('PLC 限值同步', canOpenPlc, openPlc) : undefined}
             outputAction={outputAvailable ? directAction('音频输出', canEditOutput, openOutput) : undefined}
-            inputFields={inputFields} plcField={plcField} channelSelection={input.ready?.draft.selected_channels}
-            vibrationChannel={input.ready ? input.ready.draft.vibration_view_channel_index : undefined}
-            onOpenChannelMetrics={metricsAvailable && canEditMetrics ? ch => void openSubDialog(() => openMetrics(ch), { saveInputIfDirty: true }) : undefined}
-            onOpenChannelGolden={goldenAvailable && canEditGolden ? ch => void openSubDialog(() => openGolden(ch), { saveInputIfDirty: true }) : undefined}
+            inputFields={inputFields} plcField={plcField} channelSelection={inputDraft?.selected_channels}
+            vibrationChannels={inputDraft?.vibration_channel_indices} primaryVibrationChannel={inputDraft?.vibration_view_channel_index}
+            deviceChannels={inputDeviceChannels}
+            onOpenChannelMetrics={metricsAvailable ? ch => void openSubDialog(() => openMetrics(ch), { saveInputIfDirty: true }) : undefined}
+            onOpenChannelGolden={goldenAvailable ? ch => void openSubDialog(() => openGolden(ch), { saveInputIfDirty: true }) : undefined}
             settings={settings} channelSettings={channelSettings} />}
       </div>
     </section> : <>
@@ -911,7 +963,8 @@ export function ConfigsPage({ status = null, role, factoryLocked = false, develo
     </section></div>}
     {dialog?.kind === 'golden' && <GoldenSampleDialog key={`${dialog.id}:${dialog.initialChannel ?? 'default'}`} configId={dialog.id} canEdit={canEditGolden}
       initialChannel={dialog.initialChannel} onClose={checkResult => closeGolden(false, checkResult)} onSaved={() => closeGolden(true)} />}
-    {dialog?.kind === 'package-import' && <ConfigPackageImportDialog canEdit={canImport} aiPackageAvailable={aiPackageAvailable} onClose={closeImport} onImported={onImported} />}
+    {dialog?.kind === 'package-import' && <ConfigPackageImportDialog canEdit={canImport} aiPackageAvailable={aiPackageAvailable}
+      isOverwriteBlocked={id => readbacks?.has(readbackKeyFor(id)) === true} onClose={closeImport} onImported={onImported} />}
     {dialog?.kind === 'input' && <ConfigInputDialog key={dialog.id} configId={dialog.id} canEdit={canEditInput} develop={status?.database?.schema === 'develop'}
       onClose={closeInput} onSaved={onInputSaved} />}
     {dialog?.kind === 'output' && <ConfigOutputDialog key={dialog.id} configId={dialog.id} canEdit={canEditOutput}
@@ -934,7 +987,7 @@ export function ConfigsPage({ status = null, role, factoryLocked = false, develo
     {dialog?.kind === 'ai' && <ConfigAiBindingDialog key={dialog.id} configId={dialog.id} canEdit={canEditAi}
       onClose={closeAi} onSaved={onAiSaved} />}
     {dialog?.kind === 'dashboard-layout' && <DashboardLayoutDialog key={dialog.id} configId={dialog.id} canEdit={canEditDashboardLayout}
-      develop={develop} onClose={closeDashboardLayout} onSaved={changed => confirmDashboardLayoutSave(dialog.id, changed)} />}
+      develop={develop} warnings={notice?.warnings} onClose={closeDashboardLayout} onSaved={changed => confirmDashboardLayoutSave(dialog.id, changed)} />}
     {dialog?.kind === 'delete' && <ConfigDeletionDialog key={dialog.id} configId={dialog.id} canDelete={canDelete}
       onClose={closeDeletion} onDeleted={onDeletionConfirmed} />}
     {dialog && isBasicDialog(dialog) && <div className="modal-backdrop"><section className="user-modal" role="dialog" aria-modal="true" aria-labelledby="config-dialog-title"><header className="modal-heading"><h2 id="config-dialog-title">{dialog.kind === 'create' ? '新建配置' : dialog.kind === 'rename' ? '重命名配置' : dialog.kind === 'export' ? '导出配置包' : '录音和分析时长'}</h2><button type="button" aria-label="关闭" disabled={saving} onClick={closeDialog}>×</button></header><form className="user-form" onSubmit={submit}>{dialogError && <ErrorBanner message={dialogError} />}{uncertain && <p className="hardware-warning">{dialog.kind === 'export' ? '结果尚未确认，请检查目标目录。' : '结果尚未确认，请关闭对话框并检查刷新后的列表。'}</p>}{stale && <p className="hardware-warning">配置已变化，请关闭并重新打开。</p>}

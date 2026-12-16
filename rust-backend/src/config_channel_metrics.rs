@@ -12,7 +12,7 @@ use jingchen_backend::legacy_channel::{
     derive_stft_win_hop, float_value, normalize_channel, resolve_stft_win_hop,
     steady_segment_config_from_row, MIN_STFT_HOP, VALID_STFT_WIN_LENGTHS,
 };
-use jingchen_backend::legacy_config::normalize_config;
+use jingchen_backend::legacy_config::{normalize_config, VIBRATION_CHANNEL_INDICES_COLUMN};
 use jingchen_backend::limit_judgment::{self, LimitError};
 use jingchen_backend::loudness_units::LoudnessUnit;
 use jingchen_backend::steady_segment::{self, CONFIG_COLUMN, CONFIG_KEY};
@@ -562,6 +562,9 @@ impl Snapshot {
             ))
             .map_err(db_error)?,
         );
+        if let Some(vibration) = config.get(VIBRATION_CHANNEL_INDICES_COLUMN) {
+            revision.update(serde_json::to_vec(vibration).map_err(db_error)?);
+        }
         Ok(Self {
             config,
             config_generation,
@@ -980,6 +983,34 @@ mod tests {
         )
         .unwrap();
         db
+    }
+
+    #[test]
+    fn secondary_vibration_role_changes_invalidate_the_metrics_revision() {
+        let mut db = legacy_db();
+        db.execute_batch(
+            "ALTER TABLE test_config_table ADD vibration_view_channel_index INTEGER;
+            ALTER TABLE test_config_table ADD vibration_channel_indices TEXT;
+            UPDATE test_config_table SET selected_channels='[3,0,5]',
+                vibration_view_channel_index=3,vibration_channel_indices='[3]'",
+        )
+        .unwrap();
+        let before = read_channel(&db, 3);
+        db.execute_batch("UPDATE test_config_table SET vibration_channel_indices='[3,0]'")
+            .unwrap();
+        assert_ne!(read_channel(&db, 3).revision, before.revision);
+        assert_eq!(
+            update(
+                &mut db,
+                1,
+                3,
+                &before.revision,
+                prepare_patch(json!({"stft_nfft":2048})).unwrap()
+            )
+            .unwrap_err()
+            .0,
+            "STALE_CONFIG"
+        );
     }
 
     #[test]

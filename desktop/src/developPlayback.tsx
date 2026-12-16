@@ -35,41 +35,60 @@ function isPlaybackOption(id: unknown, channelCount: number, channelIds: readonl
     && (channelIds ? channelIds.includes(id) : id >= 0 && id < channelCount);
 }
 
-export function primaryAcousticChannelId(channelIds: readonly number[] | undefined, vibrationChannelId: unknown): number | undefined {
-  const vibration = validNonNegInt(vibrationChannelId) ? vibrationChannelId : undefined;
-  return channelIds?.find(id => id !== vibration) ?? channelIds?.[0];
-}
-
 function validChannelIndex(value: unknown): value is number {
   return validNonNegInt(value) && value <= 0xffff;
 }
 
-export function importedPrimaryAcousticChannel(
-  channelMapping: unknown, selectedChannels: unknown, vibrationChannelId: unknown, channelCount: number,
-): number | undefined {
+export function readFrozenVibrationChannels(explicit: unknown, primary: unknown): number[] | null {
+  if (explicit == null) return validChannelIndex(primary) ? [primary] : [];
+  let value = explicit;
+  if (typeof value === 'string') {
+    try { value = JSON.parse(value); } catch { return null; }
+  }
+  if (!Array.isArray(value) || !value.every(validChannelIndex) || new Set(value).size !== value.length
+    || (value.length ? !validChannelIndex(primary) || !value.includes(primary) : primary != null)) return null;
+  return value;
+}
+
+export function readImportedChannelMapping(channelMapping: unknown, expectedChannelCount?: number) {
   const mapping = dictionary(channelMapping);
-  if (!validChannelIndex(channelCount) || mapping?.schema !== 'audio-import-map/v2'
-    || mapping.source_channel_count !== channelCount || !Array.isArray(mapping.assignments)) return undefined;
+  const count = mapping?.source_channel_count;
+  if (mapping?.schema !== 'audio-import-map/v2' || !validChannelIndex(count) || count === 0
+    || (expectedChannelCount !== undefined && count !== expectedChannelCount) || !Array.isArray(mapping.assignments)
+    || mapping.assignments.length > count) return null;
 
   const wavChannels = new Set<number>();
   const configToWav = new Map<number, number>();
+  const chartColumns: number[] = [];
   let chartChannel: number | undefined;
   for (const raw of mapping.assignments) {
     const assignment = dictionary(raw);
-    if (!assignment || Object.keys(assignment).length !== 3) return undefined;
+    if (!assignment || Object.keys(assignment).length !== 3) return null;
     const { wav_channel_index: wav, channel_index: target, mode } = assignment;
-    if (!validNonNegInt(wav) || wav >= channelCount || wavChannels.has(wav)) return undefined;
+    if (!validNonNegInt(wav) || wav >= count || wavChannels.has(wav)) return null;
     wavChannels.add(wav);
     if (mode === 'config') {
-      if (!validChannelIndex(target) || configToWav.has(target)) return undefined;
+      if (!validChannelIndex(target) || configToWav.has(target)) return null;
       configToWav.set(target, wav);
     } else if ((mode === 'chart' || mode === 'ignore') && target === null) {
-      if (mode === 'chart') chartChannel = Math.min(chartChannel ?? wav, wav);
+      if (mode === 'chart') {
+        chartColumns.push(wav);
+        chartChannel = Math.min(chartChannel ?? wav, wav);
+      }
     } else {
-      return undefined;
+      return null;
     }
   }
+  return { configToWav, chartColumns, chartChannel };
+}
 
+export function importedPrimaryAcousticChannel(
+  channelMapping: unknown, selectedChannels: unknown, vibrationChannelId: unknown, channelCount: number, explicitVibration?: unknown,
+): number | undefined {
+  const mapping = readImportedChannelMapping(channelMapping, channelCount);
+  const vibration = readFrozenVibrationChannels(explicitVibration, vibrationChannelId);
+  if (!mapping || !vibration) return undefined;
+  const { configToWav, chartChannel } = mapping;
   if (!Array.isArray(selectedChannels) || selectedChannels.length > 256) return chartChannel;
   const selected = new Set<number>();
   for (const channel of selectedChannels) {
@@ -77,7 +96,7 @@ export function importedPrimaryAcousticChannel(
     selected.add(channel);
   }
   for (const channel of selected) {
-    if (channel === vibrationChannelId) continue;
+    if (vibration.includes(channel)) continue;
     const wav = configToWav.get(channel);
     if (wav !== undefined) return wav;
   }
@@ -86,20 +105,25 @@ export function importedPrimaryAcousticChannel(
 
 export function resolveDefaultPlaybackChannel(
   ingressKind: unknown, channelCount: number, channelIds: readonly number[] | undefined,
-  vibrationChannelId: unknown, backendDefaultChannel: unknown,
-): number | undefined {
+  vibrationChannelId: unknown, backendDefaultChannel: unknown, explicitVibration?: unknown,
+): number | null | undefined {
   if (!Number.isInteger(channelCount) || channelCount <= 1) return undefined;
   const options = channelIds?.length === channelCount ? channelIds : undefined;
-  if (isPlaybackOption(backendDefaultChannel, channelCount, options) && backendDefaultChannel >= 0) {
-    return backendDefaultChannel;
+  const captured = ingressKind === 'CAPTURED' && options;
+  const vibration = captured ? readFrozenVibrationChannels(explicitVibration, vibrationChannelId) : null;
+  if (isPlaybackOption(backendDefaultChannel, channelCount, options)
+    && !(explicitVibration != null && vibration?.includes(backendDefaultChannel))) return backendDefaultChannel;
+  if (ingressKind === 'IMPORTED' && backendDefaultChannel === null) return null;
+  if (captured) {
+    const acoustic = vibration ? captured.find(id => !vibration.includes(id)) : undefined;
+    return acoustic ?? (explicitVibration == null ? captured[0] : null);
   }
-  if (ingressKind === 'CAPTURED' && options) return primaryAcousticChannelId(options, vibrationChannelId);
-  return options ? options[0] : 0;
+  return options?.[0] ?? 0;
 }
 
 export function defaultPlaybackChannelValue(target: DevelopPlaybackTarget): string {
   const { channels, channelIds, defaultChannelId } = target;
-  if (!Number.isInteger(channels) || channels <= 1) return '';
+  if (!Number.isInteger(channels) || channels <= 1 || defaultChannelId === null) return '';
   const options = channelIds?.length === channels ? channelIds : undefined;
   return String(isPlaybackOption(defaultChannelId, channels, options) ? defaultChannelId : options ? options[0] : 0);
 }

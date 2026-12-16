@@ -2173,6 +2173,18 @@ pub(crate) mod tests {
         float: bool,
         sn: &str,
     ) -> (AnalysisCaptureInput, InitialAttempt) {
+        native_fixture_with_channels(root, analysis, average_lower, config_id, float, sn, &[7, 2])
+    }
+
+    fn native_fixture_with_channels(
+        root: &Path,
+        analysis: Value,
+        average_lower: Option<f64>,
+        config_id: i64,
+        float: bool,
+        sn: &str,
+        order: &[u16],
+    ) -> (AnalysisCaptureInput, InitialAttempt) {
         let run_db = root.join("run_v2.db");
         let db = Connection::open(&run_db).unwrap();
         db.execute_batch("PRAGMA application_id=1245924688; PRAGMA user_version=3;
@@ -2186,9 +2198,9 @@ pub(crate) mod tests {
             CREATE TABLE analysis_attempt (attempt_id TEXT PRIMARY KEY);").unwrap();
         let mut config = json!({"schema":"analysis-input/v1","workorder":{"sn":sn},
             "config":{"config_id":config_id,"config_name":"fixture","input_hardware_device_id":42,
-                "input_device_samplerate":48000,"selected_channels":[7,2],
-                "channels":[{"channel_index":7},{"channel_index":2}]},
-            "channel_mapping":{"schema":"audio-channel-map/v1","channel_order":[7,2]},
+                "input_device_samplerate":48000,"selected_channels":order,
+                "channels":order.iter().map(|id| json!({"channel_index":id})).collect::<Vec<_>>()},
+            "channel_mapping":{"schema":"audio-channel-map/v1","channel_order":order},
             "analysis":{"window_start_seconds":0.005,"window_end_seconds":0.015,
                 "algorithm_revision":"legacy-judgment/v1","execution_timeout_seconds":30.0,
                 "queue_timeout_seconds":null,"toolchain":null}});
@@ -2212,16 +2224,17 @@ pub(crate) mod tests {
             source_generation: 42,
             wav: WavSpec {
                 sample_rate: 48_000,
-                channels: 2,
+                channels: order.len() as u16,
                 expected_frames: 960,
             },
-            source_channels: vec![7, 2],
+            source_channels: order.to_vec(),
             calibration_trailer: Vec::new(),
             context: json!({"config":config,"hardware":hardware,"binding":binding,
                 "calibration":calibration,"frame_origin":"resident_cursor"}),
         };
         let trigger = json!({"mode":"resident_cursor","trigger_clock_verified":false});
-        let samples = [0.125_f32, -0.25].repeat(960);
+        let samples = (0..order.len()).map(|column| if column == 0 { 0.125_f32 } else { -0.25 })
+            .collect::<Vec<_>>().repeat(960);
         let identity = if float {
             let mut writer = DevelopAudioWriter::create(root, "TEST0001.WAV", spec, 32 * 1024).unwrap();
             let identity = writer.identity().clone();
@@ -2249,7 +2262,7 @@ pub(crate) mod tests {
         .unwrap();
         db.execute(
             "INSERT INTO audio VALUES(?1,?2,?3,'CAPTURED_AUDIO',?4,1,?5,?6,
-                48000,2,960,20,?7,'2026-01-01','2026-01-01')",
+                48000,?8,960,20,?7,'2026-01-01','2026-01-01')",
             params![
                 AUDIO,
                 SAVE,
@@ -2258,6 +2271,7 @@ pub(crate) mod tests {
                 identity.logical_wav_path.to_str().unwrap(),
                 if float { "WAV_IEEE_FLOAT" } else { "WAV_PCM" },
                 fs::metadata(&identity.logical_wav_path).unwrap().len(),
+                order.len(),
             ],
         )
         .unwrap();
@@ -3054,6 +3068,37 @@ else:
             "ANALYSIS_AI_STOP_PENDING"
         );
         assert!(slot.deployment.is_some());
+    }
+
+    #[test]
+    fn task4_ai_specimen_preserves_six_physical_ids_and_wav_columns() {
+        let root = tempfile::tempdir().unwrap();
+        let order = [7,3,6,2,1,0];
+        let (source, mut attempt) =
+            native_fixture_with_channels(root.path(), json!({}), None, 32, false, "six", &order);
+        let mut envelope: Value = serde_json::from_str(source.config_json()).unwrap();
+        assert_eq!(attempt.audio.channel_count, 6);
+        let captured = Specimen::new(&attempt.audio, &envelope, 240..720).unwrap();
+        assert_eq!(captured.columns, order);
+        assert_eq!(captured.wav_channels, [0,1,2,3,4,5]);
+        attempt.audio.channel_count = 8;
+        let wav_order = [7,0,6,1,5,3];
+        envelope["channel_mapping"] = json!({"schema":"audio-import-map/v2","source_channel_count":8,
+            "assignments":order.into_iter().zip(wav_order).map(|(id,wav)|
+                json!({"mode":"config","channel_index":id,"wav_channel_index":wav})).collect::<Vec<_>>()});
+        let imported = Specimen::new(&attempt.audio, &envelope, 240..720).unwrap();
+        assert_eq!(imported.columns, [3,2,0,1,6,7]);
+        assert_eq!(imported.wav_channels, [0,1,3,5,6,7]);
+        assert_eq!(imported.frames, 240..720);
+        let recipe = Recipe { toolchain_id:"local-mock".into(), execution_revision:"fixture".into(),
+            execution_mode:ExecutionMode::Oneshot, entrypoint:String::new(), package_dir:root.path().to_owned(),
+            params:json!({}), timeout_seconds:1.0 };
+        let request = imported.request(&attempt, &envelope, &recipe, &[0;32]).unwrap();
+        let segment = &request["segments"][0];
+        assert_eq!(segment["channels"], json!([0,1,3,5,6,7]));
+        assert_eq!(segment["source_channels"], json!([3,2,0,1,6,7]));
+        assert_eq!(segment["channel_map"][0], json!({"logical_channel":0,"source_channel":3}));
+        assert_eq!(segment["channel_map"][5], json!({"logical_channel":7,"source_channel":7}));
     }
 
     #[test]

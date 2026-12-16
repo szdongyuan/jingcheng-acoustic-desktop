@@ -4,11 +4,14 @@ use std::collections::BTreeSet;
 
 use jingchen_backend::{
     legacy_channel::normalize_channel,
-    legacy_config::normalize_config,
+    legacy_config::{
+        parse_config_channel_roles, parse_raw_selected_channels, validate_channel_roles,
+        validate_frozen_channel_roles, ChannelRoles, VIBRATION_CHANNEL_INDICES_COLUMN,
+    },
     loudness_units::LoudnessUnit,
     steady_segment::{self, AggregationMode, SegmentLimitSet, CONFIG_COLUMN},
 };
-use rusqlite::{types::ValueRef, Connection, OptionalExtension, Row};
+use rusqlite::{types::ValueRef, Connection, Row};
 use serde_json::{json, Map, Number, Value};
 
 const DISABLED: f32 = -1.0;
@@ -45,15 +48,15 @@ pub(crate) struct LimitValues {
 struct Config {
     plc_id: i64,
     model: String,
-    selection: Vec<u16>,
-    vibration: Option<u16>,
+    selection: Option<Vec<u16>>,
+    roles: ChannelRoles,
 }
 
 pub(crate) fn load(conn: &Connection, config_id: i64) -> Result<Option<LimitValues>, String> {
     let Some(config) = read_config(conn, config_id)? else {
         return Ok(None);
     };
-    let channel = read_acoustic_lane(conn, config_id, config.selection, config.vibration)?;
+    let channel = read_acoustic_lane(conn, config_id, config.selection, &config.roles)?;
     let mut reals = [
         (BOUNDS[0].0, DISABLED),
         (BOUNDS[1].0, DISABLED),
@@ -151,10 +154,11 @@ fn read_config(conn: &Connection, config_id: i64) -> Result<Option<Config>, Stri
     let columns = table_columns(conn, "test_config_table")?;
     let stored_selection = column_or_null(&columns, "selected_channels");
     let stored_vibration = column_or_null(&columns, "vibration_view_channel_index");
+    let stored_vibration_channels = column_or_null(&columns, VIBRATION_CHANNEL_INDICES_COLUMN);
     let stored_model = column_or_null(&columns, "product_model");
     let mut statement = conn
         .prepare(&format!(
-            "SELECT plc_id,config_name,{stored_selection},{stored_vibration},{stored_model}
+            "SELECT plc_id,config_name,{stored_selection},{stored_vibration},{stored_model},{stored_vibration_channels}
              FROM main.test_config_table WHERE config_id=?1 LIMIT 2"
         ))
         .map_err(read_error)?;
@@ -182,29 +186,20 @@ fn read_config(conn: &Connection, config_id: i64) -> Result<Option<Config>, Stri
             }
             _ => return Err("配置的选中通道列表无效".into()),
         };
-        let normalized = normalize_config(
-            &json!({"config":{"selected_channels":selection},"channels":[]}),
-            Some(0),
-        )
-        .map_err(read_error)?;
-        let selection = normalized["selected_channels"]
-            .as_array()
-            .ok_or("配置的选中通道列表无效")?
-            .iter()
-            .map(|value| {
-                value
-                    .as_u64()
-                    .and_then(|index| u16::try_from(index).ok())
-                    .ok_or("配置的选中物理通道编号无效")
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        let vibration = row.get::<_, Option<u16>>(3).map_err(read_error)?;
-        Some(Config {
-            plc_id,
-            model,
-            selection,
-            vibration,
-        })
+        let selection = parse_raw_selected_channels(Some(&selection))?;
+        let roles = parse_config_channel_roles(&json!({
+            "vibration_view_channel_index": row.get::<_, Option<u16>>(3).map_err(read_error)?,
+            VIBRATION_CHANNEL_INDICES_COLUMN: scalar(row, 5, VIBRATION_CHANNEL_INDICES_COLUMN)?,
+        }))?;
+        if let Some(selected) = &selection {
+            if selected.is_empty() {
+                // An explicit empty selection cannot name a vibration lane.
+                validate_channel_roles(selected, &roles.vibration_channels, roles.primary_vibration, None)?;
+            } else if roles.explicit_list {
+                validate_frozen_channel_roles(selected, &roles)?;
+            }
+        }
+        Some(Config { plc_id, model, selection, roles })
     } else {
         None
     };
@@ -217,23 +212,32 @@ fn read_config(conn: &Connection, config_id: i64) -> Result<Option<Config>, Stri
 fn read_acoustic_lane(
     conn: &Connection,
     config_id: i64,
-    mut selection: Vec<u16>,
-    vibration: Option<u16>,
+    selection: Option<Vec<u16>>,
+    roles: &ChannelRoles,
 ) -> Result<Option<Value>, String> {
-    if selection.is_empty() {
-        // Empty legacy selection inherits physical order from the channel rows.
-        let first: Option<u16> = conn
-            .query_row(
+    let selection = match selection {
+        Some(selection) if !selection.is_empty() => selection,
+        _ => {
+            let mut statement = conn.prepare(
                 "SELECT channel_index FROM main.channel_config_table
-                 WHERE config_id=?1 AND channel_index IS NOT ?2
-                 ORDER BY channel_index LIMIT 1",
-                (config_id, vibration),
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(read_error)?;
-        selection.extend(first);
-    }
+                 WHERE config_id=?1 AND channel_index IS NOT NULL ORDER BY channel_index",
+            ).map_err(read_error)?;
+            let mut rows = statement.query([config_id]).map_err(read_error)?;
+            let mut inferred = Vec::new();
+            while let Some(row) = rows.next().map_err(read_error)? {
+                inferred.push(row.get(0).map_err(read_error)?);
+                if roles.vibration_channels.is_empty() {
+                    // Preserve the legacy first-row fallback without roles.
+                    break;
+                }
+            }
+            if !roles.vibration_channels.is_empty() {
+                // Only an absent legacy selection can reach here with roles.
+                validate_frozen_channel_roles(&inferred, roles)?;
+            }
+            inferred
+        }
+    };
     let columns = table_columns(conn, "channel_config_table")?;
     let fields = BOUNDS
         .iter()
@@ -250,7 +254,7 @@ fn read_acoustic_lane(
         .map_err(read_error)?;
     for index in selection
         .into_iter()
-        .filter(|&index| Some(index) != vibration)
+        .filter(|index| !roles.vibration_channels.contains(index))
     {
         let mut rows = statement.query((config_id, index)).map_err(read_error)?;
         let Some(row) = rows.next().map_err(read_error)? else {
@@ -399,6 +403,81 @@ mod tests {
         )
         .unwrap();
         conn
+    }
+
+    #[test]
+    fn task4_plc_limit_values_skip_primary_and_secondary_vibration_in_saved_order() {
+        let db = config_fixture();
+        db.execute_batch("ALTER TABLE test_config_table ADD COLUMN vibration_channel_indices TEXT;
+            UPDATE test_config_table SET selected_channels='[5,3,0,7,2,1]',
+                vibration_view_channel_index=3, vibration_channel_indices='[5,3]'
+                WHERE config_id=9007199254740993;").unwrap();
+        assert_eq!(load(&db, CONFIG_ID).unwrap().unwrap().reals[0].1, 70.0);
+        for malformed in ["bad", "[]", "[3,8]"] {
+            db.execute("UPDATE test_config_table SET vibration_channel_indices=?1 WHERE config_id=?2", (malformed, CONFIG_ID)).unwrap();
+            assert!(load(&db, CONFIG_ID).is_err(), "{malformed}");
+        }
+    }
+
+    #[test]
+    fn review_round2_plc_limit_values_distinguish_null_selection_from_explicit_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("limits.db");
+        let legacy = config_fixture();
+        legacy.execute_batch("CREATE TABLE plc_table (id INTEGER PRIMARY KEY, plc_ip TEXT,
+                plc_rack INTEGER, plc_slot INTEGER, plc_db_number INTEGER);
+            CREATE TABLE plc_field_offset_table (plc_id INTEGER PRIMARY KEY, res_spl_limit_up_offset TEXT);
+            INSERT INTO plc_table VALUES (31, '127.0.0.1:102', 0, 1, 7);
+            INSERT INTO plc_field_offset_table VALUES (31, '34.0');
+            ALTER TABLE test_config_table ADD COLUMN vibration_channel_indices TEXT;
+            UPDATE test_config_table SET selected_channels='[]', vibration_view_channel_index=NULL
+                WHERE config_id=9007199254740993;
+            DELETE FROM channel_config_table WHERE config_id=9007199254740993 AND channel_index=5;
+            UPDATE channel_config_table SET channel_index=1 WHERE config_id=9007199254740993 AND channel_index=3;").unwrap();
+        legacy.execute("VACUUM INTO ?1", [path.to_str().unwrap()]).unwrap();
+        let db = Connection::open(&path).unwrap();
+        let prepare = || crate::plc_limit_sync::prepare(&std::sync::Arc::default(), &path, CONFIG_ID, None, None);
+        assert!(prepare().unwrap().unwrap().has_writable_fields(), "valid legacy fallback uses the dormant acoustic row");
+        db.execute("UPDATE test_config_table SET selected_channels=NULL, vibration_view_channel_index=0
+            WHERE config_id=?1", [CONFIG_ID]).unwrap();
+        let plan = match prepare() {
+            Ok(Some(plan)) => plan,
+            Err(error) => panic!("legacy SQL NULL selection must infer rows [0, 1]: {error:?}"),
+            Ok(None) => panic!("legacy SQL NULL selection must produce a limit plan"),
+        };
+        #[derive(Default)]
+        struct Output(Vec<(u16, u32, Vec<u8>)>);
+        impl crate::plc_transport::PlcTransport for Output {
+            fn read_bytes(&mut self, _: u16, _: u32, _: usize) -> Result<Vec<u8>, String> {
+                panic!("numeric limit does not require an S7 STRING header")
+            }
+            fn write_bytes(&mut self, db: u16, start: u32, data: &[u8]) -> Result<(), String> {
+                self.0.push((db, start, data.to_vec()));
+                Ok(())
+            }
+            fn write_bit(&mut self, _: u16, _: u32, _: u8, _: bool) -> Result<(), String> {
+                panic!("numeric limit must not write bits")
+            }
+        }
+        let mut output = Output::default();
+        assert_eq!(plan.publish(&mut output, || false).status, crate::plc_profile::LimitWriteStatus::Written);
+        assert_eq!(output.0, [(7, 34, 91.25_f32.to_be_bytes().to_vec())], "acoustic row 1 supplies the limit instead of vibration row 0");
+
+        for (selection, vibration, primary, reason) in [
+            (Some("[]"), Some("[1]"), Some(1), "振动通道必须是不重复的已选输入通道"),
+            (Some("[]"), None, Some(0), "振动通道必须是不重复的已选输入通道"),
+            (None, None, Some(3), "振动通道必须是不重复的已选输入通道"),
+            (Some("[]"), Some("bad"), Some(1), "振动通道必须是不重复的有效通道编号"),
+            (Some("[0,0]"), None, None, "请选择 1 至 6 个不重复的输入通道"),
+        ] {
+            db.execute("UPDATE test_config_table SET selected_channels=?1,
+                vibration_channel_indices=?2, vibration_view_channel_index=?3 WHERE config_id=?4",
+                (selection, vibration, primary, CONFIG_ID)).unwrap();
+            match prepare() {
+                Err(error) => assert_eq!(error, ("PLC_LIMIT_CONFIG", reason.into())),
+                Ok(_) => panic!("invalid stored roles prepared a limit write plan: {selection:?}, {vibration:?}"),
+            }
+        }
     }
 
     #[test]

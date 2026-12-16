@@ -21,6 +21,7 @@ use jingchen_backend::capture_manifest::{CaptureManifest, LegacyMetadata};
 use jingchen_backend::config_read;
 use jingchen_backend::config_timing::window_fits;
 use jingchen_backend::cpal_input::{HostKind, InputConfig};
+use jingchen_backend::legacy_config::MAX_SELECTED_CHANNELS;
 use jingchen_backend::wav_store::WavSpec;
 
 use crate::current_meter_io::MeterPlan;
@@ -367,7 +368,7 @@ fn prepare_capture_inputs_with_entropy(
         || plan.wav.sample_rate != plan.device.sample_rate
         || plan.wav.expected_frames != expected
         || usize::from(plan.wav.channels) != plan.channels.len()
-        || !(1..=2).contains(&plan.channels.len())
+        || !(1..=MAX_SELECTED_CHANNELS).contains(&plan.channels.len())
         || plan.wav.container().is_err()
         || config.get("config_id").and_then(Value::as_i64) != Some(plan.config_id())
         || config
@@ -541,8 +542,14 @@ pub(crate) fn prepare_with<T>(
     Ok((snapshot.into_plan()?, inspected))
 }
 
+struct CaptureSelection {
+    input_channels: u16,
+    selected_channels: Vec<u16>,
+}
+
 pub(crate) struct PlanSnapshot {
     config: config_read::ConsistentConfigSnapshot,
+    selection: Result<CaptureSelection, PlanError>,
     config_id: i64,
     hardware_id: i64,
     device_id: String,
@@ -554,8 +561,10 @@ pub(crate) struct PlanSnapshot {
 
 impl PlanSnapshot {
     pub(crate) fn into_plan(self) -> Result<TestRunPlan, PlanError> {
+        let selection = self.selection?;
         let mut plan = build_plan(
             self.config.normalize_recording()?,
+            selection,
             self.config_id,
             self.hardware_id,
             self.device_id,
@@ -575,7 +584,7 @@ pub(crate) fn read_snapshot<T>(
     machine_fingerprint: &str,
     inspect: impl FnOnce(&Connection) -> Result<T, PlanError>,
 ) -> Result<(PlanSnapshot, T), PlanError> {
-    let (config, (hardware_id, device_id, inspected, current_meter, frozen_output)) =
+    let (config, (hardware_id, device_id, selection, inspected, current_meter, frozen_output)) =
         config_read::read_recording_config_in_transaction(
             tx,
             config_id,
@@ -589,10 +598,35 @@ pub(crate) fn read_snapshot<T>(
                 let device_id =
                     crate::hardware_assets::bound_device_id(tx, id, machine_fingerprint)
                         .map_err(PlanError::from)?;
+                let inspected = inspect(tx)?;
+                // Keep raw admission in this snapshot, but report its error
+                // at plan construction so PLC route checks keep precedence.
+                let selection = (|| {
+                    let input_channels = tx
+                        .query_row(
+                            "SELECT channel_count FROM main.input_hardware_table WHERE hardware_id=?1",
+                            [id],
+                            |row| row.get::<_, u16>(0),
+                        )
+                        .map_err(|error| invalid(format!("输入硬件通道数无效：{error}")))?;
+                    if input_channels == 0 {
+                        return Err(invalid("输入硬件通道数无效"));
+                    }
+                    let selected_channels = crate::develop_capture_plan::capture_columns(
+                        &Value::Object(config.clone()),
+                        input_channels,
+                    )
+                    .map_err(invalid)?;
+                    Ok(CaptureSelection {
+                        input_channels,
+                        selected_channels,
+                    })
+                })();
                 Ok::<_, PlanError>((
                     id,
                     device_id,
-                    inspect(tx)?,
+                    selection,
+                    inspected,
                     freeze_current_meter(tx, config_id, config),
                     if legacy_output_fields_usable(config) {
                         crate::config_output::read_frozen_output(tx, config_id)
@@ -611,6 +645,7 @@ pub(crate) fn read_snapshot<T>(
     Ok((
         PlanSnapshot {
             config,
+            selection,
             config_id,
             hardware_id,
             device_id,
@@ -709,6 +744,7 @@ fn monitor_plan(
 
 fn build_plan(
     snapshot: Value,
+    selection: CaptureSelection,
     config_id: i64,
     hardware_id: i64,
     device_id: String,
@@ -788,47 +824,15 @@ fn build_plan(
         return Err(invalid("输入硬件采样率必须是受支持的整数"));
     }
     let sample_rate = rate as u32;
-    let input_channels = row
-        .get("channel_count")
-        .and_then(Value::as_u64)
-        .and_then(|count| u16::try_from(count).ok())
-        .filter(|count| *count > 0)
-        .ok_or_else(|| invalid("输入硬件通道数无效"))?;
+    let CaptureSelection {
+        input_channels,
+        selected_channels,
+    } = selection;
     if device_id.trim().is_empty() {
         return Err(PlanError::new(
             "HARDWARE_REBIND_REQUIRED",
             "设备绑定缺少稳定标识，请重新选择设备并确认校准。",
         ));
-    }
-    let selected = config
-        .get("selected_channels")
-        .and_then(Value::as_array)
-        .filter(|channels| (1..=2).contains(&channels.len()))
-        .ok_or_else(|| invalid("请选择一到两个输入通道"))?;
-    let mut indices = Vec::with_capacity(selected.len());
-    for value in selected {
-        let index = value
-            .as_u64()
-            .and_then(|index| usize::try_from(index).ok())
-            .filter(|index| *index < usize::from(input_channels))
-            .ok_or_else(|| invalid("选中的输入通道无效或越界"))?;
-        if indices.contains(&index) {
-            return Err(invalid("选中的输入通道重复"));
-        }
-        indices.push(index);
-    }
-    if let Some(channel) = config
-        .get("vibration_view_channel_index")
-        .filter(|v| !v.is_null())
-    {
-        let index = channel
-            .as_u64()
-            .and_then(|n| usize::try_from(n).ok())
-            .filter(|index| indices.contains(index))
-            .ok_or_else(|| invalid("振动视图通道必须来自选中通道"))?;
-        if index >= usize::from(input_channels) {
-            return Err(invalid("振动视图通道越界"));
-        }
     }
     let record = positive_number(config.get("record_duration"), "录音时长")?;
     let analysis = positive_number(config.get("analysis_duration"), "分析时长")?;
@@ -843,7 +847,7 @@ fn build_plan(
         .map_err(|_| invalid("录音时长超出采集支持范围"))?;
     let wav = WavSpec {
         sample_rate,
-        channels: indices.len() as u16,
+        channels: selected_channels.len() as u16,
         expected_frames: frames,
     };
     wav.container()
@@ -868,8 +872,8 @@ fn build_plan(
     let calibration_map = calibration
         .as_object()
         .ok_or_else(|| invalid("输入硬件校准数据必须是对象"))?;
-    let mut channels = Vec::with_capacity(indices.len());
-    for (output_column, physical_index) in indices.iter().copied().enumerate() {
+    let mut channels = Vec::with_capacity(selected_channels.len());
+    for (output_column, physical_index) in selected_channels.iter().copied().map(usize::from).enumerate() {
         let key = format!("In{}", physical_index + 1);
         let entry = calibration_map
             .get(&key)
@@ -897,7 +901,7 @@ fn build_plan(
         &snapshot["raw"]["config"],
         frozen_output.as_ref(),
         machine_fingerprint,
-        indices[0],
+        usize::from(selected_channels[0]),
         input_channels,
     );
     let normalized_config = Value::Object(config.clone());
@@ -1052,7 +1056,7 @@ pub(crate) mod tests {
         let prepare_inputs = |plan| prepare_capture_inputs(plan, &path, json!({}), "2026-11-20".into(), limits()).unwrap();
         let on = prepare_inputs(&on);
         let off = prepare_inputs(&off);
-        assert_eq!(on.filter_policy().vibration_channel, Some(3));
+        assert_eq!(on.filter_policy().first_exempt_channel(), Some(3));
         assert!(on.filter_policy().filters_channel(0));
         assert!(!on.filter_policy().filters_channel(3));
         assert!(!off.filter_policy().filters_channel(0));
@@ -1757,6 +1761,69 @@ pub(crate) mod tests {
             .unwrap_err()
             .message
             .contains("不一致"));
+    }
+
+    fn eight_input_fixture() -> Connection {
+        let mut conn = fixture();
+        let identity = crate::hardware_assets::InputIdentity {
+            name: "Eight inputs".into(),
+            hostapi: "Windows WASAPI".into(),
+            sample_rate: 48_000,
+            channels: 8,
+            device_id: "eight-input-fixture".into(),
+            machine_fingerprint: "this-machine".into(),
+        };
+        crate::hardware_assets::add(&mut conn, "Eight inputs", &identity).unwrap();
+        conn.execute_batch("ALTER TABLE test_config_table ADD COLUMN vibration_channel_indices TEXT;
+             UPDATE test_config_table SET input_hardware_device_id=2, input_device_name='Eight inputs',
+                 selected_channels='[7,3,6,2,1,0]', vibration_channel_indices='[3,2]', vibration_view_channel_index=2;").unwrap();
+        conn
+    }
+
+    #[test]
+    fn capture_admission_keeps_six_ordered_columns_on_an_eight_input_device() {
+        let conn = eight_input_fixture();
+        let directory = tempfile::tempdir().unwrap();
+        let path = std::fs::canonicalize(directory.path()).unwrap();
+        for roles in [vec![3, 2], vec![3, 6, 2, 1, 0]] {
+            conn.execute("UPDATE test_config_table SET vibration_channel_indices=?1", [json!(roles).to_string()]).unwrap();
+            let plan = prepare(&conn, ID, "this-machine").unwrap();
+            let request = prepare_capture_inputs(&plan, &path, json!({}), "2026-11-20".into(), limits()).unwrap();
+            assert_eq!(request.input_config().channels, 8);
+            assert_eq!(request.channels(), [7, 3, 6, 2, 1, 0]);
+            assert_eq!(request.manifest().source_channels, [7, 3, 6, 2, 1, 0]);
+            let config = &request.manifest().config_snapshot;
+            assert_eq!(config["vibration_channel_indices"], json!(roles));
+            assert_eq!(config["vibration_view_channel_index"], 2);
+            for &channel in request.channels() {
+                let channel = channel as u16;
+                assert_eq!(request.filter_policy().filters_channel(channel), !roles.contains(&channel));
+            }
+        }
+    }
+
+    #[test]
+    fn capture_admission_rejects_invalid_raw_selections_and_roles_before_inference() {
+        let conn = eight_input_fixture();
+        let six = "[7,3,6,2,1,0]";
+        for (selected, roles, primary, message) in [
+            ("[]", None, None, "1 至 6"),
+            ("[7,3,6,2,1,0,4]", None, None, "1 至 6"),
+            ("[3,2]", Some("[3,2]"), Some(2), "声学通道"),
+            ("[0]", None, Some(0), "声学通道"),
+            (six, Some("oops"), Some(2), "振动"),
+            (six, Some("[]"), Some(2), "主振动"),
+            (six, Some("[3,2]"), Some(7), "主振动"),
+            (six, Some("[4]"), Some(4), "已选"),
+            ("[8,0]", None, None, "硬件通道范围"),
+            ("[0,0]", None, None, "不重复"),
+        ] {
+            conn.execute("UPDATE test_config_table SET selected_channels=?1, vibration_channel_indices=?2,
+                vibration_view_channel_index=?3", rusqlite::params![selected, roles, primary]).unwrap();
+            let error = prepare(&conn, ID, "this-machine").unwrap_err();
+            assert_eq!(error.code, "INVALID_RUN_CONFIG", "{selected}: {error:?}");
+            assert!(error.message.contains(message), "{selected}: {error:?}");
+        }
     }
 
     #[test]

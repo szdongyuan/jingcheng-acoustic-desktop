@@ -1925,7 +1925,7 @@ mod tests {
 
     #[test]
     fn dual_planes_share_wrapping_pin_eviction_and_acknowledgement() {
-        let policy = CaptureFilterPolicy { highpass_20hz_enabled: true, vibration_channel: Some(1), cutoff_milli_hz: 0 };
+        let policy = CaptureFilterPolicy::new(true, &[1], 0);
         let mut ring = PretriggerRing::new_dual(7, 48_000, 2, 3, 4, 1, 4096).unwrap();
         ring.push_dual(7, 2, &[1., 2., 3., 4.], &[11., 12., 13., 14.], None).unwrap();
         let pin = ring.pin(7, 2..4).unwrap();
@@ -1944,6 +1944,25 @@ mod tests {
         ring.copy_projected_for_recovery(pin, &[0, 1], &mut out).unwrap();
         assert_eq!(out, [1., 2., 3., 4.]);
         assert_eq!(ring.acknowledge_transfer(pin, TransferAcknowledgement::WriterQueueAccepted), Ok(true));
+    }
+
+    #[test]
+    fn six_lane_seed_and_recovery_keep_both_vibration_lanes_raw() {
+        let mut ring = PretriggerRing::new_dual(7, 8000, 6, 4, 4, 1, 8192).unwrap();
+        let policy = CaptureFilterPolicy::new(true, &[2, 3], 20_000);
+        let raw = [1., 2., -0.0, 4., 5., 6., 21., 22., 23., -0.0, 25., 26.];
+        let filtered = [11., 12., 13., 14., 15., 16., 31., 32., 33., 34., 35., 36.];
+        ring.push_dual(7, 3, &raw[..6], &filtered[..6], None).unwrap();
+        ring.push_dual(7, 4, &raw[6..], &filtered[6..], None).unwrap();
+        let pin = ring.pin(7, 3..5).unwrap();
+        let columns = [5, 3, 0, 2, 1, 4];
+        let expected = [16.0_f32, 4., 11., -0.0, 12., 15., 36., -0.0, 31., 23., 32., 35.].map(f32::to_bits);
+        let mut seed = [0.0; 12];
+        ring.copy_projected_with_policy(pin, &columns, policy, &mut seed).unwrap();
+        assert_eq!(seed.map(f32::to_bits), expected);
+        let mut recovery = [0.0; 12];
+        ring.copy_projected_for_recovery_with_policy(pin, &columns, policy, &mut recovery).unwrap();
+        assert_eq!(recovery.map(f32::to_bits), expected);
     }
 
     #[test]

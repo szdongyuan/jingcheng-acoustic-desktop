@@ -1061,13 +1061,14 @@ impl ProjectedRun {
                     .as_ref()
                     .filter(|channels| channels.len() == usize::from(audio.channel_count))
                     .and_then(|channels| {
+                        let vibration = frozen.vibration_channels.as_deref()?;
                         channels.iter().copied()
-                            .find(|&channel| Some(channel) != vibration_view_channel_index)
-                            .or_else(|| channels.first().copied())
+                            .find(|channel| !vibration.contains(channel))
                     }),
                 "IMPORTED" => frozen.import_primary_acoustic_channel
                     .filter(|&channel| channel < audio.channel_count)
-                    .or(Some(0)),
+                    // Preserve the raw WAV fallback for historical imports only.
+                    .or_else(|| (!frozen.explicit_vibration_roles).then_some(0)),
                 _ => None,
             });
         let fault_label = match run.judgment.as_deref() {
@@ -1114,6 +1115,8 @@ struct FrozenFields {
     fault_types: Option<Vec<String>>,
     selected_channels: Option<Vec<u16>>,
     vibration_view_channel_index: Option<u16>,
+    vibration_channels: Option<Vec<u16>>,
+    explicit_vibration_roles: bool,
     import_primary_acoustic_channel: Option<u16>,
     manual_judgment_buttons_visible: Option<bool>,
 }
@@ -1126,6 +1129,7 @@ struct CompactConfig {
     fault_types: Option<Value>,
     selected_channels: Option<Value>,
     vibration_view_channel_index: Option<Value>,
+    vibration_channel_indices: Option<Value>,
     manual_judgment_buttons_visible: Option<Value>,
 }
 
@@ -1230,6 +1234,10 @@ impl<'de> Deserialize<'de> for CompactSnapshotSeed {
                             state.unknown_top_level = true;
                             state.root_config.vibration_view_channel_index = map.next_value::<Option<Value>>()?;
                         }
+                        "vibration_channel_indices" => {
+                            state.unknown_top_level = true;
+                            state.root_config.vibration_channel_indices = map.next_value::<Option<Value>>()?;
+                        }
                         "manual_judgment_buttons_visible" => {
                             state.unknown_top_level = true;
                             state.root_config.manual_judgment_buttons_visible = map.next_value::<Option<Value>>()?;
@@ -1289,7 +1297,7 @@ impl<'de> Deserialize<'de> for CompactChannelMapping {
 }
 
 impl CompactChannelMapping {
-    fn primary_acoustic_channel(&self, selected: &[u16], vibration: Option<u16>) -> Option<u16> {
+    fn primary_acoustic_channel(&self, selected: &[u16], vibration: &[u16]) -> Option<u16> {
         if self.schema.as_ref()?.as_str() != Some("audio-import-map/v2") {
             return None;
         }
@@ -1320,7 +1328,7 @@ impl CompactChannelMapping {
             }
         }
         selected.iter().copied()
-            .filter(|&channel| Some(channel) != vibration)
+            .filter(|channel| !vibration.contains(channel))
             .find_map(|channel| config_to_wav.get(&channel).copied())
             .or(chart_channel)
     }
@@ -1375,10 +1383,24 @@ fn frozen_fields(source: Option<&str>, config_id: i64) -> (FrozenFields, bool) {
         .and_then(parse_selected_channels);
     let vibration_view_channel_index = config.vibration_view_channel_index.as_ref()
         .and_then(parse_channel_index);
+    let vibration_channels = if let Some(explicit) = &config.vibration_channel_indices {
+        jingchen_backend::legacy_config::parse_config_channel_roles(&json!({
+            "vibration_channel_indices": explicit,
+            "vibration_view_channel_index": config.vibration_view_channel_index,
+        }))
+        .and_then(|roles| {
+            if let Some(selected) = &selected_channels {
+                jingchen_backend::legacy_config::validate_frozen_channel_roles(selected, &roles)?;
+            }
+            Ok(roles.vibration_channels)
+        }).ok()
+    } else {
+        Some(vibration_view_channel_index.into_iter().collect())
+    };
     let import_primary_acoustic_channel = parsed.channel_mapping.as_ref().and_then(|mapping| {
         mapping.primary_acoustic_channel(
             selected_channels.as_deref().unwrap_or_default(),
-            vibration_view_channel_index,
+            vibration_channels.as_deref()?,
         )
     });
     let visible_bool = config
@@ -1415,6 +1437,8 @@ fn frozen_fields(source: Option<&str>, config_id: i64) -> (FrozenFields, bool) {
         fault_types,
         selected_channels,
         vibration_view_channel_index,
+        vibration_channels,
+        explicit_vibration_roles: config.vibration_channel_indices.is_some(),
         import_primary_acoustic_channel,
         manual_judgment_buttons_visible: visible_bool,
     };
@@ -2023,6 +2047,8 @@ pub(crate) mod tests {
         let cases = [
             ("acoustic-first", json!({"config":frozen(&[1, 3], None)}), Some(2), None, Some(1)),
             ("vibration-first", json!({"config":frozen(&[3, 1], Some(3))}), Some(2), Some(3), Some(1)),
+            ("multi-vibration", json!({"config":{"selected_channels":[7,3,6,2,1,0],
+                "vibration_channel_indices":[7,3,2,1,0],"vibration_view_channel_index":3}}), Some(6), Some(3), Some(6)),
             ("legacy-root", frozen(&[3, 1], Some(3)), Some(2), Some(3), Some(1)),
             ("invalid-vibration", json!({"config":frozen(&[3, 1], Some(65536))}), Some(2), None, Some(3)),
             ("mono", json!({"config":frozen(&[0], None)}), Some(1), None, None),
@@ -2050,6 +2076,36 @@ pub(crate) mod tests {
                 assert_eq!(entry.get("default_playback_channel"), Some(&json!(expected)), "{id}");
             }
         }
+    }
+
+    #[test]
+    fn task4_import_playback_skips_all_vibration_and_uses_frozen_acoustic_order() {
+        let mut snapshot = json!({"config":{"selected_channels":[7,3,6,2,1,0],
+            "vibration_view_channel_index":3,"vibration_channel_indices":[7,3]},
+            "channel_mapping":{"schema":"audio-import-map/v2","source_channel_count":8,"assignments":[
+                {"wav_channel_index":1,"mode":"config","channel_index":7},
+                {"wav_channel_index":0,"mode":"config","channel_index":3},
+                {"wav_channel_index":5,"mode":"config","channel_index":6},
+                {"wav_channel_index":2,"mode":"config","channel_index":0},
+                {"wav_channel_index":4,"mode":"chart","channel_index":null}
+            ]}});
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("run_v2.db");
+        let conn = run_fixture(&path);
+        record(&conn, "imported", 7, "2026-11-22T00:00:01.000000Z", &snapshot);
+        conn.execute_batch("UPDATE run SET ingress_kind='IMPORTED';
+            INSERT INTO audio VALUES('audio-import','imported','IMPORTED_AUDIO','WAV_PCM',48000,8,
+            48000,1000,'2026-11-22T00:00:02.000000Z','fixture.wav');").unwrap();
+        let playback = || archive_with_cancellation(&path, &json!({}), || false).unwrap()["entries"][0]["default_playback_channel"].clone();
+        assert_eq!(playback(), json!(5));
+        let assignments = snapshot["channel_mapping"]["assignments"].as_array_mut().unwrap();
+        let chart = assignments.pop().unwrap();
+        assignments.truncate(2);
+        conn.execute("UPDATE run SET config_snapshot_json=?1", [snapshot.to_string()]).unwrap();
+        assert_eq!(playback(), Value::Null);
+        snapshot["channel_mapping"]["assignments"].as_array_mut().unwrap().push(chart);
+        conn.execute("UPDATE run SET config_snapshot_json=?1", [snapshot.to_string()]).unwrap();
+        assert_eq!(playback(), json!(4));
     }
 
     #[test]

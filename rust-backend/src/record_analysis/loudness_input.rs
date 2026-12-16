@@ -21,12 +21,12 @@ const PLOT_POINTS: usize = 512;
 const BLOCK_FRAMES: u64 = 512;
 const MIN_SOURCE_RATE: u64 = 1_000;
 const MAX_SOURCE_RATE: u64 = 384_000;
-// Match the existing one-hour recording limit for both selected lanes. A
-// mono decoder still reads every source column's bytes, so allow two full
-// passes over the largest supported two-channel, float32 native recording.
+// Each mono pass reads all source columns. Both budgets cover six one-hour
+// lanes, with up to six native or eight imported float32 source columns.
 const MAX_PREFIX_SECONDS: u64 = 3_600;
-const MAX_SCAN_FRAMES: u64 = 2 * MAX_PREFIX_SECONDS * RATE;
-const MAX_SCAN_BYTES: u64 = 2 * MAX_PREFIX_SECONDS * MAX_SOURCE_RATE * 2 * 4;
+const MAX_SCAN_FRAMES: u64 = 6 * MAX_PREFIX_SECONDS * RATE;
+const MAX_SCAN_BYTES: u64 = 6 * MAX_PREFIX_SECONDS * MAX_SOURCE_RATE * 6 * 4;
+const MAX_IMPORT_SCAN_BYTES: u64 = 6 * MAX_PREFIX_SECONDS * MAX_SOURCE_RATE * 8 * 4;
 const CAPACITY_REASON: &str = "响度所需的 WAV 前缀超过单通道 1 小时或本次扫描容量";
 const UNSUPPORTED_RATE: &str = "当前 WAV 采样率无法计算响度";
 const CAPACITY: AnalysisError = AnalysisError::Unavailable(CAPACITY_REASON);
@@ -115,6 +115,13 @@ impl ScanBudget {
         Self {
             frames: MAX_SCAN_FRAMES,
             bytes: MAX_SCAN_BYTES,
+        }
+    }
+
+    pub(super) fn for_import() -> Self {
+        Self {
+            frames: MAX_SCAN_FRAMES,
+            bytes: MAX_IMPORT_SCAN_BYTES,
         }
     }
 
@@ -608,14 +615,15 @@ mod tests {
     }
 
     #[test]
-    fn two_lane_native_prefix_budget_covers_a_late_window_up_to_one_hour() {
+    fn task4_six_lane_native_prefix_budget_covers_a_late_window_up_to_one_hour() {
         for sample_rate in [44_100, 48_000, 384_000] {
             for seconds in [62, 3_600] {
                 let end = u64::from(sample_rate) * seconds;
-                let file = wav_info(sample_rate, 2, end, Container::Rf64);
+                let file = wav_info(sample_rate, 6, end, Container::Rf64);
                 let mut budget = ScanBudget::new();
-                budget.reserve(file, end).unwrap();
-                budget.reserve(file, end).unwrap();
+                for _ in 0..6 {
+                    budget.reserve(file, end).unwrap();
+                }
                 if seconds == 3_600 {
                     assert!(matches!(
                         budget.reserve(file, 1),
@@ -624,6 +632,33 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn review_round1_import_budget_allows_six_full_lanes_from_eight_float_columns() {
+        let rate = 384_000;
+        let frames = u64::from(rate) * 3_600;
+        let info = wav_info(rate, 8, frames, Container::Rf64);
+        let context = ChannelContext {
+            index: 0,
+            sample_rate: rate,
+            role: ChannelRole::Sound,
+            settings: None,
+            sensitivity: Some(1.0),
+            warn_missing_calibration: false,
+            plot_reduction: 1,
+        };
+        let mut imported = ScanBudget::for_import();
+        for lane in 0..6 {
+            let plan = imported.prepare_slice(info, &context, 0..frames, &SegmentSelection::Legacy, &|| false);
+            assert!(matches!(plan, Ok(Some(_))), "full-hour import lane {lane} exceeded the budget");
+        }
+        assert!(matches!(imported.reserve(info, 1), Err(AnalysisError::Unavailable(CAPACITY_REASON))));
+        let mut native = ScanBudget::new();
+        for _ in 0..4 {
+            native.reserve(info, frames).unwrap();
+        }
+        assert!(matches!(native.reserve(info, frames), Err(AnalysisError::Unavailable(CAPACITY_REASON))));
     }
 
     #[test]

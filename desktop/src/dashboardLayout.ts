@@ -17,9 +17,13 @@ export const dashboardPanelTitles = {
 export const dashboardChannelTitles = {
   none: '无',
   primary_acoustic: '主声学通道',
-  selected_1: '第一选中通道',
-  selected_2: '第二选中通道',
-  vibration: '振动通道',
+  selected_1: '第 1 选中通道',
+  selected_2: '第 2 选中通道',
+  selected_3: '第 3 选中通道',
+  selected_4: '第 4 选中通道',
+  selected_5: '第 5 选中通道',
+  selected_6: '第 6 选中通道',
+  vibration: '主振动通道',
 } as const;
 
 export type DashboardPanelType = keyof typeof dashboardPanelTitles;
@@ -29,7 +33,9 @@ export type DashboardPanel = {
   row: number; column: number; row_span: number; column_span: number;
 };
 export type DashboardLayout = { version: 1 | 2; columns: number; rows: number; panels: DashboardPanel[] };
-export type DashboardPhysicalChannel = { source_channel: number; kind: 'acoustic' | 'vibration' };
+export type DashboardPhysicalChannel = {
+  source_channel: number; kind: 'acoustic' | 'vibration'; primary_vibration?: boolean; chart_channel?: number | null;
+};
 export type DashboardPresentation = { layout: DashboardLayout; channels?: readonly DashboardPhysicalChannel[] };
 
 export const dashboardMaxRows = 64;
@@ -61,9 +67,16 @@ export const defaultDevelopDashboardLayout: DashboardLayout = {
   ],
 };
 
+const selectedSlots = ['selected_1', 'selected_2', 'selected_3', 'selected_4', 'selected_5', 'selected_6'] as const;
+export const maxSelectedChannels = selectedSlots.length;
+
+export function selectedSlotIndex(channel: DashboardChannel): number {
+  return selectedSlots.findIndex(slot => slot === channel);
+}
+
 export function dashboardChannelsFor(type: DashboardPanelType): readonly DashboardChannel[] {
   if (type === 'result_summary') return ['none'];
-  return [type.startsWith('vibration_') ? 'vibration' : 'primary_acoustic', 'selected_1', 'selected_2'];
+  return [type.startsWith('vibration_') ? 'vibration' : 'primary_acoustic', ...selectedSlots];
 }
 
 function integer(value: unknown, min: number, max: number): value is number {
@@ -93,8 +106,7 @@ export function parseDashboardLayout(value: unknown, selectedCount?: number): Da
     const { id, type, channel, row, column, row_span, column_span } = panel;
     if (typeof id !== 'string' || !id.trim() || ids.has(id) || !panelType(type) || !panelChannel(channel)
       || !dashboardChannelsFor(type).includes(channel)
-      || (channel === 'selected_1' && selectedCount !== undefined && selectedCount < 1)
-      || (channel === 'selected_2' && selectedCount !== undefined && selectedCount < 2)
+      || (selectedCount !== undefined && selectedSlotIndex(channel) >= selectedCount)
       || !integer(row, 0, rows - 1) || !integer(column, 0, columns - 1)
       || !integer(row_span, 1, rows - row) || !integer(column_span, 1, columns - column)) return null;
     for (let r = row; r < row + row_span; r++) {
@@ -164,8 +176,7 @@ export function parseDevelopDashboardLayout(value: unknown, selectedCount?: numb
     const column_span = smallInteger(panel.column_span, 1, columns);
     if (typeof id !== 'string' || id.length > dashboardMaxBytes || !id.replace(pythonTrim, '') || ids.has(id)
       || !panelType(type) || type === 'result_summary' || !panelChannel(channel) || !dashboardChannelsFor(type).includes(channel)
-      || (channel === 'selected_1' && selectedCount !== undefined && selectedCount < 1)
-      || (channel === 'selected_2' && selectedCount !== undefined && selectedCount < 2)
+      || (selectedCount !== undefined && selectedSlotIndex(channel) >= selectedCount)
       || row === null || column === null || row_span === null || column_span === null
       || row + row_span > rows || column + column_span > columns) return null;
     for (let r = row; r < row + row_span; r++) {
@@ -186,12 +197,20 @@ function physicalChannels(value: unknown): DashboardPhysicalChannel[] {
   if (!Array.isArray(value) || value.length > 1024) return [];
   const channels: DashboardPhysicalChannel[] = [];
   const ids = new Set<number>();
+  const mapped = new Set<number>();
+  let hasPrimary = false;
   for (const item of value) {
     const channel = dictionary(item);
-    if (!channel || !integer(channel.source_channel, 0, 65_535) || ids.has(channel.source_channel)
-      || (channel.kind !== 'acoustic' && channel.kind !== 'vibration')) return [];
-    ids.add(channel.source_channel);
-    channels.push({ source_channel: channel.source_channel, kind: channel.kind });
+    if (!channel) return [];
+    const { source_channel, kind, primary_vibration, chart_channel } = channel;
+    if (!integer(source_channel, 0, 65_535) || ids.has(source_channel) || (kind !== 'acoustic' && kind !== 'vibration')
+      || (primary_vibration !== undefined && (typeof primary_vibration !== 'boolean' || (primary_vibration && (kind !== 'vibration' || hasPrimary))))
+      || (chart_channel != null && (!integer(chart_channel, 0, 65_535) || mapped.has(chart_channel)))) return [];
+    ids.add(source_channel);
+    if (chart_channel != null) mapped.add(chart_channel);
+    if (primary_vibration) hasPrimary = true;
+    channels.push({ source_channel, kind,
+      ...(primary_vibration !== undefined && { primary_vibration }), ...(chart_channel !== undefined && { chart_channel }) });
   }
   return channels;
 }
@@ -224,10 +243,17 @@ function sameLayout(layout: DashboardLayout, standard: DashboardLayout) {
     });
 }
 
+export function resolveDashboardLane(panel: DashboardPanel, channels: readonly DashboardPhysicalChannel[]): DashboardPhysicalChannel | undefined {
+  const slot = selectedSlotIndex(panel.channel);
+  const lane = slot >= 0 ? channels[slot]
+    : panel.channel === 'primary_acoustic' ? channels.find(channel => channel.kind === 'acoustic' && channel.chart_channel !== null)
+    : panel.channel === 'vibration' ? channels.find(channel => channel.primary_vibration)
+      ?? channels.find(channel => channel.kind === 'vibration' && channel.primary_vibration === undefined) : undefined;
+  if (!lane || lane.chart_channel === null || (panel.type.startsWith('vibration_') && lane.kind !== 'vibration')) return undefined;
+  return lane;
+}
+
 export function resolveDashboardChannel(panel: DashboardPanel, channels: readonly DashboardPhysicalChannel[]): number | undefined {
-  const lane = panel.channel === 'selected_1' ? channels[0] : panel.channel === 'selected_2' ? channels[1]
-    : panel.channel === 'primary_acoustic' ? channels.find(channel => channel.kind === 'acoustic')
-    : panel.channel === 'vibration' ? channels.find(channel => channel.kind === 'vibration') : undefined;
-  if (!lane || (panel.type.startsWith('vibration_') && lane.kind !== 'vibration')) return undefined;
-  return lane.source_channel;
+  const lane = resolveDashboardLane(panel, channels);
+  return lane?.chart_channel ?? lane?.source_channel;
 }

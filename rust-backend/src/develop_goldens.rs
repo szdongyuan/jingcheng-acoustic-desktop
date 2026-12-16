@@ -679,7 +679,7 @@ fn requests<'a>(
     let rows = config["channels"]
         .as_array()
         .ok_or_else(|| unavailable("冻结通道配置无效"))?;
-    let vibration = config["vibration_view_channel_index"].as_u64();
+    let roles = crate::legacy_config::parse_config_channel_roles(config).map_err(unavailable)?;
     let mut output = Vec::new();
     for &index in source_channels {
         let mut matching = rows
@@ -708,7 +708,7 @@ fn requests<'a>(
             let mode = record_analysis::develop_golden_mode(channel.get(mode_key));
             let active = mode != GoldenMode::Off;
             requested |= active || channel[overlay_key].as_bool() == Some(true);
-            if active && vibration != Some(u64::from(index)) {
+            if active && !roles.vibration_channels.contains(&index) {
                 required |= !parse_json_tables(channel.get(limits_key))
                     .map_err(|_| unavailable("黄金样本频带限值无效"))?
                     .is_empty();
@@ -787,11 +787,12 @@ fn scope<'a>(
     };
     let requests = requests(config, source_channels, true)?;
     let channels = golden_channel_rows(&requests);
-    let value = json!({"schema":"develop-golden-scope/v1","sample_rate":sample_rate,
+    let mut value = json!({"schema":"develop-golden-scope/v1","sample_rate":sample_rate,
         "window_frames":window_frames,"source_channels":source_channels,
         "selected_channels":config.get("selected_channels"),
         "analysis_duration":config.get("analysis_duration"),"input_device_samplerate":config.get("input_device_samplerate"),
         "vibration_view_channel_index":config.get("vibration_view_channel_index"),"channels":channels});
+    bind_vibration_roles(&mut value, config);
     let bytes = serde_json::to_vec(&value).map_err(|_| unavailable("黄金样本配置无法编码"))?;
     if bytes.len() > MAX_SCOPE_BYTES {
         return Err(unavailable("黄金样本配置超出容量"));
@@ -816,10 +817,11 @@ fn import_scope(
         return Err(unavailable("黄金样本配置采样率无效"));
     }
     let channels = golden_channel_rows(requests);
-    let value = json!({"schema":"develop-import-golden-scope/v1","configured_sample_rate":configured_sample_rate,
+    let mut value = json!({"schema":"develop-import-golden-scope/v1","configured_sample_rate":configured_sample_rate,
         "mapped_channels":mapped_channels,"selected_channels":config.get("selected_channels"),
         "analysis_duration":config.get("analysis_duration"),"input_device_samplerate":config.get("input_device_samplerate"),
         "vibration_view_channel_index":config.get("vibration_view_channel_index"),"channels":channels});
+    bind_vibration_roles(&mut value, config);
     let bytes = serde_json::to_vec(&value).map_err(|_| unavailable("黄金样本配置无法编码"))?;
     if bytes.len() > MAX_SCOPE_BYTES {
         return Err(unavailable("黄金样本配置超出容量"));
@@ -828,6 +830,14 @@ fn import_scope(
     hash.update(b"jingchen/develop-import-golden-scope/v1\0");
     hash.update(bytes);
     Ok(hash.finalize().into())
+}
+
+fn bind_vibration_roles(scope: &mut Value, config: &Value) {
+    use crate::legacy_config::VIBRATION_CHANNEL_INDICES_COLUMN;
+    // Omitting an absent key keeps the original v1 serialized scope intact.
+    if let Some(vibration) = config.get(VIBRATION_CHANNEL_INDICES_COLUMN) {
+        scope[VIBRATION_CHANNEL_INDICES_COLUMN] = vibration.clone();
+    }
 }
 
 fn open_reference(
@@ -1026,6 +1036,47 @@ mod tests {
                 "fft_golden_mode":"delta","fft_show_golden_overlay":false,
                 "fft_band_limits":[{"kind":"upper","points":[{"freq":100.0,"limit":3.0},{"freq":1000.0,"limit":3.0}]}],
                 "oct_golden_mode":"off","oct_show_golden_overlay":false,"oct_band_limits":[]}]})
+    }
+
+    #[test]
+    fn task4_golden_v1_digests_do_not_change_for_historical_config() {
+        let legacy = json!({"selected_channels":[7,3],"channels":[{"channel_index":7},{"channel_index":3}],
+            "analysis_duration":0.001,"input_device_samplerate":8000,"vibration_view_channel_index":3});
+        let hex = |digest: [u8; 32]| digest.iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+        assert_eq!(hex(scope(&legacy, &[7,3], 8000, 8, None).unwrap().0),
+            "bb6f45e936733271fb63a78c1d3d3bb143c9ca54be513904b484d1e7be343190");
+        let imported = requests(&legacy, &[3], false).unwrap();
+        assert_eq!(hex(import_scope(&legacy, &[3], 8000, &imported).unwrap()),
+            "cd9dadb0a356edaeae92cfc23d9df209c4c4744de405f75bbed3948b0c9621eb");
+        let mut explicit = legacy.clone();
+        explicit["vibration_channel_indices"] = json!([3]);
+        assert_ne!(scope(&legacy, &[7,3], 8000, 8, None).unwrap().0, scope(&explicit, &[7,3], 8000, 8, None).unwrap().0);
+        assert_ne!(import_scope(&legacy, &[3], 8000, &imported).unwrap(), import_scope(&explicit, &[3], 8000, &imported).unwrap());
+    }
+
+    #[test]
+    fn task4_golden_scope_binds_vibration_set_and_requires_only_acoustic_references() {
+        let order = [7,3,6,2,1,0];
+        let mut cfg = config(Path::new("REFERENCE.WAV"));
+        let channel = cfg["channels"][0].clone();
+        cfg["channels"] = json!(order.map(|id| {
+            let mut row = channel.clone();
+            row["channel_index"] = json!(id);
+            row
+        }));
+        cfg["selected_channels"] = json!(order);
+        cfg["vibration_channel_indices"] = json!([2,3]);
+        cfg["vibration_view_channel_index"] = json!(3);
+        let (hash, rows) = scope(&cfg, &order, 8000, 8, None).unwrap();
+        assert_eq!(rows.iter().filter(|row| row.required).map(|row| row.index).collect::<Vec<_>>(), [7,6,1,0]);
+        let imported = requests(&cfg, &[7,3], false).unwrap();
+        let import_hash = import_scope(&cfg, &[7,3], 8000, &imported).unwrap();
+        cfg["vibration_channel_indices"] = json!([6,3]);
+        assert_ne!(hash, scope(&cfg, &order, 8000, 8, None).unwrap().0);
+        // Even when changing a vibration lane outside the imported mapping.
+        assert_ne!(import_hash, import_scope(&cfg, &[7,3], 8000, &requests(&cfg, &[7,3], false).unwrap()).unwrap());
+        cfg["vibration_channel_indices"] = json!("bad");
+        assert!(requests(&cfg, &order, true).is_err());
     }
 
     #[test]

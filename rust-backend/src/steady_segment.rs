@@ -497,13 +497,47 @@ impl FrameFeatureExtractor {
         let smoothed = centered_average(&self.features, |f| f.mid_db);
         let mut sorted = smoothed.clone();
         sorted.sort_unstable_by(f64::total_cmp);
-        let floor = percentile(&sorted, 0.05);
+        let p1_floor = percentile(&sorted, 0.01);
+        // Require 15 low-energy hops to establish contrast, not to gate short pauses.
+        let contrast_floor = if sorted.len() > 20 {
+            p1_floor.max(sorted[14])
+        } else {
+            p1_floor
+        };
         let reference = percentile(&sorted, 0.70);
-        if reference - floor < 6.0 {
+        if reference - contrast_floor < 6.0 {
             return Err(SteadySegmentError::InsufficientContrast);
         }
-        let threshold = (floor + 4.0).max(reference - 8.0);
-        let mut active: Vec<_> = smoothed.iter().map(|level| *level > threshold).collect();
+        let p1_contrast = reference - p1_floor;
+        let global_floor_gate =
+            (p1_floor + 4.0).max((p1_floor + 0.35 * p1_contrast).min(reference - 15.0));
+
+        const SIDE: usize = 80;
+        const EDGE_MIN: usize = 25;
+        let n = smoothed.len();
+        let mut scratch = sorted;
+        let mut local_p70 = |window: &[f64]| {
+            scratch.clear();
+            scratch.extend_from_slice(window);
+            scratch.sort_unstable_by(f64::total_cmp);
+            percentile(&scratch, 0.70)
+        };
+        let mut active: Vec<_> = smoothed
+            .iter()
+            .enumerate()
+            .map(|(i, &level)| {
+                let left = &smoothed[i.saturating_sub(SIDE)..=i];
+                let right = &smoothed[i..(i + SIDE + 1).min(n)];
+                // The quieter side protects quiet phases next to louder ones.
+                let local_ref = match (i >= EDGE_MIN, n - 1 - i >= EDGE_MIN) {
+                    (true, true) => local_p70(left).min(local_p70(right)),
+                    (true, false) => local_p70(left),
+                    (false, true) => local_p70(right),
+                    (false, false) => reference,
+                };
+                level > global_floor_gate && level > local_ref - 8.0
+            })
+            .collect();
         let mut start = 0;
         while start < active.len() {
             let end = start
@@ -511,7 +545,7 @@ impl FrameFeatureExtractor {
                     .iter()
                     .take_while(|&&state| state == active[start])
                     .count();
-            if !active[start] && start > 0 && end < active.len() && end - start < 5 {
+            if !active[start] && start > 0 && end < active.len() && end - start < 3 {
                 active[start..end].fill(true);
             }
             start = end;
@@ -521,7 +555,17 @@ impl FrameFeatureExtractor {
         for (end, state) in active.into_iter().chain([false]).enumerate() {
             if !state {
                 if end - start >= 50 {
-                    segments.push(start..end);
+                    let seg_ref = local_p70(&smoothed[start..end]);
+                    let (mut rs, mut re) = (start, end);
+                    while rs < re && smoothed[rs] <= seg_ref - 8.0 {
+                        rs += 1;
+                    }
+                    while re > rs && smoothed[re - 1] <= seg_ref - 8.0 {
+                        re -= 1;
+                    }
+                    if re - rs >= 50 {
+                        segments.push(rs..re);
+                    }
                 }
                 start = end + 1;
             }
@@ -780,6 +824,211 @@ mod tests {
                 amplitude * (std::f64::consts::TAU * 1500.0 * time).sin()
             })
             .collect()
+    }
+
+    const BENCH_RATE: u32 = 8_000;
+
+    fn bench_signal(duration_sec: f64, ranges: &[(f64, f64, f64)], noise_gain: f64) -> Vec<f64> {
+        let rate = f64::from(BENCH_RATE);
+        let mut state = 0xa207_6e39_u32;
+        (0..(duration_sec * rate).round() as usize)
+            .map(|index| {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let noise = 2.0 * f64::from(state) / f64::from(u32::MAX) - 1.0;
+                let time = index as f64 / rate;
+                let gain = ranges
+                    .iter()
+                    .find(|&&(start, end, _)| (start..end).contains(&time))
+                    .map_or(0.0, |&(_, _, gain)| gain);
+                gain * [0.0, 1.0, 0.0, -1.0][index % 4] + noise_gain * noise
+            })
+            .collect()
+    }
+
+    fn assert_four_bench_segments(
+        samples: &[f64],
+        config: &SteadySegmentConfig,
+        onsets: [f64; 2],
+    ) -> SteadySegmentDetection {
+        let detected = detect_in_samples(samples, BENCH_RATE, config).unwrap();
+        assert_eq!(detected.detected_segment_count, 4, "{detected:?}");
+        for (window, onset) in [&detected.segment3, &detected.segment4]
+            .into_iter()
+            .zip(onsets)
+        {
+            let detected_onset = window.start_sec - window.offset_from_onset_sec;
+            // The detector timestamps the start of the FFT frame, not its center.
+            assert!(
+                (onset - 0.06..=onset + 0.02).contains(&detected_onset),
+                "expected onset near {onset}s, got {detected_onset}s: {window:?}"
+            );
+        }
+        detected
+    }
+
+    fn assert_windows_inside_phases(
+        detected: &SteadySegmentDetection,
+        phases: [std::ops::RangeInclusive<f64>; 2],
+    ) {
+        for (window, phase) in [&detected.segment3, &detected.segment4]
+            .into_iter()
+            .zip(phases)
+        {
+            assert!(
+                phase.contains(&window.start_sec) && phase.contains(&window.end_sec),
+                "expected window inside {phase:?}, got {window:?}"
+            );
+        }
+    }
+
+    fn short_uneven_pause_signal(first_gain: f64, noise_gain: f64) -> Vec<f64> {
+        // All three pauses last 0.12 s. The last drops only about 13 dB
+        // rather than the roughly 22 dB from full gain to noise only.
+        bench_signal(
+            8.85,
+            &[
+                (0.0, 2.03, first_gain),
+                (2.15, 4.17, 0.5),
+                (4.29, 6.50, 0.5),
+                (6.50, 6.62, 0.105),
+                (6.62, 8.85, 0.5),
+            ],
+            noise_gain,
+        )
+    }
+
+    #[test]
+    fn steady_segment_finds_four_phases_with_short_uneven_pauses() {
+        let samples = short_uneven_pause_signal(0.5, 0.06);
+        assert_four_bench_segments(&samples, &SteadySegmentConfig::default(), [4.29, 6.62]);
+    }
+
+    #[test]
+    fn steady_segment_retains_quiet_first_phase_with_short_uneven_pauses() {
+        // Phase 1 is 14.4 dB quieter in the same short-pause geometry. The
+        // slightly higher noise makes the supported floor too high for gating.
+        let samples = short_uneven_pause_signal(0.095, 0.068);
+        let config = SteadySegmentConfig::default();
+        let detected = assert_four_bench_segments(&samples, &config, [4.29, 6.62]);
+        assert_windows_inside_phases(&detected, [4.29..=6.50, 6.62..=8.85]);
+    }
+
+    #[test]
+    fn steady_segment_retains_quiet_first_phase() {
+        // Phase 1 is about 14.4 dB quieter and only just above the minimum
+        // run length, so the detector cannot substantially clip it and get four.
+        let samples = bench_signal(
+            7.60,
+            &[
+                (0.40, 0.95, 0.095),
+                (1.10, 3.10, 0.5),
+                (3.25, 5.25, 0.5),
+                (5.40, 7.60, 0.5),
+            ],
+            0.02,
+        );
+        assert_four_bench_segments(&samples, &SteadySegmentConfig::default(), [3.25, 5.40]);
+    }
+
+    fn elevated_lead_in_with_shallow_pause() -> Vec<f64> {
+        // The lead-in is louder than the noise-only pauses. The final pause
+        // is only about 12 dB below its neighbors and 5 dB below the global
+        // reference, so it needs the local baseline to split the loud phases.
+        bench_signal(
+            9.7,
+            &[
+                (0.0, 1.10, 0.034),
+                (1.10, 3.60, 0.28),
+                (3.80, 6.30, 0.28),
+                (6.50, 7.65, 0.6),
+                (7.65, 8.45, 0.15),
+                (8.45, 9.70, 0.6),
+            ],
+            0.036,
+        )
+    }
+
+    #[test]
+    fn steady_segment_rejects_elevated_leading_silence_and_splits_long_shallow_pause() {
+        let samples = elevated_lead_in_with_shallow_pause();
+        let config = SteadySegmentConfig {
+            duration_sec: 0.6,
+            ..SteadySegmentConfig::default()
+        };
+        let detected = detect_in_samples(&samples, BENCH_RATE, &config).unwrap();
+        assert_eq!(detected.detected_segment_count, 4, "{detected:?}");
+        // At the default offsets, both windows must lie entirely within
+        // their respective loud phases.
+        assert_windows_inside_phases(&detected, [6.50..=7.65, 8.45..=9.70]);
+    }
+
+    #[test]
+    fn steady_segment_zero_offset_starts_near_phase_four_onset() {
+        let samples = elevated_lead_in_with_shallow_pause();
+        let config = SteadySegmentConfig {
+            duration_sec: 0.2,
+            start_offset_min_sec: 0.0,
+            start_offset_max_sec: 0.0,
+            ..SteadySegmentConfig::default()
+        };
+        let detected = detect_in_samples(&samples, BENCH_RATE, &config).unwrap();
+        assert_eq!(detected.detected_segment_count, 4);
+        // A frame timestamp is its FFT window start, not the physical edge.
+        assert!(
+            (8.45 - 0.05..=8.45 + 0.05).contains(&detected.segment4.start_sec),
+            "expected a start within 50 ms of Phase 4's onset, got {:?}",
+            detected.segment4
+        );
+    }
+
+    #[test]
+    fn steady_segment_bridges_glitch_but_preserves_narrow_pause() {
+        // FFT framing and smoothing leave a two-hop glitch inside phase 1
+        // and a three-hop pause between phases 3 and 4.
+        let samples = bench_signal(
+            8.2,
+            &[
+                (0.0, 1.0, 0.5),
+                (1.0, 1.06, 0.15),
+                (1.06, 2.0, 0.5),
+                (2.25, 4.0, 0.5),
+                (4.25, 6.0, 0.5),
+                (6.0, 6.07, 0.15),
+                (6.07, 8.2, 0.5),
+            ],
+            0.04,
+        );
+        assert_four_bench_segments(&samples, &SteadySegmentConfig::default(), [4.25, 6.07]);
+    }
+
+    fn assert_flat_tone_with_one_zero_frame_has_insufficient_contrast(duration_sec: f64) {
+        let mut samples = bench_signal(duration_sec, &[(0.0, duration_sec, 0.5)], 0.0);
+        // Zero exactly one full 512-sample FFT window on a hop boundary.
+        let midpoint = samples.len() / 2;
+        samples[midpoint..midpoint + 512].fill(0.0);
+        assert_eq!(
+            detect_in_samples(&samples, BENCH_RATE, &SteadySegmentConfig::default()),
+            Err(SteadySegmentError::InsufficientContrast)
+        );
+    }
+
+    #[test]
+    fn steady_segment_rejects_five_second_flat_tone_with_one_zero_frame() {
+        assert_flat_tone_with_one_zero_frame_has_insufficient_contrast(5.0);
+    }
+
+    #[test]
+    fn steady_segment_rejects_flat_tone_with_one_zero_frame() {
+        assert_flat_tone_with_one_zero_frame_has_insufficient_contrast(10.0);
+    }
+
+    #[test]
+    fn steady_segment_rejects_stationary_noise_without_contrast() {
+        let samples = bench_signal(8.85, &[], 0.15);
+        assert_eq!(
+            detect_in_samples(&samples, BENCH_RATE, &SteadySegmentConfig::default()),
+            Err(SteadySegmentError::InsufficientContrast)
+        );
     }
 
     #[test]

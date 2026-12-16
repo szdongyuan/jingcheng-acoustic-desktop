@@ -273,6 +273,347 @@ test('develop v2 presentation preserves custom panels and an intentionally empty
   } finally { savedV1.window.close(); }
 });
 
+const sixSlots = { columns: 3, rows: 3, panels: [
+  panel('summary', 'result_summary', 'none', 0, 0), panel('acoustic', 'stft', 'primary_acoustic', 0, 1),
+  panel('primary-vib', 'vibration_stft', 'vibration', 0, 2),
+  ...Array.from({ length: 6 }, (_, i) => panel(`slot-${i + 1}`, i === 2 || i === 3 ? 'vibration_stft' : 'stft',
+    `selected_${i + 1}`, 1 + Math.floor(i / 3), i % 3)),
+] };
+const sixPhysical = [0, 1, 2, 3, 6, 7].map((source_channel, i) => ({ source_channel,
+  kind: i === 2 || i === 3 ? 'vibration' : 'acoustic', primary_vibration: i === 3,
+  chart_channel: [null, 7, 0, null, 2, 5][i],
+}));
+
+test('v1 and v2 validate all six slot bindings and retain explicit physical/WAV metadata', () => {
+  for (const version of [1, 2]) {
+    const wire = { ...sixSlots, version, panels: sixSlots.panels.filter(p => version === 1 || p.type !== 'result_summary') };
+    const parse = version === 1 ? layout.parseDashboardLayout : layout.parseDevelopDashboardLayout;
+    assert.deepEqual(parse(wire, 6), wire);
+    assert.equal(parse(wire, 5), null);
+    assert.equal(parse(wire, 4), null);
+    assert.equal(parse({ ...wire, panels: wire.panels.map(p => p.id === 'slot-6' ? { ...p, channel: 'selected_7' } : p) }, 7), null);
+  }
+  const presentation = layout.parseDashboardPresentation({ dashboard_layout: { ...sixSlots, version: 1 }, dashboard_channels: sixPhysical });
+  assert.deepEqual(presentation.channels, sixPhysical);
+  const keys = channels => presentation.layout.panels.map(p => layout.resolveDashboardChannel(p, channels));
+  assert.deepEqual(keys(sixPhysical), [undefined, 7, undefined, undefined, 7, 0, undefined, 2, 5]);
+  const mapped = sixPhysical.map(lane => lane.primary_vibration ? { ...lane, chart_channel: 4 } : lane);
+  assert.equal(keys(mapped)[2], 4, 'use the non-first designated primary');
+  assert.equal(keys(mapped.map(({ primary_vibration, ...lane }) => lane))[2], 0, 'legacy payload uses first vibration lane');
+  assert.equal(keys(mapped.map(lane => ({ ...lane, primary_vibration: false })))[2], undefined, 'an explicit no-primary payload stays blank');
+  const twoPrimaries = mapped.map(lane => ({ ...lane, primary_vibration: lane.kind === 'vibration' }));
+  assert.deepEqual(layout.parseDashboardPresentation({ dashboard_layout: presentation.layout, dashboard_channels: twoPrimaries }).channels, []);
+  for (const bad of [{ chart_channel: -1 }, { primary_vibration: 'true' }, { chart_channel: 1.5 }]) {
+    assert.deepEqual(layout.parseDashboardPresentation({ dashboard_layout: presentation.layout,
+      dashboard_channels: [{ ...sixPhysical[0], ...bad }] }).channels, []);
+  }
+});
+
+test('legacy import review honors frozen slots, WAV chart indices, and chart-only acoustic fallback', async () => {
+  const { readImportedResult } = await server.ssrLoadModule('/src/importedAudioData.ts');
+  const dashboard_layout = { ...sixSlots, version: 1 };
+  const expectCharts = (metadata, assignments, expected) => {
+    const source = { sampleRate: 8000, frames: '8000', selectedChannels: sixPhysical.map(lane => lane.source_channel) };
+    const channels = assignments.map(assignment => ({ ...(assignment.config_channel === 2 ? vibration : sound), source_channel: assignment.wav_channel }));
+    const reply = readImportedResult({ ...payload(dashboard_layout), channels, ai_run: false, assignments, warnings: [], dashboard_channels: metadata },
+      { source, assignments });
+    assert.deepEqual(reply.analysis.dashboard.channels, metadata);
+    const dom = render(reply.analysis, { imported: { key: 'import', assignments, warnings: [], clip: { canPlay: false, canStop: false }, overview: new Map(), retry() {} } });
+    try {
+      const cards = [...dom.window.document.querySelectorAll('[data-dashboard-panel]')];
+      assert.deepEqual(cards.slice(1).map(card => card.querySelector('.dashboard-lane')?.textContent), expected);
+      assert.deepEqual(cards.slice(1).map(card => !!card.querySelector('canvas')), expected.map(Boolean));
+    } finally { dom.window.close(); }
+  };
+  expectCharts(sixPhysical, [0, 2, 5, 7].map((wav_channel, i) => ({ wav_channel, kind: 'config', config_channel: [2, 6, 7, 1][i] })),
+    ['CH2 / WAV 8', undefined, undefined, 'CH2 / WAV 8', 'CH3 / WAV 1', undefined, 'CH7 / WAV 3', 'CH8 / WAV 6']);
+  expectCharts(sixPhysical.map(lane => ({ ...lane, chart_channel: null })), [{ wav_channel: 4, kind: 'chart' }],
+    ['仅图表 / WAV 5', undefined, undefined, undefined, undefined, undefined, undefined, undefined]);
+});
+
+test('recorded review opens six frozen physical lanes in saved WAV order', async () => {
+  const { readRecordedReviewDraft } = await server.ssrLoadModule('/src/importedAudioData.ts');
+  const selected = [7, 3, 6, 2, 1, 0];
+  const descriptor = { config_id: '7', config_name: 'frozen', source_token: 'token', file_name: 'run.wav', sample_rate: 8000,
+    wav_channels: 6, frames: '8000', default_start_seconds: 0, default_duration_seconds: 1,
+    selected_channels: selected, default_start_frame: '0', default_end_frame: '8000' };
+  const read = raw => readRecordedReviewDraft(raw, 'token', { kind: 'committed', jobId: 'capture', configId: '7', audioId: 'run' }, null);
+  assert.deepEqual(read(descriptor)?.assignments, selected.map((config_channel, wav_channel) => ({ kind: 'config', config_channel, wav_channel })));
+  assert.equal(read({ ...descriptor, wav_channels: 7, selected_channels: [...selected, 4] }), null);
+});
+
+test('develop historical import resolves exact physical slots and reads the matching saved WAV charts', async () => {
+  const { parseDevelopHistoricalDashboard } = await server.ssrLoadModule('/src/developHistoricalDashboard.ts');
+  const fixture = structuredClone(require('./fixtures/develop-historical-dashboard.json'));
+  const selection = { runId: fixture.run_id, configId: fixture.config_id, causalRevision: fixture.causal_revision,
+    manualRevision: fixture.manual_judgment_revision, successfulAttemptId: fixture.latest_successful_attempt_id };
+  fixture.ingress_kind = 'IMPORTED';
+  fixture.audio = { audio_id: 'wav', channel_count: 8, container_format: 'WAV_PCM' };
+  fixture.frozen_config = { ...fixture.frozen_config, selected_channels: [0, 2, 3, 6, 7, 1],
+    vibration_channel_indices: [2, 3], vibration_view_channel_index: 3,
+    result_dashboard_layout: { ...sixSlots, version: 2, panels: [sixSlots.panels[1], sixSlots.panels[2],
+      panel('omitted', 'stft', 'selected_1', 1, 0), panel('secondary', 'vibration_stft', 'selected_2', 1, 1), panel('last', 'stft', 'selected_6', 1, 2),
+      panel('spl', 'spl', 'primary_acoustic', 2, 0)] } };
+  fixture.review.config_payload = { ...fixture.frozen_config, selected_channels: [1, 7, 6, 2] };
+  fixture.frozen_channel_mapping = { schema: 'audio-import-map/v2', source_channel_count: 8, assignments: sixPhysical.flatMap(lane =>
+    lane.chart_channel === null ? [] : [{ mode: 'config', wav_channel_index: lane.chart_channel, channel_index: lane.source_channel }]) };
+  fixture.review.chart_payload = Object.fromEntries([0, 2, 5, 7].map(key => [key, { stft: { ...heatmap, magnitude_db: [[key, key], [key, key]] } }]));
+  fixture.review.summary_payload = { rows: [{ item_key: 'spl_average', channel_label: 'CH3', actual_value: 62.1 }] };
+  const history = parseDevelopHistoricalDashboard(fixture, selection);
+  assert.deepEqual(history.panels.map(p => p.channel), [6, null, null, 2, 1, 6]);
+  assert.deepEqual(history.panels.map(p => p.channelLabel), ['CH7 / WAV 3', null, null, 'CH3 / WAV 1', 'CH2 / WAV 8', 'CH7 / WAV 3']);
+  assert.deepEqual(history.panels.map(p => p.plot?.props.levels?.[0][0]), [2, undefined, undefined, 0, 7, undefined]);
+  assert.deepEqual(history.panels[5].metricPills, [{ text: '平均 62.1 dB' }], 'the summary also uses the WAV chart key');
+  assert.equal(history.playback.defaultChannelId, 2);
+  const { HistoricalAnalysisCache } = await server.ssrLoadModule('/src/historicalAnalysisCache.ts');
+  const { HistoricalStftCache } = await server.ssrLoadModule('/src/historicalStftCache.ts');
+  const requests = [];
+  const stftCache = new HistoricalStftCache(async (_method, params) => {
+    if (params.cancel) return { status: 'cancelled' };
+    requests.push(params.source_channel);
+    return { status: 'unavailable' };
+  });
+  await withMountedChart(async ({ renderElement }) => {
+    await renderElement(React.createElement(dashboard.HistoricalAnalysisDashboard, { available: true, selection,
+      cache: new HistoricalAnalysisCache(async () => fixture), stftCache }));
+    assert.deepEqual(requests, [2, 0, 7], 'HD STFT must request the WAV column, not the physical channel');
+  });
+});
+
+test('legacy v1 imported history renders saved physical charts in frozen order, unlike an invalid v2 map', async () => {
+  const { parseDevelopHistoricalDashboard } = await server.ssrLoadModule('/src/developHistoricalDashboard.ts');
+  const fixture = structuredClone(require('./fixtures/develop-historical-dashboard.json'));
+  const selection = { runId: fixture.run_id, configId: fixture.config_id, causalRevision: fixture.causal_revision,
+    manualRevision: fixture.manual_judgment_revision, successfulAttemptId: fixture.latest_successful_attempt_id };
+  fixture.ingress_kind = 'IMPORTED';
+  fixture.audio = { audio_id: 'wav', channel_count: 2, container_format: 'WAV_PCM' };
+  fixture.frozen_config = { ...fixture.frozen_config, selected_channels: [7, 2], vibration_view_channel_index: 2,
+    result_dashboard_layout: { version: 2, rows: 1, columns: 2, panels: [
+      panel('first', 'spectrum', 'selected_1', 0, 0), panel('second', 'vibration_spectrum', 'selected_2', 0, 1),
+    ] } };
+  fixture.frozen_channel_mapping = { schema: 'audio-channel-map/v1', channel_order: [7, 2] };
+  fixture.review.config_payload = { ...fixture.frozen_config, selected_channels: [2, 7] };
+  fixture.review.review = { import: { display_channel_labels: { '7': '声学传感器 · CH8', '2': '振动传感器 · CH3' } } };
+  fixture.review.chart_payload = { '7': { fft: { ...bands, levels_db: [-71, -72] } }, '2': { fft: { ...bands, levels_db: [21, 22] } } };
+  const restored = parseDevelopHistoricalDashboard(fixture, selection).panels;
+  assert.deepEqual(restored.map(p => p.channel), [7, 2]);
+  assert.deepEqual(restored.map(p => p.channelLabel), ['声学传感器 · CH8', '振动传感器 · CH3']);
+  assert.deepEqual(restored.map(p => p.plot?.props.series[0].values), [[-71, -72], [21, 22]]);
+  assert.deepEqual(restored.map(p => p.chartChannel), [null, null], 'v1 imports only replay saved plots, without v2-only HD requests');
+  for (const invalid of [{ schema: 'audio-import-map/v2', channel_order: [7, 2] },
+    { schema: 'audio-channel-map/v1', channel_order: [2, 7] }]) {
+    assert.ok(parseDevelopHistoricalDashboard({ ...fixture, frozen_channel_mapping: invalid }, selection).panels.every(p => p.plot === null));
+  }
+});
+
+test('Python import archives use saved physical IDs even when their keys overlap WAV columns', async () => {
+  const { parseDevelopHistoricalDashboard } = await server.ssrLoadModule('/src/developHistoricalDashboard.ts');
+  const fixture = structuredClone(require('./fixtures/develop-historical-dashboard.json'));
+  const selection = { runId: fixture.run_id, configId: fixture.config_id, causalRevision: fixture.causal_revision,
+    manualRevision: fixture.manual_judgment_revision, successfulAttemptId: fixture.latest_successful_attempt_id };
+  fixture.ingress_kind = 'IMPORTED';
+  fixture.audio = { audio_id: 'wav', channel_count: 8, container_format: 'WAV_PCM' };
+  fixture.frozen_config = { ...fixture.frozen_config, selected_channels: [7, 2, 6], vibration_view_channel_index: null,
+    result_dashboard_layout: { version: 2, rows: 2, columns: 3, panels: [panel('ch8', 'spectrum', 'selected_1', 0, 0),
+      panel('ch3', 'spectrum', 'selected_2', 0, 1), panel('omitted', 'spectrum', 'selected_3', 0, 2),
+      panel('primary', 'spectrum', 'primary_acoustic', 1, 0)] } };
+  // Legacy Python shapes the saved display config to the assignments and publishes labels keyed by its display IDs.
+  fixture.frozen_channel_mapping = { schema: 'audio-import-map/v2', source_channel_count: 8, assignments: [
+    { wav_channel_index: 2, mode: 'config', channel_index: 7 }, { wav_channel_index: 3, mode: 'chart', channel_index: null },
+    { wav_channel_index: 7, mode: 'config', channel_index: 2 },
+  ] };
+  const labels = { '7': 'CH8 / WAV 3', '2': 'CH3 / WAV 8', '9': '仅图表 / WAV 4' };
+  fixture.review.config_payload = { ...fixture.frozen_config, selected_channels: [7, 9, 2] };
+  fixture.review.review = { import: { channel_mapping: fixture.frozen_channel_mapping, display_channel_labels: labels, current_available: false } };
+  fixture.review.chart_payload = Object.fromEntries([7, 2, 9].map(key => [key, { fft: { ...bands, levels_db: [key, -key] } }]));
+  const parse = raw => parseDevelopHistoricalDashboard(raw, selection).panels;
+  const plots = panels => panels.map(p => p.plot?.props.series[0].values);
+  const legacy = parse(fixture);
+  assert.deepEqual(plots(legacy), [[7, -7], [2, -2], undefined, [7, -7]]);
+  assert.deepEqual(legacy.map(p => p.channel), [7, 2, null, 7]);
+  assert.deepEqual(legacy.map(p => p.chartChannel), [2, 7, null, 2], 'HD addresses the original WAV columns');
+  assert.deepEqual(legacy.map(p => p.channelLabel), [labels['7'], labels['2'], null, labels['7']]);
+
+  const rust = structuredClone(fixture);
+  rust.review.config_payload = { ...rust.frozen_config }; // The Rust writer saves the unchanged frozen config.
+  delete rust.review.review.import.display_channel_labels;
+  rust.review.chart_payload['3'] = rust.review.chart_payload['9'];
+  delete rust.review.chart_payload['9'];
+  assert.deepEqual(plots(parse(rust)), [[2, -2], [7, -7], undefined, [2, -2]]);
+
+  const unlabeled = structuredClone(fixture);
+  const [ch8, , ch3] = unlabeled.frozen_channel_mapping.assignments;
+  unlabeled.frozen_channel_mapping.assignments = [{ ...ch3, wav_channel_index: 0 }, ch8];
+  unlabeled.review.config_payload.selected_channels = [2, 7];
+  delete unlabeled.review.review.import.display_channel_labels;
+  delete unlabeled.review.chart_payload['9'];
+  assert.deepEqual(plots(parse(unlabeled)), [[7, -7], [2, -2], undefined, [7, -7]],
+    'the shaped physical IDs and a saved key outside the active WAV columns disambiguate an unlabeled result');
+
+  const chartOnly = structuredClone(fixture);
+  chartOnly.frozen_channel_mapping.assignments = [fixture.frozen_channel_mapping.assignments[1]];
+  chartOnly.review.config_payload.selected_channels = [9];
+  chartOnly.review.review.import.display_channel_labels = { '9': labels['9'] };
+  chartOnly.review.chart_payload = { '9': fixture.review.chart_payload['9'] };
+  assert.deepEqual(plots(parse(chartOnly)), [undefined, undefined, undefined, [9, -9]]);
+  assert.equal(parse(chartOnly)[3].chartChannel, 3);
+  assert.equal(parse(chartOnly)[3].channelLabel, labels['9']);
+
+  const mixed = structuredClone(fixture);
+  mixed.frozen_config.vibration_view_channel_index = 2;
+  mixed.frozen_config.result_dashboard_layout.panels[1].type = 'vibration_spectrum';
+  mixed.frozen_channel_mapping.assignments = fixture.frozen_channel_mapping.assignments.slice(1);
+  mixed.review.config_payload = { ...mixed.frozen_config, selected_channels: [9, 2] };
+  mixed.review.review.import.display_channel_labels = { '2': labels['2'], '9': labels['9'] };
+  mixed.review.chart_payload = { '2': fixture.review.chart_payload['2'], '9': fixture.review.chart_payload['9'] };
+  const mixedPanels = parse(mixed);
+  assert.deepEqual(plots(mixedPanels), [undefined, [2, -2], undefined, [9, -9]],
+    'mapped vibration does not stop the chart-only acoustic fallback or fill a fixed slot');
+  assert.deepEqual(mixedPanels.map(p => p.chartChannel), [null, 7, null, 3]);
+  assert.equal(mixedPanels[3].channelLabel, labels['9']);
+});
+
+test('historical import rejects the entire v2 map when a config assignment targets an unselected channel', async () => {
+  const { parseDevelopHistoricalDashboard } = await server.ssrLoadModule('/src/developHistoricalDashboard.ts');
+  const fixture = structuredClone(require('./fixtures/develop-historical-dashboard.json'));
+  const selection = { runId: fixture.run_id, configId: fixture.config_id, causalRevision: fixture.causal_revision,
+    manualRevision: fixture.manual_judgment_revision, successfulAttemptId: fixture.latest_successful_attempt_id };
+  fixture.ingress_kind = 'IMPORTED';
+  fixture.audio = { audio_id: 'wav', channel_count: 2, container_format: 'WAV_PCM' };
+  fixture.frozen_config = { ...fixture.frozen_config, selected_channels: [4, 7],
+    result_dashboard_layout: { version: 2, rows: 1, columns: 3, panels: [
+      panel('primary', 'spectrum', 'primary_acoustic', 0, 0), panel('first', 'spectrum', 'selected_1', 0, 1),
+      panel('second', 'vibration_spectrum', 'selected_2', 0, 2),
+    ] } };
+  fixture.frozen_channel_mapping = { schema: 'audio-import-map/v2', source_channel_count: 2, assignments: [
+    { wav_channel_index: 0, mode: 'config', channel_index: 6 }, { wav_channel_index: 1, mode: 'chart', channel_index: null },
+  ] };
+  fixture.review.config_payload = { ...fixture.frozen_config };
+  fixture.review.chart_payload = { '0': { fft: bands }, '1': { fft: bands } };
+  const { panels } = parseDevelopHistoricalDashboard(fixture, selection);
+  assert.deepEqual(panels.map(p => p.plot), [null, null, null]);
+  assert.deepEqual(panels.map(p => p.chartChannel), [null, null, null]);
+});
+
+test('three-column layout previews show concise subtitles and role accents without shortening tooltips or options', async () => {
+  const { DashboardLayoutDialog } = await server.ssrLoadModule('/src/DashboardLayoutDialog.tsx');
+  await withMountedChart(async ({ document, renderElement }) => {
+    document.defaultView.backend = { invokeDashboardLayout: async () => ({ ok: true, value: {
+      config_id: '7', revision: 'layout-rev', uses_default: false,
+      selected_channels: sixPhysical.map(lane => lane.source_channel), vibration_channels: [2, 3], vibration_channel: 2,
+      layout: { ...sixSlots, version: 2, panels: sixSlots.panels.filter(p => p.type !== 'result_summary') },
+    } }) };
+    await renderElement(React.createElement(DashboardLayoutDialog,
+      { configId: '7', develop: true, canEdit: true, onClose() {}, onSaved() {} }));
+
+    const card = id => document.querySelector(`[data-panel-id="${id}"]`);
+    for (const [id, subtitle, title, accent] of [
+      ['acoustic', '主声学 · CH1', '主声学通道 · CH1', 'is-acoustic'],
+      ['primary-vib', '主振动 · CH3（PLC）', '主振动通道 · CH3（PLC）', 'is-vibration'],
+      ['slot-4', '第 4 路 · CH4（振动）', '第 4 选中通道 · CH4（振动）', 'is-vibration'],
+      ['slot-6', '第 6 路 · CH8（声学）', '第 6 选中通道 · CH8（声学）', 'is-acoustic'],
+    ]) {
+      const preview = card(id);
+      assert.equal(preview.querySelector(':scope > small').textContent, subtitle, id);
+      assert.equal(preview.title, title, id);
+      assert.ok(preview.classList.contains(accent), id);
+    }
+
+    const optionText = value => document.querySelector(`[name="panel_channel"] option[value="${value}"]`).textContent;
+    assert.equal(optionText('primary_acoustic'), '主声学通道 · CH1');
+    await React.act(async () => card('slot-4').click());
+    assert.equal(optionText('vibration'), '主振动通道 · CH3（PLC）');
+    assert.equal(optionText('selected_4'), '第 4 选中通道 · CH4（振动）');
+    assert.equal(optionText('selected_6'), '第 6 选中通道 · CH8（声学）');
+  });
+});
+
+test('empty-channel layout previews shorten unavailable subtitles without shortening tooltips or options', async () => {
+  const { DashboardLayoutDialog } = await server.ssrLoadModule('/src/DashboardLayoutDialog.tsx');
+  await withMountedChart(async ({ document, renderElement }) => {
+    document.defaultView.backend = { invokeDashboardLayout: async () => ({ ok: true, value: {
+      config_id: '7', revision: 'layout-rev', uses_default: true, layout: null,
+      selected_channels: [], vibration_channels: [], vibration_channel: null,
+    } }) };
+    await renderElement(React.createElement(DashboardLayoutDialog,
+      { configId: '7', develop: true, canEdit: true, onClose() {}, onSaved() {} }));
+
+    const unavailableSlots = Array.from({ length: 6 }, (_, i) => [`第 ${i + 1} 选中通道（未选中）`, true]);
+    for (const [id, subtitle, fullLabel] of [
+      ['spectrum_acoustic', '主声学（无可用）', '主声学通道（无可用声学通道）'],
+      ['vibration_frequency', '主振动（未指定）', '主振动通道（未指定）'],
+    ]) {
+      const card = document.querySelector(`[data-panel-id="${id}"]`);
+      assert.equal(card.querySelector(':scope > small').textContent, subtitle, id);
+      assert.equal(card.title, fullLabel, id);
+      await React.act(async () => card.click());
+      const { options, selectedOptions } = document.querySelector('[name="panel_channel"]');
+      assert.equal(selectedOptions[0].textContent, fullLabel, id);
+      assert.deepEqual([...options].map(option => [option.textContent, option.disabled]), [[fullLabel, false], ...unavailableSlots]);
+    }
+  });
+});
+
+test('layout dialog previews six-slot roles, warns for acoustic vibration binding and validates mutation readback', async () => {
+  const { DashboardLayoutDialog } = await server.ssrLoadModule('/src/DashboardLayoutDialog.tsx');
+  const raw = { config_id: '7', revision: 'layout-rev', uses_default: false, selected_channels: [0, 1, 2, 3],
+    vibration_channels: [2, 3], vibration_channel: 3, layout: { version: 2, columns: 1, rows: 1,
+      panels: [panel('vib', 'vibration_stft', 'vibration', 0, 0)] } };
+  await withMountedChart(async ({ document, renderElement }) => {
+    let read = Promise.withResolvers();
+    const save = Promise.withResolvers();
+    const calls = [];
+    document.defaultView.backend = { invokeDashboardLayout(method, params) {
+      calls.push({ method, params });
+      return method === 'config.dashboard_layout_status' ? read.promise : save.promise;
+    } };
+    const view = canEdit => React.createElement(DashboardLayoutDialog, { configId: '7', develop: true, canEdit, onClose() {},
+      onSaved: () => assert.fail('role mismatch is not a confirmed save') });
+    const submit = () => React.act(async () => document.querySelector('form').dispatchEvent(new window.Event('submit', { bubbles: true, cancelable: true })));
+    const find = label => [...document.querySelectorAll('button')].find(button => button.textContent === label);
+    const saveButton = () => document.querySelector('[type="submit"]');
+    await renderElement(view(true));
+    assert.match(document.body.textContent, /正在读取结果展示布局…/);
+    assert.equal(saveButton().disabled, true);
+    await React.act(async () => read.resolve({ ok: true, value: raw }));
+    assert.match(document.querySelector('.dashboard-layout-channel-legend').textContent, /第 1 路 CH1 · 声学.*第 4 路 CH4 · 振动 \(PLC\)/);
+    const field = document.querySelector('[name="panel_channel"]');
+    assert.deepEqual([...field.options].map(option => option.disabled), [false, false, false, false, false, true, true]);
+    assert.equal(field.options[0].textContent.trim(), '主振动通道 · CH4（PLC）');
+    assert.match(field.options[3].textContent, /· CH3（振动）/);
+    assert.match(field.options[1].textContent, /· CH1（声学）/);
+    const choose = value => React.act(async () => { field.value = value; field.dispatchEvent(new window.Event('change', { bubbles: true })); });
+    await choose('selected_1');
+    assert.match(document.body.textContent, /CH1 当前为声学通道.*无振动数据/);
+    await choose('selected_3');
+    assert.doesNotMatch(document.body.textContent, /无振动数据/);
+    await renderElement(view(false));
+    assert.match(document.body.textContent, /PLC 停止监听后编辑布局/);
+    assert.equal(field.disabled, true);
+    await submit();
+    assert.equal(calls.length, 1);
+    await renderElement(view(true));
+    await submit();
+    await submit();
+    assert.equal(calls.length, 2);
+    assert.equal(saveButton().textContent, '正在保存…');
+    await React.act(async () => save.resolve({ ok: true, value: { ...raw,
+      layout: calls[1].params.layout, changed: true, vibration_channels: [1, 2, 3] } }));
+    assert.match(document.body.textContent, /后端未确认此配置的布局保存结果/);
+    assert.ok(find('核对已保存布局'));
+    assert.equal(saveButton().disabled, true);
+    read = Promise.withResolvers();
+    await React.act(async () => find('核对已保存布局').click());
+    await React.act(async () => read.resolve({ ok: true, value: { ...raw, selected_channels: [0, 1, 2, 3, 7, 6] } }));
+    assert.match(document.querySelector('.dashboard-layout-channel-legend').textContent, /第 5 路 CH8 · 声学.*第 6 路 CH7 · 声学/);
+    assert.match(field.options[6].textContent, /第 6 选中通道 · CH7（声学）/);
+    assert.equal(field.options[6].disabled, false);
+    assert.match(document.body.textContent, /以下为当前已保存的结果展示布局/);
+    assert.equal(saveButton().disabled, true, 'an uncertain save is checked, never resubmitted');
+    assert.deepEqual(calls.map(call => call.method), ['config.dashboard_layout_status', 'config.update_dashboard_layout', 'config.dashboard_layout_status']);
+  });
+});
+
 async function withMountedChart(run) {
   const chart = await server.ssrLoadModule('/src/AnalysisCharts.tsx');
   const dom = new JSDOM('<div id="root"></div>', { url: 'http://localhost/' });
@@ -311,7 +652,8 @@ async function withMountedChart(run) {
     return event;
   };
   try {
-    await run({ canvas, render, labels, xLabels, textCalls, document: window.document, dispatch, resize(value) { width = value; } });
+    await run({ canvas, render, renderElement: element => React.act(async () => root.render(element)), labels, xLabels, textCalls,
+      document: window.document, dispatch, resize(value) { width = value; } });
   } finally {
     await React.act(async () => root.unmount());
     dom.window.close();

@@ -1617,6 +1617,7 @@ mod tests {
         listener: &std::net::TcpListener,
         rate: u32,
         block: usize,
+        channels: u16,
     ) -> InputConfig {
         use jingchen_backend::{
             cpal_input::{DyblueOpenConfig, HostKind},
@@ -1627,15 +1628,15 @@ mod tests {
             host: HostKind::Dyblue,
             device_id: "dyblue:actor-hpf".into(),
             sample_rate: rate,
-            channels: 2,
-            channel_scales_v: vec![1.0; 2],
+            channels,
+            channel_scales_v: vec![1.0; usize::from(channels)],
             max_callback_frames: block,
             queue_capacity: 8,
             dyblue: Some(DyblueOpenConfig {
-                channels: 2,
+                channels,
                 sample_rate: rate,
-                channel_ranges_v: vec![1.0; 2],
-                channel_input_types: vec![DYBLUE_DEFAULT_INPUT_TYPE; 2],
+                channel_ranges_v: vec![1.0; usize::from(channels)],
+                channel_input_types: vec![DYBLUE_DEFAULT_INPUT_TYPE; usize::from(channels)],
                 endpoints: vec![DyblueEndpoint {
                     ip: "127.0.0.1".into(),
                     port: listener.local_addr().unwrap().port(),
@@ -1650,7 +1651,7 @@ mod tests {
         listener: &std::net::TcpListener,
         packets: &Receiver<Vec<u8>>,
         rate: u32,
-        modes: [&str; 2],
+        modes: &[&str],
     ) -> std::io::Result<()> {
         use std::io::{BufRead, BufReader, Read, Write};
         use std::net::TcpStream;
@@ -1699,15 +1700,16 @@ mod tests {
             ("MachineId", "actor-hpf"),
             ("Model", "VE3668N"),
             ("DeviceStatus", "Available"),
-            ("INPUT voltage0 InputRange", "1.0"),
-            ("INPUT voltage1 InputRange", "1.0"),
         ] {
             assert_eq!(command(&mut probe)?, format!("READ iio:device0 {name}"));
             attribute(&mut probe, value)?;
         }
+        for index in 0..modes.len() {
+            read_setting(&mut probe, &format!("INPUT voltage{index} InputRange"), "1.0")?;
+        }
         assert_eq!(
             command(&mut probe)?,
-            "READ iio:device0 INPUT voltage2 InputRange"
+            format!("READ iio:device0 INPUT voltage{} InputRange", modes.len())
         );
         writeln!(probe.get_mut(), "-2")?;
 
@@ -1722,7 +1724,7 @@ mod tests {
         ] {
             write_setting(&mut control, name, value)?;
         }
-        for (index, mode) in modes.into_iter().enumerate() {
+        for (index, &mode) in modes.iter().enumerate() {
             let name = |attr| format!("INPUT voltage{index} {attr}");
             write_setting(&mut control, &name("InputType"), mode)?;
             read_setting(&mut control, &name("InputType"), mode)?;
@@ -1738,7 +1740,8 @@ mod tests {
             read_setting(&mut control, &name("ScaleDivisor"), "1024")?;
         }
         let mut data = accept()?;
-        assert_eq!(command(&mut data)?, "OPEN2 iio:device0 1 00000203 CYCLIC");
+        let mask = ((1_u32 << modes.len()) - 1) | 0x0200;
+        assert_eq!(command(&mut data)?, format!("OPEN2 iio:device0 1 {mask:08x} CYCLIC"));
         writeln!(data.get_mut(), "0")?;
         read_setting(&mut control, "SamplingFrequency", &rate)?;
         loop {
@@ -1754,7 +1757,7 @@ mod tests {
             match packets.recv_timeout(Duration::from_millis(10)) {
                 Ok(packet) => {
                     assert!(packet.len() <= requested);
-                    write!(data.get_mut(), "{}\n00000203\n", packet.len())?;
+                    write!(data.get_mut(), "{}\n{mask:08x}\n", packet.len())?;
                     data.get_mut().write_all(&packet)?;
                 }
                 Err(RecvTimeoutError::Timeout) => writeln!(data.get_mut(), "0")?,
@@ -1770,11 +1773,11 @@ mod tests {
         const RATE: u32 = 8000;
         let data = tempfile::tempdir().unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let input = resident_fixture_input(&listener, RATE, 32);
+        let input = resident_fixture_input(&listener, RATE, 32, 2);
         let (send, packets) = mpsc::channel();
         let device = thread::spawn(move || {
-            serve_resident_fixture(&listener, &packets, RATE, ["IEPE", "IEPE"])?;
-            serve_resident_fixture(&listener, &packets, RATE, ["IEPE", "SingleEnded"])
+            serve_resident_fixture(&listener, &packets, RATE, &["IEPE", "IEPE"])?;
+            serve_resident_fixture(&listener, &packets, RATE, &["IEPE", "SingleEnded"])
         });
         let mut changed = input.clone();
         changed.dyblue.as_mut().unwrap().channel_input_types[1] = DyblueInputType::SingleEnded;
@@ -1810,6 +1813,15 @@ mod tests {
 
     #[test]
     fn actor_admission_joins_filtered_seeds_to_live_pcm_and_recovers_a_refused_seed() {
+        check_actor_seed_live_and_refusal(&[0, 1], &[1]);
+    }
+
+    #[test]
+    fn six_lane_actor_keeps_both_vibration_lanes_raw_across_seed_and_live() {
+        check_actor_seed_live_and_refusal(&[5, 3, 0, 2, 1, 4], &[2, 3]);
+    }
+
+    fn check_actor_seed_live_and_refusal(columns: &[u16], vibration: &[u16]) {
         use jingchen_backend::develop_resident_input::ResidentTicketStatus;
         use jingchen_backend::dsp::{ChannelHighPassBank, CAPTURE_HIGHPASS_CUTOFF_HZ};
         use jingchen_backend::pretrigger_ring::RingError;
@@ -1819,12 +1831,13 @@ mod tests {
         const BLOCK: usize = 32;
         const END: usize = 3 * BLOCK - 7;
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let input = resident_fixture_input(&listener, RATE, BLOCK);
+        let width = columns.len();
+        let input = resident_fixture_input(&listener, RATE, BLOCK, width as u16);
         let (send_packet, packets) = mpsc::channel();
         let device = thread::spawn(move || {
-            serve_resident_fixture(&listener, &packets, RATE, ["IEPE", "IEPE"])
+            serve_resident_fixture(&listener, &packets, RATE, &vec!["IEPE"; width])
         });
-        let memory = ResidentMemory::new(2 * 1024 * 1024);
+        let memory = ResidentMemory::new(4 * 1024 * 1024);
         let mut source = DevelopResidentInput::open(
             &input,
             1,
@@ -1836,26 +1849,33 @@ mod tests {
         ).unwrap();
         source.start().unwrap();
         let observer = source.cursor_observer();
-        let policy = CaptureFilterPolicy {
-            highpass_20hz_enabled: true,
-            vibration_channel: Some(1),
-            cutoff_milli_hz: 0,
-        };
+        let policy = CaptureFilterPolicy::new(true, vibration, 0);
         // The first block evolves the filter before the trigger. Starting a
         // new filter at the seed boundary would disagree with this reference.
-        let words: Vec<_> = (0..3 * BLOCK as i32)
-            .map(|n| [320 + (37 * n % 400), -400 + 5 * n])
-            .collect();
-        let raw: Vec<_> = words.iter().flatten().map(|&word| word as f32 / 1024.0).collect();
+        let words: Vec<_> = (0..3 * BLOCK as i32).flat_map(|n| {
+            (0..width as i32).map(move |ch| match ch {
+                0 => 320 + (37 * n % 400),
+                1 => -400 + 5 * n,
+                _ => (ch + 1) * (87 - 2 * n),
+            })
+        }).collect();
+        let raw: Vec<_> = words.iter().map(|&word| word as f32 / 1024.0).collect();
         let mut filtered = vec![0.0; raw.len()];
-        ChannelHighPassBank::new(2, CAPTURE_HIGHPASS_CUTOFF_HZ, f64::from(RATE)).unwrap()
-            .process_interleaved_masked_into(&raw, &mut filtered, Some(1)).unwrap();
+        ChannelHighPassBank::new(width, CAPTURE_HIGHPASS_CUTOFF_HZ, f64::from(RATE)).unwrap()
+            .process_interleaved_into(&raw, &mut filtered).unwrap();
+        for (raw, filtered) in raw.chunks_exact(width).zip(filtered.chunks_exact_mut(width)) {
+            for &channel in vibration {
+                filtered[usize::from(channel)] = raw[usize::from(channel)];
+            }
+        }
+        let project = |samples: &[f32]| -> Vec<_> {
+            samples.chunks_exact(width).skip(BLOCK).take(END - BLOCK)
+                .flat_map(|frame| columns.iter().map(|&col| frame[usize::from(col)])).collect()
+        };
         let send = |block: usize| {
             let end = (block + 1) * BLOCK;
-            let payload = words[block * BLOCK..end].iter()
-                .flat_map(|&[acoustic, vibration]| {
-                    [acoustic, vibration, 0].into_iter().flat_map(i32::to_le_bytes)
-                })
+            let payload = words[block * BLOCK * width..end * width].chunks_exact(width)
+                .flat_map(|frame| frame.iter().copied().chain([0]).flat_map(i32::to_le_bytes))
                 .collect();
             send_packet.send(payload).unwrap();
             let deadline = Instant::now() + Duration::from_secs(1);
@@ -1872,7 +1892,7 @@ mod tests {
             let feed = single_slot_feed();
             let command = Admission {
                 ticket: observer.observe().unwrap(),
-                columns: vec![0, 1],
+                columns: columns.to_vec(),
                 frames: END as u64 - start,
                 filter_policy,
                 feed: Arc::clone(&feed),
@@ -1909,7 +1929,7 @@ mod tests {
             let live = reader.receive(Some(Duration::ZERO)).unwrap();
             assert_eq!((live.start_frame, live.frames), (2 * start, END as u64 - 2 * start));
             let joined: Vec<_> = seed.samples.iter().chain(live.samples.iter()).copied().collect();
-            assert_eq!(joined, reference[2 * BLOCK..2 * END]);
+            assert_eq!(joined, project(reference));
             assert!(window_complete(&mut source, window).unwrap());
             let pin = window.history.as_ref().unwrap().history.pin();
             assert_eq!(source.history().pin_range(pin), Ok(start..2 * start));
@@ -1925,7 +1945,7 @@ mod tests {
         push_projected(&refusal.feed, ProjectedBlock {
             start_frame: 0,
             frames: 1,
-            samples: Arc::from([0.0, 0.0]),
+            samples: vec![0.0; width].into(),
         }).unwrap();
         let Err((code, detail)) = admit(&input, &mut source, &mut windows, refusal) else {
             panic!("the prepared seed must hit the full queue");
@@ -1944,7 +1964,7 @@ mod tests {
         assert_eq!(ended.accepted_frames, END as u64 - start);
         let history = ended.history.expect("prepared pin should provide the full recovery seed");
         assert_eq!((history.start_frame, history.frames), (start, END as u64 - start));
-        assert_eq!(history.samples.as_ref(), &filtered[2 * BLOCK..2 * END]);
+        assert_eq!(history.samples.as_ref(), project(&filtered));
 
         assert!(source.stop(Duration::from_secs(2)).clean());
         device.join().unwrap().unwrap();
@@ -1954,7 +1974,7 @@ mod tests {
     fn shared_packet_allows_independent_window_policies_and_physical_monitor_channels() {
         use jingchen_backend::capture_worker::live_monitor_channel_with_options;
         let mut windows = [window(1, 0, vec![0, 1]), window(2, 0, vec![0, 1]), window(3, 0, vec![1])];
-        let policy = CaptureFilterPolicy { highpass_20hz_enabled: true, vibration_channel: Some(1), cutoff_milli_hz: 0 };
+        let policy = CaptureFilterPolicy::new(true, &[1], 0);
         windows[0].filter_policy = policy;
         windows[2].filter_policy = policy;
         let mut receivers: Vec<_> = windows.iter_mut().zip([1, 0, 0]).map(|(window, ch)| {
@@ -1999,11 +2019,7 @@ mod tests {
             queue_capacity: 8,
             dyblue: None,
         };
-        let custom_policy = CaptureFilterPolicy {
-            highpass_20hz_enabled: true,
-            vibration_channel: Some(1),
-            cutoff_milli_hz: 250_000,
-        };
+        let custom_policy = CaptureFilterPolicy::new(true, &[1], 250_000);
         let mut windows = [window(1, 0, vec![0, 1]), window(2, 0, vec![0, 1])];
         windows[0].filter_policy = custom_policy;
         let (sender, mut receiver, _) =

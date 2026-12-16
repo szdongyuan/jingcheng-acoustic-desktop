@@ -21,6 +21,7 @@ type Row = {
   fault_type?: string | null;
   selected_channels?: number[] | null;
   vibration_view_channel_index?: number | null;
+  vibration_channel_indices?: number[] | null;
   default_playback_channel?: number | null;
   ingress_kind: string; causal_revision: string; manual_judgment_revision: string | null;
   latest_successful_attempt: { attempt_id: string; audio_matches_run: boolean } | null;
@@ -82,7 +83,7 @@ function replayTarget(row: Row): DevelopPlaybackTarget | null {
   const channels = row.audio.channel_count;
   const channelIds = verifiedChannelIds(row.ingress_kind, row.selected_channels, channels);
   const defaultChannelId = resolveDefaultPlaybackChannel(
-    row.ingress_kind, channels, channelIds, row.vibration_view_channel_index, row.default_playback_channel,
+    row.ingress_kind, channels, channelIds, row.vibration_view_channel_index, row.default_playback_channel, row.vibration_channel_indices,
   );
   return { runId: row.run_id, audioId: row.audio.audio_id, channels, channelIds, defaultChannelId };
 }

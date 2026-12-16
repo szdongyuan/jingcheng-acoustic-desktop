@@ -1992,8 +1992,7 @@ impl ConfigRead {
                     let config_id = positive_config_id(&params["config_id"])?;
                     let connection = database::open_configuration(db_path, true)
                         .map_err(|detail| ("CONFIG_SNAPSHOT_ERROR", detail))?;
-                    let bindings = data_dir.join("develop_cpal_bindings.db");
-                    serde_json::to_value(develop_config_input::inspect(&connection, config_id, &bindings)?)
+                    serde_json::to_value(develop_config_input::inspect(&connection, config_id, data_dir)?)
                         .map_err(|error| ("CONFIG_SNAPSHOT_ERROR", error.to_string()))
                 }
                 SnapshotEditor::Input => config_input_rpc::prepare(method, params, db_path, resources)?.finish(db_path, resources),

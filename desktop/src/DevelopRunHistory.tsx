@@ -402,7 +402,7 @@ function readAudio(runId: string, state: string, row: Record<string, unknown>): 
   if (!audioId || typeof channels !== 'number' || !Number.isInteger(channels) || channels < 1) return null;
   const channelIds = verifiedChannelIds(row.ingress_kind, row.selected_channels, channels);
   const defaultChannelId = resolveDefaultPlaybackChannel(
-    row.ingress_kind, channels, channelIds, row.vibration_view_channel_index, row.default_playback_channel,
+    row.ingress_kind, channels, channelIds, row.vibration_view_channel_index, row.default_playback_channel, row.vibration_channel_indices,
   );
   return { runId, audioId, channels, channelIds, defaultChannelId };
 }

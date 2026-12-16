@@ -20,6 +20,7 @@ use jingchen_backend::develop_analysis_inputs::{FrozenDevelopAnalysis, Registere
 use jingchen_backend::develop_capture_source::ProjectedBlock;
 use jingchen_backend::develop_goldens::DevelopGoldenEvidence;
 use jingchen_backend::dsp::{DspEngine, StftWindow, OCTAVE_CENTER_FREQS};
+use jingchen_backend::legacy_config::parse_config_channel_roles;
 use jingchen_backend::limit_judgment::{
     parse_json_tables, project_bounds, GoldenMode, LimitTable, ReferenceBins,
 };
@@ -295,7 +296,7 @@ impl Setup {
         }
         let config = &plan.config_snapshot["config"];
         let rows = config["channels"].as_array();
-        let vibration = config["vibration_view_channel_index"].as_u64();
+        let roles = parse_config_channel_roles(config)?;
         let loudness_frames = loudness_window_frames(plan.spec.sample_rate);
         let mut lanes = Vec::new();
         lanes.try_reserve_exact(plan.physical_columns.len()).map_err(|_| "memory")?;
@@ -307,7 +308,7 @@ impl Setup {
             });
             let time_constant = row.and_then(|row| row["spl_time_constant"].as_f64())
                 .filter(|value| value.is_finite() && *value > 0.0);
-            let acoustic = vibration != Some(u64::from(source));
+            let acoustic = !roles.vibration_channels.contains(&source);
             let spl = if !acoustic {
                 None
             } else if let Some(gain_pa_per_unit) = gain {
@@ -393,7 +394,7 @@ fn build_standalone_live_limits(plan: &CapturePlan) -> Option<PerChannelLiveLimi
     }
     let config = &plan.config_snapshot["config"];
     let rows = config["channels"].as_array()?;
-    let vibration = config["vibration_view_channel_index"].as_u64();
+    let roles = parse_config_channel_roles(config).ok()?;
     let max_nfft = spectral_max_nfft(sample_rate);
     let max_slot = pow2_slot(max_nfft)?;
     let (oct_freqs, _) = octave_bands(sample_rate, max_nfft);
@@ -402,7 +403,7 @@ fn build_standalone_live_limits(plan: &CapturePlan) -> Option<PerChannelLiveLimi
         let Some(row) = rows.iter().find(|row| row["channel_index"].as_u64() == Some(u64::from(source))) else {
             continue;
         };
-        let acoustic = vibration != Some(u64::from(source));
+        let acoustic = !roles.vibration_channels.contains(&source);
         let calibrated = calibrated_gain_for_source(plan, source).is_some();
         if acoustic && !calibrated {
             continue;
@@ -442,15 +443,15 @@ fn build_standalone_live_limits(plan: &CapturePlan) -> Option<PerChannelLiveLimi
     (!by_source.is_empty()).then_some(PerChannelLiveLimits { by_source })
 }
 
-fn plan_needs_golden_absolute_limits(plan: &CapturePlan) -> bool {
+fn plan_needs_golden_absolute_limits(plan: &CapturePlan) -> Result<bool, &'static str> {
     let config = &plan.config_snapshot["config"];
-    let Some(rows) = config["channels"].as_array() else { return false };
-    let vibration = config["vibration_view_channel_index"].as_u64();
+    let roles = parse_config_channel_roles(config)?;
+    let Some(rows) = config["channels"].as_array() else { return Ok(false) };
     for &source in &plan.physical_columns {
         let Some(row) = rows.iter().find(|row| row["channel_index"].as_u64() == Some(u64::from(source))) else {
             continue;
         };
-        let acoustic = vibration != Some(u64::from(source));
+        let acoustic = !roles.vibration_channels.contains(&source);
         if acoustic && calibrated_gain_for_source(plan, source).is_none() {
             continue;
         }
@@ -461,11 +462,11 @@ fn plan_needs_golden_absolute_limits(plan: &CapturePlan) -> bool {
             if parse_golden_mode(row.get(mode_key)) == GoldenMode::Absolute
                 && parse_json_tables(row.get(limits_key)).is_ok_and(|tables| !tables.is_empty())
             {
-                return true;
+                return Ok(true);
             }
         }
     }
-    false
+    Ok(false)
 }
 
 fn average_parseval_powers(
@@ -600,7 +601,7 @@ fn evaluate_golden_live_limits(
     let (oct_freqs, oct_ranges) = octave_bands(sample_rate, max_nfft);
     let config = &plan.config_snapshot["config"];
     let rows = config["channels"].as_array()?;
-    let vibration = config["vibration_view_channel_index"].as_u64();
+    let roles = parse_config_channel_roles(config).ok()?;
 
     let mut merged = base.cloned().unwrap_or_default();
     let mut planner = FftPlanner::<f64>::new();
@@ -613,7 +614,7 @@ fn evaluate_golden_live_limits(
         let Some(row) = rows.iter().find(|row| row["channel_index"].as_u64() == Some(u64::from(source))) else {
             continue;
         };
-        let acoustic = vibration != Some(u64::from(source));
+        let acoustic = !roles.vibration_channels.contains(&source);
         let gain = calibrated_gain_for_source(plan, source);
         if acoustic && gain.is_none() {
             continue;
@@ -792,9 +793,10 @@ impl View {
         let Some(golden_refs) = golden_references.filter(|refs| refs["state"].as_str() == Some("frozen")) else {
             return;
         };
-        if !std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| plan_needs_golden_absolute_limits(plan)))
-            .unwrap_or(false)
-        {
+        if !matches!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| plan_needs_golden_absolute_limits(plan))),
+            Ok(Ok(true))
+        ) {
             return;
         }
         let Ok(evidence) = serde_json::from_value::<DevelopGoldenEvidence>(golden_refs["evidence"].clone()) else {
@@ -2600,6 +2602,61 @@ mod tests {
         publish(&view, &rolling, 3);
         let reply = view.read("run", 5, None, true);
         assert_eq!(reply["loudness"][0], json!({"source_channel":1,"status":"unavailable","reason":"awaiting_samples"}));
+    }
+
+    #[test]
+    fn live_snapshot_preserves_six_ordered_waveforms_and_both_vibration_roles() {
+        let mut plan = loudness_plan();
+        let ordered = [7, 3, 6, 2, 1, 0];
+        plan.spec.channels = 6;
+        plan.physical_columns = ordered.to_vec();
+        plan.hardware.descriptor.input_channels = 8;
+        let trusted = plan.hardware.calibration.channels[0].clone();
+        plan.hardware.calibration.channels.extend((2..8).map(|channel_index| {
+            crate::develop_managed_inputs::CalibrationChannel { channel_index, ..trusted.clone() }
+        }));
+        let config = &mut plan.config_snapshot["config"];
+        config["vibration_channel_indices"] = json!([3, 2]);
+        config["vibration_view_channel_index"] = json!(2);
+        config["channels"] = json!(ordered.map(|source| json!({
+            "channel_index":source, "spl_weighting":"Z", "spl_time_constant":0.125
+        })));
+        let view = ready_view(Setup::from_plan(&plan, 73, 1000).unwrap());
+        let mut rolling = Rolling::new(view.setup.get().unwrap().as_ref().unwrap()).unwrap();
+        let amplitudes = ordered.map(|source| (source + 1) as f32 / 16.0);
+        let frames = 8192;
+        let samples: Vec<_> = (0..frames).flat_map(|i| {
+            let tone = (std::f64::consts::TAU * i as f64 / 48.0).cos() as f32;
+            amplitudes.map(|amplitude| amplitude * tone)
+        }).collect();
+        let now = Instant::now();
+        let mut dsp = DspEngine::new();
+        assert!(rolling.push(
+            &Packet { start: 1000, frames, samples: samples.into(), at: now },
+            true,
+            Some(&mut dsp),
+        ));
+        rolling.refresh_spectral(None);
+        assert!(rolling.refresh_loudness(now));
+        publish(&view, &rolling, 1);
+        let reply = view.read("run", 5, None, true);
+        let lanes = reply["snapshot"]["channels"].as_array().unwrap();
+        assert_eq!(lanes.len(), 6);
+        for ((lane, source), amplitude) in lanes.iter().zip(ordered).zip(amplitudes) {
+            let vibration = [3, 2].contains(&source);
+            assert_eq!(lane["source_channel"], source);
+            let waveform = lane["waveform"].as_array().unwrap();
+            assert!(waveform.iter().any(|point| point["max"] == amplitude));
+            assert_eq!(lane["spl"].is_null(), vibration, "CH{}", source + 1);
+            assert!(lane["vibration"]["rms_values"].is_array());
+        }
+        let loudness_sources: Vec<_> = reply["loudness"].as_array().unwrap().iter().map(|reading| {
+            assert_eq!(reading["status"], "measured");
+            reading["source_channel"].as_u64().unwrap()
+        }).collect();
+        assert_eq!(loudness_sources, [7, 6, 1, 0]);
+        plan.config_snapshot["config"]["vibration_channel_indices"] = json!("malformed");
+        assert!(Setup::from_plan(&plan, 73, 1000).is_err());
     }
 
     #[test]

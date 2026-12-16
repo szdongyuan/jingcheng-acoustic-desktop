@@ -1,6 +1,6 @@
 import { dictionary, finite, parseStft, type TimeFrequency } from './analysisData';
 import { parseAnalysisResult, parseRecordingAi, type RecordingAi } from './analysisResult';
-import { parseDashboardPresentation, type DashboardPresentation } from './dashboardLayout';
+import { maxSelectedChannels, parseDashboardPresentation, type DashboardPresentation } from './dashboardLayout';
 import { isFactoryConfigId } from './useFactory';
 
 export type ImportedSource = {
@@ -92,7 +92,7 @@ export function defaultImportedDraft(source: ImportedSource): ImportedDraft {
 export function readRecordedReviewDraft(raw: unknown, token: string, scope: RecordedReviewScope, previous: ImportedDraft | null): ImportedDraft | null {
   const descriptor = dictionary(raw);
   const source = readImportedSource(raw, scope.kind === 'recovered_partial' ? undefined : scope.configId);
-  if (!source || source.token !== token || source.wavChannels > 2 || source.selectedChannels.length !== source.wavChannels) return null;
+  if (!source || source.token !== token || source.wavChannels > maxSelectedChannels || source.selectedChannels.length !== source.wavChannels) return null;
   if (scope.kind !== 'committed') {
     const recording = dictionary(descriptor?.recording);
     if (recording?.kind !== scope.kind || recording.request_id !== scope.requestId || recording.audio_data_id != null) return null;
@@ -204,6 +204,12 @@ export function readImportedResult(raw: unknown, draft: ImportedDraft, allowConf
   }
   if (new Set(analysis.channels.map(channel => channel.source)).size !== active.length
     || analysis.channels.some(channel => !mapped.has(channel.source))) return null;
+  const physical = analysis.dashboard?.channels;
+  if (physical) {
+    const columns = new Map(active.flatMap(assignment => assignment.kind === 'config' ? [[assignment.config_channel, assignment.wav_channel]] : []));
+    if (physical.length !== draft.source.selectedChannels.length || physical.some((lane, slot) =>
+      lane.source_channel !== draft.source.selectedChannels[slot] || lane.chart_channel !== (columns.get(lane.source_channel) ?? null))) return null;
+  }
   const warnings = [];
   for (const item of result.warnings) {
     const warning = dictionary(item);

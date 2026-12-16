@@ -1,4 +1,5 @@
 import type { FormEvent, ReactNode } from 'react';
+import type { InputChannel } from './ConfigInputDialog';
 
 export type GlobalFields = { name: string; record: string; analysis: string; offset: string; allowIncomplete: boolean };
 type ConfigAction = { label: string; run: () => void; disabled: boolean; testId?: string };
@@ -17,7 +18,8 @@ function Action({ action }: { action: ConfigAction }) {
 }
 
 export function DevelopConfigEditor({ config, fields, disabled, loading = false, dirty, saving, error, editProblem, saveBlocked, needsReadback,
-  onEdit, onSave, onCancel, onReadback, faultAction, plcAction, outputAction, inputFields, plcField, channelSelection, vibrationChannel, onOpenChannelMetrics, onOpenChannelGolden, settings, channelSettings }: {
+  onEdit, onSave, onCancel, onReadback, faultAction, plcAction, outputAction, inputFields, plcField, channelSelection,
+  vibrationChannels, primaryVibrationChannel, deviceChannels, onOpenChannelMetrics, onOpenChannelGolden, settings, channelSettings }: {
   config: Record<string, unknown>;
   fields: GlobalFields;
   disabled: boolean;
@@ -38,7 +40,9 @@ export function DevelopConfigEditor({ config, fields, disabled, loading = false,
   inputFields?: ReactNode;
   plcField?: ReactNode;
   channelSelection?: number[];
-  vibrationChannel?: number | null;
+  vibrationChannels?: number[];
+  primaryVibrationChannel?: number | null;
+  deviceChannels?: InputChannel[];
   onOpenChannelMetrics?: (channelIndex: number) => void;
   onOpenChannelGolden?: (channelIndex: number) => void;
   settings: ConfigAction[];
@@ -47,8 +51,10 @@ export function DevelopConfigEditor({ config, fields, disabled, loading = false,
   const faultNames = savedArray(config.fault_types_json).filter((value): value is string => typeof value === 'string');
   const channels = channelSelection ?? savedArray(config.selected_channels)
     .filter((value): value is number => typeof value === 'number' && Number.isInteger(value) && value >= 0);
-  const vibChannel = vibrationChannel !== undefined ? vibrationChannel
+  const primary = primaryVibrationChannel !== undefined ? primaryVibrationChannel
     : (typeof config.vibration_view_channel_index === 'number' ? config.vibration_view_channel_index : null);
+  const vibration = vibrationChannels ?? (config.vibration_channel_indices == null
+    ? (primary === null ? [] : [primary]) : savedArray(config.vibration_channel_indices));
   const manualJudgment = config.manual_judgment_buttons_visible === true || config.manual_judgment_buttons_visible === 1;
   const plcId = config.plc_id_exact ?? config.plc_id;
   const plcLabel = typeof config.plc_device_label === 'string' ? config.plc_device_label.trim() : '';
@@ -95,18 +101,24 @@ export function DevelopConfigEditor({ config, fields, disabled, loading = false,
       {channels.length ? <section className="develop-config-section">
         <h2>通道设置</h2>
         <div className="develop-config-channel-rows">
-          {channels.map((channel, index) => <div key={channel} className="develop-config-channel-row">
-            <span className="develop-config-channel-label">
-              通道 {index + 1} · 输入 {channel + 1}
-              {vibChannel === channel ? '（振动通道）' : '（声学通道）'}
-            </span>
-            <div className="record-actions">
-              {onOpenChannelMetrics && <button type="button" className="secondary compact" disabled={saving || disabled}
-                onClick={() => onOpenChannelMetrics(channel)}>输入 {channel + 1} 声学参数</button>}
-              {onOpenChannelGolden && <button type="button" className="secondary compact" disabled={saving || disabled}
-                onClick={() => onOpenChannelGolden(channel)}>输入 {channel + 1} 黄金样本</button>}
-            </div>
-          </div>)}
+          {channels.map((channel, index) => {
+            const metadata = deviceChannels?.find(item => item.index === channel);
+            const isVibration = vibration.includes(channel);
+            return <div key={channel} className="develop-config-channel-row">
+              <span className="develop-config-channel-label">
+                <span>通道 {index + 1} · CH{channel + 1}{metadata?.workbench_label && `（${metadata.workbench_label}）`}</span>
+                {metadata?.calibration_valid === false && <span className="channel-calibration-pill">待校准</span>}
+                <span className={isVibration ? 'role-pill-vibration' : 'role-pill-acoustic'}>{isVibration ? '振动通道' : '声学通道'}</span>
+                {isVibration && primary === channel && <span className="plc-tag">PLC 回传</span>}
+              </span>
+              <div className="record-actions">
+                {onOpenChannelMetrics && <button type="button" className="secondary compact" disabled={saving || disabled}
+                  onClick={() => onOpenChannelMetrics(channel)}>CH{channel + 1} 声学参数</button>}
+                {onOpenChannelGolden && <button type="button" className="secondary compact" disabled={saving || disabled}
+                  onClick={() => onOpenChannelGolden(channel)}>CH{channel + 1} 黄金样本</button>}
+              </div>
+            </div>;
+          })}
         </div>
         <div className="record-actions">{channelSettings.map(action => <Action key={action.label} action={action} />)}</div>
       </section> : <p className="develop-config-input-empty">请先选择输入设备及录音通道</p>}

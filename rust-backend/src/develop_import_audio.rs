@@ -100,6 +100,32 @@ pub(crate) fn freeze(
         expected_generation, info, request, wav_calibration, canceled)
 }
 
+/// Resolve the same channel choices for preview and registration. Only a
+/// missing legacy selection may inherit channel rows from normalization.
+pub(crate) fn normalize_import_config(raw: &Value) -> Result<(Value, Vec<u16>)> {
+    let saved = &raw["config"];
+    let saved_selection = legacy_config::parse_raw_selected_channels(saved.get("selected_channels"))
+        .map_err(invalid)?;
+    if !saved["input_hardware_device_id"].is_null()
+        && saved_selection.as_ref().is_some_and(Vec::is_empty)
+    {
+        return Err(invalid("已绑定输入硬件的配置必须至少选择一个通道"));
+    }
+    let mut config = legacy_config::normalize_config(raw, Some(0)).map_err(invalid)?;
+    let selected = if let Some(selection) = saved_selection {
+        config["selected_channels"] = json!(selection);
+        selection
+    } else {
+        legacy_config::parse_raw_selected_channels(config.get("selected_channels"))
+            .map_err(invalid)?
+            .ok_or_else(|| invalid("离线导入缺少配置的选中通道列表"))?
+    };
+    if selected.len() > legacy_config::MAX_SELECTED_CHANNELS {
+        return Err(invalid("请选择 1 至 6 个不重复的输入通道"));
+    }
+    Ok((config, selected))
+}
+
 pub(crate) fn freeze_with_sidecars(
     tx: &Transaction<'_>,
     sidecars: Sidecars<'_>,
@@ -123,24 +149,23 @@ pub(crate) fn freeze_with_sidecars(
         ));
     }
     let raw = config_read::get_config_in_transaction(tx, config_id).map_err(storage)?;
-    let mut config = legacy_config::normalize_config(&raw, Some(0)).map_err(invalid)?;
+    let roles = legacy_config::parse_config_channel_roles(&raw["config"]).map_err(invalid)?;
+    let (mut config, selected) = normalize_import_config(&raw)?;
     if config["config_id"].as_i64() != Some(config_id) {
         return Err(invalid("离线导入缺少已保存的配置身份"));
     }
-    // Python's generic configuration reader infers channels from old rows.
-    // A modern explicitly unbound config may also retain dormant rows. It
-    // should never turn those rows into eligible hardware channels.
-    if raw["config"]["input_hardware_device_id"].is_null()
-        && raw["config"]["selected_channels"]
-            .as_str()
-            .is_some_and(|value| {
-                serde_json::from_str::<Vec<u16>>(value).is_ok_and(|channels| channels.is_empty())
-            })
-    {
-        config["selected_channels"] = json!([]);
+    if selected.is_empty() {
+        legacy_config::validate_channel_roles(
+            &selected,
+            &roles.vibration_channels,
+            roles.primary_vibration,
+            None,
+        )
+    } else {
+        legacy_config::validate_frozen_channel_roles(&selected, &roles)
     }
+    .map_err(invalid)?;
     config_read::materialize_steady_segments(&mut config).map_err(invalid)?;
-    let selected = jingchen_backend::record_analysis::imported::selected_channels(&config);
     let (mapping, mapping_pairs) = import_mapping(&request.assignments, info.channels, &selected)?;
     let (range, notices) =
         resolve_import_window(info, request).map_err(|error| invalid(error.to_string()))?;
@@ -1235,6 +1260,39 @@ mod tests {
     }
 
     #[test]
+    fn multi_ai_import_preserves_late_dashboard_slots_when_earlier_channels_are_unmapped() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap();
+        let (config, _) = databases(&root, 3);
+        crate::develop_capture_plan::tests::install_multi(&config);
+        config.execute_batch("ALTER TABLE test_config_table ADD result_dashboard_layout TEXT;
+            ALTER TABLE test_config_table ADD vibration_channel_indices TEXT;
+            ALTER TABLE test_config_table ADD vibration_view_channel_index INTEGER;
+            INSERT INTO channel_config_table VALUES(2,1,3),(3,1,2),(4,1,6),(5,1,1),(6,1,0);").unwrap();
+        let path = root.join("original.wav");
+        make_wav(&path, false);
+        let original = ImportedSource::open(&path).unwrap();
+        let mut layout = jingchen_backend::dashboard_layout::default_develop_layout();
+        for count in 3..=6 {
+            // request() maps physical CH8 to WAV column 2, regardless of its dashboard slot.
+            let mut order = vec![3, 2, 6, 1, 0];
+            order.truncate(count - 1);
+            order.push(7);
+            layout["panels"][0]["channel"] = json!(format!("selected_{count}"));
+            config.execute("UPDATE test_config_table SET selected_channels=?1, result_dashboard_layout=?2,
+                vibration_channel_indices='[3,2]', vibration_view_channel_index=2",
+                params![json!(order).to_string(), layout.to_string()]).unwrap();
+            let tx = config.unchecked_transaction().unwrap();
+            let frozen = freeze(&tx, &root, 1, None, original.info(), &request(), &Ok(None), &|| false).unwrap();
+            assert_eq!(frozen.config["config"]["selected_channels"], json!(order));
+            assert_eq!(frozen.config["config"]["result_dashboard_layout"], layout);
+            assert_eq!(frozen.config["analysis"]["ai_strategy"]["strategy"], "at_least_n");
+            assert_eq!(frozen.config["analysis"]["ai_models"][1]["toolchain_id"], "main");
+            assert!(crate::develop_analysis_store::check_initial_analysis_input(&frozen.config).unwrap());
+        }
+    }
+
+    #[test]
     fn multi_ai_import_freezes_all_enabled_models_or_rejects_the_binding() {
         let temp = tempfile::tempdir().unwrap();
         let root = fs::canonicalize(temp.path()).unwrap();
@@ -1317,6 +1375,147 @@ mod tests {
             .execute("INSERT INTO channel_config_table VALUES(1,1,7,'null')", [])
             .unwrap();
         assert!(freeze_config().is_err());
+    }
+
+    #[test]
+    fn task4_import_eight_wav_columns_round_trip_to_six_configured_slots() {
+        use jingchen_backend::wav_store::{FinishMode, WavSpec, WavStore};
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap();
+        let (config, db) = databases(&root, 3);
+        config.execute_batch("ALTER TABLE test_config_table ADD COLUMN vibration_channel_indices TEXT;
+            ALTER TABLE test_config_table ADD COLUMN vibration_view_channel_index INTEGER;
+            UPDATE test_config_table SET selected_channels='[7,3,6,2,1,0]',
+                vibration_channel_indices='[6,2]',vibration_view_channel_index=2;
+            INSERT INTO channel_config_table VALUES(2,1,3),(3,1,6),(4,1,2),(5,1,1),(6,1,0);").unwrap();
+        let path = root.join("original.wav");
+        let spec = WavSpec { channels:8, sample_rate:8000, expected_frames:2000 };
+        let mut wav = WavStore::create_new(&path, spec).unwrap();
+        let samples = [0.1,0.2,0.3,0.4,0.5,0.6,0.7,0.8].repeat(spec.expected_frames as usize);
+        wav.append(&samples).unwrap();
+        assert_eq!(wav.finish(FinishMode::Complete).durable_frames, spec.expected_frames);
+        drop(wav);
+        let mut original = ImportedSource::open(&path).unwrap();
+        let mut request = request();
+        request.frame_range = Some(ImportFrameRange { start_frame:0, end_frame:spec.expected_frames });
+        request.assignments = vec![
+            ChannelAssignment::Config { wav_channel:7, config_channel:0 },
+            ChannelAssignment::Config { wav_channel:4, config_channel:2 },
+            ChannelAssignment::Config { wav_channel:3, config_channel:1 },
+            ChannelAssignment::Config { wav_channel:1, config_channel:6 },
+            ChannelAssignment::Config { wav_channel:0, config_channel:3 },
+            ChannelAssignment::Chart { wav_channel:6 },
+            ChannelAssignment::Ignore { wav_channel:5 },
+        ];
+        let tx = config.unchecked_transaction().unwrap();
+        let frozen = freeze(&tx, &root, 1, None, original.info(), &request, &Ok(None), &|| false).unwrap();
+        assert_eq!(frozen.config["config"]["selected_channels"], json!([7,3,6,2,1,0]));
+        tx.commit().unwrap();
+        let ids = ids();
+        let prepared = prepare(&db, ids.clone(), &mut original, frozen, &|| false).unwrap();
+        let (receipt, _) = prepared.commit(&|| false, || Ok(())).unwrap();
+        assert_eq!(receipt.channel_count, 8);
+        assert_eq!(fs::read(receipt.final_path).unwrap(), fs::read(path).unwrap());
+        drop(prepared);
+        let mut input = crate::develop_import_analysis::open(&db, &ids.run_id, &ids.audio_id, &|| false).unwrap();
+        let result = serde_json::to_value(input.analyze(&|| false).unwrap().analysis).unwrap();
+        let slots = result["dashboard_channels"].as_array().unwrap();
+        assert_eq!(slots.iter().map(|slot| slot["chart_channel"].clone()).collect::<Vec<_>>(),
+            [json!(null),json!(0),json!(1),json!(4),json!(3),json!(7)]);
+        assert!(result["assignments"].as_array().unwrap().contains(&json!({"kind":"chart","wav_channel":6})));
+        assert!(result["channels"].as_array().unwrap().iter().any(|lane| lane["source_channel"] == 6));
+        assert_eq!(slots[2]["kind"], "vibration");
+        assert_eq!(slots[2]["primary_vibration"], false);
+        assert_eq!(slots[3]["primary_vibration"], true);
+    }
+
+    #[test]
+    fn review_round1_invalid_roles_abort_import_before_staging_or_registration() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap();
+        let (config, db) = databases(&root, 3);
+        config.execute_batch("ALTER TABLE test_config_table ADD COLUMN vibration_channel_indices TEXT;
+            ALTER TABLE test_config_table ADD COLUMN vibration_view_channel_index INTEGER;
+            INSERT INTO channel_config_table VALUES(2,1,0),(3,1,1);").unwrap();
+        let path = root.join("original.wav");
+        let bytes = make_wav(&path, false);
+        let mut source = ImportedSource::open(&path).unwrap();
+        let mut request = request();
+        request.assignments[0] = ChannelAssignment::Config { wav_channel: 2, config_channel: 0 };
+        let storage = Connection::open(&db).unwrap();
+        for (selection, vibration, primary, reason) in [
+            ("[0,1]", "[7]", 7, "振动通道必须是不重复的已选输入通道"),
+            ("[0,0,1]", "[1]", 1, "请选择 1 至 6 个不重复的输入通道"),
+            ("[0,1,2,3,4,5,6]", "[1]", 1, "请选择 1 至 6 个不重复的输入通道"),
+            ("[0,1]", "[0,1]", 1, "至少保留 1 路声学通道"),
+            ("[]", "[7]", 7, "振动通道必须是不重复的已选输入通道"),
+        ] {
+            config.execute("UPDATE test_config_table SET selected_channels=?1,
+                vibration_channel_indices=?2, vibration_view_channel_index=?3", (selection, vibration, primary)).unwrap();
+            let result = (|| -> Result<()> {
+                let tx = config.unchecked_transaction().unwrap();
+                let frozen = freeze(&tx, &root, 1, None, source.info(), &request, &Ok(None), &|| false)?;
+                tx.commit().unwrap();
+                prepare(&db, ids(), &mut source, frozen, &|| false)?.commit(&|| false, || Ok(()))?;
+                Ok(())
+            })();
+            let counts: (u64, u64) = storage.query_row(
+                "SELECT (SELECT count(*) FROM run), (SELECT count(*) FROM audio)",
+                [], |row| Ok((row.get(0)?, row.get(1)?)),
+            ).unwrap();
+            assert_eq!(counts, (0, 0), "invalid role configuration registered an import: {selection}, {vibration}");
+            assert_eq!(result, Err(("IMPORT_INVALID", reason.into())));
+            assert!(!root.join("run_audio").exists());
+        }
+        assert_eq!(fs::read(path).unwrap(), bytes);
+    }
+
+    #[test]
+    fn review_round2_bound_empty_selection_cannot_stage_an_import_using_dormant_rows() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap();
+        let (config, db) = databases(&root, 3);
+        config.execute_batch("UPDATE test_config_table SET selected_channels='[]', input_hardware_device_id=1;").unwrap();
+        let path = root.join("original.wav");
+        make_wav(&path, false);
+        let mut source = ImportedSource::open(&path).unwrap();
+        let result = (|| -> Result<()> {
+            let tx = config.unchecked_transaction().unwrap();
+            let frozen = freeze(&tx, &root, 1, None, source.info(), &request(), &Ok(None), &|| false)?;
+            tx.commit().unwrap();
+            prepare(&db, ids(), &mut source, frozen, &|| false)?.commit(&|| false, || Ok(()))?;
+            Ok(())
+        })();
+        let storage = Connection::open(&db).unwrap();
+        let counts: (i64, i64) = storage.query_row(
+            "SELECT (SELECT count(*) FROM run), (SELECT count(*) FROM audio)", [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        ).unwrap();
+        assert_eq!(counts, (0, 0));
+        assert_eq!(result, Err(("IMPORT_INVALID", "已绑定输入硬件的配置必须至少选择一个通道".into())));
+        assert!(!root.join("run_audio").exists());
+    }
+
+    #[test]
+    fn review_round1_import_preserves_legacy_mono_vibration() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap();
+        let (config, db) = databases(&root, 3);
+        config.execute_batch("ALTER TABLE test_config_table ADD COLUMN vibration_view_channel_index INTEGER;
+            UPDATE test_config_table SET vibration_view_channel_index=7;").unwrap();
+        let path = root.join("original.wav");
+        make_wav(&path, false);
+        let mut source = ImportedSource::open(&path).unwrap();
+        let tx = config.unchecked_transaction().unwrap();
+        let frozen = freeze(&tx, &root, 1, None, source.info(), &request(), &Ok(None), &|| false).unwrap();
+        assert!(frozen.config["config"].get("vibration_channel_indices").is_none());
+        tx.commit().unwrap();
+        let ids = ids();
+        prepare(&db, ids.clone(), &mut source, frozen, &|| false).unwrap()
+            .commit(&|| false, || Ok(())).unwrap();
+        let mut input = crate::develop_import_analysis::open(&db, &ids.run_id, &ids.audio_id, &|| false).unwrap();
+        let measured = input.analyze(&|| false).unwrap().analysis;
+        assert_eq!(measured.channels[1].role, jingchen_backend::record_analysis::ChannelRole::Vibration);
     }
 
     #[test]

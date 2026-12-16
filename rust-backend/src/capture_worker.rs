@@ -3423,7 +3423,7 @@ pub struct CpalCaptureWorker {
 #[cfg(windows)]
 struct CaptureInputFilter {
     highpass: crate::dsp::ChannelHighPassBank,
-    vibration_channel: Option<usize>,
+    exempt_mask: Vec<bool>,
     scratch: Box<[f32]>,
     // Packet start is unique within this worker's single source generation.
     // It remains the same when the raw chunk moves between the retry slots.
@@ -4357,10 +4357,13 @@ impl CpalCaptureWorker {
             let mut scratch = Vec::new();
             scratch.try_reserve_exact(samples).map_err(|error| error.to_string())?;
             scratch.resize(samples, 0.0);
+            // DSP runs on all hardware lanes before the recording and monitor taps.
+            let exempt_mask = (0..channels)
+                .map(|hw_ch| !filter_policy.filters_channel(hw_ch as u16))
+                .collect();
             Some(CaptureInputFilter {
                 highpass,
-                vibration_channel: filter_policy.vibration_channel
-                    .filter(|&channel| channel < config.channels).map(usize::from),
+                exempt_mask,
                 scratch: scratch.into_boxed_slice(),
                 staged_start: None,
             })
@@ -6040,8 +6043,8 @@ impl CpalCaptureWorker {
                 if let Some(filter) = input_filter {
                     let scratch = &mut filter.scratch[..block.data.len()];
                     if filter.staged_start != Some(block.sample_start) {
-                        if let Err(error) = filter.highpass.process_interleaved_masked_into(
-                            block.data, scratch, filter.vibration_channel,
+                        if let Err(error) = filter.highpass.process_interleaved_exempt_into(
+                            block.data, scratch, &filter.exempt_mask,
                         ) {
                             let reason = format!("cannot filter capture input: {error:?}");
                             engine.fail_source(reason.clone());
@@ -9466,7 +9469,7 @@ mod tests {
         const DRAIN: usize = 8_000;
         let config = InputConfig { host: HostKind::Wasapi, device_id: "synthetic".into(), sample_rate: RATE,
             channels: 2, channel_scales_v: vec![1.0; 2], max_callback_frames: 4096, queue_capacity: 8, dyblue: None };
-        let policy = CaptureFilterPolicy { highpass_20hz_enabled: true, vibration_channel: Some(1), cutoff_milli_hz: 0 };
+        let policy = CaptureFilterPolicy::new(true, &[1], 0);
         let mut worker = CpalCaptureWorker::open_with_policy(&config, 128, policy, InputStream::synthetic_unstarted).unwrap();
         worker.set_stream_generation(7).unwrap();
         worker.keep_stream_open = true;
@@ -9535,6 +9538,69 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn capture_highpass_exempts_both_vibration_inputs_before_six_lane_projection() {
+        use crate::audio::CaptureFilterPolicy;
+        use crate::cpal_input::{HostKind, InputConfig, InputStream};
+        use crate::dsp::ChannelHighPassBank;
+
+        const RATE: u32 = 8000;
+        const HARDWARE: usize = 8;
+        const WARMUP: usize = 400;
+        const FRAMES: usize = 4000;
+        let selected = [7, 3, 6, 2, 1, 0];
+        let config = InputConfig {
+            host: HostKind::Wasapi, device_id: "synthetic".into(), sample_rate: RATE,
+            channels: HARDWARE as u16, channel_scales_v: vec![1.0; HARDWARE],
+            max_callback_frames: 4096, queue_capacity: 8, dyblue: None,
+        };
+        let policy = CaptureFilterPolicy::new(true, &[2, 3], 20_000);
+        let mut worker = CpalCaptureWorker::open_with_policy(&config, 128, policy, InputStream::synthetic_unstarted).unwrap();
+        worker.keep_stream_open = true;
+        let temp = tempfile::tempdir().unwrap();
+        let id = worker.engine.request_with_factory((FRAMES - WARMUP) as f64 / f64::from(RATE),
+            CaptureStart::FreshSource(0.0), selected.to_vec(), temp.path().into(), Arc::new(FileFactory), None).unwrap();
+        worker.start_with(|input| input.synthetic_start(&[], Ok(()))).unwrap();
+        // CH5 (physical index 4) is intentionally not in the WAV selection.
+        let (monitor, mut monitor_rx, _) = live_monitor_channel_with_options(RATE, HARDWARE, 4, 0.0, 1000, 0, 0).unwrap();
+        assert!(worker.attach_live_monitor(id, monitor));
+        let raw: Vec<_> = (0..FRAMES).flat_map(|frame| {
+            std::array::from_fn::<_, HARDWARE, _>(|ch| {
+                if frame == WARMUP && (ch == 2 || ch == 3) { -0.0 }
+                else { (ch + 1) as f32 * (0.03125 + 0.015625 * (frame % 5) as f32) }
+            })
+        }).collect();
+        let mut expected = vec![0.0; raw.len()];
+        // Reference runs a filter on every lane, then restores both raw lanes.
+        ChannelHighPassBank::new(HARDWARE, 20.0, f64::from(RATE)).unwrap()
+            .process_interleaved_into(&raw, &mut expected).unwrap();
+        for (original, filtered) in raw.chunks_exact(HARDWARE).zip(expected.chunks_exact_mut(HARDWARE)) {
+            filtered[2..4].copy_from_slice(&original[2..4]);
+        }
+        let mut events = Vec::new();
+        for packet in raw.chunks(1000 * HARDWARE) {
+            worker.input.synthetic_push(packet, None);
+            events.extend(worker.pump());
+            assert_eq!(worker.engine.failure(), None, "full hardware block must fit the filter mask");
+        }
+        worker.engine.live_monitor.take().unwrap().1.finish_gracefully();
+        let mut monitored = vec![0.0; FRAMES - WARMUP - 64];
+        assert_eq!(monitor_rx.fill_at(&mut monitored, 1, worker.input.stream_clock_origin()), monitored.len());
+        assert!(monitored.iter().copied().eq(expected.chunks_exact(HARDWARE).skip(WARMUP)
+            .take(monitored.len()).map(|f| f[4])));
+        worker.stop_received_reserved_window();
+        events.extend(worker.shutdown(Duration::from_secs(5)).events);
+        let path = events.iter().find_map(|event| match event {
+            CaptureEvent::AudioDurable { report, .. } => Some(&report.path),
+            _ => None,
+        }).expect("six-lane recording completed without DSP errors");
+        let expected_bits: Vec<_> = expected.chunks_exact(HARDWARE).skip(WARMUP)
+            .flat_map(|frame| selected.map(|ch| frame[ch].to_bits())).collect();
+        let actual_bits: Vec<_> = samples_in_wav(path).iter().map(|sample| sample.to_bits()).collect();
+        assert!(actual_bits == expected_bits, "both vibration lanes must be raw bit-for-bit; acoustic lanes must be filtered");
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn engine_budget_rejection_keeps_uncommitted_input_out_of_ring() {
         let temp = tempfile::tempdir().unwrap();
         let mut worker = synthetic_pretrigger_worker(64);
@@ -9557,7 +9623,7 @@ mod tests {
     fn capture_highpass_queue_full_keeps_filtered_writer_and_bit_exact_raw_recovery() {
         use crate::audio::CaptureFilterPolicy;
         use crate::dsp::{ChannelHighPassBank, CAPTURE_HIGHPASS_CUTOFF_HZ};
-        let policy = CaptureFilterPolicy { highpass_20hz_enabled: true, vibration_channel: None, cutoff_milli_hz: 0 };
+        let policy = CaptureFilterPolicy::new(true, &[], 0);
         let mut worker = synthetic_pretrigger_worker_with_policy(64, policy);
         let temp = tempfile::tempdir().unwrap();
         let directory = std::fs::canonicalize(temp.path()).unwrap();

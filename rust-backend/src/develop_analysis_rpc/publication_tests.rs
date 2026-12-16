@@ -404,6 +404,14 @@ pub(crate) struct PublishedCapture {
 
 impl PublishedCapture {
     pub(crate) fn new(case: AiCase, map_score: bool) -> Self {
+        Self::with_config(case, map_score, |_, _| {})
+    }
+
+    pub(crate) fn with_config(
+        case: AiCase,
+        map_score: bool,
+        configure: impl FnOnce(&Connection, &Path),
+    ) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let root = fs::canonicalize(dir.path()).unwrap();
         let runs = root.join("run_v2.db");
@@ -473,6 +481,7 @@ Path(args.response).write_text(json.dumps({
             )
             .unwrap();
         }
+        configure(&db, &root);
         db.execute("VACUUM INTO ?1", [configuration.to_str().unwrap()])
             .unwrap();
         let selection = StationSelection {

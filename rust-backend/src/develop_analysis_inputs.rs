@@ -8,12 +8,13 @@ use std::ops::Range;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
-use crate::playback_wav::{Container, Encoding, WavStream, MAX_CHANNELS};
+use crate::legacy_config::{parse_config_channel_roles, validate_frozen_channel_roles, MAX_SELECTED_CHANNELS};
+use crate::playback_wav::{Container, Encoding, WavStream};
 use crate::record_analysis::{self, AcousticFacts, AnalysisError, RecordAnalysis};
 
 const MAX_SNAPSHOT_BYTES: usize = 1024 * 1024;
 // Same aggregate lane scan allowance used for multichannel WAV review.
-const MAX_LANE_SCAN_SAMPLES: u128 = 384_000 * 3_600 * 2 * 2;
+const MAX_LANE_SCAN_SAMPLES: u128 = 384_000 * 3_600 * 6 * 6;
 
 /// Facts about one captured WAV from the associated, verified run/audio rows.
 #[derive(Clone, Copy, Debug)]
@@ -117,7 +118,7 @@ impl FrozenDevelopAnalysis {
             || facts.config_id <= 0
             || facts.hardware_id == 0
             || facts.sample_rate == 0
-            || !(1..=MAX_CHANNELS).contains(&facts.channel_count)
+            || !(1..=MAX_SELECTED_CHANNELS).contains(&usize::from(facts.channel_count))
             || facts.frame_count == 0
         {
             return Err(AnalysisError::Unavailable("已登记录音的分析几何或身份无效"));
@@ -150,6 +151,8 @@ impl FrozenDevelopAnalysis {
             ));
         }
         let source_channels = captured_channels(channel_mapping, &config, facts.channel_count)?;
+        let roles = parse_config_channel_roles(&config).map_err(AnalysisError::Unavailable)?;
+        validate_frozen_channel_roles(&source_channels, &roles).map_err(AnalysisError::Unavailable)?;
         let frame_range = frame_range(
             analysis.window_start_seconds,
             analysis.window_end_seconds,
@@ -645,6 +648,36 @@ mod tests {
             wav.extend(sample.to_le_bytes());
         }
         Cursor::new(wav)
+    }
+
+    #[test]
+    fn task4_captured_decode_validates_frozen_roles_and_six_lane_budget() {
+        let mut snapshot = envelope();
+        let order = [7, 3, 6, 2, 1, 0];
+        snapshot["config"]["selected_channels"] = json!(order);
+        snapshot["channel_mapping"]["channel_order"] = json!(order);
+        snapshot["config"]["channels"] = json!(order.map(|index| json!({"channel_index":index})));
+        snapshot["config"]["input_device_samplerate"] = json!(384_000);
+        snapshot["analysis"]["window_start_seconds"] = json!(0.0);
+        snapshot["analysis"]["window_end_seconds"] = json!(3_600.0);
+        let wide = RegisteredPcmFacts { channel_count: 6, frame_count: 384_000 * 3_600 + 1, sample_rate: 384_000, ..facts() };
+        let decode = |input, snapshot: &Value| FrozenDevelopAnalysis::decode(input, &snapshot.to_string(), CALIBRATION);
+        assert_eq!(decode(wide, &snapshot).unwrap().frame_range(), 0..384_000 * 3_600);
+        snapshot["analysis"]["window_end_seconds"] = json!(wide.frame_count as f64 / 384_000.0);
+        assert!(matches!(decode(wide, &snapshot), Err(AnalysisError::Unavailable("录音分析区间超出多通道扫描容量"))));
+    }
+
+    #[test]
+    fn task4_captured_decode_rejects_invalid_frozen_roles() {
+        let mut snapshot = envelope();
+        snapshot["config"]["selected_channels"] = json!([0, 1]);
+        snapshot["config"]["channels"] = json!([{"channel_index":0},{"channel_index":1}]);
+        snapshot["channel_mapping"]["channel_order"] = json!([0, 1]);
+        for (list, primary) in [(json!("bad"), 0), (json!([]), 0), (json!([7]), 7), (json!([0,1]), 0)] {
+            snapshot["config"]["vibration_channel_indices"] = list;
+            snapshot["config"]["vibration_view_channel_index"] = json!(primary);
+            assert!(FrozenDevelopAnalysis::decode(RegisteredPcmFacts { channel_count: 2, ..facts() }, &snapshot.to_string(), CALIBRATION).is_err(), "{snapshot}");
+        }
     }
 
     #[test]

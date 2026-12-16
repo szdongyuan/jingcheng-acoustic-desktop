@@ -16,6 +16,7 @@ use jingchen_backend::{
     dsp::QuantizedStftGrid,
     develop_goldens::{DevelopGoldens, ImportGoldenEvidence},
     legacy_channel::float_value,
+    legacy_config::{parse_config_channel_roles, validate_channel_roles, validate_frozen_channel_roles, MAX_SELECTED_CHANNELS},
     playback_wav::{Container, Encoding, WavInfo},
     record_analysis::{
         imported::{
@@ -376,8 +377,20 @@ pub(crate) fn open_for_stft(
         return Err(invalid("离线导入的冻结分析配置不一致").into());
     }
     let config = envelope["config"].clone();
+    let physical: Vec<u16> = serde_json::from_value(config["selected_channels"].clone()).map_err(source_error)?;
+    if physical.len() > MAX_SELECTED_CHANNELS {
+        return Err(invalid("冻结的目标配置通道数量无效").into());
+    }
+    let roles = parse_config_channel_roles(&config).map_err(invalid)?;
+    if physical.is_empty() {
+        // An unbound config can be used for chart-only imports.
+        validate_channel_roles(&physical, &roles.vibration_channels, roles.primary_vibration, None)
+    } else {
+        validate_frozen_channel_roles(&physical, &roles)
+    }
+    .map_err(invalid)?;
     let (assignments, mapped) =
-        read_assignments(&envelope["channel_mapping"], &config, info.channels)?;
+        read_assignments(&envelope["channel_mapping"], &config, &physical, info.channels)?;
     let frame_range = read_window(&envelope["analysis"], info, proof.as_ref())?;
     let calibration = read_calibration(&registration.calibration_json, &mapped)?;
     let requires_ai =
@@ -392,7 +405,7 @@ pub(crate) fn open_for_stft(
     let unverified_golden_channels = if golden_verified {
         Vec::new()
     } else {
-        golden_channels(&config, &mapped)
+        golden_channels(&config, &mapped, &roles.vibration_channels)
     };
     let request = ImportRequest {
         start_seconds: frame_range.start_frame as f64 / f64::from(info.sample_rate),
@@ -658,6 +671,7 @@ struct Assignment {
 fn read_assignments(
     mapping: &Value,
     config: &Value,
+    selected: &[u16],
     count: u16,
 ) -> Result<(Vec<ChannelAssignment>, BTreeSet<u16>)> {
     let mapping: ImportMapping = serde_json::from_value(mapping.clone()).map_err(source_error)?;
@@ -666,12 +680,6 @@ fn read_assignments(
         || mapping.assignments.len() > usize::from(count)
     {
         return Err(invalid("离线导入的原 WAV 通道映射格式无效"));
-    }
-    let physical: Vec<u16> =
-        serde_json::from_value(config["selected_channels"].clone()).map_err(source_error)?;
-    let selected: BTreeSet<_> = physical.iter().copied().collect();
-    if physical.len() != selected.len() {
-        return Err(invalid("冻结的目标配置通道重复"));
     }
     let configured = config["channels"]
         .as_array()
@@ -749,9 +757,10 @@ fn read_calibration(text: &str, mapped: &BTreeSet<u16>) -> Result<Value> {
     Ok(Value::Object(calibration))
 }
 
-fn golden_channels(config: &Value, mapped: &BTreeSet<u16>) -> Vec<u16> {
+fn golden_channels(config: &Value, mapped: &BTreeSet<u16>, vibration: &[u16]) -> Vec<u16> {
     mapped
         .iter()
+        .filter(|channel| !vibration.contains(channel))
         .copied()
         .filter(|&channel| {
             config["channels"]
@@ -837,6 +846,33 @@ mod tests {
 
     const RUN: &str = "00000000-0000-4000-8000-000000002011";
     const AUDIO: &str = "00000000-0000-4000-8000-000000002012";
+
+    #[test]
+    fn task4_import_rejects_invalid_frozen_roles_against_full_selection() {
+        let fixture = fixture(3, false);
+        let conn = Connection::open(&fixture.db).unwrap();
+        let original: String = conn.query_row("SELECT config_snapshot_json FROM run", [], |row| row.get(0)).unwrap();
+        let mut snapshot: Value = serde_json::from_str(&original).unwrap();
+        snapshot["config"]["selected_channels"] = json!([0, 1]);
+        snapshot["config"]["channels"] = json!([{"channel_index":0},{"channel_index":1}]);
+        for row in snapshot["channel_mapping"]["assignments"].as_array_mut().unwrap() {
+            if row["mode"] == "config" { row["channel_index"] = json!(1); }
+        }
+        let save = |snapshot: &Value| conn.execute("UPDATE run SET config_snapshot_json=?1", [snapshot.to_string()]).unwrap();
+        save(&snapshot);
+        assert!(open(&fixture.db, RUN, AUDIO, &|| false).is_ok());
+        for (list, primary) in [(json!("bad"),0), (json!([]),0), (json!([7]),7), (json!([0,1]),0)] {
+            snapshot["config"]["vibration_channel_indices"] = list;
+            snapshot["config"]["vibration_view_channel_index"] = json!(primary);
+            save(&snapshot);
+            assert!(matches!(open(&fixture.db, RUN, AUDIO, &|| false), Err(("IMPORT_ANALYSIS_INVALID", _))), "{snapshot}");
+        }
+        // The primary may be unassigned in the WAV but must still belong to the frozen selection.
+        snapshot["config"]["vibration_channel_indices"] = json!([0]);
+        snapshot["config"]["vibration_view_channel_index"] = json!(0);
+        save(&snapshot);
+        assert!(open(&fixture.db, RUN, AUDIO, &|| false).is_ok());
+    }
 
     #[test]
     fn native_import_uses_exact_frames_and_never_grants_a_golden_verdict() {

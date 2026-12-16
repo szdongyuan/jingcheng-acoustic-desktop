@@ -1635,7 +1635,7 @@ mod tests {
         let mut filtered = vec![0.; raw.len()];
         ChannelHighPassBank::new(2, CAPTURE_HIGHPASS_CUTOFF_HZ, f64::from(RATE)).unwrap()
             .process_interleaved_masked_into(&raw, &mut filtered, Some(1)).unwrap();
-        let policy = CaptureFilterPolicy { highpass_20hz_enabled: true, vibration_channel: Some(1), cutoff_milli_hz: 0 };
+        let policy = CaptureFilterPolicy::new(true, &[1], 0);
         let start = 1000;
         for packet in raw[..2 * start].chunks(2000) {
             source.input.synthetic_push(packet, None);

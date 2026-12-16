@@ -11,7 +11,7 @@ use crate::capture_manifest::{CaptureManifest, ManifestPhase, VerifiedPartialRec
 
 use super::super::{
     analysis_window_frames, open_acoustic_window, open_partial_source, open_reserved_source,
-    partial_analysis_window, verify_judgment_wav, VerifiedCommittedRecording,
+    partial_analysis_window, verify_judgment_wav, verify_manifest_channels, VerifiedCommittedRecording,
 };
 use super::{check_cancelled, AnalysisError, ChannelAssignment, ImportRequest, ImportedSource};
 
@@ -130,7 +130,7 @@ impl RecordedReview {
         cancelled: &impl Fn() -> bool,
     ) -> Result<Self, AnalysisError> {
         let channels = &manifest.source_channels;
-        verify_source_channels(&manifest)?;
+        verify_manifest_channels(&manifest)?;
         let default_range = match default_range {
             Some(range) => range,
             None => analysis_window_frames(
@@ -216,25 +216,6 @@ fn committed_source(
     Ok((manifest, file))
 }
 
-fn verify_source_channels(manifest: &CaptureManifest) -> Result<(), AnalysisError> {
-    let channels = &manifest.source_channels;
-    if !(1..=2).contains(&channels.len())
-        || !manifest.config_snapshot["selected_channels"]
-            .as_array()
-            .is_some_and(|selected| {
-                selected
-                    .iter()
-                    .map(Value::as_u64)
-                    .eq(channels.iter().map(|&index| Some(u64::from(index))))
-            })
-    {
-        return Err(AnalysisError::Unavailable(
-            "冻结配置的物理通道与 WAV 列不一致",
-        ));
-    }
-    Ok(())
-}
-
 fn ai_rerun_supported(manifest: &CaptureManifest) -> bool {
     manifest.phase == ManifestPhase::MetadataCommitted
         && manifest.audio_complete
@@ -318,6 +299,18 @@ mod tests {
             allow_partial: bool,
             window: FixtureWindow,
         ) -> Self {
+            Self::with_channels(complete, &selected, &[5, 0], None, frames, allow_partial, window)
+        }
+
+        fn with_channels(
+            complete: bool,
+            selected: &[u16],
+            source_channels: &[u16],
+            vibration: Option<&[u16]>,
+            frames: u64,
+            allow_partial: bool,
+            window: FixtureWindow,
+        ) -> Self {
             let directory = tempfile::tempdir().unwrap();
             let root = directory.path().canonicalize().unwrap();
             let db = root.join("legacy.db");
@@ -359,7 +352,7 @@ mod tests {
                 AUDIO_ID.into(),
                 wav.clone(),
                 RATE,
-                vec![5, 0],
+                source_channels.to_vec(),
                 window.target_frames,
                 LegacyMetadata {
                     product_model: "M1".into(),
@@ -387,6 +380,10 @@ mod tests {
                 json!({"In6":{"deviation_value":2.0}}),
             )
             .unwrap();
+            if let Some(vibration) = vibration {
+                manifest.config_snapshot["vibration_channel_indices"] = json!(vibration);
+                manifest.config_snapshot["vibration_view_channel_index"] = json!(3);
+            }
             manifest.judgment_ai_required = Some(true);
             manifest.frozen_ai_tool = window.ai;
             if !complete {
@@ -404,7 +401,7 @@ mod tests {
                 file,
                 WavSpec {
                     sample_rate: RATE,
-                    channels: 2,
+                    channels: source_channels.len() as u16,
                     expected_frames: window.target_frames,
                 },
             )
@@ -436,10 +433,10 @@ mod tests {
             let input: Vec<f32> = (0..window.target_frames)
                 .flat_map(|frame| {
                     let angle = std::f64::consts::TAU * frame as f64 / f64::from(RATE);
-                    [
-                        (0.05 * (1000.0 * angle).sin()) as f32,
-                        (0.1 * (125.0 * angle).sin()) as f32,
-                    ]
+                    source_channels.iter().enumerate().map(move |(column, _)| {
+                        if column == 0 { (0.05 * (1000.0 * angle).sin()) as f32 }
+                        else { (0.1 * (125.0 * angle).sin()) as f32 }
+                    })
                 })
                 .collect();
             let partial = if complete {
@@ -494,6 +491,34 @@ mod tests {
                 CONFIG_ID,
                 || false,
             )
+        }
+    }
+
+    #[test]
+    fn task4_recorded_review_and_record_analysis_keep_six_frozen_slots() {
+        let order = [7,3,6,2,1,0];
+        let fixture = Fixture::with_channels(true, &order, &order, Some(&[2,3]), FRAMES, false,
+            FixtureWindow { target_frames:FRAMES, offset_ms:20, duration:0.05, ai:None });
+        let captured = crate::record_analysis::analyze_reserved_recording(&fixture.db, REQUEST_ID, || false).unwrap();
+        let captured = serde_json::to_value(captured).unwrap();
+        let mut parts = fixture.open().unwrap().into_parts();
+        let result = parts.source.analyze(&parts.config, &parts.calibration, &ImportRequest {
+            start_seconds:0.0,duration_seconds:0.0,
+            frame_range:Some(ImportFrameRange { start_frame:160, end_frame:560 }),
+            use_calibration:true,assignments:parts.assignments.clone(),
+        }, None, || false).unwrap();
+        let review = serde_json::to_value(result).unwrap();
+        let expected = order.map(|id| json!({"source_channel":id,
+            "kind":if [2,3].contains(&id) {"vibration"} else {"acoustic"},"primary_vibration":id == 3}));
+        assert_eq!(captured["dashboard_channels"], json!(expected));
+        let imported: Vec<_> = expected.into_iter().enumerate().map(|(column, mut meta)| {
+            meta["chart_channel"] = json!(column);
+            meta
+        }).collect();
+        assert_eq!(review["dashboard_channels"], json!(imported));
+        for column in [1,3] {
+            assert!(captured["channels"][column]["vibration"]["overall_rms"].as_f64().unwrap() > 0.0);
+            assert!(review["channels"][column]["vibration"]["overall_rms"].as_f64().unwrap() > 0.0);
         }
     }
 

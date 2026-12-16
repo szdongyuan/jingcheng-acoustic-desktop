@@ -9,12 +9,14 @@ use jingchen_backend::config_id_history::{
 use jingchen_backend::dashboard_layout::{
     default_develop_layout, default_layout, normalize_presentation_layout, MAX_PRESENTATION_BYTES,
 };
-use jingchen_backend::legacy_config::normalize_config;
+use jingchen_backend::legacy_config::{
+    normalize_config, parse_config_channel_roles, VIBRATION_CHANNEL_INDICES_COLUMN,
+};
 use rusqlite::{params, types::ValueRef, Connection, Transaction, TransactionBehavior};
 use serde_json::{json, Number, Value};
 use sha2::{Digest, Sha256};
 
-use crate::database;
+use crate::{config_input::validate_saved_channel_roles, database};
 
 type Error = (&'static str, String);
 type Result<T> = std::result::Result<T, Error>;
@@ -125,6 +127,7 @@ struct Snapshot {
     layout: Value,
     selected_channels: Vec<u16>,
     vibration_channel: Option<u16>,
+    vibration_channels: Vec<u16>,
     uses_default: bool,
     layout_supported: bool,
     layout_storage: [u8; 32],
@@ -144,6 +147,8 @@ impl Snapshot {
             "created_time",
             "selected_channels",
             "vibration_view_channel_index",
+            VIBRATION_CHANNEL_INDICES_COLUMN,
+            "input_hardware_device_id",
         ];
         let present = fields.map(|field| columns.iter().any(|column| column == field));
         // SQLite can reject an oversized legacy value before Rust gets a row.
@@ -203,8 +208,20 @@ impl Snapshot {
             return Err(invalid_selection());
         }
         let selected = stored_value(selected).ok_or_else(invalid_selection)?;
-        let vibration =
+        let primary =
             stored_value(row.get_ref(4).map_err(db_error)?).ok_or_else(invalid_selection)?;
+        let vibration = row.get_ref(5).map_err(db_error)?;
+        if matches!(vibration, ValueRef::Text(bytes) | ValueRef::Blob(bytes) if bytes.len() > MAX_SELECTED_BYTES)
+        {
+            return Err(invalid("振动通道列表过大"));
+        }
+        let vibration = stored_value(vibration).ok_or_else(invalid_selection)?;
+        let roles = parse_config_channel_roles(&json!({
+            "vibration_view_channel_index":primary, VIBRATION_CHANNEL_INDICES_COLUMN:vibration,
+        }))
+        .map_err(invalid)?;
+        // Older schemas without a binding column can still use the singleton input.
+        let detached = present[6] && matches!(row.get_ref(6).map_err(db_error)?, ValueRef::Null);
         if rows.next().map_err(db_error)?.is_some() {
             return Err(("INVALID_SCHEMA", "存在重复的配置 ID".into()));
         }
@@ -220,13 +237,13 @@ impl Snapshot {
 
         // The narrow projection uses the same Peewee conversions as a capture
         // snapshot while remaining independent of hardware and AI settings.
-        let explicitly_empty = develop
+        let explicitly_empty = (develop || roles.explicit_list || detached)
             && (selected.as_array().is_some_and(Vec::is_empty)
                 || selected
                     .as_str()
                     .and_then(|text| serde_json::from_str::<Vec<u16>>(text).ok())
                     .is_some_and(|channels| channels.is_empty()));
-        let config = json!({"selected_channels":selected,"vibration_view_channel_index":vibration});
+        let config = json!({"selected_channels":selected});
         let mut projected = normalize_lanes(&config, Vec::new())?;
         if !explicitly_empty
             && projected["selected_channels"]
@@ -237,8 +254,19 @@ impl Snapshot {
             projected = normalize_lanes(&config, fallback)?;
         }
         let selected_channels = physical_channels(&projected["selected_channels"])?;
-        let vibration_channel = physical_index(&projected["vibration_view_channel_index"])
+        if roles.explicit_list {
+            validate_saved_channel_roles(&selected_channels, &roles).map_err(invalid)?;
+        }
+        // Legacy scalar-only layouts tolerated an obsolete vibration channel
+        // after an external selection change, so don't project a missing lane.
+        let vibration_channel = roles
+            .primary_vibration
             .filter(|channel| selected_channels.contains(channel));
+        let vibration_channels = selected_channels
+            .iter()
+            .copied()
+            .filter(|channel| roles.vibration_channels.contains(channel))
+            .collect();
         let selected_count = (!presentation).then_some(selected_channels.len());
         let saved_layout = raw_layout
             .as_ref()
@@ -265,6 +293,7 @@ impl Snapshot {
             layout,
             selected_channels,
             vibration_channel,
+            vibration_channels,
             uses_default,
             layout_supported: present[0],
             layout_storage,
@@ -292,7 +321,7 @@ impl Snapshot {
         json!({
             "config_id":self.config_id.to_string(), "revision":self.revision(), "layout":self.layout,
             "selected_channels":self.selected_channels, "vibration_channel":self.vibration_channel,
-            "uses_default":self.uses_default,
+            "vibration_channels":self.vibration_channels, "uses_default":self.uses_default,
         })
     }
 
@@ -301,12 +330,13 @@ impl Snapshot {
             .selected_channels
             .iter()
             .map(|&source_channel| {
-                let kind = if Some(source_channel) == self.vibration_channel {
+                let kind = if self.vibration_channels.contains(&source_channel) {
                     "vibration"
                 } else {
                     "acoustic"
                 };
-                json!({"source_channel":source_channel, "kind":kind})
+                json!({"source_channel":source_channel, "kind":kind,
+                    "primary_vibration":Some(source_channel) == self.vibration_channel})
             })
             .collect();
         json!({"config_id":self.config_id.to_string(),"dashboard_layout":self.layout,"dashboard_channels":channels})
@@ -570,6 +600,93 @@ mod tests {
     }
 
     #[test]
+    fn layout_rpcs_expose_six_ordered_slots_and_the_designated_primary_in_both_versions() {
+        use crate::config_input::tests::{six_slot_layout, SIX_CHANNELS};
+        for version in [1, 2] {
+            let mut conn = fixture();
+            if version == 2 {
+                conn.execute_batch("CREATE TABLE managed_audio_input_table(hardware_id INTEGER)")
+                    .unwrap();
+            }
+            conn.execute_batch(
+                "ALTER TABLE test_config_table ADD vibration_channel_indices TEXT;
+                UPDATE test_config_table SET vibration_channel_indices='[2,3]',
+                vibration_view_channel_index=2,selected_channels='[7,3,6,2,1,0]'",
+            )
+            .unwrap();
+            let status = inspect(&conn, CONFIG, false).unwrap();
+            let layout = six_slot_layout(version);
+            let saved = update(&mut conn, CONFIG, revision(&status), &layout).unwrap();
+            assert_eq!(saved["layout"], layout);
+            for response in [&status, &saved] {
+                assert_eq!(response["selected_channels"], json!(SIX_CHANNELS));
+                assert_eq!(response["vibration_channels"], json!([3, 2]));
+                assert_eq!(response["vibration_channel"], 2);
+            }
+            let idle = inspect(&conn, CONFIG, true).unwrap();
+            assert_eq!(
+                idle["dashboard_channels"],
+                json!([
+                    {"source_channel":7,"kind":"acoustic","primary_vibration":false},
+                    {"source_channel":3,"kind":"vibration","primary_vibration":false},
+                    {"source_channel":6,"kind":"acoustic","primary_vibration":false},
+                    {"source_channel":2,"kind":"vibration","primary_vibration":true},
+                    {"source_channel":1,"kind":"acoustic","primary_vibration":false},
+                    {"source_channel":0,"kind":"acoustic","primary_vibration":false}
+                ])
+            );
+            conn.execute_batch("UPDATE test_config_table SET vibration_channel_indices='[2,6]'")
+                .unwrap();
+            assert_eq!(
+                update(&mut conn, CONFIG, revision(&saved), &layout)
+                    .unwrap_err()
+                    .0,
+                "STALE_CONFIG"
+            );
+            conn.execute_batch("UPDATE test_config_table SET selected_channels='[7,3,6,2]'")
+                .unwrap();
+            let status = inspect(&conn, CONFIG, false).unwrap();
+            assert_eq!(
+                update(&mut conn, CONFIG, revision(&status), &layout)
+                    .unwrap_err()
+                    .0,
+                "INVALID_ARGUMENT"
+            );
+        }
+    }
+
+    #[test]
+    fn layout_reads_and_writes_reject_corrupt_roles() {
+        let mut conn = fixture();
+        conn.execute_batch("ALTER TABLE test_config_table ADD vibration_channel_indices TEXT")
+            .unwrap();
+        let before = inspect(&conn, CONFIG, false).unwrap();
+        for corrupt in ["bad", "[]", "[1,1]", "[1,7]", "[1,5]"] {
+            conn.execute(
+                "UPDATE test_config_table SET vibration_channel_indices=?1",
+                [corrupt],
+            )
+            .unwrap();
+            for presentation in [false, true] {
+                assert_eq!(
+                    inspect(&conn, CONFIG, presentation).unwrap_err().0,
+                    "INVALID_ARGUMENT",
+                    "{corrupt}"
+                );
+            }
+            let changes = conn.total_changes();
+            assert_eq!(
+                update(&mut conn, CONFIG, revision(&before), &summary_layout())
+                    .unwrap_err()
+                    .0,
+                "INVALID_ARGUMENT",
+                "{corrupt}"
+            );
+            assert_eq!(conn.total_changes(), changes);
+        }
+    }
+
+    #[test]
     fn repairs_invalid_layout_bytes_only_on_explicit_save_for_an_exact_config_id() {
         let mut conn = fixture();
         assert_eq!(config_id(&json!(CONFIG.to_string())).unwrap(), CONFIG);
@@ -655,6 +772,68 @@ mod tests {
         );
     }
 
+    fn legacy_fixture_with_channel_rows() -> Connection {
+        let conn = fixture();
+        conn.execute_batch("ALTER TABLE test_config_table ADD COLUMN input_hardware_device_id INTEGER")
+            .unwrap();
+        conn.execute("INSERT INTO channel_config_table VALUES(1,?1,0),(2,?1,1)", [CONFIG])
+            .unwrap();
+        conn
+    }
+
+    #[test]
+    fn detached_legacy_config_does_not_expose_dormant_slots() {
+        let mut conn = legacy_fixture_with_channel_rows();
+        let mut slotted = default_layout();
+        slotted["panels"][1]["channel"] = json!("selected_1");
+        conn.execute(
+            "UPDATE test_config_table SET input_hardware_device_id=NULL, selected_channels='[]',
+             vibration_view_channel_index=NULL, result_dashboard_layout=?1",
+            [slotted.to_string()],
+        )
+        .unwrap();
+
+        let status = inspect(&conn, CONFIG, false).unwrap();
+        assert_eq!(status["selected_channels"], json!([]));
+        assert_eq!(
+            inspect(&conn, CONFIG, true).unwrap()["dashboard_channels"],
+            json!([])
+        );
+        let changes = conn.total_changes();
+        assert_eq!(
+            update(&mut conn, CONFIG, revision(&status), &slotted)
+                .unwrap_err()
+                .0,
+            "INVALID_ARGUMENT"
+        );
+        assert_eq!(conn.total_changes(), changes);
+    }
+
+    #[test]
+    fn bound_legacy_config_infers_implicit_slots_and_revision_includes_binding() {
+        let mut conn = legacy_fixture_with_channel_rows();
+        conn.execute_batch("UPDATE test_config_table SET selected_channels=NULL, input_hardware_device_id=7")
+            .unwrap();
+        let before = inspect(&conn, CONFIG, false).unwrap();
+        assert_eq!(before["selected_channels"], json!([0, 1]));
+        conn.execute_batch("UPDATE test_config_table SET input_hardware_device_id=8")
+            .unwrap();
+        let after = inspect(&conn, CONFIG, false).unwrap();
+        assert_eq!(after["selected_channels"], before["selected_channels"]);
+        assert_eq!(
+            update(&mut conn, CONFIG, revision(&before), &summary_layout())
+                .unwrap_err()
+                .0,
+            "STALE_CONFIG"
+        );
+        let mut slotted = default_layout();
+        slotted["panels"][1]["channel"] = json!("selected_1");
+        assert_eq!(
+            update(&mut conn, CONFIG, revision(&after), &slotted).unwrap()["layout"],
+            slotted
+        );
+    }
+
     #[test]
     fn validates_the_editor_grid_and_keeps_missing_lane_placeholders_for_idle_display() {
         let mut conn = fixture();
@@ -672,7 +851,7 @@ mod tests {
         assert_eq!(idle["dashboard_layout"], layout);
         assert_eq!(
             idle["dashboard_channels"],
-            json!([{"source_channel":5,"kind":"acoustic"}])
+            json!([{"source_channel":5,"kind":"acoustic","primary_vibration":false}])
         );
         let editing = inspect(&conn, CONFIG, false).unwrap();
         assert_eq!(editing["uses_default"], true);
@@ -719,8 +898,8 @@ mod tests {
             assert_eq!(
                 idle["dashboard_channels"],
                 json!([
-                    {"source_channel":5,"kind":"acoustic"},
-                    {"source_channel":1,"kind":"vibration"}
+                    {"source_channel":5,"kind":"acoustic","primary_vibration":false},
+                    {"source_channel":1,"kind":"vibration","primary_vibration":true}
                 ])
             );
             let error = inspect(&conn, CONFIG, false).unwrap_err();

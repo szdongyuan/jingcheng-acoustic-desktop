@@ -375,6 +375,7 @@ mod tests {
             end_frame: 85,
             channels: Vec::new(),
             dashboard_layout: Value::Null,
+            dashboard_channels: Vec::new(),
             judgment: RecordJudgment {
                 status: JudgmentStatus::NotConfigured,
                 checks: Vec::new(),
