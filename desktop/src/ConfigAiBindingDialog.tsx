@@ -150,14 +150,15 @@ export function ConfigAiBindingDialog({ configId, canEdit, onClose, onSaved }: {
   const enabled = rows.filter(row => row.enabled);
   const deciding = enabled.filter(row => row.isDeciding);
   const primary = deciding[0] ?? enabled[0] ?? rows[0];
-  const nextTool = snapshot?.toolchains.find(tool => available(tool) && !rows.some(row => row.toolchainId === tool.id));
+  const availableTools = snapshot?.toolchains.filter(available) ?? [];
+  const nextTool = availableTools.find(tool => !rows.some(row => row.toolchainId === tool.id));
   const placeholder = !draft?.enabled && rows.length === 1 && !rows[0].toolchainId;
   const minPass = draft?.strategy === 'at_least_n' ? Number(draft.minPass) : null;
   const limit = draft?.enabled ? deciding.length : maxModels;
   const invalidN = minPass !== null && (!Number.isInteger(minPass) || minPass < 1 || minPass > limit);
-  const errors: string[] = [];
-  if (draft?.enabled && !enabled.length) errors.push('至少启用 1 个模型');
-  if (invalidN) errors.push(limit ? `N 须为 1~${limit} 的整数` : '至少启用 1 个决定项');
+  const modelCountError = draft?.enabled && !enabled.length ? '至少启用 1 个模型' : '';
+  const minPassError = invalidN ? (limit ? `N 须为 1~${limit} 的整数` : '至少启用 1 个决定项') : '';
+  const errors = [modelCountError, minPassError].filter(Boolean);
   const validated = rows.map((row, i) => {
     const id = row.toolchainId;
     const tool = snapshot?.toolchains.find(item => item.id === id);
@@ -220,7 +221,7 @@ export function ConfigAiBindingDialog({ configId, canEdit, onClose, onSaved }: {
       }
       const value = dictionary(reply.value);
       const saved = readBinding(value, configId);
-      const matchesMulti = saved && !saved.legacy && !saved.projected && saved.strategy === draft.strategy
+      const matchesProjection = saved && saved.strategy === draft.strategy
         && saved.minPassCount === minPass && saved.models.length === models.length && models.every((m, i) => {
           const actual = saved.models[i];
           return actual.toolchain_id === m.toolchain_id && actual.enabled === m.enabled && actual.is_deciding === m.is_deciding
@@ -228,7 +229,8 @@ export function ConfigAiBindingDialog({ configId, canEdit, onClose, onSaved }: {
         });
       if (!saved || typeof value?.changed !== 'boolean' || saved.enabled !== draft.enabled
         || saved.toolchainId !== base.toolchain_id || saved.timeoutMs !== base.timeout_ms
-        || (includeThreshold && value.decision_threshold !== threshold) || (!legacy && !matchesMulti)) {
+        || ((includeThreshold || 'decision_threshold' in value) && value.decision_threshold !== threshold)
+        || (!legacy && (saved.legacy || saved.projected)) || (!saved.legacy && !matchesProjection)) {
         setError(saved ? '后端未确认此配置的 AI 绑定保存结果。' : invalidBinding);
         setCheck('uncertain');
         return;
@@ -257,11 +259,15 @@ export function ConfigAiBindingDialog({ configId, canEdit, onClose, onSaved }: {
           <div role="radiogroup" aria-label="决定项策略">
             {strategies.map(([strategy, label]) => <div key={strategy} className={draft.strategy === strategy ? 'selected' : ''}>
               <label><input type="radio" name="strategy" value={strategy} checked={draft.strategy === strategy}
-                disabled={!editing} onChange={() => change({ strategy })} />{label}</label>
-              {strategy === 'at_least_n' && draft.strategy === strategy && <label>N =
-                <input type="number" name="min_pass_count" aria-label="最少通过数量" min={1} max={limit} value={draft.minPass}
-                  disabled={!editing} className={invalidN ? 'invalid' : ''} aria-invalid={invalidN}
-                  onChange={e => change({ minPass: e.target.value })} /> / {deciding.length}</label>}
+                disabled={!editing || !draft.enabled} onChange={() => change({ strategy })} />{label}</label>
+              {strategy === 'at_least_n' && draft.strategy === strategy && <div>
+                <label>N =
+                  <input type="number" name="min_pass_count" aria-label="最少通过数量" min={1} max={limit} value={draft.minPass}
+                    disabled={!editing || !draft.enabled} className={invalidN ? 'invalid' : ''} aria-invalid={invalidN}
+                    aria-describedby={invalidN ? 'config-ai-min-error' : undefined}
+                    onChange={e => change({ minPass: e.target.value })} /> / {deciding.length}</label>
+                {minPassError && <small id="config-ai-min-error" className="sub-error">{minPassError}</small>}
+              </div>}
             </div>)}
           </div>
           {draft.enabled && enabled.length > 0 && !deciding.length && <div role="status">当前无决定项模型（仅参考，不参与 NG 判定）。</div>}
@@ -269,7 +275,9 @@ export function ConfigAiBindingDialog({ configId, canEdit, onClose, onSaved }: {
         <section className="config-ai-section">
           <div className="config-ai-list-heading"><h3>AI 模型列表</h3>
             <span className="config-ai-badge">共 {rows.length} 个 · 启用 {enabled.length} · 决定项 {deciding.length}</span>
-            <button type="button" className="secondary compact" disabled={!editing || !nextTool || rows.length >= maxModels}
+            {modelCountError && <small className="sub-error">{modelCountError}</small>}
+            <button type="button" className="secondary compact"
+              disabled={!editing || !draft.enabled || !nextTool || rows.length >= maxModels || rows.length >= availableTools.length}
               onClick={() => change({ models: [...rows, newModel(nextTool!.id)] })}>+ 添加模型</button>
           </div>
           <div className="config-ai-scroll"><table aria-label="多 AI 模型绑定列表">

@@ -116,6 +116,8 @@ test('compact editor adds the next available model, moves the full row, toggles 
   assert.deepEqual(saved, [true]);
   await click(button('移除', rows()[1]));
   assert.deepEqual(all('select').map(s => s.value), ['b', 'a']);
+  assert.ok(button('+ 添加模型').disabled);
+  await click(field('enabled'));
   assert.equal(button('+ 添加模型').disabled, false);
 });
 
@@ -148,6 +150,43 @@ test('checking an empty binding seeds usable legacy selectors; switching off nev
   assert.deepEqual(saved, [true, true]);
 });
 
+test('master off locks strategy, N and Add but preserves and saves a disabled at-least-N draft', async t => {
+  const { writes, saved } = await editor(t);
+  await click(radio('at_least_n'));
+  await change('min_pass_count', '2');
+  assert.ok(save().disabled);
+  await click(field('enabled'));
+  assert.ok(all('input[name=strategy]').every(input => input.disabled));
+  assert.ok(field('min_pass_count').disabled && button('+ 添加模型').disabled);
+  await click(radio('any_pass'));
+  assert.ok(radio('at_least_n').checked);
+  assert.equal(field('min_pass_count').value, '2');
+  assert.equal(save().disabled, false);
+  await click(save());
+  assert.deepEqual(writes[0], { config_id: '12', revision: 'r1', enabled: false, strategy: 'at_least_n', min_pass_count: 2,
+    models: binding.models, toolchain_id: 'a', decision_threshold: null, timeout_ms: 700000 });
+  assert.deepEqual(saved, [true]);
+  await click(field('enabled'));
+  assert.ok(all('input[name=strategy]').every(input => !input.disabled));
+  assert.equal(field('min_pass_count').disabled, false);
+  assert.equal(button('+ 添加模型').disabled, false);
+  assert.ok(save().disabled);
+});
+
+test('an empty seeded row uses the only available toolchain slot', async t => {
+  await editor(t, { ...empty, toolchains: [tool('a'), tool('off', { enabled: false }), tool('bad', { default_timeout_ms: null })] });
+  await click(field('enabled'));
+  assert.equal(field('toolchain_id').value, '');
+  assert.ok(button('+ 添加模型').disabled);
+  await click(button('+ 添加模型'));
+  assert.equal(rows().length, 1);
+  await click(button('移除'));
+  assert.equal(button('+ 添加模型').disabled, false);
+  await click(button('+ 添加模型'));
+  assert.equal(field('toolchain_id').value, 'a');
+  assert.ok(button('+ 添加模型').disabled);
+});
+
 test('default hints keep exact threshold precision, null overrides and an unchanged receipt', async t => {
   const initial = { ...empty, models: [model('a')], toolchain_id: 'a', enabled: true,
     toolchains: [tool('a', { execution_mode: 'oneshot_process', default_decision_threshold: 0.655 })] };
@@ -161,6 +200,7 @@ test('default hints keep exact threshold precision, null overrides and an unchan
 test('the model limit is 16 even with unused enabled tools', async t => {
   const toolchains = Array.from({ length: 17 }, (_, i) => tool(`t${i}`));
   await editor(t, { ...empty, toolchains, models: toolchains.slice(0, 15).map(m => model(m.toolchain_id)), toolchain_id: 't0' });
+  await click(field('enabled'));
   await click(button('+ 添加模型'));
   assert.equal(rows().length, 16);
   assert.equal(field('toolchain_id_15').value, 't15');
@@ -213,6 +253,28 @@ test('missing, disabled and unusable tools must be repaired on active rows, not 
   assert.equal(save().disabled, false);
 });
 
+test('model count and N errors appear beside their controls and in the summary until corrected', async t => {
+  await editor(t);
+  await click(radio('at_least_n'));
+  await click(field('model_enabled_0'));
+  const modelError = () => document.querySelector('.config-ai-list-heading small.sub-error');
+  const nError = () => field('min_pass_count').closest('label').parentElement.querySelector('small.sub-error');
+  const summary = () => document.querySelector('#cfgValidationSummary');
+  assert.equal(modelError()?.textContent, '至少启用 1 个模型');
+  assert.equal(nError()?.textContent, '至少启用 1 个决定项');
+  assert.match(summary().textContent, /至少启用 1 个模型/);
+  assert.match(summary().textContent, /至少启用 1 个决定项/);
+  await click(field('model_enabled_0'));
+  assert.equal(modelError(), null);
+  await change('min_pass_count', '2');
+  assert.equal(nError()?.textContent, 'N 须为 1~1 的整数');
+  assert.match(summary().textContent, /N 须为 1~1 的整数/);
+  await change('min_pass_count', '1');
+  assert.equal(nError(), null);
+  assert.equal(summary(), null);
+  assert.equal(save().disabled, false);
+});
+
 test('zero deciding notice, active count and strict at-least-N validation follow the enabled rows', async t => {
   const { writes } = await editor(t);
   await click(field('is_deciding_0'));
@@ -242,8 +304,11 @@ test('zero deciding notice, active count and strict at-least-N validation follow
   assert.ok(save().disabled);
   await click(field('enabled'));
   assert.equal(save().disabled, false, 'auto-disabled drafts remain repairable');
+  await click(field('enabled'));
   await change('min_pass_count', '17');
+  await click(field('enabled'));
   assert.ok(save().disabled);
+  await click(field('enabled'));
   await click(radio('all_pass'));
   assert.equal(save().disabled, false);
 });
@@ -265,6 +330,31 @@ test('only a true legacy snapshot gets a legacy save, with optional threshold de
   assert.deepEqual(writes[2].models, [model('a', { timeout_ms: 700000, decision_threshold: 0.8, is_deciding: false })]);
   assert.deepEqual(saved, [true, true, true]);
 });
+
+test('a legacy save accepts a matching projected multi-AI receipt', async t => {
+  const { writes, saved } = await editor(t, legacy, p => ok({ ...binding, ...p, revision: 'r2', changed: false }));
+  await click(save());
+  assert.equal('models' in writes[0], false);
+  assert.deepEqual(saved, [false]);
+});
+
+for (const [reason, metadata] of [
+  ['explicit threshold', { decision_threshold: 0.8 }],
+  ['strategy', { ...binding, strategy: 'any_pass' }],
+  ['minimum count', { ...binding, strategy: 'at_least_n', min_pass_count: 1 }],
+  ['model role', { ...binding, models: [{ ...binding.models[0], is_deciding: false }] }],
+  ['model override', { ...binding, models: [{ ...binding.models[0], timeout_ms: 12345 }] }],
+  ['additional model', { ...binding, models: [...binding.models, model('b')] }],
+]) {
+  test(`a contradictory ${reason} in a legacy save receipt requires readback`, async t => {
+    const { saved, writes } = await editor(t, legacy, p => receipt({ ...p, ...metadata }));
+    await click(save());
+    assert.deepEqual(writes, [{ config_id: '12', revision: 'r1', enabled: true, toolchain_id: 'a', timeout_ms: 700000 }]);
+    assert.deepEqual(saved, []);
+    assert.equal(document.querySelector('[role=alert]').textContent, '后端未确认此配置的 AI 绑定保存结果。');
+    assert.ok(button('核对已保存 AI 绑定') && save().disabled && field('enabled').disabled);
+  });
+}
 
 test('partial multi keys, invalid rows, oversized arrays, malformed catalog defaults or strategies never downgrade to legacy', async t => {
   const { setStatus, show } = await editor(t, legacy);
