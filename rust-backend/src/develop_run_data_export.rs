@@ -868,7 +868,10 @@ fn resolve_ai_export_value(
             let Some(obj) = ai_snapshot.as_object() else {
                 return AiExportValue::default();
             };
-            if obj.get("status").and_then(Value::as_str) != Some("success") {
+            if !matches!(
+                obj.get("status").and_then(Value::as_str),
+                Some("success" | "partial_fault" | "fault")
+            ) {
                 return AiExportValue::default();
             }
             return normalize_ai_export(
@@ -2281,6 +2284,68 @@ mod tests {
             r#"{"ai_result":{"ai_label":"异响标签"}}"#,
         ).unwrap();
         db_path
+    }
+
+    #[test]
+    fn multi_ai_excel_exports_only_the_headline_and_aggregate_label() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = setup_mixed_export_fixture(dir.path());
+        let conn = Connection::open(&db).unwrap();
+        for (status, score, label, exported) in [
+            ("success", Some(0.48), "PASS", true),
+            ("partial_fault", Some(0.862), "FAIL", true),
+            ("fault", None, "FAIL", true),
+            ("skipped", Some(0.99), "PASS", false),
+            ("unknown", Some(0.99), "PASS", false),
+        ] {
+            let payload = json!({"judgment":"FAIL","result":{"review":{"ai_result":{
+                "status":status, "score":score, "ai_label":label,
+                "models":[{"score":0.31,"ai_label":"advisory"}]
+            }}}});
+            conn.execute(
+                "UPDATE analysis_attempt SET result_payload_json=?1 WHERE attempt_id=?2",
+                params![payload.to_string(), ATT2],
+            )
+            .unwrap();
+            let target = dir.path().join(format!("{status}.xlsx"));
+            export_authorized(
+                &db,
+                &[RUN2.into()],
+                RunDataExportOptions {
+                    include_excel: true,
+                    include_audio: false,
+                    include_database: false,
+                    include_current_csv: false,
+                },
+                &target,
+                || false,
+                || Ok(()),
+            )
+            .unwrap();
+            let mut zip = ZipArchive::new(File::open(target).unwrap()).unwrap();
+            let mut sheet = String::new();
+            zip.by_name("xl/worksheets/sheet1.xml")
+                .unwrap()
+                .read_to_string(&mut sheet)
+                .unwrap();
+            let expected_score = match score.filter(|_| exported) {
+                Some(score) => format!(r#"<c r="H2" s="2"><v>{score}</v></c>"#),
+                None => r#"<c r="H2" s="2"/>"#.to_owned(),
+            };
+            let expected_label = if exported {
+                format!(r#"<c r="I2" t="inlineStr" s="2"><is><t>{label}</t></is></c>"#)
+            } else {
+                r#"<c r="I2" s="2"/>"#.to_owned()
+            };
+            assert!(
+                sheet.contains(&expected_score),
+                "{status}: expected {expected_score}"
+            );
+            assert!(
+                sheet.contains(&expected_label),
+                "{status}: expected {expected_label}"
+            );
+        }
     }
 
     #[test]
