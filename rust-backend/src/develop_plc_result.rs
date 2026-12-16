@@ -827,6 +827,219 @@ fn check_cancelled(cancelled: &impl Fn() -> bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::develop_analysis_rpc::publication_tests::{AiCase, PublishedCapture};
+    use crate::develop_plc_output_plan::Field;
+
+    fn resolve_capture(capture: &PublishedCapture) -> Result<VerifiedPlcResult> {
+        resolve(
+            &capture.runs,
+            &capture.station,
+            &capture.checkpoint,
+            &capture.attempt.audio.audio_id,
+            &capture.attempt.attempt_id,
+            capture.revision,
+            || false,
+        )
+    }
+
+    #[test]
+    fn six_channel_multi_ai_layout_survives_limits_analysis_plc_and_replay() {
+        use crate::develop_archive_ai::{
+            load_archive_run_snapshots, resolve_archive_channel_plan, ChannelMode,
+        };
+        use crate::develop_native_binding::{BindNativeInput, NativeBindingStore};
+        use jingchen_backend::cpal_input::{HostKind, InputDevice, InputFormat};
+
+        let order = [7, 3, 6, 2, 1, 0];
+        let layout = json!({"version":2, "columns":3, "rows":2,
+            "panels":(0..6).map(|i| json!({
+                "id":format!("lane{i}"), "type":if i < 2 { "vibration_stft" } else { "stft" },
+                "row":i / 3, "column":i % 3, "row_span":1, "column_span":1,
+                "channel":format!("selected_{}", i + 1)
+            })).collect::<Vec<_>>()});
+        let capture = PublishedCapture::with_config(AiCase::AnyPass, true, |db, root| {
+            db.execute_batch("ALTER TABLE test_config_table ADD result_dashboard_layout TEXT;
+                ALTER TABLE test_config_table ADD vibration_channel_indices TEXT;
+                ALTER TABLE test_config_table ADD vibration_view_channel_index INTEGER;
+                ALTER TABLE channel_config_table ADD spl_upper_enabled INTEGER DEFAULT 1;
+                ALTER TABLE channel_config_table ADD spl_upper_limit REAL DEFAULT 120;
+                INSERT INTO channel_config_table(channel_config_id,config_id,channel_index)
+                    VALUES (3,1,7),(4,1,3),(5,1,6),(6,1,2);
+                UPDATE channel_config_table SET spl_upper_limit=110 WHERE channel_index=6;
+                UPDATE test_config_ai_binding_table SET params_json=json_set(params_json,'$.decision_threshold',0.55);
+                UPDATE plc_field_offset_table SET res_vibrate_data_offset='136.0';").unwrap();
+            db.execute("UPDATE test_config_table SET selected_channels=?1, result_dashboard_layout=?2,
+                vibration_channel_indices='[7,3]', vibration_view_channel_index=3",
+                params![json!(order).to_string(), layout.to_string()]).unwrap();
+            let calibration = json!({"version":2, "channels":(0..8).map(|i| json!({
+                "channel_index":i, "trusted":true, "channel_calibration_revision":1, "correction_db":94.0
+            })).collect::<Vec<_>>()});
+            db.execute("UPDATE managed_audio_input_table SET descriptor_input_channels=8, calibration_json=?1",
+                [calibration.to_string()]).unwrap();
+            let device = InputDevice {
+                host: HostKind::Wasapi,
+                id: "dev-a".into(),
+                name: "合成输入".into(),
+                formats: vec![InputFormat {
+                    channels: 8,
+                    min_sample_rate: 44_100,
+                    max_sample_rate: 48_000,
+                    sample_format: "F32".into(),
+                }],
+            };
+            let binding = BindNativeInput {
+                hardware_id: 31,
+                expected_hardware_revision: 2,
+                expected_binding_revision: Some(1),
+                host: device.host,
+                device_id: device.id.clone(),
+            };
+            NativeBindingStore::new(&root.join("develop_cpal_bindings.db"))
+                .bind(db, &binding, &[device])
+                .unwrap();
+
+            let limits = crate::plc_limit_values::load(db, 1).unwrap().unwrap();
+            assert_eq!(limits.reals[0].1, 110.0);
+            assert_eq!(limits.reals[6].1, 0.55);
+        });
+
+        let result = &capture.result;
+        assert_eq!(result["config_payload"]["result_dashboard_layout"], layout);
+        assert_eq!(result["review"]["ai_result"]["evidence"]["channel_order"], json!(order));
+        assert_eq!(result["dashboard_channels"], json!(order.map(|id| json!({
+            "source_channel":id, "kind":if id == 7 || id == 3 { "vibration" } else { "acoustic" },
+            "primary_vibration":id == 3
+        }))));
+        assert_eq!(result["channel_results"].as_array().unwrap().len(), 4);
+
+        let primary = result["chart_payload"]["3"]["vibration"]["overall_rms"].as_f64().unwrap();
+        let verified = resolve_capture(&capture).unwrap();
+        assert_eq!(verified.values().vibration, Some(primary));
+        assert_eq!(verified.values().ai_score, Some(0.48));
+        assert_eq!(verified.verdict(), Verdict::Pass);
+        assert!(verified.writes().contains(&S7Write::Real32 {
+            field: Field::Vibration,
+            db: 7,
+            byte: 136,
+            big_endian: (primary as f32).to_be_bytes(),
+        }));
+
+        let history = crate::develop_run_history::list(
+            &capture.runs,
+            &json!({"config_ids":["1"], "include_summaries":true}),
+        ).unwrap();
+        let entry = &history["entries"][0];
+        assert_eq!(entry["selected_channels"], json!(order));
+        assert_eq!(entry["default_playback_channel"], 6);
+        assert_eq!(entry["summary_payload"]["ai_strategy"]["strategy"], "any_pass");
+        assert_eq!(entry["summary_payload"]["ai_models"].as_array().unwrap().len(), 3);
+
+        let ids = std::slice::from_ref(&capture.attempt.audio.run_id);
+        let rows = load_archive_run_snapshots(&capture.runs, ids, &|| false).unwrap();
+        assert_eq!(rows[0].original_ai_score, Some(0.48));
+        let plan = |mode| resolve_archive_channel_plan(&rows[0], mode).unwrap().used_channel_display;
+        assert_eq!(plan(ChannelMode::PrimaryAcoustic), "CH7 (主声学)");
+        assert_eq!(plan(ChannelMode::OriginalConfig), "CH8 / CH4 / CH7 / CH3 / CH2 / CH1");
+    }
+
+    #[test]
+    fn multi_ai_resolution_writes_one_headline_and_the_strategy_verdict() {
+        for (case, verdict) in [
+            (AiCase::AllPass, Verdict::Fail),
+            (AiCase::AnyPass, Verdict::Pass),
+        ] {
+            let capture = PublishedCapture::new(case, true);
+            let verified = resolve_capture(&capture).unwrap();
+            assert_eq!(verified.verdict(), verdict);
+            assert_eq!(verified.values().ai_score, Some(0.48));
+            let bit = |field, bit, value| S7Write::Bit {
+                field,
+                db: 7,
+                byte: 0,
+                bit,
+                value,
+            };
+            assert_eq!(
+                verified.writes(),
+                &[
+                    S7Write::Int16 {
+                        field: Field::Error,
+                        db: 7,
+                        byte: 104,
+                        big_endian: [0, 0]
+                    },
+                    bit(Field::Result, 5, verdict == Verdict::Pass),
+                    S7Write::Real32 {
+                        field: Field::AiScore,
+                        db: 7,
+                        byte: 140,
+                        big_endian: 0.48_f32.to_be_bytes()
+                    },
+                    bit(Field::Finish, 4, true),
+                    bit(Field::Testing, 3, false),
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn multi_ai_resolution_rejects_repacked_non_headline_evidence() {
+        let capture = PublishedCapture::new(AiCase::AnyPass, true);
+        resolve_capture(&capture).unwrap();
+        let db = rusqlite::Connection::open(&capture.runs).unwrap();
+        for (field, value) in [
+            ("deployment_sha256", json!("ab".repeat(32))),
+            ("passed", json!(true)),
+        ] {
+            let mut altered = capture.result.clone();
+            let advisory = &mut altered["review"]["ai_result"]["models"][2];
+            assert_ne!(advisory[field], value);
+            advisory[field] = value;
+            // Recompute the outer file digest so only the AI evidence check can detect the edit.
+            let artifact = crate::develop_analysis_artifacts::publish(
+                &capture.runs,
+                &capture.attempt.attempt_id,
+                &capture.judgment,
+                &altered,
+                &|| false,
+            )
+            .unwrap();
+            db.execute(
+                "UPDATE analysis_attempt SET result_payload_json=?1 WHERE attempt_id=?2",
+                params![artifact.reference_json(), capture.attempt.attempt_id],
+            )
+            .unwrap();
+            let error = resolve_capture(&capture)
+                .err()
+                .expect("altered AI evidence accepted");
+            assert_eq!(error.0, "PLC_RESULT_INVALID");
+            assert!(error.1.contains("AI"), "{error:?}");
+        }
+    }
+
+    #[test]
+    fn multi_ai_missing_headline_only_blocks_a_mapped_score_register() {
+        for (case, verdict) in [
+            (AiCase::AllTimeout, Verdict::Fail),
+            (AiCase::AdvisoryFirstTimeout, Verdict::Pass),
+        ] {
+            let unmapped = PublishedCapture::new(case, false);
+            let verified = resolve_capture(&unmapped).unwrap();
+            assert_eq!(verified.verdict(), verdict);
+            assert_eq!(verified.values().ai_score, None);
+            assert_eq!(verified.writes().len(), 4);
+            assert!(!verified
+                .writes()
+                .iter()
+                .any(|write| matches!(write, S7Write::Real32 { .. })));
+            let mapped = PublishedCapture::new(case, true);
+            let error = resolve_capture(&mapped)
+                .err()
+                .expect("enabled AI cannot write a sentinel");
+            assert_eq!(error.0, "PLC_RESULT_METRIC_UNAVAILABLE");
+            assert!(error.1.contains("AiScore"), "{error:?}");
+        }
+    }
 
     fn legacy_vibration() -> ChannelRoles {
         parse_config_channel_roles(&json!({"vibration_view_channel_index":2})).unwrap()

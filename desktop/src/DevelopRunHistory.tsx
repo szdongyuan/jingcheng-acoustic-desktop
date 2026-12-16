@@ -12,6 +12,11 @@ import './DevelopRunHistory.css';
 
 type Cursor = { accepted_at: string; run_id: string };
 type HistorySummaryRow = Record<string, unknown> & { constrained?: boolean };
+type HistoryAiModel = {
+  id: string; displayName: string; deciding: boolean; headline: boolean; duration: number;
+  score: number | null; threshold: number | null; passed: boolean | null; fault: string | null;
+  label: string | null; error: string | null;
+};
 type HistoryEntry = {
   runId: string;
   configId: string;
@@ -34,6 +39,8 @@ type HistoryEntry = {
   recoverable: boolean;
   audio: DevelopPlaybackTarget | null;
   summary: Map<string, HistorySummaryRow>;
+  aiModels: HistoryAiModel[];
+  aiStrategy: string | null;
   steadySegment?: ChannelSteadySegmentAnalysis;
   steadySegmentChannelLabel: string | null;
   steadySegmentFailures: { channelLabel: string; reason: string | null }[];
@@ -68,6 +75,62 @@ const acousticAverageMetrics = [
 function historyChannelLabel(raw: unknown) {
   const label = text(raw, 128)?.trim();
   return label && label !== '--' ? label : null;
+}
+
+function aiText(raw: unknown) {
+  if (raw === null) return null;
+  const value = text(raw);
+  return value !== null && new TextEncoder().encode(value).length <= 4096 ? value : undefined;
+}
+
+function unitScore(value: unknown): value is number {
+  return typeof value === 'number' && value >= 0 && value <= 1;
+}
+
+// The two projections form one bounded unit. A corrupt pair must not replace
+// the saved aggregate row with a partial list or a misleading PLC score.
+function readSummaryAi(raw: unknown, strategy: Record<string, unknown> | null) {
+  if (!Array.isArray(raw) || !raw.length || raw.length > 16 || !strategy || Object.keys(strategy).length !== 6) return null;
+  const aiModels: HistoryAiModel[] = [];
+  for (const item of raw) {
+    const m = dictionary(item);
+    if (!m || Object.keys(m).length !== 12 || m.order !== aiModels.length || typeof m.is_deciding !== 'boolean'
+      || typeof m.is_headline !== 'boolean' || typeof m.duration_ms !== 'number' || !Number.isSafeInteger(m.duration_ms) || m.duration_ms < 0) return null;
+    const id = aiText(m.toolchain_id);
+    const displayName = aiText(m.display_name);
+    const label = aiText(m.ai_label);
+    const error = aiText(m.error_message);
+    if (!id?.trim() || !displayName?.trim() || label === undefined || error === undefined || aiModels.some(model => model.id === id)) return null;
+    const { score, threshold, passed, status } = m;
+    if ((score !== null && !unitScore(score)) || (threshold !== null && !unitScore(threshold))) return null;
+    if (status === 'success') {
+      if (score === null || threshold === null || passed !== (score >= threshold) || error !== null) return null;
+    } else {
+      if (score !== null || passed !== null || !error?.trim()) return null;
+      if (status === 'missing_score') {
+        if (threshold === null) return null;
+      } else if ((status !== 'timeout' && status !== 'process_error' && status !== 'protocol_error') || threshold !== null || label !== null) return null;
+    }
+    const fault = status === 'success' ? null : status === 'timeout' ? '超时' : status === 'missing_score' ? '缺分' : '异常';
+    aiModels.push({ id, displayName, deciding: m.is_deciding, headline: m.is_headline, duration: m.duration_ms,
+      score, threshold, passed, fault, label, error });
+  }
+  const deciding = aiModels.filter(m => m.deciding);
+  let headline: HistoryAiModel | undefined = deciding.length ? undefined : aiModels[0];
+  for (const model of deciding) {
+    if (model.score !== null && model.score < (headline?.score ?? Infinity)) headline = model;
+  }
+  if (strategy.deciding_count !== deciding.length || strategy.advisory_count !== aiModels.length - deciding.length
+    || strategy.deciding_passed_count !== deciding.filter(m => m.passed).length
+    || strategy.headline_toolchain_id !== (headline?.id ?? null) || aiModels.some(m => m.headline !== (m === headline))) return null;
+  const n = strategy.min_pass_count;
+  let aiStrategy: string;
+  if (strategy.strategy === 'at_least_n' && typeof n === 'number' && Number.isInteger(n) && n >= 1 && n <= deciding.length) {
+    aiStrategy = `至少 ${n} 个通过`;
+  } else if (strategy.strategy === 'all_pass' && n === null) aiStrategy = '全部通过才 OK';
+  else if (strategy.strategy === 'any_pass' && n === null) aiStrategy = '任一通过即 OK';
+  else return null;
+  return { aiModels, aiStrategy };
 }
 
 function readSummary(raw: unknown) {
@@ -109,7 +172,8 @@ function readSummary(raw: unknown) {
   const steadySegmentChannelLabel = historyChannelLabel(data?.steady_segment_channel_label)
     ?? (steadySegment ? (historyChannelLabel(summary.get('stft_score')?.channel_label)
       ?? historyChannelLabel(summary.get('spl_average')?.channel_label)) : null);
-  return { summary, steadySegment, steadySegmentChannelLabel, steadySegmentFailures, steadySegmentRowFailed };
+  const ai = readSummaryAi(data?.ai_models, dictionary(data?.ai_strategy)) ?? { aiModels: [], aiStrategy: null };
+  return { summary, ...ai, steadySegment, steadySegmentChannelLabel, steadySegmentFailures, steadySegmentRowFailed };
 }
 
 function measurement(value: unknown): string | null {
@@ -216,9 +280,14 @@ function HistoryMeasurements({ entry }: { entry: HistoryEntry }) {
   const aiRow = entry.summary.get('ai');
   const aiReal = [measurement(aiRow?.actual_display), measurement(aiRow?.actual_value)].find(value => value && value !== '-' && value !== '--');
   const aiVerdict = compactAiVerdict(aiRow, Boolean(aiReal));
+  const { aiModels, aiStrategy } = entry;
+  const multi = aiModels.length > 1;
+  const headline = aiModels.find(model => model.headline);
 
   return <div className="develop-run-measurements">
-    <table className="develop-run-summary" aria-label="检测结果明细">
+    {multi && <div className="develop-run-ai-strip"><span>策略：{aiStrategy}</span>
+      <span>PLC 主评分：{headline?.score?.toFixed(3) ?? '-'}</span></div>}
+    <table className={`develop-run-summary${multi ? ' has-multi-ai' : aiModels.length ? ' has-single-ai' : ''}`} aria-label="检测结果明细">
       <thead><tr><th scope="col">项目</th><th scope="col">实测值</th><th scope="col">电流</th><th scope="col">结果</th></tr></thead>
       <tbody>{acousticAverageMetrics.map(([key, label]) => {
         const row = entry.summary.get(key);
@@ -238,10 +307,23 @@ function HistoryMeasurements({ entry }: { entry: HistoryEntry }) {
           <td>{real ?? '--'}</td>
           <td>{currentMeasurement(row)}</td><td className={tone}>{verdict}</td>
         </tr>;
-      })}<tr key="ai"><th scope="row">AI 分析</th>
+      })}{aiModels.length === 0 ? <tr key="ai"><th scope="row">AI 分析</th>
         <td>{aiReal ?? '-'}</td>
         <td>{currentMeasurement(aiRow)}</td><td className={aiVerdict.tone}>{aiVerdict.verdict}</td>
-      </tr>{([3, 4] as const).map(index => {
+      </tr> : aiModels.map(model => {
+        const role = model.deciding ? '决定项' : '仅参考';
+        const verdict = model.fault ? (model.deciding ? '异常/NG' : '异常') : (model.passed ? 'OK' : 'NG');
+        const tone = !model.deciding ? 'advisory' : model.passed ? 'pass' : 'fail';
+        const title = [`模型：${model.displayName}`, role, `策略：${aiStrategy}`, `阈值：${model.threshold ?? '-'}`,
+          model.label && `标签：${model.label}`, model.error && `错误：${model.error}`, `耗时：${model.duration} ms`,
+          model.headline && '(主评分)'].filter(Boolean).join(' · ');
+        return <tr key={`ai-${model.id}`} className="develop-run-ai-row" title={title}>
+          <th scope="row">{multi ? <span className="develop-run-ai-label"><span className="develop-run-ai-name">AI · {model.displayName}</span>
+            <span className={`develop-run-ai-role${model.deciding ? '' : ' advisory'}`}>{role}</span></span> : 'AI 分析'}</th>
+          <td className={model.fault ? 'fail' : undefined}>{model.score?.toFixed(3) ?? model.fault}</td>
+          <td>-</td><td className={tone}><span>{verdict}{!model.deciding && '·参考'}</span></td>
+        </tr>;
+      })}{([3, 4] as const).map(index => {
         if (anyAcousticSteadyFailed) {
           return <tr key={`segment${index}`}><th scope="row">第{index}段</th>
             <td title={failureTitle}>--</td>

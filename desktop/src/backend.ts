@@ -46,6 +46,9 @@ export type AiDatasetEvalMethod = `ai.dataset_eval_${
   | 'stft_start' | 'stft_status' | 'export_errors' | 'export_status' | 'export_error_rows'
   | 'play_sample' | 'stop_playback' | 'playback_status'
 }`;
+export type ArchiveAiInferMethod = `runs.archive_ai_${
+  | 'toolchains' | 'start' | 'status' | 'results' | 'cancel' | 'export_csv' | 'export_xlsx'
+}`;
 export type CurrentMeterConfigMethod = 'config.current_meter_status' | 'config.update_current_meter';
 export type ChannelMetricsMethod = 'config.channel_metrics_status' | 'config.update_channel_metrics';
 export type ImportedAudioMethod = 'test.record_review_open' | 'test.partial_review_open' | 'test.recovered_partial_review_open'
@@ -92,6 +95,7 @@ declare global {
       invokeAiBinding?(method: AiBindingMethod, params?: Record<string, unknown>): Promise<unknown>;
       invokeAiRegistry?(method: AiRegistryMethod, params?: Record<string, unknown>): Promise<unknown>;
       invokeAiDatasetEval?(method: AiDatasetEvalMethod, params?: Record<string, unknown>): Promise<unknown>;
+      invokeArchiveAiInfer?(method: ArchiveAiInferMethod, params?: Record<string, unknown>): Promise<unknown>;
       invokeCurrentMeterConfig?(method: CurrentMeterConfigMethod, params?: Record<string, unknown>): Promise<unknown>;
       invokeChannelMetrics?(method: ChannelMetricsMethod, params?: Record<string, unknown>): Promise<unknown>;
       invokeImportedAudio?(method: ImportedAudioMethod, params?: Record<string, unknown>): Promise<unknown>;
@@ -259,6 +263,11 @@ export function invokeAiRegistry(method: AiRegistryMethod, params: Record<string
 export function invokeAiDatasetEval(method: AiDatasetEvalMethod, params: Record<string, unknown> = {}) {
   const request = window.backend?.invokeAiDatasetEval;
   return requestOperation(request && (() => request(method, params)), '测试集评估');
+}
+
+export function invokeArchiveAiInfer(method: ArchiveAiInferMethod, params: Record<string, unknown> = {}) {
+  const request = window.backend?.invokeArchiveAiInfer;
+  return requestOperation(request && (() => request(method, params)), 'AI 批量推理');
 }
 
 export function invokeCurrentMeterConfig(method: CurrentMeterConfigMethod, params: Record<string, unknown>) {

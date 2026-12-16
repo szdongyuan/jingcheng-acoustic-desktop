@@ -1,5 +1,6 @@
 //! Configuration and frame geometry frozen under a single develop DB snapshot.
 
+use crate::ai_settings::{self, MultiAiConfig, MultiAiStrategy, MAX_MULTI_AI_MODELS};
 use crate::current_meter_io::MeterPlan;
 use crate::develop_managed_inputs::{self, ManagedInputAsset};
 use jingchen_backend::audio::CaptureFilterPolicy;
@@ -206,15 +207,7 @@ impl CapturePlan {
             },
         });
         if let Some(ai) = ai {
-            config_snapshot["config"]["ai_binding"] = ai.binding;
-            if let Some(toolchain) = ai.toolchain {
-                let ai_timeout = toolchain["timeout_seconds"].as_f64().unwrap_or_default();
-                config_snapshot["analysis"]["execution_timeout_seconds"] =
-                    json!((duration * 2.0).max(30.0) + ai_timeout);
-                config_snapshot["analysis"]["toolchain"] = toolchain;
-            } else {
-                config_snapshot["analysis"]["algorithm_revision"] = json!(AI_UNAVAILABLE_REVISION);
-            }
+            ai.apply(&mut config_snapshot);
         }
         // Use the develop calibration tuple format. It identifies the physical
         // input rather than numbering the selected WAV output columns.
@@ -307,19 +300,233 @@ pub(crate) fn unavailable_golden_references(detail: &str) -> Value {
     json!({"state":"unavailable", "detail":detail.chars().take(256).collect::<String>()})
 }
 
-struct CaptureAi {
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Recipe {
+    pub toolchain_id: String,
+    pub execution_revision: String,
+    pub execution_mode: crate::ai_runtime::ExecutionMode,
+    pub entrypoint: String,
+    pub package_dir: std::path::PathBuf,
+    pub params: Value,
+    pub timeout_seconds: f64,
+}
+
+impl Recipe {
+    pub(crate) fn timeout(&self) -> Result<std::time::Duration> {
+        let millis = (self.timeout_seconds * 1000.0).round() as u64;
+        if !(1..=i32::MAX as u64).contains(&millis)
+            || millis as f64 / 1000.0 != self.timeout_seconds
+        {
+            return Err(("ANALYSIS_AI_CONFIG", "冻结 AI 超时无效".into()));
+        }
+        Ok(std::time::Duration::from_millis(millis))
+    }
+
+    pub(crate) fn valid_revision(&self) -> bool {
+        self.execution_revision
+            .strip_prefix("rust-sha256:")
+            .is_some_and(|hash| {
+                hash.len() == 64
+                    && hash
+                        .bytes()
+                        .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+            })
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct FrozenAiModel {
+    pub order: usize,
+    pub toolchain_id: String,
+    pub display_name: String,
+    pub is_deciding: bool,
+    pub decision_threshold: Option<f64>,
+    pub timeout_ms: Option<i64>,
+    pub recipe: Recipe,
+}
+
+#[derive(serde::Deserialize, serde::Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct FrozenAiStrategy {
+    pub strategy: MultiAiStrategy,
+    pub min_pass_count: Option<u32>,
+}
+
+/// Shared by capture admission (also built without audio) and the execution/verification boundary.
+pub(crate) fn frozen_multi_ai(
+    analysis: &Value,
+) -> std::result::Result<(Vec<FrozenAiModel>, FrozenAiStrategy), &'static str> {
+    use serde::Deserialize;
+    const INVALID: &str = "冻结的 AI 模型或策略无效";
+    let raw = analysis["ai_models"]
+        .as_array()
+        .filter(|rows| (1..=MAX_MULTI_AI_MODELS).contains(&rows.len()))
+        .ok_or(INVALID)?;
+    // Serde also accepts externally tagged unit variants; the snapshot wire format does not.
+    if !analysis["ai_strategy"]["strategy"].is_string() {
+        return Err(INVALID);
+    }
+    let strategy = FrozenAiStrategy::deserialize(&analysis["ai_strategy"]).map_err(|_| INVALID)?;
+    let mut models = Vec::with_capacity(raw.len());
+    let mut ids = std::collections::HashSet::new();
+    for (order, row) in raw.iter().enumerate() {
+        if !row["recipe"]["execution_mode"].is_string()
+            || !row["recipe"]["timeout_seconds"].is_f64()
+        {
+            return Err(INVALID);
+        }
+        let model = FrozenAiModel::deserialize(row).map_err(|_| INVALID)?;
+        let recipe = &model.recipe;
+        let ms = recipe.timeout().map_err(|_| INVALID)?.as_millis() as i64;
+        let threshold = &recipe.params["decision_threshold"];
+        if row.get("decision_threshold").is_none()
+            || row.get("timeout_ms").is_none()
+            || model.order != order
+            || !ai_settings::valid_id(&model.toolchain_id)
+            || !ids.insert(model.toolchain_id.clone())
+            || model.toolchain_id != recipe.toolchain_id
+            || !ai_settings::valid_id(&model.display_name)
+            || !ai_settings::valid_id(&recipe.entrypoint)
+            || !recipe.package_dir.is_absolute()
+            || !recipe
+                .package_dir
+                .to_str()
+                .is_some_and(ai_settings::valid_id)
+            || !recipe.valid_revision()
+            || !recipe.params.is_object()
+            || (!threshold.is_null()
+                && !threshold.as_f64().is_some_and(|v| (0.0..=1.0).contains(&v)))
+            || model
+                .decision_threshold
+                .is_some_and(|v| threshold.as_f64() != Some(v))
+            || model.timeout_ms.is_some_and(|v| v != ms)
+        {
+            return Err(INVALID);
+        }
+        models.push(model);
+    }
+    let primary = models.iter().position(|m| m.is_deciding).unwrap_or(0);
+    if analysis["algorithm_revision"] != "legacy-judgment/v1"
+        || analysis["toolchain"] != raw[primary]["recipe"]
+        || analysis["ai_strategy"].get("min_pass_count").is_none()
+    {
+        return Err(INVALID);
+    }
+    match (strategy.strategy, strategy.min_pass_count) {
+        (MultiAiStrategy::AllPass | MultiAiStrategy::AnyPass, None) => {}
+        (MultiAiStrategy::AtLeastN, Some(n))
+            if n > 0 && n as usize <= models.iter().filter(|m| m.is_deciding).count() => {}
+        _ => return Err(INVALID),
+    }
+    Ok((models, strategy))
+}
+
+pub(crate) struct CaptureAi {
     binding: Value,
     toolchain: Option<Value>,
+    multi: Option<(Value, Value)>,
+    timeout_seconds: f64,
+}
+
+impl CaptureAi {
+    pub(crate) fn apply(self, envelope: &mut Value) {
+        envelope["config"]["ai_binding"] = self.binding;
+        let analysis = &mut envelope["analysis"];
+        if let Some(toolchain) = self.toolchain {
+            let base = analysis["execution_timeout_seconds"].as_f64().unwrap();
+            analysis["execution_timeout_seconds"] = json!(base + self.timeout_seconds);
+            analysis["toolchain"] = toolchain;
+        } else {
+            analysis["algorithm_revision"] = json!(AI_UNAVAILABLE_REVISION);
+        }
+        if let Some((models, strategy)) = self.multi {
+            analysis["ai_models"] = models;
+            analysis["ai_strategy"] = strategy;
+        }
+    }
+
+    fn unavailable(mut binding: Value, detail: &str, multi: bool) -> Self {
+        binding["state"] = json!("unavailable");
+        binding["detail"] = json!(detail);
+        Self {
+            binding,
+            toolchain: None,
+            timeout_seconds: 0.0,
+            multi: multi.then_some((Value::Null, Value::Null)),
+        }
+    }
+}
+
+pub(crate) fn freeze_multi_ai(
+    tx: &Transaction<'_>,
+    cfg: &MultiAiConfig,
+    binding_id: Option<i64>,
+) -> std::result::Result<CaptureAi, &'static str> {
+    if !cfg.runnable() {
+        return Err("AI 绑定没有启用模型或决定项不足");
+    }
+    let primary = ai_settings::primary_mirror(&cfg.models).unwrap();
+    let mut models = Vec::new();
+    let mut timeout_seconds = 0.0;
+    let mut toolchain = None;
+    for model in cfg.models.iter().filter(|model| model.enabled) {
+        let (recipe, name) = freeze_toolchain_with_overrides(
+            tx,
+            &model.toolchain_id,
+            model.timeout_ms,
+            model.decision_threshold,
+        )?;
+        let threshold = &recipe["params"]["decision_threshold"];
+        if !threshold.is_null() && !threshold.as_f64().is_some_and(|v| (0.0..=1.0).contains(&v)) {
+            return Err("AI 工具链的判定阈值无效");
+        }
+        if model.toolchain_id == primary.toolchain_id {
+            toolchain = Some(recipe.clone());
+        }
+        timeout_seconds += recipe["timeout_seconds"].as_f64().unwrap();
+        models.push(json!({
+            "order":models.len(), "toolchain_id":model.toolchain_id, "display_name":name,
+            "is_deciding":model.is_deciding, "decision_threshold":model.decision_threshold,
+            "timeout_ms":model.timeout_ms, "recipe":recipe,
+        }));
+    }
+    let strategy = json!({"strategy":cfg.strategy,"min_pass_count":cfg.min_pass_count});
+    let binding = json!({
+        "enabled":true,"binding_id":binding_id,"toolchain_id":primary.toolchain_id,
+        "timeout_ms":primary.timeout_ms,"state":"metadata_frozen",
+        "multi_ai":{"strategy":cfg.strategy,"min_pass_count":cfg.min_pass_count,"model_count":models.len()},
+    });
+    Ok(CaptureAi {
+        binding,
+        toolchain,
+        multi: Some((Value::Array(models), strategy)),
+        timeout_seconds,
+    })
 }
 
 /// Keep the AI decision in the same SQLite snapshot as the recording geometry.
 /// Missing or malformed AI evidence leaves a required analysis with no
 /// executable recipe. It has no bearing on whether PCM can be acquired.
 fn read_capture_ai(tx: &Transaction<'_>, config_id: i64) -> Option<CaptureAi> {
+    let params = match binding_has_params(tx) {
+        Ok(true) => "params_json",
+        Ok(false) => "NULL AS params_json",
+        Err(detail) => {
+            return Some(CaptureAi::unavailable(
+                json!({"enabled":null}),
+                detail,
+                false,
+            ))
+        }
+    };
     let row = tx
         .query_row(
-            "SELECT binding_id, enabled, toolchain_id, timeout_ms, count(*) OVER ()
-           FROM main.test_config_ai_binding_table WHERE config_id = ?1",
+            &format!(
+                "SELECT binding_id, enabled, toolchain_id, timeout_ms, count(*) OVER (), {params}
+           FROM main.test_config_ai_binding_table WHERE config_id = ?1"
+            ),
             [config_id],
             |row| {
                 if row.get::<_, i64>(4)? != 1 {
@@ -337,20 +544,44 @@ fn read_capture_ai(tx: &Transaction<'_>, config_id: i64) -> Option<CaptureAi> {
                         .flatten()
                         .filter(|id| crate::ai_settings::valid_id(id));
                 let timeout = row.get::<_, Option<i64>>(3);
-                Ok((enabled, binding_id, toolchain_id, timeout))
+                let raw = ai_settings::read_text(row, "params_json", ai_settings::MAX_PARAMS_BYTES);
+                Ok((enabled, binding_id, toolchain_id, timeout, raw))
             },
         )
         .optional();
-    let (enabled, binding_id, toolchain_id, timeout) = match row {
-        Ok(None | Some((Some(false), ..))) => return None,
+    let (enabled, binding_id, toolchain_id, timeout, raw) = match row {
+        Ok(None) => return None,
         Ok(Some(binding)) => binding,
         Err(_) => {
-            return Some(CaptureAi {
-                binding: json!({"enabled":null,"state":"unavailable","detail":"无法读取冻结的 AI 绑定"}),
-                toolchain: None,
-            })
+            return Some(CaptureAi::unavailable(
+                json!({"enabled":null}),
+                "无法读取冻结的 AI 绑定",
+                false,
+            ))
         }
     };
+    let mut binding = json!({
+        "enabled":enabled,"binding_id":binding_id,"toolchain_id":toolchain_id,
+        "timeout_ms":timeout.as_ref().ok().copied().flatten(),
+    });
+    match raw
+        .map_err(|_| "AI 绑定参数无效")
+        .and_then(|text| ai_settings::parse_multi_ai_from_params(text.as_deref(), false))
+    {
+        Err(detail) => return Some(CaptureAi::unavailable(binding, detail, true)),
+        Ok(_) if enabled == Some(false) => return None,
+        Ok(Some(cfg)) => {
+            let frozen = if enabled == Some(true) {
+                freeze_multi_ai(tx, &cfg, binding_id)
+            } else {
+                Err("AI 绑定的启用设置无效")
+            };
+            return Some(
+                frozen.unwrap_or_else(|detail| CaptureAi::unavailable(binding, detail, true)),
+            );
+        }
+        Ok(None) => {}
+    }
     let recipe = match (enabled, toolchain_id.as_deref(), &timeout) {
         (Some(true), Some(id), Ok(override_ms)) => {
             freeze_toolchain_for_config(tx, id, *override_ms, Some(config_id))
@@ -359,41 +590,43 @@ fn read_capture_ai(tx: &Transaction<'_>, config_id: i64) -> Option<CaptureAi> {
         (_, None, _) => Err("已启用的 AI 绑定缺少有效工具链编号"),
         _ => Err("AI 绑定的超时设置无效"),
     };
-    let mut binding = json!({
-        "enabled":enabled,"binding_id":binding_id,"toolchain_id":toolchain_id,
-        "timeout_ms":timeout.ok().flatten(),
-        "state":if recipe.is_ok() { "metadata_frozen" } else { "unavailable" },
-    });
-    let toolchain = match recipe {
-        Ok(toolchain) => Some(toolchain),
-        Err(detail) => {
-            binding["detail"] = json!(detail);
-            None
+    Some(match recipe {
+        Ok(toolchain) => {
+            binding["state"] = json!("metadata_frozen");
+            CaptureAi {
+                binding,
+                timeout_seconds: toolchain["timeout_seconds"].as_f64().unwrap(),
+                toolchain: Some(toolchain),
+                multi: None,
+            }
         }
-    };
-    Some(CaptureAi { binding, toolchain })
+        Err(detail) => CaptureAi::unavailable(binding, detail, false),
+    })
+}
+
+fn binding_has_params(tx: &Transaction<'_>) -> std::result::Result<bool, &'static str> {
+    let mut stmt = tx
+        .prepare("PRAGMA main.table_info(test_config_ai_binding_table)")
+        .map_err(|_| "无法读取 AI 绑定表结构")?;
+    let mut rows = stmt.query([]).map_err(|_| "无法查询 AI 绑定表结构")?;
+    while let Some(row) = rows.next().map_err(|_| "无法读取 AI 绑定列信息")? {
+        if row
+            .get::<_, String>(1)
+            .map_err(|_| "无法读取 AI 绑定列名")?
+            .eq_ignore_ascii_case("params_json")
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn read_binding_decision_threshold(
     tx: &Transaction<'_>,
     config_id: i64,
     toolchain_id: &str,
-) -> std::result::Result<Option<Value>, &'static str> {
-    let has_params_json = {
-        let mut stmt = tx
-            .prepare("PRAGMA table_info(test_config_ai_binding_table)")
-            .map_err(|_| "无法读取 AI 绑定表结构")?;
-        let mut rows = stmt.query([]).map_err(|_| "无法查询 AI 绑定表结构")?;
-        let mut found = false;
-        while let Some(row) = rows.next().map_err(|_| "无法读取 AI 绑定列信息")? {
-            if row.get::<_, String>(1).ok().as_deref() == Some("params_json") {
-                found = true;
-                break;
-            }
-        }
-        found
-    };
-    if !has_params_json {
+) -> std::result::Result<Option<f64>, &'static str> {
+    if !binding_has_params(tx)? {
         return Ok(None);
     }
     let mut stmt = tx
@@ -439,7 +672,7 @@ fn read_binding_decision_threshold(
     else {
         return Err("AI 绑定 decision_threshold 必须是 0 到 1 之间的有限数字");
     };
-    Ok(Some(json!(number)))
+    Ok(Some(number))
 }
 
 pub(crate) fn freeze_toolchain(
@@ -456,6 +689,19 @@ pub(crate) fn freeze_toolchain_for_config(
     override_ms: Option<i64>,
     config_id: Option<i64>,
 ) -> std::result::Result<Value, &'static str> {
+    let threshold = config_id
+        .map(|cfg| read_binding_decision_threshold(tx, cfg, id))
+        .transpose()?
+        .flatten();
+    freeze_toolchain_with_overrides(tx, id, override_ms, threshold).map(|(recipe, _)| recipe)
+}
+
+pub(crate) fn freeze_toolchain_with_overrides(
+    tx: &Transaction<'_>,
+    id: &str,
+    override_ms: Option<i64>,
+    decision_threshold: Option<f64>,
+) -> std::result::Result<(Value, String), &'static str> {
     let (_, tool) = config_read::get_import_dependencies_in_transaction(tx, None, Some(id))
         .map_err(|_| "无法读取 AI 工具链登记")?;
     let tool = tool.ok_or("AI 工具链登记缺失")?;
@@ -489,12 +735,11 @@ pub(crate) fn freeze_toolchain_for_config(
         params_text,
     )
     .map_err(|_| "AI 工具链的配置无效")?;
-    if let Some(config_id) = config_id {
-        if let Some(threshold) = read_binding_decision_threshold(tx, config_id, id)? {
-            if let Some(map) = params.as_object_mut() {
-                map.insert("decision_threshold".into(), threshold);
-            }
+    if let Some(threshold) = decision_threshold {
+        if !(0.0..=1.0).contains(&threshold) {
+            return Err("AI 判定阈值须为 0 到 1 之间的有限数值");
         }
+        params["decision_threshold"] = json!(threshold);
     }
     let version = |key: &str| match &tool[key] {
         Value::Null => Ok(""),
@@ -515,11 +760,12 @@ pub(crate) fn freeze_toolchain_for_config(
     // Use a distinct fingerprint scheme because Python and serde_json can
     // serialize the same floating-point parameter with different spellings.
     let execution_revision = format!("rust-sha256:{:x}", Sha256::digest(bytes));
-    Ok(json!({
+    let recipe = json!({
         "toolchain_id":id,"execution_revision":execution_revision,"execution_mode":mode,
         "entrypoint":entrypoint,"package_dir":directory,"params":params,
         "timeout_seconds":timeout_ms as f64 / 1_000.0,
-    }))
+    });
+    Ok((recipe, text("display_name").unwrap_or(id).to_owned()))
 }
 
 /// Give PCM its original journal budget even when a valid optional recipe is
@@ -533,6 +779,11 @@ pub(crate) fn fit_capture_ai_context(context: &mut Value, max_bytes: usize) {
     }
     let envelope = &mut context["config"];
     envelope["analysis"]["toolchain"] = Value::Null;
+    for key in ["ai_models", "ai_strategy"] {
+        if let Some(field) = envelope["analysis"].get_mut(key) {
+            *field = Value::Null;
+        }
+    }
     envelope["analysis"]["algorithm_revision"] = json!(AI_UNAVAILABLE_REVISION);
     if let Some(duration) = envelope["config"]["analysis_duration"].as_f64() {
         envelope["analysis"]["execution_timeout_seconds"] = json!((duration * 2.0).max(30.0));
@@ -540,6 +791,13 @@ pub(crate) fn fit_capture_ai_context(context: &mut Value, max_bytes: usize) {
     envelope["config"]["ai_binding"]["state"] = json!("unavailable");
     envelope["config"]["ai_binding"]["detail"] = json!("AI 元数据超出本次录音日志容量");
     if !fits(context) {
+        if let Some(analysis) = context["config"]["analysis"].as_object_mut() {
+            analysis.remove("ai_models");
+            analysis.remove("ai_strategy");
+        }
+        if fits(context) {
+            return;
+        }
         let binding = &mut context["config"]["config"]["ai_binding"];
         *binding = json!({"enabled":binding["enabled"],"toolchain_id":binding["toolchain_id"]});
         if !fits(context) {
@@ -618,7 +876,7 @@ fn invalid(message: impl Into<String>) -> (&'static str, String) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::develop_managed_inputs::{parse_calibration_json, StoredEndpointDescriptor};
 
@@ -962,6 +1220,133 @@ mod tests {
             .unwrap()
             .starts_with("rust-sha256:"));
         assert_eq!(plan.spec.expected_frames, 1056);
+    }
+
+    pub(crate) fn install_multi(db: &rusqlite::Connection) {
+        db.execute_batch(
+            "CREATE TABLE IF NOT EXISTS test_config_ai_binding_table(binding_id INTEGER,config_id INTEGER,enabled INTEGER);
+             ALTER TABLE test_config_ai_binding_table ADD COLUMN toolchain_id TEXT;
+             ALTER TABLE test_config_ai_binding_table ADD COLUMN timeout_ms INTEGER;
+             ALTER TABLE test_config_ai_binding_table ADD COLUMN params_json TEXT;
+             CREATE TABLE ai_toolchain_table(toolchain_id TEXT, display_name TEXT, enabled INTEGER,
+                entrypoint TEXT, package_dir TEXT, execution_mode TEXT, protocol_version INTEGER,
+                default_timeout_ms INTEGER, params_json TEXT);",
+        ).unwrap();
+        let models = json!([
+            {"toolchain_id":"advice","enabled":true,"is_deciding":false,"timeout_ms":10000,"decision_threshold":0.6},
+            {"toolchain_id":"missing","enabled":false,"is_deciding":true,"timeout_ms":null,"decision_threshold":null},
+            {"toolchain_id":"main","enabled":true,"is_deciding":true,"timeout_ms":null,"decision_threshold":null}
+        ]);
+        db.execute(
+            "INSERT INTO test_config_ai_binding_table VALUES(11,1,1,'main',NULL,?1)",
+            [
+                json!({"multi_ai_v1":{"strategy":"at_least_n","min_pass_count":1,"models":models}})
+                    .to_string(),
+            ],
+        )
+        .unwrap();
+        for (id, name) in [("advice", "   "), ("main", "Primary")] {
+            db.execute(
+                "INSERT INTO ai_toolchain_table VALUES(?1,?2,1,'python mock.py',?3,
+                'resident_process',1,15000,'{\"decision_threshold\":0.55}')",
+                params![id, name, std::env::current_dir().unwrap().to_str()],
+            )
+            .unwrap();
+        }
+    }
+
+    pub(crate) fn multi_plan(db: &rusqlite::Connection) -> CapturePlan {
+        let tx = db.unchecked_transaction().unwrap();
+        let (raw, hardware) = inputs();
+        CapturePlan::freeze(raw, 1, hardware, &Value::Null, read_capture_ai(&tx, 1)).unwrap()
+    }
+
+    #[test]
+    fn multi_ai_freezes_enabled_recipes_and_trims_without_changing_legacy_keys() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        install_multi(&db);
+        let plan = multi_plan(&db);
+        let snapshot = &plan.config_snapshot;
+        let analysis = &snapshot["analysis"];
+        assert_eq!(analysis.as_object().unwrap().len(), 8);
+        let models = analysis["ai_models"].as_array().unwrap();
+        assert_eq!(models.len(), 2);
+        for (i, id, name, threshold, seconds) in [
+            (0, "advice", "advice", 0.6, 10.0),
+            (1, "main", "Primary", 0.55, 15.0),
+        ] {
+            let m = &models[i];
+            assert_eq!(m["order"], i);
+            assert_eq!(m["toolchain_id"], id);
+            assert_eq!(m["display_name"], name);
+            assert_eq!(m["is_deciding"], i == 1);
+            assert_eq!(m["recipe"]["params"]["decision_threshold"], threshold);
+            assert_eq!(m["recipe"]["timeout_seconds"], seconds);
+        }
+        assert_eq!(analysis["toolchain"], models[1]["recipe"]);
+        assert_eq!(analysis["execution_timeout_seconds"], 55.0);
+        assert_eq!(
+            analysis["ai_strategy"],
+            json!({"strategy":"at_least_n","min_pass_count":1})
+        );
+        assert!(snapshot["config"]["ai_binding"]["multi_ai"].is_object());
+        let mut context = json!({"config":snapshot});
+        let budget = context.to_string().len() - 1;
+        fit_capture_ai_context(&mut context, budget);
+        let trimmed = &context["config"]["analysis"];
+        assert_eq!(trimmed["algorithm_revision"], AI_UNAVAILABLE_REVISION);
+        assert_eq!(trimmed["execution_timeout_seconds"], 30.0);
+        for key in ["toolchain", "ai_models", "ai_strategy"] {
+            assert_eq!(trimmed.get(key), Some(&Value::Null));
+        }
+        let (raw, hardware) = inputs();
+        let baseline = CapturePlan::freeze(raw, 1, hardware, &Value::Null, None).unwrap();
+        let tight = json!({"config":baseline.config_snapshot}).to_string().len();
+        fit_capture_ai_context(&mut context, tight);
+        assert!(context.to_string().len() <= tight);
+        assert_eq!(context["config"]["analysis"].as_object().unwrap().len(), 6);
+        db.execute(
+            "UPDATE test_config_ai_binding_table SET params_json='{}'",
+            [],
+        )
+        .unwrap();
+        let legacy = multi_plan(&db).config_snapshot;
+        assert_eq!(legacy["analysis"].as_object().unwrap().len(), 6);
+        assert_eq!(legacy["analysis"]["toolchain"]["toolchain_id"], "main");
+    }
+
+    #[test]
+    fn multi_ai_frozen_strategy_requires_a_string_not_an_externally_tagged_object() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        install_multi(&db);
+        let mut analysis = multi_plan(&db).config_snapshot["analysis"].take();
+        analysis["ai_strategy"] = json!({"strategy":"all_pass","min_pass_count":null});
+        assert!(frozen_multi_ai(&analysis).is_ok());
+        analysis["ai_strategy"]["strategy"] = json!({"all_pass":null});
+        assert!(frozen_multi_ai(&analysis).is_err());
+    }
+
+    #[test]
+    fn multi_ai_bad_metadata_never_runs_the_legacy_mirror() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        install_multi(&db);
+        for sql in [
+            "UPDATE ai_toolchain_table SET enabled=0 WHERE toolchain_id='advice'",
+            "UPDATE ai_toolchain_table SET enabled=1; UPDATE test_config_ai_binding_table SET params_json=json_set(params_json,'$.multi_ai_v1.min_pass_count',2)",
+            "UPDATE test_config_ai_binding_table SET params_json='{\"multi_ai_v1\":null}'",
+            "UPDATE test_config_ai_binding_table SET params_json='{\"multi_ai_v1\":{\"bad\":1}}'",
+        ] {
+            db.execute_batch(sql).unwrap();
+            let plan = multi_plan(&db);
+            assert_eq!(plan.spec.expected_frames, 1056);
+            let snapshot = &plan.config_snapshot;
+            assert_eq!(snapshot["config"]["ai_binding"]["state"], "unavailable", "{sql}");
+            assert!(snapshot["config"]["ai_binding"]["detail"].is_string());
+            assert_eq!(snapshot["analysis"]["algorithm_revision"], AI_UNAVAILABLE_REVISION);
+            for key in ["toolchain", "ai_models", "ai_strategy"] {
+                assert_eq!(snapshot["analysis"].get(key), Some(&Value::Null));
+            }
+        }
     }
 
     #[test]

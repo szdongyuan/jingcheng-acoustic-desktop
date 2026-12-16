@@ -498,6 +498,10 @@ fn project_result(
     if !analysis.dashboard_channels.is_empty() {
         result["dashboard_channels"] = json!(analysis.dashboard_channels);
     }
+    if let Some((models, strategy)) = multi_ai_summary(&ai_payload) {
+        result["summary_payload"]["ai_models"] = models;
+        result["summary_payload"]["ai_strategy"] = strategy;
+    }
     let steady_lane = lanes
         .iter()
         .find(|lane| {
@@ -534,6 +538,36 @@ fn project_result(
     Ok(Some(ProjectedResult { judgment, result }))
 }
 
+/// Both callers have already verified the full review against the frozen attempt.
+fn multi_ai_summary(payload: &Value) -> Option<(Value, Value)> {
+    let models = payload["models"].as_array()?;
+    let headline = &payload["headline_toolchain_id"];
+    let deciding = models.iter().filter(|model| model["is_deciding"] == true);
+    let deciding_count = deciding.clone().count();
+    let strategy = json!({
+        "strategy": payload["strategy"]["strategy"],
+        "min_pass_count": payload["strategy"]["min_pass_count"],
+        "deciding_count": deciding_count,
+        "deciding_passed_count": deciding.filter(|model| model["passed"] == true).count(),
+        "advisory_count": models.len() - deciding_count,
+        "headline_toolchain_id": headline,
+    });
+    let rows = models
+        .iter()
+        .map(|model| {
+            json!({
+                "order": model["order"], "toolchain_id": model["toolchain_id"],
+                "display_name": model["display_name"], "is_deciding": model["is_deciding"],
+                "status": model["status"], "score": model["score"], "threshold": model["threshold"],
+                "passed": model["passed"], "ai_label": model["ai_label"],
+                "error_message": model["error_message"], "duration_ms": model["duration_ms"],
+                "is_headline": &model["toolchain_id"] == headline,
+            })
+        })
+        .collect();
+    Some((Value::Array(rows), strategy))
+}
+
 pub(crate) fn verify_published_ai(
     result: &Value,
     attempt: &InitialAttempt,
@@ -559,6 +593,12 @@ pub(crate) fn verify_published_ai(
     )?;
     let nested = &result["judgment_payload"];
     let summary = &result["summary_payload"];
+    let expected = multi_ai_summary(&result["review"]["ai_result"]);
+    if summary.get("ai_models") != expected.as_ref().map(|(models, _)| models)
+        || summary.get("ai_strategy") != expected.as_ref().map(|(_, strategy)| strategy)
+    {
+        return Err(invalid);
+    }
     let rows = summary["rows"].as_array();
     let Some(ai) = ai else {
         if [result, nested]
@@ -1238,6 +1278,7 @@ fn chart_bound(settings: &Value, stem: &str) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::develop_analysis_rpc::publication_tests::{AiCase, PublishedCapture};
     use jingchen_backend::develop_analysis_inputs::{FrozenDevelopAnalysis, RegisteredPcmFacts};
     use std::f64::consts::TAU;
     use std::io::Cursor;
@@ -1363,6 +1404,110 @@ mod tests {
                     assert!(lane.stft.is_some());
                     assert!(projected.result["chart_payload"][id.to_string()]["vibration"]["overall_rms"].as_f64().unwrap() > 0.0);
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn multi_ai_projection_is_ordered_compact_and_bound_to_verified_review() {
+        let capture = PublishedCapture::new(AiCase::AnyPass, true);
+        let result = &capture.result;
+        let summary = &result["summary_payload"];
+        let models = &result["review"]["ai_result"]["models"];
+        assert_eq!(
+            summary["ai_strategy"],
+            json!({
+                "strategy":"any_pass", "min_pass_count":null, "deciding_count":2,
+                "deciding_passed_count":1, "advisory_count":1, "headline_toolchain_id":"second"
+            })
+        );
+        let expected: Vec<_> = [
+            ("steady-fixture", "Fixture", 0.862), ("second", "Second", 0.48), ("advisory", "Advisory", 0.31),
+        ].into_iter().enumerate().map(|(order, (id, name, score))| json!({
+            "order":order, "toolchain_id":id, "display_name":name, "is_deciding":order < 2,
+            "status":"success", "score":score, "threshold":0.55, "passed":order == 0, "ai_label":"PASS",
+            "error_message":null, "duration_ms":models[order]["duration_ms"], "is_headline":order == 1
+        })).collect();
+        assert_eq!(summary["ai_models"], json!(expected));
+        verify_published_ai(result, &capture.attempt, "PASS").unwrap();
+        for (field, value) in [
+            ("ai_models", Value::Null),
+            ("ai_strategy", Value::Null),
+            ("ai_models", {
+                let mut rows = expected.clone();
+                rows[2]["is_headline"] = json!(true);
+                json!(rows)
+            }),
+            ("ai_strategy", {
+                let mut strategy = summary["ai_strategy"].clone();
+                strategy["deciding_passed_count"] = json!(2);
+                strategy
+            }),
+        ] {
+            let mut altered = result.clone();
+            altered["summary_payload"][field] = value;
+            assert!(
+                verify_published_ai(&altered, &capture.attempt, "PASS").is_err(),
+                "{field}"
+            );
+            altered["summary_payload"]
+                .as_object_mut()
+                .unwrap()
+                .remove(field);
+            assert!(
+                verify_published_ai(&altered, &capture.attempt, "PASS").is_err(),
+                "missing {field}"
+            );
+        }
+    }
+
+    #[test]
+    fn multi_ai_missing_score_keeps_one_decision_and_only_an_advisory_headline() {
+        for (case, passed, judgment) in [
+            (AiCase::AllTimeout, false, "FAIL"),
+            (AiCase::AdvisoryFirstTimeout, true, "PASS"),
+        ] {
+            let capture = PublishedCapture::new(case, false);
+            assert_eq!(capture.judgment, judgment);
+            let result = &capture.result;
+            let nested = &result["judgment_payload"];
+            for part in [result, nested] {
+                assert_eq!(part["ai_pass"], passed);
+                assert_eq!(part.get("ai_score"), Some(&Value::Null));
+            }
+            let check = unique_item(nested["checks"].as_array(), "metric", "ai").unwrap();
+            assert_eq!(check["status"], if passed { "ok" } else { "ng" });
+            let summary = &result["summary_payload"];
+            let row = unique_item(summary["rows"].as_array(), "item_key", "ai").unwrap();
+            assert_eq!(row["status"], if passed { "OK" } else { "NG" });
+            assert_eq!(row["constrained"], true);
+            assert_eq!(row.get("actual_value"), Some(&Value::Null));
+            let first = &summary["ai_models"][0];
+            assert_eq!(first["status"], "timeout");
+            assert_eq!(first["is_headline"], passed);
+            assert_eq!(first.get("score"), Some(&Value::Null));
+            assert_eq!(
+                summary["ai_strategy"]["headline_toolchain_id"],
+                json!(passed.then_some("steady-fixture"))
+            );
+            verify_published_ai(result, &capture.attempt, judgment).unwrap();
+        }
+    }
+
+    #[test]
+    fn legacy_and_skipped_publications_reject_even_null_multi_ai_metadata() {
+        for case in [AiCase::Legacy, AiCase::Skipped] {
+            let mut capture = PublishedCapture::new(case, false);
+            let result = &mut capture.result;
+            verify_published_ai(result, &capture.attempt, &capture.judgment).unwrap();
+            for field in ["ai_models", "ai_strategy"] {
+                assert!(result["summary_payload"].get(field).is_none());
+                result["summary_payload"][field] = Value::Null;
+                assert!(verify_published_ai(result, &capture.attempt, &capture.judgment).is_err());
+                result["summary_payload"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove(field);
             }
         }
     }

@@ -30,6 +30,10 @@ mod develop_excel_export;
 #[cfg(windows)]
 mod develop_run_data_export;
 #[cfg(windows)]
+mod develop_archive_ai;
+#[cfg(windows)]
+mod develop_archive_ai_rpc;
+#[cfg(windows)]
 mod develop_run_delete;
 #[cfg(all(windows, feature = "production-audio"))]
 mod develop_import_audio;
@@ -800,6 +804,7 @@ fn system_status(
         status["capabilities"]["develop_record_analysis"] = json!(cfg!(all(windows, feature = "production-audio")));
         status["capabilities"]["develop_capture_recovery"] = json!(cfg!(windows));
         status["capabilities"]["develop_playback"] = json!(cfg!(windows));
+        status["capabilities"]["develop_archive_ai_inference"] = json!(cfg!(windows));
         status["capabilities"]["develop_factory"] = json!(cfg!(all(windows, feature = "production-audio")));
         status["capabilities"]["develop_factory_commissioning"] = json!(cfg!(all(windows, feature = "production-audio")));
         #[cfg(all(windows, feature = "production-audio"))]
@@ -1785,6 +1790,8 @@ fn develop_method_available(method: &str) -> bool {
         | "fault_types.list" | "fault_types.add" | "fault_types.delete" | "config.fault_types" | "config.update_fault_types"
         | "runs.history" | "runs.archive" | "runs.archive_select_ids" | "runs.archive_delete" | "runs.manual_judgment_target" | "runs.judge_manual" | "runs.capture_recovery"
         | "runs.archive_fault_type_options" | "runs.archive_update_fault_type"
+        | "runs.archive_ai_picker_scope" | "runs.archive_ai_toolchains" | "runs.archive_ai_start" | "runs.archive_ai_status"
+        | "runs.archive_ai_results" | "runs.archive_ai_cancel" | "runs.archive_ai_export_start" | "runs.archive_ai_export_status"
         | "runs.capture_export_recovery" | "runs.historical_dashboard" | "runs.historical_stft"
         | "develop.export_run_audio_ticket" | "develop.export_run_audio"
         | "develop.export_run_data_ticket" | "develop.export_run_data"
@@ -2896,6 +2903,8 @@ fn serve(
     #[cfg(windows)]
     let mut dataset_eval = ai_dataset_eval_rpc::AiDatasetEvalManager::default();
     #[cfg(windows)]
+    let mut archive_ai = develop_archive_ai_rpc::ArchiveAiManager::default();
+    #[cfg(windows)]
     let mut recording = capture_rpc::RecordingController::default();
     #[cfg(windows)]
     let mut calibration = mic_calibration_rpc::CalibrationJobs::default();
@@ -3122,13 +3131,27 @@ fn serve(
             continue;
         }
         #[cfg(windows)]
+        if develop_configuration && method.starts_with("runs.archive_ai_") {
+            let auth = backend.user.as_ref().map(|(_, role)| role.as_str()).zip(session_epoch);
+            let capture_busy = resources.capture_active() || resources.is_develop_armed() || develop_arming || factory.armed();
+            let response = match archive_ai.call(method, &params, &backend.db_path, &develop_run_db, auth, capture_busy) {
+                Ok(value) => json!({"id":id,"result":value}),
+                Err((code, message)) => error_response(id, code, message),
+            };
+            if send_response(&output, &response).is_err() { break; }
+            continue;
+        }
+        #[cfg(windows)]
         if matches!(method, "auth.login" | "auth.logout" | "system.shutdown") {
             let timeout = std::time::Duration::from_secs(2);
             let playback_done = playback.release_dataset_for_auth(std::time::Duration::ZERO);
             let workers_done = dataset_eval.try_shutdown(timeout);
+            let archive_done = archive_ai.try_shutdown(timeout);
             let playback_done = playback_done || playback.release_dataset_for_auth(timeout);
             let pending = if !workers_done {
                 Some(("DATASET_EVAL_SHUTDOWN_PENDING", "测试集评估仍在清理，请稍后重试"))
+            } else if !archive_done {
+                Some(("ARCHIVE_AI_SHUTDOWN_PENDING", "批量 AI 推理仍在清理，请稍后重试"))
             } else if !playback_done {
                 Some(("PLAYBACK_SHUTDOWN_PENDING", "测试集播放设备仍在释放，请稍后重试"))
             } else { None };
@@ -4725,6 +4748,7 @@ fn serve(
                 continue;
             }
             dataset_eval.revoke_session();
+            archive_ai.revoke_session();
             playback.revoke_session();
             #[cfg(all(windows, feature = "production-audio"))]
             develop_recording.stop_session();
@@ -6012,6 +6036,8 @@ fn serve(
     #[cfg(windows)]
     dataset_eval.revoke_session();
     #[cfg(windows)]
+    archive_ai.revoke_session();
+    #[cfg(windows)]
     playback.revoke_session();
     #[cfg(windows)]
     recording.request_stop_on_disconnect();
@@ -6047,6 +6073,8 @@ fn serve(
     playback.shutdown();
     #[cfg(windows)]
     dataset_eval.shutdown();
+    #[cfg(windows)]
+    archive_ai.shutdown();
     #[cfg(windows)]
     recording.drain_on_disconnect();
     #[cfg(all(windows, feature = "production-audio"))]

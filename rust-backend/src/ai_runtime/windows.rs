@@ -41,6 +41,7 @@ use windows_sys::Win32::{
 
 const MAX_COMMAND_UNITS: usize = 32_767;
 const STOP_EXIT_CODE: u32 = 1;
+const PREFLIGHT_REAP_MS: u32 = 1_000;
 
 pub(super) struct ChildTree {
     pub(super) job: Arc<OwnedHandle>,
@@ -93,13 +94,40 @@ pub(super) struct Launched {
     pub(super) stderr: File,
 }
 
+pub(super) fn preflight(cwd: &Path, entrypoint: &str) -> io::Result<()> {
+    let (probe, _) = create_suspended(cwd, entrypoint, &[])?;
+    // Do not resume the primary thread. Close the job as a backstop to explicit
+    // termination, then give Windows a bounded period to release the image.
+    let ChildTree { job, process } = probe.tree;
+    terminate(&job);
+    drop(job);
+    match unsafe { WaitForSingleObject(process.as_raw_handle(), PREFLIGHT_REAP_MS) } {
+        WAIT_OBJECT_0 => Ok(()),
+        WAIT_TIMEOUT => Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "AI 启动预检进程关闭尚未确认",
+        )),
+        _ => Err(io::Error::last_os_error()),
+    }
+}
+
 pub(super) fn launch(cwd: &Path, entrypoint: &str, args: &[OsString]) -> io::Result<Launched> {
-    let mut argv = split_entrypoint(entrypoint)?;
-    let program = resolve_program(cwd, &argv[0])?;
-    argv[0] = program.as_os_str().to_owned();
+    let (child, thread) = create_suspended(cwd, entrypoint, args)?;
+    if unsafe { ResumeThread(thread.as_raw_handle()) } != 1 {
+        return Err(io::Error::other("无法恢复 AI 进程的主线程"));
+    }
+    Ok(child)
+}
+
+fn create_suspended(
+    cwd: &Path,
+    entrypoint: &str,
+    args: &[OsString],
+) -> io::Result<(Launched, OwnedHandle)> {
+    let mut argv = resolve_entrypoint(cwd, entrypoint)?;
     argv.extend_from_slice(args);
     let mut command = command_line(&argv)?;
-    let application = wide_z(program.as_os_str())?;
+    let application = wide_z(&argv[0])?;
     let directory = wide_z(cwd.as_os_str())?;
 
     let job = owned(unsafe { CreateJobObjectW(null(), null()) })?;
@@ -171,18 +199,18 @@ pub(super) fn launch(cwd: &Path, entrypoint: &str, args: &[OsString]) -> io::Res
         };
         return Err(io::Error::other("Windows 未确认 AI 进程的 Job Object 归属"));
     }
-    if unsafe { ResumeThread(thread.as_raw_handle()) } != 1 {
-        return Err(io::Error::other("无法恢复 AI 进程的主线程"));
-    }
-    Ok(Launched {
-        tree: ChildTree {
-            job: Arc::new(job),
-            process,
+    Ok((
+        Launched {
+            tree: ChildTree {
+                job: Arc::new(job),
+                process,
+            },
+            stdin,
+            stdout,
+            stderr,
         },
-        stdin,
-        stdout,
-        stderr,
-    })
+        thread,
+    ))
 }
 
 fn checked(result: i32) -> io::Result<()> {
@@ -336,6 +364,12 @@ pub(crate) fn executable_path(raw: &OsStr) -> io::Result<PathBuf> {
         }
     }
     Ok(program)
+}
+
+fn resolve_entrypoint(cwd: &Path, entrypoint: &str) -> io::Result<Vec<OsString>> {
+    let mut argv = split_entrypoint(entrypoint)?;
+    argv[0] = resolve_program(cwd, &argv[0])?.into_os_string();
+    Ok(argv)
 }
 
 fn resolve_program(cwd: &Path, raw: &OsStr) -> io::Result<PathBuf> {

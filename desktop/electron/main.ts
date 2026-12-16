@@ -33,6 +33,7 @@ let handlingExit = false;
 let choosingSourceFile = false;
 let choosingReportTarget = false;
 let exportingRunAudio = false;
+let archiveAiExporting = false;
 
 type SourceFilePicker = {
   authorize: string;
@@ -76,6 +77,11 @@ const aiDatasetEvalMethods = new Set([
   "ai.dataset_eval_stft_start", "ai.dataset_eval_stft_status",
   "ai.dataset_eval_export_errors", "ai.dataset_eval_export_status", "ai.dataset_eval_export_error_rows",
   "ai.dataset_eval_play_sample", "ai.dataset_eval_stop_playback", "ai.dataset_eval_playback_status",
+]);
+const archiveAiPickerScope = "runs.archive_ai_picker_scope";
+const archiveAiInferMethods = new Set([
+  "runs.archive_ai_toolchains", "runs.archive_ai_start", "runs.archive_ai_status", "runs.archive_ai_results",
+  "runs.archive_ai_cancel", "runs.archive_ai_export_csv", "runs.archive_ai_export_xlsx",
 ]);
 const privateFileMethods = new Set([
   aiDatasetEvalPickerScope, aiDatasetEvalCsvWrite, aiDatasetEvalCsvStatus,
@@ -465,12 +471,114 @@ function installIpc(): void {
       } };
     }
   });
+  ipcMain.handle("backend:archive-ai-infer", async (event, method: unknown, params: unknown) => {
+    let rpcAttempted = false;
+    let exportRunning = false;
+    let ownsExportLock = false;
+    try {
+      const owner = mainWindow;
+      if (!owner || !trustedSender(event) || typeof method !== "string" || !archiveAiInferMethods.has(method)) {
+        return { ok: false, error: { code: "FORBIDDEN", message: "不允许此操作", requestMayHaveBeenSent: false } };
+      }
+      const activeBackend = backend;
+      if (!activeBackend) throw new BackendError("BACKEND_UNAVAILABLE", "后端尚未启动");
+      if (method !== "runs.archive_ai_export_csv" && method !== "runs.archive_ai_export_xlsx") {
+        rpcAttempted = true;
+        return { ok: true, value: await activeBackend.invoke(method, params) };
+      }
+
+      if (archiveAiExporting) throw new BackendError("ARCHIVE_AI_BUSY", "已有导出任务正在进行，请等待完成");
+      const format = method === "runs.archive_ai_export_csv" ? "csv" : "xlsx";
+      const jobId = (params as { job_id?: unknown } | null | undefined)?.job_id;
+      if (typeof jobId !== "string" || !jobId) throw new BackendError("INVALID_REQUEST", "批量 AI 推理任务编号无效");
+      if (choosingSourceFile) throw new BackendError("BACKEND_BUSY", "正在选择文件或目录");
+      // Keep Rust's single export status slot reserved until this request observes the result.
+      archiveAiExporting = true;
+      ownsExportLock = true;
+      const sessionChangedMessage = "导出会话已变化，请重新选择保存路径";
+      const ensureSender = () => {
+        if (owner !== mainWindow || activeBackend !== backend || !trustedSender(event)) {
+          throw new BackendError("AUTH_SESSION_CHANGED", sessionChangedMessage);
+        }
+      };
+      let scope: string;
+      let target: string;
+      choosingSourceFile = true;
+      try {
+        const authorization = await activeBackend.invoke(archiveAiPickerScope, {}) as { session?: unknown } | null;
+        if (typeof authorization?.session !== "string" || !authorization.session) {
+          throw new BackendError("INVALID_REPLY", "无法确认对比报告导出会话");
+        }
+        scope = authorization.session;
+        ensureSender();
+        const now = new Date();
+        const [month, day, hour, minute, second] = [now.getMonth() + 1, now.getDate(), now.getHours(), now.getMinutes(), now.getSeconds()]
+          .map(part => String(part).padStart(2, "0"));
+        const selection = await dialog.showSaveDialog(owner, {
+          title: "导出 AI 批量推理对比报告",
+          defaultPath: `AI批量推理对比_${now.getFullYear()}${month}${day}_${hour}${minute}${second}.${format}`,
+          filters: [{ name: format === "csv" ? "CSV 文件" : "Excel 文件", extensions: [format] }],
+        });
+        if (selection.canceled) return { ok: true, value: { canceled: true } };
+        if (!selection.filePath || !path.isAbsolute(selection.filePath) || path.extname(selection.filePath) !== `.${format}`) {
+          throw new BackendError("INVALID_TARGET", `请选择有效的 .${format} 文件保存路径`);
+        }
+        target = selection.filePath;
+        ensureSender();
+        const current = await activeBackend.invoke(archiveAiPickerScope, {}).catch(error => {
+          if (error instanceof BackendError && (error.code === "UNAUTHENTICATED" || error.code === "FORBIDDEN")) {
+            throw new BackendError("AUTH_SESSION_CHANGED", sessionChangedMessage);
+          }
+          throw error;
+        }) as { session?: unknown } | null;
+        ensureSender();
+        if (current?.session !== scope) throw new BackendError("AUTH_SESSION_CHANGED", sessionChangedMessage);
+      } finally {
+        choosingSourceFile = false;
+      }
+
+      rpcAttempted = true;
+      const ack = await activeBackend.invoke("runs.archive_ai_export_start", {
+        job_id: jobId, format, target_path: target, session: scope,
+      }) as { export_id?: unknown; phase?: unknown } | null;
+      exportRunning = true;
+      if (typeof ack?.export_id !== "string" || !ack.export_id || ack.phase !== "running") {
+        throw new BackendError("INVALID_REPLY", "无法确认对比报告导出任务");
+      }
+      for (;;) {
+        const status = await activeBackend.invoke("runs.archive_ai_export_status", { export_id: ack.export_id }) as {
+          phase?: unknown; target_path?: unknown; fatal_error?: { code?: unknown; message?: unknown };
+        } | null;
+        if (status?.phase === "completed" && status.target_path === target) {
+          return { ok: true, value: { canceled: false, target_path: target, format } };
+        }
+        if (status?.phase === "failed" || status?.phase === "cancelled") {
+          const error = status.fatal_error;
+          if (typeof error?.code === "string" && typeof error.message === "string") {
+            exportRunning = false;
+            throw new BackendError(error.code, error.message);
+          }
+        }
+        if (status?.phase !== "running") throw new BackendError("INVALID_REPLY", "对比报告导出状态无效");
+        await new Promise(resolve => setTimeout(resolve, 100));
+      }
+    } catch (error) {
+      return { ok: false, error: {
+        code: error instanceof BackendError ? error.code : "BACKEND_ERROR",
+        message: error instanceof Error ? error.message : "AI 批量推理请求失败",
+        requestMayHaveBeenSent: exportRunning || (rpcAttempted && (!(error instanceof BackendError) || error.requestMayHaveBeenSent)),
+      } };
+    } finally {
+      if (ownsExportLock) archiveAiExporting = false;
+    }
+  });
   ipcMain.handle("backend:invoke", async (event, method: unknown, params: unknown, settlementToken: unknown) => {
     if (!trustedSender(event)) {
       return { ok: false, error: { code: "FORBIDDEN", message: "不允许此窗口访问后端" } };
     }
     if (typeof method !== "string" || method === "system.shutdown" || method === "records.report_publish"
-      || method === aiPickerScopeMethod || aiRegistryMethods.has(method) || aiDatasetEvalMethods.has(method) || privateFileMethods.has(method)) {
+      || method.startsWith("runs.archive_ai_") || method === aiPickerScopeMethod || aiRegistryMethods.has(method)
+      || aiDatasetEvalMethods.has(method) || privateFileMethods.has(method)) {
       return { ok: false, error: { code: "FORBIDDEN", message: "不允许此操作" } };
     }
     try {

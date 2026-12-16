@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNod
 import { createPortal } from 'react-dom';
 import { dictionary } from './analysisData';
 import { AnalysisDashboard, HistoricalAnalysisDashboard } from './AnalysisDashboard';
+import { ArchiveAiInferenceDialog } from './ArchiveAiInferenceDialog';
 import { ArchiveFaultEditor, type ArchiveFaultScope, type ArchiveFaultVersion } from './ArchiveFaultEditor';
 import { parseAnalysisResult, type AnalysisState } from './analysisResult';
 import { errorMessage, exportDevelopRunAudio, exportDevelopRunData, invoke, type RunDataExportOptions } from './backend';
@@ -30,7 +31,7 @@ type Reply = { available: boolean; entries: Row[]; next_cursor: Cursor | null };
 type Outcome = 'PASS' | 'FAIL' | 'unjudged';
 type Search = { sn: string; model: string; fault: string; outcomes: Outcome[]; start: string; end: string; useStart: boolean; useEnd: boolean };
 type Filters = { sn?: string; model_exact?: string; fault_type?: string; judgments?: Outcome[]; accepted_from_utc?: string; accepted_before_utc?: string };
-type SelectedRun = { audioId: string | null; issue: string | null; faultVersion: ArchiveFaultVersion | null; terminal: boolean };
+type SelectedRun = { audioId: string | null; issue: string | null; faultVersion: ArchiveFaultVersion | null; terminal: boolean; judgment?: Row['judgment'] };
 type ArchiveDialog = { kind: 'history'; runId: string; fallbackRow: Row; fallbackTarget: HistoricalDashboardSelection }
   | { kind: 'preview'; runId: string; audioId: string }
   | { kind: 'playback'; target: DevelopPlaybackTarget };
@@ -106,7 +107,7 @@ function selectRun(row: Row): SelectedRun {
     || (row.audio.container_format !== 'WAV_PCM' && row.audio.container_format !== 'WAV_IEEE_FLOAT')) {
     issue = '该项音频不属于原生 WAV 录音';
   }
-  return { audioId, issue, faultVersion: archiveFaultVersion(row), terminal: terminal.has(row.state) };
+  return { audioId, issue, faultVersion: archiveFaultVersion(row), terminal: terminal.has(row.state), judgment: row.judgment };
 }
 
 function archiveFaultVersion(row: Row): ArchiveFaultVersion | null {
@@ -117,7 +118,7 @@ function archiveFaultVersion(row: Row): ArchiveFaultVersion | null {
     judgment_source: row.judgment_source, fault_type: row.fault_type ?? null };
 }
 
-export function DevelopArchive({ supported, available, captureActive = false, exportSupported, dataExportSupported = false, deleteSupported = false, selectIdsSupported = false, importSupported, importPreviewSupported, faultTypesSupported = false, playback, historyCache, onExportingChange, onImportDialogChange, onRunsDeleted }: {
+export function DevelopArchive({ supported, available, captureActive = false, exportSupported, dataExportSupported = false, deleteSupported = false, selectIdsSupported = false, importSupported, importPreviewSupported, faultTypesSupported = false, aiInferSupported = false, canAiInfer = false, playback, historyCache, onExportingChange, onImportDialogChange, onRunsDeleted }: {
   supported: boolean; available: boolean; captureActive?: boolean; exportSupported: boolean; playback?: DevelopPlayback;
   dataExportSupported?: boolean;
   deleteSupported?: boolean;
@@ -125,6 +126,8 @@ export function DevelopArchive({ supported, available, captureActive = false, ex
   importSupported: boolean;
   importPreviewSupported: boolean;
   faultTypesSupported?: boolean;
+  aiInferSupported?: boolean;
+  canAiInfer?: boolean;
   historyCache?: HistoricalAnalysisCache;
   onExportingChange: (active: boolean) => void;
   onImportDialogChange: (open: boolean) => void;
@@ -146,6 +149,8 @@ export function DevelopArchive({ supported, available, captureActive = false, ex
   const selectionRequest = useRef<symbol | null>(null);
   const [exporting, setExporting] = useState(false);
   const [exportDialogOpen, setExportDialogOpen] = useState(false);
+  const [aiInferOpen, setAiInferOpen] = useState(false);
+  const aiInferButton = useRef<HTMLButtonElement>(null);
   const [exportOptions, setExportOptions] = useState<RunDataExportOptions>(defaultDataExportOptions);
   const [deleting, setDeleting] = useState(false);
   const [deleteConfirmIds, setDeleteConfirmIds] = useState<string[] | null>(null);
@@ -173,8 +178,12 @@ export function DevelopArchive({ supported, available, captureActive = false, ex
   const faultVersions = [...selected.values()].flatMap(entry => entry.faultVersion ? [entry.faultVersion] : []);
   const allKnownTerminal = [...selected.values()].every(entry => entry.terminal !== false);
   const canEditBatch = selectedRunIds.length > 0 && selectedRunIds.length <= maxSelectedRuns && allKnownTerminal;
-  const dialogOpen = dialog !== null || faultScope?.kind === 'batch' || exportDialogOpen || deleteConfirmIds !== null;
+  const dialogOpen = dialog !== null || faultScope?.kind === 'batch' || exportDialogOpen || deleteConfirmIds !== null || aiInferOpen;
   const unavailable = !supported || !available || busy || exporting || deleting || selectingAll;
+  const aiInferDisabledReason = !canAiInfer ? '仅管理员或工程师可执行批量 AI 模型推理'
+    : captureActive ? '当前正在录音，录音结束后可执行 AI 模型推理'
+      : unavailable || importOpen || dialogOpen || faultScope !== null ? '当前存在进行中的操作或弹窗，请先完成后再试'
+        : selected.size === 0 ? '请先勾选至少 1 条历史运行记录' : undefined;
   const blocked = unavailable || importOpen || dialogOpen;
   const captureBlocked = blocked || captureActive;
   const playbackAvailable = !unavailable && !captureActive;
@@ -563,6 +572,8 @@ export function DevelopArchive({ supported, available, captureActive = false, ex
         }}>
         {exporting ? '正在导出…' : '导出'}
       </button>}
+      {aiInferSupported && <button className="secondary" type="button" ref={aiInferButton} disabled={!!aiInferDisabledReason}
+        title={aiInferDisabledReason ?? '对已选历史录音执行只读 AI 模型批量推理'} onClick={() => setAiInferOpen(true)}>AI 模型推理</button>}
       {faultTypesSupported && <button className="secondary" type="button" disabled={blocked || !canEditBatch}
         title={selected.size > maxSelectedRuns ? `单次批量修改最多支持 ${maxSelectedRuns} 条，当前已选 ${selected.size} 条` : undefined}
         onClick={() => openFaults({ kind: 'batch', runIds: selectedRunIds, selected: faultVersions })}>批量修改故障类型</button>}
@@ -696,6 +707,9 @@ export function DevelopArchive({ supported, available, captureActive = false, ex
       </div>
     </ArchiveDetail>}
     {faultScope && editFault(faultScope)}
+    {aiInferOpen && <ArchiveAiInferenceDialog runIds={selectedRunIds}
+      originalJudgments={selectedRunIds.map(id => (visibleSelections.get(id) ?? selected.get(id))?.judgment)}
+      returnFocusTo={aiInferButton.current} onClose={() => setAiInferOpen(false)} onActiveChange={onExportingChange} />}
     {exportDialogOpen && <DataExportOptionsDialog count={selected.size} options={exportOptions} exporting={exporting}
       onChange={setExportOptions} onCancel={() => { if (!exporting) setExportDialogOpen(false); }}
       onConfirm={() => void saveData(exportOptions)} />}

@@ -11,8 +11,9 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use crate::ai_settings::{
-    hash_row, read_text, runtime_recipe, table_columns, usable_tool, valid_id, MAX_ID_BYTES,
-    MAX_PARAMS_BYTES, MAX_REVISION_BYTES, MAX_TEXT_BYTES,
+    hash_row, parse_multi_ai_from_params, primary_mirror, read_text, runtime_recipe, table_columns,
+    update_params_json, usable_tool, valid_id, MultiAiConfig, MAX_ID_BYTES, MAX_PARAMS_BYTES,
+    MAX_REVISION_BYTES, MAX_TEXT_BYTES,
 };
 
 type Error = (&'static str, String);
@@ -56,10 +57,21 @@ struct Record {
     budget: usize,
 }
 
+enum BindingLink {
+    Legacy(i64),
+    Multi {
+        binding_id: i64,
+        config_id: i64,
+        enabled: bool,
+        params_json: Option<String>,
+        cfg: MultiAiConfig,
+    },
+}
+
 struct Snapshot {
     toolchain: ToolchainRecipe,
     revision: String,
-    linked_count: usize,
+    links: Vec<BindingLink>,
 }
 
 impl Snapshot {
@@ -68,7 +80,7 @@ impl Snapshot {
             "toolchain_id": self.toolchain.toolchain_id,
             "revision": self.revision,
             "toolchain": self.toolchain,
-            "linked_count": self.linked_count,
+            "linked_count": self.links.len(),
         })
     }
 }
@@ -264,23 +276,68 @@ fn delete(db_path: &Path, id: &str, revision: &str) -> Result<Value> {
     } else {
         ""
     };
+    let legacy_sql = format!(
+        "UPDATE OR ABORT main.{BINDING_TABLE} SET enabled=0,toolchain_id=NULL{timestamp}
+         WHERE binding_id=?1"
+    );
+    let multi_sql = format!(
+        "UPDATE OR ABORT main.{BINDING_TABLE} SET enabled=?1,toolchain_id=?2,
+         timeout_ms=?3,params_json=?4{timestamp} WHERE binding_id=?5"
+    );
     let changes_before = tx.total_changes();
-    let cleared = tx
-        .execute(
-            &format!(
-                "UPDATE OR ABORT main.{BINDING_TABLE} SET enabled=0,toolchain_id=NULL{timestamp}
-                  WHERE toolchain_id=?1 COLLATE BINARY"
-            ),
-            [id],
-        )
+    let linked_count = current.links.len();
+    let mut cleared = 0;
+    for link in current.links {
+        let affected = match link {
+            BindingLink::Legacy(binding_id) => tx
+                .prepare_cached(&legacy_sql)
+                .map_err(db_error)?
+                .execute([binding_id]),
+            BindingLink::Multi {
+                binding_id,
+                config_id,
+                enabled,
+                params_json,
+                mut cfg,
+            } => {
+                cfg.models.retain(|model| model.toolchain_id != id);
+                let enabled_after = enabled && cfg.runnable();
+                let primary = primary_mirror(&cfg.models);
+                if let Some(replacement) = primary {
+                    if read_recipe(&tx, &replacement.toolchain_id)?.is_none() {
+                        return Err(invalid(format!(
+                            "配置 {config_id} 的替代 AI 工具链「{}」不存在，请先修复或移除此模型后再删除",
+                            replacement.toolchain_id
+                        )));
+                    }
+                }
+                let params = update_params_json(
+                    params_json.as_deref(),
+                    primary.and_then(|m| m.decision_threshold),
+                    Some(&cfg),
+                )?;
+                tx.prepare_cached(&multi_sql).map_err(db_error)?.execute((
+                    enabled_after,
+                    primary.map(|m| m.toolchain_id.as_str()),
+                    primary.and_then(|m| m.timeout_ms),
+                    params,
+                    binding_id,
+                ))
+            }
+        }
         .map_err(db_error)?;
+        if affected != 1 {
+            return Err(side_effect());
+        }
+        cleared += affected;
+    }
     let removed = tx
         .execute(
             &format!("DELETE FROM main.{TOOL_TABLE} WHERE toolchain_id=?1 COLLATE BINARY"),
             [id],
         )
         .map_err(db_error)?;
-    if cleared != current.linked_count
+    if cleared != linked_count
         || removed != 1
         || tx.total_changes().checked_sub(changes_before) != Some(cleared as u64 + 1)
         || read_recipe(&tx, id)?.is_some()
@@ -296,11 +353,11 @@ fn snapshot(conn: &Connection, id: &str) -> Result<Option<Snapshot>> {
         return Ok(None);
     };
     record.digest.update(b"\0bindings\0");
-    let linked_count = hash_bindings(conn, id, &mut record.digest, &mut record.budget)?;
+    let links = hash_bindings(conn, id, &mut record.digest, &mut record.budget)?;
     Ok(Some(Snapshot {
         toolchain: record.toolchain,
         revision: format!("{:x}", record.digest.finalize()),
-        linked_count,
+        links,
     }))
 }
 
@@ -366,43 +423,63 @@ fn hash_bindings(
     id: &str,
     digest: &mut Sha256,
     budget: &mut usize,
-) -> Result<usize> {
+) -> Result<Vec<BindingLink>> {
     let columns = table_columns(conn, BINDING_TABLE)?;
     let fields = projection(
         &columns,
-        ["enabled", "timeout_ms", "updated_time"].into_iter(),
+        ["enabled", "timeout_ms", "updated_time", "params_json"].into_iter(),
         digest,
     );
     let sql = format!(
-        "SELECT binding_id,config_id,{fields} FROM main.{BINDING_TABLE}
-                       WHERE toolchain_id=?1 COLLATE BINARY ORDER BY binding_id LIMIT ?2"
+        "SELECT binding_id,config_id,toolchain_id,{fields} FROM main.{BINDING_TABLE} ORDER BY binding_id"
     );
     let mut statement = conn.prepare(&sql).map_err(db_error)?;
-    let mut rows = statement
-        .query((id, (MAX_LINKS + 1) as i64))
-        .map_err(db_error)?;
-    let mut linked = BTreeSet::new();
+    let mut rows = statement.query([]).map_err(db_error)?;
+    let mut config_ids = BTreeSet::new();
+    let mut links = Vec::new();
     let mut previous = 0;
     while let Some(row) = rows.next().map_err(db_error)? {
+        let params_json =
+            read_text(row, "params_json", MAX_PARAMS_BYTES).map_err(invalid_schema)?;
+        let multi =
+            parse_multi_ai_from_params(params_json.as_deref(), true).map_err(invalid_schema)?;
+        let primary = read_text(row, "toolchain_id", MAX_ID_BYTES).map_err(invalid_schema)?;
+        if primary.as_deref() != Some(id)
+            && !multi
+                .as_ref()
+                .is_some_and(|cfg| cfg.models.iter().any(|m| m.toolchain_id == id))
+        {
+            continue;
+        }
         let binding: i64 = row.get(0).map_err(db_error)?;
         let config: i64 = row.get(1).map_err(db_error)?;
-        if linked.len() >= MAX_LINKS {
+        if links.len() >= MAX_LINKS {
             return Err(("AI_CATALOG_TOO_LARGE", "此 AI 工具链关联的配置过多".into()));
         }
-        if binding <= previous || config <= 0 || !linked.insert(config) {
+        if binding <= previous || config <= 0 || !config_ids.insert(config) {
             return Err(invalid_schema("旧库中的 AI 配置关联不唯一或编号无效"));
         }
         previous = binding;
         hash_row(row, digest, budget)?;
+        links.push(match multi {
+            Some(cfg) => BindingLink::Multi {
+                binding_id: binding,
+                config_id: config,
+                enabled: row.get("enabled").map_err(db_error)?,
+                params_json,
+                cfg,
+            },
+            None => BindingLink::Legacy(binding),
+        });
     }
-    Ok(linked.len())
+    Ok(links)
 }
 
 pub(crate) fn binding_revision(conn: &Connection, id: &str) -> Result<(usize, String)> {
     let mut digest = Sha256::new();
     digest.update(b"jingchen-ai-toolchain-bindings-v1");
     let mut budget = MAX_REVISION_BYTES;
-    let count = hash_bindings(conn, id, &mut digest, &mut budget)?;
+    let count = hash_bindings(conn, id, &mut digest, &mut budget)?.len();
     Ok((count, format!("{:x}", digest.finalize())))
 }
 
@@ -710,6 +787,323 @@ mod tests {
             .unwrap(),
             ("keep".to_owned(), "original time".to_owned())
         );
+    }
+
+    fn model(id: &str, enabled: bool, deciding: bool) -> Value {
+        json!({"toolchain_id":id, "enabled":enabled, "is_deciding":deciding,
+               "timeout_ms":null, "decision_threshold":null})
+    }
+
+    #[test]
+    fn registry_hashes_nonprimary_references_and_their_entire_params_once() {
+        let (directory, conn) = fixture();
+        let path = directory.path().join("registry.db");
+        for id in ["one", "two"] {
+            io_save(&path, None, &recipe(directory.path(), id)).unwrap();
+        }
+        let mut params = json!({"keep":1,"multi_ai_v1":{
+            "strategy":"all_pass", "min_pass_count":null,
+            "models":[model("one",true,true),model("two",false,true)]
+        }});
+        conn.execute(
+            "INSERT INTO test_config_ai_binding_table VALUES (1,10,'one',1,NULL,?1,'old')",
+            [params.to_string()],
+        )
+        .unwrap();
+        let before = snapshot(&conn, "two").unwrap().unwrap().wire();
+        let (links, token) = binding_revision(&conn, "two").unwrap();
+        assert_eq!(links, 1);
+        assert_eq!(before["linked_count"], 1);
+        assert_eq!(binding_revision(&conn, "one").unwrap().0, 1);
+        params["keep"] = json!(2);
+        conn.execute(
+            "UPDATE test_config_ai_binding_table SET params_json=?1",
+            [params.to_string()],
+        )
+        .unwrap();
+        let (links, updated) = binding_revision(&conn, "two").unwrap();
+        assert_eq!(links, 1);
+        assert_ne!(updated, token);
+        assert_eq!(
+            delete(&path, "two", before["revision"].as_str().unwrap())
+                .unwrap_err()
+                .0,
+            "STALE_AI_TOOLCHAIN"
+        );
+        let current = snapshot(&conn, "two").unwrap().unwrap();
+        params["multi_ai_v1"]["models"][1]["is_deciding"] = json!(false);
+        conn.execute(
+            "UPDATE test_config_ai_binding_table SET params_json=?1",
+            [params.to_string()],
+        )
+        .unwrap();
+        assert_eq!(
+            delete(&path, "two", &current.revision).unwrap_err().0,
+            "STALE_AI_TOOLCHAIN"
+        );
+        assert!(read_recipe(&conn, "two").unwrap().is_some());
+    }
+
+    #[test]
+    fn link_limit_counts_matching_configs_not_unrelated_rows_scanned() {
+        let (_directory, conn) = fixture();
+        conn.execute_batch(
+            "WITH RECURSIVE ids(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM ids WHERE n<16385)
+             INSERT INTO test_config_ai_binding_table(binding_id,config_id,enabled)
+             SELECT n,n,0 FROM ids",
+        )
+        .unwrap();
+        let raw = json!({"multi_ai_v1":{"strategy":"all_pass", "min_pass_count":null,
+                        "models":[model("one",true,true),model("two",false,true)]}})
+        .to_string();
+        conn.execute(
+            "UPDATE test_config_ai_binding_table SET params_json=?1 WHERE binding_id=16385",
+            [&raw],
+        )
+        .unwrap();
+        assert_eq!(binding_revision(&conn, "two").unwrap().0, 1);
+        conn.execute(
+            "UPDATE test_config_ai_binding_table SET params_json=?1",
+            [&raw],
+        )
+        .unwrap();
+        assert_eq!(
+            binding_revision(&conn, "two").unwrap_err().0,
+            "AI_CATALOG_TOO_LARGE"
+        );
+    }
+
+    #[test]
+    fn malformed_params_fail_closed_even_when_the_top_level_id_is_unrelated() {
+        let (directory, conn) = fixture();
+        let path = directory.path().join("registry.db");
+        let original = io_save(&path, None, &recipe(directory.path(), "one")).unwrap();
+        conn.execute_batch(
+            "INSERT INTO test_config_ai_binding_table VALUES (1,10,NULL,0,NULL,NULL,'old')",
+        )
+        .unwrap();
+        for raw in [
+            r#"{"multi_ai_v1":null}"#,
+            r#"{"multi_ai_v1":{"bad":1}}"#,
+            "  {broken",
+            "non-json multi_ai_v1",
+            &"x".repeat(MAX_PARAMS_BYTES + 1),
+        ] {
+            conn.execute(
+                "UPDATE test_config_ai_binding_table SET params_json=?1",
+                [raw],
+            )
+            .unwrap();
+            assert_eq!(
+                binding_revision(&conn, "one").unwrap_err().0,
+                "INVALID_SCHEMA"
+            );
+            assert_eq!(
+                call("ai.toolchain_status", &path, &json!({"toolchain_id":"one"}))
+                    .unwrap_err()
+                    .0,
+                "INVALID_SCHEMA"
+            );
+            assert_eq!(
+                delete(&path, "one", original["revision"].as_str().unwrap())
+                    .unwrap_err()
+                    .0,
+                "INVALID_SCHEMA"
+            );
+            assert!(read_recipe(&conn, "one").unwrap().is_some());
+        }
+    }
+
+    #[test]
+    fn delete_rolls_back_missing_primary_promotion_until_the_draft_is_repaired() {
+        let (directory, conn) = fixture();
+        let path = directory.path().join("registry.db");
+        io_save(&path, None, &recipe(directory.path(), "installed")).unwrap();
+        // The earlier legacy link must also survive a failure on the draft.
+        conn.execute_batch(
+            "CREATE TABLE test_config_table(config_id INTEGER PRIMARY KEY);
+             INSERT INTO test_config_table VALUES (10),(902);
+             INSERT INTO test_config_ai_binding_table VALUES (1,10,'installed',1,5000,'{}','old');",
+        )
+        .unwrap();
+        let params = json!({"multi_ai_v1":{
+            "strategy":"all_pass", "min_pass_count":null,
+            "models":[model("installed",true,true),model("missing",true,true)]
+        }});
+        conn.execute(
+            "INSERT INTO test_config_ai_binding_table VALUES (2,902,'installed',0,NULL,?1,'old')",
+            [params.to_string()],
+        )
+        .unwrap();
+        let draft = || {
+            crate::ai_settings::call("config.ai_status", &path, &json!({"config_id":"902"}))
+                .unwrap()
+        };
+        let before = draft();
+        let current = snapshot(&conn, "installed").unwrap().unwrap();
+        let (code, detail) = delete(&path, "installed", &current.revision).unwrap_err();
+        assert_eq!(code, "INVALID_ARGUMENT");
+        assert!(detail.contains("902"), "{detail}");
+        assert!(read_recipe(&conn, "installed").unwrap().is_some());
+        assert_eq!(draft(), before);
+        assert_eq!(
+            snapshot(&conn, "installed").unwrap().unwrap().revision,
+            current.revision
+        );
+
+        crate::ai_settings::call(
+            "config.update_ai",
+            &path,
+            &json!({
+                "config_id":"902", "revision":before["revision"], "enabled":false,
+                "strategy":"all_pass", "min_pass_count":null,
+                "models":[model("installed",true,true)]
+            }),
+        )
+        .unwrap();
+        let repaired = snapshot(&conn, "installed").unwrap().unwrap();
+        assert_eq!(
+            delete(&path, "installed", &repaired.revision).unwrap(),
+            json!({"deleted":true, "linked_count":2})
+        );
+        assert!(read_recipe(&conn, "installed").unwrap().is_none());
+        let cleared = draft();
+        assert_eq!(cleared["enabled"], false);
+        assert_eq!(cleared["toolchain_id"], Value::Null);
+        assert_eq!(cleared["models"], json!([]));
+    }
+
+    #[test]
+    fn deleting_a_model_recomputes_mirrors_and_never_activates_a_draft() {
+        let (directory, conn) = fixture();
+        let path = directory.path().join("registry.db");
+        for id in ["remove", "one", "two"] {
+            io_save(&path, None, &recipe(directory.path(), id)).unwrap();
+        }
+        conn.execute_batch(
+            "CREATE TABLE test_config_table(config_id INTEGER PRIMARY KEY);
+             INSERT INTO test_config_table VALUES (1),(2),(3),(4),(5),(6),(7);",
+        )
+        .unwrap();
+        let status = |id: i64| {
+            crate::ai_settings::call(
+                "config.ai_status",
+                &path,
+                &json!({"config_id":id.to_string()}),
+            )
+            .unwrap()
+        };
+        let bind = |id: i64, enabled: bool, models: Value, n: Option<u32>| {
+            let strategy = if n.is_some() {
+                "at_least_n"
+            } else {
+                "all_pass"
+            };
+            crate::ai_settings::call("config.update_ai", &path, &json!({
+                "config_id":id.to_string(), "revision":status(id)["revision"], "enabled":enabled,
+                "strategy":strategy, "min_pass_count":n, "models":models,
+            })).unwrap();
+        };
+        let mut removed = model("remove", true, true);
+        removed["decision_threshold"] = json!(0.75);
+        removed["timeout_ms"] = json!(11000);
+        let mut one = model("one", true, true);
+        one["decision_threshold"] = json!(0.44);
+        one["timeout_ms"] = json!(22000);
+        let two = model("two", true, true);
+        let advisor = model("two", true, false);
+        bind(1, false, json!([removed, one]), None);
+        bind(2, true, json!([one, removed, advisor]), Some(2));
+        bind(3, true, json!([removed, one, two]), Some(2));
+        bind(4, true, json!([removed, advisor]), None);
+        bind(5, true, json!([removed]), None);
+        bind(6, true, json!([removed, model("one", false, true)]), None);
+        bind(7, true, json!([one, model("remove", false, false)]), None);
+        conn.execute_batch(
+            "UPDATE test_config_ai_binding_table SET params_json=json_set(params_json,'$.keep',config_id);
+             INSERT INTO test_config_ai_binding_table VALUES(8,8,'remove',1,8000,'opaque','old');
+             INSERT INTO test_config_ai_binding_table VALUES(9,9,'two',1,5000,'untouched','old');",
+        ).unwrap();
+        let current = snapshot(&conn, "remove").unwrap().unwrap().wire();
+        assert_eq!(current["linked_count"], 8);
+        assert_eq!(
+            delete(&path, "remove", current["revision"].as_str().unwrap()).unwrap(),
+            json!({"deleted":true,"linked_count":8})
+        );
+        assert!(read_recipe(&conn, "remove").unwrap().is_none());
+        assert_eq!(binding_revision(&conn, "remove").unwrap().0, 0);
+        let draft = status(1);
+        assert_eq!(draft["enabled"], false);
+        assert_eq!(draft["models"], json!([one]));
+        let repair = status(2);
+        assert_eq!(repair["enabled"], false);
+        assert_eq!(repair["strategy"], "at_least_n");
+        assert_eq!(repair["min_pass_count"], 2);
+        assert_eq!(repair["models"], json!([one, advisor]));
+        let runnable = status(3);
+        assert_eq!(runnable["enabled"], true);
+        assert_eq!(runnable["models"], json!([one, two]));
+        assert_eq!(runnable["toolchain_id"], "one");
+        assert_eq!(runnable["timeout_ms"], 22000);
+        assert_eq!(runnable["decision_threshold"], 0.44);
+        let advisory = status(4);
+        assert_eq!(advisory["enabled"], true);
+        assert_eq!(advisory["toolchain_id"], "two");
+        assert_eq!(advisory["timeout_ms"], Value::Null);
+        let empty = status(5);
+        assert_eq!(empty["enabled"], false);
+        assert_eq!(empty["models"], json!([]));
+        assert_eq!(empty["toolchain_id"], Value::Null);
+        assert_eq!(empty["timeout_ms"], Value::Null);
+        assert_eq!(status(6)["enabled"], false);
+        assert_eq!(status(6)["toolchain_id"], "one");
+        assert_eq!(status(7)["enabled"], true);
+        assert_eq!(status(7)["models"], json!([one]));
+        for id in 1..=7 {
+            let raw: String = conn
+                .query_row(
+                    "SELECT params_json FROM test_config_ai_binding_table WHERE config_id=?1",
+                    [id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let params: Value = serde_json::from_str(&raw).unwrap();
+            assert_eq!(params["keep"], id);
+            if (4..=6).contains(&id) {
+                assert!(params.get("decision_threshold").is_none());
+            }
+        }
+        assert_eq!(conn.query_row("SELECT count(*) FROM test_config_ai_binding_table WHERE
+            (config_id=8 AND toolchain_id IS NULL AND enabled=0 AND timeout_ms=8000 AND params_json='opaque') OR
+            (config_id=9 AND toolchain_id='two' AND enabled=1 AND params_json='untouched' AND updated_time='old')",
+            [], |r| r.get::<_,i64>(0)).unwrap(), 2);
+    }
+
+    #[test]
+    fn registry_delete_rolls_back_extra_writes_and_supports_legacy_tables_without_params() {
+        let (directory, conn) = fixture();
+        let path = directory.path().join("registry.db");
+        io_save(&path, None, &recipe(directory.path(), "one")).unwrap();
+        conn.execute_batch(
+            "ALTER TABLE test_config_ai_binding_table DROP COLUMN params_json;
+            INSERT INTO test_config_ai_binding_table VALUES (1,10,'one',1,700000,'old');
+            CREATE TRIGGER extra AFTER UPDATE ON test_config_ai_binding_table
+            BEGIN INSERT INTO ai_execution_table VALUES('side-effect','one'); END;",
+        )
+        .unwrap();
+        let current = snapshot(&conn, "one").unwrap().unwrap();
+        assert_eq!(
+            delete(&path, "one", &current.revision).unwrap_err().0,
+            "UNEXPECTED_SIDE_EFFECT"
+        );
+        assert_eq!(binding_revision(&conn, "one").unwrap().0, 1);
+        assert!(read_recipe(&conn, "one").unwrap().is_some());
+        conn.execute_batch("DROP TRIGGER extra").unwrap();
+        assert_eq!(
+            delete(&path, "one", &current.revision).unwrap()["linked_count"],
+            1
+        );
+        assert_eq!(binding_revision(&conn, "one").unwrap().0, 0);
     }
 
     #[test]
