@@ -41,6 +41,25 @@
 .develop-run-summary th:nth-child(4) { width: 46px; }
 .develop-run-summary td.pass { color: var(--ind-ok, #15803d); font-weight: 600; }
 .develop-run-summary td.fail { color: var(--ind-ng, #dc2626); font-weight: 600; }
+.develop-run-ai-strip {
+  display: flex; align-items: center; justify-content: space-between; gap: 4px; margin-bottom: 5px;
+  color: var(--ind-muted); font-size: 11px; white-space: nowrap; font-variant-numeric: tabular-nums;
+}
+.develop-run-ai-strip span:last-child { padding: 2px 5px; color: #1e40af; background: #eff6ff; border: 1px solid #bfdbfe; border-radius: 10px; }
+.develop-run-summary.has-multi-ai th:first-child { width: 39%; }
+.develop-run-summary.has-multi-ai th:nth-child(3) { width: 35px; }
+.develop-run-summary:is(.has-multi-ai, .has-single-ai) th:nth-child(4) { width: 60px; }
+.develop-run-summary.has-multi-ai tbody :is(th, td) { padding: 3px 2px; font-size: 11px; }
+.develop-run-summary.has-multi-ai tbody tr:not(.develop-run-ai-row) td:nth-child(2) { white-space: normal; overflow-wrap: anywhere; }
+.develop-run-ai-label { display: flex; gap: 3px; align-items: center; }
+.develop-run-ai-name { overflow: hidden; text-overflow: ellipsis; font-weight: 600; }
+.develop-run-ai-role, .develop-run-ai-row td:last-child span {
+  display: inline-block; flex: none; padding: 1px 3px; border-radius: 4px; font-size: 11px; line-height: 16px; font-weight: 600;
+}
+.develop-run-ai-role { color: #1d4ed8; background: #dbeafe; }
+.develop-run-ai-row td.pass span { background: var(--ind-ok-soft, #dcfce7); }
+.develop-run-ai-row td.fail span { background: var(--ind-ng-soft, #fee2e2); }
+.develop-run-ai-role.advisory, .develop-run-ai-row .advisory span { color: #526075; background: #e9eef5; }
 .develop-run-manual { padding: 0 10px 8px; }
 .develop-run-action-bar { min-height: 20px; display: flex; align-items: center; margin-bottom: 4px; }
 .develop-run-status-line {

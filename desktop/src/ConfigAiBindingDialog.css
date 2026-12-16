@@ -1,0 +1,46 @@
+.user-modal.config-ai-modal { width: min(960px, 94vw); max-height: 94vh; color: var(--ind-ink); font-size: 12px; }
+.config-ai-modal .modal-heading button { width: 28px; height: 28px; line-height: 26px; padding: 0; }
+.config-ai-modal .user-form { padding: 14px 16px; gap: 10px; }
+.config-ai-modal h3 { font-size: 13px; }
+.config-ai-modal label, .config-ai-order, .config-ai-master, .config-ai-list-heading {
+  display: flex; flex-direction: row; align-items: center; gap: 7px; color: var(--ind-ink);
+}
+.config-ai-modal label { cursor: pointer; white-space: nowrap; }
+.config-ai-modal input:is([type=checkbox], [type=radio]) { width: 15px; height: 15px; accent-color: var(--ind-accent); margin: 0; padding: 0; }
+.config-ai-modal .error-banner, .config-ai-modal div[role=status] {
+  margin: 0; padding: 6px 10px; overflow-wrap: anywhere; max-height: 76px; overflow-y: auto;
+}
+.config-ai-modal div[role=status] { border: 1px solid #fcd34d; border-radius: 4px; background: var(--ind-warn-soft); color: #92400e; }
+.config-ai-master, .config-ai-section { border: 1px solid var(--ind-border); border-radius: 5px; padding: 10px 12px; }
+.config-ai-master { justify-content: space-between; background: var(--ind-surface-subtle); color: var(--ind-muted); }
+.config-ai-master label { font-size: 13px; }
+.config-ai-section { display: flex; flex-direction: column; gap: 8px; }
+.config-ai-modal [role=radiogroup] { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+.config-ai-modal [role=radiogroup] > div {
+  display: flex; align-items: center; border: 1px solid var(--ind-border); border-radius: 5px; padding: 0 10px; gap: 8px;
+}
+.config-ai-modal [role=radiogroup] > .selected { background: #eff6ff; border-color: var(--ind-accent); }
+.config-ai-modal [role=radiogroup] label:first-child { flex: 1; min-height: 40px; }
+.config-ai-modal input[name=min_pass_count] { width: 54px; height: 28px; text-align: center; padding: 0 4px; }
+.config-ai-list-heading button { margin-left: auto; }
+.config-ai-badge { padding: 2px 6px; font-size: 11px; font-weight: 600; border-radius: 10px; color: #1d4ed8; background: #eff6ff; border: 1px solid #93c5fd; }
+.config-ai-badge.advisory { color: #475569; background: #f1f5f9; border-color: #cbd5e1; }
+.config-ai-scroll { overflow: auto; max-height: min(42vh, 420px); border: 1px solid var(--ind-border); border-radius: 5px; }
+.config-ai-scroll table { width: 100%; table-layout: fixed; border-collapse: collapse; }
+.config-ai-scroll :is(th, td) { padding: 7px 6px; text-align: left; border-bottom: 1px solid #e2e8f0; }
+.config-ai-scroll th { position: sticky; top: 0; z-index: 1; background: #f1f5f9; color: #334155; white-space: nowrap; }
+.config-ai-scroll th:first-child { width: 90px; }
+.config-ai-scroll th:nth-child(2) { width: 46px; }
+.config-ai-scroll th:nth-child(4) { width: 100px; }
+.config-ai-scroll th:is(:nth-child(5), :nth-child(6)) { width: 116px; }
+.config-ai-scroll th:last-child { width: 68px; }
+.config-ai-scroll :is(td, th):nth-child(2) { text-align: center; }
+.config-ai-scroll :is(select, input:not([type=checkbox])) { width: 100%; height: 30px; padding: 0 7px; }
+.config-ai-scroll small { display: block; margin-top: 2px; font-size: 11px; color: var(--ind-muted); }
+.config-ai-order { gap: 3px; font-weight: 600; color: var(--ind-muted); }
+.config-ai-order button { width: 25px; padding: 0; height: 26px; }
+.config-ai-scroll td:last-child button { border-color: var(--ind-ng-border); color: var(--ind-ng); }
+.config-ai-scroll .row-disabled:not(.row-error) { opacity: .6; background: var(--ind-surface-subtle); }
+.config-ai-scroll .row-error { background: var(--ind-ng-soft); }
+.config-ai-scroll .sub-error { color: var(--ind-ng); font-weight: 600; }
+.config-ai-modal .user-form .invalid { border-color: var(--ind-ng); background: #fff5f5; }
