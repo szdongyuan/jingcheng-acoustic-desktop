@@ -662,6 +662,7 @@ fn run_analysis(
         session,
     };
     let envelope: Value = serde_json::from_str(audio.frozen_inputs().0).map_err(worker_error)?;
+    let uses_ai = check_initial_analysis_input(&envelope)?;
     let (mut prepared, timeout_seconds) = if imported {
         if envelope["workorder"]["import_ingress"]["schema"].as_str() != Some(IMPORTED_INGRESS_SCHEMA) {
             return Err(("ANALYSIS_STALE", "这条导入音频未登记自动分析".into()));
@@ -697,7 +698,6 @@ fn run_analysis(
         let timeout = frozen.execution_timeout_seconds();
         (PreparedInitialAnalysis::Captured { source, frozen }, timeout)
     };
-    let uses_ai = check_initial_analysis_input(&envelope)?;
     if uses_ai {
         develop_ai_analysis::preflight(paths.configuration, &envelope, &setup_canceled)?;
     }
@@ -1141,6 +1141,49 @@ mod tests {
     }
 
     #[test]
+    fn multi_ai_unavailable_is_reported_before_strict_decode_or_enqueue() {
+        let root = tempfile::tempdir().unwrap();
+        let (source, attempt) = crate::develop_ai_analysis::tests::native_fixture_with_analysis(
+            root.path(),
+            json!({"algorithm_revision":crate::develop_capture_plan::AI_UNAVAILABLE_REVISION,
+                "toolchain":null,"ai_models":null,"ai_strategy":null}),
+            None,
+            32,
+            false,
+            "offline",
+        );
+        assert!(FrozenDevelopAnalysis::decode(
+            source.pcm_facts(),
+            source.config_json(),
+            source.calibration_json()
+        )
+        .is_err());
+        drop(source);
+        let runs = root.path().join("run_v2.db");
+        let resources = Arc::new(RuntimeResources::default());
+        let err = run_analysis(
+            AnalysisInputPaths {
+                configuration: &runs,
+                runs: &runs,
+            },
+            (
+                attempt.audio.run_id,
+                attempt.audio.audio_id,
+                attempt.attempt_id,
+            ),
+            control("starting"),
+            &resources,
+            resources.capture_generation(),
+            AnalysisMode::Manual,
+            0,
+            Arc::new(Mutex::new(DeviceWriteGate::new().unwrap())),
+            &DevelopAiRunner::default(),
+        )
+        .unwrap_err();
+        assert_eq!(err.0, "ANALYSIS_AI_UNAVAILABLE", "{err:?}");
+    }
+
+    #[test]
     fn initial_captured_and_imported_analysis_commit_without_display_stft() {
         use crate::develop_historical_stft::tests as fixtures;
         use rusqlite::Connection;
@@ -1349,17 +1392,33 @@ mod tests {
 
     #[test]
     fn steady_segment_only_without_scalar_limits_or_ai_settles_pass_and_fail() {
-        use crate::develop_analysis_rpc::publication_tests::{steady_samples, RATE};
+        publish_steady_capture(true, "PASS", "ok", "OK", None);
+        publish_steady_capture(false, "FAIL", "failed", "NG", None);
+    }
+
+    #[test]
+    fn multi_ai_captured_worker_publishes_success_and_all_fault_as_real_verdicts() {
+        publish_steady_capture(true, "PASS", "ok", "OK", Some("pass"));
+        publish_steady_capture(true, "FAIL", "ok", "OK", Some("missing"));
+    }
+
+    fn publish_steady_capture(
+        segmented: bool,
+        expected_judgment: &str,
+        expected_steady_status: &str,
+        expected_row_status: &str,
+        multi_release: Option<&str>,
+    ) {
+        use crate::develop_analysis_rpc::publication_tests::{
+            install_passing_ai, steady_samples, RATE,
+        };
         use jingchen_backend::develop_capture_audio::{
             DevelopAudioSpec, DevelopAudioWriter, ProjectedChunk,
         };
         use jingchen_backend::wav_store::WavSpec;
         use rusqlite::{params, Connection};
 
-        for (segmented, expected_judgment, expected_steady_status, expected_row_status) in [
-            (true, "PASS", "ok", "OK"),
-            (false, "FAIL", "failed", "NG"),
-        ] {
+        {
             let directory = tempfile::tempdir().unwrap();
             let root = std::fs::canonicalize(directory.path()).unwrap();
             let runs = root.join("run_v2.db");
@@ -1373,7 +1432,7 @@ mod tests {
                 channels: 1,
                 expected_frames: samples.len() as u64,
             };
-            let config = json!({
+            let mut config = json!({
                 "schema": "analysis-input/v1",
                 "workorder": {},
                 "config": {
@@ -1397,6 +1456,30 @@ mod tests {
                     "toolchain": null,
                 }
             });
+            let configuration = root.join("settings.db");
+            if let Some(release) = multi_release {
+                let db = Connection::open(&configuration).unwrap();
+                let package = root.join("package");
+                install_passing_ai(&db, &package);
+                std::fs::write(package.join("release"), release).unwrap();
+                db.execute_batch("CREATE TABLE managed_audio_input_table(hardware_id INTEGER);
+                    CREATE TABLE users_table(user_name,access_level,password);
+                    CREATE TABLE test_config_table(config_id,config_name);
+                    CREATE TABLE channel_config_table(channel_config_id,config_id,channel_index);
+                    INSERT INTO ai_toolchain_table SELECT 'second','Second',version,entrypoint,package_dir,
+                        protocol_version,execution_mode,default_timeout_ms,params_json,enabled,updated_time FROM ai_toolchain_table;").unwrap();
+                let models: Vec<_> = ["steady-fixture", "second"].iter().map(|id| json!({
+                    "toolchain_id":id,"enabled":true,"is_deciding":true,"timeout_ms":null,"decision_threshold":null
+                })).collect();
+                let cfg = serde_json::from_value(
+                    json!({"strategy":"all_pass","min_pass_count":null,"models":models}),
+                )
+                .unwrap();
+                let tx = db.unchecked_transaction().unwrap();
+                crate::develop_capture_plan::freeze_multi_ai(&tx, &cfg, Some(1))
+                    .unwrap()
+                    .apply(&mut config);
+            }
             let hardware = json!({"hardware_id": "1", "alias": "Fixture"});
             let binding = json!({"hardware_id": "1", "binding_revision": "7", "sample_rate_hz": RATE, "channel_count": 1});
             let calibration = json!({"hardware_id": 1, "calibration_revision": 1, "channels": [[0, true, 1, 94.0]]});
@@ -1471,7 +1554,10 @@ mod tests {
             let mut jobs = AnalysisJobs::default();
             let request = json!({"run_id": run_id, "audio_id": audio_id});
             jobs.start(
-                AnalysisInputPaths { configuration: &runs, runs: &runs },
+                AnalysisInputPaths {
+                    configuration: &configuration,
+                    runs: &runs,
+                },
                 &request,
                 0,
                 gate,
@@ -1508,6 +1594,20 @@ mod tests {
             )
             .unwrap()
             .result;
+            if let Some(release) = multi_release {
+                let ai = &saved["review"]["ai_result"];
+                assert_eq!(ai["models"].as_array().unwrap().len(), 2);
+                assert_eq!(
+                    ai["status"],
+                    if release == "pass" {
+                        "success"
+                    } else {
+                        "fault"
+                    }
+                );
+                assert_eq!(ai["passed"], release == "pass");
+                assert_eq!(ai["score"], json!((release == "pass").then_some(0.95)));
+            }
             let summary = &saved["summary_payload"];
             assert_eq!(summary["steady_segment"]["status"], expected_steady_status);
             let rows = summary["rows"].as_array().unwrap();

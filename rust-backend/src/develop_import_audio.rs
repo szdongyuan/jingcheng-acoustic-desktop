@@ -158,6 +158,18 @@ pub(crate) fn freeze_with_sidecars(
     )?;
     drop(sidecars);
     let ai_binding = &raw["ai_binding"];
+    let params_json = match &ai_binding["params_json"] {
+        Value::Null => None,
+        Value::String(text) => Some(text.as_str()),
+        _ => {
+            return Err((
+                "ANALYSIS_AI_CONFIG",
+                "离线导入的 AI 绑定参数格式无效".into(),
+            ))
+        }
+    };
+    let multi = crate::ai_settings::parse_multi_ai_from_params(params_json, false)
+        .map_err(|detail| ("ANALYSIS_AI_CONFIG", detail.to_owned()))?;
     let ai_enabled = if mapping_pairs.is_empty() || ai_binding.is_null() {
         false
     } else {
@@ -173,7 +185,18 @@ pub(crate) fn freeze_with_sidecars(
         }
     };
     let base_timeout = (2.0 * (end - start)).max(30.0);
-    let (execution_timeout_seconds, frozen_toolchain) = if ai_enabled {
+    let multi = multi
+        .filter(|_| ai_enabled)
+        .map(|cfg| {
+            crate::develop_capture_plan::freeze_multi_ai(
+                tx,
+                &cfg,
+                ai_binding["binding_id"].as_i64(),
+            )
+            .map_err(|detail| ("ANALYSIS_AI_CONFIG", detail.to_owned()))
+        })
+        .transpose()?;
+    let (execution_timeout_seconds, frozen_toolchain) = if ai_enabled && multi.is_none() {
         let toolchain_id = ai_binding["toolchain_id"]
             .as_str()
             .map(str::trim)
@@ -221,7 +244,7 @@ pub(crate) fn freeze_with_sidecars(
     } else {
         None
     };
-    let envelope = json!({
+    let mut envelope = json!({
         "schema":"analysis-input/v1","config":config,
         "workorder":{"import_ingress":{"schema":crate::develop_analysis_store::IMPORTED_INGRESS_SCHEMA}},
         "channel_mapping":mapping,
@@ -229,6 +252,9 @@ pub(crate) fn freeze_with_sidecars(
             "algorithm_revision":"legacy-judgment/v1",
             "execution_timeout_seconds":execution_timeout_seconds,"queue_timeout_seconds":null,"toolchain":frozen_toolchain},
     });
+    if let Some(multi) = multi {
+        multi.apply(&mut envelope);
+    }
     bounded_json(&envelope)?;
     bounded_json(&calibration)?;
     if let Some(ref goldens) = golden_references {
@@ -1206,6 +1232,57 @@ mod tests {
                 ChannelAssignment::Ignore { wav_channel: 1 },
             ],
         }
+    }
+
+    #[test]
+    fn multi_ai_import_freezes_all_enabled_models_or_rejects_the_binding() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap();
+        let (config, _) = databases(&root, 3);
+        crate::develop_capture_plan::tests::install_multi(&config);
+        let path = root.join("original.wav");
+        make_wav(&path, false);
+        let original = ImportedSource::open(&path).unwrap();
+        let load = || {
+            let tx = config.unchecked_transaction().unwrap();
+            freeze(
+                &tx,
+                &root,
+                1,
+                None,
+                original.info(),
+                &request(),
+                &Ok(None),
+                &|| false,
+            )
+        };
+        let frozen = load().unwrap();
+        let analysis = &frozen.config["analysis"];
+        assert_eq!(analysis["execution_timeout_seconds"], 55.0);
+        assert_eq!(analysis["ai_models"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            analysis["ai_models"][0]["recipe"]["params"]["decision_threshold"],
+            0.6
+        );
+        assert_eq!(analysis["toolchain"], analysis["ai_models"][1]["recipe"]);
+        assert_eq!(analysis["ai_strategy"]["min_pass_count"], 1);
+        assert!(
+            crate::develop_analysis_store::check_initial_analysis_input(&frozen.config).unwrap()
+        );
+        for sql in [
+            "UPDATE test_config_ai_binding_table SET params_json=json_set(params_json,'$.multi_ai_v1.min_pass_count',2)",
+            "UPDATE test_config_ai_binding_table SET params_json='{\"multi_ai_v1\":null}'",
+            "UPDATE test_config_ai_binding_table SET params_json='{\"multi_ai_v1\":{}}'",
+        ] {
+            config.execute_batch(sql).unwrap();
+            assert_eq!(load().unwrap_err().0, "ANALYSIS_AI_CONFIG");
+        }
+        config
+            .execute_batch("UPDATE test_config_ai_binding_table SET params_json='{}'")
+            .unwrap();
+        let legacy = load().unwrap();
+        assert_eq!(legacy.config["analysis"].as_object().unwrap().len(), 6);
+        assert_eq!(legacy.config["analysis"]["execution_timeout_seconds"], 45.0);
     }
 
     #[test]
