@@ -87,15 +87,22 @@ pub(crate) fn parse_multi_ai_from_params(
 
 impl MultiAiConfig {
     fn parse(raw: &Value) -> std::result::Result<Self, &'static str> {
-        let models = raw
+        let obj = raw.as_object().ok_or("AI 模型或策略格式无效")?;
+        if !obj.contains_key("min_pass_count") || !raw["strategy"].is_string() {
+            return Err("AI 策略或最少通过数量字段无效");
+        }
+        let models = obj
             .get("models")
             .and_then(Value::as_array)
             .ok_or("AI 模型列表无效")?;
         if models.len() > MAX_MULTI_AI_MODELS {
             return Err("AI 模型数量不能超过 16 个");
         }
-        if !raw["strategy"].is_string() || models.iter().any(|m| !m.is_object()) {
-            return Err("AI 模型或策略格式无效");
+        // These keys are nullable, not optional. Serde's Option also accepts omission.
+        if models.iter().any(|model| {
+            model.get("decision_threshold").is_none() || model.get("timeout_ms").is_none()
+        }) {
+            return Err("AI 模型缺少判定阈值或超时字段");
         }
         let cfg = Self::deserialize(raw).map_err(|_| "AI 模型或策略字段无效")?;
         match (cfg.strategy, cfg.min_pass_count) {
@@ -340,8 +347,11 @@ fn binding_edit(params: &Value) -> Result<(&str, BindingEdit)> {
         .as_bool()
         .ok_or_else(|| invalid("需要指定 AI 启用状态"))?;
     if multi {
+        let min_pass_count = params
+            .get("min_pass_count")
+            .ok_or_else(|| invalid("缺少 AI 策略的最少通过数量字段"))?;
         let cfg = MultiAiConfig::parse(&json!({
-            "strategy":params["strategy"], "min_pass_count":params["min_pass_count"],
+            "strategy":params["strategy"], "min_pass_count":min_pass_count,
             "models":params["models"],
         }))
         .map_err(invalid)?;
@@ -1340,6 +1350,75 @@ mod tests {
             )
             .unwrap();
         serde_json::from_str(&raw).unwrap()
+    }
+
+    fn omit_nullable_field(cfg: &mut Value, field: &str) {
+        let target = if field == "min_pass_count" {
+            cfg
+        } else {
+            &mut cfg["models"][1]
+        };
+        assert_eq!(
+            target.as_object_mut().unwrap().remove(field),
+            Some(Value::Null)
+        );
+    }
+
+    #[test]
+    fn multi_rpc_requires_explicit_nullable_fields_even_on_disabled_models() {
+        let (directory, conn) = fixture();
+        let path = directory.path().join("ai.db");
+        let mut request = multi_request(
+            &status(&path, CONFIG_ID),
+            true,
+            json!([model(ID, true, true), model("disabled", false, false)]),
+        );
+        let saved = call("config.update_ai", &path, &request).unwrap();
+        request["revision"] = saved["revision"].clone();
+        let before = saved_params(&conn);
+        for field in ["min_pass_count", "decision_threshold", "timeout_ms"] {
+            let mut incomplete = request.clone();
+            omit_nullable_field(&mut incomplete, field);
+            assert_eq!(
+                call("config.update_ai", &path, &incomplete)
+                    .expect_err(field)
+                    .0,
+                "INVALID_ARGUMENT",
+                "missing {field}"
+            );
+        }
+        assert_eq!(saved_params(&conn), before);
+    }
+
+    #[test]
+    fn persisted_multi_requires_explicit_nullable_fields_on_read_and_write() {
+        let (directory, conn) = fixture();
+        let path = directory.path().join("ai.db");
+        let before = status(&path, CONFIG_ID);
+        for field in ["min_pass_count", "decision_threshold", "timeout_ms"] {
+            let mut params = json!({"multi_ai_v1":{
+                "strategy":"any_pass", "min_pass_count":null,
+                "models":[model(ID,true,true),model("disabled",false,false)]
+            }});
+            omit_nullable_field(&mut params["multi_ai_v1"], field);
+            conn.execute(
+                "UPDATE test_config_ai_binding_table SET params_json=?1",
+                [params.to_string()],
+            )
+            .unwrap();
+            let query = json!({"config_id":CONFIG_ID.to_string()});
+            assert_eq!(
+                call("config.ai_status", &path, &query).expect_err(field).0,
+                "INVALID_SCHEMA",
+                "missing {field}"
+            );
+            assert_eq!(
+                edit(&path, &before, false, None, None).unwrap_err().0,
+                "INVALID_SCHEMA",
+                "missing {field}"
+            );
+            assert_eq!(saved_params(&conn), params);
+        }
     }
 
     #[test]

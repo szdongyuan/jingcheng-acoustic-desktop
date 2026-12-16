@@ -61,6 +61,7 @@ enum BindingLink {
     Legacy(i64),
     Multi {
         binding_id: i64,
+        config_id: i64,
         enabled: bool,
         params_json: Option<String>,
         cfg: MultiAiConfig,
@@ -294,6 +295,7 @@ fn delete(db_path: &Path, id: &str, revision: &str) -> Result<Value> {
                 .execute([binding_id]),
             BindingLink::Multi {
                 binding_id,
+                config_id,
                 enabled,
                 params_json,
                 mut cfg,
@@ -301,6 +303,14 @@ fn delete(db_path: &Path, id: &str, revision: &str) -> Result<Value> {
                 cfg.models.retain(|model| model.toolchain_id != id);
                 let enabled_after = enabled && cfg.runnable();
                 let primary = primary_mirror(&cfg.models);
+                if let Some(replacement) = primary {
+                    if read_recipe(&tx, &replacement.toolchain_id)?.is_none() {
+                        return Err(invalid(format!(
+                            "配置 {config_id} 的替代 AI 工具链「{}」不存在，请先修复或移除此模型后再删除",
+                            replacement.toolchain_id
+                        )));
+                    }
+                }
                 let params = update_params_json(
                     params_json.as_deref(),
                     primary.and_then(|m| m.decision_threshold),
@@ -454,6 +464,7 @@ fn hash_bindings(
         links.push(match multi {
             Some(cfg) => BindingLink::Multi {
                 binding_id: binding,
+                config_id: config,
                 enabled: row.get("enabled").map_err(db_error)?,
                 params_json,
                 cfg,
@@ -901,6 +912,65 @@ mod tests {
             );
             assert!(read_recipe(&conn, "one").unwrap().is_some());
         }
+    }
+
+    #[test]
+    fn delete_rolls_back_missing_primary_promotion_until_the_draft_is_repaired() {
+        let (directory, conn) = fixture();
+        let path = directory.path().join("registry.db");
+        io_save(&path, None, &recipe(directory.path(), "installed")).unwrap();
+        // The earlier legacy link must also survive a failure on the draft.
+        conn.execute_batch(
+            "CREATE TABLE test_config_table(config_id INTEGER PRIMARY KEY);
+             INSERT INTO test_config_table VALUES (10),(902);
+             INSERT INTO test_config_ai_binding_table VALUES (1,10,'installed',1,5000,'{}','old');",
+        )
+        .unwrap();
+        let params = json!({"multi_ai_v1":{
+            "strategy":"all_pass", "min_pass_count":null,
+            "models":[model("installed",true,true),model("missing",true,true)]
+        }});
+        conn.execute(
+            "INSERT INTO test_config_ai_binding_table VALUES (2,902,'installed',0,NULL,?1,'old')",
+            [params.to_string()],
+        )
+        .unwrap();
+        let draft = || {
+            crate::ai_settings::call("config.ai_status", &path, &json!({"config_id":"902"}))
+                .unwrap()
+        };
+        let before = draft();
+        let current = snapshot(&conn, "installed").unwrap().unwrap();
+        let (code, detail) = delete(&path, "installed", &current.revision).unwrap_err();
+        assert_eq!(code, "INVALID_ARGUMENT");
+        assert!(detail.contains("902"), "{detail}");
+        assert!(read_recipe(&conn, "installed").unwrap().is_some());
+        assert_eq!(draft(), before);
+        assert_eq!(
+            snapshot(&conn, "installed").unwrap().unwrap().revision,
+            current.revision
+        );
+
+        crate::ai_settings::call(
+            "config.update_ai",
+            &path,
+            &json!({
+                "config_id":"902", "revision":before["revision"], "enabled":false,
+                "strategy":"all_pass", "min_pass_count":null,
+                "models":[model("installed",true,true)]
+            }),
+        )
+        .unwrap();
+        let repaired = snapshot(&conn, "installed").unwrap().unwrap();
+        assert_eq!(
+            delete(&path, "installed", &repaired.revision).unwrap(),
+            json!({"deleted":true, "linked_count":2})
+        );
+        assert!(read_recipe(&conn, "installed").unwrap().is_none());
+        let cleared = draft();
+        assert_eq!(cleared["enabled"], false);
+        assert_eq!(cleared["toolchain_id"], Value::Null);
+        assert_eq!(cleared["models"], json!([]));
     }
 
     #[test]
