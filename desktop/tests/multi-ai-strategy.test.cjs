@@ -338,6 +338,36 @@ test('a legacy save accepts a matching projected multi-AI receipt', async t => {
   assert.deepEqual(saved, [false]);
 });
 
+for (const [state, initial, projection] of [
+  ['bound', legacy, binding],
+  ['empty', { ...legacy, enabled: false, toolchain_id: null, timeout_ms: null }, empty],
+]) {
+  test(`${state} legacy save requires the explicit projection flag to match the submitted toolchain`, async t => {
+    let flag = !projection.is_legacy_projected;
+    const { writes, saved, show } = await editor(t, initial, p => ok({ ...projection, ...p,
+      revision: 'r2', changed: true, is_legacy_projected: flag }));
+    await click(save());
+    assert.equal('models' in writes[0], false);
+    assert.equal(writes[0].toolchain_id, initial.toolchain_id);
+    assert.deepEqual(saved, []);
+    assert.equal(document.querySelector('[role=alert]').textContent, '后端未确认此配置的 AI 绑定保存结果。');
+    assert.ok(button('核对已保存 AI 绑定') && save().disabled);
+
+    flag = projection.is_legacy_projected;
+    await show(true, 2);
+    await click(save());
+    assert.deepEqual(saved, [true]);
+    assert.equal(button('核对已保存 AI 绑定'), undefined);
+  });
+}
+
+test('a matching projected receipt without the optional projection flag still confirms a legacy save', async t => {
+  const { saved } = await editor(t, legacy, p => ok({ ...p, strategy: 'all_pass', min_pass_count: null,
+    models: binding.models, decision_threshold: null, revision: 'r2', changed: true }));
+  await click(save());
+  assert.deepEqual(saved, [true]);
+});
+
 for (const [reason, metadata] of [
   ['explicit threshold', { decision_threshold: 0.8 }],
   ['strategy', { ...binding, strategy: 'any_pass' }],
@@ -347,7 +377,8 @@ for (const [reason, metadata] of [
   ['additional model', { ...binding, models: [...binding.models, model('b')] }],
 ]) {
   test(`a contradictory ${reason} in a legacy save receipt requires readback`, async t => {
-    const { saved, writes } = await editor(t, legacy, p => receipt({ ...p, ...metadata }));
+    const { saved, writes } = await editor(t, legacy, p => ok({ ...p, ...metadata,
+      revision: 'r2', changed: true, is_legacy_projected: true }));
     await click(save());
     assert.deepEqual(writes, [{ config_id: '12', revision: 'r1', enabled: true, toolchain_id: 'a', timeout_ms: 700000 }]);
     assert.deepEqual(saved, []);

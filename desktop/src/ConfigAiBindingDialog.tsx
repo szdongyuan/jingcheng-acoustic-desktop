@@ -230,7 +230,9 @@ export function ConfigAiBindingDialog({ configId, canEdit, onClose, onSaved }: {
       if (!saved || typeof value?.changed !== 'boolean' || saved.enabled !== draft.enabled
         || saved.toolchainId !== base.toolchain_id || saved.timeoutMs !== base.timeout_ms
         || ((includeThreshold || 'decision_threshold' in value) && value.decision_threshold !== threshold)
-        || (!legacy && (saved.legacy || saved.projected)) || (!saved.legacy && !matchesProjection)) {
+        || (!legacy && (saved.legacy || saved.projected))
+        || (legacy && !saved.legacy && 'is_legacy_projected' in value && saved.projected !== (base.toolchain_id !== null))
+        || (!saved.legacy && !matchesProjection)) {
         setError(saved ? '后端未确认此配置的 AI 绑定保存结果。' : invalidBinding);
         setCheck('uncertain');
         return;
