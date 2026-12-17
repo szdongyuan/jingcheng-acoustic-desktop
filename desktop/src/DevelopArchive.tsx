@@ -14,9 +14,18 @@ import { isRunId, isUuid4 } from './runId';
 import './DevelopManagementPages.css';
 
 type Cursor = { accepted_at: string; run_id: string };
+type ArchiveAiModelScore = {
+  display_name: string;
+  is_deciding: boolean;
+  is_headline: boolean;
+  status: string;
+  score: number | null;
+  passed: boolean | null;
+};
 type Row = {
   run_id: string; config_id: string; config_name: string | null; sn: string | null; model: string | null;
   torque?: number | null; torque_source?: string | null; torque_status?: string | null;
+  ai_score?: number | null; ai_model_scores?: ArchiveAiModelScore[] | null;
   accepted_at: string; state: string; judgment: 'PASS' | 'FAIL' | null; judgment_source: string; fault_label: string | null;
   fault_type?: string | null;
   selected_channels?: number[] | null;
@@ -75,6 +84,37 @@ function utcFilter(value: string, endInclusive = false) {
 
 function currentChinaTime() {
   return new Date(Date.now() + 8 * 3_600_000).toISOString().slice(0, 19);
+}
+
+function validAiScore(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 1;
+}
+
+function formatAiScore(value: unknown): string {
+  return validAiScore(value) ? value.toFixed(3) : '—';
+}
+
+function aiScoreFaultLabel(status: string): string {
+  if (status === 'timeout') return '超时';
+  if (status === 'missing_score') return '缺分';
+  return '异常';
+}
+
+function formatAiScoreTooltip(models: unknown): string | undefined {
+  if (!Array.isArray(models) || models.length <= 1) return undefined;
+  const lines: string[] = [];
+  for (const item of models) {
+    const model = dictionary(item);
+    if (!model || typeof model.display_name !== 'string' || !model.display_name.trim()
+      || typeof model.is_deciding !== 'boolean' || typeof model.is_headline !== 'boolean'
+      || typeof model.status !== 'string') continue;
+    const role = model.is_deciding
+      ? (model.is_headline ? '决定项·主评分' : '决定项')
+      : (model.is_headline ? '仅参考·主评分' : '仅参考');
+    const value = validAiScore(model.score) ? model.score.toFixed(3) : aiScoreFaultLabel(model.status);
+    lines.push(`${model.display_name} (${role}): ${value}`);
+  }
+  return lines.length > 1 ? lines.join('\n') : undefined;
 }
 
 function replayTarget(row: Row): DevelopPlaybackTarget | null {
@@ -615,7 +655,7 @@ export function DevelopArchive({ supported, available, captureActive = false, ex
       <ul>{selectionIssues.map(({ runId, issue }) => <li key={runId}><code>{runId}</code> {issue}</li>)}</ul>
     </details>}
     <div className="table-wrap develop-archive-table" data-busy={busy ? 'true' : 'false'}><table aria-label="运行记录">
-      <thead><tr><th>选择</th><th>运行编号</th><th>接收时间</th><th>SN</th><th>产品型号</th><th>扭矩</th><th>判定</th>
+      <thead><tr><th>选择</th><th>运行编号</th><th>接收时间</th><th>SN</th><th>产品型号</th><th>扭矩</th><th>AI评分</th><th>判定</th>
         <th>判定来源</th><th>故障类型</th><th>查看分析结果</th><th>回放</th>{deleteSupported && <th>删除</th>}</tr></thead>
       <tbody>{pageRows.map(row => {
         const audio = replayTarget(row);
@@ -633,6 +673,7 @@ export function DevelopArchive({ supported, available, captureActive = false, ex
         <td><span className="develop-archive-run-id" title={row.run_id}>{row.run_id}</span></td>
         <td className="nowrap">{dateDisplay(row.accepted_at)}</td><td>{row.sn || '—'}</td><td>{row.model || '—'}</td>
         <td>{typeof row.torque === 'number' && Number.isFinite(row.torque) ? `${row.torque.toFixed(2)} N·m` : '—'}</td>
+        <td className="nowrap" title={formatAiScoreTooltip(row.ai_model_scores)}>{formatAiScore(row.ai_score)}</td>
         <td><span className={`label-badge ${row.judgment === 'PASS' ? 'ok' : row.judgment === 'FAIL' ? 'ng' : ''}`}>
           {row.judgment === 'PASS' ? 'OK' : row.judgment === 'FAIL' ? 'NG' : row.state === 'ACTIVE' ? '进行中' : '未判定'}
         </span></td>
@@ -656,7 +697,7 @@ export function DevelopArchive({ supported, available, captureActive = false, ex
           onClick={() => setDeleteConfirmIds([row.run_id])}>删除</button></td>}
       </tr>;
       })}
-        {tableNotice && <tr><td colSpan={deleteSupported ? 12 : 11} className="develop-archive-empty"><span role="status">{tableNotice}</span></td></tr>}
+        {tableNotice && <tr><td colSpan={deleteSupported ? 13 : 12} className="develop-archive-empty"><span role="status">{tableNotice}</span></td></tr>}
       </tbody>
     </table></div>
     <div className="develop-management-pagination">
@@ -677,6 +718,7 @@ export function DevelopArchive({ supported, available, captureActive = false, ex
           <span>SN：{activeHistoryRow.sn || '—'}</span>
           <span>型号：{activeHistoryRow.model || '—'}</span>
           <span>扭矩：{typeof activeHistoryRow.torque === 'number' && Number.isFinite(activeHistoryRow.torque) ? `${activeHistoryRow.torque.toFixed(2)} N·m` : '—'}</span>
+          <span title={formatAiScoreTooltip(activeHistoryRow.ai_model_scores)}>AI评分：{formatAiScore(activeHistoryRow.ai_score)}</span>
           <span className={`label-badge ${activeHistoryRow.judgment === 'PASS' ? 'ok' : activeHistoryRow.judgment === 'FAIL' ? 'ng' : ''}`}>
             {activeHistoryRow.judgment === 'PASS' ? 'OK' : activeHistoryRow.judgment === 'FAIL' ? 'NG' : activeHistoryRow.state === 'ACTIVE' ? '进行中' : '未判定'}
           </span>
