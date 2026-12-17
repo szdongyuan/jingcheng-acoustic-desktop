@@ -390,7 +390,7 @@ test('archive preserves the existing shell, integrates after Export, and explain
     const infer = () => button('AI 模型推理', scope);
     const reason = expected => { assert.equal(infer().disabled, Boolean(expected)); assert.equal(infer().title, expected || '对已选历史录音执行只读 AI 模型批量推理'); };
     assert.deepEqual(toolbar(), oldButtons);
-    assert.deepEqual([...doc.querySelectorAll('th')].map(el => el.textContent), ['选择', '运行编号', '接收时间', 'SN', '产品型号', '扭矩', '判定', '判定来源', '故障类型', '查看分析结果', '回放', '删除']);
+    assert.deepEqual([...doc.querySelectorAll('th')].map(el => el.textContent), ['选择', '运行编号', '接收时间', 'SN', '产品型号', '扭矩', 'AI评分', '判定', '判定来源', '故障类型', '查看分析结果', '回放', '删除']);
     const filter = doc.querySelector('[aria-label="数据管理查询"]');
     const pagination = doc.querySelector('.develop-management-pagination');
     const columns = doc.querySelector('thead');
@@ -434,4 +434,79 @@ test('archive preserves the existing shell, integrates after Export, and explain
   }, { component: 'archive', invoke: (method) => method === 'runs.archive' ? Promise.resolve({ available: true, entries: [archiveRow], next_cursor: null })
     : method === 'runs.archive_select_ids' ? selectAll.promise
       : method === 'test.config_choices' ? Promise.resolve({ choices: [], next_cursor: null }) : Promise.reject(new Error(`Unexpected RPC: ${method}`)) });
+});
+
+test('archive displays AI score column, multi-AI hover tooltip, empty colSpan, and review toolbar AI score', async () => {
+  const multiRow = {
+    ...archiveRow,
+    run_id: '00000000-0000-4000-8000-000000000011',
+    sn: 'SN-MULTI',
+    judgment: 'FAIL',
+    ai_score: 0.48,
+    ai_model_scores: [
+      { display_name: '轴承模型', is_deciding: true, is_headline: false, status: 'success', score: 0.862, passed: true },
+      { display_name: '啸叫模型', is_deciding: true, is_headline: true, status: 'success', score: 0.48, passed: false },
+      { display_name: '参考模型', is_deciding: false, is_headline: false, status: 'success', score: 0.31, passed: false },
+    ],
+  };
+  const singleRow = { ...archiveRow, run_id: '00000000-0000-4000-8000-000000000012', sn: 'SN-SINGLE', ai_score: 0.862, ai_model_scores: null };
+  const faultMultiRow = {
+    ...archiveRow,
+    run_id: '00000000-0000-4000-8000-000000000013',
+    sn: 'SN-FAULT',
+    judgment: 'FAIL',
+    ai_score: null,
+    ai_model_scores: [
+      { display_name: '决定超时', is_deciding: true, is_headline: false, status: 'timeout', score: null, passed: null },
+      { display_name: '仅参考缺分', is_deciding: false, is_headline: false, status: 'missing_score', score: null, passed: null },
+    ],
+  };
+  const noneRow = { ...archiveRow, run_id: '00000000-0000-4000-8000-000000000014', sn: 'SN-NONE', ai_score: null, ai_model_scores: null };
+  await mount(async ({ doc, render, click }) => {
+    const rows = [...doc.querySelectorAll('tbody tr')];
+    assert.equal(rows.length, 4);
+    const aiCells = rows.map(tr => tr.querySelectorAll('td')[6]);
+    assert.equal(aiCells[0].textContent, '0.480');
+    assert.equal(
+      aiCells[0].title,
+      '轴承模型 (决定项): 0.862\n啸叫模型 (决定项·主评分): 0.480\n参考模型 (仅参考): 0.310',
+    );
+    assert.equal(aiCells[1].textContent, '0.862');
+    assert.equal(aiCells[1].title, '');
+    assert.equal(aiCells[2].textContent, '—');
+    assert.equal(aiCells[2].title, '决定超时 (决定项): 超时\n仅参考缺分 (仅参考): 缺分');
+    assert.equal(aiCells[3].textContent, '—');
+    assert.equal(aiCells[3].title, '');
+
+    // Open historical review dialog for multiRow and verify toolbar AI评分 + tooltip
+    const viewBtn = [...rows[0].querySelectorAll('button')].find(el => el.textContent.trim() === '查看分析结果');
+    assert.ok(viewBtn && !viewBtn.disabled, 'expected enabled 查看分析结果 button');
+    await React.act(async () => viewBtn.click());
+    const meta = doc.querySelector('.develop-archive-review-meta');
+    assert.ok(meta, 'expected review modal toolbar');
+    const aiMeta = [...meta.querySelectorAll('span')].find(el => el.textContent.startsWith('AI评分：'));
+    assert.ok(aiMeta, 'expected AI评分 in review toolbar');
+    assert.equal(aiMeta.textContent, 'AI评分：0.480');
+    assert.equal(aiMeta.title, aiCells[0].title);
+    await click('关闭', doc.querySelector('[role="dialog"]'));
+  }, {
+    component: 'archive',
+    invoke: (method) => {
+      if (method === 'runs.archive') return Promise.resolve({ available: true, entries: [multiRow, singleRow, faultMultiRow, noneRow], next_cursor: null });
+      if (method === 'runs.historical_dashboard') return Promise.resolve({ available: false, reason: 'missing' });
+      return Promise.reject(new Error(`Unexpected RPC: ${method}`));
+    },
+  });
+
+  // Verify empty table colSpan matches column count with and without delete column
+  await mount(async ({ doc, render }) => {
+    assert.equal(doc.querySelector('tbody td.develop-archive-empty').colSpan, 13);
+    await render({ deleteSupported: false });
+    assert.equal(doc.querySelector('tbody td.develop-archive-empty').colSpan, 12);
+  }, {
+    component: 'archive',
+    invoke: (method) => method === 'runs.archive'
+      ? Promise.resolve({ available: true, entries: [], next_cursor: null })
+      : Promise.reject(new Error(`Unexpected RPC: ${method}`)),
+  });
 });

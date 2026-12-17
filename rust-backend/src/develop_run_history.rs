@@ -34,8 +34,24 @@ const MAX_SNAPSHOT_BYTES: i64 = 1024 * 1024;
 const MAX_SHORT_TEXT_BYTES: usize = 4096;
 const QUERY_WINDOW: Duration = Duration::from_secs(2);
 const CARD_RESULT_BYTES: u64 = 12 * 1024 * 1024;
-const CARD_SUMMARY_CACHE_CAPACITY: usize = 256;
+const CARD_SUMMARY_CACHE_CAPACITY: usize = 512;
 const CARD_SUMMARY_SETTLE_WINDOW: Duration = Duration::from_millis(50);
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+struct ArchiveAiModelScore {
+    display_name: String,
+    is_deciding: bool,
+    is_headline: bool,
+    status: String,
+    score: Option<f64>,
+    passed: Option<bool>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+struct ArchiveAiSummary {
+    score: Option<f64>,
+    models: Option<Vec<ArchiveAiModelScore>>,
+}
 
 #[derive(Clone, Eq, PartialEq, Hash)]
 struct CardSummaryCacheKey {
@@ -50,6 +66,7 @@ struct CachedCardSummaryEntry {
     artifact_meta: Option<(PathBuf, u64, SystemTime)>,
     displayed_config_id: Option<i64>,
     summary: Option<HistoryCardSummary>,
+    archive_ai: ArchiveAiSummary,
 }
 
 #[derive(Default)]
@@ -58,7 +75,10 @@ struct CardSummaryCache {
 }
 
 impl CardSummaryCache {
-    fn get_if_valid(&mut self, key: &CardSummaryCacheKey) -> Option<(Option<i64>, Option<HistoryCardSummary>)> {
+    fn get_if_valid(
+        &mut self,
+        key: &CardSummaryCacheKey,
+    ) -> Option<(Option<i64>, Option<HistoryCardSummary>, ArchiveAiSummary)> {
         let index = self.entries.iter().position(|entry| &entry.key == key)?;
         if let Some((path, expected_len, expected_mtime)) = &self.entries[index].artifact_meta {
             let Ok(meta) = fs::symlink_metadata(path) else {
@@ -75,7 +95,11 @@ impl CardSummaryCache {
             }
         }
         let entry = self.entries.remove(index).expect("located cache index");
-        let result = (entry.displayed_config_id, entry.summary.clone());
+        let result = (
+            entry.displayed_config_id,
+            entry.summary.clone(),
+            entry.archive_ai.clone(),
+        );
         self.entries.push_back(entry);
         Some(result)
     }
@@ -105,8 +129,8 @@ fn settled_artifact_metadata(
         artifact_file: &'a str,
         compressed_bytes: u64,
     }
-    if stored_result.trim_start().contains("\"judgment\"")
-        && !stored_result.contains("analysis-result-artifact/v1")
+    if !stored_result.contains("analysis-result-artifact/v1")
+        && stored_result.trim_start().starts_with('{')
     {
         return Some(None);
     }
@@ -405,7 +429,8 @@ fn read_history(
             return Err(cancelled_error());
         }
         let summary = query.include_summaries.then(|| row.card_summary(db_path, &cancelled)).flatten();
-        entries.push(row.wire(summary));
+        let archive_ai = query.archive.is_some().then(|| row.archive_ai_summary(db_path, &cancelled));
+        entries.push(row.wire(summary, archive_ai));
     }
     if cancelled() {
         return Err(cancelled_error());
@@ -612,9 +637,95 @@ struct ProjectedRun {
 }
 
 #[derive(Deserialize)]
+struct SavedCardReviewMeta {
+    #[serde(default)]
+    ai_result: Option<Value>,
+}
+
+#[derive(Deserialize)]
 struct SavedCardReview {
     displayed_config_id: Option<i64>,
     summary_payload: Option<HistoryCardSummary>,
+    #[serde(default)]
+    ai_score: Option<Value>,
+    #[serde(default)]
+    review: Option<SavedCardReviewMeta>,
+}
+
+#[derive(Deserialize)]
+struct LegacyInlineReview {
+    #[serde(default)]
+    schema: Option<String>,
+    #[serde(default)]
+    judgment: Option<Value>,
+    result: SavedCardReview,
+}
+
+fn unit_ai_score(value: Option<f64>) -> Option<f64> {
+    value.filter(|score| score.is_finite() && (0.0..=1.0).contains(score))
+}
+
+fn archive_ai_from_review(review: &SavedCardReview) -> ArchiveAiSummary {
+    if let Some(models) = review
+        .summary_payload
+        .as_ref()
+        .and_then(|summary| summary.ai_models.as_ref())
+    {
+        let headline_score = models
+            .iter()
+            .find(|model| model.is_headline)
+            .and_then(|model| unit_ai_score(model.score));
+        let model_scores = (models.len() > 1).then(|| {
+            models
+                .iter()
+                .map(|model| ArchiveAiModelScore {
+                    display_name: model.display_name.0.clone(),
+                    is_deciding: model.is_deciding,
+                    is_headline: model.is_headline,
+                    status: model.status.0.clone(),
+                    score: unit_ai_score(model.score),
+                    passed: model.passed,
+                })
+                .collect()
+        });
+        return ArchiveAiSummary {
+            score: headline_score,
+            models: model_scores,
+        };
+    }
+    if let Some(ai_result) = review
+        .review
+        .as_ref()
+        .and_then(|meta| meta.ai_result.as_ref())
+        .filter(|value| !value.is_null())
+    {
+        let score = ai_result
+            .as_object()
+            .filter(|obj| {
+                matches!(
+                    obj.get("status").and_then(Value::as_str),
+                    Some("success" | "partial_fault" | "fault")
+                )
+            })
+            .and_then(|obj| unit_ai_score(obj.get("score").and_then(Value::as_f64)));
+        return ArchiveAiSummary {
+            score,
+            models: None,
+        };
+    }
+    let score = unit_ai_score(review.ai_score.as_ref().and_then(Value::as_f64)).or_else(|| {
+        review.summary_payload.as_ref().and_then(|summary| {
+            summary
+                .rows
+                .iter()
+                .find(|row| row["item_key"] == "ai")
+                .and_then(|row| unit_ai_score(row["actual_value"].as_f64()))
+        })
+    });
+    ArchiveAiSummary {
+        score,
+        models: None,
+    }
 }
 
 #[derive(Clone, Serialize)]
@@ -960,7 +1071,11 @@ fn card_metric_rows<'de, D: Deserializer<'de>>(deserializer: D) -> std::result::
 }
 
 impl ProjectedRun {
-    fn card_summary(&self, db_path: &Path, cancelled: &impl Fn() -> bool) -> Option<HistoryCardSummary> {
+    fn cached_review(
+        &self,
+        db_path: &Path,
+        cancelled: &impl Fn() -> bool,
+    ) -> Option<(Option<HistoryCardSummary>, ArchiveAiSummary)> {
         let attempt = self.latest_successful_attempt.as_ref()?;
         if !attempt.audio_matches_run || !develop_uuid(&attempt.audio_id) {
             return None;
@@ -975,27 +1090,47 @@ impl ProjectedRun {
         });
         if let Some(key) = &cache_key {
             if let Ok(mut cache) = card_summary_cache().lock() {
-                if let Some((displayed_config_id, summary)) = cache.get_if_valid(key) {
+                if let Some((displayed_config_id, summary, archive_ai)) = cache.get_if_valid(key) {
                     if cancelled() {
                         return None;
                     }
                     if displayed_config_id.is_some_and(|id| id != self.run.config_id) {
                         return None;
                     }
-                    return summary;
+                    return Some((summary, archive_ai));
                 }
             }
         }
-        let review = read_saved_result::<SavedCardReview>(
+        let (displayed_config_id, summary, archive_ai) = match read_saved_result::<SavedCardReview>(
             db_path,
             stored_result,
             &attempt.attempt_id,
             judgment,
             CARD_RESULT_BYTES,
             cancelled,
-        )
-        .ok()?
-        .result;
+        ) {
+            Ok(verified) => {
+                let review = verified.result;
+                let archive_ai = archive_ai_from_review(&review);
+                (review.displayed_config_id, review.summary_payload, archive_ai)
+            }
+            Err(_) => {
+                // Legacy pre-envelope inline payloads (`{"result":{"ai_score":...}}`) omit top-level
+                // `judgment`. Never fall back for artifact references or mismatched judgments, and
+                // keep `runs.history`'s `summary_payload` strictly gated on verified envelopes.
+                if cancelled() || stored_result.contains("analysis-result-artifact/v1") {
+                    return None;
+                }
+                let legacy = serde_json::from_str::<LegacyInlineReview>(stored_result).ok()?;
+                if legacy.schema.as_deref() == Some("analysis-result-artifact/v1")
+                    || legacy.judgment.is_some()
+                {
+                    return None;
+                }
+                let archive_ai = archive_ai_from_review(&legacy.result);
+                (legacy.result.displayed_config_id, None, archive_ai)
+            }
+        };
         if let (Some(key), Some(artifact_meta)) =
             (cache_key, settled_artifact_metadata(db_path, stored_result))
         {
@@ -1003,18 +1138,29 @@ impl ProjectedRun {
                 cache.insert(CachedCardSummaryEntry {
                     key,
                     artifact_meta,
-                    displayed_config_id: review.displayed_config_id,
-                    summary: review.summary_payload.clone(),
+                    displayed_config_id,
+                    summary: summary.clone(),
+                    archive_ai: archive_ai.clone(),
                 });
             }
         }
-        if review.displayed_config_id.is_some_and(|id| id != self.run.config_id) {
+        if displayed_config_id.is_some_and(|id| id != self.run.config_id) {
             return None;
         }
-        review.summary_payload
+        Some((summary, archive_ai))
     }
 
-    fn wire(self, summary: Option<HistoryCardSummary>) -> Value {
+    fn card_summary(&self, db_path: &Path, cancelled: &impl Fn() -> bool) -> Option<HistoryCardSummary> {
+        self.cached_review(db_path, cancelled)?.0
+    }
+
+    fn archive_ai_summary(&self, db_path: &Path, cancelled: &impl Fn() -> bool) -> ArchiveAiSummary {
+        self.cached_review(db_path, cancelled)
+            .map(|(_, archive_ai)| archive_ai)
+            .unwrap_or_default()
+    }
+
+    fn wire(self, summary: Option<HistoryCardSummary>, archive_ai: Option<ArchiveAiSummary>) -> Value {
         let run = self.run;
         let (frozen, judgment_permitted) = frozen_fields(run.config_snapshot_json.as_deref(), run.config_id);
         let flags = if crate::develop_run_judgment::develop_run_id(&run.run_id)
@@ -1098,6 +1244,10 @@ impl ProjectedRun {
         });
         if let Some(summary) = summary {
             entry["summary_payload"] = json!(summary);
+        }
+        if let Some(ai) = archive_ai {
+            entry["ai_score"] = json!(ai.score);
+            entry["ai_model_scores"] = json!(ai.models);
         }
         entry
     }
@@ -2545,5 +2695,204 @@ pub(crate) mod tests {
         fs::remove_file(&artifact_file).unwrap();
         let after_delete = list(&path, &params).unwrap();
         assert!(after_delete["entries"][0].get("summary_payload").is_none());
+    }
+
+    #[test]
+    fn archive_projects_verified_single_legacy_and_multi_ai_scores_without_summary_payload() {
+        const RUN_MULTI: &str = "00000000-0000-4000-8000-000000000701";
+        const RUN_MULTI_FAULT: &str = "00000000-0000-4000-8000-000000000702";
+        const RUN_SINGLE: &str = "00000000-0000-4000-8000-000000000703";
+        const RUN_LEGACY: &str = "00000000-0000-4000-8000-000000000704";
+        const RUN_SKIPPED: &str = "00000000-0000-4000-8000-000000000705";
+        const RUN_MISMATCH: &str = "00000000-0000-4000-8000-000000000706";
+        const RUN_TAMPERED: &str = "00000000-0000-4000-8000-000000000707";
+        const RUN_BAD_JUDGMENT: &str = "00000000-0000-4000-8000-000000000708";
+
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("run_v2.db");
+        let conn = run_fixture(&path);
+        let result_dir = root.path().join("run_results");
+        fs::create_dir(&result_dir).unwrap();
+        let config = json!({
+            "schema": "analysis-input/v1",
+            "config": {"config_id": 7, "config_name": "归档AI评分"},
+            "workorder": {"sn": "SN-AI", "model": "M-AI"},
+            "channel_mapping": {"schema": "audio-channel-map/v1", "channel_order": [0]},
+            "analysis": {}
+        });
+
+        let write_artifact = |attempt_id: &str, payload: &str, judgment: &str, tamper: bool| {
+            let digest = format!("{:x}", Sha256::digest(payload.as_bytes()));
+            let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
+            encoder.write_all(payload.as_bytes()).unwrap();
+            let mut compressed = encoder.finish().unwrap();
+            let file_name = format!("{attempt_id}.{digest}.json.zlib");
+            let orig_len = compressed.len();
+            if tamper {
+                compressed[0] ^= 1;
+            }
+            fs::write(result_dir.join(&file_name), &compressed).unwrap();
+            json!({
+                "schema": "analysis-result-artifact/v1",
+                "codec": "zlib",
+                "artifact_file": file_name,
+                "sha256": digest,
+                "compressed_bytes": orig_len,
+                "uncompressed_bytes": payload.len(),
+                "judgment": judgment
+            })
+            .to_string()
+        };
+
+        let insert_run_with_payload = |run_id: &str, suffix: u32, accepted: &str, judgment: &str, payload_json: String| {
+            let audio_id = format!("00000000-0000-4000-8000-{:012}", 8000 + suffix);
+            let attempt_id = format!("00000000-0000-4000-8000-{:012}", 9000 + suffix);
+            record(&conn, run_id, 7, accepted, &config);
+            conn.execute(
+                "INSERT INTO audio VALUES(?1,?2,'CAPTURED_AUDIO','WAV_PCM',48000,1,48000,1000,?3,'a.wav')",
+                params![audio_id, run_id, accepted],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO analysis_attempt VALUES(?1,?2,?3,'INITIAL','SUCCEEDED',?4,NULL,?5,?5,?5,?6)",
+                params![attempt_id, run_id, audio_id, judgment, accepted, payload_json],
+            )
+            .unwrap();
+        };
+
+        // 1. Multi-AI artifact (3 models: deciding 0.862, deciding headline 0.480, advisory 0.310)
+        let multi_models = json!([
+            {"order":0,"toolchain_id":"m1","display_name":"轴承模型","is_deciding":true,"status":"success","score":0.862,"threshold":0.6,"passed":true,"ai_label":"OK","error_message":null,"duration_ms":100,"is_headline":false},
+            {"order":1,"toolchain_id":"m2","display_name":"啸叫模型","is_deciding":true,"status":"success","score":0.48,"threshold":0.55,"passed":false,"ai_label":"NG","error_message":null,"duration_ms":110,"is_headline":true},
+            {"order":2,"toolchain_id":"m3","display_name":"参考模型","is_deciding":false,"status":"success","score":0.31,"threshold":0.65,"passed":false,"ai_label":"NG","error_message":null,"duration_ms":90,"is_headline":false}
+        ]);
+        let multi_strategy = json!({"strategy":"all_pass","min_pass_count":null,"deciding_count":2,"deciding_passed_count":1,"advisory_count":1,"headline_toolchain_id":"m2"});
+        let multi_payload = json!({
+            "judgment": "FAIL",
+            "result": {
+                "displayed_config_id": 7,
+                "ai_score": 0.48,
+                "review": {"ai_result": {"status": "success", "score": 0.48}},
+                "summary_payload": {"rows": [{"item_key":"ai","actual_value":0.48,"status":"NG"}], "ai_models": multi_models, "ai_strategy": multi_strategy}
+            }
+        })
+        .to_string();
+        let multi_ref = write_artifact("00000000-0000-4000-8000-000000009001", &multi_payload, "FAIL", false);
+        insert_run_with_payload(RUN_MULTI, 1, "2026-11-22T00:00:08.000000Z", "FAIL", multi_ref);
+
+        // 2. Multi-AI where all deciding models timed out / errored (ai_score null, ai_model_scores retained)
+        let fault_models = json!([
+            {"order":0,"toolchain_id":"m1","display_name":"决定超时","is_deciding":true,"status":"timeout","score":null,"threshold":null,"passed":null,"ai_label":null,"error_message":"超时","duration_ms":5000,"is_headline":false},
+            {"order":1,"toolchain_id":"m2","display_name":"仅参考正常","is_deciding":false,"status":"success","score":0.91,"threshold":0.5,"passed":true,"ai_label":"OK","error_message":null,"duration_ms":80,"is_headline":false}
+        ]);
+        let fault_strategy = json!({"strategy":"all_pass","min_pass_count":null,"deciding_count":1,"deciding_passed_count":0,"advisory_count":1,"headline_toolchain_id":null});
+        let fault_payload = json!({
+            "judgment": "FAIL",
+            "result": {
+                "displayed_config_id": 7,
+                "ai_score": null,
+                "review": {"ai_result": {"status": "fault", "score": null}},
+                "summary_payload": {"rows": [], "ai_models": fault_models, "ai_strategy": fault_strategy}
+            }
+        })
+        .to_string();
+        let fault_ref = write_artifact("00000000-0000-4000-8000-000000009002", &fault_payload, "FAIL", false);
+        insert_run_with_payload(RUN_MULTI_FAULT, 2, "2026-11-22T00:00:07.000000Z", "FAIL", fault_ref);
+
+        // 3. Modern single-AI artifact
+        let single_payload = json!({
+            "judgment": "PASS",
+            "result": {
+                "displayed_config_id": 7,
+                "ai_score": 0.862,
+                "review": {"ai_result": {"status": "success", "score": 0.862}},
+                "summary_payload": {"rows": [{"item_key":"ai","actual_value":0.862,"status":"OK"}]}
+            }
+        })
+        .to_string();
+        let single_ref = write_artifact("00000000-0000-4000-8000-000000009003", &single_payload, "PASS", false);
+        insert_run_with_payload(RUN_SINGLE, 3, "2026-11-22T00:00:06.000000Z", "PASS", single_ref);
+
+        // 4. Legacy inline JSON without outer judgment key (matches archive-ai-inference fixture)
+        insert_run_with_payload(
+            RUN_LEGACY,
+            4,
+            "2026-11-22T00:00:05.000000Z",
+            "PASS",
+            r#"{"result":{"ai_score":0.77}}"#.to_owned(),
+        );
+
+        // 5. Skipped AI (review.ai_result.status == "skipped" must return null even if top-level ai_score existed)
+        let skipped_payload = json!({
+            "judgment": "PASS",
+            "result": {
+                "displayed_config_id": 7,
+                "ai_score": 0.55,
+                "review": {"ai_result": {"status": "skipped", "score": null}}
+            }
+        })
+        .to_string();
+        let skipped_ref = write_artifact("00000000-0000-4000-8000-000000009005", &skipped_payload, "PASS", false);
+        insert_run_with_payload(RUN_SKIPPED, 5, "2026-11-22T00:00:04.000000Z", "PASS", skipped_ref);
+
+        // 6. Wrong displayed_config_id must fail closed
+        let mismatch_payload = json!({
+            "judgment": "PASS",
+            "result": {"displayed_config_id": 999, "ai_score": 0.88, "review": {"ai_result": {"status": "success", "score": 0.88}}}
+        })
+        .to_string();
+        let mismatch_ref = write_artifact("00000000-0000-4000-8000-000000009006", &mismatch_payload, "PASS", false);
+        insert_run_with_payload(RUN_MISMATCH, 6, "2026-11-22T00:00:03.000000Z", "PASS", mismatch_ref);
+
+        // 7. Tampered artifact must fail closed
+        let tampered_ref = write_artifact("00000000-0000-4000-8000-000000009007", &single_payload, "PASS", true);
+        insert_run_with_payload(RUN_TAMPERED, 7, "2026-11-22T00:00:02.000000Z", "PASS", tampered_ref);
+
+        // 8. Inline payload with mismatched judgment must fail closed
+        insert_run_with_payload(
+            RUN_BAD_JUDGMENT,
+            8,
+            "2026-11-22T00:00:01.000000Z",
+            "PASS",
+            r#"{"judgment":"FAIL","result":{"ai_score":0.91}}"#.to_owned(),
+        );
+
+        let reply = archive_with_cancellation(&path, &json!({"limit": 20}), || false).unwrap();
+        let entries = reply["entries"].as_array().unwrap();
+        assert_eq!(entries.len(), 8);
+        for entry in entries {
+            assert!(entry.get("summary_payload").is_none(), "archive must omit summary_payload");
+        }
+        assert_eq!(entries[0]["run_id"], RUN_MULTI);
+        assert_eq!(entries[0]["ai_score"], json!(0.48));
+        assert_eq!(entries[0]["ai_model_scores"], json!([
+            {"display_name":"轴承模型","is_deciding":true,"is_headline":false,"status":"success","score":0.862,"passed":true},
+            {"display_name":"啸叫模型","is_deciding":true,"is_headline":true,"status":"success","score":0.48,"passed":false},
+            {"display_name":"参考模型","is_deciding":false,"is_headline":false,"status":"success","score":0.31,"passed":false}
+        ]));
+
+        assert_eq!(entries[1]["run_id"], RUN_MULTI_FAULT);
+        assert_eq!(entries[1]["ai_score"], Value::Null);
+        assert_eq!(entries[1]["ai_model_scores"].as_array().unwrap().len(), 2);
+        assert_eq!(entries[1]["ai_model_scores"][0]["status"], "timeout");
+
+        assert_eq!(entries[2]["run_id"], RUN_SINGLE);
+        assert_eq!(entries[2]["ai_score"], json!(0.862));
+        assert_eq!(entries[2]["ai_model_scores"], Value::Null);
+
+        assert_eq!(entries[3]["run_id"], RUN_LEGACY);
+        assert_eq!(entries[3]["ai_score"], json!(0.77));
+        assert_eq!(entries[3]["ai_model_scores"], Value::Null);
+
+        for (idx, run_id) in [(4, RUN_SKIPPED), (5, RUN_MISMATCH), (6, RUN_TAMPERED), (7, RUN_BAD_JUDGMENT)] {
+            assert_eq!(entries[idx]["run_id"], run_id);
+            assert_eq!(entries[idx]["ai_score"], Value::Null, "{run_id}");
+            assert_eq!(entries[idx]["ai_model_scores"], Value::Null, "{run_id}");
+        }
+
+        // Verify runs.history stays unchanged (no archive-only fields injected)
+        let history = list(&path, &json!({"config_ids":["7"]})).unwrap();
+        assert!(history["entries"][0].get("ai_score").is_none());
+        assert!(history["entries"][0].get("ai_model_scores").is_none());
     }
 }

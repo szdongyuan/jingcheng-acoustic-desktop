@@ -9,7 +9,7 @@ const { test, expect, _electron: electron } = require('@playwright/test');
 
 const desktop = path.dirname(__dirname);
 const backend = path.resolve(desktop, '..', 'rust-backend', 'target', 'debug', 'jingchen-backend.exe');
-const archiveHeaders = ['选择', '运行编号', '接收时间', 'SN', '产品型号', '扭矩', '判定', '判定来源', '故障类型', '查看分析结果', '回放', '删除'];
+const archiveHeaders = ['选择', '运行编号', '接收时间', 'SN', '产品型号', '扭矩', 'AI评分', '判定', '判定来源', '故障类型', '查看分析结果', '回放', '删除'];
 const archiveActions = ['刷新', '导入音频分析', '全选', '选当前页', '清空选择', '导出', 'AI 模型推理', '批量修改故障类型', '批量删除'];
 const mockV1 = String.raw`
 import json, struct, sys, time, wave
@@ -207,6 +207,7 @@ for (const [width, height] of [[1440, 900], [1280, 760]]) {
       await expect(inArchive('AI 模型推理')).toHaveAttribute('title', '请先勾选至少 1 条历史运行记录');
       await archive.getByLabel('每页').selectOption('20');
       await expect(archiveTable.locator('tbody tr')).toHaveCount(20);
+      await expect(archiveTable.locator('tbody tr').first().locator('td').nth(6)).toHaveText('0.770');
       await inArchive('全选').click();
       await expect(archive.getByText('已选 23 条', { exact: true })).toBeVisible();
       await inArchive('下一页').click();
